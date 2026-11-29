@@ -49,7 +49,13 @@ class ImageSR(SimpleScaleSuffixMixin):
                         "maximum": 8,
                         "step": 1,
                         "default": 4,
-                        "description": "Higher levels allow the model to introduce more detail.",
+                        "tooltip_label": "Creativity levels",
+                        "description": (
+                            "Controls how strongly ImageSR redraws fine detail in its single refinement step per tile. "
+                            "0 still upscales, with the lightest touch to preserve small text and fine lines. "
+                            "4 is the model's default for both 2× and 4×. "
+                            "8 applies the strongest refinement and can invent texture, such as strands of hair or threads in fabric."
+                        ),
                         "ui": ["postprocessing", "late_postprocessing", "media_flow"],
                     }
                 ]

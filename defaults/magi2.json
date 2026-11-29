@@ -1,6 +1,6 @@
 {
     "model": {
-        "name": "MAGI-2 Preview 114B",
+        "name": "MAGI-2 Preview Standard 114B",
         "architecture": "magi2",
         "description": "Generates a 10 second video with its soundtrack (speech, ambience, effects) from a text prompt, optionally starting from an image. A very large mixture-of-experts model (114B parameters, 6B active) with strong motion and synchronized sound, at the cost of long generations and a large RAM footprint; this preview stage outputs 896x512 at 12.5 fps.",
         "URLs": [

@@ -345,6 +345,9 @@ Media Flow spatial process. A parameter can still be inferred and passed by
 WanGP when it is absent from a UI context; H3, for example, receives generation
 prompt/reference data without showing redundant controls during generation.
 
+Set `tooltip_label` on a scalar parameter to show its description on hover over
+that label. Clicking the label or pressing Enter while it has focus expands the same help.
+
 The UI shows the parameters of the two selected processors (the spatial one's,
 then the temporal one's) in a fixed set of shared inputs, two per line: sliders,
 dropdowns, numbers, a textbox and one images field, their counts set by the

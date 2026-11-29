@@ -1,6 +1,6 @@
 {
     "model": {
-        "name": "MAGI-2 1080p 2-step 114B",
+        "name": "MAGI-2 Preview 1080p 2-step 114B",
         "architecture": "magi2_1080p",
         "description": "Generates a 10 second 1080p video at 25 fps with its soundtrack (speech, ambience, effects) from a text prompt, optionally starting from an image. The 114B preview stage makes the clip at 896x512, then MAGI-2's refiner adds the detail and the frame rate of the final 1920x1088 video; the slowest and most demanding MAGI-2 choice.",
         "URLs": "magi2",
