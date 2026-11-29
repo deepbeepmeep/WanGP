@@ -17,7 +17,8 @@ other (proposal_step, run by the runner's chain).
   With the GGUF kernel package's candidate selection (use_candidates, as Qwen3.8's drafter heads), a token instead gets the head's input
   h + H latent + b, a one-bit copy of the head ranks its rows and the 1,024 best of the groups are scored exactly from the head itself;
   the other tokens get a floor logit (CANDIDATE_ROWS rows: the vocabulary and the padding rows up to a multiple of the groups).
-  Drafts only: verification by the target is exact whatever the drafter computes.
+  A packed target head shares its quantized rows with the drafter. Without candidate selection it scores the combined
+  hidden state directly for each draft. Draft proposals are always verified by the target.
 - Its passes are stages of the target's MMGP graphs (the cache and the buffers below are the engine's registered state)."""
 import os
 
@@ -74,7 +75,7 @@ class Inkling2Draft(nn.Module):
     method = "dspark"
     confident_drafts = CONFIDENT  # an automatic count chooses each window's drafts from the head's probabilities of that window's drafts (engine.draft_sources.ConfidentDrafts)
 
-    def __init__(self, config, target):
+    def __init__(self, config, target, packed_head=False):
         """config: the checkpoint's mtp_config; target: the Inkling2ForCausalLM whose token table, head and features it reads."""
         super().__init__()
         self.__dict__["target"] = target  # not a submodule: the drafter is one of the target's
@@ -94,29 +95,40 @@ class Inkling2Draft(nn.Module):
         head.markov_w1 = nn.Embedding(target.c.vocab_rows, self.rank, dtype=torch.bfloat16)
         head.rnn_proj = nn.Linear(2 * self.rank + 2 * hidden, 3 * self.rank, dtype=torch.bfloat16)
         head.hidden_out = nn.Linear(self.rank, hidden, dtype=torch.bfloat16)
-        self.register_buffer("head_latent", torch.empty(self.draft_vocab_size, self.rank + 1, dtype=torch.bfloat16))  # U H | U b (draft_head_tensors)
+        if not packed_head:
+            self.register_buffer("head_latent", torch.empty(self.draft_vocab_size, self.rank + 1, dtype=torch.bfloat16))
         # the target's tensors its stages read (the anchor's embedding, the head), tied to them (draft_head_tensors): the same tensors, which MMGP
         # counts once and places as the target's, are also the drafter's weights, which its graphs may read and whose changes they follow
-        self.tied = _Tensors(**{name: getattr(target, name).weight.shape for name in TIED})
+        self.tied = _Tensors(**{name: getattr(target, name).weight.shape for name in TIED if not (packed_head and name == "unembed")})
+        self.packed_head = None
         self._keys = self._values = self._rnn = None
         self._length = 0
         self.candidates = False  # use_candidates
 
-    def use_candidates(self, bits, scale, ids):
-        """The head through its one-bit copy (shared.qtypes.gguf.dense_head_candidates of the target's head): buffers placed with the
-        drafter, and the head's low-rank table (U H | U b, 98 MiB) left out."""
+    def use_candidates(self, bits=None, scale=None, ids=None):
+        """Prepare the recurrence and the seven hidden states used for candidate scoring. A packed head owns its candidate buffers."""
         from shared.qtypes.gguf import _DRAFT_HEAD_GROUPS, _DRAFT_HEAD_KEEP
-        self.register_buffer("candidate_bits", bits, persistent=False)
-        self.register_buffer("candidate_scale", scale, persistent=False)
-        self.register_buffer("candidate_ids", ids, persistent=False)
-        self.register_buffer("candidate_rows", torch.empty(_DRAFT_HEAD_GROUPS * _DRAFT_HEAD_KEEP, self.hidden, dtype=torch.bfloat16), persistent=False)  # the rows scored at a draft
+        if self.packed_head is None:
+            self.register_buffer("candidate_bits", bits, persistent=False)
+            self.register_buffer("candidate_scale", scale, persistent=False)
+            self.register_buffer("candidate_ids", ids, persistent=False)
+            self.register_buffer("candidate_rows", torch.empty(_DRAFT_HEAD_GROUPS * _DRAFT_HEAD_KEEP, self.hidden, dtype=torch.bfloat16), persistent=False)
+            self.head_latent = torch.empty(0, self.rank + 1, dtype=torch.bfloat16)
         self.register_buffer("slot_states", torch.zeros(self.block_size - 1, self.hidden, dtype=torch.bfloat16), persistent=False)  # the block's 7 slots before the head
         # the recurrence's two products in one, float32 once: [previous token's Markov row | state] -> its 3 x rank inputs
         weight = self.markov_head.rnn_proj.weight
         self.register_buffer("base_weight", weight[:, 2 * self.rank:2 * self.rank + self.hidden].float().contiguous(), persistent=False)
         self.register_buffer("recurrence_weight", torch.cat((weight[:, self.rank:2 * self.rank], weight[:, :self.rank]), 1).float().contiguous(), persistent=False)
-        self.head_latent = torch.empty(0, self.rank + 1, dtype=torch.bfloat16)
         self.candidates = True
+
+    def bind_packed_head(self, source):
+        from shared.qtypes.gguf import GGUFCandidateRowsLinear, GGUFFirstRowsLinear, draft_candidates_supported
+        if CANDIDATES and draft_candidates_supported(source, CANDIDATE_ROWS):
+            self.packed_head = GGUFCandidateRowsLinear(source, CANDIDATE_ROWS, packed_only=True)
+            self.use_candidates()
+        else:
+            self.packed_head = GGUFFirstRowsLinear(source, source.row_count, packed_only=True)
+            self.register_buffer("slot_states", torch.empty(self.block_size - 1, self.hidden, dtype=torch.bfloat16), persistent=False)
 
     # the context cache -------------------------------------------------------------------------------------------------------------
     def prepare_cache(self, max_length, device, dtype):
@@ -314,7 +326,7 @@ class Inkling2Draft(nn.Module):
             base.copy_(F.linear(states.float(), self.base_weight, head.rnn_proj.bias.float()) + last)
         else:
             base.copy_(F.linear(states.float(), head.rnn_proj.weight[:, 2 * self.rank:2 * self.rank + self.hidden].float(), head.rnn_proj.bias.float()) + last)
-        if self.candidates:  # each draft scores its own candidates (proposal_step): unary stays unused
+        if self.candidates or self.packed_head is not None:
             self.slot_states.copy_(states)
         else:
             unary.copy_(F.linear(states, self.tied.unembed[:self.draft_vocab_size]))
@@ -348,8 +360,12 @@ class Inkling2Draft(nn.Module):
         gate, candidate, latent = torch.sigmoid(raw[:rank]), torch.tanh(raw[rank:2 * rank]), torch.tanh(raw[2 * rank:])
         state = (1 - gate) * candidate if state is None else gate * state + (1 - gate) * candidate
         x = (self.slot_states[index].float() + head.hidden_out(latent.to(head.hidden_out.weight.dtype)).float()).to(torch.bfloat16)  # the head's input h + H latent + b
-        rows = select_candidate_rows(x, self.candidate_bits, self.candidate_scale, self.candidate_ids)
-        exact = softcap(F.linear(x, torch.index_select(self.tied.unembed, 0, rows, out=self.candidate_rows)).float(), self.cap)
+        if self.packed_head is None:
+            rows = select_candidate_rows(x, self.candidate_bits, self.candidate_scale, self.candidate_ids)
+            scores = F.linear(x, torch.index_select(self.tied.unembed, 0, rows, out=self.candidate_rows))
+        else:
+            scores, rows = self.packed_head.score_candidates(x)
+        exact = softcap(scores.float(), self.cap)
         return exact.masked_fill(rows >= self.draft_vocab_size, _DRAFT_HEAD_FLOOR), rows, state
 
     def proposal_step(self, index, base, unary, previous, state=None):
@@ -360,6 +376,10 @@ class Inkling2Draft(nn.Module):
             logits = torch.full((CANDIDATE_ROWS,), _DRAFT_HEAD_FLOOR, dtype=torch.float32, device=scores.device).scatter_(0, rows, scores)
             return logits[:self.draft_vocab_size], None, state
         latent, state = self._recurrence(base, previous, state)
+        if self.packed_head is not None:
+            shifted = self.markov_head.hidden_out(latent.to(self.markov_head.hidden_out.weight.dtype))
+            x = (self.slot_states[index].float() + shifted.float()).to(self.slot_states.dtype)
+            return softcap(self.packed_head(x)[:self.draft_vocab_size].float(), self.cap), None, state
         own = F.linear(torch.cat((latent, latent.new_ones(1))).to(self.head_latent.dtype), self.head_latent)
         return softcap(unary + own.float(), self.cap), None, state
 
@@ -369,10 +389,14 @@ def draft_state_dict(state_dict, prefix="mtp."):
     return {prefix + name: tensor for name, tensor in state_dict.items()}
 
 
-def draft_head_tensors(vocab, rows=16384):
+def draft_head_tensors(vocab, rows=16384, packed=False):
     """A postprocess_sd of MMGP's loader: the drafter's head through the target's, [U H | U b] over the vocab token rows of U (see the
     module docstring), in the drafter's dtype."""
     def add(state_dict, quant_map=None, tied_map=None):
+        if packed:
+            for name in ("embed", "embed_norm"):
+                state_dict[f"mtp.tied.{name}"] = state_dict[f"{name}.weight"]
+            return state_dict, quant_map, tied_map
         unembed, head = state_dict["unembed.weight"], "mtp.markov_head.hidden_out."
         extended = torch.cat((state_dict[head + "weight"].float(), state_dict[head + "bias"].float()[:, None]), 1)
         state_dict["mtp.head_latent"] = torch.cat([(unembed[start:min(vocab, start + rows)].float() @ extended).to(unembed.dtype) for start in range(0, vocab, rows)])

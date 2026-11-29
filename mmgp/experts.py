@@ -37,7 +37,7 @@ ELASTIC = "placement" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # 
 ELASTIC_EVERY = 4  # decoding passes between two rounds, the next pass after a round that took all its swaps: a topic that changes. Each round stops the GPU for about a millisecond, and a text staying on its topic moves few experts
 ELASTIC_SWAPS = 32  # experts copied per round at most
 ELASTIC_FILL = int(os.environ.get("WGP_FN_FILL", 256))  # experts copied per round at most while free VRAM takes them with no other leaving: after a prompt, the first tokens of an answer are the slowest. First answer after 8K tokens at 32, 128, 512: 76, 94, 100 tok/s
-ELASTIC_SLAB = 256 << 20  # GPU copies live in slabs of slots of one size, given back whole: experts of many sizes freed at random in the allocator's small blocks leave holes it cannot give back (3.7 GiB seen on a 12 GB card), and of slabs of 64 MiB in its mid-size pool a third stayed there. From 256 MiB its allocations are chunks it can give back
+ELASTIC_SLAB = 256 << 20  # From 256 MiB the allocator can give back whole slabs. With 64 MiB slabs a third stayed in its mid-size pool; individually allocated experts left 3.7 GiB of holes on a 12 GB card.
 ELASTIC_REBALANCE = 32  # rounds between two moves of a slab from the size whose experts are worth least to the one whose missing experts are worth most
 ELASTIC_DECAY = float(os.environ.get("WGP_FN_DECAY", 0.9)), 0.995  # per pass, of the two routing counts of an expert: the topic of the last passes, what this text always reads
 ELASTIC_SLOW_SHARE = float(os.environ.get("WGP_FN_SLOW", 0.2))  # the second count's weight in the value of an expert. Replays of real routing, a text staying on its topic: at 15 GiB of experts 25 misses per token against 107 with 0.02 and a gain of 5; texts changing topics 187 against 206
@@ -473,8 +473,41 @@ def _smallest(values, count):
     return places[np.argsort(values[places], kind="stable")]
 
 
+def _tail_layout(sizes, counts, kept_sizes, budget):
+    """Runs of aligned slots in the shared final slabs, only if the entire placement fits and saves a slab."""
+    usable = ELASTIC_SLAB - 4096
+    if len(sizes) < 2 or sum(size * count for size, count in zip(sizes, counts)) > budget:
+        return []
+    slabs, tails = 0, []
+    for klass, (size, count) in enumerate(zip(sizes, counts)):
+        if size > usable:
+            return []
+        full, tail = divmod(count, usable // size)
+        slabs += full + bool(tail)
+        if tail and size not in kept_sizes:
+            tails.append((size, klass, tail))
+    if len(tails) < 2:
+        return []
+    layouts, room = [], []
+    for size, klass, count in sorted(tails, reverse=True):
+        while count:
+            dest = min((i for i, free in enumerate(room) if free >= size), key=room.__getitem__, default=None)
+            if dest is None:
+                dest = len(layouts)
+                layouts.append([])
+                room.append(usable)
+            slots = min(count, room[dest] // size)
+            layouts[dest].append((klass, slots))
+            room[dest] -= slots * size
+            count -= slots
+    saving = len(tails) - len(layouts)
+    if saving <= 0 or (slabs - saving) * ELASTIC_SLAB > budget:
+        return []
+    return [layout for layout in layouts if len(layout) > 1]  # ordinary slabs supply the single-size runs
+
+
 class _Slab:
-    """GPU memory for experts of one size. nbytes: what its slots may use, a little less than the tensor."""
+    """GPU memory for aligned expert slots. A zero size denotes a planned tail with slots of several sizes."""
     __slots__ = ("tensor", "base", "nbytes", "size", "members", "id")
 
     def __init__(self, size, identifier):
@@ -540,6 +573,7 @@ class Residency:
         self.pressure_ceiling = None
         self.pinned = {}  # (bank, expert) -> checkpoint name -> pinned copy, the source of its uploads (pin())
         self._pinned_holder = None
+        self.stream_pinned = {}  # bank -> [(experts, locked copy in the stream's batch layout)]: the experts it streams, sent whole from locked RAM (pin_stream())
         self.upload_staging = [pinned.Buffer("experts") for _ in range(2)]  # the two locked buffers of _upload, kept until close()
         self.stream, self.stream_staging = None, [pinned.Buffer("experts") for _ in range(2)]  # the pass being read through an ExpertStream, its two locked buffers
         self.pool_parts, self.pool_names, self.pool_seen = {}, 0, {}  # bank -> [(entry name in the pinned pool, experts, future of its entry)]: the batches it streamed that stay locked; entry name -> (the share of it read by a short pass, the tokens of that pass)
@@ -596,6 +630,10 @@ class Residency:
         self.unload()
         self.release_execution()
         self.pinned, self._pinned_holder, self.pool_parts = {}, None, {}
+        for parts in self.stream_pinned.values():
+            for _, buffer in parts:
+                pinned.retire(buffer)
+        self.stream_pinned = {}
         for buffer in self.upload_staging + self.stream_staging:
             buffer.release()
         memory_pressure.unregister(self)
@@ -803,11 +841,50 @@ class Residency:
                 self.pinned[item] = tensors
         self._pinned_holder = holder
 
+    def pin_stream(self, cap, loading_callback=None):
+        """Locked copies of the experts this residency streams (those it cannot place), by batches in the stream's layout, as far as the
+        reserved RAM (cap) allows once everything pinned before has its share: the models' blocks and the experts it places are pinned
+        first, these last. A pass then sends such a batch whole from locked RAM, one transfer without a CPU copy (the pageable checkpoint
+        goes through the CPU copies into the staging buffers at about 16 GB/s). Not for the models of the pinned pool, whose streamed
+        experts enter it (_pool_enter). The checkpoint pages of a batch leave the working set once copied, when RAM is short."""
+        placeable = set(self.placeable())
+        batches = []
+        for bank in self.banks:
+            experts, count = np.array([expert for expert in range(bank.num_experts) if (bank, expert) not in placeable], dtype=np.int64), expert_stream.batch_experts(bank)
+            batches += [(bank, experts[start:start + count]) for start in range(0, len(experts), count)]
+        for number, (bank, members) in enumerate(batches):
+            batch = expert_stream._Batch(bank, members, 0)
+            buffer = pinned.empty(batch.nbytes, "experts", cap)
+            if buffer is None:
+                break
+            expert_stream._copy_batch(buffer, batch)
+            drop_behind([(source, nbytes) for source, nbytes, _ in batch.runs])
+            self.stream_pinned.setdefault(bank, []).append((members, buffer))
+            if loading_callback is not None:
+                loading_callback.report("Pinning", number + 1, len(batches), f"{self.model_id} experts")
+                loading_callback.check_abort()
+        held = sum(len(members) for parts in self.stream_pinned.values() for members, _ in parts)
+        if batches:
+            tqdm.write(f"Expert Residency - {self.model_id}: {held}/{sum(len(members) for _, members in batches)} Streamed Experts Pinned to Reserved RAM")
+
+    def _pinned_batches(self, bank, experts):
+        """For a stream: its batches pinned by pin_stream() that it sends whole (two thirds of their experts wanted at least) and the experts left."""
+        wanted = np.zeros(bank.num_experts, dtype=bool)
+        wanted[experts] = True
+        whole = []
+        for members, buffer in self.stream_pinned.get(bank, ()):
+            if 3 * np.count_nonzero(wanted[members]) >= 2 * len(members):
+                whole.append((members, buffer))
+                wanted[members] = False
+        return whole, np.flatnonzero(wanted)
+
     @contextlib.contextmanager
-    def streaming(self, banks, tokens, nbytes=0):
-        """A pass of many tokens over banks, in their order of use, whose experts out of VRAM stream through a ring (mmgp.expert_stream)."""
+    def streaming(self, banks, tokens, nbytes=0, ring_bytes=None):
+        """A pass of many tokens over banks, in their order of use (a bank may come several times: the branches of a guidance), whose experts out of VRAM stream through a ring
+        (mmgp.expert_stream). ring_bytes: the most VRAM the ring may take (by default up to RING_REGIONS regions, at least MIN_RING_REGIONS or ring_bytes when smaller)."""
         device = torch.device("cuda", torch.cuda.current_device())
-        if not all(bank.format.gpu_pass_supported(device) for bank in banks):
+        from shared.kernels import expert_dense_triton
+        if not all(expert_dense_triton.supported(device) if bank.dense_pass else bank.format.gpu_pass_supported(device) for bank in banks):
             yield None
             return
         self.release_copied_pages()
@@ -816,14 +893,16 @@ class Residency:
         if None in staging:  # the reserved RAM refuses them: each bank uploads its experts for itself
             yield None
             return
+        most = expert_stream.RING_REGIONS if ring_bytes is None else max(1, ring_bytes // REGION_BYTES)
+        least = min(expert_stream.MIN_RING_REGIONS, most)
         free = runtime.free_vram() - nbytes
-        if self.elastic and free < REGION_BYTES * expert_stream.MIN_RING_REGIONS:
-            free += self._give_back(REGION_BYTES * expert_stream.MIN_RING_REGIONS - free)
-        if free < REGION_BYTES * expert_stream.MIN_RING_REGIONS:  # no room for the ring: as above
+        if self.elastic and free < REGION_BYTES * least:
+            free += self._give_back(REGION_BYTES * least - free)
+        if free < REGION_BYTES * least:  # no room for the ring: as above
             yield None
             return
         pool = self.elastic and self.model_id in self.manager().pool_models
-        regions, kept, share = min(expert_stream.RING_REGIONS, free // REGION_BYTES), self._pool_batches if pool else None, expert_stream.CPU_SHARE if tokens < expert_stream.AHEAD_TOKENS and all(bank.format.pass_shares() for bank in banks) else 0.0
+        regions, kept, share = min(most, free // REGION_BYTES), self._pool_batches if pool else self._pinned_batches if self.stream_pinned else None, expert_stream.CPU_SHARE if tokens < expert_stream.AHEAD_TOKENS and all(bank.format.pass_shares() for bank in banks) else 0.0
         sent = self._pool_ahead(banks, tokens) if pool and tokens < expert_stream.AHEAD_TOKENS else None
         note = (lambda bank, routed, routing: self._pool_note(bank, routed, tokens)) if pool and tokens < expert_stream.AHEAD_TOKENS else None
         self.stream = expert_stream._Lanes(device, banks, tokens, staging, regions, kept, share, sent, note) if sent else ExpertStream(device, banks, tokens, staging, regions, kept, share)
@@ -976,6 +1055,7 @@ class Residency:
         if self.elastic and self.placed_once:
             return  # placed: its rounds follow the routing and the free VRAM, in place (adapt)
         target = max(0, self.budget - self._nonexpert_bytes()) if self.budget else 0
+        slab_budget = target
         if self.dynamic:
             if allocator.active == "vmm":
                 state = allocator.stats()
@@ -984,9 +1064,14 @@ class Residency:
                 free = torch.cuda.mem_get_info()[0]
             # the model's _mm_expert_margin: what its later work needs beyond the free VRAM's usual margin (CUDA graphs still to capture, which no placement can make room for)
             # (elastic: its rounds give the rest to experts, and a capture asks for its room)
-            target = max(0, self.nbytes + self._room() - ELASTIC_FIRST_MARGIN - len(self.slot_bytes) * ELASTIC_SLAB) if self.elastic else max(0, self.nbytes + free - getattr(self.manager().models[self.model_id], "_mm_expert_margin", MARGIN) - int(0.05 * torch.cuda.memory_allocated()))
+            if self.elastic:
+                slab_budget = self.nbytes + self._room() - ELASTIC_FIRST_MARGIN
+                target = max(0, slab_budget - len(self.slot_bytes) * ELASTIC_SLAB)
+            else:
+                target = max(0, self.nbytes + free - getattr(self.manager().models[self.model_id], "_mm_expert_margin", MARGIN) - int(0.05 * torch.cuda.memory_allocated()))
         if self.pressure_ceiling is not None:
             target = min(target, self.pressure_ceiling)
+            slab_budget = min(slab_budget, self.pressure_ceiling)
         if self.elastic:
             self.placed_once = True
         # Called at every cycle (each decoding step): the ranked prefix that fits is found without walking the ranking.
@@ -1009,6 +1094,8 @@ class Residency:
                 self._drop(*item)
             additions = [item for item in wanted if item not in self.loaded]
             if additions:
+                if self.elastic and not self.slabs:
+                    self._reserve_tails(slab_budget, additions)
                 self._upload(additions)
             if self.elastic:
                 self.flush_table()  # the flags already say these experts are in VRAM: kernels must not read a table without their addresses
@@ -1232,19 +1319,60 @@ class Residency:
         worst = min((slab for slab in self.slabs.values() if slab.size != self.slot_bytes[best] and slab.size not in self.kept_sizes), key=lambda slab: worth[slab.id], default=None)
         if worst is None or best_worth <= 2 * worth[worst.id] + 8 * ELASTIC_GAIN or self.slot_bytes[best] > worst.nbytes:
             return
+        if any(self.banks[self.bank_of[index]]._leases for index in worst.members):
+            return
         self.changing = True
         try:
             torch.cuda.synchronize()
             for index in list(worst.members):
                 self._drop(*self._item(index))
             self.flush_table()
-            old = self.slot_bytes.index(worst.size)
-            self.free_slots[old] = [slot for slot in self.free_slots[old] if slot[0] is not worst]
+            self._unlink_slots(worst)
             worst.size = self.slot_bytes[best]
             self.free_slots[best] += [(worst, offset) for offset in range(0, worst.nbytes - worst.size + 1, worst.size)]
             self.moved_slabs += 1
         finally:
             self.changing = False
+
+    def _reserve_tails(self, budget, additions=None):
+        counts = [len(members) for members in self.class_members]
+        if self.slabs:
+            # A released tail can be built again as room returns. All slots in surviving
+            # slabs, including free ones, already cover part of the complete placement.
+            occupied = np.bincount(self.class_of[self.slab_of >= 0], minlength=len(counts))
+            counts = [max(0, n - int(used) - len(free)) for n, used, free in zip(counts, occupied, self.free_slots)]
+        layouts = _tail_layout(self.slot_bytes, counts, self.kept_sizes, budget)
+        if not layouts:
+            return
+        if additions is not None and len(additions) < len(self.ranking):
+            # The first prefill can place only a prefix, even when the whole set fits later.
+            # Empty slots in the planned tails must not cost it any extra slabs.
+            wanted = [0] * len(self.slot_bytes)
+            for bank, expert in additions:
+                wanted[self.class_of[self.first[bank] + expert]] += 1
+            ordinary = sum(-(-n // cap) for n, cap in zip(wanted, self.capacity))
+            for layout in layouts:
+                for klass, count in layout:
+                    wanted[klass] = max(0, wanted[klass] - count)
+            if len(layouts) + sum(-(-n // cap) for n, cap in zip(wanted, self.capacity)) > ordinary:
+                return
+        created = []
+        try:
+            for layout in layouts:
+                slab = _Slab(0, self.next_slab)
+                self.next_slab += 1
+                self.slabs[slab.id] = slab
+                self.nbytes += ELASTIC_SLAB
+                created.append(slab)
+                offset = 0
+                for klass, count in layout:
+                    end = offset + count * self.slot_bytes[klass]
+                    self.free_slots[klass].extend((slab, pos) for pos in range(offset, end, self.slot_bytes[klass]))
+                    offset = end
+        except torch.OutOfMemoryError:
+            # Another allocation can take the measured room. Nothing has been uploaded yet.
+            for slab in created:
+                self._release_slab(slab)
 
     def _take_slot(self, index):
         """A free slot for an expert, in a new slab if none is free."""
@@ -1265,11 +1393,15 @@ class Residency:
     def _free_slot(self, slot, index):
         slot.slab.members.discard(index)
         self.slab_of[index] = -1
-        self.free_slots[self.slot_bytes.index(slot.slab.size)].append((slot.slab, slot.offset))
+        self.free_slots[self.class_of[index]].append((slot.slab, slot.offset))
+
+    def _unlink_slots(self, slab):
+        classes = (self.slot_bytes.index(slab.size),) if slab.size else range(len(self.free_slots))
+        for klass in classes:
+            self.free_slots[klass] = [slot for slot in self.free_slots[klass] if slot[0] is not slab]
 
     def _release_slab(self, slab):
-        klass = self.slot_bytes.index(slab.size)
-        self.free_slots[klass] = [slot for slot in self.free_slots[klass] if slot[0] is not slab]
+        self._unlink_slots(slab)
         del self.slabs[slab.id]
         self.nbytes -= ELASTIC_SLAB
         slab.tensor = None
@@ -1314,11 +1446,18 @@ class Residency:
             for index in batch.removals:
                 if self.all_flags[index]:
                     self._drop(*self._item(index))
+            check_tails = len(self.slot_bytes) > 1 and self.nbytes + self.round_room - ELASTIC_KEEP >= self.cumulative[-1]
             try:
                 for index, offset in batch.plan:
                     if self.all_flags[index]:
                         continue
                     bank, expert = self._item(index)
+                    if check_tails and not self.free_slots[self.class_of[index]]:
+                        check_tails = False  # once per growing batch, never while replaying a graph
+                        room = self._room() - self._blocks_out() - ELASTIC_KEEP
+                        if not self.dynamic:
+                            room = min(room, self.budget - self._nonexpert_bytes() - self.nbytes)
+                        self._reserve_tails(room)
                     slot = self._take_slot(index)
                     nbytes = int(self.slot_bytes[self.class_of[index]])
                     if stream is None:

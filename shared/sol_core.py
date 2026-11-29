@@ -76,7 +76,7 @@ def staged_settings(device, dim, dtype, tokens, *, prefix=0, suffix=0, scale=Non
     packed = None
     if dim == 128 and precision and kernels.native(device) is not None and not torch.version.hip:
         from sparsegp import packed_cuda
-        if packed_cuda.supported(device, dtype) and (not precision.startswith("fp4") or torch.cuda.get_device_capability(device) == (12, 0)):
+        if packed_cuda.supported(device, dtype) and (not precision.startswith("fp4") or torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))):
             packed = packed_cuda
     full_classic = False
     engine = None

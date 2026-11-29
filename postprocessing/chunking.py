@@ -6,6 +6,7 @@ returns an object read with the fields below (every one optional). An upsampler 
 
     get_chunk_frames(frames_count)        frames of a chunk when the model has a window of its own; without it WanGP sizes the chunks
                                           by memory
+    max_chunk_frames                      hard limit on a chunk read from the source, even when the whole clip fits the byte budget
     chunk_frame_step                      chunks sized by WanGP hold n * chunk_frame_step + 1 frames (default: frame_step, 1)
     minimum_requested_frames              fewest frames of a chunk (default 1)
     overlap_frames, or get_overlap_frames(chunk_frames), or get_overlap_frames_for_target(chunk_frames, value)
@@ -238,6 +239,9 @@ def chunk_plans(rules, value, frames_count: int, chunk_frame_bytes: float, max_f
     """The chunks of a video of frames_count frames for an upsampler's rules; chunk_frame_bytes: what a source frame weighs once
     processed. One chunk when the whole video fits CHUNK_BYTES. No chunk holds more than max_frames source frames (0: no such limit),
     the window of the upsampler's model included."""
+    model_limit = getattr(rules, "max_chunk_frames", 0)
+    if model_limit > 0:
+        max_frames = min(max_frames, model_limit) if max_frames > 0 else model_limit
     budget = max(1, int(CHUNK_BYTES // chunk_frame_bytes))
     if max_frames > 0:
         budget = min(budget, max_frames)

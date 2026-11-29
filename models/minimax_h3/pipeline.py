@@ -16,6 +16,7 @@ from tqdm import tqdm
 from mmgp import offload, transfer
 from shared.utils.loras_mutipliers import extract_loras_side, parse_loras_multipliers, update_loras_slists
 from shared.utils.text_encoder_cache import TextEncoderCache
+from shared.utils.self_refiner import create_self_refiner_handler, normalize_self_refiner_plan
 from shared.utils.phase_progress import control_video_encoding, generation_progress
 from shared.utils.utils import guide_mask_to_float, guide_to_float
 from shared.utils.frame_scheduler import SLASH_BLOCK_RE, floor_frame_count, normalize_frame_count, normalize_overlap
@@ -893,6 +894,7 @@ class MiniMaxH3Pipeline:
                  frame_num=124, height=768, width=1344, shift=12.0, sampling_steps=30, sampling_steps2=3, seed=0,
                  callback=None, VAE_tile_size=None, audio_prompt_type="", video_prompt_type="", fps=24,
                  sample_solver="euler", attention_sparsity=1.0, custom_sigmas=None,
+                 self_refiner_setting=0, self_refiner_plan="", self_refiner_f_uncertainty=0.0, self_refiner_certain_percentage=0.999,
                  guide_phases=1, switch_threshold=H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, loras_slists=None, loras_selected=None, set_progress_status=None,
                  starting_sigma=None, preserve_input_mask_values=False, refinement_mode=False,
                  custom_settings=None, duration_seconds=None, verbose_level=0, dialogue_segment=False, image_mode=0,
@@ -1464,7 +1466,8 @@ class MiniMaxH3Pipeline:
         cache = self.transformer.cache
         audio_scale = float(shift) / 3.0
 
-        def run_denoising(stage_sigmas_video, stage_sigmas_audio, description, denoising_extra="", pass_no=-1, freeze_audio=False, stage_solver=None, use_cache=True, effective_sigmas_video=None):
+        def run_denoising(stage_sigmas_video, stage_sigmas_audio, description, denoising_extra="", pass_no=-1, freeze_audio=False, stage_solver=None, use_cache=True, effective_sigmas_video=None,
+                          refiner_plan=None):
             nonlocal video, audio
             stage_solver = stage_solver or sample_solver
             audio_on_video_schedule = stage_solver in ("res_multistep", "ralston_2s")
@@ -1502,6 +1505,60 @@ class MiniMaxH3Pipeline:
                 frame_sigmas = sigma.flatten().expand(1, value.shape[2]).clone()
                 frame_sigmas[:, control_anchor_indices] = 1.0 - VISUAL_COND_TIMESTEP
                 return frame_sigmas
+
+            # Self Refiner (Predict-and-Perturb, Euler only): extra predictions of a step from its re-noised prediction, uncertain regions only
+            video_refiner = audio_refiner = refiner_generator = None
+            if refiner_plan is not None:
+                video_refiner, audio_refiner = (create_self_refiner_handler(refiner_plan, self_refiner_f_uncertainty, self_refiner_setting, self_refiner_certain_percentage) for _ in range(2))
+                refiner_generator = torch.Generator(device=video.device).manual_seed(int(seed) + 2)
+
+            def refine_passes(step):  # pi-H3 DWD: the last step's forward also predicts the frames
+                return video_refiner.get_anneal_steps(step) if video_refiner is not None and not (dwd and step == model_steps - 1) else 0
+
+            def self_refine_step(step, video_denoised, audio_denoised, step_editable_mask):
+                sigma_video, sigma_video_next = stage_sigmas_video[step], stage_sigmas_video[step + 1]
+                sigma_audio, sigma_audio_next = stage_sigmas_audio[step], stage_sigmas_audio[step + 1]
+                audio_tail = audio[..., target_audio_condition_latents:]
+                refiners = [(video_refiner, sigma_video, sigma_video_next)] + ([(audio_refiner, sigma_audio, sigma_audio_next)] if audio_denoised is not None else [])
+                strength = video_refiner.get_strength(step)
+
+                def record(latents, denoised):
+                    for (refiner, sigma, sigma_next), x, d in zip(refiners, latents, denoised):
+                        ratio = sigma_next / sigma
+                        refiner.process_step(x, None, sigma, sigma_next, latents_next=x * ratio + d * (1.0 - ratio), pred_original_sample=d)
+
+                for refiner, _, _ in refiners:
+                    refiner.reset_buffer()
+                record([video, audio_tail], [video_denoised, audio_denoised])
+                for _ in range(1, refine_passes(step)):
+                    if all(refiner.certain_flag for refiner, _, _ in refiners):
+                        break
+                    self._check_abort()
+                    perturbed = [refiner.perturb_latents(refiner.buffer[-1][3], refiner.buffer[-1][1], sigma, generator=refiner_generator, device=video.device, strength=strength)
+                                 for refiner, sigma, _ in refiners]
+                    pass_video = perturbed[0]
+                    if payload["target_video_mask_active"]:
+                        _reinject_video_source(pass_video[:, :, :source_latents.shape[2]], source_latents, source_noise, step_editable_mask, sigma_video, source_buffer, 1.0 - VISUAL_COND_TIMESTEP)
+                    model_sigma = condition_control_video(pass_video, sigma_video)
+                    pass_audio = audio
+                    if audio_denoised is not None:
+                        pass_audio = audio.clone()
+                        pass_audio[..., target_audio_condition_latents:] = perturbed[1]
+                    pass_video_velocity, pass_audio_velocity = self.transformer(pass_video, pass_audio, model_sigma, sigma_audio.view(1), context, payload)
+                    pass_video_denoised = pass_video_velocity.mul_(sigma_video).add_(pass_video)
+                    if source_latents is not None and step_editable_mask is not None:
+                        _blend_video_source(pass_video_denoised, source_latents, step_editable_mask)
+                    pass_denoised = [pass_video_denoised]
+                    if audio_denoised is not None:
+                        pass_denoised.append(pass_audio_velocity[..., target_audio_condition_latents:].mul_(sigma_audio).add_(perturbed[1]))
+                    pass_video_velocity = pass_audio_velocity = pass_audio = None
+                    record([pass_video] + perturbed[1:], pass_denoised)
+                    perturbed = pass_denoised = None
+                video.copy_(video_refiner.buffer[-1][2])
+                if audio_denoised is not None:
+                    audio_tail.copy_(audio_refiner.buffer[-1][2])
+                for refiner, _, _ in refiners:
+                    refiner.reset_buffer()
 
             def denoise_pass(pass_description, pass_extra):
                 nonlocal video, audio, remake_keyframe_rows
@@ -1595,6 +1652,15 @@ class MiniMaxH3Pipeline:
                         if audio_tail.shape[-1]:
                             dmad_renoise_(audio_tail, audio_velocity[..., target_audio_condition_latents:].float().mul_(stage_sigmas_audio[step]).add_(audio_tail),
                                           stage_sigmas_audio[step + 1], renoise_generator, final=final)
+                    elif stage_solver == "euler" and refine_passes(step) > 1 and not target_video_condition_frames and effective_sigmas_video is None:
+                        video_denoised = video_velocity.mul_(sigma_video).add_(video)
+                        if source_latents is not None and step_editable_mask is not None:
+                            _blend_video_source(video_denoised, source_latents, step_editable_mask)
+                        audio_denoised = None
+                        if audio_tail.shape[-1] and bool(stage_sigmas_audio[step].any()):
+                            audio_denoised = audio_velocity[..., target_audio_condition_latents:].mul_(stage_sigmas_audio[step]).add_(audio_tail)
+                        video_velocity = audio_velocity = None
+                        self_refine_step(step, video_denoised, audio_denoised, step_editable_mask)
                     elif stage_solver == "euler":
                         video_ratio = sigma_video_next / sigma_video
                         if not target_video_condition_frames:
@@ -1717,8 +1783,9 @@ class MiniMaxH3Pipeline:
         phase_1_extra = "Phase 1/2 Low Resolution" if two_phase else ""
         if set_progress_status is not None:
             set_progress_status(phase_1_extra or "Denoising")
+        refiner_plans = normalize_self_refiner_plan(self_refiner_plan or "", max_plans=2)[0] if self_refiner_setting else []  # one plan per phase, ";" between them
         run_denoising(sigmas_video, sigmas_audio, "H3 phase 1 denoising" if two_phase else "H3 denoising", phase_1_extra, 1 if two_phase else -1,
-                      effective_sigmas_video=refinement_sigmas_video)
+                      effective_sigmas_video=refinement_sigmas_video, refiner_plan=refiner_plans[0] if refiner_plans and refiner_plans[0] else None)
 
         decoded_video = payload.pop("dwd_video")[0, :, :target_frames] if dwd else None
         if two_phase:
@@ -1989,7 +2056,7 @@ class MiniMaxH3Pipeline:
                 if set_progress_status is not None:
                     set_progress_status("Phase 2/2 High Resolution")
                 run_denoising(phase_2_sigmas_video, torch.zeros_like(phase_2_sigmas_video), "H3 phase 2 denoising", "Phase 2/2 High Resolution", 2,
-                              freeze_audio=True, stage_solver=H3_PHASE_2_SAMPLE_SOLVER, use_cache=False)
+                              freeze_audio=True, stage_solver=H3_PHASE_2_SAMPLE_SOLVER, use_cache=False, refiner_plan=refiner_plans[1] if len(refiner_plans) > 1 and refiner_plans[1] else None)
             phase_2_presentation = phase_2_visual_latents = phase_2_reference_presentation = phase_2_reference_latents = phase_2_refs = draft_latent = None
             if saved_phase_1_audio is not None:
                 audio = saved_phase_1_audio

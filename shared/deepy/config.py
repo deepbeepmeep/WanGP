@@ -359,7 +359,7 @@ def get_gguf_kernels_version() -> str:
         return ""
 
 
-GGUF_KERNELS_VERSION = "1.0.30"  # the GGUF kernels of this WanGP release (docs/INSTALLATION.md), never looked up online
+GGUF_KERNELS_VERSION = "1.0.31"  # the GGUF kernels of this WanGP release (docs/INSTALLATION.md), never looked up online
 GGUF_KERNELS_RELEASE_URL = f"https://github.com/deepbeepmeep/kernels/releases/tag/gguf-v{GGUF_KERNELS_VERSION}"
 
 

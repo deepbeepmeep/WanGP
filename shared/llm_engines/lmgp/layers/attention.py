@@ -294,10 +294,9 @@ def _q8_grouped_attention(q, k_cache, v_cache, k_scale, v_scale, block_tables, c
     query_rows = queries_per_sequence * groups
     block_m = 32 if query_rows > 16 else 16
     query_blocks = triton.cdiv(query_rows, block_m)
-    # Share K/V reads across more query rows without increasing split buffers.
-    blocks = context_lens.numel() * k_cache.shape[2] * triton.cdiv(query_rows, 16)
-    # Split the context to keep several thread blocks per SM even at batch one.
-    splits = min(128, triton.next_power_of_2(triton.cdiv(4 * torch.cuda.get_device_properties(q.device).multi_processor_count, blocks)))
+    # Split the context to keep several thread blocks per SM even at batch one: the decode's splits for every number of rows, so that
+    # verification rows are bit-identical to decoding (attention_mixed.decode_splits)
+    splits = attention_mixed.decode_splits(q.device, context_lens.numel(), k_cache.shape[2], query_rows)
     partial = torch.empty((*q.shape[:2], splits, q.shape[2]), device=q.device, dtype=torch.float32)
     maximum = torch.empty((*q.shape[:2], splits), device=q.device, dtype=torch.float32)
     denominator = torch.empty_like(maximum)

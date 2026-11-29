@@ -150,11 +150,6 @@ def load_prompt_enhancer_runtime(process_files_def, enhancer_enabled: int, qwen_
         from .qwen35_text import load_qwen35_text_prompt_enhancer, qwen35_mtp_fit
         from .qwen35_vl import (
             enhancer_quantization_GGUF,
-            enhancer_quantization_GGUF_Q3,
-            enhancer_quantization_GGUF_Q2,
-            enhancer_quantization_GGUF_PTQ1,
-            enhancer_quantization_GGUF_PTQ1_25,
-            enhancer_quantization_GGUF_Q8,
             enhancer_quantization_QUANTO_INT8,
             alias_qwen35_text_embedding_for_mmgp,
             get_qwen35_assets_dir_name,
@@ -170,7 +165,7 @@ def load_prompt_enhancer_runtime(process_files_def, enhancer_enabled: int, qwen_
         qwen35_variant = get_qwen35_prompt_enhancer_variant(enhancer_enabled)
         spec = get_qwen35_variant_spec(qwen35_variant)
         quantization = get_qwen35_quantization(qwen_backend or enhancer_quantization_QUANTO_INT8, variant=qwen35_variant)
-        backend = enhancer_quantization_GGUF if quantization in (enhancer_quantization_GGUF_Q3, enhancer_quantization_GGUF_Q2, enhancer_quantization_GGUF_PTQ1, enhancer_quantization_GGUF_PTQ1_25, enhancer_quantization_GGUF_Q8) else quantization
+        backend = enhancer_quantization_GGUF if quantization.startswith("gguf") else quantization
         assets_dir_name = get_qwen35_assets_dir_name(qwen35_variant)
         assets_dir = locate_qwen35_folder(assets_dir_name) or fl.get_download_location(assets_dir_name)
         if backend == enhancer_quantization_GGUF:

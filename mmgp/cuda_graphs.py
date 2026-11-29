@@ -202,6 +202,21 @@ def is_enabled(module):
     return graphs is not None and _gated() is None and graphs.disabled is None and graphs.ready()
 
 
+def free_buffer(owner, shape, dtype, device):
+    """Inside scope(): the free static buffer of owner's model that a block call would give a contiguous tensor of this shape and dtype (its
+    first argument of that signature), for an eager stage to write its output into, held by the caller from then on. pooled() moves a
+    stage's large output into that buffer by a copy, both alive for a moment (a hidden state: twice its size); writing it there directly
+    keeps one. None when the model's blocks are not graphed or no such buffer exists yet (before the first capture): the stage then makes
+    its own output (pooled())."""
+    from . import allocator
+    graphs = _graphs(owner) if _depth and not _recording and allocator.active == "vmm" else None
+    if graphs is None or _gated() is not None or graphs.disabled is not None or not graphs.ready():
+        return None
+    if graphs.suspended:
+        graphs._resume()
+    return graphs.free_buffer(shape, dtype, device)
+
+
 def run(module, *args, owner=None, method="forward", enabled=True, **kwargs):
     """Execute an extra stage using its owner's existing graph cache and lifetime.
 
@@ -1291,6 +1306,24 @@ class BlockGraphs:
         leaf.set_(static.untyped_storage(), static.storage_offset(), static.shape, static.stride())
         self.borrowed.add(key)
 
+    def free_buffer(self, shape, dtype, device):
+        # free_buffer(): the first static buffer of this contiguous signature that no caller holds
+        from . import allocator
+        shape = tuple(shape)
+        stride, step = [], 1
+        for size in reversed(shape):
+            stride.append(step)
+            step *= size
+        device = torch.device(device)
+        device = torch.device(device.type, torch.cuda.current_device() if device.index is None else device.index)
+        for key in self.static_by_base.get(((shape, tuple(reversed(stride)), dtype, device), 0), ()):
+            if key not in self.borrowed or _unshared(self.static[key]):
+                if key in self.borrowed:
+                    allocator.prepare_reuse(self.static[key])
+                self.borrowed.add(key)
+                return self.static[key]
+        return None
+
     def _free_static(self, leaf):
         # the static buffer that a block call would give this tensor (first of its signature), when no caller holds it
         for key in self.static_by_base.get((_signature((leaf,))[0], 0), ()):
@@ -1307,7 +1340,7 @@ class BlockGraphs:
         live = allocator.pool_live(self.pool)
         with allocator.graph_warmup(self.pool), _BlasUse():
             out = fn(*args, **kwargs)
-        holders = {}
+        holders, kept = {}, 0
         for leaf in _flatten(out)[0]:
             if isinstance(leaf, torch.Tensor) and leaf.is_cuda and allocator.in_pool(leaf, self.pool):
                 holders.setdefault(_storage(leaf), {})[id(leaf)] = leaf
@@ -1324,12 +1357,17 @@ class BlockGraphs:
             if torch._C._storage_Use_Count(storage._cdata) != len(tensors) + 1:
                 raise RuntimeError(f"A pooled stage of '{self.name}' returned a tensor whose graph-pool storage is also held elsewhere (a view kept by the "
                                    f"stage, a cache): the next graph replay would overwrite it.")
+            if not self.entries and len(tensors) == 1 and _adoptable(leaf, self) and leaf.numel() * leaf.element_size() >= MOVE_BYTES:
+                # before any capture no replay can overwrite it: a large output (a hidden state) stays in the pool, where the first block call
+                # that takes it adopts it as its static buffer (no copy beside it)
+                kept += 1
+                continue
             copy = torch.UntypedStorage(storage.nbytes(), device=leaf.device)
             copy.copy_(storage)
             for tensor in tensors:
                 tensor.set_(copy, tensor.storage_offset(), tensor.shape, tensor.stride())
             del storage
-        left = allocator.pool_live(self.pool) - live
+        left = allocator.pool_live(self.pool) - live - kept
         if left:
             raise RuntimeError(f"A pooled stage of '{self.name}' kept {left} allocation(s) in the graph pool beyond its outputs (a cache filled or a tensor "
                                f"stored elsewhere), which the next graph replay would overwrite: fill such caches outside the stage.")

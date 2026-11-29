@@ -195,3 +195,63 @@ def attention(qkv_list, block_map, *, mode="sparge", block_size=(128, 64), recyc
         query = staged_quantize_q(q, settings)
         out = q if recycle_q else torch.empty_like(q)
         return staged_attention(out, [query, keys, values], settings, block_map).transpose(1, 2)
+
+
+# Block-list attention: callers that know each query tile's key tiles (a block-sparse window over a token layout padded to whole tiles)
+# give the lists themselves. Bundled Triton kernel; INT8 Q / K (a scale per row and head, K centred) or BF16.
+LIST_TILES = (128, 64)  # query rows, key rows of a tile
+
+
+@lru_cache(None)
+def list_attention_available(device, quantized):
+    """Whether list_attention runs on this device: Triton, and BF16 dots for the unquantized variant."""
+    if not kernels.triton_available(device):
+        return False
+    from shared.kernels.dispatch import triton_dtype_supported
+    return quantized or triton_dtype_supported(device, torch.bfloat16)
+
+
+def list_keys(k, v, quantized, mean=None, keys=None, dst=None, first=0, counter=None, step=0):
+    """k / v [Nk, Hkv, D] BF16 -> the keys and values list_attend reads: INT8 K centred on mean [Hkv, D] FP32 (by default its own mean;
+    the softmax is unchanged when every key of a query moves by one vector: a ring of keys quantized by parts uses one mean) with a scale
+    per key and head, and FP16 V; or k / v as they are. The rows list_attend reads number a multiple of 64. keys: the (k, scales, v)
+    whose rows dst[base + r] (base = first (+ counter[0] * step): a CUDA graph loop's turn) receive these, returned."""
+    from shared.kernels import row_loop_triton
+    from shared.kernels.sparge_sparse_int8_attn import quantize_rows
+    if keys is None:
+        if not quantized:
+            return k, None, v
+        k8, scales = quantize_rows(k, 1.0, k.mean(0, dtype=torch.float32) if mean is None else mean)
+        return k8, scales, v.to(torch.float16)
+    k_rows, scales, v_rows = keys
+    if quantized:
+        quantize_rows(k, 1.0, mean, k_rows, scales, dst, first, counter, step)
+    else:
+        row_loop_triton.scatter_rows_(k_rows, dst, k, counter=counter, first=first, step=step)
+    row_loop_triton.scatter_rows_(v_rows, dst, v, counter=counter, first=first, step=step)
+    return keys
+
+
+def list_queries(q, quantized, tiles=None, dst=None, first=0, counter=None, step=0):
+    """q [Nq, Hq, D] BF16 (Nq a multiple of 128) -> (q, scales): INT8 with a scale per query and head, the softmax scale folded in; or
+    q as it is. With tiles (query rows of the call, a multiple of 128), row r goes to row dst[base + r] of a new (tiles, Hq, D) (base = first
+    (+ counter[0] * step)); the other rows hold anything (list_attend's compact output never stores them)."""
+    from shared.kernels import row_loop_triton
+    from shared.kernels.sparge_sparse_int8_attn import quantize_rows
+    if tiles is None:
+        return quantize_rows(q, q.size(-1) ** -0.5 * 1.44269504) if quantized else (q, None)
+    heads, dim = q.shape[1:]
+    if quantized:
+        out = torch.empty((tiles, heads, dim), dtype=torch.int8, device=q.device)
+        scales = torch.empty((heads, tiles), dtype=torch.float32, device=q.device)
+        return quantize_rows(q, dim ** -0.5 * 1.44269504, None, out, scales, dst, first, counter, step)
+    out = torch.empty((tiles, heads, dim), dtype=q.dtype, device=q.device)
+    return row_loop_triton.scatter_rows_(out, dst, q, counter=counter, first=first, step=step), None
+
+
+def list_attend(out, queries, keys, lists, counts, lens, starts=None, gate=None, first=0, counter=None, step=0):
+    """out = each query tile's attention over its key tiles (sparge_sparse_int8_attn.list_attention: the layout's tiles first + t, the
+    compact gated output with starts / gate)."""
+    from shared.kernels.sparge_sparse_int8_attn import list_attention
+    (q, q_scale), (k, k_scale, v) = queries, keys
+    return list_attention(out, q, k, v, lists, counts, lens, q_scale, k_scale, starts, gate, first, counter, step)

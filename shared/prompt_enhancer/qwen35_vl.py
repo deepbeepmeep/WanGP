@@ -102,7 +102,7 @@ def get_qwen35_prompt_enhancer_variant(model_no) -> str:
 
 def get_qwen35_quantization(backend: str, variant: str | None = None) -> str:
     spec = get_qwen35_variant_spec(variant)
-    if backend in (enhancer_quantization_GGUF_Q2, enhancer_quantization_GGUF_Q3, enhancer_quantization_GGUF_PTQ1, enhancer_quantization_GGUF_PTQ1_25, enhancer_quantization_GGUF_Q8):
+    if backend in QWEN_CHECKPOINTS and backend.startswith("gguf_"):
         if QWEN_CHECKPOINTS[backend][0] not in spec:
             raise ValueError(f"{spec['display_name']} does not provide a GGUF {backend.removeprefix('gguf_').upper()} checkpoint.")
         return backend

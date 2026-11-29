@@ -68,7 +68,7 @@ class DropdownDeps:
 
 def compact_name(family_name, model_name):
     suffix = model_name[len(family_name):]
-    if model_name.startswith(family_name) and not suffix[:1].isalpha():  # a whole word: "Animate" leaves "AnimateAnyMesh" whole
+    if model_name.startswith(family_name) and not suffix[:1].isalpha() and suffix[:1] != "-":  # a whole word: "Animate" leaves "AnimateAnyMesh" whole, "MAGI" "MAGI-2 Preview"
         version = family_name.rsplit(" ", 1)[-1]
         if suffix.startswith(".") and version.isdigit():
             return version + suffix

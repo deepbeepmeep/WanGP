@@ -44,6 +44,11 @@ def parked():
     return [manager for manager in list(_parked) if manager.parked]
 
 
+def _rank(manager):
+    """Order in which the offload objects give VRAM: their residency class (offload.all(residencyClass)) first, then the least recently used."""
+    return (getattr(manager, "residency_class", 0), manager.last_used())
+
+
 def reclaimable(exclude=None):
     """VRAM the parked offload objects (but exclude) would give back: what the automatic preloads may count as theirs."""
     return sum(manager.parked_bytes() for manager in parked() if manager is not exclude)
@@ -62,14 +67,14 @@ def _reclaim(size, device):
     room = allocator.room(device)
     size = size + HEADROOM - room if room < size + HEADROOM else size
     freed = 0
-    for manager in sorted(parked(), key=lambda manager: manager.last_used()):
+    for manager in sorted(parked(), key=_rank):
         freed += manager.reclaim_parked(size - freed)
         if freed >= size:
             break
     else:
-        # then the running objects: by priority, the least recently used object first in each (an idle one before the one allocating)
+        # then the running objects: by residency class, then priority, the least recently used object first in each (an idle one before the one allocating)
         running = [(priority, client, _manager(client)) for client, priority in list(_clients.items())]
-        for _, client, manager in sorted(running, key=lambda item: (item[0], 0 if item[2] is None else item[2].last_used())):
+        for _, client, manager in sorted(running, key=lambda item: (0, item[0], 0) if item[2] is None else (getattr(item[2], "residency_class", 0), item[0], item[2].last_used())):
             if manager is not None and manager.parked:
                 continue
             freed += client.on_pressure(max(0, size - freed))
@@ -92,17 +97,19 @@ def make_room(size, device):
     return allocator.room(device) > room
 
 
-def make_room_parked(size, device):
+def make_room_parked(size, device, below=None):
     """From any thread: room for size bytes that another program is about to take (a hardware video encoder's session), freed from the
-    parked models only (the models running keep theirs). Returns whether any VRAM was freed. Nothing without the VMM allocator."""
+    parked models only (the models running keep theirs); below: only from the objects of a lower residency class (a shared-memory GPU's
+    models filling the VRAM, offload._fill_vram). Returns whether any VRAM was freed. Nothing without the VMM allocator."""
     if allocator.active != "vmm":
         return False
     room = allocator.room(device)
     need = size + HEADROOM - room
-    if need <= 0 or not parked():
+    candidates = [manager for manager in parked() if below is None or getattr(manager, "residency_class", 0) < below]
+    if need <= 0 or not candidates:
         return False
     freed = 0
-    for manager in sorted(parked(), key=lambda manager: manager.last_used()):
+    for manager in sorted(candidates, key=_rank):
         freed += manager.reclaim_parked(need - freed)
         if freed >= need:
             break

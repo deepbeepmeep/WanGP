@@ -6,7 +6,7 @@ _restart_launch = supervise() if __name__ == "__main__" else False
 for _stream in (sys.stdout, sys.stderr): _stream.reconfigure(encoding="utf-8", errors="replace")
 from tqdm import tqdm
 
-WanGP_version = "20.21"
+WanGP_version = "20.30"
 _welcome_message = f" WanGP v{WanGP_version} - Copyright (c) 2024-2026 DeepBeepMeep "
 tqdm.write(f"\033[1m\033[93m{_welcome_message:*^100}\033[0m")
 
@@ -27,8 +27,9 @@ if p not in sys.path:
     sys.path.insert(0, p)
 from shared import startup_imports; startup_imports.install()  # before any library: parts of them WanGP does not use at startup load on first use
 import logging; logging.basicConfig()  # libraries log warnings and above to the console: one configuring INFO logging of its own (mcp's server) then leaves it as it is
-from shared.native_runtime import preload_preferred_libstdcxx
+from shared.native_runtime import preload_preferred_libstdcxx, preload_sm121_cublas
 preload_preferred_libstdcxx()
+preload_sm121_cublas()  # before torch: on RTX Spark, PyTorch then uses the newer cuBLAS of the RTX_50 profile
 from shared.default_device import set_default_cuda_device_from_arg; set_default_cuda_device_from_arg("gpu")
 from shared.utils.power_throttling import apply_startup_power_throttling; apply_startup_power_throttling(sys.argv, "wgp_config.json")  # before the imports below, which a background console would run throttled
 # # os.environ.pop("TORCH_LOGS", None)  # make sure no env var is suppressing/overriding
@@ -66,6 +67,8 @@ import warnings
 warnings.filterwarnings('ignore', message='Failed to find.*', module='triton')
 warnings.filterwarnings("ignore", message=r"Failed to launch Triton kernels, likely due to missing CUDA toolkit; falling back to a slower .* implementation\.\.\.", category=UserWarning, module=r"whisper\.timing")
 from mmgp import offload, safetensors2, profile_type , quant_router, cuda_graphs, transfer, memory_pressure
+from optimum.quanto import QModuleMixin
+from mmgp import runtime as mmgp_runtime
 try:
     import triton
 except ImportError:
@@ -190,6 +193,7 @@ from shared import settings_metadata
 from postprocessing import audio_processors as audio_processor_api
 from postprocessing import temporal_upsamplers as temporal_upsampler_api
 from postprocessing import spatial_upsamplers as upsampler_api
+from postprocessing import validation as processor_validation
 from postprocessing import chunking
 from postprocessing import parameter_ui
 from shared.utils import mesh_postprocessing
@@ -322,8 +326,9 @@ def keep_loras_loaded():
 
 def keeps_models_loaded(model_def):
     """The models of a generation may stay in VRAM (parked) after each sample and for the next queued task of the same model: those whose
-    generation never swaps modules (no_model_swap), or any model with the experimental Keep Models in VRAM config."""
-    return model_def.get("no_model_swap", False) or server_config.get("keep_models_loaded", False)
+    generation never swaps modules (no_model_swap), or any model with the experimental Keep Models in VRAM config, or on a shared-memory
+    PC (its VRAM and RAM are one memory: parked models move to reserved RAM when another one needs the VRAM, and come back at unpark)."""
+    return model_def.get("no_model_swap", False) or server_config.get("keep_models_loaded", False) or mmgp_runtime.shared_memory()
 
 def park_models(model_def):
     """After a sample: park the models instead of unloading them (other models and processors take their VRAM back as they need it), when
@@ -625,6 +630,7 @@ def process_prompt_and_add_tasks(state, current_gallery_tab, model_choice):
             )
         else:
             validation_error = "You must choose at least one Audio Post Processing Method"
+        validation_error = validation_error or processor_validation.validate_request(inputs)
         if validation_error:
             gr.Info(validation_error)
             return ret()
@@ -682,6 +688,7 @@ def process_prompt_and_add_tasks(state, current_gallery_tab, model_choice):
                 from postprocessing.film_grain import is_film_grain_enabled
                 if len(temporal_upsampling) == 0 and len(spatial_upsampling) == 0 and not is_film_grain_enabled(inputs.get("film_grain_intensity", 0)):
                     validation_error = "You must choose at least one Post Processing Method"
+            validation_error = validation_error or processor_validation.validate_request(inputs)
             if validation_error:
                 gr.Info(validation_error)
                 return ret()
@@ -718,6 +725,7 @@ def process_prompt_and_add_tasks(state, current_gallery_tab, model_choice):
                 )
             else:
                 validation_error = "You must choose at least one Remux Method"
+            validation_error = validation_error or processor_validation.validate_request(inputs)
             if validation_error:
                 gr.Info(validation_error)
                 return ret()
@@ -1826,6 +1834,17 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
             return err(str(error))
         if sigma_schedules[0] is not None and not model_def.get("custom_sigmas_continuous", False):
             inputs["num_inference_steps"] = len(sigma_schedules[0])
+    processor_requests = (inputs,)
+    image_count = len(image_start or image_end or [])
+    if "W" not in multi_prompts_gen_type and image_count > 1:
+        processor_requests = (
+            dict(inputs, image_start=image_start[i] if image_start else None, image_end=image_end[i] if image_end else None)
+            for i in range(image_count)
+        )
+    for request in processor_requests:
+        validation_error = processor_validation.validate_request(request, model_def=model_def, fit_canvas=server_config.get("fit_canvas", 0))
+        if validation_error:
+            return err(validation_error)
     inputs.pop("frame_scheduler", None)
     if not silent:
         _, warning = resolution_utils.resolution_advice(model_def, inputs["resolution"], guidance_phases, video_prompt_type)
@@ -2815,7 +2834,7 @@ def update_generation_status(html_content):
     if(html_content):
         return gr.update(value=html_content)
 
-family_handlers = ["models.wan.wan_handler", "models.wan.ovi_handler", "models.wan.df_handler", "models.hyvideo.hunyuan_handler", "models.ltx_video.ltxv_handler", "models.ltx2.ltx2_handler", "models.ltx2.ltx_audio_tts_handler", "models.longcat.longcat_handler", "models.minimax_h3.minimax_h3_handler", "models.flux.flux_handler", "models.qwen.qwen_handler", "models.ming_image.ming_handler", "models.kandinsky5.kandinsky_handler", "models.kandinsky6.kandinsky6_handler",  "models.z_image.z_image_handler", "models.hidream.hidream_handler", "models.ideogram4.ideogram4_handler", "models.krea2.krea2_handler", "models.magi_human.magi_human_handler", "models.sensenova_u1.sensenova_u1_handler", "models.hunyuan3d.hunyuan3d_handler", "models.trellis2.trellis2_handler", "models.triposg.triposg_handler", "models.animate_any_mesh.animate_any_mesh_handler", "models.triposplat.triposplat_handler", "models.worldmirror.worldmirror_handler", "models.recon3d.recon3d_handler",  "models.TTS.ace_step_handler", "models.TTS.chatterbox_handler", "models.TTS.qwen3_handler", "models.TTS.heartmula_handler", "models.TTS.kugelaudio_handler", "models.TTS.index_tts2_handler", "models.TTS.stable_audio3_handler", "models.TTS.omnivoice_handler", "models.TTS.minimax_music3.minimax_music3_handler", "models.TTS.auk.auk_handler", "models.TTS.yue2.yue2_handler"]
+family_handlers = ["models.wan.wan_handler", "models.wan.ovi_handler", "models.wan.df_handler", "models.hyvideo.hunyuan_handler", "models.ltx_video.ltxv_handler", "models.ltx2.ltx2_handler", "models.ltx2.ltx_audio_tts_handler", "models.longcat.longcat_handler", "models.minimax_h3.minimax_h3_handler", "models.flux.flux_handler", "models.qwen.qwen_handler", "models.ming_image.ming_handler", "models.kandinsky5.kandinsky_handler", "models.kandinsky6.kandinsky6_handler",  "models.z_image.z_image_handler", "models.hidream.hidream_handler", "models.ideogram4.ideogram4_handler", "models.krea2.krea2_handler", "models.magi_human.magi_human_handler", "models.magi2.magi2_handler", "models.sensenova_u1.sensenova_u1_handler", "models.hunyuan3d.hunyuan3d_handler", "models.trellis2.trellis2_handler", "models.triposg.triposg_handler", "models.animate_any_mesh.animate_any_mesh_handler", "models.triposplat.triposplat_handler", "models.worldmirror.worldmirror_handler", "models.recon3d.recon3d_handler",  "models.TTS.ace_step_handler", "models.TTS.chatterbox_handler", "models.TTS.qwen3_handler", "models.TTS.heartmula_handler", "models.TTS.kugelaudio_handler", "models.TTS.index_tts2_handler", "models.TTS.stable_audio3_handler", "models.TTS.omnivoice_handler", "models.TTS.minimax_music3.minimax_music3_handler", "models.TTS.auk.auk_handler", "models.TTS.yue2.yue2_handler"]
 family_handlers.append("models.prism.prism_handler")
 family_handlers.append("models.flux3.flux3_handler")
 family_handlers.append("models.moss_image.moss_image_handler")
@@ -2825,6 +2844,7 @@ family_handlers.append("models.TTS.zonos3.zonos3_handler")
 family_handlers.append("models.TTS.moss_tts.moss_tts_handler")
 family_handlers.append("models.hy_nomas.hy_nomas_handler")
 family_handlers.append("models.evoke.evoke_handler")
+family_handlers.append("models.abot_world.iris_handler")
 family_handlers.append("models.hi3d.hi3d_handler")
 family_handlers.append("models.supratex.supratex_handler")
 family_handlers.append("models.TTS.nemotron_transcribe.nemotron_transcribe_handler")
@@ -3805,7 +3825,8 @@ cuda_graphs.register_key(lambda: (offload.shared_state.get("_attention"), attent
 CUDA_GRAPH_ATTENTION_MODES = {"sdpa", "flash", "sage", "sage2", "radial", "sol", "sol3"}
 CUDA_GRAPH_WEIGHT_TYPES = {"WeightQBytesTensor", "ScaledFP8WeightTensor", "Int8ConvRotWeightTensor", "GGUFWeightTensor", "GGUFSourceTensor", "BNBNF4WeightTensor", "AsymW4A8Int8WeightTensor",
                            "NunchakuSVDQWeightTensor", "NunchakuAWQWeightTensor", "NVFP4WeightTensor", "BlockScaledWeight",
-                           "QEmbedding"}  # Quanto embedding: a lookup in its WeightQBytesTensor (graph replay equal to eager, 2026-10-20)
+                           # quantized layers that are not weight wrappers (device-side lookups / transforms, no host sync)
+                           "GGUFFirstRowsLinear", "Int8TensorwiseEmbedding", "PrismHadamard"}
 cuda_graphs.register_gate(lambda: None if offload.shared_state.get("_attention") in CUDA_GRAPH_ATTENTION_MODES else
                           f"the attention mode '{offload.shared_state.get('_attention')}' is not supported by them (supported: {', '.join(sorted(CUDA_GRAPH_ATTENTION_MODES))})")
 
@@ -3815,7 +3836,8 @@ def check_cuda_graph_weights(offloadobj, model_def):
     for model_id, graphs in offloadobj.cuda_graphs.items():
         model = offloadobj.models[model_id]
         kinds = {type(t).__name__ for t in list(model.parameters()) + list(model.buffers()) if type(t) not in (torch.Tensor, torch.nn.Parameter)}
-        kinds |= {type(module).__name__ for module in model.modules() if type(module).__module__.startswith(("shared.qtypes", "optimum.quanto"))}
+        # quantized layer wrappers (QLinearInt8ConvRot, QLinearGGUF, Quanto's QEmbedding...) run their weights' kernels: judged by those weight types
+        kinds |= {type(module).__name__ for module in model.modules() if type(module).__module__.startswith(("shared.qtypes", "optimum.quanto")) and not isinstance(module, QModuleMixin)}
         validated = model_def.get("cuda_graph_weight_types", {}).get(model_id, ())
         unknown = sorted(kinds.difference(CUDA_GRAPH_WEIGHT_TYPES, validated))
         if unknown:
@@ -4497,7 +4519,8 @@ def ensure_prompt_enhancer_loaded(override_profile=-1, progress=None, send_cmd=N
                             cpu_compute = server_config.get("llm_cpu_compute", "auto")
                             kwargs.update(cudaGraphs=["llm_model"] if llm_model._lm_engine_mmgp_graphs else False, autoPreload=True, smartPinning=0,
                                           cpuCompute=["llm_model"] if cpu_compute != "off" else False, cpuComputeForce=cpu_compute == "on")
-                        enhancer_offloadobj = offload.profile(pipe, profile_no=mmgp_profile, loading_callback=loading_callback, **kwargs)
+                        # residencyClass: under VRAM pressure Deepy / the prompt enhancer gives way after postprocessors (0), before the generation model (2)
+                        enhancer_offloadobj = offload.profile(pipe, profile_no=mmgp_profile, loading_callback=loading_callback, residencyClass=1, **kwargs)
                 except (DownloadCancelled, offload.LoadingCancelled, InterruptedError):
                     reset_prompt_enhancer()
                     reset_prompt_enhancer_if_requested()
@@ -4695,7 +4718,8 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         # kwargs["pinnedMemory"] = "text_encoder"
         if "prefetch_window" in server_config: kwargs["prefetchWindow"] = server_config["prefetch_window"]
         if server_config.get("smart_memory_pinning", True): kwargs["smartPinning"] = 0 # the models processed block by block that the profile does not pin cross a staging ring
-        offloadobj = offload.profile(pipe, profile_no= mmgp_profile, compile = compile_modules, quantizeTransformer = False, loras = loras_transformer, vram_safety_coefficient = vram_safety_coefficient , convertWeightsFloatTo = transformer_dtype, loading_callback=loading_callback, **kwargs)
+        # residencyClass 2: under VRAM pressure the generation model gives way last (Deepy / prompt enhancer 1, postprocessors 0)
+        offloadobj = offload.profile(pipe, profile_no= mmgp_profile, compile = compile_modules, quantizeTransformer = False, loras = loras_transformer, vram_safety_coefficient = vram_safety_coefficient , convertWeightsFloatTo = transformer_dtype, loading_callback=loading_callback, residencyClass=2, **kwargs)
         if kwargs.get("cudaGraphs"):
             check_cuda_graph_weights(offloadobj, model_def)
     offloadobj.tiny_vae = preview_decoder
@@ -6037,13 +6061,6 @@ def select_media(state, current_gallery_tab, input_file_list, file_selected, str
     # a late tab the selected media does not offer (a splat after a mesh, an image after a video) gives way to the media information
     tab_updates = [gr.Tabs(selected="video_info"), "video_info"] if not late_tabs.get(video_info_tab, True) else [gr.update(), video_info_tab]
     return choice if source == VIDEO.id else gr.update(), html_content, *action_rows, *deleted_rows, gr.update(visible=visible and is_audio), gr.update(visible=visible and (is_video or is_image or is_mesh)) , gr.update(visible=visible and is_video), post_temporal_update,post_temporal_method_update, post_temporal_multiplier_update, post_spatial_update, post_spatial_method_update, post_spatial_ratio_update, *late_parameter_updates, *tab_updates
-
-def select_page_media(state, current_gallery_tab, input_file_list, file_selected, strip_selected, source, current_spatial_upsampling, current_spatial_parameters, current_temporal_parameters, spatial_help_target_id, current_temporal_upsampling, video_info_tab, event_data: gr.EventData):
-    """A gallery event of this page. With a shared gallery its gesture reaches the shared selection by another message, which may arrive
-    later: the gallery refresh that applies it describes the media instead (select_shared_media)."""
-    if service_for(state) is not None:
-        return gr.skip()
-    return select_media(state, current_gallery_tab, input_file_list, file_selected, strip_selected, source, current_spatial_upsampling, current_spatial_parameters, current_temporal_parameters, spatial_help_target_id, current_temporal_upsampling, video_info_tab, event_data)
 
 def select_shared_media(selection, state, current_gallery_tab, input_file_list, file_selected, current_spatial_upsampling, current_spatial_parameters, current_temporal_parameters, spatial_help_target_id, current_temporal_upsampling, video_info_tab):
     """`selection`: the media the shared gallery shows, set by its refresh once a selection is applied."""
@@ -10116,6 +10133,7 @@ def validate_task(task, state, skip_validate_settings=False):
                 validation_error = "You must choose at least one Audio Post Processing Method"
         else:
             validation_error = f"Unknown edit mode: {mode}"
+        validation_error = validation_error or processor_validation.validate_request(inputs)
         if validation_error:
             return None, validation_error
         return inputs, ""
@@ -11113,6 +11131,7 @@ def apply_post_processing(state, input_file_list, choice, PP_temporal_upsampling
         from postprocessing.film_grain import is_film_grain_enabled
         if len(PP_temporal_upsampling or "") == 0 and len(PP_spatial_upsampling or "") == 0 and not is_film_grain_enabled(PP_film_grain_intensity):
             validation_error = "You must choose at least one Post Processing Method"
+    validation_error = validation_error or processor_validation.validate_request(overrides, mode="edit_postprocessing", source=media_file)
     if validation_error:
         gr.Info(validation_error)
         return gr.update(), gr.update(), gr.update()
@@ -11153,6 +11172,7 @@ def remux_audio(state, input_file_list, choice, PP_postprocess_audio, PP_postpro
         validation_error = audio_processor_api.validate_method(postprocess_audio, audio_processor_api.AUDIO_PROCESSOR_TYPE_VOICE_REPLACEMENT, voice_sample=PP_replace_voice_sample, voice_sample2=PP_replace_voice_sample2)
     else:
         validation_error = "You must choose at least one Remux Method"
+    validation_error = validation_error or processor_validation.validate_request(overrides, mode="edit_remux", source=video_source)
     if validation_error:
         gr.Info(validation_error)
         return gr.update(), gr.update(), gr.update()
@@ -11171,6 +11191,12 @@ def postprocess_audio_file(state, audio_files_paths, choice, PP_late_audio_postp
     choice = int(choice)
     audio_path = file_list[choice]
     postprocess_audio = audio_processor_api.normalize_method(PP_late_audio_postprocess or "")
+    overrides = {
+        "postprocess_audio": postprocess_audio,
+        "replace_voice_sample": PP_late_audio_replace_voice_sample,
+        "replace_voice_sample2": PP_late_audio_replace_voice_sample2,
+        "repeat_generation": 1,
+    }
     validation_error = ""
     if not media_source_exists(audio_path):
         validation_error = "Selected audio file is missing"
@@ -11180,16 +11206,12 @@ def postprocess_audio_file(state, audio_files_paths, choice, PP_late_audio_postp
         validation_error = audio_processor_api.validate_method(postprocess_audio, audio_processor_api.AUDIO_PROCESSOR_TYPE_AUDIO_EDIT, voice_sample=PP_late_audio_replace_voice_sample, voice_sample2=PP_late_audio_replace_voice_sample2)
     else:
         validation_error = "You must choose at least one Audio Post Processing Method"
+    validation_error = validation_error or processor_validation.validate_request(overrides, mode="edit_audio", source=audio_path)
     if validation_error:
         gr.Info(validation_error)
         return gr.update(), gr.update(), gr.update()
     gen["edit_audio_source"] = audio_path
-    gen["edit_overrides"] = {
-        "postprocess_audio": postprocess_audio,
-        "replace_voice_sample": PP_late_audio_replace_voice_sample,
-        "replace_voice_sample2": PP_late_audio_replace_voice_sample2,
-        "repeat_generation": 1,
-    }
+    gen["edit_overrides"] = overrides
     in_progress = gen.get("in_progress", False)
     return "edit_audio", get_unique_id() if not in_progress else gr.update(), get_unique_id() if in_progress else gr.update()
 
@@ -14080,21 +14102,22 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                                         refiner_range = RangeSlider(minimum=1, maximum=100, value=(1, 10), step=1, label="Step Range", info="Start - End", scale=3)
                                     else:
                                         refiner_range = gr.Textbox(value="1-10", label="Step Range", info="Start-End", scale=3)
-                                    refiner_mult = gr.Slider(label="Iterations", value=3, minimum=1, maximum=5, step=1, scale=2)
+                                    refiner_mult = gr.Slider(label="Iterations", value=3, minimum=1, maximum=5, step=1, scale=2, show_reset_button=False)
+                                    refiner_strength = gr.Slider(label="Strength", value=1.0, minimum=0.05, maximum=1.0, step=0.05, scale=2, show_reset_button=False)
                                     refiner_add_btn = gr.Button("➕ Add", variant="primary", scale=0, min_width=100)
-                                
+
                                 if not update_form:
-                                    refiner_add_btn.click(fn=add_refiner_rule, inputs=[self_refiner_plan, refiner_range, refiner_mult], outputs=[self_refiner_plan])
+                                    refiner_add_btn.click(fn=add_refiner_rule, inputs=[self_refiner_plan, refiner_range, refiner_mult, refiner_strength], outputs=[self_refiner_plan])
                                     self_refiner_setting.input(fn=lambda s: gr.update(visible=s > 0), inputs=[self_refiner_setting], outputs=[self_refiner_rules_ui])
 
                                     @gr.render(inputs=self_refiner_plan)
                                     def render_refiner_rules(rules):
                                         if not rules:
-                                            gr.Markdown("<I style='padding: 8px;'>No rules defined. Using defaults: Steps 2-5 (3x), Steps 6-13 (1x).</I>")
+                                            gr.Markdown("<I style='padding: 8px;'>No rules: automatic. Each generation picks its steps from its noise schedule (3 predictions on steps starting at noise 0.97-0.995, 2 at 0.92-0.97) and records the plan with its output.</I>")
                                             return
                                         for i, rule in enumerate(rules):
                                             with gr.Row(elem_classes="rule-row"):
-                                                text_display = f"Steps **{rule['start']} - {rule['end']}** : **{rule['steps']}x** iterations"
+                                                text_display = f"Steps **{rule['start']} - {rule['end']}** : **{rule['steps']}x** iterations" + (f", strength **{rule['strength']:g}**" if rule.get("strength", 1.0) < 1.0 else "")
                                                 gr.Markdown(text_display, elem_classes="rule-card")
                                                 gr.Button("✖", variant="stop", scale=0, elem_classes="delete-btn").click(
                                                     fn=remove_refiner_rule, 
@@ -14520,11 +14543,22 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             force_control_video_trim.input(fn=change_force_control_video_trim, inputs= [state, video_prompt_type, force_control_video_trim], outputs = video_prompt_type)
             # Media information refreshed by select_media: action rows per media kind (MEDIA_ACTION_KINDS), deleted file rows per gallery (GALLERY_SOURCES)
             select_media_outputs = [last_choice, video_info, video_buttons_row, image_buttons_row, audio_buttons_row, mesh_buttons_row, world_buttons_row, app_buttons_row, deleted_video_buttons_row, deleted_audio_buttons_row, deleted_mesh_buttons_row, deleted_world_buttons_row, deleted_app_buttons_row, audio_postprocessing_tab, video_postprocessing_tab, audio_remuxing_tab, PP_temporal_upsampling, PP_temporal_upsampling_method, PP_temporal_upsampling_multiplier, PP_spatial_upsampling, PP_spatial_upsampling_method, PP_spatial_upsampling_ratio, *PP_spatial_upsampler_media_outputs, *PP_postprocessing_parameter_media_outputs, PP_film_grain_row, video_info_tabs, video_info_tab]
-            video_info_add_videos_btn.click(fn=add_videos_to_gallery, inputs =[state, output, last_choice, files_to_load], outputs = [gallery_tabs, current_gallery_tab, output, *strip_states, files_to_load, video_info_tabs, gallery_source] ).then(
-                fn=select_page_media, inputs=[state, current_gallery_tab, output, last_choice, gr.State(-1), gallery_source, PP_spatial_upsampling, PP_spatial_postprocessing_parameters, PP_temporal_postprocessing_parameters, PP_spatial_upsampler_help_target, PP_temporal_upsampling, video_info_tab], outputs=select_media_outputs, show_progress="hidden").then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
+            media_imported = video_info_add_videos_btn.click(fn=add_videos_to_gallery, inputs=[state, output, last_choice, files_to_load], outputs=[gallery_tabs, current_gallery_tab, output, *strip_states, files_to_load, video_info_tabs, gallery_source])
             video_info_tabs.select(fn=set_video_info_tab, outputs=[video_info_tab], show_progress="hidden")
-            gallery_tabs.select(fn=set_gallery_tab, inputs=[state, video_info_tab], outputs=[current_gallery_tab, gallery_source, video_info_tabs, video_info_tab]).then(
-                fn=select_page_media, inputs=[state, current_gallery_tab, output, last_choice, gr.State(-1), gallery_source, PP_spatial_upsampling, PP_spatial_postprocessing_parameters, PP_temporal_postprocessing_parameters, PP_spatial_upsampler_help_target, PP_temporal_upsampling, video_info_tab], outputs=select_media_outputs, show_progress="hidden").then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
+            gallery_tab_selected = gallery_tabs.select(fn=set_gallery_tab, inputs=[state, video_info_tab], outputs=[current_gallery_tab, gallery_source, video_info_tabs, video_info_tab])
+            media_info_options = [PP_spatial_upsampling, PP_spatial_postprocessing_parameters, PP_temporal_postprocessing_parameters, PP_spatial_upsampler_help_target, PP_temporal_upsampling, video_info_tab]
+            # The shared gallery updates the panel after accepting the selection. Even a
+            # page callback returning gr.skip() would briefly dim the previous item's info.
+            if service_for(state.value) is None:
+                def bind_page_media(event, selected, source, **kwargs):
+                    event(fn=select_media, inputs=[state, current_gallery_tab, output, last_choice, selected, source, *media_info_options], outputs=select_media_outputs, show_progress="hidden", **kwargs).then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
+
+                keep_selection = gr.State(-1)
+                bind_page_media(media_imported.then, keep_selection, gallery_source)
+                bind_page_media(gallery_tab_selected.then, keep_selection, gallery_source)
+                bind_page_media(gr.on, keep_selection, gr.State("video"), triggers=[output.change, output.select])
+                for strip_source, strip_gallery in zip(STRIP_SOURCES, strip_galleries.values()):
+                    bind_page_media(strip_gallery.state_selected.change, strip_gallery.state_selected, gr.State(strip_source.id))
             gr.on(triggers=[video_length.release, force_fps.change, video_guide.change, video_source.change], fn=refresh_video_length_label, inputs=[state, video_length, force_fps, video_guide, video_source] , outputs = video_length, trigger_mode="always_last", show_progress="hidden"  )
             video_source.change(fn=refresh_video_input_label, inputs=[video_source, gr.State(video_source_label)], outputs=video_source, show_progress="hidden")
             video_guide.change(fn=refresh_video_input_label, inputs=[video_guide, gr.State(video_guide_label)], outputs=video_guide, show_progress="hidden")
@@ -14567,11 +14601,6 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             video_guide_outpainting_checkbox.input(fn=refresh_video_guide_outpainting_row, inputs=[video_guide_outpainting_checkbox, video_guide_outpainting], outputs= [video_guide_outpainting_row, video_guide_outpainting_ratio, video_guide_outpainting])
             show_advanced.change(fn=switch_advanced, inputs=[state, show_advanced, lset_name], outputs=[advanced_row, preset_buttons_rows, refresh_lora_btn, refresh2_row ,lset_name]).then(
                 fn=switch_prompt_type, inputs = [state, wizard_prompt_activated_var, wizard_variables_var, prompt, wizard_prompt, *prompt_vars], outputs = [wizard_prompt_activated_var, wizard_variables_var, prompt, wizard_prompt, prompt_column_advanced, prompt_column_wizard, prompt_column_wizard_vars, *prompt_vars]).then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
-            gr.on( triggers=[output.change, output.select],fn=select_page_media, inputs=[state, current_gallery_tab, output, last_choice, gr.State(-1), gr.State("video"), PP_spatial_upsampling, PP_spatial_postprocessing_parameters, PP_temporal_postprocessing_parameters, PP_spatial_upsampler_help_target, PP_temporal_upsampling, video_info_tab], outputs=select_media_outputs, show_progress="hidden").then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
-            # gr.on( triggers=[output.change, output.select], fn=select_media, inputs=[state, output, last_choice, audio_files_paths, audio_file_selected, gr.State("video")], outputs=[last_choice, video_info, video_buttons_row, image_buttons_row, audio_buttons_row, video_postprocessing_tab, audio_remuxing_tab], show_progress="hidden")
-            for strip_source, strip_gallery in zip(STRIP_SOURCES, strip_galleries.values()):
-                strip_gallery.state_selected.change(fn=select_page_media, inputs=[state, current_gallery_tab, output, last_choice, strip_gallery.state_selected, gr.State(strip_source.id), PP_spatial_upsampling, PP_spatial_postprocessing_parameters, PP_temporal_postprocessing_parameters, PP_spatial_upsampler_help_target, PP_temporal_upsampling, video_info_tab], outputs=select_media_outputs, show_progress="hidden").then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
-
             preview_trigger.change(refresh_preview, inputs= [state], outputs= [preview], show_progress="hidden")
             WangpProgress.bind(download_lora_btn.click, download_lora, inputs=[state, lora_url], outputs=[lora_url], component=lora_progress).then(fn=refresh_lora_list, inputs=[state, lset_name,loras_choices], outputs=[lset_name, loras_choices], show_progress="hidden")
             def activate_status(state):
@@ -14585,7 +14614,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             if tab_id == 'generate':
                 from shared.deepy.hybrid_ui import bind_gallery_sync
                 shared_selection = bind_gallery_sync(_deepy_hybrid, state, refresh_gallery, [gallery_tabs, current_gallery_tab, output, last_choice, *strip_states, gen_info, generate_btn, add_to_queue_btn, current_gen_column, current_gen_buttons_row, queue_html, abort_btn, earlystop_btn, onemorewindow_btn, gen_info_accordion], gallery=output, strip_states=strip_states, main=main)
-                shared_selection.change(fn=select_shared_media, inputs=[shared_selection, state, current_gallery_tab, output, last_choice, PP_spatial_upsampling, PP_spatial_postprocessing_parameters, PP_temporal_postprocessing_parameters, PP_spatial_upsampler_help_target, PP_temporal_upsampling, video_info_tab], outputs=select_media_outputs, show_progress="hidden").then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
+                shared_selection.change(fn=select_shared_media, inputs=[shared_selection, state, current_gallery_tab, output, last_choice, *media_info_options], outputs=select_media_outputs, show_progress="hidden").then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
                 from shared.gradio import world_explorer
                 world_explorer.bind(state, lambda state_value: workspace_storage.output_config(server_config, state=state_value)['save_path'], get_model_def, get_model_handler, explore_world_outside_queue,
                                     server_config, lambda choices: update_config(server_config, server_config_filename, {"world_explorer": choices}), world_memory_profile)

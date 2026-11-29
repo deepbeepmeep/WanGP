@@ -83,8 +83,25 @@ WanGP is a one-stop super app for open source generative models: create videos, 
 
 ## 🔥 Latest Updates : 
 
+## 27th of November 2026: WanGP v20.30 - Just for the Challenge ...
 
-## 24th of November 2026: WanGP v20.21 - No Time to Wait for a Gen
+- **MAGI-2 Preview**: while waiting for the full MAGI-2 model enjoy the largest open-source video-generation contender: **114B parameters**, a **70 GB NVFP4 transformer file**! Bow before the power of MMGP: MAGI-2 runs at full speed with only **8 GB of VRAM** ... if you have **96 GB of RAM**. But full speed doesn't mean fast: **100 steps**, with neither CFG nor step distillation.
+
+  This model uses a two-stage process: first generate a **10-second preview with sound** at around **896×512, 12.5 fps**, then refine it to **1080p, 25 fps**. Use the separate **Preview** and **Refiner** models, or the **1080p** model to run both stages automatically.
+
+- **Inkling 2 Mini for 10–12 GB of VRAM**: another brain for Deepy Prime less smart, but should be faster on GPUs with less VRAM. Choose the new **GSQ-RCO Q2_K_XL** version under Deepy's **LLM Version**.
+
+- **Kandinsky Image Upscaler**: a very good image upsampler, with **×2 and ×4** scaling and adjustable **Creativity**. The video upsampler was slow and produced poor results, so it didn't make it into this release.
+
+- **LingBot-Map 2**: reconstruct a coloured **3D scene and camera path** from photos or video with only **2 GB of VRAM**. Supply at least **eight overlapping views of a static scene**.
+
+- **H3 Refiner**: the new **Self Refiner** in **Quality** can improve composition and motion and reduce flicker by refining selected steps. Automatic mode adds about **50–80% to denoising time**. Requires **Euler** and **No Skipping**; lower **Strength** for gentler changes on few-step models.
+
+- **ABot-World**: **Iris 5B** turns a start image and scene description into an interactive world. **Walk, look around, jump, sprint or crouch** with keyboard controls, and introduce events through text. Optional character views help preserve your character's identity. Save your world and resume exploring it later.
+
+  For **Optional character views**, upload up to **five separate images of the same character and outfit**, in this order: **head close-up** (front-facing, shoulders up, whole head visible), then **full-body front, left, right and back views**. You can stop after any view, but don't skip positions. Square crops work best; any background is fine. The character should already appear in the **start image**, at the intended position and camera angle.
+
+## 26th of November 2026: WanGP v20.21 - No Time to Wait for a Gen
 
 - **Faster WanGP Startup**: WanGP should be twice as fast to launch
 

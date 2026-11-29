@@ -130,6 +130,7 @@ spatial_upsampler_handlers = [
     "postprocessing.dlss5.spatial_upsampler.DLSS5SpatialUpsampler",
     "postprocessing.flashvsr.wgp_bridge.FlashVSRBridge",
     "postprocessing.relayvsr.wgp_bridge.RelayVSRBridge",
+    "postprocessing.kandinsky_sr.wgp_bridge.ImageSR",
     "postprocessing.seedvr2.wgp_bridge.SeedVR2Bridge",
     "postprocessing.pid.wgp_bridge.PiDBridge",
     "postprocessing.h3_face_refiner.wgp_bridge.H3FaceRefinerBridge",

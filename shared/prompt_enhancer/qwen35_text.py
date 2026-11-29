@@ -221,18 +221,26 @@ def _qwen35_preload_margin():
 INKLING2_DRAFT_EXPERT_SHARE = 0.25
 
 
-def _inkling2_mtp_fit(assets_dir, spec, kv_cache_layout):
+def _inkling2_mtp_fit(assets_dir, spec, kv_cache_layout, model_path):
     """qwen35_mtp_fit for Inkling 2: the language model's tensors of its checkpoint (the vision tower has its own file), the paged KV cache
     and the window rings; its drafter adds its file, its head table and its context cache. None when a file is missing."""
     from shared.llm_engines.lmgp.models import inkling2, inkling2_draft
     paths = [_resolve_qwen35_checkpoint_file(assets_dir, name, error_if_none=False) for name in (spec["text_safetensors_filename"], spec.get("text_mtp_filename", INKLING2_MINI_DRAFTER_FILENAME))]
+    if model_path:
+        paths[0] = model_path
     config_path = os.path.join(assets_dir, "config.json")
     if not all(path and os.path.isfile(path) for path in (*paths, config_path)):
         return None
     with open(config_path, "r", encoding="utf-8") as reader:
         config = inkling2.Inkling2EngineConfig(json.load(reader))
-    sizes = safetensors_sizes(paths[0], "model.llm.")
-    experts = sum(size for name, size in sizes.items() if ".mlp.experts." in name)
+    if paths[0].lower().endswith(".gguf"):
+        from shared.qtypes.gguf import _gguf_get_index
+        tensors = _gguf_get_index(paths[0]).tensor_infos
+        sizes = {t.name: t.n_bytes if t.name != "output.weight" else 2 * t.n_elements for t in tensors}
+        experts = sum(size for name, size in sizes.items() if "_exps.weight" in name)
+    else:
+        sizes = safetensors_sizes(paths[0], "model.llm.")
+        experts = sum(size for name, size in sizes.items() if ".mlp.experts." in name)
     # the experts follow the VRAM left (the others run on the CPU): the drafter pays while it leaves this share of them in VRAM
     weights = sum(sizes.values()) - experts + int(INKLING2_DRAFT_EXPERT_SHARE * experts)
     tokens, c, draft = normalize_deepy_context_tokens(get_deepy_config_value(DEEPY_CONTEXT_TOKENS_KEY)), config.core, config.mtp_config
@@ -1138,25 +1146,46 @@ def _load_qwen4_exp_model(model_path: str, config_path: str, assets_dir: str, sp
 
 
 def _load_inkling2_model(model_path: str, config_path: str, features: dict, mtp_modules: list | None = None):
-    """Inkling 2 from its safetensors checkpoint, its stored dtypes kept: BF16 dense weights, float32 queries and biases, packed experts.
+    """Load the Inkling 2 text checkpoint, retaining its packed experts and precision-sensitive queries and biases.
     mtp_modules: its DSpark drafter's file, read with it (speculative decoding). The vision tower has its own file and loader."""
     from shared.deepy.config import DEEPY_LOOP_CONTRAST_KEY, get_deepy_runtime_config
     from shared.llm_engines.lmgp.models import inkling2, inkling2_draft
     with open(config_path, "r", encoding="utf-8") as reader:
         config = inkling2.Inkling2EngineConfig(json.load(reader))
     config._prompt_enhancer_safe_legacy = not features["triton"]
+    packed_head = model_path.lower().endswith(".gguf")
     with torch.device("meta"):
         model = inkling2.Inkling2ForCausalLM(config, use_triton=features["triton"])
+        if packed_head:
+            from shared.llm_engines.lmgp.models import inkling2_gguf
+            model.unembed = inkling2_gguf.PackedHead(model.c)
         if mtp_modules:
-            model.mtp = inkling2_draft.Inkling2Draft(config.mtp_config, model)
-    offload.load_model_data(model, model_path, preprocess_sd=inkling2.llm_state_dict, postprocess_sd=inkling2_draft.draft_head_tensors(config.vocab_size) if mtp_modules else None, modules=mtp_modules,
+            model.mtp = inkling2_draft.Inkling2Draft(config.mtp_config, model, packed_head=packed_head)
+    preprocess = inkling2.llm_state_dict
+    if packed_head:
+        try:
+            from llamacpp_gguf_cuda import routed_iq
+            routed_iq.require_native()
+        except (ImportError, OSError) as exc:
+            raise RuntimeError("Inkling 2 Mini Q2_K_XL requires GGUF kernels 1.0.31 or newer for your PyTorch GPU stack. See docs/INSTALLATION.md.") from exc
+        preprocess = inkling2_gguf.preprocess(model)
+        for block in model.layers:
+            block.attn.module_projections = True
+    offload.load_model_data(model, model_path, preprocess_sd=preprocess, postprocess_sd=inkling2_draft.draft_head_tensors(config.vocab_size, packed=packed_head) if mtp_modules else None, modules=mtp_modules,
                             writable_tensors=False, default_dtype=None)
+    if packed_head:
+        model.unembed.bind_weight()
+    else:
+        for block in model.layers:
+            block.attn.module_output_projection = type(block.attn.wo_ud) is not torch.nn.Linear
     # the token table (0.86 GiB, its own tensor: the head has another) is read from mapped RAM on every card: same outputs and same speed as in VRAM
     if "table" not in os.environ.get("WGP_INKLING2_DISABLE", "").split(","):  # comparison switch
         runtime.map_in_ram(model.embed)
     if mtp_modules:  # a block drafter of the engine: its 7 drafts come from one pass, with no confidence of their own
         model._block_draft, model._block_draft_max_tokens = True, model.mtp.block_size - 1
-        if inkling2_draft.CANDIDATES:  # its head through a one-bit copy (as Qwen3.8's drafter heads), when the GGUF kernel package selects candidates on this GPU
+        if packed_head:
+            model.mtp.bind_packed_head(model.unembed.proj)
+        elif inkling2_draft.CANDIDATES:  # its head through a one-bit copy (as Qwen3.8's drafter heads), when the GGUF kernel package selects candidates on this GPU
             from shared.qtypes.gguf import dense_head_candidates
             candidates = dense_head_candidates(model.unembed.weight, inkling2_draft.CANDIDATE_ROWS)
             if candidates is not None:
@@ -1497,7 +1526,7 @@ class _Inkling2Architecture(_Architecture):
         return kv_cache_bytes(model.c, kv_cache_layout, tokens)
 
     def mtp_fit(self, assets_dir, variant, backend, model_path, kv_cache_layout):
-        return _inkling2_mtp_fit(_resolve_qwen35_assets_dir(assets_dir, variant=variant), get_qwen35_variant_spec(variant), kv_cache_layout)
+        return _inkling2_mtp_fit(_resolve_qwen35_assets_dir(assets_dir, variant=variant), get_qwen35_variant_spec(variant), kv_cache_layout, model_path)
 
 
 _ARCHITECTURES = {"qwen3_5": _Architecture(), "qwen4_exp": _FlashNextArchitecture(), "inkling2": _Inkling2Architecture()}
@@ -1556,7 +1585,8 @@ def load_qwen35_text_prompt_enhancer(
     mtp_filename = architecture.drafter_filename(spec, backend, model_path, prism_metadata) if enable_mtp else None
     mtp_modules = [_resolve_qwen35_checkpoint_file(assets_dir, mtp_filename, variant=variant)] if mtp_filename else None
     postprocess_sd = _add_qwen35_mtp_shared_weights if enable_mtp else None
-    if backend == enhancer_quantization_GGUF:
+    qwen_gguf = backend == enhancer_quantization_GGUF and architecture.chat_format != "inkling2"
+    if qwen_gguf:
         model_path = _resolve_gguf_model_path(model_path, assets_dir, variant=variant)
         gguf_v_head_reordered, gguf_ssm_param_reordered, gguf_interleave_ssm_ab = _resolve_gguf_linear_attention_layout_from_filename(model_path)
         if prism_metadata:
@@ -1574,14 +1604,14 @@ def load_qwen35_text_prompt_enhancer(
         gguf_interleave_ssm_ab = False
         if model_path is None:
             model_path = architecture.default_checkpoint(assets_dir, spec, variant)
-        quanto_log_ssm_a = _resolve_quanto_log_ssm_a(model_path, spec)
+        quanto_log_ssm_a = architecture.chat_format != "inkling2" and _resolve_quanto_log_ssm_a(model_path, spec)
         preprocess_sd = None
         runtime_model_path = text_assets_dir
 
     if not os.path.isfile(model_path):
         raise FileNotFoundError(f"Qwen3.5 text checkpoint not found: {model_path}")
-    print(f"{_console_tag(spec)}[{backend}] Loading text checkpoint: {model_path}")
-    if backend == enhancer_quantization_GGUF:
+    tqdm.write(f"{_console_tag(spec)}[{backend}] Loading text checkpoint: {model_path}")
+    if qwen_gguf:
         print(
             "[Qwen3.5VL]"
             f"[{spec['display_name']}][gguf] Linear-attention layout flags: "
@@ -1597,7 +1627,7 @@ def load_qwen35_text_prompt_enhancer(
                               flash_attention=features["flash"])
     if backend == enhancer_quantization_QUANTO_INT8 and spec.get("text_int8_tie_word_embeddings", False):
         _tie_qwen35_output_to_embeddings(model)
-    if backend == enhancer_quantization_GGUF:
+    if qwen_gguf:
         _configure_qwen35_text_model(
             model,
             default_dtype,
@@ -1620,7 +1650,7 @@ def load_qwen35_text_prompt_enhancer(
             _install_refusal_projection(model, _resolve_qwen35_checkpoint_file(assets_dir, refusal_files[0], variant=variant), features["triton"])
     # The sm80+ decode fusions were validated on the 27B GGUF; Turing's recurrence takes head counts, layouts and A / log A from the blocks
     # (27B, 9B, 4B; GGUF and Quanto INT8)
-    if features["triton"] and (backend == enhancer_quantization_GGUF and variant in ("27b", "flash_next") or torch.cuda.get_device_capability(0) < (8, 0)):
+    if architecture.chat_format != "inkling2" and features["triton"] and (backend == enhancer_quantization_GGUF and variant in ("27b", "flash_next") or torch.cuda.get_device_capability(0) < (8, 0)):
         from shared.kernels.qwen_gdn import install_gdn_decode
         install_gdn_decode(model)
     mtp_draft_vocab_size = spec.get("mtp_draft_vocab_size")

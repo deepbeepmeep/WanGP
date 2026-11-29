@@ -191,6 +191,23 @@ def ensure_loaded(module):
         manager.ensure_model_loaded(model_id)
 
 
+def unload(module):
+    """Unload only the managed model owning module, leaving its co-tenants and profile in place."""
+    owner = _owner(module)
+    if owner is not None:
+        manager, model_id = owner
+        with manager.park_lock:
+            if model_id in manager.active_models_ids:
+                manager.unload_all(keep=tuple(name for name in manager.models if name != model_id))
+
+
+def state_stream(module, name="state"):
+    """An explicitly scheduled stream of differently shaped producer/consumer records using the KV state ring's transfers."""
+    from .state_ring import TensorStateStream
+    owner = _owner(module)
+    return TensorStateStream(execution_device(module), owner[0] if owner else None, name)
+
+
 def state_ring(blocks, name="state", resident=False, minimal=False):
     """A state ring (mmgp.state_ring.StateRing) for tensors a model computes once per block and reads at every pass (a cached attention
     prefix), blocks: the model's blocks (a ModuleList, called one by one), or a list of some of them in their order of use (blocks of one
@@ -316,7 +333,9 @@ def joint_pass_useful(module, tokens, features, predictions=2):
     prediction; features: the model's width (self-attention's share of the compute: 2 x tokens^2 x features multiply-adds per block).
     The transfer rate is MMGP's measured host-to-GPU rate, the compute that of the blocks' linears (tokens x their parameters) and
     attention at a probed BF16 rate; the joint pass is kept while the transfers exceed JOINT_PASS_COMPUTE_SHARE of that compute.
-    Unmanaged modules, or a single prediction: False."""
+    Expert banks (mmgp.experts) are left out of both: each bank call streams the experts it does not hold in VRAM, whatever the joint
+    pass (models that call a bank once per prediction transfer its experts once per prediction). Unmanaged modules, or a single
+    prediction: False."""
     owner = _owner(module)
     if owner is None or predictions < 2:
         return False
@@ -410,6 +429,22 @@ def plan_experts(module):
             residency.plan_round()
 
 
+_shared_memory = {}
+
+
+def shared_memory(device=None):
+    """True on a GPU that shares the system's memory (an integrated NVIDIA GPU: RTX Spark, DGX Spark, Jetson): its VRAM and the RAM are
+    the same chips, so weights kept in reserved RAM are read in place nearly as fast as from VRAM, and moving them costs a copy within
+    that memory. MMGP then fills VRAM first, keeps the rest in reserved RAM read in place, and moves parked models there instead of
+    unloading them."""
+    if not torch.cuda.is_available() or torch.version.hip is not None:
+        return False
+    index = torch.cuda._utils._get_device_index(device, optional=True)
+    if index not in _shared_memory:
+        _shared_memory[index] = bool(torch.cuda.get_device_properties(index).is_integrated)
+    return _shared_memory[index]
+
+
 def free_vram():
     """VRAM free now on the current GPU, in bytes: what an allocation can still take without pressure on a model running, the VRAM of parked
     models included (offload.park: they give it back first, as allocations need it)."""
@@ -427,13 +462,14 @@ def lendable_experts(module):
     return residency.nbytes if residency is not None and residency.elastic else 0
 
 
-def stream_experts(module, banks, tokens, nbytes=0):
+def stream_experts(module, banks, tokens, nbytes=0, ring_bytes=None):
     from . import expert_stream
     """A context for a pass of tokens over banks of experts (in their order of use) of a managed model: those out of VRAM stream ahead of their use through a ring instead of being uploaded by each bank (mmgp.expert_stream). nbytes: the VRAM the pass will allocate
-    beside its ring, which a placement following the routing lends if it is not free. A plain context for models without a residency."""
+    beside its ring, which a placement following the routing lends if it is not free; ring_bytes: the most VRAM the ring may take; a bank may come several times (the branches of a
+    guidance). A plain context for models without a residency."""
     owner = _owner(module)
     residency = None if owner is None else owner[0].expert_residency.get(owner[1])
-    return nullcontext() if residency is None or not expert_stream.ENABLED else residency.streaming(banks, tokens, nbytes)
+    return nullcontext() if residency is None or not expert_stream.ENABLED else residency.streaming(banks, tokens, nbytes, ring_bytes)
 
 
 def dynamic_preload(module):

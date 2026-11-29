@@ -152,6 +152,11 @@ class ExpertFormat:
         intermediate] weights of one expert (name -> tensor), as applied to unrotated activations."""
         raise NotImplementedError
 
+    def dequantize_experts(self, bank, pointers, experts):
+        """For the passes of banks with dense_pass: BF16 gate and up [n, hidden, intermediate] and down [n, intermediate, hidden] weights
+        of the experts (int64 [n] on the device) whose tensors' addresses the pointer table gives, as applied to unrotated activations."""
+        raise NotImplementedError
+
 
 def _formats():
     from . import quant_router
@@ -228,7 +233,7 @@ def _share_pool():
     return _share_thread
 
 
-ACTIVATIONS = ("swiglu", "relu2", "swiglu_softcap")
+ACTIVATIONS = ("swiglu", "relu2", "swiglu_softcap", "swiglu7")
 TRITON_PAIRS = 64  # eager calls of more (token, slot) pairs compute their resident experts with the PyTorch path
 STREAMED_GROUP_BYTES = 512 << 20  # experts without a GPU copy uploaded together for a pass of many rows
 RESIDENT_LAUNCH = 128  # experts of a pass of many rows computed together: their scratch stays in the GPU's L2 (5-10% at 8K tokens on a 5090)
@@ -236,7 +241,8 @@ RESIDENT_LAUNCH = 128  # experts of a pass of many rows computed together: their
 
 class RoutedExperts(ExpertBank):
     """Routed experts: SwiGLU (activation "swiglu", input projection = gate and up rows), SwiGLU with soft caps ("swiglu_softcap":
-    softcap(gate, caps[0]) * sigmoid(gate) * softcap(up, caps[1]), softcap(v, c) = c * tanh(v / c)) or squared ReLU without a gate ("relu2").
+    softcap(gate, caps[0]) * sigmoid(gate) * softcap(up, caps[1]), softcap(v, c) = c * tanh(v / c)), clamped SwiGLU ("swiglu7", GPT-OSS:
+    gate clamped at 7, up at +-7, gate * sigmoid(1.702 gate) * (up + 1)) or squared ReLU without a gate ("relu2").
     Pageable CPU storage in their checkpoint format, plus optional GPU copies. The format is that of the loaded checkpoint tensors (its
     scale blocks read from their shapes), or the registered format named at construction (the bank's tensors are then allocated on
     device, with the given scale blocks or the format's default)."""
@@ -255,6 +261,10 @@ class RoutedExperts(ExpertBank):
         # Eager CUDA calls of at least this many (token, slot) pairs (prompt processing) run every selected expert on the GPU, copied
         # over the bus when it has no GPU copy (_streamed_forward); None keeps them on the CPU kernels. Set by the model.
         self.streamed_pairs = None
+        # Set by the model: those passes run on BF16 weights its format dequantizes (format.dequantize_experts) through the fused kernels of shared.kernels.expert_dense_triton,
+        # each expert's weights read once per tile of rows instead of once per pair: passes of tens of thousands of rows per expert (a diffusion transformer's MoE layers),
+        # and formats without kernels of their own for the activation.
+        self.dense_pass = False
         self._pointer_table = None
         self._pointer_version = -1
         self._jobs = {}  # tokens -> (host job, host function, pinned payload, pinned result) of queue_forward, at fixed addresses for graph replays
@@ -294,6 +304,9 @@ class RoutedExperts(ExpertBank):
         if not self.gated:
             return F.relu(hidden).square()
         gate, up = hidden.chunk(2, dim=-1)
+        if self.activation == "swiglu7":
+            gate, up = gate.clamp(max=7.0), up.clamp(min=-7.0, max=7.0)
+            return gate * torch.sigmoid(1.702 * gate) * (up + 1)
         if self.caps is None:
             return F.silu(gate) * up
         return torch.tanh(gate / self.caps[0]) * self.caps[0] * torch.sigmoid(gate) * (torch.tanh(up / self.caps[1]) * self.caps[1])
@@ -412,7 +425,9 @@ class RoutedExperts(ExpertBank):
 
     def _ring_forward(self, stream, x, ids, weights):
         """A pass of many rows whose experts out of VRAM arrive through the stream of the model's Residency: the experts having a GPU copy run first, then the others by batches as they land. None if the format's kernels cannot take it."""
-        if self._flags.all():
+        if self.dense_pass and stream.ahead:
+            return self._dense_ring_forward(stream, x, ids, weights)
+        if self._flags.all() and not self.dense_pass:
             from shared.kernels import expert_rows_native
             if expert_rows_native.eligible(self, x):  # prompt passes on Blackwell's block-scaled tensor cores (opt-in: WGP_INKLING2_ENABLE=fp4_prefill)
                 with self.lease():
@@ -420,7 +435,7 @@ class RoutedExperts(ExpertBank):
                 if self.reports_usage:
                     self.add_device_usage(torch.bincount(ids.reshape(-1).long(), minlength=self.num_experts))
                 return out
-        if DEVICE_GROUPS and getattr(self.format, "kind", None) is not None and np.count_nonzero(self._flags == 0) <= NEAR_COMPLETE:
+        if DEVICE_GROUPS and not self.dense_pass and getattr(self.format, "kind", None) is not None and np.count_nonzero(self._flags == 0) <= NEAR_COMPLETE:
             # the routing stays on the device: the experts with a GPU copy are read in place, the few others stream whole (whatever the routing: no host round trip) and a second launch computes their pairs
             from shared.kernels import prefill_fused_triton
             if self.format.gpu_pass_supported(x.device):  # the grouped kernels of DeviceGroupedPass
@@ -465,7 +480,7 @@ class RoutedExperts(ExpertBank):
             lanes = [batch.experts[routed[batch.experts]] for batch in batches]
             late = np.nonzero(routed & ~placed & ~planned)[0]  # lost their GPU copy since the plan, under memory pressure
             resident = np.nonzero(placed)[0]
-            job = self.format.gpu_pass(self, x, host_ids, weights, np.concatenate((resident, *lanes, late)), zero=share is not None)
+            job = self._pass(x, host_ids, weights, np.concatenate((resident, *lanes, late)), zero=share is not None, ids=ids)
             if self.reports_usage:
                 self._usage += counts.astype(np.uint32)
                 self._residency().adapt_due = True
@@ -537,6 +552,8 @@ class RoutedExperts(ExpertBank):
                 return job.finish()
         if self.reports_usage:
             self.add_usage(ids)
+        if self.dense_pass:
+            return self._dense_forward(x, ids, weights)
         out = self.format.gpu_forward(self, x, ids, weights, self._pointers(device))
         with self.lease() as resident:
             missing = [expert for expert in torch.unique(ids).tolist() if expert not in resident]
@@ -553,6 +570,63 @@ class RoutedExperts(ExpertBank):
             out = out.add_(self.format.gpu_forward(self, x, ids, weights, table))
             sources = copies = None
         return out
+
+    def _pass(self, x, host_ids, weights, order, zero=False, ids=None):
+        """A pass of many rows of the format (format.gpu_pass), or with dense_pass the dense pass of shared.kernels.expert_dense_triton (on the device routing ids)."""
+        if self.dense_pass:
+            from shared.kernels import expert_dense_triton
+            return expert_dense_triton.DequantizedPass(self, x, ids, weights, order)
+        return self.format.gpu_pass(self, x, host_ids, weights, order, zero=zero)
+
+    def _dense_ring_forward(self, stream, x, ids, weights):
+        """The dense pass of a stream planned ahead (passes of many rows, which route every expert): the experts having a GPU copy, then the
+        batches as they land, the routing kept on the device: no host round trip, the GPU never waits for the host between bank calls."""
+        with self.lease():
+            batches = stream.take(self, np.ones(self.num_experts, dtype=bool))
+            planned = np.zeros(self.num_experts, dtype=bool)
+            for batch in batches:
+                planned[batch.experts] = True
+            resident, late = np.nonzero((self._flags != 0) & ~planned)[0], np.nonzero((self._flags == 0) & ~planned)[0]  # late: lost its GPU copy since the plan
+            lanes = [batch.experts for batch in batches]
+            job = self._pass(x, None, weights, np.concatenate((resident, *lanes, late)), ids=ids)
+            job.run(self._pointers(x.device), 0, len(resident))
+            start = len(resident)
+            table = stream.addresses(self, batches)
+            for batch, lane in zip(batches, lanes):
+                stream.wait(batch)
+                job.run(table, start, start + len(lane))
+                stream.release(batch)
+                start += len(lane)
+            if len(late):
+                names = self.expert_tensor_names
+                copies = [[getattr(self, name)[expert].to(x.device) for name in names] for expert in late.tolist()]
+                table = torch.zeros(self.num_experts, len(names), dtype=torch.int64, device=x.device)
+                table[torch.from_numpy(late).to(x.device)] = torch.tensor([[tensor.data_ptr() for tensor in tensors] for tensors in copies], dtype=torch.int64, device=x.device)
+                job.run(table, start, start + len(late))
+                copies = None
+            return job.finish()
+
+    def _dense_forward(self, x, ids, weights):
+        """The dense pass without a stream: the experts having a GPU copy, then the others, uploaded by groups for this pass and released."""
+        device, names = x.device, self.expert_tensor_names
+        host_ids = ids.to("cpu")
+        flat = host_ids.numpy().ravel()
+        routed = np.bincount(flat[flat >= 0], minlength=self.num_experts) > 0
+        with self.lease():
+            resident, missing = np.nonzero(routed & (self._flags != 0))[0], np.nonzero(routed & (self._flags == 0))[0]
+            job = self._pass(x, host_ids, weights, np.concatenate((resident, missing)), ids=ids)
+            job.run(self._pointers(device), 0, len(resident))
+            group = max(1, STREAMED_GROUP_BYTES // self.expert_nbytes)
+            for start in range(0, len(missing), group):
+                batch = missing[start:start + group].tolist()
+                sources = [getattr(self, name)[expert] for expert in batch for name in names]
+                prefetch_ranges(cold_ranges([(tensor.data_ptr(), tensor.numel() * tensor.element_size()) for tensor in sources]))
+                copies = [tensor.to(device) for tensor in sources]
+                table = torch.zeros(self.num_experts, len(names), dtype=torch.int64, device=device)
+                table[torch.tensor(batch, device=device)] = torch.tensor([tensor.data_ptr() for tensor in copies], dtype=torch.int64, device=device).view(len(batch), len(names))
+                job.run(table, len(resident) + start, len(resident) + start + len(batch))
+                sources = copies = table = None
+            return job.finish()
 
     def _streamed_forward(self, x, ids, weights):
         """Passes of many rows (prompt processing) on CUDA: every selected expert runs on the GPU for all its rows, its resident copy or

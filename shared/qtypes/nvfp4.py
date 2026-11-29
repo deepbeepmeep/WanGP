@@ -1576,4 +1576,43 @@ class Nvfp4RowExperts(RowScaledExpertFormat):
         return (values * scale.float()[:, :, None] * factor.float()).view(weight.shape[0], -1)
 
 
-EXPERT_FORMATS = (Nvfp4RowExperts(),)
+from mmgp.expert_compute import ExpertFormat
+
+
+class Nvfp4ColumnExperts(ExpertFormat):
+    """Routed SwiGLU experts in NVFP4 stored by input rows (the device layout of MAGI-2's checkpoints), one matrix each for gate, up and
+    down: codes uint8 W_gate / W_up [experts, hidden, intermediate / 2] and W_down [experts, intermediate, hidden / 2], element 2j of a row
+    in the high nibble of byte j; E4M3 block scales (bytes) *_bscale [experts, rows / 16, columns], one per 16 rows of a column; a float32
+    scale per expert and matrix *_scale [experts, 1]. A weight is its E2M1 value times its block scale times its scale. GPU passes of many
+    rows only (RoutedExperts.dense_pass: each expert dequantized to BF16, the product rounded once, as the checkpoint's own kernels do);
+    no CPU or decoding kernels."""
+    name = "nvfp4_columns"
+    MATRICES = ("W_gate", "W_up", "W_down")
+
+    def tensors(self, experts, hidden, intermediate, gated=True, blocks=None):
+        if not gated:
+            raise ValueError("NVFP4 column experts hold gate, up and down matrices")
+        shapes = dict(zip(self.MATRICES, ((hidden, intermediate), (hidden, intermediate), (intermediate, hidden))))
+        declared = {name: ((experts, k, n // 2), torch.uint8) for name, (k, n) in shapes.items()}
+        declared.update({name + "_bscale": ((experts, k // 16, n), torch.uint8) for name, (k, n) in shapes.items()})
+        declared.update({name + "_scale": ((experts, 1), torch.float32) for name in self.MATRICES})
+        return declared
+
+    def matches(self, tensors):
+        codes, bscale = tensors["W_gate"], tensors["W_gate_bscale"]
+        return codes.dtype == bscale.dtype == torch.uint8 and codes.shape[-2] == 16 * bscale.shape[-2] and tensors["W_gate_scale"].dtype == torch.float32
+
+    def blocks(self, hidden, intermediate, tensors):
+        return 16, 16
+
+    def dequantize(self, bank, tensors):
+        from shared.kernels.expert_dequant_triton import nvfp4_columns_reference
+        gate, up, down = (nvfp4_columns_reference(tensors[name][None], tensors[name + "_bscale"][None], tensors[name + "_scale"])[0] for name in self.MATRICES)
+        return torch.cat((gate.t(), up.t())), down.t()
+
+    def dequantize_experts(self, bank, pointers, experts):
+        from shared.kernels import expert_dequant_triton
+        return expert_dequant_triton.nvfp4_columns(pointers, experts, bank.hidden, bank.intermediate)
+
+
+EXPERT_FORMATS = (Nvfp4RowExperts(), Nvfp4ColumnExperts())

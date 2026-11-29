@@ -57,7 +57,7 @@ QWEN38_FLASH_NEXT_MTP_FILENAME = "Qwen3.8-Flash-Next-drafter-MTP-Q2_0.safetensor
 INKLING2_VARIANT_MINI = "inkling2_mini"
 INKLING2_REPO = "DeepBeepMeep/Inkling_2"
 INKLING2_MINI_FOLDER = "Inkling_2_Mini"
-INKLING2_MINI_TEXT_FILENAME = "Inkling-2-Mini-Uncensored-NVFP4.safetensors"  # the language model: BF16 dense weights, NVFP4 / MXFP8 experts
+INKLING2_MINI_TEXT_FILENAME = "Inkling-2-Mini-Uncensored-NVFP4.safetensors"  # mixed-precision language model with NVFP4 / MXFP8 experts
 INKLING2_MINI_VISION_FILENAME = "Inkling-2-Mini-vision-BF16.safetensors"  # the vision tower (model.visual.*), shared by every quantization of the language model
 INKLING2_MINI_DRAFTER_FILENAME = "Inkling-2-Mini-drafter-DSpark-BF16.safetensors"  # the DSpark block drafter
 QWEN35_VARIANT_SPECS = {
@@ -243,6 +243,7 @@ QWEN35_VARIANT_SPECS = {
         "text_required_files": [],
         "gguf_repo": INKLING2_REPO,
         "text_safetensors_filename": INKLING2_MINI_TEXT_FILENAME,
+        "text_gguf_q2_xl_filename": "Inkling-2-Mini-Uncensored-GSQ-RCO-Q2_K_XL.gguf",
         "text_mtp_filename": INKLING2_MINI_DRAFTER_FILENAME,  # the key every model declares its drafter file with
         "vision_filename": INKLING2_MINI_VISION_FILENAME,
         "backend": "safetensors",
@@ -259,6 +260,7 @@ QWEN_CHECKPOINTS = {
     "gguf": ("text_gguf_filename", "GGUF Q4_K_M"),
     "gguf_q8": ("text_gguf_q8_filename", "GGUF Q8_0"),
     "gguf_q3": ("text_gguf_q3_filename", "GGUF IQ3_S"),
+    "gguf_q2_xl": ("text_gguf_q2_xl_filename", "GSQ-RCO Q2_K_XL"),
     "gguf_q2": ("text_gguf_q2_filename", "GGUF IQ2_M"),
     "gguf_ptq1": ("text_gguf_ptq1_filename", "GGUF PTQ1_0"),
     "gguf_ptq1_25": ("text_gguf_ptq1_25_filename", "GGUF PTQ1_0"),

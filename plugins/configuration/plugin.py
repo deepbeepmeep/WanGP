@@ -4,6 +4,7 @@ from shared import attention_kit, model_dropdowns
 from shared.attention import sagegp_ready, sparsegp_backend
 from shared.cuda_memory import COMPUTE_CACHE_KEY, COMPUTE_CACHE_PATH_DEFAULT, COMPUTE_CACHE_PATH_KEY, RAM_ALLOCATOR_DEFAULT, RAM_ALLOCATOR_KEY, compute_cache_folder, compute_cache_useful
 import gradio as gr
+from mmgp import runtime as mmgp_runtime
 from shared.utils.plugins import WAN2GPPlugin
 import copy
 import html
@@ -191,7 +192,8 @@ def prompt_enhancer_quantization_ui_state(enhancer_enabled, quantization):
     if enhancer_enabled == QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID:
         return [("GGUF IQ3_S", "gguf_q3")], "gguf_q3", True
     if enhancer_enabled == INKLING2_MINI_PROMPT_ENHANCER_ID:
-        return [("Single version, as released (about 20 GB of VRAM with its context)", "safetensors")], "safetensors", True
+        choices = [("NVFP4 (original precision, 20GB VRAM)", "safetensors"), ("GSQ-RCO Q2_K_XL (12 GB VRAM)", "gguf_q2_xl")]
+        return choices, quantization if quantization in ("safetensors", "gguf_q2_xl") else "safetensors", True
     value = "gguf" if quantization in QWEN38_QUANTIZATIONS else "quanto_int8"
     return QWEN35_QUANTIZATION_CHOICES, value, enhancer_enabled in QWEN35_PROMPT_ENHANCER_IDS
 
@@ -743,7 +745,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         info="Deepy Zero uses local Qwen models for focused tasks such as generation, editing and transcription. Deepy Prime plans multi-step projects, manages workspace files and can use external tools; it requires a local Qwen3.8 VL model or an external LLM.",
                         elem_id="deepy_type_choice",
                     )
-                    with gr.Row(visible=deepy_type_default != DEEPY_TYPE_DISABLED and not deepy_remote_default) as self.deepy_vram_row:
+                    # a shared-memory PC keeps Deepy loaded (in VRAM or parked in reserved RAM): no loading mode to choose
+                    with gr.Row(visible=deepy_type_default != DEEPY_TYPE_DISABLED and not deepy_remote_default and not mmgp_runtime.shared_memory()) as self.deepy_vram_row:
                         self.deepy_vram_mode_choice = gr.Dropdown(
                             choices=[
                                 ("Unload from VRAM as soon as possible", DEEPY_VRAM_MODE_UNLOAD),
@@ -1089,7 +1092,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
                 gr.update(visible=deepy_remote),
                 gr.update(visible=ENGINE_CODEX in active), gr.update(visible=ENGINE_CLAUDE in active), gr.update(visible=ENGINE_OPENCODE in active),
                 gr.update(value=enhancer_id, visible=False), gr.update(choices=quantization_choices, value=quantization_value, label=prompt_enhancer_quantization_label(enhancer_id), visible=quantization_visible and not deepy_remote),
-                gr.update(visible=qwen_local), gr.update(visible=qwen_local), gr.update(visible=not deepy_remote), gr.update(visible=deepy_enabled and not deepy_remote),
+                gr.update(visible=qwen_local), gr.update(visible=qwen_local), gr.update(visible=not deepy_remote), gr.update(visible=deepy_enabled and not deepy_remote and not mmgp_runtime.shared_memory()),
                 gr.update(visible=deepy_enabled and qwen_local), gr.update(visible=deepy_enabled and qwen_local), gr.update(visible=deepy_enabled), gr.update(visible=qwen_local),
                 gr.update(visible=not deepy_remote and enhancer_id == QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID),
                 gr.update(visible=qwen_local),
@@ -1325,7 +1328,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
         if not deepy_remote and int(enhancer_enabled_choice) == QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID:
             enhancer_quantization_choice = "gguf_q3"
         if not deepy_remote and int(enhancer_enabled_choice) == INKLING2_MINI_PROMPT_ENHANCER_ID:
-            enhancer_quantization_choice = "safetensors"
+            _, enhancer_quantization_choice, _ = prompt_enhancer_quantization_ui_state(enhancer_enabled_choice, enhancer_quantization_choice)
         if not deepy_remote and int(enhancer_enabled_choice) in QWEN35_PROMPT_ENHANCER_IDS and enhancer_quantization_choice not in ("quanto_int8", "gguf"):
             error = "Qwen3.5 is available as Quanto Int8 or GGUF Q4."
             gr.Info(f"Configuration was not saved: {error}")

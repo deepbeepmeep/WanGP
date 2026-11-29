@@ -81,6 +81,7 @@ const button = (action,label,style="",off=false,attributes="") => html('<button 
 const iconButton = (action,icon,label,off=false,attributes="") => button(action,svg(icon),"icon-button",off,'title="'+esc(label)+'" aria-label="'+esc(label)+'" '+attributes);
 const heading = (label,title,description,extra="") => html('<div class="page-head"><div><div class="eyebrow">{label}</div><h1>{title}</h1><p>{description}</p></div>{extra}</div>',{label,title,description,extra});
 const notice = (message,type="") => '<div class="notice '+type+'">'+message+'</div>';
+const hardwareNotices = () => (state.hardware?.notices||[]).map(message=>notice(esc(message))).join("");  // e.g. a paging file too small for an integrated GPU
 const field = (group,key,label,placeholder="",kind=null) => html('<div class="field"><label for="{id}">{label}</label><div class="input-action"><input id="{id}" data-group="{group}" data-key="{key}" value="{value}" placeholder="{placeholder}" autocomplete="off">{browse}</div></div>',{
   id:group+"-"+key,group,key,label,value:esc(state[group][key]),placeholder:esc(placeholder),
   browse:kind?button("browse","Browse…","",false,'data-group="'+group+'" data-key="'+key+'" data-kind="'+kind+'"'):""
@@ -203,6 +204,7 @@ function installForm(maintaining){
     '<div class="grid2">'+selectField('device','GPU',[["",state.catalog?.profiles.Demo?'Sample installation — no GPU needed':state.hardware?'Choose a detected GPU':'Detecting GPUs…'],...devices.map(x=>[x.id,x.name+(x.memory_bytes?' · '+Math.round(x.memory_bytes/1024**3)+' GB':'' )])],form.device)+
     '<div class="field"><label>Installation profile · Automatic</label><div class="inferred-profile"><strong>'+esc(profile?profileName(form.profile,profile.label):(state.catalog?'No compatible profile':'Waiting for version configuration'))+'</strong></div></div></div>'+
     '<p class="profile-stack">'+esc(profile?'Python '+profile.python+' · '+profile.torch:'Select a version to find the right packages for your GPU.')+'</p>'+
+    hardwareNotices()+
     (state.catalog&&!form.profile?notice(devices.length?'This version has no supported profile for the selected GPU. Choose another detected GPU or version.':'No supported GPU was detected. Check the GPU driver, then refresh hardware.','error'):'')+
     button('refresh-hardware','Refresh hardware','small',busyJob())+
     '</section><section class="install-step" aria-labelledby="destination-step"><div class="form-title"><span class="step">3</span><div><h3 id="destination-step">'+(maintaining?'Update options':'Choose where to install')+'</h3><p class="hint">'+(maintaining?'Keep the current environment when compatible, or create a separate one.':'Python and packages will be installed automatically in this folder.')+'</p></div></div>'+
@@ -253,10 +255,10 @@ function savedVersionRow(version){
 function diagnostics(){
   const hardware=state.hardware,info=state.inspection,packages=info?.inspection?.packages||{};
   return heading("DIAGNOSTICS","Know what is ready.","Inspect this computer and the selected installation.",button("refresh-diagnostics","Refresh checks"))+
-    html('<div class="grid2"><section class="card"><div class="row"><h2>Manager runtime</h2><span class="pill {runtimeClass}">{runtime}</span></div><p class="hint">Bundled Python and uv are checked before the worker starts.</p><div class="path-block path">{data}</div></section><section class="card"><h2>This computer</h2><div class="metric-value">{ram}</div><p class="hint">{platform}</p></section></div><div class="spacer"></div><section class="card"><h2>Detected GPUs</h2><ul class="list">{gpus}</ul><p class="footer-note">Hardware detection does not establish GPU execution or generation quality.</p></section><section class="card"><div class="row"><h2>Selected environment</h2><span class="pill">{status}</span></div><p class="path">{python}</p><p class="metric-detail">{environment}</p>{error}{packages}<p class="footer-note">These are interpreter and package metadata checks. Server readiness and generation validation are separate.</p></section><div class="actions">{export}<span class="hint">Includes local paths and operation logs. Saved locally; never uploaded.</span></div>',{
+    html('<div class="grid2"><section class="card"><div class="row"><h2>Manager runtime</h2><span class="pill {runtimeClass}">{runtime}</span></div><p class="hint">Bundled Python and uv are checked before the worker starts.</p><div class="path-block path">{data}</div></section><section class="card"><h2>This computer</h2><div class="metric-value">{ram}</div><p class="hint">{platform}</p></section></div><div class="spacer"></div><section class="card"><h2>Detected GPUs</h2><ul class="list">{gpus}</ul>{gpuNotices}<p class="footer-note">Hardware detection does not establish GPU execution or generation quality.</p></section><section class="card"><div class="row"><h2>Selected environment</h2><span class="pill">{status}</span></div><p class="path">{python}</p><p class="metric-detail">{environment}</p>{error}{packages}<p class="footer-note">These are interpreter and package metadata checks. Server readiness and generation validation are separate.</p></section><div class="actions">{export}<span class="hint">Includes local paths and operation logs. Saved locally; never uploaded.</span></div>',{
       runtimeClass:state.runtime_error?"amber":"green",runtime:state.runtime_error?"Needs attention":"Verified",data:esc(state.data_directory),
       ram:hardware?.ram_bytes?Math.round(hardware.ram_bytes/1024**3)+" GB RAM":"Waiting for hardware check",platform:esc(hardware?[hardware.platform,hardware.machine].join(" · "):""),
-      gpus:(hardware?.devices||[]).map(x=>'<li><div><strong>'+esc(x.name)+'</strong><p>'+esc(x.id)+'</p></div><span class="pill">'+(x.memory_bytes?Math.round(x.memory_bytes/1024**3)+" GB":esc(x.vendor))+'</span></li>').join("")||'<li><p class="hint">No device inventory yet. Run Refresh checks.</p></li>',
+      gpus:(hardware?.devices||[]).map(x=>'<li><div><strong>'+esc(x.name)+'</strong><p>'+esc(x.id)+'</p></div><span class="pill">'+(x.memory_bytes?Math.round(x.memory_bytes/1024**3)+" GB":esc(x.vendor))+'</span></li>').join("")||'<li><p class="hint">No device inventory yet. Run Refresh checks.</p></li>',gpuNotices:hardwareNotices(),
       environment:esc(environmentDetails(info?.inspection)),status:esc(info?.inspection?.status||"Not checked"),python:esc(info?.python||selected()?.python||"Add an installation to inspect its environment."),error:info?.inspection?.error?notice(esc(info.inspection.error),"error"):"",
       packages:Object.keys(packages).length?'<table><thead><tr><th>Package</th><th>Installed version</th></tr></thead><tbody>'+Object.entries(packages).filter(([,v])=>v).map(([k,v])=>'<tr><td>'+esc(k)+'</td><td>'+esc(v)+'</td></tr>').join("")+'</tbody></table>':"",export:button("export","Export diagnostic report…")
     });
@@ -266,7 +268,31 @@ function environmentDetails(info){
   if(info.status!=="inspected")return info.error||"Environment unavailable";
   return ["Python "+info.python,"PyTorch "+(info.packages.torch||"not installed"),"CUDA "+(info.cuda||(info.packages.torch?"not included in this PyTorch build":"not installed")),...(info.conda_environment?["Conda: "+info.conda_environment]:[])].join("\n");
 }
-function jobLog(job){return job.events.map(e=>e.text||([e.title,e.message].filter(Boolean).join(" — ")||(e.type==="finished"?"Operation "+(e.result?.status||"completed")+(e.result?.error?": "+e.result.error.message:""):e.type==="server_ready"?"Server ready: "+e.url:""))+"\n").join("").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g,"").slice(-180000);}
+// Console text as a terminal shows it: output chunks joined as they came (they carry their own line ends), a carriage return or a
+// cursor move rewriting the line it points at (progress bars), other escape sequences (colours) dropped.
+function terminalText(text){
+  const lines=[""];let row=0,col=0;
+  for(const m of text.matchAll(/\x1b\[([0-9;?]*)[ -\/]*([@-~])|\x1b[@-_]?|\r?\n|\r|[^\x1b\r\n]+/g)){
+    const s=m[0],n=parseInt(m[1])||1;
+    if(s.endsWith("\n")){row++;col=0;if(row===lines.length)lines.push("");}
+    else if(s==="\r")col=0;
+    else if(m[2]==="A"||m[2]==="F"){row=Math.max(0,row-n);if(m[2]==="F")col=0;}
+    else if(m[2]==="B"||m[2]==="E"){row+=n;while(lines.length<=row)lines.push("");if(m[2]==="E")col=0;}
+    else if(m[2]==="G")col=n-1;
+    else if(m[2]==="K")lines[row]=m[1]==="2"?"":m[1]==="1"?" ".repeat(col)+lines[row].slice(col):lines[row].slice(0,col);
+    else if(!m[2]&&s[0]!=="\x1b"){const line=lines[row];lines[row]=line.slice(0,col).padEnd(col)+s+line.slice(col+s.length);col+=s.length;}
+  }
+  return lines.join("\n");
+}
+function jobLog(job){
+  let text="";
+  for(const e of job.events){
+    if(e.type==="log"){text+=e.text;continue;}
+    const line=[e.title,e.message].filter(Boolean).join(" — ")||(e.type==="finished"?"Operation "+(e.result?.status||"completed")+(e.result?.error?": "+e.result.error.message:""):e.type==="server_ready"?"Server ready: "+e.url:"");
+    if(line)text+=(text&&!text.endsWith("\n")?"\n":"")+line+"\n";
+  }
+  return terminalText(text).slice(-180000);
+}
 function consoleMarkup(job,id,placeholder){
   const attributes='data-id="'+(job?.id||"")+'"';
   const actions=[

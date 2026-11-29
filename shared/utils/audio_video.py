@@ -380,6 +380,20 @@ def _video_frame_tensor_to_uint8(frame, normalize=True, value_range=(-1, 1)):
     return frame.mul_(255.0).round_().clamp_(0, 255).to(torch.uint8).cpu().contiguous().numpy()
 
 
+def _append_video_chunk(writer, chunk, normalize, value_range):
+    if chunk.ndim != 4:
+        writer.append_data(chunk)
+        return
+    frames = chunk if chunk.shape[-1] in (1, 3, 4) else chunk.permute(1, 2, 3, 0)
+    for index in range(len(frames)):
+        pixels = _video_frame_tensor_to_uint8(frames[index], normalize=normalize, value_range=value_range)
+        # imageio-ffmpeg holds its last input while waiting for the next one.
+        # A contiguous NumPy view of one frame can keep the whole chunk alive.
+        if index + 1 == len(frames) and not pixels.flags.owndata:
+            pixels = pixels.copy()
+        writer.append_data(pixels)
+
+
 def _crf_from_video_codec(codec_key: str | None, default: str = "18") -> str:
     codec_key = str(codec_key or "").strip().lower()
     if re.fullmatch(r"\d+", codec_key):
@@ -886,17 +900,9 @@ def save_video(tensor,
                             writer.append_data(frame)
                 elif isinstance(tensor, FrameChunks) or isinstance(tensor, (list, tuple)) and tensor and torch.is_tensor(tensor[0]):
                     for chunk in tensor:
-                        if chunk is None:
-                            continue
-                        if chunk.ndim == 4:
-                            if chunk.shape[-1] in (1, 3, 4):
-                                frames = chunk
-                            else:
-                                frames = chunk.permute(1, 2, 3, 0)
-                            for frame in frames:
-                                writer.append_data(_video_frame_tensor_to_uint8(frame, normalize=normalize, value_range=value_range))
-                        else:
-                            writer.append_data(chunk)
+                        if chunk is not None:
+                            _append_video_chunk(writer, chunk, normalize, value_range)
+                        del chunk  # release the views before the iterator computes its next window
                 else:
                     for frame in tensor:
                         writer.append_data(frame)

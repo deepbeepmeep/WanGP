@@ -1502,3 +1502,12 @@ class family_handler():
             model_mode = inputs["model_mode"]
             inputs["video_length"] = 5 if model_mode==0 else 29
             inputs["image_mode"] = 0 if model_mode==2 else 1
+
+        if model_def.get("self_refiner", False):  # an enabled Self Refiner without rules takes the plan suggested for this schedule
+            from shared.utils.self_refiner import fill_automatic_plan, shifted_grid_sigmas
+            slots = [slot.strip() for slot in (inputs.get("custom_sigmas") or "").split(";")]
+            try:  # a fully explicit custom schedule is the schedule; otherwise the shifted grid of the default schedulers
+                sigmas = [float(value) for slot in slots for value in slot.split(",") if value.strip()] if all(slots) else shifted_grid_sigmas(inputs["num_inference_steps"], inputs["flow_shift"])
+            except ValueError:  # malformed custom sigmas: WanGP reports them
+                return None
+            return fill_automatic_plan(inputs, sigmas)

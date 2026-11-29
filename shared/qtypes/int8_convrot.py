@@ -567,5 +567,9 @@ class Int8RowsExperts(NativeExpertFormat):
     def dequantize_matrix(self, weight, scale, block):
         return weight.float() * scale.float()
 
+    def dequantize_experts(self, bank, pointers, experts):
+        from shared.kernels import expert_dequant_triton
+        return expert_dequant_triton.int8_rows(pointers, experts, bank.hidden, bank.intermediate, bank.rotation)
+
 
 EXPERT_FORMATS = (Int8RowsExperts(),)

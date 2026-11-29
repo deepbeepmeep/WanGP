@@ -5,6 +5,7 @@ from importlib.util import find_spec
 import os
 import sys
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
 
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -39,12 +40,12 @@ try:
 except:
     triton_installed = False
 
-# Select the SM120 dense kernels of SageGP from tensor metadata. Experimental asymmetric paths retain their opt-in.
+# Select the SM120 / SM121 dense kernels of SageGP from tensor metadata. Experimental asymmetric paths retain their opt-in.
 _routed = None
 _wide = None
 _fp4_scores = None
 _precise = None
-if (major, minor) == (12, 0) and triton_installed:
+if (major, minor) in ((12, 0), (12, 1)) and triton_installed:
     from triton import language as _tl
     if hasattr(_tl, "dot_scaled") and tuple(int(n) for n in triton.__version__.split(".")[:2]) >= (3, 6):
         try:
@@ -53,6 +54,10 @@ if (major, minor) == (12, 0) and triton_installed:
         except ImportError:
             pass
         else:
+            # RTX Spark (12.1) needs a SageGP with sm_121a images: 1.0.2 and earlier ship sm_120a only, which 12.1 cannot load
+            if (major, minor) == (12, 1) and not (Path(_precise.__file__).with_name("cubins") / "dense_sm121a.cubin").exists():
+                _wide = _routed = _fp4_scores = _precise = None
+        if _fp4_scores is not None:
             from shared.kernels.dispatch import choose as _choose
             _sagegp_hooks.register_constant = cuda_graphs.register_constant
             _sagegp_hooks.notice = lambda operation: _choose(operation, owned_triton=True)

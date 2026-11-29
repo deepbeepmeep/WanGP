@@ -373,6 +373,16 @@ H3_STANDARD_SAMPLER_INFOS = """
 - **Ralston 2S:** in **Sampler Solver / Scheduler**, select **Ralston 2S** to use the anchored deterministic second-order Runge-Kutta sampler. It evaluates H3 at the start and two-thirds point of every interval, anchors the second prediction to the interval start, then combines both predictions with Ralston's `1/4, 3/4` weights. This can reduce numerical integration error and may improve fine-detail retention, motion stability, and audio/video coherence. Perceptual improvements are prompt-dependent and are not guaranteed. Its second prediction depends on the first, so they cannot run in parallel: Ralston performs two full transformer predictions per step and sampling is approximately **2x slower** than Euler or RES Multistep at the same step count. Spectrum Feature Forecasting is unsupported with Ralston 2S.
 """
 
+H3_SELF_REFINER_INFOS = """
+### Self Refiner
+
+In **Quality**, **Self Refiner** predicts some steps again from a re-noised copy of their own prediction and keeps the regions where the predictions disagree, which can steady layout and motion and remove flicker. With no rules it is automatic: it picks the steps whose noise level is where layout and motion settle, with 3 predictions on the noisiest of them and 2 on the next ones (steps 2-5 and 6-10 of 20, or steps 1 and 2 of a 4-step accelerated generation), for about 1.5x to 1.8x the denoising time, and records the plan it used with the output. Rules replace the automatic plan: each gives a range of steps (counted from 0) and the number of predictions per step (**Iterations**: 1 adds nothing, 3 costs two extra predictions per step). **Strength** below 1 keeps part of the previous noise, for gentler changes. **Uncertainty Threshold** leaves regions alone once successive predictions agree within it (0 refines everything). Two-phase generations refine phase 1. The Self Refiner requires the Euler sampler and No Skipping. On few-step accelerated models each extra prediction is closer to a new sample than to a correction: a Strength below 1 or an Uncertainty Threshold keeps more of the first one.
+"""
+SELF_REFINER_DEEPY_INFOS = (" Self Refiner (Euler only, No Skipping): `self_refiner_setting` 1 or 2 (uncertainty norm) enables it. An empty `self_refiner_plan` is"
+                            " automatic: steps chosen from the schedule's noise levels (about 1.5-1.8x the denoising time), recorded with the output; otherwise"
+                            " `start-end:predictions[@strength]` rules on 0-based steps, a second plan after `;` for phase 2 (not with phase 2 tiling)."
+                            " `self_refiner_f_uncertainty` > 0 keeps regions once predictions agree.")
+
 PIKA_INFOS = """
 
 ### Pika H3 Flex
@@ -524,7 +534,7 @@ HYPERFLOW_DEEPY_INFOS = (" HyperFlow H3 Flash (Video Rebirth's compressed few-st
                          "at `0;1`; phase 2 keeps the phase-1 draft as its only reference video (faces, lip sync, text and layout follow it). A step is slightly faster than Pruned: 6 steps take about a third "
                          "less denoising time than 8-step PDD, 4 steps about half; 15 GB checkpoint. LoRAs for the matching base model apply partially (removed "
                          "blocks skipped, timestep part approximated); never add accelerator LoRAs.")
-H3_RUNTIME_INFOS = H3_PHASE_INFOS + H3_PHASE_ACCELERATOR_INFOS + H3_AUDIO_REFINEMENT_INFOS + H3_SPEED_INFOS + H3_STANDARD_SAMPLER_INFOS + H3_COMMON_RUNTIME_INFOS
+H3_RUNTIME_INFOS = H3_PHASE_INFOS + H3_PHASE_ACCELERATOR_INFOS + H3_AUDIO_REFINEMENT_INFOS + H3_SPEED_INFOS + H3_STANDARD_SAMPLER_INFOS + H3_SELF_REFINER_INFOS + H3_COMMON_RUNTIME_INFOS
 H3_HYPERFLOW_RUNTIME_INFOS = HYPERFLOW_INFOS.rstrip("\n") + H3_COMMON_RUNTIME_INFOS
 H3_PDD_RUNTIME_INFOS = PDD_INFOS + H3_SPEED_INFOS + H3_COMMON_RUNTIME_INFOS
 DWD_INFOS = """
@@ -681,6 +691,58 @@ def _get_audio_generator_model_def(model_def):
     }
 
 
+def _with_self_refiner(result):
+    result.update(self_refiner=True, self_refiner_max_plans=2, infos=result["infos"] + H3_SELF_REFINER_INFOS, deepy_infos=result["deepy_infos"] + SELF_REFINER_DEEPY_INFOS)
+    return result
+
+
+def _refiner_phase_1_sigmas(base_model_type, model_def, inputs):
+    """The sigma each phase-1 step starts from, as the pipeline builds it (None when the custom sigmas do not parse: WanGP reports them)."""
+    steps = int(inputs["num_inference_steps"])
+    custom = (inputs["custom_sigmas"] or "").split(";")[0].strip() if model_def.get("custom_sigmas", False) else ""
+    if custom:
+        try:
+            return [float(value) for value in custom.split(",") if value.strip()]
+        except ValueError:
+            return None
+    if model_def.get("dwd", 0):
+        from .dwd import pi_h3_sigmas
+        return pi_h3_sigmas(steps)
+    if base_model_type in H3_IMAGE_ARCHITECTURES:
+        from .h3_image import h3_image_sigmas
+        return h3_image_sigmas(steps)
+    if base_model_type == P_H3_IMAGE_ARCHITECTURE:
+        from .p_h3_image import p_h3_image_sigmas
+        return p_h3_image_sigmas(steps)
+    if base_model_type == VIGGLE_REMAKE_ARCHITECTURE:
+        from .viggle import VIGGLE_REMAKE_SIGMAS
+        return VIGGLE_REMAKE_SIGMAS[model_def.get("viggle_remake_mode", "swap")]
+    if model_def.get("hyperflow", False):
+        from .hyperflow import video_sigmas
+        return video_sigmas(steps)
+    from shared.utils.self_refiner import shifted_grid_sigmas
+    return shifted_grid_sigmas(steps, FASTH3_VIDEO_SHIFT if model_def.get("fasth3", False) else inputs["flow_shift"])  # FastH3 also scales its grid by its checkpoint's grid_max_t
+
+
+def _validate_self_refiner(base_model_type, model_def, inputs):
+    if not inputs["self_refiner_setting"]:
+        return None
+    if not model_def.get("self_refiner", False):
+        inputs["self_refiner_setting"] = 0
+        return None
+    if inputs["sample_solver"] != "euler":
+        return "The Self Refiner requires the Euler sampler"
+    if inputs["skip_steps_cache_type"]:
+        return "The Self Refiner requires No Skipping"
+    from shared.utils.self_refiner import fill_automatic_plan, normalize_self_refiner_plan
+    if int(inputs["guidance_phases"]) > 1 and "~" in (inputs["video_prompt_type"] or ""):
+        plans = normalize_self_refiner_plan(inputs["self_refiner_plan"], max_plans=2)[0]
+        if len(plans) > 1 and plans[1]:
+            return "The Self Refiner has no phase 2 rules with phase 2 tiling: remove the plan after ';'"
+    sigmas = _refiner_phase_1_sigmas(base_model_type, model_def, inputs)
+    return None if sigmas is None else fill_automatic_plan(inputs, sigmas, max_plans=2)
+
+
 class family_handler:
     @staticmethod
     def query_supported_types():
@@ -731,7 +793,7 @@ class family_handler:
     @staticmethod
     def query_model_def(base_model_type, model_def):
         if base_model_type in H3_IMAGE_ARCHITECTURES:
-            return query_h3_image_def(base_model_type == H3_IMAGE_PRUNED_ARCHITECTURE, {
+            result = query_h3_image_def(base_model_type == H3_IMAGE_PRUNED_ARCHITECTURE, {
                 "text_encoder_folder": TEXT_ENCODER_FOLDER,
                 "text_encoder_URLs": [build_hf_url(REPO_ID, TEXT_ENCODER_FOLDER, filename) for filename in (TEXT_ENCODER_BF16, TEXT_ENCODER_INT8)],
                 "system_configs": {
@@ -745,8 +807,9 @@ class family_handler:
                     "distilled_4b": DISTILLED_TEXT_ENCODER_CONFIG,
                 },
             }, H3_DENOISING_PRIORITY_INFOS)
+            return _with_self_refiner(result)
         if base_model_type == P_H3_IMAGE_ARCHITECTURE:  # phase 2 adds the FL2VA LoRA Accelerator when no accelerator has a phase-2 multiplier
-            return {**query_p_h3_image_def(H3_DENOISING_PRIORITY_INFOS), TURBO_LORA_KEY: build_hf_url(REPO_ID, "loras", TURBO_LORA_FILE)}
+            return _with_self_refiner({**query_p_h3_image_def(H3_DENOISING_PRIORITY_INFOS), TURBO_LORA_KEY: build_hf_url(REPO_ID, "loras", TURBO_LORA_FILE)})
         if base_model_type == VIGGLE_ARCHITECTURE:
             result = family_handler.query_model_def(REF2VA_PRUNED_ARCHITECTURE, model_def)
             result.pop("resolution_budget_tiled", None)
@@ -755,9 +818,9 @@ class family_handler:
                 "spoken_line_prompt": None,  # its prompt is fixed
                 "device_explicit": True,
                 "specialities": [{"name": "character replacement"}, {"name": "motion transfer"}],
-                "infos": VIGGLE_INFOS,
+                "infos": VIGGLE_INFOS + H3_SELF_REFINER_INFOS,
                 "prompt_infos": "Viggle uses a fixed prompt. Prepare the character replacement in the Edited Reference Frame; generation prompt text is ignored.",
-                "deepy_infos": "Viggle combines `video_guide` with one edited frame from that video in `image_refs` (reference mode `I`, Control Video mode `VU`). Edit the character while preserving that frame's pose, props, background, framing and dimensions; any clear source frame works. The video supplies motion/camera, the edited frame supplies appearance. Windows are fixed at 124 frames with 18-frame overlap by default. `audio_prompt_type`: empty = model audio; `A` = `audio_guide`; `K` = control-video soundtrack. Audio conditioning is experimental: use synchronized audio. A full input track is reused; a shorter one allows generated audio afterward.",
+                "deepy_infos": "Viggle combines `video_guide` with one edited frame from that video in `image_refs` (reference mode `I`, Control Video mode `VU`). Edit the character while preserving that frame's pose, props, background, framing and dimensions; any clear source frame works. The video supplies motion/camera, the edited frame supplies appearance. Windows are fixed at 124 frames with 18-frame overlap by default. `audio_prompt_type`: empty = model audio; `A` = `audio_guide`; `K` = control-video soundtrack. Audio conditioning is experimental: use synchronized audio. A full input track is reused; a shorter one allows generated audio afterward." + SELF_REFINER_DEEPY_INFOS,
                 "deepy_prompt_infos": "Express the replacement through the Edited Reference Frame. Viggle uses a fixed built-in prompt; generation text is ignored.",
                 "text_encoder_URLs": [], "text_encoder_folder": None, "system_configs": {},
                 "prompt_enhancer_def": {"selection": [], "labels": {}, "default": ""},
@@ -796,9 +859,9 @@ class family_handler:
                                 if mode == "swap" else
                                 [{"name": "video object and scene editing", "aliases": ["object removal", "background replacement", "weather change"], "description": "Removes, replaces or adds objects and changes setting, weather or light from painted frames, keeping people and motion."}],
                 "video_edit": {"kind": mode, "input": "painted_frames", "pins": True, "max_images": VIGGLE_REMAKE_MAX_PICTURES, "continuation_overlap": VIGGLE_REMAKE_OVERLAP},
-                "infos": VIGGLE_REMAKE_INFOS[mode],
+                "infos": VIGGLE_REMAKE_INFOS[mode] + H3_SELF_REFINER_INFOS,
                 "prompt_infos": VIGGLE_REMAKE_PROMPT_INFOS,
-                "deepy_infos": VIGGLE_REMAKE_DEEPY_INFOS[mode],
+                "deepy_infos": VIGGLE_REMAKE_DEEPY_INFOS[mode] + SELF_REFINER_DEEPY_INFOS,
                 "deepy_prompt_infos": VIGGLE_REMAKE_DEEPY_PROMPT_INFOS,
                 "prompt_enhancer_def": {"selection": ["TI"], "labels": {"TIV": "A Remake Prompt from Text + {image_inputs}"}, "default": ""},  # it cannot see the source video: without the painted frames it invents what they show
                 "text_prompt_enhancer_instructions": VIGGLE_REMAKE_ENHANCER_INSTRUCTIONS[mode],
@@ -838,8 +901,8 @@ class family_handler:
                                   "description": "Drive motion and structure with a pose, depth, edge, shape or grayscale control video."},
                                  {"name": "video inpainting", "description": "Regenerate a masked area of a video."},
                                  {"name": "video outpainting", "description": "Extend the video canvas using ControlNet's visible-source and border-mask conditioning."}],
-                "infos": CONTROL_INFOS + H3_SPEED_INFOS + H3_STANDARD_SAMPLER_INFOS + PIKA_INFOS + DMAD_INFOS + H3_COMMON_RUNTIME_INFOS + (PRUNED_INFOS if pruned else ""),
-                "deepy_infos": CONTROL_DEEPY_INFOS + PIKA_DEEPY_INFOS + DMAD_DEEPY_INFOS,
+                "infos": CONTROL_INFOS + H3_SPEED_INFOS + H3_STANDARD_SAMPLER_INFOS + H3_SELF_REFINER_INFOS + PIKA_INFOS + DMAD_INFOS + H3_COMMON_RUNTIME_INFOS + (PRUNED_INFOS if pruned else ""),
+                "deepy_infos": CONTROL_DEEPY_INFOS + PIKA_DEEPY_INFOS + DMAD_DEEPY_INFOS + SELF_REFINER_DEEPY_INFOS,
                 "prompt_infos": FL2VA_PROMPT_INFOS, "deepy_prompt_infos": FL2VA_DEEPY_PROMPT_INFOS,
                 "v2i_switch_supported": False, "image_outputs": False,
                 "guidance_max_phases": 1, "lock_guidance_phases": True, "lora_multiplier_phases": 1, "phase_2_spatial_tiling": False, "inference_steps2": False,
@@ -903,6 +966,8 @@ class family_handler:
             "visible_phases": 0,
             "lora_multiplier_phases": 1 if single_phase else 2,
             "phase_2_spatial_tiling": not single_phase,
+            "self_refiner": not model_def.get("world_outputs", False),  # Predict-and-Perturb on the Euler sampler
+            "self_refiner_max_plans": 2,
             "custom_sigmas": not single_phase and not ptd,
             "resolution_budget": "2048x2048",
             **({"resolution_budget_tiled": "3840x2176"} if not single_phase else {}),
@@ -1179,6 +1244,9 @@ class family_handler:
             result["deepy_infos"] += DWD_DEEPY_INFOS.format(steps=dwd)
         else:
             result["deepy_infos"] += " Two-phase generation uses `num_inference_steps2` (default 3) for final enhancement and `switch_threshold` for its starting noise. LoRA Accelerators before `|` with any nonzero phase-2 multiplier replace the automatic LoRA Accelerator (Lightx2v 4 Steps) together, at their specified multipliers; if all are zero, the automatic one is used. `1;0` means phase 1 only, `1;0.6` sets phase 2 to 0.6, and `1` applies to both phases. LoRAs after `|` keep their multipliers."
+        result["deepy_infos"] += SELF_REFINER_DEEPY_INFOS
+        if fixed_schedule:  # H3_RUNTIME_INFOS carries the section for the others
+            result["infos"] += H3_SELF_REFINER_INFOS
         if vdn:
             result["deepy_infos"] += " VDN loads its acceleration LoRA automatically and defaults to 8 steps."
         if result["custom_sigmas"] and hyperflow:
@@ -1252,6 +1320,11 @@ class family_handler:
 
     @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):
+        error = family_handler._validate_generative_settings(base_model_type, model_def, inputs)
+        return error if error is not None else _validate_self_refiner(base_model_type, model_def, inputs)
+
+    @staticmethod
+    def _validate_generative_settings(base_model_type, model_def, inputs):
         if int(inputs["image_mode"]) > 0 and int(inputs["batch_size"]) > 1:  # images denoised together share one schedule and the standard attention
             if int(inputs["guidance_phases"]) > 1:
                 return "MiniMax H3 generates several images at once in one phase: set Number of Images to 1 for two phases"

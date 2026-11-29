@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 import gradio as gr
+from mmgp import runtime as mmgp_runtime
 from shared.utils.config_store import config_lock, write_config
 
 from shared.deepy.onboarding import deepy_performance_warning
@@ -33,6 +34,7 @@ from shared.deepy.config import (
     DEEPY_TYPE_KEY,
     DEEPY_TYPE_PRIME,
     DEEPY_VRAM_MODE_KEY,
+    DEEPY_VRAM_MODE_ALWAYS_LOADED,
     DEEPY_VRAM_MODE_UNLOAD,
     DEEPY_QWEN_ENHANCER_IDS,
     deepy_available,
@@ -372,6 +374,8 @@ class DeepyController:
         server_config = self._server_config()
         if not normalize_deepy_enabled(server_config.get(DEEPY_ENABLED_KEY, 0)) or is_remote_engine(resolve_role_engine(server_config, "deepy")):
             return DEEPY_VRAM_MODE_UNLOAD
+        if mmgp_runtime.shared_memory():  # VRAM and RAM are one memory: Deepy stays, in VRAM or parked in reserved RAM (no reload after a tool)
+            return DEEPY_VRAM_MODE_ALWAYS_LOADED
         return normalize_deepy_vram_mode(server_config.get(DEEPY_VRAM_MODE_KEY, DEEPY_VRAM_MODE_UNLOAD))
 
     def get_deepy_type(self) -> str:

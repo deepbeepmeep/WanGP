@@ -450,14 +450,14 @@ This selects the language and vision model that understands requests, plans work
 - **Qwen3.5VL Abliterated 9B** understands more complex instructions and media better than 4B, with higher VRAM and RAM use. **Recommended for:** the best general Deepy Zero experience when it fits comfortably.
 - **Qwen3.8VL Uncensored 27B** offers the strongest local planning, knowledge and image understanding for Deepy Prime, but needs considerably more memory and takes longer to load. On GPUs with less than 16 GB of VRAM, choose one of its **Bonsai PTQ1_0** quantizations (2.0 or 2.5, see below), whose weights take less than 6 GB. **Recommended for:** local Prime and complex multimedia projects.
 - **Qwen3.8VL Flash-Next 125B** is much larger than the VRAM of a PC: it keeps in VRAM what the current conversation uses and leaves the rest in RAM and on the drive, so it stays usable on 12 GB GPUs and gets faster as a conversation goes on. It needs an 80 GB download on a fast SSD and about 64 GB of RAM: with less, it spends its time reading the drive. Long prompts take longer to read than with the 27B. **Recommended for:** local Prime on a PC with plenty of RAM, when you want the largest local model.
-- **Inkling 2 Mini VL Uncensored** is a fast, uncensored local model for text and images, for Deepy Zero and Deepy Prime: it plans multi-step work, calls several tools in one step, reads text in screenshots and pictures, and thinks briefly before each action, so its answers start quickly. It uses about 20 GB of VRAM with its context cache (about 1 GB more with Speculative Decoding) and has a single version: a 20 GB download, no quantization to choose. **Recommended for:** local Deepy on a GPU with 24 GB of VRAM or more, when response speed matters.
+- **Inkling 2 Mini VL Uncensored** is a fast, uncensored local model for text and images, for Deepy Zero and Deepy Prime: it plans multi-step work, calls several tools in one step, reads text in screenshots and pictures, and thinks briefly before each action, so its answers start quickly. The default NVFP4 model uses about 20 GB of VRAM with its context cache. The GSQ-RCO Q2_K_XL option has a 9.98 GB text checkpoint and supports 12 GB GPUs through MMGP expert offloading. Both use the same 20 Unbound attention weights, vision tower and optional DSpark drafter. [WanGP checkpoint](https://huggingface.co/DeepBeepMeep/Inkling_2/blob/main/Inkling_2_Mini/Inkling-2-Mini-Uncensored-GSQ-RCO-Q2_K_XL.gguf) · [DASLab quantization](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
 - **A remote LLM** avoids loading the language model on the WanGP GPU and may provide stronger reasoning, but adds network latency and sends conversation content to the configured provider. Remote engines require Prime. **Recommended for:** Prime when local memory is insufficient or a supported remote engine is preferred. Review [Remote LLMs](REMOTE_LLMS.md) before using one with private media or instructions.
 
 Changing the engine can require new model downloads and a runtime reload.
 
-### Qwen LLM Quantization
+### Local LLM Quantization
 
-Quantization trades model quality for lower VRAM/RAM use. It is shown only for local Qwen engines. Inkling 2 Mini has a single version, shown for information.
+Quantization is available for local Qwen and Inkling engines. For Inkling 2 Mini, choose NVFP4 for original precision or GSQ-RCO Q2_K_XL for a smaller expert bank.
 
 For Qwen3.5:
 

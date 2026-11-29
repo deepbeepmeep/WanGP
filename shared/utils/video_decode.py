@@ -667,8 +667,15 @@ def decode_video_frame_indices_ffmpeg(video_path, frame_indices, bridge="torch",
 
 
 def _read_rate(metadata, target_fps):
-    """The rate a video's frames are counted at when read at target_fps. Read at its own rate, rounded or real, it keeps every frame: 23.976 at 24 or at 23.976."""
-    return float(target_fps) if abs(float(metadata["fps_float"] or 0) - float(target_fps)) < 0.1 else metadata["fps"] if metadata["fps"] > 0 else max(1, int(round(metadata["fps_float"] or 0)))
+    """The rate a video's frames are counted at when read at target_fps. Read at its own rate, rounded or real, it keeps every frame: 23.976 at 24 or at 23.976.
+    A rate within 0.2 % of an integer (NTSC's 1000 / 1001: 23.976, 29.97, 59.94) counts as that integer, any other as it is: a 12.5 fps video read
+    as 12 fps would fall behind by a frame every two seconds."""
+    real = float(metadata["fps_float"] or 0)
+    if abs(real - float(target_fps)) < 0.1:
+        return float(target_fps)
+    if real <= 0:
+        return max(1, metadata["fps"])
+    return float(round(real)) if abs(real - round(real)) <= real * 0.002 else real
 
 
 def _frames_read(metadata, frame_count, target_fps):

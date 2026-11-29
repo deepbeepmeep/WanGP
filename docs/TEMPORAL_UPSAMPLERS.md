@@ -101,6 +101,8 @@ its `setting` name. See
 
 ## Runtime Contract
 
+Temporal handlers can also implement the shared [queue-time request validation hook](SPATIAL_UPSAMPLERS.md#queue-time-request-validation).
+
 `temporal_upsample(...)` receives the current decoded sample, an optional
 `previous_last_frame` for chunk continuity, and the current `fps`. It must return:
 

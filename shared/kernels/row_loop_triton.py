@@ -336,3 +336,86 @@ def gate_heads_at(query, gates, counter, first, step):
 
 from shared.kernels.triton_compilation_log import install_triton_compilation_logger
 install_triton_compilation_logger()
+
+
+_INDEX_INTS = ["N", "FIRST", "STEP", "LDX", "LDY"]
+
+
+@triton.jit(do_not_specialize=_INDEX_INTS + ["OFFSET"], do_not_specialize_on_alignment=_INDEX_INTS + ["INDEX"])
+def _gather_rms_norm(X, Y, INDEX, WEIGHT, COUNTER, N, FIRST, STEP, LDX, LDY, EPS, OFFSET, D, BLOCK: tl.constexpr, INDEXED: tl.constexpr,
+                     COUNTED: tl.constexpr, WEIGHTED: tl.constexpr):
+    """Row r of Y = row INDEX[base + r] (INDEXED) or base + r of X, base = FIRST (+ counter * STEP), RMS-normalized times (WEIGHT + OFFSET):
+    FP32 from the loaded values to the one rounding of the store, _rms_norm_rows_'s operations."""
+    row = tl.program_id(0).to(tl.int64)
+    base = FIRST + tl.load(COUNTER) * STEP if COUNTED else FIRST
+    source = tl.load(INDEX + base + row).to(tl.int64) if INDEXED else base + row
+    col = tl.arange(0, BLOCK)
+    valid = col < D
+    x = tl.load(X + source * LDX + col, valid, 0).to(tl.float32)
+    y = x * tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(x * x, 0), D.to(tl.float32)) + EPS))
+    if WEIGHTED:
+        y = y * (tl.load(WEIGHT + col, valid, 0).to(tl.float32) + OFFSET)
+    tl.store(Y + row * LDY + col, y.to(Y.dtype.element_ty), valid)
+
+
+def gather_rms_norm(x, eps, count, index=None, weight=None, offset=0.0, out=None, counter=None, first=0, step=0):
+    """`count` rows of x (R, D), unit column stride: rows index[base + r] (index int64 / int32) or base + r, base = first (+ counter[0] *
+    step: a CUDA graph loop's turn), RMS-normalized times (weight + offset) (weight (D,), FP32 or x's dtype; offset 1 for weights stored
+    minus one), in FP32 rounded once (rms_norm_rows_'s values), into out (count, D) (new, x's dtype by default). D at most 16384."""
+    width = x.shape[1]
+    out = torch.empty((count, width), dtype=x.dtype, device=x.device) if out is None else out
+    block = triton.next_power_of_2(width)
+    _gather_rms_norm[(count,)](x, out, x if index is None else index, x if weight is None else weight, x if counter is None else counter, count, first, step,
+                               x.stride(0), out.stride(0), eps, float(offset), width, block, index is not None, counter is not None, weight is not None,
+                               num_warps=_norm_warps(block))
+    return out
+
+
+@triton.jit(do_not_specialize=_INDEX_INTS, do_not_specialize_on_alignment=_INDEX_INTS + ["INDEX"])
+def _scatter_rows(X, Y, INDEX, COUNTER, N, FIRST, STEP, LDX, LDY, D, R: tl.constexpr, B: tl.constexpr, ADD: tl.constexpr, COUNTED: tl.constexpr):
+    """Rows r < N of Y into rows INDEX[base + r] of X (base = FIRST (+ counter * STEP)), converted to X's dtype; ADD: added to them in FP32,
+    rounded once (as X[rows].add_(Y) rounds)."""
+    base = FIRST + tl.load(COUNTER) * STEP if COUNTED else FIRST
+    rows = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
+    cols = tl.program_id(1) * B + tl.arange(0, B)
+    valid = (rows < N)[:, None] & (cols < D)[None, :]
+    target = tl.load(INDEX + base + rows, rows < N, 0).to(tl.int64)
+    y = tl.load(Y + rows[:, None] * LDY + cols[None, :], valid, 0)
+    pointer = X + target[:, None] * LDX + cols[None, :]
+    if ADD:
+        y = tl.load(pointer, valid, 0).to(tl.float32) + y.to(tl.float32)
+    tl.store(pointer, y.to(X.dtype.element_ty), valid)
+
+
+def scatter_rows_(x, index, y, add=False, counter=None, first=0, step=0):
+    """Rows of x (R, ...) at index[base + r] (base = first (+ counter[0] * step)) = (add: += in FP32, rounded once) the rows of y (N, ...), in
+    x's dtype; rows 2-D after their first dimension with unit column stride, the indices distinct. In place on x."""
+    x2, y2 = x.view(x.shape[0], -1), y.reshape(y.shape[0], -1)
+    count, width = y2.shape
+    if count:
+        _scatter_rows[(triton.cdiv(count, 16), triton.cdiv(width, 256))](x2, y2, index, x2 if counter is None else counter, count, first, step,
+                                                                        x2.stride(0), y2.stride(0), width, 16, 256, add, counter is not None, num_warps=4)
+    torch.autograd.graph.increment_version(x)
+    return x
+
+
+@triton.jit(do_not_specialize=_INDEX_INTS, do_not_specialize_on_alignment=_INDEX_INTS + ["INDEX"])
+def _gather_rows(X, Y, INDEX, COUNTER, N, FIRST, STEP, LDX, LDY, D, R: tl.constexpr, B: tl.constexpr, COUNTED: tl.constexpr):
+    """Rows r < N of Y = rows INDEX[base + r] of X (base = FIRST (+ counter * STEP)), exactly."""
+    base = FIRST + tl.load(COUNTER) * STEP if COUNTED else FIRST
+    rows = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
+    cols = tl.program_id(1) * B + tl.arange(0, B)
+    valid = (rows < N)[:, None] & (cols < D)[None, :]
+    source = tl.load(INDEX + base + rows, rows < N, 0).to(tl.int64)
+    tl.store(Y + rows[:, None] * LDY + cols[None, :], tl.load(X + source[:, None] * LDX + cols[None, :], valid, 0), valid)
+
+
+def gather_rows(x, index, count, counter=None, first=0, step=0):
+    """x's rows index[base + r] for r < count (base = first (+ counter[0] * step)), a new tensor (count, *x.shape[1:]); x's rows 2-D after their
+    first dimension with unit column stride."""
+    x2 = x.view(x.shape[0], -1)
+    out = torch.empty((count, *x.shape[1:]), dtype=x.dtype, device=x.device)
+    if count:
+        _gather_rows[(triton.cdiv(count, 16), triton.cdiv(x2.shape[1], 256))](x2, out.view(count, -1), index, x2 if counter is None else counter, count, first, step,
+                                                                            x2.stride(0), x2.shape[1], x2.shape[1], 16, 256, counter is not None, num_warps=4)
+    return out

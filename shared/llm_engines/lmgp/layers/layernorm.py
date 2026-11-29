@@ -69,6 +69,16 @@ def _next_power_of_2(n: int) -> int:
     return 1 << (int(n) - 1).bit_length()
 
 
+# Rows of a pass this size or smaller (decoding, speculative verification windows of at most 9 rows) reduce with the warps chosen for a
+# decoding row (_small_batch_num_warps): a verification row then sums in the same order as decoding it alone, bit for bit (another warp
+# count, another reduction tree: greedy decoding with drafts forked from decoding without). Prefill passes keep 4 warps.
+_DECODE_PASS_ROWS = 16
+
+
+def _num_warps(norm, rows: int) -> int:
+    return norm._small_batch_num_warps if rows <= _DECODE_PASS_ROWS else 4
+
+
 class RMSNorm(nn.Module):
 
     def __init__(
@@ -143,7 +153,7 @@ class RMSNorm(nn.Module):
             HAS_RESIDUAL=False,
             STORE_RESIDUAL=False,
             BLOCK_SIZE=block_size,
-            num_warps=self._small_batch_num_warps if x_2d.shape[0] == 1 else 4,
+            num_warps=_num_warps(self, x_2d.shape[0]),
         )
         return y_2d.view_as(x)
 
@@ -172,7 +182,7 @@ class RMSNorm(nn.Module):
             HAS_RESIDUAL=True,
             STORE_RESIDUAL=True,
             BLOCK_SIZE=block_size,
-            num_warps=self._small_batch_num_warps if x_2d.shape[0] == 1 else 4,
+            num_warps=_num_warps(self, x_2d.shape[0]),
         )
         return y_2d.view_as(x), residual_out_2d.view_as(x)
 

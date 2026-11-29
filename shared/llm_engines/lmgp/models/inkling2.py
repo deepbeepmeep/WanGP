@@ -319,6 +319,14 @@ def attend(c, q, rel_logits, sinks, keys, values, positions, key_positions, wind
 class Inkling2Attention(nn.Module):
     """Queries with a learned scale and an L2 clip, keys and values through a short causal convolution, a relative-position bias for the
     last rel_extent positions, a sink logit per head, grouped queries, and a sigmoid gate on the output."""
+    module_projections = False
+    module_output_projection = False
+
+    def project(self, x, module):
+        if self.module_projections or (self.module_output_projection and module is self.wo_ud):
+            return module(x)
+        return linear(x, module.weight)
+
     def __init__(self, c, full):
         super().__init__()
         self.c, self.full = c, full
@@ -345,11 +353,11 @@ class Inkling2Attention(nn.Module):
         c, dtype, tokens = self.c, q_in.dtype, q_in.shape[0]
         # queries grow with the logarithm of their position beyond log_floor
         tau = 1.0 + c.log_alpha * torch.log(((positions + 1).float() / c.log_floor).clamp(min=1.0)) if self.full else None
-        batched = _LINEAR is not None and GROUPED_LINEAR and q_in.is_cuda and tokens <= _LINEAR.ROWS and _LINEAR.supported(q_in.device)
+        batched = not self.module_projections and _LINEAR is not None and GROUPED_LINEAR and q_in.is_cuda and tokens <= _LINEAR.ROWS and _LINEAR.supported(q_in.device)
         if batched:  # the projections of one input in one launch (each row as alone)
             q, rel, sink, gate = _LINEAR.linears([(q_in, self.wq_du.weight), (q_in, self.wr_du.weight), (q_in, self.attn_sink_proj.weight), (q_in, self.gate_attn.weight)])
         else:
-            q, rel, sink, gate = linear(q_in, self.wq_du.weight), linear(q_in, self.wr_du.weight), None, None
+            q, rel, sink, gate = self.project(q_in, self.wq_du), self.project(q_in, self.wr_du), None, None
         q = clipped(q.view(tokens, c.heads, c.head_dim), c.qk_clip, self.q_l2_clip.scale, tau)
         rel = clipped(rel.view(tokens, c.heads, c.d_rel), c.rel_clip, self.rel_l2_clip.scale, tau)
         kernels = _fused(q_in) if tokens <= CONV_FUSED_ROWS else _prefill_fused(q_in)
@@ -357,7 +365,7 @@ class Inkling2Attention(nn.Module):
             if batched:
                 k, v, *dynamic = _LINEAR.linears([(k_in, self.wk_dv.weight), (v_in, self.wv_dv.weight)] + ([(k_in, self.k_sconv.weight_proj), (v_in, self.v_sconv.weight_proj)] if self.full else []))
             else:
-                k, v, dynamic = linear(k_in, self.wk_dv.weight), linear(v_in, self.wv_dv.weight), [linear(k_in, self.k_sconv.weight_proj), linear(v_in, self.v_sconv.weight_proj)] if self.full else []
+                k, v, dynamic = self.project(k_in, self.wk_dv), self.project(v_in, self.wv_dv), [linear(k_in, self.k_sconv.weight_proj), linear(v_in, self.v_sconv.weight_proj)] if self.full else []
             taps = (lambda weights, dynamic: dict(weight=weights.static_w, dynamic=dynamic)) if self.full else (lambda weights, dynamic: dict(weight=weights.weight))
             padded = {} if _PROMPT_REAL is None else dict(real=_PROMPT_REAL)  # (a padded prompt pass: the prompt kernels)
             stored = FUSED_RING and not self.full and tokens <= CONV_FUSED_ROWS and _ATTENTION is not None and q.is_cuda and tokens <= _ATTENTION.ROWS and _ATTENTION.supported(q.device)
@@ -366,20 +374,20 @@ class Inkling2Attention(nn.Module):
             v = kernels.causal_conv(v, state.conv["v"], positions=positions, dtype=dtype, group=c.head_dim, post=2, eps=c.eps, **taps(self.v_sconv, dynamic[1] if self.full else None), **padded, **ring("values")).view(tokens, c.kv_heads, c.head_dim)
         else:
             stored = False
-            k = self._conv(state, "k", linear(k_in, self.wk_dv.weight), k_in, self.k_sconv, positions)
-            v = self._conv(state, "v", linear(v_in, self.wv_dv.weight), v_in, self.v_sconv, positions)
+            k = self._conv(state, "k", self.project(k_in, self.wk_dv), k_in, self.k_sconv, positions)
+            v = self._conv(state, "v", self.project(v_in, self.wv_dv), v_in, self.v_sconv, positions)
             k = clipped(k.view(tokens, c.kv_heads, c.head_dim), c.qk_clip, rounded=True)
             v = norm(v.view(tokens, c.kv_heads, c.head_dim), c.eps, None, dtype, True)
         fused = _ATTENTION if _ATTENTION is not None and q.is_cuda and tokens <= _ATTENTION.ROWS and _ATTENTION.supported(q.device) else None
         source = (state.keep(k, v, positions, stored=True) if stored else state.keep(k, v, positions)) if fused is not None else None
         if source is not None:  # the positions of the context read once, in place
             keys, values, table, window, *quantized = source
-            sink, gate = (sink, gate) if batched else (linear(q_in, self.attn_sink_proj.weight), linear(q_in, self.gate_attn.weight))
-            return linear(fused.attend(q, rel, self.rel_logits_proj.proj, sink, keys, values, positions, c.head_dim ** -0.5, window, table, gate, dtype,
-                                       *quantized, shared=SHARED_TILES), self.wo_ud.weight)
+            sink, gate = (sink, gate) if batched else (self.project(q_in, self.attn_sink_proj), self.project(q_in, self.gate_attn))
+            return self.project(fused.attend(q, rel, self.rel_logits_proj.proj, sink, keys, values, positions, c.head_dim ** -0.5, window, table, gate, dtype,
+                                       *quantized, shared=SHARED_TILES), self.wo_ud)
         prefill = _PREFILL_ATTENTION if _PREFILL_ATTENTION is not None and PREFILL_ATTENTION and tokens > CONV_FUSED_ROWS and q.is_cuda and _PREFILL_ATTENTION.supported(q.device) else None
         if prefill is not None:  # the cache's pages read in place, the window rows as append gives them (consecutive positions)
-            sink, gate = (sink, gate) if batched else (linear(q_in, self.attn_sink_proj.weight), linear(q_in, self.gate_attn.weight))
+            sink, gate = (sink, gate) if batched else (self.project(q_in, self.attn_sink_proj), self.project(q_in, self.gate_attn))
             bias = rel @ self.rel_logits_proj.proj
             if self.full and PREFILL_IN_PLACE:
                 keys, values, table, _, *quantized = state.keep(k, v, positions)
@@ -391,12 +399,12 @@ class Inkling2Attention(nn.Module):
                 keys, values, _ = state.append(k, v, positions)
                 output = prefill.attend(q, bias, sink, keys, values, positions, c.head_dim ** -0.5, gate, window=c.window, key_shift=c.window - 1, dtype=dtype, real=_PROMPT_REAL)
             k = v = keys = values = bias = None
-            return linear(output, self.wo_ud.weight)
+            return self.project(output, self.wo_ud)
         keys, values, key_positions = state.append(k, v, positions)
         k = v = None
-        output = attend(c, q, rel @ self.rel_logits_proj.proj, sink if batched else linear(q_in, self.attn_sink_proj.weight), keys, values, positions, key_positions, None if self.full else c.window)
+        output = attend(c, q, rel @ self.rel_logits_proj.proj, sink if batched else self.project(q_in, self.attn_sink_proj), keys, values, positions, key_positions, None if self.full else c.window)
         keys = values = None
-        return linear((output.float() * torch.sigmoid((gate if batched else linear(q_in, self.gate_attn.weight)).float())).to(dtype), self.wo_ud.weight)
+        return self.project((output.float() * torch.sigmoid((gate if batched else self.project(q_in, self.gate_attn)).float())).to(dtype), self.wo_ud)
 
 
 def static_conv_to(state, name, x, weight, positions, dtype):

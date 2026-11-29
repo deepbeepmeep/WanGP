@@ -173,11 +173,12 @@ def get_gpu_info():
         return "Apple Silicon (MPS)", "APPLE"
 
     try:
-        name = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+        rows = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=uuid,name", "--format=csv,noheader"],
             encoding='utf-8',
             stderr=subprocess.DEVNULL
-        ).strip()
+        ).splitlines()
+        name = "\n".join(name.strip() for uuid, _, name in (row.partition(",") for row in rows) if uuid.strip().startswith("GPU-"))  # without the NPU of RTX Spark laptops (DLA-...)
         return name, "NVIDIA"
     except: pass
 

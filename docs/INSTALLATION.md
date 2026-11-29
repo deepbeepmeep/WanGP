@@ -209,7 +209,7 @@ pip install sageattention==1.0.6
 For the recommended PyTorch 2.10 environment (any Python from 3.10). SageGP replaces SageAttention, so remove it first:
 ```
 pip uninstall -y sageattention
-pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.2/sagegp-1.0.2+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl
+pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.3/sagegp-1.0.3+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl
 ```
 SageGP keeps SageAttention's fastest kernels in the **CUDA Graph** compilation mode on RTX 40XX/50XX.
 
@@ -224,7 +224,7 @@ Prebuilt wheels, no compilation needed. They keep SageAttention's fastest kernel
 For the recommended PyTorch 2.10 / CUDA 13 environment (any Python from 3.10). SageGP replaces SageAttention, so remove it first:
 ```
 pip uninstall -y sageattention
-pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.2/sagegp-1.0.2+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.3/sagegp-1.0.3+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl
 ```
 The wheel needs a Linux distribution from 2018 or later (glibc 2.28). The 1 click installer picks the right wheel automatically.
 
@@ -238,13 +238,13 @@ pip install --no-build-isolation -e .
 
 ## Sparge Attention
 
-[SparseGP](https://github.com/deepbeepmeep/SparseGP) supplies **Sol3** for the Attention Type dropdown and block-sparse Sparge attention for FlashVSR. The installer offers SparseGP on RTX 20, 30, 40 and 50 series and AMD. The same wheel contains precompiled CUDA and Radeon RDNA 3/4 device images for Windows and Linux x86-64. WanGP stages Sol and Sparge projections in its shared attention kit. SparseGP ships upstream Sparge CUDA tensor-core kernels for standard block maps on Ampere and newer, dedicated compiled block-list kernels for other targets and geometries, and compiled Sol3 mixed-block attention. The packed Ada/Blackwell Sol kernels and their router load cubins directly. Version 1.2.0 adds grouped-query Sol3. On Krea 2 it packs 12 K/V heads and routes all 48 query heads independently. Sol3 can also run with WanGP's bundled mixed-block Triton kernels when the wheel is absent. In Auto mode, FlashVSR and Radial use the shared Sparge core. It selects SparseGP machine code first, then the original SpargeAttention CUDA extension if available. When neither native backend can serve the GPU, it uses compatible SparseGP or bundled WanGP Triton kernels. FlashVSR's explicit Triton setting selects the bundled kernels for that processor.
+[SparseGP](https://github.com/deepbeepmeep/SparseGP) supplies **Sol3** for the Attention Type dropdown and block-sparse Sparge attention for FlashVSR. The installer offers SparseGP on RTX 20, 30, 40 and 50 series and AMD. The same wheel contains precompiled CUDA and Radeon RDNA 3/4 device images for Windows and Linux x86-64. WanGP stages Sol and Sparge projections in its shared attention kit. SparseGP ships upstream Sparge CUDA tensor-core kernels for standard block maps on Ampere and newer, dedicated compiled block-list kernels for other targets and geometries, and compiled Sol3 mixed-block attention. The packed Ada/Blackwell Sol kernels and their router load cubins directly. Version 1.2.0 adds grouped-query Sol3. On Krea 2 it packs 12 K/V heads and routes all 48 query heads independently. Version 1.2.1 adds the packed Sol3 kernels for DGX Spark and RTX Spark GPUs (compute capability 12.1), which previously used the slower Triton kernels. Sol3 can also run with WanGP's bundled mixed-block Triton kernels when the wheel is absent. In Auto mode, FlashVSR and Radial use the shared Sparge core. It selects SparseGP machine code first, then the original SpargeAttention CUDA extension if available. When neither native backend can serve the GPU, it uses compatible SparseGP or bundled WanGP Triton kernels. FlashVSR's explicit Triton setting selects the bundled kernels for that processor.
 
 For a manual install, activate the WanGP environment with the appropriate PyTorch build. If migrating from the previous SpargeAttention distribution, uninstall it first because both provide the `spas_sage_attn` import.
 
 ```shell
 python -m pip uninstall -y spas-sage-attn
-python -m pip install https://github.com/deepbeepmeep/SparseGP/releases/download/v1.2.0/sparsegp-1.2.0-py3-none-any.whl
+python -m pip install https://github.com/deepbeepmeep/SparseGP/releases/download/v1.2.1/sparsegp-1.2.1-py3-none-any.whl
 ```
 
 Select **Sol3** in **Configuration → Performance → Attention Type** or under generation overrides. Eligible bidirectional self-attention uses INT8 mixed-block routing. When Sol3 is selected, **Settings → Configs → Sol3 Tau** sets its routing threshold (default 0.8). Conditioning, VAE decoding, cross-attention, masked calls and short sequences use a compatible dense backend. The same seed can give visibly different results from Sage2. In the SparseGP clip comparison, MiniMax H3 changed more than Wan 2.2. The first-step precision checkbox also protects the first transformer block in later steps. See the [SparseGP README](https://github.com/deepbeepmeep/SparseGP#attention-modes) for kernel coverage.
@@ -278,7 +278,7 @@ pip install flash-attn==2.8.3.post1 --no-build-isolation
 
 ## GGUF llama.cpp CUDA Kernels
 
-Version 1.0.30 accelerates GGUF models with packed MMVQ/MMQ, direct FP16/BF16 activation quantization, CUDA-graph-safe workspaces and quantized KV-cache attention.
+Version 1.0.32 adds an optional exact mode for speculative decoding, in which greedy decoding with drafts gives exactly the tokens of decoding without them. WanGP leaves it off, so Deepy and the Prompt Enhancer keep the speed of 1.0.31. Version 1.0.31 added native routed IQ expert kernels for Inkling 2 Mini Q2_K_XL on NVIDIA and AMD GPUs. It accelerates GGUF models with packed MMVQ/MMQ, direct FP16/BF16 activation quantization, CUDA-graph-safe workspaces and quantized KV-cache attention.
 
 Deepy and the Prompt Enhancer write faster with this version when speculative decoding is on: about 5% for the Qwen3.8 27B Q4 checkpoint and 10-15% for its smaller Q3 and Q2 checkpoints, measured on an RTX 50 GPU (other NVIDIA GPUs have not been measured; for the Q3 and Q2 checkpoints WanGP times the new kernels on first use and keeps them only where they are faster). This version also fixes a rare wrong value or crash with a few GGUF layer shapes. The new kernels are prepared on your GPU the first time they are used, which takes a moment once; no compiler needs to be installed.
 
@@ -294,24 +294,24 @@ Install the wheel matching your Python, PyTorch and CUDA stack. `--no-deps` pres
 
 Windows:
 ```bash
-pip install --no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.30/llamacpp_gguf_cuda-1.0.30%2Btorch210cu130py311-cp311-cp311-win_amd64.whl
+pip install --no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.32/llamacpp_gguf_cuda-1.0.32%2Btorch210cu130py311-cp311-cp311-win_amd64.whl
 ```
 
 Linux:
 ```bash
-pip install --no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.30/llamacpp_gguf_cuda-1.0.30%2Btorch210cu130py311-cp311-cp311-linux_x86_64.whl
+pip install --no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.32/llamacpp_gguf_cuda-1.0.32%2Btorch210cu130py311-cp311-cp311-linux_x86_64.whl
 ```
 
 ### Python 3.10 / PyTorch 2.7.1 / CUDA 12.8
 
 Windows:
 ```bash
-pip install --no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.30/llamacpp_gguf_cuda-1.0.30%2Btorch271cu128py310-cp310-cp310-win_amd64.whl
+pip install --no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.32/llamacpp_gguf_cuda-1.0.32%2Btorch271cu128py310-cp310-cp310-win_amd64.whl
 ```
 
 Linux:
 ```bash
-pip install --no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.30/llamacpp_gguf_cuda-1.0.30%2Btorch271cu128py310-cp310-cp310-linux_x86_64.whl
+pip install --no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.32/llamacpp_gguf_cuda-1.0.32%2Btorch271cu128py310-cp310-cp310-linux_x86_64.whl
 ```
 
 The CUDA 13 builds contain native GPU code for SM75 through the architectures supported by CUDA 13.1. CUDA 12.8 builds additionally contain pre-SM75 code, subject to PyTorch's own support. Linux wheels need glibc 2.28 or newer. The release includes the exact architecture lists, source and build instructions.
@@ -322,12 +322,12 @@ For RDNA3 GPUs (`gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`: RX 7600 to 7900 seri
 
 Windows:
 ```bash
-pip install --no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.30/llamacpp_gguf_cuda-1.0.30%2Btorch213rocm100py312-cp312-cp312-win_amd64.whl
+pip install --no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.32/llamacpp_gguf_cuda-1.0.32%2Btorch213rocm100py312-cp312-cp312-win_amd64.whl
 ```
 
 Linux:
 ```bash
-pip install --no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.30/llamacpp_gguf_cuda-1.0.30%2Btorch213rocm100py312-cp312-cp312-linux_x86_64.whl
+pip install --no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.32/llamacpp_gguf_cuda-1.0.32%2Btorch213rocm100py312-cp312-cp312-linux_x86_64.whl
 ```
 
 The HIP and CUDA wheels use the same package name; select the matching backend. The HIP wheel requires exactly PyTorch 2.13.0+rocm10.0.0 and rejects a different PyTorch build at import. It keeps the previous GGUF kernels: the new single-kernel row loop is CUDA only. Compilation and import checks do not establish AMD inference correctness: hardware validation remains pending.

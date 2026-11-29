@@ -33,6 +33,8 @@ def _run_triton_runtime_smoke():
         import torch
         import triton
         import triton.language as tl
+        from shared.kernels.triton_compilation_log import install_triton_compilation_logger
+        install_triton_compilation_logger()  # the startup probe runs before any kernel module: its ptxas routing first (sm_121)
 
         if not torch.cuda.is_available():
             _TRITON_SMOKE_CACHE = (False, "CUDA is not available")
@@ -49,7 +51,7 @@ def _run_triton_runtime_smoke():
         n_elements = 128
         block_size = 128
         device = torch.device("cuda", torch.cuda.current_device())
-        if torch.cuda.get_device_capability(device) == (12, 0) and tuple(map(int, triton.__version__.split(".")[:2])) < (3, 3):
+        if torch.cuda.get_device_capability(device)[0] == 12 and tuple(map(int, triton.__version__.split(".")[:2])) < (3, 3):
             _TRITON_SMOKE_CACHE = (False, "RTX50xx requires Triton 3.3 or newer; the installed compiler cannot compile SM120 reductions")
             return _TRITON_SMOKE_CACHE
         x = torch.arange(n_elements, dtype=torch.float32, device=device)

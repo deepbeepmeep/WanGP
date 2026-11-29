@@ -1,0 +1,17 @@
+{
+    "model": {
+        "name": "MAGI-2 Refiner 1080p",
+        "architecture": "magi2_refiner",
+        "description": "Turns a 10 second MAGI-2 Preview video into its 1080p, 25 fps version, keeping the preview's soundtrack. Generate previews with MAGI-2 Preview 114B, keep the one you like, then refine only that one: the same refiner as MAGI-2 Preview 114B 1080p, without the preview stage.",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/Magi_2/resolve/main/magi2_refiner_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Magi_2/resolve/main/magi2_refiner_int8_convrot.safetensors"
+        ]
+    },
+    "prompt": "A rainy neon street at night, cinematic, shallow depth of field. A woman in a yellow raincoat walks toward the camera under a transparent umbrella. 0-4s: she walks past glowing shop signs, reflections shimmering on the wet pavement. 4-7s: she stops and looks up at the sky. 7-10s: she smiles and says \"Finally, the rain.\" Sound: steady rain drumming on the umbrella, distant traffic, her soft clear voice.",
+    "num_inference_steps": 5,
+    "guidance_scale": 2.0,
+    "flow_shift": 5.0,
+    "resolution": "1920x1088",
+    "video_length": 249
+}
