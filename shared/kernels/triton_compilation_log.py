@@ -107,6 +107,8 @@ def _install_ptxas_routing():
         from triton.backends.nvidia import compiler
     except ImportError:  # Triton builds without the NVIDIA backend (ROCm)
         return
+    if not hasattr(compiler, "get_ptxas"):
+        return
     previous = compiler.get_ptxas
     if getattr(previous, _LOGGER_MARKER, False):
         return
