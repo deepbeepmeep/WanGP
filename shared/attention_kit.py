@@ -838,13 +838,47 @@ def _sink_lse_correction(query, k_mean, ratio, scale):
     return out
 
 
+_SDPA_PARAMS = getattr(torch.backends.cuda, "SDPAParams", None)
+_CAN_CUDNN_SDPA = getattr(torch.backends.cuda, "can_use_cudnn_attention", None) if hasattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention") else None
+_CAN_FLASH_SDPA = getattr(torch.backends.cuda, "can_use_flash_attention", None) if hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention") else None
+_FAILED_LSE_SDP = set()
+
+
+def _sdpa_params(q, k, v):
+    if _SDPA_PARAMS is None:
+        return None
+    try:
+        return _SDPA_PARAMS(q, k, v, None, 0.0, False, False)
+    except TypeError:
+        try:
+            return _SDPA_PARAMS(q, k, v, None, 0.0, False)
+        except TypeError:
+            return None
+
+
 def _attention_with_lse(qkv_list):
     """Unstaged attention of qkv_list ((batch, tokens, heads, head_dim), cleared) with each query's natural log-sum-exp (batch, heads,
-    tokens): PyTorch's memory-efficient kernel (no flash SDPA in every PyTorch build), exact softmax on the CPU."""
+    tokens): cuDNN or Flash SDPA when supported by the CUDA build, falling back to PyTorch's memory-efficient kernel, exact softmax on CPU."""
     q, k, v = (t.transpose(1, 2) for t in qkv_list)
     qkv_list.clear()
     scale = q.shape[-1] ** -0.5
     if q.is_cuda:
+        params = _sdpa_params(q, k, v) if torch.version.hip is None and q.shape[2] > 0 and k.shape[2] > 0 else None
+        if params is not None:
+            key = (q.device.index, q.dtype, q.shape[-1], q.stride(0) == 0 or k.stride(0) == 0 or v.stride(0) == 0)
+            if _CAN_CUDNN_SDPA is not None and ("cudnn", *key) not in _FAILED_LSE_SDP and _CAN_CUDNN_SDPA(params):
+                try:
+                    out, lse = torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, None, True, 0.0, False, False, scale=scale)[:2]
+                    if lse is not None:
+                        return out.transpose(1, 2), (lse.squeeze(-1) if lse.ndim == 4 else lse)[..., :q.shape[2]]
+                except RuntimeError:
+                    _FAILED_LSE_SDP.add(("cudnn", *key))
+            if _CAN_FLASH_SDPA is not None and ("flash", *key) not in _FAILED_LSE_SDP and _CAN_FLASH_SDPA(params):
+                try:
+                    out, lse = torch.ops.aten._scaled_dot_product_flash_attention(q, k, v, 0.0, False, False, scale=scale)[:2]
+                    return out.transpose(1, 2), lse[..., :q.shape[2]]
+                except RuntimeError:
+                    _FAILED_LSE_SDP.add(("flash", *key))
         out, lse = torch.ops.aten._scaled_dot_product_efficient_attention(q, k, v, None, True, 0.0, False, scale=scale)[:2]
         return out.transpose(1, 2), lse[..., :q.shape[2]]  # its log-sum-exp rows are padded to a multiple of 32
     scores = (q.float() @ k.float().transpose(-1, -2)) * scale
