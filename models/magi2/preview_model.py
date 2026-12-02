@@ -196,6 +196,58 @@ def apply_linear(layer, x, seq):
 
 
 @triton.jit
+def _rms_norm_proj_kernel(
+    x_ptr, wphi_ptr, out_ptr,
+    T_rows, eps,
+    stride_xt, stride_xd,
+    stride_wd, stride_wk,
+    stride_ot, stride_ok,
+    D_DIM: tl.constexpr, K_DIM: tl.constexpr,
+    BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    # Fused RMSNorm + thin FP32 projection: rsqrt(mean(x^2) + eps) * (x @ ((weight + 1) * phi)),
+    # reading x once in registers without materializing the [T, D] FP32 normed intermediate in VRAM.
+    pid = tl.program_id(0).to(tl.int64)
+    t_offs = pid * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
+    t_mask = t_offs < T_rows
+    k_offs = tl.arange(0, BLOCK_K).to(tl.int64)
+    k_mask = k_offs < K_DIM
+
+    sum_sq = tl.zeros((BLOCK_T,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_T, BLOCK_K), dtype=tl.float32)
+
+    for d0 in tl.range(0, D_DIM, BLOCK_D):
+        d_offs = d0 + tl.arange(0, BLOCK_D).to(tl.int64)
+        d_mask = d_offs < D_DIM
+        x = tl.load(x_ptr + t_offs[:, None] * stride_xt + d_offs[None, :] * stride_xd, mask=t_mask[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+        sum_sq += tl.sum(x * x, axis=1)
+        wp = tl.load(wphi_ptr + d_offs[:, None] * stride_wd + k_offs[None, :] * stride_wk, mask=d_mask[:, None] & k_mask[None, :], other=0.0)
+        acc = tl.dot(x, wp, acc=acc, input_precision="ieee")
+
+    rstd = tl.rsqrt(sum_sq * (1.0 / D_DIM) + eps)
+    tl.store(out_ptr + t_offs[:, None] * stride_ot + k_offs[None, :] * stride_ok, acc * rstd[:, None], mask=t_mask[:, None] & k_mask[None, :])
+
+
+def rms_norm_proj(x, weight, phi, eps, out):
+    """rms_norm(x, weight, eps, float32) @ phi in a single IEEE-FP32 Triton pass over x [T, D]."""
+    T_rows, D_dim = x.shape
+    if T_rows == 0:
+        return out
+    K_dim = phi.shape[1]
+    wp = ((weight.float() + 1.0)[:, None] * phi.float()).contiguous()
+    block_k = 32 if K_dim <= 32 else triton.next_power_of_2(K_dim)
+    _rms_norm_proj_kernel[(triton.cdiv(T_rows, 32),)](
+        x, wp, out, T_rows, eps,
+        x.stride(0), x.stride(1),
+        wp.stride(0), wp.stride(1),
+        out.stride(0), out.stride(1),
+        D_DIM=D_dim, K_DIM=K_dim, BLOCK_T=32, BLOCK_D=64, BLOCK_K=block_k,
+        num_warps=4, num_stages=2,
+    )
+    return out
+
+
+@triton.jit
 def _sinkhorn_kernel(x_ptr, alpha_ptr, bias_ptr, out_ptr, scale, eps, n_batch, N: tl.constexpr, ITERS: tl.constexpr, BLOCK_B: tl.constexpr):
     b = tl.program_id(0) * BLOCK_B + tl.arange(0, BLOCK_B)
     r = tl.arange(0, N)
@@ -458,8 +510,13 @@ class TransformerLayer(nn.Module):
         phi = getattr(self, f"mhc_phi_fused_{stage}")
         h = torch.empty(s.shape[0], phi.shape[1], dtype=torch.float32, device=s.device)
         weights = self.mhc_norm.weight.view(self.mhc_norm.modalities, -1)
-        for modality, first, last in seq.chunks(self.mhc_norm.modalities > 1):
-            h[first:last] = rms_norm(s[first:last], weights[modality], self.mhc_norm.eps, torch.float32) @ phi
+        if s.is_cuda and not torch.is_grad_enabled() and phi.shape[1] <= 32:
+            spans = seq.spans() if self.mhc_norm.modalities > 1 else ((0, 0, s.shape[0]),)
+            for modality, first, last in spans:
+                rms_norm_proj(s[first:last], weights[modality], phi, self.mhc_norm.eps, h[first:last])
+        else:
+            for modality, first, last in seq.chunks(self.mhc_norm.modalities > 1):
+                h[first:last] = rms_norm(s[first:last], weights[modality], self.mhc_norm.eps, torch.float32) @ phi
         n = MHC_STREAMS
         alpha = lambda kind: getattr(self, f"mhc_alpha_{kind}_{stage}")
         bias = lambda kind: getattr(self, f"mhc_bias_{kind}_{stage}")
