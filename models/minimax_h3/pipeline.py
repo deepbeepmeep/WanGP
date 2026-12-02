@@ -1059,8 +1059,6 @@ class MiniMaxH3Pipeline:
                 control_source = torch.cat((_resize_video(control_start_frame, *control_source.shape[-2:]).to(control_frames), control_frames), dim=1)
                 control_frames = None
         control_start_frame = None
-        if grouped_masked_denoising and video_to_video and input_masks is not None and not preserve_input_mask_values and offload.shared_state.get("_attention") == "sol":
-            raise ValueError("MiniMax H3 Grouped Rows mask denoising is not compatible with Sol Attention; select Shared Timestep or another attention mode")
 
         waveform = self._waveform(input_waveform, input_waveform_sample_rate)
         history_waveform = None

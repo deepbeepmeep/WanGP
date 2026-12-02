@@ -54,18 +54,6 @@ def staged_settings(device, head_dim, mode="sparge", block_size=(128, 64)):
     return None
 
 
-def radial_geometry(device, head_dim):
-    if torch.version.hip is None and torch.cuda.get_device_capability(device) == (9, 0):
-        if kernels.native(device) is not None:
-            from sparsegp import sparge_cuda
-            if sparge_cuda.settings(device, head_dim, (64,128)) is not None:
-                return 64,128
-        legacy = _legacy(device, head_dim)
-        if legacy is not None:
-            return legacy[1]["block_q"], legacy[1]["block_k"]
-    return 128, 64
-
-
 def require(device, head_dim=128, mode="sparge", block_size=(128, 64)):
     settings = staged_settings(device, head_dim, mode, block_size)
     if settings is None:

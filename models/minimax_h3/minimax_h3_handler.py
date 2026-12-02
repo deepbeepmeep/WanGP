@@ -430,7 +430,7 @@ The extra phase uses the text prompt and the locked final video only. Reference 
 """
 
 H3_COMMON_RUNTIME_INFOS = """
-- **Sol-Attn:** in **Advanced Mode > Configs > Override Attention Mode**, select **sol**. The **Start Tau** slider then appears below the attention selector and shows that End Tau is fixed at `0.8`. H3 defaults to `1.3`; this value is used on the first denoising step and decreases linearly to `0.8` on the final step. Use `1.0` for the Sol-Attn paper starting value, increase it to route more attention blocks through the approximate path for greater speed, or lower it for denser attention and higher fidelity. It uses sparse attention on large BF16 visual sequences. SparseGP supplies precompiled NVIDIA and AMD kernels. Without a compatible wheel, WanGP uses a supported local Triton kernel. The dropdown shows availability on the current GPU.
+- **Sol3:** in **Advanced Mode > Configs > Override Attention Mode**, or **Configuration > Performance > Attention Type**, select **Sol3**. It computes part of the attention exactly and approximates the rest, which speeds up large videos. **Sol3 Tau** (default `0.8`) sets the balance: a higher value keeps fewer full blocks and is faster, a lower one is more faithful. The same seed can give a visibly different result from other attention modes. The dropdown shows availability on the current GPU.
 """
 
 H3_TEXT_ENCODER_INFOS = """Choose how much system RAM to use for interpreting prompts.
@@ -642,16 +642,7 @@ def _get_audio_generator_model_def(model_def):
         "skip_steps_multiplier_choices": FIRST_BLOCK_CACHE_STRENGTHS,
         "skip_steps_multiplier_label": "First Block Cache Threshold",
         "first_block_cache_thresholds": FIRST_BLOCK_CACHE_THRESHOLDS,
-        "custom_attention_modes": {
-            "sol": {"label": "Original Sol sparse attention (SparseGP CUDA/ROCm or WanGP Triton)", "supports_sparsity": True},
-        },
         "default_attention_modes_supported": True,
-        "attention_sparsity": {
-            "label": "Start Tau (higher = more sparse/faster; lower = more faithful; End Tau = 0.8)",
-            "start": 0.0,
-            "end": 4.0,
-            "inc": 0.05,
-        },
         "sample_solvers": [("Euler", "euler"), ("RES Multistep", "res_multistep"), ("Ralston 2S (~2x slower)", "ralston_2s")],
         "infos": H3_AUDIO_GENERATOR_INFOS + H3_SPEED_INFOS + H3_STANDARD_SAMPLER_INFOS + H3_COMMON_RUNTIME_INFOS + PRUNED_INFOS,
         "prompt_infos": (H3_DIALOGUE_PROMPT_INFOS if H3_DIALOGUE_GENERATION else "") + REF2VA_PROMPT_INFOS,
@@ -1016,17 +1007,9 @@ class family_handler:
                 "vsa": {"label": "VSA Video Sparse Attention (Triton, NVIDIA SM80+)", "supports_sparsity": False},
             } if fasth3 else {
                 "veda": {"label": "Veda Learned Sparse Attention (Triton, NVIDIA SM80+)", "supports_sparsity": False},
-            } if veda else {
-                "sol": {"label": "Original Sol sparse attention (SparseGP CUDA/ROCm or WanGP Triton)", "supports_sparsity": True},
-            },
+            } if veda else {},
             "default_attention_modes_supported": not (vdn or veda or fasth3),
             "attention": {">=0": "vdn"} if vdn else {">=80": "vsa"} if fasth3 else {">=80": "veda"} if veda else None,
-            "attention_sparsity": {
-                "label": "Start Tau (higher = more sparse/faster; lower = more faithful; End Tau = 0.8)",
-                "start": 0.0,
-                "end": 4.0,
-                "inc": 0.05,
-            },
             "sample_solvers": [("Euler", "euler")] if fixed_schedule else [("Euler", "euler"), ("RES Multistep", "res_multistep"), ("Ralston 2S (~2x slower)", "ralston_2s")] + ([("Pika Re-noise (6 Steps)", PIKA_SOLVER), ("DMAD Re-noise", DMAD_SOLVER)] if pika_supported else []),
             "no_negative_prompt": True,
             "returns_audio": True,
@@ -1479,12 +1462,10 @@ class family_handler:
         if outpainting and base_model_type not in CONTROL_ARCHITECTURES and not grouped_masking:
             return "MiniMax H3 outpainting requires Mask Denoising Mode to be set to Grouped Rows"
         attention_mode = get_override(inputs["overrides"], "attention_mode")
-        if grouped_masking and attention_mode in ("sol", "vsa"):
+        if grouped_masking and attention_mode == "vsa":  # FastH3's attention, which cannot be changed
             masked_control = inputs.get("video_mask") is not None or outpainting or "A" in (inputs.get("video_prompt_type") or "")
-            if masked_control and attention_mode == "vsa":  # FastH3's attention, which cannot be changed
-                return "MiniMax H3 FastH3 does not support Grouped Rows mask denoising" + (" (needed by outpainting): use MiniMax H3 Ref2VA Pruned for outpainting" if outpainting else ": set Mask Denoising Mode to Shared Timestep, or use MiniMax H3 Ref2VA Pruned")
             if masked_control:
-                return "MiniMax H3 Grouped Rows mask denoising is not compatible with Sol Attention; select Shared Timestep or another attention mode"
+                return "MiniMax H3 FastH3 does not support Grouped Rows mask denoising" + (" (needed by outpainting): use MiniMax H3 Ref2VA Pruned for outpainting" if outpainting else ": set Mask Denoising Mode to Shared Timestep, or use MiniMax H3 Ref2VA Pruned")
         if "~" in (inputs["video_prompt_type"] or ""):
             from .pipeline import H3_PHASE_2_TILE_COUNT, _spatial_tiles
 

@@ -618,7 +618,43 @@ def unbound_queue(path):
     return copy
 
 
-def generate(settings_path, keep_graphs, capture):
+def fixed_kernels(pc, source="cubin"):
+    """Serves SparseGP's Sol attention images from the folder sol_fix (corrected kernels to try) where it has them, else the installed ones.
+    source: "cubin" (assembled) or "ptx" (compiled by this PC's driver)."""
+    from sparsegp import native
+    import ctypes
+    import torch
+    original, loaded = pc._kernels, {}
+    folder = ROOT / "sol_fix"
+
+    def kernels(device_index, image, names):
+        path = folder / f"{image}.{source}"
+        if not path.is_file():
+            return original(device_index, image, names)
+        key = (device_index, image, names)
+        if key not in loaded:
+            device = torch.device("cuda", device_index)
+            module = native.load_image(device, path)
+            report(f"  using the corrected image {path.name}")
+
+            def launcher(name):
+                module.function(name)
+
+                def launch(grid, block, args, *, stream, shared_mem=0):
+                    module.launch(name, grid, block, [ctypes.c_double(v) if isinstance(v, float) else v for v in args], device, shared_mem)
+                return launch
+            loaded[key] = {name: launcher(name) for name in names}
+        return loaded[key]
+
+    pc._kernels = kernels
+    routing = sys.modules.get("sparsegp.packed_cuda.packed_routing")
+    if routing is not None:  # it keeps its own reference
+        routing._kernels = kernels
+        routing._kernel.cache_clear()
+    return kernels
+
+
+def generate(settings_path, keep_graphs, capture, fixed=False):
     import importlib.abc
     import importlib.machinery
     import runpy
@@ -633,20 +669,25 @@ def generate(settings_path, keep_graphs, capture):
 
     class Finder(importlib.abc.MetaPathFinder):
         def find_spec(self, name, path, target=None):
-            if name != "shared.sol_core":
+            if name not in patches:
                 return None
             spec = importlib.machinery.PathFinder.find_spec(name, path)
             execute = spec.loader.exec_module
 
             def exec_module(module):
                 execute(module)
-                trap.patch(module)
+                patches[name](module)
             spec.loader.exec_module = exec_module
             return spec
 
-    if "shared.sol_core" in sys.modules:
-        trap.patch(sys.modules["shared.sol_core"])
-    else:
+    patches = {"shared.sol_core": trap.patch}
+    if fixed:
+        report(f"  corrected Sol kernels from {ROOT / 'sol_fix'}: {', '.join(sorted(p.name for p in (ROOT / 'sol_fix').glob('attn_*')))}")
+        patches["sparsegp.packed_cuda"] = fixed_kernels
+    for name, patch in list(patches.items()):
+        if name in sys.modules:
+            patch(sys.modules[name])
+    if set(patches) - set(sys.modules):
         sys.meta_path.insert(0, Finder())
     torch.nn.modules.module.register_module_forward_pre_hook(trap.module_enter)
     torch.nn.modules.module.register_module_forward_hook(trap.module_hook)
@@ -721,6 +762,213 @@ def replay(data):
     return battery
 
 
+def dump_stages(data):
+    """Saves every stage of SparseGP's packed kernels on a captured call (packing, the five routing kernels, attention), for sol3 and sol,
+    so that another GPU can compare them one by one."""
+    import torch
+    from sparsegp import packed_cuda as pc
+    from sparsegp.packed_cuda import packed_routing as pr
+    device = torch.device("cuda", torch.cuda.current_device())
+    s = data["settings"]
+    q, k, v = (data[n].to(device) for n in "qkv")
+    cpu = lambda x: x.detach().cpu().clone() if isinstance(x, torch.Tensor) else x
+
+    def rows(x):  # a checksum per block or token row of a single-head tensor: the large tensors are compared through these
+        x = x.detach().cpu().contiguous()
+        data = x.view(torch.uint8).reshape(x.shape[1], -1).to(torch.int64)
+        weights = (torch.arange(data.shape[1], dtype=torch.int64) * 2654435761 + 1) % 2**31
+        return {"rows": (data * weights).sum(1), "nonfinite_rows": (~torch.isfinite(x)).reshape(x.shape[1], -1).any(1) if x.is_floating_point() else None}
+    stages = {"settings": s, "gpu": torch.cuda.get_device_name(device), "capability": torch.cuda.get_device_capability(device)}
+
+    def select(q, keys, kc, kvar, disp, mean, between, scale, tau, sinks):  # sparsegp 1.2.0 packed_routing.select, keeping each stage
+        heads, n, ratio, tokens = q.size(2), kc.size(1), q.size(2) // kc.size(0), q.shape[1]
+        keys = pr._aligned(keys)
+        qb = pr.pool(q, "query")
+        flags = torch.empty((heads, n, n), device=q.device, dtype=torch.int8)
+        pr._launch("classify", ((n + 15) // 16, (n + 63) // 64, heads), [qb, kc, kvar, disp, mean, between, kvar.mean(1), disp.mean(1), flags, n, scale, float(tau), *sinks, ratio])
+        nt = (tokens + 255) // 256
+        partial = torch.empty((heads, n, nt, 3), device=q.device, dtype=torch.float32)
+        cut = torch.empty((heads, n), device=q.device, dtype=torch.float32)
+        bits = torch.empty_like(flags, dtype=torch.int64)
+        grid, args = ((n + 31) // 32, nt, heads), [qb, keys, flags, partial, cut, bits, tokens, n, nt, keys.stride(1), keys.stride(2), scale, ratio]
+        pr._launch("moments", grid, args)
+        torch.cuda.synchronize()
+        stages["sol3"].update(query_pool=cpu(qb), flags=cpu(flags), partial=cpu(partial))
+        pr._launch("cut", (heads * n, 1, 1), [partial, cut, nt])
+        pr._launch("select", grid, args)
+        torch.cuda.synchronize()
+        stages["sol3"].update(cut=cpu(cut), bits=cpu(bits))
+        return bits
+
+    original = pr.select
+    pr.select = select
+    try:
+        with torch.inference_mode():
+            for mixed in (True, False):
+                tag = "sol3" if mixed else "sol"
+                stages[tag] = {}
+                state = pc.allocate(k.shape[1], k.shape[2], device, mixed=mixed)
+                pc.pack_values(state, v)
+                torch.cuda.synchronize()
+                stages[tag]["after_values"] = {key: rows(x) if key == "kv" else cpu(x) for key, x in state.items() if isinstance(x, torch.Tensor)}
+                pc.pack_keys(state, k)
+                torch.cuda.synchronize()
+                stages[tag]["after_keys"] = {key: cpu(x) if key != "kv" else rows(x) | ({"full": cpu(x)} if mixed else {})
+                                             for key, x in state.items() if isinstance(x, torch.Tensor) and x is not k}
+                prepared = pc.finish(state)  # its records and centroids are the ones above
+                stages[tag]["prepared"] = [cpu(x) for x in prepared[2:6]] + ([[cpu(x) for x in prepared[6][1:]]] if mixed else [])
+                out = pc.attention(q, prepared, tau=s["tau"], scale=s["scale"])
+                torch.cuda.synchronize()
+                stages[tag]["out"] = rows(out)
+                report(f"  {tag}: {int((~torch.isfinite(out)).sum())} non-finite values in the output")
+    finally:
+        pr.select = original
+    path = OUT / f"stages_{STAMP}.pt"
+    torch.save(stages, path)
+    report(f"  stages saved to {path} ({path.stat().st_size / 2**20:.0f} MiB): please send this file")
+
+
+def probe(data, fixed=False):
+    """Runs SparseGP's Sol3 (mixed) attention kernel directly on a captured call in many variants (routing, records, compiler
+    settings, inputs), to tell which part of it turns these inputs into NaN on this GPU. Everything is reported as text."""
+    import ctypes
+    import torch
+    from sparsegp import native
+    from sparsegp import packed_cuda as pc
+    from sparsegp.packed_cuda import packed_routing as pr
+    device = torch.device("cuda", torch.cuda.current_device())
+    index = device.index
+    capability = torch.cuda.get_device_capability(device)
+    arch = "sm89" if capability == (8, 9) else "sm120a"
+    s = data["settings"]
+    q, k, v = (data[n].to(device) for n in "qkv")
+    tokens, heads = q.shape[1], q.shape[2]
+    blocks = (tokens + 63) // 64
+    rows = torch.arange(0, tokens, max(1, tokens // 96), device=device)[:96]
+    reference = sampled_reference(q, k, v, rows, s["scale"])
+    name = "sol_attn_i8_mixed"
+    report(f"\n=== Sol3 kernel probe on {torch.cuda.get_device_name(device)} ({arch}), {tokens} tokens, tau {s['tau']}")
+
+    def launcher(module):
+        module.function(name)
+        def launch(grid, block, args, *, stream, shared_mem=0):
+            module.launch(name, grid, block, [ctypes.c_double(x) if isinstance(x, float) else x for x in args], device, shared_mem)
+        return launch
+
+    def jit(level):  # the shipped PTX compiled by this PC's driver at an optimization level (CU_JIT_OPTIMIZATION_LEVEL)
+        path = Path(pc.__file__).with_name("ptx") / f"attn_i8_mixed_{arch}.ptx"
+        module = native.Module.__new__(native.Module)
+        module.driver = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+        module.launch_kernel, module.get_function, module.functions = module.driver.cuLaunchKernel, module.driver.cuModuleGetFunction, {}
+        module.image, handle = path.read_bytes(), ctypes.c_void_p()
+        options, values = (ctypes.c_int * 1)(7), (ctypes.c_void_p * 1)(ctypes.c_void_p(level))
+        module.check(module.driver.cuModuleLoadDataEx(ctypes.byref(handle), ctypes.c_char_p(module.image), 1, options, values))
+        module.handle = handle
+        return launcher(module)
+
+    def run(route, kv, c, mean, var, vscale, launch=None, query=None):
+        query = q if query is None else query
+        out = torch.empty_like(query)
+        launch = launch or pc._kernels(index, f"attn_i8_mixed_{arch}", (name,))[name]
+        args = [query, kv, c, mean, var, vscale, out, route, float(s["scale"]), float(s["tau"]), 0, 0, 0, 0, tokens, heads, blocks,
+                query.stride(1) * 2, query.stride(2) * 2, out.stride(1) * 2, out.stride(2) * 2]
+        per_launch = max(1, min(blocks, pc._MAX_LAUNCH // (64 * tokens * heads)))
+        for first in range(0, blocks, per_launch):
+            launch((min(per_launch, blocks - first), kv.size(0), heads // kv.size(0)), (128, 1, 1), [*args, first], shared_mem=pc._SHARED[False], stream=torch.cuda.current_stream())
+        torch.cuda.synchronize()
+        return out
+
+    def with_fixed(call):
+        original = pc._kernels
+        fixed_kernels(pc)
+        try:
+            return call()
+        finally:
+            pc._kernels = original
+            routing = sys.modules.get("sparsegp.packed_cuda.packed_routing")
+            if routing is not None:
+                routing._kernels = original
+                routing._kernel.cache_clear()
+
+    def describe(label, out, ref=None):
+        bad = ~torch.isfinite(out[0, :, 0])
+        total = int(bad.sum())
+        if not total:
+            report(f"  {label:58s} finite, error vs exact {relative_error(out, reference if ref is None else ref, rows):.4f}")
+            return
+        hit = bad.any(1)
+        per_row = bad.sum(1)[hit]
+        blocks_hit = torch.unique(hit.nonzero().flatten() // 64)
+        quarters = bad.view(-1, 4, 32).sum((0, 2)).tolist()
+        in_block = torch.bincount(hit.nonzero().flatten() % 64, minlength=64)
+        warps = in_block.view(4, 16).sum(1).tolist()
+        first = hit.nonzero().flatten()[:3].tolist()
+        channels = [bad[r].nonzero().flatten().tolist() for r in first[:1]]
+        report(f"  {label:58s} NaN/inf {total}: {int(hit.sum())} rows ({int((per_row == 128).sum())} entirely), {len(blocks_hit)} query blocks, "
+               f"channel quarters {quarters}, warps {warps}, values per row {int(per_row.min())}-{int(per_row.max())}, "
+               f"first rows {first} (channels {channels[0][:6]}...{channels[0][-2:]})")
+
+    with torch.inference_mode():
+        prepared = pc.prepare(k, v, mixed=True)
+        kv, c, vscale, mean, var, _, routing = prepared
+        bits = pr.select(q, *routing, mean, var, s["scale"], s["tau"], (0, 0))
+        full, empty = bits == -1, bits == 0
+        partial = ~(full | empty)
+        report(f"  routing: {int(full.sum())} key blocks attended fully, {int(partial.sum())} partly, {int(empty.sum())} by their centroid only")
+        base = (kv, c, mean, var, vscale)
+        variants = [("as WanGP runs it (packed attention)", lambda: pc.attention(q, prepared, tau=s["tau"], scale=s["scale"]))]
+        variants.append(("same kernel called directly", lambda: run(bits, *base)))
+        if bits.shape == (1, 1050, 1050) and bits[0, 776, 642].item() & (2**64 - 1) == 0xa00000800000230:
+            other = bits.clone()
+            other[0, 776, 642] = 0xa80000800000230
+            variants.append(("routing of the RTX 5090 (one bit differs)", lambda: run(other, *base)))
+        variants += [
+            ("every key block attended fully", lambda: run(torch.full_like(bits, -1), *base)),
+            ("no key block attended (centroids only)", lambda: run(torch.zeros_like(bits), *base)),
+            ("partly attended blocks made full", lambda: run(torch.where(partial, -1, bits), *base)),
+            ("partly attended blocks made centroid-only", lambda: run(torch.where(partial, 0, bits), *base)),
+            ("only partly attended blocks (others centroid-only)", lambda: run(torch.where(full, 0, bits), *base)),
+        ]
+        no_means = c.clone()
+        no_means[..., 4096:6144] = 0  # E4M3 block means of the centroid records
+        no_values = kv.clone()
+        no_values[..., 8448:] = 0  # E4M3 values of the key/value records
+        variants += [("centroid means zeroed", lambda: run(bits, kv, no_means, mean, var, vscale)),
+                     ("values zeroed in the records", lambda: run(bits, no_values, c, mean, var, vscale))]
+        for level in (0, 1, 2, 3, 4):
+            variants.append((f"PTX compiled by the driver at -O{level}", lambda level=level: run(bits, *base, launch=jit(level))))
+        classic = pc.prepare(k, v)
+        variants.append(("classic Sol kernel (no mixed routing)", lambda: pc.attention(q, classic, tau=s["tau"], scale=s["scale"])))
+        half = (q.float() * 0.5).bfloat16()
+        variants.append(("queries x0.5 (new routing)", lambda: (pc.attention(half, pc.prepare(k, v, mixed=True), tau=s["tau"], scale=s["scale"]), sampled_reference(half, k, v, rows, s["scale"]))))
+        g = torch.Generator(device=device).manual_seed(0)
+        noise = (torch.randn(v.shape, generator=g, device=device) * v.float().std(1, keepdim=True)).bfloat16()
+        variants.append(("random values, same keys and queries", lambda: (pc.attention(q, pc.prepare(k, noise, mixed=True), tau=s["tau"], scale=s["scale"]), sampled_reference(q, k, noise, rows, s["scale"]))))
+        if fixed:
+            for source in ("cubin", "ptx"):
+                if not (ROOT / "sol_fix" / f"attn_i8_mixed_{arch}.{source}").is_file():
+                    continue
+                label = f"corrected kernel ({source})"
+                launch = launcher(native.load_image(device, ROOT / "sol_fix" / f"attn_i8_mixed_{arch}.{source}"))
+                variants.append((f"{label}, WanGP's routing", lambda launch=launch: run(bits, *base, launch=launch)))
+                variants.append((f"{label}, every block attended fully", lambda launch=launch: run(torch.full_like(bits, -1), *base, launch=launch)))
+                variants.append((f"{label}, partly attended blocks made full", lambda launch=launch: run(torch.where(partial, -1, bits), *base, launch=launch)))
+                variants.append((f"{label}, partly attended blocks made centroid-only", lambda launch=launch: run(torch.where(partial, 0, bits), *base, launch=launch)))
+            variants.append(("corrected classic Sol kernel", lambda: with_fixed(lambda: pc.attention(q, classic, tau=s["tau"], scale=s["scale"]))))
+            variants.append(("corrected Sol3 kernel as WanGP runs it", lambda: with_fixed(lambda: pc.attention(q, pc.prepare(k, v, mixed=True), tau=s["tau"], scale=s["scale"]))))
+        for label, make in variants:
+            try:
+                result = make()
+                out, ref = result if isinstance(result, tuple) else (result, None)
+                describe(label, out, ref)
+                del out
+            except Exception as error:
+                report(f"  {label:58s} ERROR {type(error).__name__}: {str(error)[:200]}")
+                if "CUDA" in str(error) or "illegal" in str(error).lower():
+                    break
+    report("  (send this report: it holds every result)")
+
+
 # ------------------------------------------------------------------------------------------------------------------------- main
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -730,6 +978,9 @@ def main():
     parser.add_argument("--keep-graphs", action="store_true", help="keep CUDA graphs on during --generate (fewer checks)")
     parser.add_argument("--no-capture", action="store_true", help="do not keep the inputs of the first failing call")
     parser.add_argument("--replay", metavar="CAPTURE", help="replay a capture_*.pt file written by --generate")
+    parser.add_argument("--dump", action="store_true", help="with --replay: save every stage of the packed kernels")
+    parser.add_argument("--probe", action="store_true", help="with --replay: run the Sol3 kernel in many variants on the captured call")
+    parser.add_argument("--fixed", action="store_true", help="use the corrected Sol kernels of the folder sol_fix (with --probe or --generate)")
     parser.add_argument("--phase", choices=("kernels", "generate", "replay"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.phase:  # one phase per process: the generation must start in a fresh process, as in WanGP
@@ -738,9 +989,10 @@ def main():
             kernel_tests(device, sol_modules(device), not args.quick)
         elif args.phase == "replay":
             import torch
-            replay(torch.load(args.replay, weights_only=False))
+            data = torch.load(args.replay, weights_only=True)  # tensors and plain values only: a capture can come from another PC
+            dump_stages(data) if args.dump else probe(data, args.fixed) if args.probe else replay(data)
         else:
-            generate(args.generate, args.keep_graphs, not args.no_capture)
+            generate(args.generate, args.keep_graphs, not args.no_capture, args.fixed)
         return
     if args.skip_kernels and not args.generate:
         sys.exit("Nothing to do: --skip-kernels needs --generate")

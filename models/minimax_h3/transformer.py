@@ -891,7 +891,7 @@ class MiniMaxH3Model(nn.Module):
         batch, _, latent_t, latent_h, latent_w = video_x.shape
         if batch > 1 and (spectrum is not None or first_block_cache is not None or payload.get("target_video_order") is not None or payload.get("control_rows") is not None
                           or self.endpoint_gate is not None or payload.get("hyperflow_lora") or hasattr(self, "veda_attention") or hasattr(self, "vsa_attention")
-                          or hasattr(self.blocks[0].attn, "vdn") or offload.shared_state.get("_attention") == "sol"):
+                          or hasattr(self.blocks[0].attn, "vdn")):
             raise ValueError("MiniMax H3 generates several images at once with the standard attention, without step skipping, masks, ControlNet or HyperFlow")
         if self.dwd_head is not None:  # what follows the last block: the head's refiner at the last step, else the next step's first block
             weighted = [block for block in self.blocks if not isinstance(block, DroppedBlock)]
@@ -1048,8 +1048,6 @@ class MiniMaxH3Model(nn.Module):
         target_audio_rows = audio_t * 2
         audio_start = video_start - target_audio_rows
         mode = offload.shared_state.get("_attention")
-        if mode == "sol" and target_video_order is not None:
-            raise ValueError("MiniMax H3 grouped masked denoising is not compatible with Sol Attention")
         self.sol_attention.update(layout.video_indices[layout.num_condition_video_rows], payload["attention_sparsity"], mode,
                                   (latent_t, latent_h // self.patch_size[1], latent_w // self.patch_size[2]), device, self)
         if hasattr(self, "veda_attention"):

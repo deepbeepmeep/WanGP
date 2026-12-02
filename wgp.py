@@ -9,7 +9,7 @@ _restart_launch = supervise() if __name__ == "__main__" else False
 for _stream in (sys.stdout, sys.stderr): _stream.reconfigure(encoding="utf-8", errors="replace")
 from tqdm import tqdm
 
-WanGP_version = "20.40"
+WanGP_version = "20.41"
 _welcome_message = f" WanGP v{WanGP_version} - Copyright (c) 2024-2026 DeepBeepMeep "
 tqdm.write(f"\033[1m\033[93m{_welcome_message:*^100}\033[0m")
 
@@ -220,7 +220,7 @@ CONFIG_FILENAME = "wgp_config.json"
 PROMPT_VARS_MAX = 10
 VIDEO_LENGTH_ROUNDING = "ceil"  # how a requested video length is fitted to the model's frame steps: "floor", "ceil" (never shorter than requested) or "nearest"
 set_video_length_rounding(VIDEO_LENGTH_ROUNDING)
-settings_version = 2.83
+settings_version = 2.84
 max_frames_in_memory = 3000  # the most video frames held in memory at once: a window, a Source Video that has to be loaded whole with the first window after it, a chunk of a video being post-processed
 max_audio_guide_frames = 3000  # the most frames of an audio guide handed whole to a model at each window
 prompt_enhancer_image_caption_model, prompt_enhancer_image_caption_processor, prompt_enhancer_llm_model, prompt_enhancer_llm_tokenizer = None, None, None, None
@@ -3484,6 +3484,11 @@ def fix_settings(model_type, ui_defaults, min_settings_version = 0):
             if legacy_name in ui_defaults:
                 override_values[name] = ui_defaults.pop(legacy_name) or generation_overrides.OVERRIDE_DEFAULTS[name]
         ui_defaults["overrides"] = generation_overrides.format_overrides(override_values)
+    if settings_version < 2.84 and ui_defaults.get("overrides"):  # removed attention modes (sol, xformers, radial) become their aliases
+        try:
+            ui_defaults["overrides"] = generation_overrides.format_overrides(generation_overrides.parse_overrides(ui_defaults["overrides"]))
+        except ValueError:
+            pass  # malformed: the generation's validation reports it
     model_def = get_model_def(model_type)
     base_model_type = get_base_model_type(model_type)
     if model_def.get("image_outputs", False) and ui_defaults.get("image_mode", 0) == 0:
@@ -3796,7 +3801,8 @@ if args.bf16:
 text_encoder_quantization =server_config.get("text_encoder_quantization", "int8")
 attention_mode = server_config["attention_mode"]
 if len(args.attention)> 0:
-    if args.attention in ["auto", "sdpa", "sage", "sage2", "flash", "xformers"]:
+    args.attention = generation_overrides.ATTENTION_MODE_ALIASES.get(args.attention, args.attention)
+    if args.attention in ["auto", "sdpa", "sage", "sage2", "flash"]:
         attention_mode = args.attention
         server_config["attention_mode"] = attention_mode
         lock_ui_attention = True
@@ -3834,7 +3840,7 @@ attention_kit.configure(server_config.get(attention_kit.CHUNKER_CONFIG_KEY, atte
 # the global states that change what the blocks of a CUDA graph compute are part of the keys of their graphs
 cuda_graphs.register_key(lambda: (offload.shared_state.get("_attention"), attention_kit.chunker, kernel_policy.precision, int8_backend.revision, fp8_backend.revision))
 # CUDA Graph mode: the attention modes and the classes of quantized weights / layers whose kernels were validated in captured graphs
-CUDA_GRAPH_ATTENTION_MODES = {"sdpa", "flash", "sage", "sage2", "radial", "sol", "sol3"}
+CUDA_GRAPH_ATTENTION_MODES = {"sdpa", "flash", "sage", "sage2", "sol3"}
 CUDA_GRAPH_WEIGHT_TYPES = {"WeightQBytesTensor", "ScaledFP8WeightTensor", "Int8ConvRotWeightTensor", "GGUFWeightTensor", "GGUFSourceTensor", "BNBNF4WeightTensor", "AsymW4A8Int8WeightTensor",
                            "NunchakuSVDQWeightTensor", "NunchakuAWQWeightTensor", "NVFP4WeightTensor", "BlockScaledWeight",
                            # quantized layers that are not weight wrappers (device-side lookups / transforms, no host sync)
@@ -12795,7 +12801,6 @@ attention_modes_choices= [
     ("Auto: Best available (sage2 > sage > sdpa)", "auto"),
     ("sdpa: Default, always available", "sdpa"),
     (f'flash{check_attn("flash")}: High quality, requires manual install', "flash"),
-    (f'xformers{check_attn("xformers")}: Good quality, less VRAM, requires manual install', "xformers"),
     (f'sage{check_attn("sage")}: ~30% faster, requires manual install', "sage"),
 ] + ([  # SageGP on an RTX 50xx: its kernels take priority over SageAttention 2 and 3 (shared.attention.sage_gp_redirect)
     (f'sage2 gp{check_attn("sage2")}: ~50% faster, (recommended, extra optims when used)', "sage2"),
@@ -12803,10 +12808,10 @@ attention_modes_choices= [
 ] if sagegp_ready else [
     (f'SageGP Adaptive{check_attn("sageadaptative")}: Requires SageGP on RTX 50 series', "sageadaptative"),
     (f'sage2/sage2++{check_attn("sage2")}: ~40% faster, (recommended, extra optims when used) requires manual install', "sage2"),
-]) + ([(f'radial{check_attn("radial")}: Experimental block-sparse video attention', "radial")] if args.betatest else []) + [
+]) + [
     (f'sage3 gp{check_attn("sage3")}: >70% faster, may have quality trade-offs but more precise than original sage3', "sage3") if sagegp_ready else
     (f'sage3{check_attn("sage3")}: >70% faster, may have quality trade-offs, requires manual install, RTX50xx only', "sage3"),
-    (f'Sol3{check_attn("sol3")}: Mixed-block INT8 attention' + (f" ({sparsegp_backend.upper()})" if sparsegp_backend else ""), "sol3"),
+    (f'sol3{check_attn("sol3")}: sparse INT8 attention' + (f" ({sparsegp_backend.upper()})" if sparsegp_backend else ""), "sol3"),
 ]
 
 def refresh_attention_header(state, overrides, guidance_phases=1, video_prompt_type=""):

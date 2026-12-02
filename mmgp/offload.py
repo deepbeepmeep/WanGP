@@ -2001,8 +2001,10 @@ class _PinnedPool:
         return _PoolPlan(layout, [(start, end, storages) for start, end, storages in ranges], sources, runs, copy_nbytes, [tuple(piece[:3]) for piece in pieces],
                          builtins.sum(end - start for start, end, _ in ranges) + copy_nbytes, tuple(keys), _mapped_pages(mapped))
 
-    def prepare(self, manager, model_id, entry_name, plan):
-        """The future of a block's entry, made on the pool's thread from its plan: True once it is in, False if it could not enter."""
+    def prepare(self, manager, model_id, entry_name, plan, direct=True):
+        """The future of a block's entry, made on the pool's thread from its plan: True once it is in, False if it could not enter. direct
+        False: the staging ring copies the same block from its mapping in this pass, so the entry is copied from there too (read by the
+        drive itself as well, the block would be read twice)."""
         key = (id(manager), entry_name)
         with self.guard:
             found = self.pending.get(key)
@@ -2010,10 +2012,10 @@ class _PinnedPool:
                 if self.executor is None:
                     self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mmgp_pool", initializer=torch.cuda.set_device, initargs=(torch.cuda.current_device(),))
                     self.helpers = ThreadPoolExecutor(max_workers=RING_COPY_THREADS, thread_name_prefix="mmgp_pool_copy")
-                found = self.pending[key] = (self.executor.submit(self._prepare, manager, model_id, entry_name, plan, manager.max_reservable_memory), plan.nbytes)
+                found = self.pending[key] = (self.executor.submit(self._prepare, manager, model_id, entry_name, plan, manager.max_reservable_memory, direct), plan.nbytes)
         return found[0]
 
-    def _prepare(self, manager, model_id, entry_name, plan, cap):
+    def _prepare(self, manager, model_id, entry_name, plan, cap, direct=True):
         # on the pool's thread: the copy and the locks of a block, refused if the reserved RAM, the available RAM or a lock refuses it (e.g. 712,
         # a page already locked by someone else)
         registrations, device = [], torch.cuda.current_device()
@@ -2036,7 +2038,7 @@ class _PinnedPool:
                         if plan.fill is not None:
                             plan.fill(buffer, self.helpers)
                         else:
-                            _copy_runs(buffer.data_ptr(), plan.runs, self.helpers, direct=True)  # locked RAM that keeps them
+                            _copy_runs(buffer.data_ptr(), plan.runs, self.helpers, direct=direct)  # locked RAM that keeps them
                             _drop_mapped_pages(plan.mapped)
                         registration = pinned.Registration(owner, buffer.data_ptr(), plan.copy_nbytes, device, flags=plan.flags, kind="pool")
                         if int(registration.register()) == 0:
@@ -2206,11 +2208,16 @@ class _PinnedPool:
                        f"left the working set: {(available - before) / ONE_MB:0.0f} MB more available ({available / ONE_MB:0.0f} MB)")
 
     def close(self, manager):
-        # an offload object is released: its preparations end, its entries leave
+        # an offload object is released: its preparations end (those queued and not started are dropped: the drive would read the rest of a
+        # model that leaves), its entries leave
         with self.guard:
-            futures = [future for (owner, _), (future, _) in self.pending.items() if owner == id(manager)]
-        for future in futures:
-            future.result()
+            pending = [(key, future) for key, (future, _) in self.pending.items() if key[0] == id(manager)]
+            for key, future in pending:
+                if future.cancel():
+                    del self.pending[key]
+        for _, future in pending:
+            if not future.cancelled():
+                future.result()
         with self.guard:
             leaving = self.entries.pop(manager, {})
         for entry in leaving.values():
@@ -5240,6 +5247,7 @@ class offload:
         self.pool_others = {} # model id -> (count of its blocks kept in VRAM, its blocks out of VRAM outside its towers)
         self.pool_wanted = {} # model id -> (key, the blocks the pool may take for it)
         self.pool_plans = {} # entry name -> how its block enters the pool (_PoolPlan), made at profile time for the blocks of pool models
+        self.pool_direct = {} # entry name -> (its plan, the direct reads mode, whether its entry is read by the drive itself): _pool_reads_drive
         self.mapped_pages = {} # entry name -> (layout, the pages of its tensors mapped from a checkpoint file), of the models that run once or twice per generation
         self.mapped_bytes = {} # model id -> bytes of these pages, of all its blocks
         self.used = {} # model id -> stamp of its last use (memory_pressure.stamp): the least recently used models give their VRAM first
@@ -5430,15 +5438,22 @@ class offload:
     def _queue_pins(self, entry_name):
         # the deferred blocks from entry_name on, in the order its model runs them (its links), pinned one after the other on pin_executor's
         # thread: the drive keeps reading while the blocks before them run (the RAM they take is their pinned RAM, nothing read twice).
-        # The blocks kept in VRAM are not pinned: they reach VRAM by direct reads, as a preload
-        model_id, entry, seen = entry_name.split("/", 1)[0], entry_name, set()
+        # The blocks kept in VRAM are pinned too: read into the staging slots, the drive would read them again at each load of their model
+        entry, seen = entry_name, set()
         while entry is not None and entry not in seen:
             seen.add(entry)
-            if entry in self.pins_ahead and entry not in self.pin_futures and not self._kept_in_vram(model_id, entry[len(model_id) + 1:]):
+            if entry in self.pins_ahead and entry not in self.pin_futures:
                 if self.pin_executor is None:
                     self.pin_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mmgp_pin_ahead", initializer=torch.cuda.set_device, initargs=(torch.cuda.current_device(),))
                 self.pin_futures[entry] = self.pin_executor.submit(self._pin_ahead, entry)
             entry = self._next_block(entry)[0]
+
+    def _pin_kept(self, model_id, entry_name):
+        # a base or block that stays in VRAM, its buffers deferred: pinned before its first transfer, on the thread that runs the models, the
+        # drive reading straight into reserved RAM. It then moves from there, as at each later load of its model (read into the staging slots
+        # instead, it would come from the drive every time: nothing of it stays in reserved RAM or in the file cache)
+        if (entry_name in self.pins_ahead or entry_name in self.pin_jobs) and self._kept_in_vram(model_id, None if entry_name == model_id else entry_name[len(model_id) + 1:]):
+            self._pin_ahead(entry_name)
 
     def _pinned_ahead_changed(self):
         # the blocks pinned by another thread since: their cached layouts and staging needs made again (on the thread that runs the models)
@@ -5621,6 +5636,7 @@ class offload:
     def _transfer(self, stream, entry_name, cpu_to_gpu):
         # Queues the transfer of a block on stream and returns the event of its completion, or the future of this event for a block that is
         # neither pinned nor in a staging ring: the prefetch thread stages it while the GPU computes, as for the one block shuttle
+        self._pin_kept(entry_name.split("/", 1)[0], entry_name)
         staged = None if self.ring is None else self.ring.take(entry_name)
         if staged is not None and staged[0] is None: # it entered the pinned pool: moved from there
             staged = None
@@ -6026,6 +6042,8 @@ class offload:
         # ring holds them (a block used once, before the blocks of each step, leads into their cycle without being part of it: stop at any block seen). A
         # block that the pinned pool takes enters it from the copier, in this order, instead of being copied into the ring, while no other
         # block is being prepared for the pool: its transfer never waits for a queue of preparations (the others enter at a later pass).
+        # A block whose entry the drive reads itself (_pool_reads_drive) is queued whatever the pool prepares, as the blocks pinned ahead are:
+        # the drive reads the entries in the order of the pass, and no ring copy reads the same block through the mapping.
         budget, entry, seen = self.ring.size, entry_name, set()
         model_id = entry_name.split("/", 1)[0]
         wanted = self._pool_wanted(model_id)
@@ -6036,14 +6054,15 @@ class offload:
                 # the pageable state attached to the block (mmgp.state_ring) is staged with it, or alone for a block whose parameters are pinned
                 state = [(ring, block, ring.records[block][0], ring.stamp(block)) for ring, block in self.state_records.get(entry, ()) if ring.stages(block)]
                 state_bytes = builtins.sum(-(-source.numel() // BLOCK_ALIGN) * BLOCK_ALIGN for _, _, source, _ in state)
-                if items and sources is None and (entry in self.pins_ahead or entry in self.pin_jobs) and not self._kept_in_vram(model_id, entry[len(model_id) + 1:]):
+                if items and sources is None and (entry in self.pins_ahead or entry in self.pin_jobs):
                     # pinned for good at its first run, as the pinned pool's blocks enter it: the ring waits for its buffers (_queue_pins)
                     self._queue_pins(entry)
                     future = self.pin_futures.get(entry)
                     if future is not None:
                         self.ring.schedule(entry, items, layout, future)
-                elif items and sources is None and entry in wanted and not _pool.pending:
-                    self.ring.schedule(entry, items, layout, _pool.prepare(self, model_id, entry, self._pool_plan(entry)))
+                elif items and sources is None and entry in wanted and (not _pool.pending or self._pool_reads_drive(entry)):
+                    # a block already copied into the ring in this pass enters the pool beside that copy, from the mapping as it is
+                    self.ring.schedule(entry, items, layout, _pool.prepare(self, model_id, entry, self._pool_plan(entry), direct=entry not in self.ring.jobs))
                 elif items and sources is None and layout[2] <= self.ring.size:
                     state = state if layout[2] + state_bytes <= self.ring.size else ()
                     budget -= layout[2] + (state_bytes if state else 0)
@@ -6153,6 +6172,15 @@ class offload:
         if plan is None or plan.layout is not layout:
             plan = self.pool_plans[entry_name] = _PinnedPool.plan(items, layout)
         return plan
+
+    def _pool_reads_drive(self, entry_name):
+        # whether the pinned pool fills a block's entry with its drive reading the checkpoint itself (read_ahead: a registered view, direct
+        # reads on for its drive), for its current plan and direct reads mode
+        plan, mode = self._pool_plan(entry_name), read_ahead.direct_mode()
+        found = self.pool_direct.get(entry_name)
+        if found is None or found[0] is not plan or found[1] != mode:
+            found = self.pool_direct[entry_name] = (plan, mode, builtins.any(read_ahead.direct_source(src, size) is not None for src, size, _, _ in plan.runs))
+        return found[2]
 
     def _drops_pages(self, model_id):
         # whether the checkpoint pages read for a model's transfers leave the working set at once, available to the other models rather than
@@ -7270,6 +7298,7 @@ class offload:
         if views is not None: # read in place from reserved RAM: nothing to transfer
             self._install_in_place(model_id, entry_name, views, preload)
             return
+        self._pin_kept(model_id, entry_name)
 
         def copy_block(stream_to_use, copied, parallel_staging, moved): # copied: the entry of the block copied (this one or one transferred ahead); moved: parameters already on the GPU, by index
             blocks_params, copied_name = self.blocks_of_modules[copied], None if copied == model_id else copied[len(model_id) + 1:]
@@ -7395,6 +7424,7 @@ class offload:
             if next_blocks_entry != None:
                 if verbose:
                     tqdm.write(f"Prefetching model {next_blocks_entry} ({model_name}) in GPU")
+                self._pin_kept(model_id, next_blocks_entry)
                 if self.needs_staging(next_blocks_entry):
                     self.submit_prefetch(next_blocks_entry, cpu_to_gpu, self.transfer_stream, next_blocks_entry, self.is_main_waiting)
                 else:

@@ -8,11 +8,12 @@ from postprocessing.mmaudio.audio_processor import MMAudioProcessor
 from postprocessing.seedvc_processor.audio_processor import SeedVCProcessor
 from shared.deepy.config import DEEPY_CONTEXT_TOKENS_KEY, DEEPY_CONTEXT_TOKENS_MIN, DEEPY_ENABLED_KEY, DEEPY_TEMPLATE_CONFIG_MIGRATIONS
 from shared.remote_llm.config import INKLING2_MINI_VISIBLE, QWEN38_FLASH_NEXT_VISIBLE
+from shared.utils.generation_overrides import ATTENTION_MODE_ALIASES
 
 
 LEGACY_EXTENSIONS_DEFAULTS_MIGRATED_KEY = "_extensions_defaults_migrated"
 EXTENSIONS_DEFAULTS_VERSION_KEY = "extensions_defaults_version"
-EXTENSIONS_DEFAULTS_TARGET_VERSION = Decimal("1.34")
+EXTENSIONS_DEFAULTS_TARGET_VERSION = Decimal("1.35")
 EXTENSIONS_DEFAULTS_TARGET_VERSION_TEXT = str(EXTENSIONS_DEFAULTS_TARGET_VERSION)
 INSTALLED_REMOTE_PLUGINS_KEY = "installed_remote_plugins"
 
@@ -327,6 +328,10 @@ def migrate_extension_defaults(server_config, server_config_filename="", *, work
 
     if version < Decimal("1.34") and server_config.get("compile") == "cudagraph":  # CUDA graphs only where they save time
         server_config["compile"] = "auto"
+        changed = True
+
+    if version < Decimal("1.35") and server_config.get("attention_mode") in ATTENTION_MODE_ALIASES:  # attention modes that were removed
+        server_config["attention_mode"] = ATTENTION_MODE_ALIASES[server_config["attention_mode"]]
         changed = True
 
     if workspace_root is not None and version < Decimal('1.28'):

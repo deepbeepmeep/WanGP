@@ -21,11 +21,6 @@ except ImportError:
     _flash_attn_forward = None
 
 try:
-    from xformers.ops import memory_efficient_attention
-except ImportError:
-    memory_efficient_attention = None
-
-try:
     from sageattention import sageattn_varlen
     def sageattn_varlen_wrapper(
             q,
@@ -70,8 +65,6 @@ def get_attention_modes():
     ret = ["sdpa", "auto"]
     if flash_attn != None:
         ret.append("flash")
-    if memory_efficient_attention != None:
-        ret.append("xformers")
     if sageattn_varlen_wrapper != None:
         ret.append("sage")
     if sageattn != None and sageattention_version().startswith("2") :
@@ -85,10 +78,6 @@ MEMORY_LAYOUT = {
     "sdpa": (
         lambda x: x.transpose(1, 2),
         lambda x: x.transpose(1, 2),
-    ),
-    "xformers": (
-        lambda x: x,
-        lambda x: x,
     ),
     "sage2": (
         lambda x: x,
@@ -226,11 +215,6 @@ def attention(
         qkv_list = [q, k, v]
         del q, k , v
         x = sdpa_wrapper( qkv_list, cu_seqlens_q )
-
-    elif mode == "xformers":
-        x = memory_efficient_attention(
-            q, k, v , attn_bias= attn_mask
-        )
 
     elif mode == "sage2":
         qkv_list = [q, k, v]

@@ -173,6 +173,8 @@ class family_handler:
                 specialities=[],
                 sample_solvers=[("Qwen Image 2.1 Turbo", "qwen21_turbo")],
                 lock_inference_steps=True,
+                guidance_max_phases=0,  # no CFG: guidance and negative prompt hidden, guidance forced to 1 by validate_generative_settings
+                no_negative_prompt=True,
                 infos=DWD_INFOS,
                 prompt_infos=DWD_PROMPT_INFOS,
                 deepy_infos=DWD_DEEPY_INFOS,

@@ -382,8 +382,7 @@ class WanSelfAttention(nn.Module):
             grid_sizes(Tensor): Shape [B, 3], the second dimension contains (F, H, W)
             freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
         """
-        if (block_mask is None and ref_target_masks is None and standin_phase < 1 and lynx_ref_buffer is None and isinstance(freqs, tuple)
-                and not offload.shared_state.get("_chipmunk", False) and not offload.shared_state.get("_radial", False)):
+        if (block_mask is None and ref_target_masks is None and standin_phase < 1 and lynx_ref_buffer is None and isinstance(freqs, tuple)):
             # the kit applies o as _project does: with the heads split, it reads each group's output as o's weight format allows
             rows = None if residual is None else residual.view(-1, residual.shape[-1])
             segments = None if residual is None else frame_segments(residual.shape[0], residual.shape[1], gate.shape[0])
@@ -442,23 +441,7 @@ class WanSelfAttention(nn.Module):
         else:
             x_ref_attn_map = None
 
-        chipmunk = offload.shared_state.get("_chipmunk", False) 
-        radial = offload.shared_state.get("_radial", False) 
-
-        if chipmunk and self.__class__ == WanSelfAttention:
-            q = q.transpose(1,2)
-            k = k.transpose(1,2)
-            v = v.transpose(1,2)
-            attn_layers = offload.shared_state["_chipmunk_layers"]
-            x = attn_layers[self.block_no](q, k, v)
-            x = x.transpose(1,2)
-        elif radial and self.__class__ == WanSelfAttention:
-            qkv_list = [q,k,v]
-            del q,k,v
-            radial_cache = get_cache("radial")
-            no_step_no = offload.shared_state["step_no"] 
-            x = radial_cache[self.block_no](qkv_list=qkv_list, timestep_no=no_step_no)
-        elif block_mask == None:
+        if block_mask == None:
             qkv_list = [q,k,v]
             del q,k,v
 
@@ -990,27 +973,6 @@ class MLPProj(torch.nn.Module):
 
 class WanModel(ModelMixin, ConfigMixin):
     _offload_hooks = ["project_audio"]
-
-    def setup_chipmunk(self):
-        # from chipmunk.util import LayerCounter
-        # from chipmunk.modules import SparseDiffMlp, SparseDiffAttn
-        seq_shape = (21, 45, 80)
-        chipmunk_layers =[]
-        for i in range(self.num_layers):
-            layer_num, layer_counter = LayerCounter.build_for_layer(is_attn_sparse=True, is_mlp_sparse=False)            
-            chipmunk_layers.append( SparseDiffAttn(layer_num, layer_counter))
-        offload.shared_state["_chipmunk_layers"] = chipmunk_layers
-
-        chipmunk_layers[0].initialize_static_mask(
-            seq_shape=seq_shape,
-            txt_len=0,
-            local_heads_num=self.num_heads,
-            device='cuda'
-        )
-        chipmunk_layers[0].layer_counter.reset()
-
-    def release_chipmunk(self):
-        offload.shared_state["_chipmunk_layers"] = None
 
     @staticmethod
     def preprocess_sd_with_dtype(dtype, sd):
@@ -1717,10 +1679,6 @@ class WanModel(ModelMixin, ConfigMixin):
         if torch.is_tensor(freqs) and freqs.device != device:
             freqs = freqs.to(device)
 
-        chipmunk = offload.shared_state.get("_chipmunk", False) 
-        if chipmunk:
-            # from chipmunk.ops.voxel import voxel_chunk_no_padding, reverse_voxel_chunk_no_padding
-            voxel_shape = (4, 6, 8)
         real_seq = 0
         x_list = list(x)
         x.clear()
@@ -1906,10 +1864,6 @@ class WanModel(ModelMixin, ConfigMixin):
                 motion_vec_list.append(motion_vec)
                 if bernini_enabled:
                     pass
-                elif chipmunk:
-                    x = x.unsqueeze(-1)
-                    x_og_shape = x.shape
-                    x = voxel_chunk_no_padding(x, voxel_shape).squeeze(-1).transpose(1, 2)
                 else:
                     # the tokens' rows in order: a transposed view would be copied by every norm of every block (3 norms a block, each
                     # a temporary as large as the stream) and updated in place with strided writes; TaoMate's fused INT8 kernels write into them
@@ -1946,8 +1900,6 @@ class WanModel(ModelMixin, ConfigMixin):
 
         shotplan_keep_mask = None
         if self.shotplan and shotplan_cut_frames:
-            if offload.shared_state.get("_radial", False):
-                raise RuntimeError("ShotPlan planning tokens are not compatible with radial attention.")
             base_freqs = freqs
             for index, hidden_states in enumerate(x_list):
                 x_list[index], shotplan_freqs, keep_mask = inject_shotplan_tokens(hidden_states, base_freqs, self.hardcut_embedding, shotplan_cut_frames, grid_sizes, self.vae_scale)
@@ -1977,7 +1929,6 @@ class WanModel(ModelMixin, ConfigMixin):
             cam_emb = vista_cam_emb
 
         offload.shared_state["embed_sizes"] = attention_grid_sizes 
-        offload.shared_state["step_no"] = current_step_no 
         offload.shared_state["max_steps"] = max_steps
         # arguments
 
@@ -2270,10 +2221,6 @@ class WanModel(ModelMixin, ConfigMixin):
         for i in range(len(x_list)):
             x = x_list[i]
             x_list[i] = None
-            if chipmunk:
-                x = reverse_voxel_chunk_no_padding(x.transpose(1, 2).unsqueeze(-1), x_og_shape, voxel_shape).squeeze(-1)
-                x = x.flatten(2).transpose(1, 2)
-
             if shotplan_keep_mask is not None:
                 x = x[:, shotplan_keep_mask]
             if bernini_enabled:

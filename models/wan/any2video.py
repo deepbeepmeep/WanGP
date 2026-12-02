@@ -1479,18 +1479,6 @@ class WanAny2V:
 
 
         clear_caches()
-        offload.shared_state["_chipmunk"] =  False
-        chipmunk = offload.shared_state.get("_chipmunk", False)        
-        if chipmunk:
-            self.model.setup_chipmunk()
-
-        offload.shared_state["_radial"] =  offload.shared_state["_attention"]=="radial"
-        radial = offload.shared_state.get("_radial", False)        
-        if radial and not animate2:
-            radial_cache = get_cache("radial")
-            from shared.radial_attention.attention import fill_radial_cache
-            fill_radial_cache(radial_cache, len(self.model.blocks), *target_shape[1:])
-
         # init denoising
         updated_num_steps= len(timesteps)
 
@@ -1834,9 +1822,6 @@ class WanAny2V:
             latent_slice = latents[:, :, return_latent_slice].clone()
 
         x0 =latents.unbind(dim=0)
-
-        if chipmunk:
-            self.model.release_chipmunk() # need to add it at every exit when in prod
 
         if chrono_edit:
             if frame_num == 5 :

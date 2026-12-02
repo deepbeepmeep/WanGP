@@ -86,8 +86,8 @@
         },
         "sparge": {
             "sparsegp": {
-                "label": "SparseGP 1.2.1 (Sol3 and Sparge, CUDA / ROCm, Windows and Linux)",
-                "cmd": "https://github.com/deepbeepmeep/SparseGP/releases/download/v1.2.1/sparsegp-1.2.1-py3-none-any.whl"
+                "label": "SparseGP 1.2.2 (Sol3 and Sparge, CUDA / ROCm, Windows and Linux)",
+                "cmd": "https://github.com/deepbeepmeep/SparseGP/releases/download/v1.2.2/sparsegp-1.2.2-py3-none-any.whl"
             }
         },
         "flash": {

@@ -123,22 +123,6 @@ def backend_for(device):
     return "triton" if kernels.triton_available(device) else None
 
 
-@lru_cache(None)
-def classic_available(device):
-    if device.type != "cuda":
-        return False
-    if _classic_precision() and (kernels.native(device) is not None or kernels.triton_available(device)):
-        return True
-    if torch.version.hip:
-        return False
-    try:
-        from shared.sol_attn import validate_runtime
-        validate_runtime(device, torch.bfloat16)
-    except (ImportError, RuntimeError):
-        return False
-    return True
-
-
 @torch.compiler.disable
 def staged_settings(device, dim, dtype, tokens, *, prefix=0, suffix=0, scale=None, classic=False, tau=WANGP_TAU, precision=None, blocks=None):
     if prefix < 0 or suffix < 0 or prefix and suffix or max(prefix, suffix) > tokens:
