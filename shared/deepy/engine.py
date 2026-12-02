@@ -24,6 +24,7 @@ from typing import Any, Callable
 
 from PIL import Image, ImageColor, ImageDraw
 
+from shared.utils.svg_files import open_image
 from shared.llm_io import known_token_ids, llm_io_enabled, log_llm_io, media_descriptor, token_id_descriptor
 from shared.utils.audio_video import extract_audio_tracks
 from shared.utils.gallery_sources import GALLERY_SOURCES, gallery_source, source_for_kind
@@ -4024,7 +4025,7 @@ class DeepyZeroTools:
         media_type = str(source.get("media_type", "") or "").strip()
         try:
             if media_type == "image":
-                with Image.open(output_path) as image:
+                with open_image(output_path) as image:
                     image.verify()
             elif media_type == "video":
                 get_video_info(output_path)
@@ -6080,7 +6081,7 @@ class DeepyZeroTools:
         self._update_tool_progress("running", "Reading", {"status": "running", "media_id": media_record.get("media_id", ""), "media_type": media_type})
         try:
             if media_type == "image":
-                with Image.open(media_path) as image_handle:
+                with open_image(media_path) as image_handle:
                     width, height = deepy_image_channels.upright_size(image_handle)
                     color_details = deepy_image_channels.image_color_details(image_handle)
                 result = {
@@ -6430,7 +6431,7 @@ class DeepyZeroTools:
             for record in media_records:
                 if record.get("media_type") != "image" or record.get("source_media_type") in ("3d", "world") or not os.path.isfile(record.get("path", "")):
                     continue
-                with Image.open(record["path"]) as image_handle:
+                with open_image(record["path"]) as image_handle:
                     details = {"media_id": record.get("media_id", ""), "resolution": "{}x{}".format(*deepy_image_channels.upright_size(image_handle)), **deepy_image_channels.image_color_details(image_handle)}
                     if deepy_image_channels.exif_orientation(image_handle) != 1:
                         details["exif_orientation_applied"] = True  # the file stores the photo turned: the inspector and every tool read it upright
@@ -7986,7 +7987,7 @@ class AssistantEngine:
                 resolved_frame_no = deepy_video_tools.resolve_video_frame_no(media_path, frame_no=requested_frame_no, time_seconds=time_seconds) if requested_frame_no is not None or time_seconds is not None else 0
                 video_inputs.setdefault(media_path, []).append((input_index, resolved_frame_no, bbox))
             else:
-                with Image.open(media_path) as image_handle:
+                with open_image(media_path) as image_handle:
                     images[input_index] = deepy_vision.prepare_inspection_image(image_handle, max_edge=max_image_edge, bbox=bbox)
             inspected_media.append({"input_index": input_index + 1, "media_id": current_record.get("media_id", ""), "media_type": media_type, "label": current_record.get("label", ""), "frame_no": resolved_frame_no, "time_seconds": time_seconds, "bbox": bbox})
         for media_path, indexed_frames in video_inputs.items():
@@ -10181,6 +10182,7 @@ class AssistantEngine:
             checkpoint_assistant_turn(self.session)
         recent_steps: list[tuple[str, tuple[tuple[str, str], ...]]] = [] if replay is None else [(str(item[0]), tuple((str(action[0]), str(action[1])) for action in item[1])) for item in replay["recent_steps"]]
         recent_calls: list[tuple[tuple[str, str], str | None]] = []  # (call, result signature) of the turn's last tool calls, for the repeated-call guard
+        answer_repeated = False  # an answer of this turn kept repeating itself: it was cut once, and the task went on
         pending_natural_thought = "" if replay is None else str(replay["pending_natural_thought"])
         loop_answer_checkpoint = "" if replay is None else str(replay["loop_answer_checkpoint"])
         model_passes = 0 if replay is None else int(replay["model_passes"])
@@ -10345,14 +10347,14 @@ class AssistantEngine:
                 raw_text = result.raw_text
                 thinking_chunks, _segment_answer_text = qwen35_text._split_generated_parts(raw_text)
                 latest_thinking_text = thinking_chunks[-1] if thinking_chunks else ""
-                if result.stop_reason in {"thought_complete", "thought_budget_exhausted"}:
+                if result.stop_reason in {"thought_complete", "thought_budget_exhausted", "thought_repetition"}:
                     self._checkpoint_completed_thoughts(raw_text)
                     pending_natural_thought = latest_thinking_text if result.stop_reason == "thought_complete" else ""
                 if self.session.steering_pending:
                     interrupt_assistant_for_steering(self.session)
                     break
-                if result.stop_reason in {"thought_complete", "thought_budget_exhausted"}:
-                    if result.stop_reason == "thought_budget_exhausted":
+                if result.stop_reason in {"thought_complete", "thought_budget_exhausted", "thought_repetition"}:
+                    if result.stop_reason != "thought_complete":
                         loop_action, loop_message = self._record_loop_step(recent_steps, latest_thinking_text, [])
                         if loop_action == "stop":
                             self._commit_loop_stop(raw_text, loop_message)
@@ -10394,13 +10396,30 @@ class AssistantEngine:
                     continuing_response = True
                     self._skip_generation_context_sync_once = True
                     continue
-                if result.stop_reason == "statement_budget_exhausted":
-                    _thinking_text, answer_text = self._split_for_display(raw_text)
-                    self._append_assistant_message(raw_text)
+                if result.stop_reason == "statement_repetition" and not answer_repeated:  # as the loop guard: one warning and the task goes on, stopped if it happens again
+                    answer_repeated = True
+                    self._append_assistant_message(raw_text)  # with one copy of what it repeated: the context is rendered again without the rest
+                    self._append_tool_message({"status": "error", "error_type": "answer_repetition", "error": "Your answer kept repeating the same text: it was cut after one copy.",
+                                               "runtime_update": "Do not write that text again. Continue the user's task from where it stands, in plain words."})
                     checkpoint_assistant_turn(self.session)
                     self._canonicalize_context(sync_runtime="record_only")
-                    notice = f"Deepy's answer reached its budget of {result.token_count} tokens and was interrupted."
-                    self._record_budget_event("answer_budget_exhausted", f"The previous Deepy answer reached its budget of {result.token_count} tokens and was interrupted. Continue it only if the user asks.")
+                    self._append_loop_runtime_update("The answer kept repeating the same text: it was cut, and Deepy goes on with the task.")
+                    self._reset_action_stream_state()
+                    action_phase = "thought" if self.thinking_enabled else "statement"
+                    continuing_response = False
+                    loop_answer_checkpoint = ""
+                    continue
+                if result.stop_reason in ("statement_budget_exhausted", "statement_repetition"):
+                    _thinking_text, answer_text = self._split_for_display(raw_text)
+                    self._append_assistant_message(raw_text)  # a repeating answer comes with one copy of what it repeated
+                    checkpoint_assistant_turn(self.session)
+                    self._canonicalize_context(sync_runtime="record_only")
+                    if result.stop_reason == "statement_repetition":  # the second time in this turn
+                        notice = "Deepy's answer kept repeating the same text again and was stopped."
+                        self._record_budget_event("answer_repetition", "The previous Deepy answer kept repeating the same text and was stopped. Never write such repeated text again.")
+                    else:
+                        notice = f"Deepy's answer reached its budget of {result.token_count} tokens and was interrupted."
+                        self._record_budget_event("answer_budget_exhausted", f"The previous Deepy answer reached its budget of {result.token_count} tokens and was interrupted. Continue it only if the user asks.")
                     self._emit_chat_event(assistant_chat.set_message_end_badge(self.session, self._ensure_active_turn(), notice))
                     final_user_text = "" if len(self._stream_answer_text.strip()) > 0 else answer_text
                     turn_completed = True

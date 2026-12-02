@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from shared.utils.video_decode import resolve_media_binary
+from shared.utils.video_decode import frame_passthrough_args, resolve_media_binary
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
@@ -200,7 +200,7 @@ def cut_flash(path: str | Path, cut: int, fps: float) -> tuple[int, int]:
     of the three frames before the cut, how many look like the shot after it (the cut came early), and of the three from it, how many look like the shot
     before (it came late). Each frame is compared with the frames 4 before and 3 after the cut, at 160x90. Upstream holds two; Skate Queen had a cut 3
     frames early."""
-    data = _run([ffmpeg(), "-v", "error", "-i", str(path), "-vf", f"select=between(n\\,{cut - 4}\\,{cut + 3}),scale=160:90", "-fps_mode", "passthrough", "-frames:v", "8",  # by index: a seek can land a frame off
+    data = _run([ffmpeg(), "-v", "error", "-i", str(path), "-vf", f"select=between(n\\,{cut - 4}\\,{cut + 3}),scale=160:90", *frame_passthrough_args(ffmpeg()), "-frames:v", "8",  # by index: a seek can land a frame off
                  "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]).stdout
     frames = np.frombuffer(data, dtype=np.uint8).reshape(-1, 90, 160, 3).astype(np.float32)
     if len(frames) < 8 or cut < 4:

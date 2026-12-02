@@ -726,6 +726,9 @@ def has_lips(doc: dict[str, Any], shot: dict[str, Any]) -> bool:
     return not cast or any(member["id"] in cast and str(member.get("role") or "").strip().casefold() not in NOT_SINGING for member in doc["cast"])
 
 
+GROWN_SHOT_MAX_S = 10.0  # the longest a shot without a take is made to fill the song before a lip-synced one, without the brief's shot_max_s: a longer gap stays, and song_drift reports it
+
+
 def keep_on_the_song(doc: dict[str, Any], asked: set[str] = frozenset()) -> list[str]:
     """On a cut that plays the song, the song is the clock and lips follow it: what is inserted or lengthened covers what comes next instead of pushing it off the song, so the cut keeps its
     length and every later shot its place. Time comes first from the shots without lips before a lip-synced one (they keep their start), then from its head: it plays from further into its
@@ -757,9 +760,9 @@ def keep_on_the_song(doc: dict[str, Any], asked: set[str] = frozenset()) -> list
             late += back
             shot["trim"] = [round(head, 3), _plays_until(shot)]
         for other in reversed(free if late < -0.03 else []):
-            if late < -0.03:
+            if late < -0.03:  # a shot without a take grows up to a shot's length, not across a gap in the plan (a B-roll shot became 146 s long and was rendered so)
                 take = chosen_take(other)
-                give = min(-late, take["duration_s"] - _plays_until(other)) if take and take.get("duration_s") else -late
+                give = min(-late, take["duration_s"] - _plays_until(other)) if take and take.get("duration_s") else min(-late, (shot_range(doc)[1] or GROWN_SHOT_MAX_S) - _plays_until(other) + _trim_of(other)[0])
                 if give > 0.03:
                     _end_shot_at(other, _plays_until(other) + give)
                     notes.append(f"{other['id']} now plays {give:.2f} s more.")
@@ -855,7 +858,7 @@ def summary(doc: dict[str, Any], sequence: str | None = None) -> dict[str, Any]:
                    "included": shot["included"], "cast": shot["cast"], "prompt": shot_prompt(shot)[:prompt_chars], "takes": len(shot["takes"]), "chosen_take": shot["chosen_take"],
                    **({"dialogue": shot["dialogue"]} if shot.get("dialogue") else {}), **({"speed": shot["speed"]} if shot["speed"] != 1.0 else {}), **({"sound": False} if not shot["sound"] else {}), **({"cut_extra_words": False} if not shot.get("cut_extra_words", True) else {}),
                    "verdict": (chosen_take(shot) or {}).get("verdict"), "take_path": (chosen_take(shot) or {}).get("path"), "notes": shot["notes"],
-                   **({"changed_by_user": True} if shot.get("updated_by") == "user" else {})}
+                   **({"changed_by_user": True} if shot.get("updated_by") == "user" else {}), **({"prompt_stale": True} if shot.get("prompt_stale") else {})}
                   for shot in shots],
         # the user's requests and notes, with what became of the showrunner's runs (a request whose run failed reads as such)
         "user_changes": [entry for entry in doc["log"][-20:] if entry.get("by") in ("user", "system")],
@@ -950,12 +953,15 @@ def _generation_fields(fields: dict[str, Any]) -> dict[str, Any]:
     return rest
 
 
+DESCRIBING_FIELDS = ("intent", "camera", "cast")  # what a shot's prompt is written from
+
+
 def _set_shot_fields(shot: dict[str, Any], fields: dict[str, Any], by: str, revision: int) -> list[str]:
     fields = _generation_fields(fields)
     unknown = set(fields) - SHOT_FIELDS
     if unknown:
         raise OperationError(f"Unknown shot fields: {', '.join(sorted(unknown))}.")
-    changed = []
+    changed, described = [], [copy.deepcopy(shot.get(key)) for key in DESCRIBING_FIELDS]
     if "audio_part" not in fields and ((fields.get("generation") or {}).get("settings") or {}).get("audio_guide", shot["generation"].get("settings", {}).get("audio_guide")) \
             != shot["generation"].get("settings", {}).get("audio_guide"):  # other audio is played whole
         fields["audio_part"] = None
@@ -991,6 +997,10 @@ def _set_shot_fields(shot: dict[str, Any], fields: dict[str, Any], by: str, revi
         shot.pop("invalid_audio_slice", None)
     if {"chosen_take", "cut_extra_words"} & set(fields):
         follow_line_cut(shot)
+    if "prompt" in ((fields.get("generation") or {}).get("settings") or {}):
+        shot.pop("prompt_stale", None)
+    elif by == "user" and shot_prompt(shot).strip() and described != [shot.get(key) for key in DESCRIBING_FIELDS]:  # its prompt no longer says what the user wants: the showrunner writes it again before rendering
+        shot["prompt_stale"] = True
     if by == "user" and set(fields) - {"status"}:  # the user's last change of the shot: it protects it from the director's stale writes and replans
         shot["updated_by"], shot["updated_rev"] = by, revision
     return changed

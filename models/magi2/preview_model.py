@@ -459,7 +459,7 @@ class TransformerLayer(nn.Module):
         h = torch.empty(s.shape[0], phi.shape[1], dtype=torch.float32, device=s.device)
         weights = self.mhc_norm.weight.view(self.mhc_norm.modalities, -1)
         for modality, first, last in seq.chunks(self.mhc_norm.modalities > 1):
-            h[first:last] = rms_norm(s[first:last], weights[modality], self.mhc_norm.eps, torch.float32) @ phi
+            mhc_norm_project(s[first:last], weights[modality], phi, self.mhc_norm.eps, h[first:last])
         n = MHC_STREAMS
         alpha = lambda kind: getattr(self, f"mhc_alpha_{kind}_{stage}")
         bias = lambda kind: getattr(self, f"mhc_bias_{kind}_{stage}")
@@ -638,3 +638,38 @@ def split_modality_weights(model):
         return sd
 
     return preprocess
+
+
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+@triton.jit(do_not_specialize=("rows",))
+def _mhc_norm_project_kernel(x_ptr, wp_ptr, out_ptr, rows, width, eps, stride_x, K: tl.constexpr, K_PAD: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr):
+    # out[t] = (x[t] @ wp) / sqrt(mean(x[t]^2) + eps), wp = (weight + 1) * phi: one read of the 16-bit rows, FP32 products (IEEE), the
+    # partials of each block of columns summed with compensation (Kahan): below the rounding error of the FP32 rows normed then multiplied
+    row = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
+    cols, ks = tl.arange(0, BLOCK_D), tl.arange(0, K_PAD)
+    rows_in = row[:, None] < rows
+    total, carry = tl.zeros([BLOCK_T, K_PAD], dtype=tl.float32), tl.zeros([BLOCK_T, K_PAD], dtype=tl.float32)
+    squares, square_carry = tl.zeros([BLOCK_T], dtype=tl.float32), tl.zeros([BLOCK_T], dtype=tl.float32)
+    for start in range(0, width, BLOCK_D):
+        x = tl.load(x_ptr + row[:, None].to(tl.int64) * stride_x + (start + cols)[None, :], mask=rows_in & (start + cols[None, :] < width), other=0.0).to(tl.float32)
+        w = tl.load(wp_ptr + (start + cols)[:, None] * K + ks[None, :], mask=(start + cols[:, None] < width) & (ks[None, :] < K), other=0.0)
+        part = tl.dot(x, w, input_precision="ieee") - carry
+        summed = total + part
+        carry, total = (summed - total) - part, summed
+        part_squares = tl.sum(x * x, 1) - square_carry
+        summed_squares = squares + part_squares
+        square_carry, squares = (summed_squares - squares) - part_squares, summed_squares
+    tl.store(out_ptr + row[:, None] * K + ks[None, :], tl.div_rn(total, tl.sqrt_rn(squares / width + eps)[:, None]), mask=rows_in & (ks[None, :] < K))
+
+
+def mhc_norm_project(x, weight, phi, eps, out):
+    """out (float32 [rows, k], contiguous) = rms_norm(x, weight, eps, float32) @ phi without the float32 normed rows (5.6 GB at 59K tokens
+    of MAGI-2 Preview): one pass over the 16-bit rows x [rows, width] with weight (stored minus 1) folded into phi [width, k]."""
+    folded = (weight.float() + 1).unsqueeze(1) * phi
+    _mhc_norm_project_kernel[(triton.cdiv(x.shape[0], 64),)](x, folded, out, x.shape[0], x.shape[1], eps, x.stride(0), phi.shape[1], triton.next_power_of_2(phi.shape[1]), 64, 64, num_warps=4)
+    return out
+
+
+from shared.kernels.triton_compilation_log import install_triton_compilation_logger  # here: an import above would move the kernels' lines
+
+install_triton_compilation_logger()

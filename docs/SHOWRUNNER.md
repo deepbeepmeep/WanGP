@@ -242,14 +242,14 @@ then the best take waits for you with a note on what is still wrong. A card's ba
 
 Only you approve a shot, and you need to only when takes wait for your review before the edit. In the shot panel:
 
-- **Approve** marks the take as final; the showrunner leaves approved shots alone. Its own opinion of the take stays in the panel under
+- **Approve** marks the take as final; the showrunner leaves approved shots alone: if it renders another take of one you did not ask it to change, that take lands beside yours and yours stays in use. Its own opinion of the take stays in the panel under
   yours, so a note on what it found wrong is not lost when you approve or redo the take. Click it again, or press **A** again, to take
   your approval back: the take waits for your review once more, with the showrunner's opinion of it.
 - **Fix…** is where you say what is wrong or what should change: the showrunner fixes this shot and keeps the rest (see Fixing What Is Wrong).
 - **Redo…**, when takes wait for your review before the edit, marks a take for a new one with your note, so that you can go on reviewing: **Shoot** then takes every shot marked for a redo.
 - Click another take to use it in the edit. Right-click a take to **compare** it with the one in use: a split view with a handle to slide,
   played in sync; **Use B** keeps the other take, **Done** closes the comparison.
-- **Render again** renders another take at once from the shot's settings and prompt, without the showrunner and without any note: for a take that only needs another try, or after you edited the prompt yourself.
+- **Render again** renders another take at once from the shot's settings and prompt, without the showrunner and without any note: for a take that only needs another try, or after you edited the prompt yourself. When you change what happens, the camera or the cast of a shot that already has a prompt, the panel says the prompt was written before your change: **Fix…** has the showrunner write it again (it always does before rendering that shot), and **Render again** still uses the prompt as it is.
 - **+ Shot** adds a shot after the selected one, in its part (at the end when none is selected); drag its card to move it.
 - After changing someone on the **Cast** page, **Re-shoot N** on their card shoots again the shots showing them, with their new look and voice.
 

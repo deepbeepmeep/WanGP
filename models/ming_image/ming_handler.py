@@ -12,7 +12,7 @@ import torch
 from shared.utils import files_locator as fl
 from shared.utils.hf import build_hf_url
 
-from .prompt_enhancers import CLASSIC_IMAGE, CLASSIC_TEXT, JSON_IMAGE, JSON_TEXT, LAYER_PLAN
+from .prompt_enhancers import CLASSIC_IMAGE, CLASSIC_TEXT, JSON_IMAGE, JSON_TEXT, LAYER_PLAN, LAYER_RIGGING
 
 
 REPO = "DeepBeepMeep/MingImage"
@@ -55,6 +55,94 @@ STRUCTURED_PROMPT_EXAMPLE = """{
     }
   ]
 }"""
+
+
+BBOX_LAYER = "The foreground element at bbox [{x1}, {y1}, {x2}, {y2}] (normalized 0-999 coordinates on a 1000x1000 scale, xyxy); target: {target}."
+LAYER_02_DEF = {
+    "prompt_enhancer_def": {
+        "selection": ["TI", "TI1"],
+        "labels": {
+            "TI": "Build a Design Layer Plan from Text Prompt and {image_inputs}",
+            "TI1": "Build a Character-Rigging Layer Plan from {image_inputs} and Text Prompt",
+        },
+        "default": "",
+    },
+    "image_prompt_enhancer_instructions1": LAYER_RIGGING,
+    "image_prompt_enhancer_max_tokens1": 1024,
+    "specialities": [{
+        "name": "layer decomposition",
+        "aliases": ["transparent design layers"],
+        "description": "Separates one flattened design into ordered transparent PNG layers.",
+    }, {
+        "name": "character rigging",
+        "aliases": ["2D character parts", "animation layers"],
+        "description": "Splits a 2D character illustration into hair, facial feature, face, clothing, arm and leg layers in occlusion order, for rigging and animation.",
+    }, {
+        "name": "bounding-box layers",
+        "aliases": ["bbox decomposition", "object extraction"],
+        "description": "Extracts the objects marked by 0-999 xyxy boxes in the prompt into their own transparent layers, without a prompt enhancer.",
+    }, {"name": "alpha output", "aliases": ["RGBA", "transparent layers"], "description": "Separate a supplied design or character into transparent PNG layers."}],
+    "infos": (
+        "**Ming Image 0.2 Design-Layer** separates one finished image into transparent layers that you can edit "
+        "or animate separately. Select one Reference Image, then describe the layers in Text Prompt from front to "
+        "back, ending with the background.\n\n"
+        "### Three ways to describe the layers\n"
+        "- **Design pieces**: for posters, cards and infographics, name the words, the panel behind them, the main "
+        "illustration and the background. *Build a Design Layer Plan* in the prompt enhancer turns a rough request "
+        "into a detailed plan.\n"
+        "- **Character rigging**: for a drawn character, separate hair, eyes, eyebrows, mouth, face, clothing, arms "
+        "and legs, ready for 2D animation. *Build a Character-Rigging Layer Plan* proposes the parts from the image; "
+        "add any wishes in Text Prompt.\n"
+        "- **Bounding boxes**: point at objects with boxes instead of describing them. Coordinates run from 0 to 999 "
+        "across the reference image's width and height. No enhancer is needed.\n\n"
+        "### Output\n"
+        "Each layer is added to the gallery as a transparent PNG, front layer first, and all layers are saved "
+        "together in a ZIP. Lettering stays part of the image rather than editable type.\n\n"
+        "### Settings\n"
+        "- **Main Image Ref** keeps the reference's proportions. Use it with bounding boxes so they line up.\n"
+        "- **Decompose at the Selected Size** fits the reference into the chosen canvas.\n"
+        "- Start with 12 steps, guidance 2 and 1024x1024 for detail, or 512x512 for speed."
+    ),
+    "prompt_infos": (
+        "Write `Decompose this image into N layers with the following specifications:`, then `Number of layers: N` "
+        "and one `Layer i:` line per layer. Layer 1 is the frontmost and the last layer is the background. Describe "
+        "only what is visible, and quote readable words exactly.\n\n"
+        "**Design example:**\n```text\nDecompose this image into 4 layers with the following specifications:\n\n"
+        "Number of layers: 4\nLayer 1: The headline \"SUMMER SALE\" in bold white letters at the top.\n"
+        "Layer 2: The red banner directly behind the headline.\nLayer 3: The sneaker product photo in the center.\n"
+        "Layer 4: The pale blue background with its soft shadows.\n```\n\n"
+        "**Character rigging:** start each layer with its part name, then one short sentence: `Front Hair.`, `Eyes.`, "
+        "`Eyebrows.`, `Mouth.`, `Head (Source Base).` (the face without its features), `Topwear.`, "
+        "`Arms, Sleeves and Hands.`, `Bottomwear.`, `Legs and Footwear (Both).`, `Back Hair.`, and `Background.` "
+        "last. Facial features go in front of the face base.\n\n"
+        "**Bounding boxes:** give each object as `[x1, y1, x2, y2]` from 0 to 999 across the image (left, top, "
+        "right, bottom), front to back, and finish with `The remaining background.`:\n```text\n"
+        "Decompose this image into 3 layers with the following specifications:\n\nNumber of layers: 3\n"
+        + "Layer 1: " + BBOX_LAYER.format(x1=491, y1=546, x2=624, y2=813, target="The cat figurine") + "\n"
+        + "Layer 2: " + BBOX_LAYER.format(x1=292, y1=548, x2=383, y2=756, target="The vase") + "\n"
+        "Layer 3: The remaining background.\n```\nThe bounding-box line must be written exactly as shown, "
+        "apart from the numbers and the target."
+    ),
+    "deepy_infos": (
+        "Ming Image 0.2 Design-Layer separates one reference image (`image_refs`) into transparent layers, front "
+        "first, saved to the gallery and a ZIP. It handles design pieces (text, panels, subject, background), 2D "
+        "character rigging (hair, facial features, face base, clothing, arms, legs, background) and bounding-box "
+        "extraction of marked objects. `video_prompt_type` `KI` keeps the reference's proportions and is required "
+        "for bounding boxes; `I` fits it into the chosen resolution. `prompt_enhancer` `TI` writes a design plan, "
+        "`TI1` a character-rigging plan; boxes need none. Use 12 steps, guidance 2, 1024x1024 (512x512 for drafts). "
+        "Lettering remains pixels."
+    ),
+    "deepy_prompt_infos": (
+        "Prompt: `Decompose this image into N layers with the following specifications:`, blank line, "
+        "`Number of layers: N`, then `Layer 1:` (frontmost) to `Layer N:` (background). Ground every layer in the "
+        "reference and quote visible text exactly. Rigging layers start with a part name (`Front Hair.`, `Eyes.`, "
+        "`Mouth.`, `Head (Source Base).`, `Topwear.`, `Arms, Sleeves and Hands.`, `Legs and Footwear (Both).`, "
+        "`Background.`), facial features in front of the face base. Bounding-box layers use exactly `"
+        + BBOX_LAYER.format(x1="x1", y1="y1", x2="x2", y2="y2", target="<object>")
+        + "` with integers 0-999 relative to the reference image, and the last layer is "
+        "`The remaining background.`"
+    ),
+}
 
 
 def conditioner_file(model_def):
@@ -117,7 +205,7 @@ class family_handler:
     @staticmethod
     def query_model_def(base_model_type, model_def):
         if base_model_type == LAYER_ARCHITECTURE:
-            return {
+            layer_def = {
                 "image_outputs": True,
                 "device_explicit": True,
                 "skip_prompt_template": True,
@@ -132,9 +220,12 @@ class family_handler:
                     for suffix in ("_bf16.safetensors", "_int8_convrot.safetensors")
                 ],
                 "image_ref_choices": {
-                    "choices": [("Decompose the Reference Image", "I")],
-                    "letters_filter": "I",
-                    "default": "I",
+                    "choices": [
+                        ("Decompose at the Reference Image's Proportions (Main Image Ref)", "KI"),
+                        ("Decompose at the Selected Size", "I"),
+                    ],
+                    "letters_filter": "KI",
+                    "default": "KI",
                 },
                 "one_image_ref_needed": True,
                 "one_image_ref_only": True,
@@ -159,7 +250,8 @@ class family_handler:
                     "background last. Describe only elements that are visible in the image.\n\n"
                     "WanGP adds every layer to the gallery and saves them together in a ZIP. You can hide or "
                     "rearrange the layers in an image editor; text remains part of the image rather than editable "
-                    "type. Start with 12 steps, guidance 2, and 1024x1024 for a detailed square result. "
+                    "type. Main Image Ref keeps the reference's proportions; Decompose at the Selected Size fits it "
+                    "into the chosen canvas. Start with 12 steps, guidance 2, and 1024x1024 for a detailed result. "
                     "Choose 512x512 when speed matters more than detail."
                 ),
                 "prompt_infos": (
@@ -189,6 +281,7 @@ class family_handler:
                     "when present."
                 ),
             }
+            return {**layer_def, **LAYER_02_DEF} if model_def.get("ming_release") == "0.2" else layer_def
         return {
             "image_outputs": True,
             "device_explicit": True,
@@ -325,7 +418,7 @@ class family_handler:
         if base_model_type == LAYER_ARCHITECTURE:
             ui_defaults.update(image_mode=1, resolution="1024x1024",
                                num_inference_steps=12, guidance_scale=2.0,
-                               batch_size=1, prompt_enhancer="", video_prompt_type="I",
+                               batch_size=1, prompt_enhancer="", video_prompt_type="KI",
                                remove_background_images_ref=0)
             return
         ui_defaults.update(image_mode=1, resolution="2048x2048",

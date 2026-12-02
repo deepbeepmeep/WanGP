@@ -300,6 +300,15 @@ If generation is slower than expected, try **Configuration → Performance → P
 - Profile 0 always uses it, with a larger share: the parts of the model running that do not fit in VRAM use the *Reserved RAM for Pinning* left by the other models, released when you switch models or when your PC runs short of RAM.
 - Changing this option reloads the model.
 
+### Direct Checkpoint Reads
+*Configuration / RAM/VRAM Management / Direct Checkpoint Reads* (Windows, experimental, Off by default) reads model weights that stay in Reserved RAM or in VRAM from the drive straight into place, instead of through the Windows file cache, which then holds no second copy of them.
+
+- With Memory Profiles 2 and 4, a model is no longer pinned to Reserved RAM while it loads: each part is read as the first denoising step reaches it, and the next parts are read while the current one is processed. Generation starts sooner, and the first step takes about as long as the drive needs to read the model.
+- Auto measures once per drive whether reading directly is clearly faster than through the file cache, and uses it only there. On a slow drive the file cache is kept, which makes loading the same model again faster.
+- On: every drive. Off (the default): always through the file cache, with models pinned while they load.
+- A model loaded again reads its drive again, rather than the file cache, for the weights read directly.
+- No effect on Linux, or on PCs whose GPU shares the system's memory, which always read directly.
+
 ## Lora Configuration
 
 ```bash

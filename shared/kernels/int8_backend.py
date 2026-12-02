@@ -201,15 +201,19 @@ def chunked_rows():
         _chunked_rows.reset(token)
 
 
+def _wgp_gemm_rows(k, path, budget):
+    row_bytes = (2 * k if path == "exact" else k) + 4 * (-(-k // 128) if path == "block" else 1)
+    return max(128, budget // row_bytes // 128 * 128)
+
+
 def _wgp_linear(x, weight, scale, bias, group, precise, act=None, act_weight=None, eps=0.0, residual=None, residual_scale=None, out=None):
     x = _wgp_aligned(x)
     if not (_chunked_rows.get() and CHUNK_SCRATCH_BYTES):
         return _wgp.linear(x, weight, scale, bias, group, precise, act=act, act_weight=act_weight, eps=eps, residual=residual, residual_scale=residual_scale, out=out)
     path = _wgp.choose_path(x, weight, scale, bias, group, precise, act, act_weight, eps)
     (m, k), n = (x.shape[0], weight.shape[1]), weight.shape[0]
-    row_bytes = (2 * k if path == "exact" else k) + 4 * (-(-k // 128) if path == "block" else 1)  # the kernels' own rule (_gemm_path)
-    rows = max(128, CHUNK_SCRATCH_BYTES // row_bytes // 128 * 128)
-    if path in ("lines", "small") or m <= max(128, _wgp.SCRATCH_BYTES // row_bytes // 128 * 128):
+    rows = _wgp_gemm_rows(k, path, CHUNK_SCRATCH_BYTES)
+    if path in ("lines", "small") or m <= _wgp_gemm_rows(k, path, _wgp.SCRATCH_BYTES):
         return _wgp.linear(x, weight, scale, bias, group, precise, mode=path, act=act, act_weight=act_weight, eps=eps, residual=residual, residual_scale=residual_scale, out=out)
     out = torch.empty((m, n), dtype=x.dtype, device=x.device) if out is None else out
     for start in range(0, m, rows):
@@ -674,12 +678,12 @@ def _weight_scale(weight, n, device):
     # bound steps (image models run about a thousand INT8 linears per step)
     if torch.compiler.is_compiling():
         return triton._prepare_weight_scale(weight._scale, n, device)
-    scale = weight.__dict__.get("_kitchen_scale", None)
+    scale = weight.__dict__.get("_float32_scale", None)
     if scale is None:
         from mmgp import allocator
         # A converted weight scale outlives this block. A later block's warmup must not place it in scratch used by an earlier graph.
         with allocator.normal_allocations():
-            scale = weight._kitchen_scale = triton._prepare_weight_scale(weight._scale, n, device)
+            scale = weight._float32_scale = triton._prepare_weight_scale(weight._scale, n, device)
     return scale
 
 
@@ -1118,7 +1122,7 @@ def _wgp_quanto_forward(ctx, input, weight, bias=None):
 class _WgpRowProjection:
     """mmgp row projection (offload.linear_rows) of the INT8 ConvRot and Quanto INT8 layers computed with WGPKernels: the input is
     prepared once (rotated and quantized for the path chosen with the first module's weight), shared by the modules of the same rotation
-    group and precision, and each range of output rows is the same linear on a view of the weight rows. The prepared input is at most as
+    group, output width and precision, and each range of output rows is the same linear on a view of the weight rows. The prepared input is at most as
     large as the input it replaces (prepare_linear_input releases it)."""
     @staticmethod
     def supports(module, x):
@@ -1135,11 +1139,12 @@ class _WgpRowProjection:
     @staticmethod
     def key(module):
         group = module._convrot_group_size if module.weight_qtype.name == "qint8_convrot" else 0
-        return "wgp_rows", group, hasattr(module, "_int8_residual_forward")
+        # WGPKernels chooses the activation format by GEMM shape. GQA projections can pick different formats.
+        return "wgp_rows", group, hasattr(module, "_int8_residual_forward"), module.out_features
 
     @staticmethod
     def prepare(module, x):
-        _, group, precise = _WgpRowProjection.key(module)
+        _, group, precise, _ = _WgpRowProjection.key(module)
         return _wgp.prepare(x, group, _wgp_path(module, x, group, precise))
 
     @staticmethod
@@ -1150,7 +1155,7 @@ class _WgpRowProjection:
         are quantized by ranges into a bounded scratch, then copied over 16-bit rows already read: row r's INT8 bytes [r K, (r + 1) K)
         lie in the 16-bit rows below r / 2 + 1, so a range [a, b) is safe once b <= 2 a (the first one from its scratch alone). The
         same values as prepare(); None (x untouched) for another path."""
-        _, group, precise = _WgpRowProjection.key(module)
+        _, group, precise, _ = _WgpRowProjection.key(module)
         path = _wgp_path(module, x, group, precise)
         if path not in ("block", "row") or not x.is_contiguous() or x.element_size() != 2:
             return None
@@ -1173,7 +1178,7 @@ class _WgpRowProjection:
         """prepare() of rows [start, start + len(x)) of an input of `rows` rows (an offload.RowSource), into prepared, None for the first
         range: its path, chosen on that range (the rows of a source span several thousands: the block path where m decides), serves
         every range. Rows are prepared on their own: the same as preparing the whole input."""
-        _, group, precise = _WgpRowProjection.key(module)
+        _, group, precise, _ = _WgpRowProjection.key(module)
         part = _wgp.prepare(x, group, _wgp_path(module, x, group, precise) if prepared is None else prepared.path)
         if prepared is None:
             whole = lambda t: None if t is None else t.new_empty((rows, *t.shape[1:]))
@@ -1188,7 +1193,7 @@ class _WgpRowProjection:
     def block_form(module, rows):
         """The 'block' form (ConvRot group, 128 columns per scale) a range of `rows` rows of this module's input is prepared in, whatever its
         values (an outside quantizer may then make it: offload.prepare_rows), None where the path is chosen on the input."""
-        _, group, precise = _WgpRowProjection.key(module)
+        _, group, precise, _ = _WgpRowProjection.key(module)
         return (group, 128) if not precise and rows > _wgp.DECIDE_MAX_ROWS else None
 
     @staticmethod
@@ -1211,6 +1216,18 @@ class _WgpRowProjection:
         weight, bias = module.qweight, module.bias
         scale = _weight_scale(weight, weight._data.shape[0], weight._data.device)[start:stop]
         bias = None if bias is None else bias[start:stop].to(prepared.dtype)
+        # A GEMM on the last short tile can round differently. Keep the layer's normal tiling for a full projection.
+        if start == 0 and stop == module.out_features and prepared.path not in ("lines", "small"):
+            count, width = prepared.x.shape
+            rows = _wgp_gemm_rows(width, prepared.path, _wgp.SCRATCH_BYTES)
+            if count > rows:
+                if _chunked_rows.get() and CHUNK_SCRATCH_BYTES:
+                    rows = _wgp_gemm_rows(width, prepared.path, CHUNK_SCRATCH_BYTES)
+                out = torch.empty((count, stop), device=prepared.x.device, dtype=prepared.dtype)
+                for first in range(0, count, rows):
+                    last = min(first + rows, count)
+                    _wgp.linear_prepared(prepared.rows(first, last), weight._data, scale, bias, out=out[first:last])
+                return out
         return _wgp.linear_prepared(prepared, weight._data[start:stop], scale, bias)
 
     @staticmethod

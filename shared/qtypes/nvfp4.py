@@ -30,6 +30,9 @@ try:
 except Exception:
     _ck_cuda = None
     _ck_cuda_available = False
+if hasattr(_ck_cuda, "_cublas_workspaces"):  # its cuBLAS workspace (32 MiB), kept for the process otherwise
+    from mmgp import cuda_graphs as _cuda_graphs
+    _cuda_graphs.on_blas_release(_ck_cuda._cublas_workspaces.clear)
 
 try:
     _maybe_add_nvfp4_cu13_dll_dir()

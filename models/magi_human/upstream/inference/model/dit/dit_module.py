@@ -23,7 +23,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange, repeat
+from shared import attention_kit
 from shared.attention import pay_attention
+from shared.kernels import ops
 from models.magi_human.checkpoint_schema import MODALITY_NAMES, preprocess_magi_lora_state_dict
 from inference.common import Modality, VarlenHandler, is_hopper_arch
 from magi_compiler import magi_compile
@@ -296,15 +298,13 @@ class BaseLinear(nn.Linear):
         self.num_experts = num_experts
 
 
-def _prepare_rope_components(rope: torch.Tensor, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+def _prepare_rope_components(rope: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     sin, cos = rope.tensor_split(2, dim=-1)
-    cos = cos.unsqueeze(0).unsqueeze(2).to(device=device, dtype=dtype, non_blocking=True)
-    sin = sin.unsqueeze(0).unsqueeze(2).to(device=device, dtype=dtype, non_blocking=True)
-    return cos.contiguous(), sin.contiguous()
+    return torch.stack((cos, sin), dim=-1).unsqueeze(0).unsqueeze(2).to(device=device, dtype=dtype, non_blocking=True)
 
 
-def apply_rope_inplace_(x: torch.Tensor, rope_components: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-    cos, sin = rope_components
+def apply_rope_inplace_(x: torch.Tensor, rope_components: torch.Tensor) -> torch.Tensor:
+    cos, sin = rope_components.unbind(-1)
     half_dim = cos.shape[-1]
     x_left = x[..., :half_dim]
     x_right = x[..., half_dim: half_dim * 2]
@@ -550,17 +550,80 @@ class Attention(torch.nn.Module):
             start = end
         return out
 
+    def _dense_attention(self, x_list, rope, group_sizes, residual):
+        x = x_list.pop()
+        sizes = [x.size(0)] if group_sizes is None else group_sizes
+        suffixes = [""] if group_sizes is None else ["_" + name for name in MODALITY_NAMES]
+        streams, q_norms, k_norms, outputs = [], [], [], []
+        if self.gating_size:
+            logits = self.linear_g(x) if group_sizes is None else self._apply_expert_linear(
+                self.linear_g_video, self.linear_g_audio, self.linear_g_text, self.gating_size, x, sizes)
+            head_gate = logits.to(torch.bfloat16).sigmoid_().unsqueeze(0)
+        else:
+            head_gate = None
+
+        # Each modality uses its own projections and offset RMSNorm weights. Attention spans the joined rows.
+        start = 0
+        for index, (size, suffix) in enumerate(zip(sizes, suffixes)):
+            if size:
+                projections = tuple(getattr(self, name + suffix) for name in ("linear_q", "linear_k", "linear_v"))
+                streams.append(([x.narrow(0, start, size)], projections))
+                outputs.append((start, start + size, getattr(self, "linear_proj" + suffix)))
+                for module, norms in ((self.q_norm, q_norms), (self.k_norm, k_norms)):
+                    weight = module.weight.view(-1, module.dim)[index]
+                    norms.append((start, start + size, ((weight + 1).to(x.dtype), module.eps)))
+                start += size
+        del x
+
+        def norm_rope(q, k, group):
+            # The reference rounds the cosine product to BF16 before addcmul_.
+            for (first, last, q_norm), (_, _, k_norm) in zip(q_norms, k_norms):
+                ops.split_half_norm_rope_(None if q is None else q[:, first:last], None if k is None else k[:, first:last],
+                                          rope[:, first:last], None, q_norm, k_norm, allow_fusion=False)
+
+        q_weights = q_norms[0][2] if len(streams) == 1 else q_norms
+        k_weights = k_norms[0][2] if len(streams) == 1 else k_norms
+
+        def fused_quant(q, k, group, core, settings):
+            return ops.split_half_norm_rope_quant_(q, k, rope, q_weights, k_weights, core, settings, round_cosine=True)
+
+        options = dict(kv_heads=self.config.num_heads_kv, head_gate=head_gate, fused_quant=fused_quant)
+        if len(streams) == 1:
+            rows, projections = streams[0]
+            out = attention_kit.qkv_attention(rows, *projections, self.config.num_heads_q, self.config.head_dim,
+                                              norm_rope, out_proj=outputs[0][2], residual=residual, add_after=True, **options)
+            return residual if residual is not None else out.squeeze(0).to(torch.bfloat16)
+        if residual is None:
+            out = attention_kit.joint_qkv_attention(streams, self.config.num_heads_q, self.config.head_dim, norm_rope, **options)
+            return self._apply_expert_linear(self.linear_proj_video, self.linear_proj_audio, self.linear_proj_text,
+                                             self.config.hidden_size, out.reshape(-1, self.q_size), group_sizes)
+
+        # Project the first stream (video when present) straight into its residual. The kit returns the other rows in order.
+        _, first_end, first_proj = outputs[0]
+        rest = attention_kit.joint_qkv_attention(streams, self.config.num_heads_q, self.config.head_dim, norm_rope,
+                                                 out_stream=0, out_proj=first_proj, residual=residual[:first_end], add_after=True, **options)
+        rest = rest.reshape(-1, self.q_size)
+        for start, end, proj in outputs[1:]:
+            residual[start:end].add_(self._apply_linear(proj, rest[start-first_end:end-first_end]))
+        return residual
+
     def forward(
         self,
         hidden_states: torch.Tensor,
-        rope_components: tuple[torch.Tensor, torch.Tensor],
+        rope_components: torch.Tensor,
         varlen_handler: VarlenHandler,
         local_attn_handler: FFAHandler,
         modality_dispatcher: ModalityDispatcher,
         cp_split_sizes: List[int],
+        residual: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         group_sizes = modality_dispatcher.group_size_cpu if self.config.num_modality > 1 else None
         hidden_states = self.pre_norm(hidden_states, modality_dispatcher=modality_dispatcher).to(torch.bfloat16)
+        if not self.config.use_local_attn:
+            x_list = [hidden_states]
+            del hidden_states
+            return self._dense_attention(x_list, rope_components, group_sizes, residual)
+
         if self.config.num_modality == 1:
             q = self._apply_linear(self.linear_q, hidden_states)
             k = self._apply_linear(self.linear_k, hidden_states)
@@ -585,15 +648,9 @@ class Attention(torch.nn.Module):
         q = apply_rope_inplace_(q, rope_components)
         k = apply_rope_inplace_(k, rope_components)
 
-        if self.config.use_local_attn:
-            self_attn_out = flex_flash_attn_with_cp(
-                q, k, v, local_attn_handler.q_ranges, local_attn_handler.k_ranges, cp_split_sizes
-            )
-        else:
-            k, v = _expand_kv_heads(q, k, v)
-            qkv_list = [q, k, v]
-            q = k = v = None
-            self_attn_out = pay_attention(qkv_list, recycle_q=True).squeeze(0)
+        self_attn_out = flex_flash_attn_with_cp(
+            q, k, v, local_attn_handler.q_ranges, local_attn_handler.k_ranges, cp_split_sizes
+        )
         if g is not None:
             self_attn_out.mul_(torch.sigmoid(g))
         self_attn_out = self_attn_out.view(-1, self.config.num_heads_q * self.config.head_dim)
@@ -601,7 +658,7 @@ class Attention(torch.nn.Module):
             out = self._apply_linear(self.linear_proj, self_attn_out)
         else:
             out = self._apply_expert_linear(self.linear_proj_video, self.linear_proj_audio, self.linear_proj_text, self.config.hidden_size, self_attn_out, group_sizes)
-        return out
+        return out if residual is None else residual.add_(out)
 
 
 @dataclass
@@ -756,7 +813,7 @@ class TransFormerLayer(torch.nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        rope: tuple[torch.Tensor, torch.Tensor],
+        rope: torch.Tensor,
         varlen_handler: VarlenHandler,
         local_attn_handler: FFAHandler,
         modality_dispatcher: ModalityDispatcher,
@@ -770,10 +827,10 @@ class TransFormerLayer(torch.nn.Module):
             local_attn_handler,
             modality_dispatcher,
             cp_split_sizes,
+            residual=None if self.post_norm else residual,
         )
         if self.post_norm:
-            attn_out = self.attn_post_norm(attn_out, modality_dispatcher=modality_dispatcher)
-        residual.add_(attn_out)
+            residual.add_(self.attn_post_norm(attn_out, modality_dispatcher=modality_dispatcher))
         attn_out = None
         mlp_out = self.mlp(residual, modality_dispatcher)
         if self.post_norm:

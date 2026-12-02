@@ -296,7 +296,8 @@ class WanGPHost:
         audio_key = str(config.get("audio_output_codec", "aac_128") or "aac_128")
         audio = get_mp4_audio_codec_settings(audio_key)
         audio_args = ["-c:a", audio["codec"], *get_video_audio_extra_args(audio_key), *(["-b:a", audio["bitrate"]] if audio.get("bitrate") else [])]
-        return get_video_encode_args(str(config.get("video_output_codec", "libx264_8") or "libx264_8"), container), audio_args, get_video_container_extension(container)
+        codec = str(config.get("video_output_codec", "libx264_8") or "libx264_8")
+        return lambda size: get_video_encode_args(codec, container, size=size), audio_args, get_video_container_extension(container)  # video arguments for the edit's frame size
 
 
 class ShowrunnerPlugin(WAN2GPPlugin):

@@ -39,8 +39,8 @@ def supported(device):
 
 
 def _block_config(device):
-    major = torch.cuda.get_device_capability(device)[0]
-    return (64, 64, 32, 2, 4) if major == 12 else (128, 64, 32, 2, 8)  # (BLOCK_T, BLOCK_DH, BLOCK_DE, stages, warps): upstream's choices, sm_120 has ~99 KB of shared memory
+    shared = torch.cuda.get_device_properties(device).shared_memory_per_block_optin  # upstream's config needs 120 KB (MAGI-2's dims), 84 KB the small one
+    return (128, 64, 32, 2, 8) if shared >= 122880 else (64, 64, 32, 2, 4)  # (BLOCK_T, BLOCK_DH, BLOCK_DE, stages, warps): sm_86 / 89 / 120 have ~99 KB
 
 
 @triton.jit

@@ -20,7 +20,7 @@ from .mlp_layers import MLP, MLPEmbedder, FinalLayer
 from .modulate_layers import ModulateDiT, modulate, modulate_ , apply_gate, apply_gate_and_accumulate_
 from .token_refiner import SingleTokenRefiner
 import numpy as np
-from mmgp import offload
+from mmgp import offload, runtime
 from ..text_encoder.byT5 import ByT5Mapper
 from shared.attention import pay_attention
 from .audio_adapters import AudioProjNet2, PerceiverAttentionCA
@@ -760,6 +760,9 @@ class HYVideoDiffusionTransformer(ModelMixin, ConfigMixin):
                 for _ in range(mm_single_blocks_depth)
             ]
         )
+        if mm_double_blocks_depth and mm_single_blocks_depth:  # each pass runs the double blocks then the single blocks: MMGP loads ahead across them from the first pass
+            runtime.next_block(self.double_blocks[-1], self.single_blocks[0])
+            runtime.next_block(self.single_blocks[-1], self.double_blocks[0])
 
         self.final_layer = FinalLayer(
             self.hidden_size,

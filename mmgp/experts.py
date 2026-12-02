@@ -24,7 +24,7 @@ from torch import nn
 from tqdm import tqdm
 
 from . import allocator, cuda_graphs, memory_pressure, pinned, runtime
-from . import expert_stream
+from . import expert_stream, read_ahead
 from .expert_stream import ExpertStream, REGION_BYTES
 from .read_ahead import cold_ranges, drop_behind, prefetch_ranges, ram_short
 
@@ -36,6 +36,8 @@ ADAPT_MAX_BYTES = 2 << 30  # at once, after a long prompt
 ELASTIC = "placement" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the elastic placement of the banks of models following their routing (_lm_engine_adaptive_experts), until proven
 ELASTIC_EVERY = 4  # decoding passes between two rounds, the next pass after a round that took all its swaps: a topic that changes. Each round stops the GPU for about a millisecond, and a text staying on its topic moves few experts
 ELASTIC_SWAPS = 32  # experts copied per round at most
+DIRECT_PLACEMENT = "direct" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # shared-memory GPU: a first placement reads its experts straight from the drive into its buffers (_read_parts), until proven
+BULK_RESTORE = True  # shared-memory GPU: a model resuming after another one took the VRAM of its experts gets them back at once (restore), not by rounds
 ELASTIC_FILL = int(os.environ.get("WGP_FN_FILL", 256))  # experts copied per round at most while free VRAM takes them with no other leaving: after a prompt, the first tokens of an answer are the slowest. First answer after 8K tokens at 32, 128, 512: 76, 94, 100 tok/s
 ELASTIC_SLAB = 256 << 20  # From 256 MiB the allocator can give back whole slabs. With 64 MiB slabs a third stayed in its mid-size pool; individually allocated experts left 3.7 GiB of holes on a 12 GB card.
 ELASTIC_REBALANCE = 32  # rounds between two moves of a slab from the size whose experts are worth least to the one whose missing experts are worth most
@@ -198,6 +200,60 @@ def _copy_moves(base, moves):
     for offset, source, nbytes in moves:
         ctypes.memmove(base + offset, source, nbytes)
     drop_behind([(source, nbytes) for _, source, nbytes in moves])  # the GPU's copies replace them
+
+
+_slab_executor = None
+
+
+def _slab_thread():
+    """The thread that makes the slabs of a placement ahead of it (_upload_slots), a helper of memory_pressure: the VRAM its allocations find
+    short is released on the placing thread, which waits for them with memory_pressure.wait."""
+    global _slab_executor
+    if _slab_executor is None:
+        _slab_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mmgp_expert_slabs", initializer=memory_pressure.helper_thread)
+    return _slab_executor
+
+
+def _read_parts(base, capacity, parts):
+    """In a helper thread, a first placement on a shared-memory GPU: parts (source address, bytes) of a batch put in the locked buffer at
+    base, by runs of the checkpoint (the same tensor of neighbouring experts), each at its file offset's place in a sector with a sector
+    free on each side: the drive reads what is not in RAM straight into the buffer (read_ahead.read_direct), not through the file cache,
+    whose copy would hold the experts a second time beside VRAM. The rest is copied from the mapping after it. The buffer offset of each
+    part, the bytes read by the drive and the parts copied from the mapping (their pages to release), None if they do not fit in capacity."""
+    order, runs = sorted(range(len(parts)), key=lambda index: parts[index][0]), []
+    for index in order:
+        address, nbytes = parts[index]
+        if runs and runs[-1][1] == address:
+            runs[-1][1] += nbytes
+            runs[-1][2].append(index)
+        else:
+            runs.append([address, address + nbytes, [index]])
+    sector, position, placed = read_ahead.SECTOR, read_ahead.SECTOR, []
+    for start, end, members in runs:
+        source = read_ahead.direct_source(start, end - start)
+        position += 0 if source is None else (source[1] - position) % sector
+        placed.append((position, source))
+        position += end - start + sector
+    if position > capacity:
+        return None
+    offsets, direct, mapped = [0] * len(parts), 0, []
+    for (start, end, members), (position, source) in zip(runs, placed):
+        disk = [] if source is None else read_ahead.disk_runs(start, end - start)
+        if disk and not all(read_ahead.read_direct(base + position + first - start, (source[0], source[1] + first - start), last - first) for first, last in disk):
+            disk = []  # direct reads turned off by an error of the system: copied
+        if source is None:
+            prefetch_ranges(cold_ranges([(start, end - start)]))
+        direct += sum(last - first for first, last in disk)
+        copied = start
+        for first, last in [*disk, (end, end)]:  # after the direct reads: their sectors' edges are written again with the same bytes
+            if first > copied:
+                ctypes.memmove(base + position + copied - start, copied, first - copied)
+            copied = last
+        if sum(last - first for first, last in disk) < end - start:
+            mapped += members
+        for index in members:
+            offsets[index] = position + parts[index][0] - start
+    return offsets, direct, mapped
 
 
 def _efficient_cores():
@@ -511,7 +567,8 @@ class _Slab:
     __slots__ = ("tensor", "base", "nbytes", "size", "members", "id")
 
     def __init__(self, size, identifier):
-        self.tensor = torch.empty(ELASTIC_SLAB, dtype=torch.uint8, device="cuda")
+        with allocator.weight_allocations():  # expert copies are weights: out of the measures of working memory (offload._work_switch, the attention kit)
+            self.tensor = torch.empty(ELASTIC_SLAB, dtype=torch.uint8, device="cuda")
         self.base, self.nbytes, self.size, self.members, self.id = self.tensor.data_ptr(), ELASTIC_SLAB - 4096, size, set(), identifier
 
 
@@ -695,6 +752,7 @@ class Residency:
         self.block_sizes = None
         self.kept_sizes = {size for bank, size in zip(self.banks, sizes) if bank.keep_resident}  # slots of the banks whose experts stay in VRAM
         self.slabs, self.free_slots, self.slab_of, self.next_slab = {}, [[] for _ in self.slot_bytes], np.full(total, -1, dtype=np.int64), 0
+        self.slabs_ahead = None  # a placement on a shared-memory GPU: class of slot -> futures of the slabs being made for it (_upload_slots)
         self.round_staging = [pinned.Buffer("experts", granularity=16 << 20) for _ in range(2)]
         allocator.before_graph_warmup(self._room_for_capture)
 
@@ -887,6 +945,11 @@ class Residency:
         if not all(expert_dense_triton.supported(device) if bank.dense_pass else bank.format.gpu_pass_supported(device) for bank in banks):
             yield None
             return
+        if runtime.shared_memory() and self.elastic and not self.placed_once:
+            # a first pass (a new conversation's prompt): the placement its first layer would start is made now, before the stream plans its
+            # batches. Planned first, the stream copied every expert missing at that moment through the mapping while the placement read
+            # them from the drive too: Flash-Next's first prompt of 6K tokens read its 47 GB twice (23 s, and 43 GB of RAM in the working set)
+            self.place()
         self.release_copied_pages()
         with torch.inference_mode(False):  # reused by the passes that follow, whatever their inference mode
             staging = [buffer.get(REGION_BYTES) for buffer in self.stream_staging]
@@ -939,6 +1002,13 @@ class Residency:
             else:
                 self.pages_thread = threading.Thread(target=self._drop_copied_pages, args=(items,), name="mmgp_expert_pages", daemon=True)
                 self.pages_thread.start()
+
+    def _release_pages(self, items):
+        # shared-memory GPU: the checkpoint pages of experts just staged for their GPU copies leave the working set now (drop_behind waits for
+        # the RAM to run short): to the standby list, available to the system and read again without the drive while they stay there
+        from . import offload
+        offload._drop_mapped_pages(offload._mapped_pages([(address + expert * nbytes, nbytes) for bank, expert in items for _, address, nbytes in self.sources[bank]]))
+        self.pages_released.update(items)
 
     def _drop_copied_pages(self, items):
         from . import offload
@@ -1065,7 +1135,7 @@ class Residency:
             # the model's _mm_expert_margin: what its later work needs beyond the free VRAM's usual margin (CUDA graphs still to capture, which no placement can make room for)
             # (elastic: its rounds give the rest to experts, and a capture asks for its room)
             if self.elastic:
-                slab_budget = self.nbytes + self._room() - ELASTIC_FIRST_MARGIN
+                slab_budget = self.nbytes + self._room() + self._parked_room() - ELASTIC_FIRST_MARGIN
                 target = max(0, slab_budget - len(self.slot_bytes) * ELASTIC_SLAB)
             else:
                 target = max(0, self.nbytes + free - getattr(self.manager().models[self.model_id], "_mm_expert_margin", MARGIN) - int(0.05 * torch.cuda.memory_allocated()))
@@ -1106,6 +1176,43 @@ class Residency:
         finally:
             self.changing = False
             self._placement_changed()
+
+    def restore(self):
+        """Shared-memory GPU, its model resuming (offload._fill_vram) after a model it outranks now took the VRAM of its experts (BULK_RESTORE):
+        the most valuable experts missing that the VRAM can hold, the parked objects' VRAM included, are placed at once by batches from their
+        files, as at the first placement (about 3 GB/s from the drive), before the first pass. The rounds would bring them by a few hundred
+        at a time, as the routing asks for them: hundreds of tokens at a reduced speed. Returns the experts placed."""
+        if not (BULK_RESTORE and self.elastic and self.placed_once) or self.changing or cuda_graphs.recording() or torch.cuda.is_current_stream_capturing() \
+                or not self._nonexperts_resident():
+            return 0
+        self.thread = threading.get_ident()
+        self._finish_batch()  # a round's batch on its way: dropped, its experts are among those placed now
+        room = self._room() + self._parked_room() - self._blocks_out() - ELASTIC_KEEP
+        additions, total = [], 0
+        for bank, expert in self.ranking:  # the most valuable first
+            if (bank, expert) in self.loaded:
+                continue
+            size = int(self.slot_bytes[self.class_of[self.first[bank] + expert]])
+            if total + size > room:
+                break
+            additions.append((bank, expert))
+            total += size
+        if total < ELASTIC_SLAB:
+            return 0
+        started = time.perf_counter()
+        memory_pressure.make_room_parked(total + ELASTIC_KEEP, torch.cuda.current_device())  # the parked objects' VRAM first, at once
+        self.changing = True
+        try:
+            torch.cuda.synchronize()
+            self._upload(additions)
+            self.flush_table()
+        finally:
+            self.changing = False
+            self._placement_changed()
+        if self.manager().verboseLevel >= 1:
+            tqdm.write(f"Expert Residency - {self.model_id}: {len(additions)} experts restored to VRAM ({total / (1 << 20):.0f} MiB) in {time.perf_counter() - started:.1f} s; "
+                       f"{len(self.loaded)}/{len(self.ranking)} Experts on GPU")
+        return len(additions)
 
     @torch.inference_mode()
     def adapt(self):
@@ -1200,12 +1307,13 @@ class Residency:
             return
         room = self._room()
         blocks_out = self._blocks_out()
-        if room < ELASTIC_LOW + blocks_out:  # ordinary blocks come before experts: what they need of the VRAM to come back stays free
+        parked = self._parked_room()  # the parked objects' VRAM: given back to this running model's experts as they grow into it
+        if room + parked < ELASTIC_LOW + blocks_out:  # ordinary blocks come before experts: what they need of the VRAM to come back stays free
             room = self._room(trim=True)  # chunks the allocator keeps count as used: no expert leaves for them
-            if room < ELASTIC_LOW + blocks_out:
-                self._give_back(ELASTIC_KEEP + blocks_out - room)
+            if room + parked < ELASTIC_LOW + blocks_out:
+                self._give_back(ELASTIC_KEEP + blocks_out - room - parked)
                 room = self._room(trim=True)
-        self.round_room = room - blocks_out
+        self.round_room = room + parked - blocks_out
         if self.adapt_calls % ELASTIC_REBALANCE == 0:
             self._rebalance(self._value())
         self.plan_due = True
@@ -1380,7 +1488,15 @@ class Residency:
         slots = self.free_slots[klass]
         if not slots:
             size = self.slot_bytes[klass]
-            slab = _Slab(size, self.next_slab)
+            ahead = self.slabs_ahead.get(klass) if self.slabs_ahead else None
+            slab = None
+            if ahead:  # made on _SLAB_THREAD while the drive read the batches before (_upload_slots)
+                try:
+                    slab = memory_pressure.wait(ahead.popleft())
+                except (torch.OutOfMemoryError, RuntimeError):  # made here instead: the VRAM it finds short is released on this thread
+                    slab = None
+            slab = _Slab(size, self.next_slab) if slab is None else slab
+            slab.id = self.next_slab
             self.next_slab += 1
             self.slabs[slab.id] = slab
             self.nbytes += ELASTIC_SLAB
@@ -1454,7 +1570,7 @@ class Residency:
                     bank, expert = self._item(index)
                     if check_tails and not self.free_slots[self.class_of[index]]:
                         check_tails = False  # once per growing batch, never while replaying a graph
-                        room = self._room() - self._blocks_out() - ELASTIC_KEEP
+                        room = self._room() + self._parked_room() - self._blocks_out() - ELASTIC_KEEP
                         if not self.dynamic:
                             room = min(room, self.budget - self._nonexpert_bytes() - self.nbytes)
                         self._reserve_tails(room)
@@ -1534,6 +1650,13 @@ class Residency:
                 room = allocator.room()
         return room
 
+    def _parked_room(self):
+        """Shared-memory GPU, its model running: the VRAM the parked objects would give back (memory_pressure.reclaimable), which its experts may
+        take as the ordinary blocks do (offload._fill_vram: the object running outranks the parked ones); taken when their slabs are
+        allocated (memory pressure). Not for a capture, whose allocations make nobody leave (_room_for_capture)."""
+        manager = self.manager()
+        return memory_pressure.reclaimable(exclude=manager) if manager is not None and manager.in_place and not manager.parked else 0
+
     def _room_for_capture(self):
         """Before the warmup of a graph capture: what it allocates cannot make experts leave, so that they leave first. Rounds give them their place back."""
         if not self.loaded or self.changing or torch.cuda.is_current_stream_capturing():
@@ -1590,21 +1713,53 @@ class Residency:
             staging = [buffer.get(REGION_BYTES) for buffer in self.upload_staging]
         if None in staging:
             return False
+        # a shared-memory GPU's VRAM is the same chips as the RAM: the experts' pages kept beside their GPU copies would hold the RAM twice;
+        # elsewhere they stay until the RAM runs short (release_copied_pages), for the experts that leave VRAM and are read again. There the
+        # drive reads them straight into the buffers (_read_parts: no file cache copy at all), the batches leaving room for the sectors
+        release_pages = runtime.shared_memory()
+        direct = release_pages and DIRECT_PLACEMENT
+        budget = REGION_BYTES - (REGION_BYTES // 16 if direct else 0)
         by_size = {}
         for bank, expert in additions:
             by_size.setdefault(int(self.slot_bytes[self.class_of[self.first[bank] + expert]]), []).append((bank, expert))
         for members in by_size.values():  # in checkpoint order: a batch then reads its experts from long runs of the file, twice as fast as slices of 1 MiB where a drive must read them
             members.sort(key=lambda item: (self.sources[item[0]][0][1], item[1]))
+        batches = [(size, members[start:start + budget // size]) for size, members in by_size.items() for start in range(0, len(members), budget // size)]
+        # the sources of the batches after the one being copied, read in large requests on read_ahead's thread: the helpers then copy from RAM
+        # instead of reading each part of their batch before copying it (the drive waiting during the copies)
+        ahead = None if direct else read_ahead.Ahead(len(batches), lambda index: [(address + expert * nbytes, nbytes) for bank, expert in batches[index][1] for _, address, nbytes in self.sources[bank]],
+                                                     [size * len(members) for size, members in batches], id(self.manager()))
+        if direct:  # the slabs the batches will need, made on a thread of their own while the drive reads: an allocation of 256 MiB costs 13-19 ms there, on this thread the time of 2 batches' transfers
+            needed = collections.Counter(int(self.class_of[self.first[bank] + expert]) for bank, expert in additions)
+            self.slabs_ahead = {klass: collections.deque(_slab_thread().submit(_Slab, int(self.slot_bytes[klass]), None) for _ in range(-(-max(0, count - len(self.free_slots[klass])) // self.capacity[klass])))
+                                for klass, count in needed.items()}
         transfers = [torch.cuda.Event(), torch.cuda.Event()]
-        slot, armed, pool, staged, sent = 0, [False, False], expert_stream._helper_pool(), None, [0]
+        slot, armed, pool, staged, sent, read, releases = 0, [False, False], expert_stream._helper_pool(), None, [0], [0], []
         from .offload import report_progress
 
         def send(chosen, size, futures, slot):
             """A staged batch to its slots: the call holds this thread for most of the transfer, while the CPU copies of the next batch run."""
-            for future in futures:
-                future.result()
+            results = [future.result() for future in futures]
+            if direct and results[0] is None:
+                raise RuntimeError(f"Expert batch of {self.model_id} larger than its buffer")
+            parts = [(place, target, start, nbytes) for place, (target, bank, _) in enumerate(chosen) for start, _, nbytes in self.sources[bank]] if direct else None
+            if release_pages and not direct:  # shared-memory GPU: the pages read leave the working set once staged, instead of filling the RAM until it runs short
+                self._release_pages([(bank, expert) for _, bank, expert in chosen])
+            elif direct:  # those of the experts copied from the mapping, on a helper thread (about 75 ms per GiB); the others were never in RAM
+                from . import offload
+                copied = [chosen[place][1:] for place in sorted({parts[index][0] for index in results[0][2]})]
+                if copied:
+                    releases.append(pool.submit(lambda ranges: offload._drop_mapped_pages(offload._mapped_pages(ranges)), [(address + expert * nbytes, nbytes) for bank, expert in copied for _, address, nbytes in self.sources[bank]]))
+                self.pages_released.update((bank, expert) for _, bank, expert in chosen)
+            if direct:  # each part from its run's place in the buffer, one driver call each (PyTorch's copy_ costs 4 times as much host time)
+                offsets, read[0], source, stream = results[0][0], read[0] + results[0][1], staging[slot].data_ptr(), _stream_handle(torch.cuda.current_stream())
+                for (_, target, start, nbytes), offset in zip(parts, offsets):
+                    if stream is None:
+                        target.slab.tensor[target.offset + start:target.offset + start + nbytes].copy_(staging[slot][offset:offset + nbytes], non_blocking=True)
+                    elif _memcpy(target.slab.base + target.offset + start, source + offset, nbytes, stream):
+                        raise RuntimeError(f"Expert upload of {self.model_id}: cuMemcpyHtoDAsync failed")
             first = 0
-            for place in range(1, len(chosen) + 1):
+            for place in range(1, len(chosen) + 1) if not direct else ():
                 if place == len(chosen) or chosen[place][0].slab is not chosen[first][0].slab or chosen[place][0].offset != chosen[place - 1][0].offset + size:
                     target = chosen[first][0]
                     target.slab.tensor[target.offset:target.offset + (place - first) * size].copy_(staging[slot][first * size:place * size], non_blocking=True)
@@ -1619,22 +1774,25 @@ class Residency:
 
         with tqdm(total=len(additions), desc=f"Preloading Experts - {self.model_id}", unit="expert", mininterval=1 / 3, disable=self.manager().verboseLevel < 1) as progress:
             try:
-                for size, members in by_size.items():
-                    count = REGION_BYTES // size
-                    for start in range(0, len(members), count):
-                        runtime.checkpoint()
-                        slot = 1 - slot
-                        if armed[slot]:
-                            transfers[slot].synchronize()  # the transfers that read this buffer last have completed
-                        chosen = sorted(((self._take_slot(self.first[bank] + expert), bank, expert) for bank, expert in members[start:start + count]), key=lambda item: (item[0].slab.id, item[0].offset))
-                        base = staging[slot].data_ptr()
+                for index, (size, batch) in enumerate(batches):
+                    runtime.checkpoint()
+                    if ahead is not None:
+                        ahead.at(index)
+                    slot = 1 - slot
+                    if armed[slot]:
+                        transfers[slot].synchronize()  # the transfers that read this buffer last have completed
+                    chosen = sorted(((self._take_slot(self.first[bank] + expert), bank, expert) for bank, expert in batch), key=lambda item: (item[0].slab.id, item[0].offset))
+                    base = staging[slot].data_ptr()
+                    if direct:  # one job: read_direct spreads a run's reads over its own threads
+                        futures = [pool.submit(_read_parts, base, staging[slot].numel(), [(address + expert * nbytes, nbytes) for _, bank, expert in chosen for _, address, nbytes in self.sources[bank]])]
+                    else:
                         moves = [(offset + place * size, address + expert * nbytes, nbytes) for place, (_, bank, expert) in enumerate(chosen) for offset, address, nbytes in self.sources[bank]]
                         parts = -(-len(moves) // expert_stream.COPY_THREADS)
                         futures = [pool.submit(_copy_moves, base, moves[first:first + parts]) for first in range(0, len(moves), parts)]
-                        if staged is not None:
-                            send(*staged)
-                            progress.update(len(staged[0]))
-                        staged = chosen, size, futures, slot
+                    if staged is not None:
+                        send(*staged)
+                        progress.update(len(staged[0]))
+                    staged = chosen, size, futures, slot
                 if staged is not None:
                     send(*staged)
                     progress.update(len(staged[0]))
@@ -1643,6 +1801,18 @@ class Residency:
                     if armed[index]:
                         transfers[index].synchronize()
                     self.upload_staging[index].release()
+                for future in releases:
+                    future.result()
+                if self.slabs_ahead:  # not needed after all (a placement stopped): their VRAM goes
+                    for future in itertools.chain.from_iterable(self.slabs_ahead.values()):
+                        try:
+                            memory_pressure.wait(future)
+                        except (torch.OutOfMemoryError, RuntimeError):
+                            pass
+                self.slabs_ahead = None
+        if direct and self.manager().verboseLevel >= 2:
+            total = sum(size * len(members) for size, members in batches)
+            tqdm.write(f"[MMGP] '{self.model_id}': experts placed, {read[0] / 2**20:.0f} MB read by the drive straight into the buffers, {(total - read[0]) / 2**20:.0f} MB copied from RAM or the file cache")
         return True
 
     def _upload(self, additions, slots=None):
@@ -1666,14 +1836,19 @@ class Residency:
                     if name not in self.pinned.get((bank, expert), {}) for tensor in (getattr(bank, name)[expert],)]
 
         from .offload import report_progress
+        # a placement (not the swaps of adapt() between decoding passes): the experts after the next one, read on read_ahead's thread
+        ahead = read_ahead.Ahead(len(additions), sources, [self.sizes[bank] for bank, _ in additions], id(self.manager())) if slots is None else None
         if additions:
             prefetch_ranges(cold_ranges(sources(0)))
+        release_pages, read = runtime.shared_memory() and slots is None, []  # a placement on a shared-memory GPU (see _upload_slots)
         try:
             for index, (bank, expert) in enumerate(tqdm(additions, desc=f"Preloading Experts - {self.model_id}", unit="expert", mininterval=1 / 3, disable=self.manager().verboseLevel < 1 or slots is not None)):
                 runtime.checkpoint()
                 if slots is None:  # a placement, not the swaps of adapt() between decoding passes
                     report_progress("Preloading Experts", index, len(additions))
                 if index + 1 < len(additions):
+                    if ahead is not None:
+                        ahead.at(index + 1)
                     prefetch_ranges(cold_ranges(sources(index + 1)))
                 if offset + self.sizes[bank] + 64 * len(bank.expert_tensor_names) > size:
                     transfers[slot].record()
@@ -1685,14 +1860,21 @@ class Residency:
                 target = self._take_slot(self.first[bank] + expert) if self.elastic else None if old is None else bank._resident[old]
                 for name in bank.expert_tensor_names:
                     if name in kept:
-                        tensors[name] = (torch.empty_like(kept[name], device="cuda") if target is None else target[name]).copy_(kept[name], non_blocking=True)
+                        with allocator.weight_allocations():  # expert copies are weights (see _Slab)
+                            tensors[name] = (torch.empty_like(kept[name], device="cuda") if target is None else target[name]).copy_(kept[name], non_blocking=True)
                         continue
                     source = getattr(bank, name)[expert]
                     nbytes = source.numel() * source.element_size()
                     staged = staging[slot][offset:offset + nbytes].view(source.dtype).view(source.shape)
                     staged.copy_(source)
-                    tensors[name] = (torch.empty_like(source, device="cuda") if target is None else target[name]).copy_(staged, non_blocking=True)
+                    with allocator.weight_allocations():
+                        tensors[name] = (torch.empty_like(source, device="cuda") if target is None else target[name]).copy_(staged, non_blocking=True)
                     offset += -(-nbytes // 64) * 64
+                if release_pages:  # shared-memory GPU: its pages leave the working set once staged (by groups: one call per GiB or so)
+                    read.append((bank, expert))
+                    if len(read) >= PAGES_RELEASED:
+                        self._release_pages(read)
+                        read = []
                 if self.elastic:
                     bank._place(expert, target)
                     self.loaded[(bank, expert)] = None
@@ -1708,6 +1890,8 @@ class Residency:
         finally:
             transfers[slot].record()
             transfers[slot].synchronize()  # also orders the other buffer's transfers, queued before on the same stream
+            if read:
+                self._release_pages(read)
         if self.elastic and slots is None:
             drop_behind([span for index in range(len(additions)) for span in sources(index)])  # the GPU's copies replace them
 

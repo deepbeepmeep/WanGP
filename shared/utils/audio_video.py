@@ -634,6 +634,9 @@ def combine_and_concatenate_video_with_audio_tracks(
             else:
                 filters.append(f'anullsrc=r={audio_sampling_rate}:cl={channel_layout},apad=pad_dur=100[aout{i}]')
         else:
+            # the kept sound gives way to the new one at the source's last frame; when both follow the source's timeline, at the end of
+            # the kept sound if it stops before that frame: padded to the frame, it left a short silence at the join
+            handover = min(source_audio_duration, sf.info(s).duration) if s and n and not new_audio_from_start else source_audio_duration
             if s:
                 inputs += ['-i', s]
                 needs_filter = (
@@ -645,10 +648,10 @@ def combine_and_concatenate_video_with_audio_tracks(
                 if needs_filter:
                     filters.append(
                         f'[{idx}:a]aresample={audio_sampling_rate},aformat=channel_layouts={channel_layout},'
-                        f'apad=pad_dur={source_audio_duration},atrim=0:{source_audio_duration},asetpts=PTS-STARTPTS[s{i}]')
+                        f'apad=pad_dur={handover},atrim=0:{handover},asetpts=PTS-STARTPTS[s{i}]')
                 else:
                     filters.append(
-                        f'[{idx}:a]apad=pad_dur={source_audio_duration},atrim=0:{source_audio_duration},asetpts=PTS-STARTPTS[s{i}]')
+                        f'[{idx}:a]apad=pad_dur={handover},atrim=0:{handover},asetpts=PTS-STARTPTS[s{i}]')
                 if lang := meta.get('language'):
                     metadata_args += ['-metadata:s:a:' + str(i), f'language={lang}']
                 idx += 1
@@ -658,7 +661,7 @@ def combine_and_concatenate_video_with_audio_tracks(
 
             if n:
                 inputs += ['-i', n]
-                start = '0' if new_audio_from_start else source_audio_duration
+                start = '0' if new_audio_from_start else handover
                 filters.append(
                     f'[{idx}:a]aresample={audio_sampling_rate},aformat=channel_layouts={channel_layout},'
                     f'atrim=start={start},asetpts=PTS-STARTPTS[n{i}]')
@@ -871,7 +874,7 @@ def save_video(tensor,
         cache_file = osp.splitext(cache_file)[0] + suffix
     
     # Configure codec parameters
-    codec_params = _get_codec_params(codec_type, container, hardware)
+    codec_params = _get_codec_params(codec_type, container, hardware, _infer_video_dimensions(tensor))  # NVENC only takes some frame sizes
     if float(fps) != int(fps):  # the writer rounds a rate to 2 decimals: 23.98 for 23.976 drifts from the sound. A later -r replaces it
         codec_params = {**codec_params, "input_params": ["-r", f"{fps:.9f}"]}
     
@@ -880,7 +883,10 @@ def save_video(tensor,
     for _ in range(retry):
         try:
             # Write video (silence ffmpeg logs)
-            writer = imageio.get_writer(cache_file, fps=fps, ffmpeg_log_level='error', **codec_params)
+            chunks = iter(tensor) if isinstance(tensor, FrameChunks) else None  # made one at a time: their frame size is known from the first one
+            held = [next(chunks, None)] if chunks is not None else [None]
+            params = codec_params if held[0] is None else {**codec_params, **_get_codec_params(codec_type, container, hardware, _infer_video_dimensions(held[0]))}
+            writer = imageio.get_writer(cache_file, fps=fps, ffmpeg_log_level='error', **params)
             try:
                 if torch.is_tensor(tensor):
                     # Stream frames to avoid materializing the full video on CPU.
@@ -898,8 +904,8 @@ def save_video(tensor,
                             )
                             frame = grid.mul(255).type(torch.uint8).permute(1, 2, 0).cpu().numpy()
                             writer.append_data(frame)
-                elif isinstance(tensor, FrameChunks) or isinstance(tensor, (list, tuple)) and tensor and torch.is_tensor(tensor[0]):
-                    for chunk in tensor:
+                elif chunks is not None or isinstance(tensor, (list, tuple)) and tensor and torch.is_tensor(tensor[0]):
+                    for chunk in (tensor if chunks is None else _first_then(held, chunks)):
                         if chunk is not None:
                             _append_video_chunk(writer, chunk, normalize, value_range)
                         del chunk  # release the views before the iterator computes its next window
@@ -981,9 +987,15 @@ def save_hdr_video(
     raise error or RuntimeError(f"Failed to save HDR video: {save_file}")
 
 
-def _get_codec_params(codec_type, container, hardware=None):
+def _first_then(held, rest):
+    """The chunk held (popped: nothing keeps it once given), then the rest."""
+    yield held.pop()
+    yield from rest
+
+
+def _get_codec_params(codec_type, container, hardware=None, size=None):
     """Get codec parameters based on codec type and container."""
-    return get_imageio_codec_params(codec_type, container, hardware)
+    return get_imageio_codec_params(codec_type, container, hardware, size)
 
 
 
@@ -1152,6 +1164,9 @@ def save_image_metadata(image_path, metadata_dict, **save_kwargs):
             _write_png_comment_metadata(image_path, j); return True
         if ext in (".jpg", ".jpeg", ".webp"):
             _insert_exif_user_comment(image_path, j, ext); return True
+        if ext == ".svg":
+            from shared.utils.svg_files import write_metadata
+            write_metadata(image_path, metadata_dict); return True
         raise ValueError("Unsupported format")
     except Exception as e:
         print(f"Error saving metadata: {e}"); return False
@@ -1159,6 +1174,9 @@ def save_image_metadata(image_path, metadata_dict, **save_kwargs):
 def read_image_metadata(image_path):
     try:
         ext = os.path.splitext(image_path)[1].lower()
+        if ext == ".svg":
+            from shared.utils.svg_files import read_metadata
+            return read_metadata(image_path)
         if ext == ".png":
             # Read text chunks without inflating IDAT (including text after IDAT).
             with open(image_path, "rb") as fp:

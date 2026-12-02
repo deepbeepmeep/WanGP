@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import media, production as model
 
@@ -62,7 +62,7 @@ def plan(doc: dict[str, Any], resolve) -> dict[str, Any]:
     return {"clips": clips, "copy": copyable, "sound_untouched": layout_sound_untouched}
 
 
-def render(doc: dict[str, Any], resolve, out: str | Path, *, video_args: list[str] | None = None, audio_args: list[str] | None = None, progress=None) -> dict[str, Any]:
+def render(doc: dict[str, Any], resolve, out: str | Path, *, video_args: list[str] | Callable[[tuple[int, int]], list[str]] | None = None, audio_args: list[str] | None = None, progress=None) -> dict[str, Any]:
     """Render the edit to `out`. resolve maps document paths to files. Returns the output facts and how it was made."""
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -292,7 +292,7 @@ def _encode_command(doc, clips, resolve, out, video_args, audio_args, gain_db: f
         command += ["-map", f"{first_subtitle + offset}:s", f"-metadata:s:s:{offset}", f"language={item.get('language', 'eng')}", f"-disposition:s:{offset}", "0"]  # the viewer turns them on
     if subtitles:
         command += ["-c:s", "mov_text" if out.suffix.lower() in (".mp4", ".mov", ".m4v") else "srt"]
-    return [*command, *video_args, "-r", f"{fps:.6f}".rstrip("0").rstrip("."), "-t", f"{total:.3f}", "-movflags", "+faststart", str(out)]
+    return [*command, *(video_args((width, height)) if callable(video_args) else video_args), "-r", f"{fps:.6f}".rstrip("0").rstrip("."), "-t", f"{total:.3f}", "-movflags", "+faststart", str(out)]
 
 
 LANGUAGES = {"en": "eng", "fr": "fra", "de": "deu", "es": "spa", "it": "ita", "pt": "por", "nl": "nld", "ja": "jpn", "zh": "zho", "ko": "kor", "ru": "rus", "ar": "ara", "hi": "hin"}

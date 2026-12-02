@@ -494,6 +494,9 @@ def _pad_dim(x_list, settings):
         x_list[0] = F.pad(x_list[0], (0, padded - x_list[0].shape[-1]))
 
 
+fused_round_cosine = True
+
+
 def fused_warp_query(q, rope, norm, settings, **options):
     """SM120 per-warp query quantization in the same pass as the model's normalization and RoPE."""
     weight, _, weight_rows = norm

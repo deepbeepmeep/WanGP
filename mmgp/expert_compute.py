@@ -423,6 +423,15 @@ class RoutedExperts(ExpertBank):
             self._pointer_table[old] = 0
             self._pointer_version = self.residency_version
 
+    def _stream_batches(self, stream, batches, wanted=None, run=None):
+        """Batches of the stream waited for and released one after the other, in their order: a lane issues a batch only once the one a ring's length before it is released
+        (waiting for all of them first never ends once they outnumber its regions). run(table) reads the wanted experts of each batch holding some."""
+        for batch in batches:
+            stream.wait(batch)  # also before a release that reads nothing: the region's next transfer must follow this one
+            if run is not None and wanted[batch.experts].any():
+                run(stream.addresses(self, [batch], wanted))
+            stream.release(batch)
+
     def _ring_forward(self, stream, x, ids, weights):
         """A pass of many rows whose experts out of VRAM arrive through the stream of the model's Residency: the experts having a GPU copy run first, then the others by batches as they land. None if the format's kernels cannot take it."""
         if self.dense_pass and stream.ahead:
@@ -432,6 +441,7 @@ class RoutedExperts(ExpertBank):
             if expert_rows_native.eligible(self, x):  # prompt passes on Blackwell's block-scaled tensor cores (opt-in: WGP_INKLING2_ENABLE=fp4_prefill)
                 with self.lease():
                     out = expert_rows_native.forward(self.format.kind, x, ids, weights, self._pointers(x.device), self.caps)
+                    self._stream_batches(stream, stream.take(self, np.zeros(self.num_experts, dtype=bool)))  # those planned for this bank (sent ahead): read by nothing now, they still pass through the ring
                 if self.reports_usage:
                     self.add_device_usage(torch.bincount(ids.reshape(-1).long(), minlength=self.num_experts))
                 return out
@@ -440,26 +450,17 @@ class RoutedExperts(ExpertBank):
             from shared.kernels import prefill_fused_triton
             if self.format.gpu_pass_supported(x.device):  # the grouped kernels of DeviceGroupedPass
                 with self.lease():
-                    missing = np.flatnonzero(self._flags == 0)
-                    batches = []
-                    if len(missing):
-                        wanted = np.zeros(self.num_experts, dtype=bool)
-                        wanted[missing] = True
-                        batches = stream.take(self, wanted)  # (no routing given: no CPU share)
-                        covered = np.zeros(self.num_experts, dtype=bool)
-                        for batch in batches:
-                            covered[batch.experts] = True
-                        if not covered[missing].all():
-                            raise RuntimeError(f"The expert stream left out experts {missing[~covered[missing]].tolist()} of a bank")
+                    wanted = self._flags == 0
+                    # even with none missing: the batches planned for this bank (sent ahead, whole once started) pass through the ring in their order (no routing given: no CPU share)
+                    batches = stream.take(self, wanted)
+                    covered = np.zeros(self.num_experts, dtype=bool)
+                    for batch in batches:
+                        covered[batch.experts] = True
+                    if not covered[wanted].all():
+                        raise RuntimeError(f"The expert stream left out experts {np.flatnonzero(wanted & ~covered).tolist()} of a bank")
                     job = prefill_fused_triton.DeviceGroupedPass(self.format.kind, x, ids, weights, self.intermediate, self.num_experts, self.caps)
                     counts = job.run(prefill_fused_triton.padded_pointers(self._pointers(x.device)))
-                    if batches:
-                        table = stream.addresses(self, batches)
-                        for batch in batches:
-                            stream.wait(batch)
-                        job.run(prefill_fused_triton.padded_pointers(table))
-                        for batch in batches:
-                            stream.release(batch)
+                    self._stream_batches(stream, batches, wanted, lambda table: job.run(prefill_fused_triton.padded_pointers(table)))  # a run per batch holding missing experts, those only
                     if self.reports_usage:
                         self.add_device_usage(counts)
                     return job.finish()

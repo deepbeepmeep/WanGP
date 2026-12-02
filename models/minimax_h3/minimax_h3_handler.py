@@ -1478,8 +1478,11 @@ class family_handler:
         outpainting = get_outpainting_dims(inputs.get("video_guide_outpainting"), inputs.get("video_guide_outpainting_ratio", "")) is not None
         if outpainting and base_model_type not in CONTROL_ARCHITECTURES and not grouped_masking:
             return "MiniMax H3 outpainting requires Mask Denoising Mode to be set to Grouped Rows"
-        if grouped_masking and get_override(inputs["overrides"], "attention_mode") == "sol":
+        attention_mode = get_override(inputs["overrides"], "attention_mode")
+        if grouped_masking and attention_mode in ("sol", "vsa"):
             masked_control = inputs.get("video_mask") is not None or outpainting or "A" in (inputs.get("video_prompt_type") or "")
+            if masked_control and attention_mode == "vsa":  # FastH3's attention, which cannot be changed
+                return "MiniMax H3 FastH3 does not support Grouped Rows mask denoising" + (" (needed by outpainting): use MiniMax H3 Ref2VA Pruned for outpainting" if outpainting else ": set Mask Denoising Mode to Shared Timestep, or use MiniMax H3 Ref2VA Pruned")
             if masked_control:
                 return "MiniMax H3 Grouped Rows mask denoising is not compatible with Sol Attention; select Shared Timestep or another attention mode"
         if "~" in (inputs["video_prompt_type"] or ""):

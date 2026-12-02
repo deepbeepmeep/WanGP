@@ -1,4 +1,5 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+import weakref
 import ast
 import ctypes
 import functools
@@ -627,6 +628,9 @@ def load_gguf_state_dict(
     parsed = _gguf_get_index(file_path)
     orig_shapes = dict(parsed.orig_shapes)
     mmap_data = np.memmap(file_path, mode="r")
+    from mmgp import read_ahead  # a read-only view: its weights not in RAM may be read by the drive straight into the staging buffers
+    read_ahead.register_view(mmap_data.ctypes.data, int(mmap_data.nbytes), file_path, 0)
+    weakref.finalize(mmap_data._mmap, read_ahead.unregister_view, mmap_data.ctypes.data)
     if verboseLevel >= 2:
         try:
             from mmgp import safetensors2

@@ -72,19 +72,30 @@ def hardware_video_encoding_enabled() -> bool:
     return _hardware_video_encoding != "off"
 
 
-def nvenc_available(ffmpeg_exe: str, encoder: str) -> bool:
-    """Whether ffmpeg_exe encodes with encoder on this machine: a two-frame encode, tried once per binary and encoder (a build without NVENC, a
-    GPU or driver it does not support fail it)."""
-    key = (ffmpeg_exe, encoder)
+def nvenc_available(ffmpeg_exe: str, encoder: str, size: tuple[int, int] = (256, 256)) -> bool:
+    """Whether ffmpeg_exe encodes frames of this size (width, height) with encoder on this machine: a two-frame encode, tried once per binary,
+    encoder and size (a build without NVENC, a GPU or driver it does not support fail it)."""
+    key = (ffmpeg_exe, encoder, *size)
     if key not in _nvenc_probes:
         import subprocess
         try:
-            result = subprocess.run([ffmpeg_exe, "-v", "error", "-f", "lavfi", "-i", "color=s=256x256:r=24", "-frames:v", "2", "-c:v", encoder, "-f", "null", "-"],
+            result = subprocess.run([ffmpeg_exe, "-v", "error", "-f", "lavfi", "-i", f"color=s={size[0]}x{size[1]}:r=24", "-frames:v", "2", "-c:v", encoder, "-f", "null", "-"],
                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             _nvenc_probes[key] = result.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             _nvenc_probes[key] = False
     return _nvenc_probes[key]
+
+
+NVENC_SURE_SIDES = (256, 4096)  # every NVENC encodes frames whose sides are in this range; others may be refused (RTX 5090: H.264 145x49 to 4096 wide,
+# HEVC 129x33 to 8192), so a frame of another size is tried on the encoder before it is chosen
+
+
+def nvenc_fits(ffmpeg_exe: str, encoder: str, size: tuple[int, int] | None) -> bool:
+    """Whether encoder takes frames of this size (None: a size the caller does not know, taken as fitting)."""
+    if size is None or all(NVENC_SURE_SIDES[0] <= int(side) <= NVENC_SURE_SIDES[1] for side in size):
+        return True
+    return nvenc_available(ffmpeg_exe, encoder, (int(size[0]), int(size[1])))
 
 
 def nvenc_in_use(codec_key: str | None) -> bool:
@@ -93,12 +104,13 @@ def nvenc_in_use(codec_key: str | None) -> bool:
     return _get_video_codec_spec(codec_key, "mp4", None, imageio_ffmpeg.get_ffmpeg_exe())[0].endswith("_nvenc")
 
 
-def _get_video_codec_spec(codec_key: str | None, container: str | None, hardware: bool | None = None, ffmpeg_exe: str | None = None) -> tuple[str, str, list[str]]:
-    """hardware: encode on NVENC when ffmpeg_exe can (None: the Hardware Video Encoding config)."""
+def _get_video_codec_spec(codec_key: str | None, container: str | None, hardware: bool | None = None, ffmpeg_exe: str | None = None, size: tuple[int, int] | None = None) -> tuple[str, str, list[str]]:
+    """hardware: encode on NVENC when ffmpeg_exe can (None: the Hardware Video Encoding config); size: the frames' (width, height), which NVENC
+    must take too (a clip too small or too wide for it is encoded on the CPU)."""
     codec_key = normalize_video_codec(codec_key)
     container = normalize_video_container(container)
     nvenc = NVENC_VIDEO_CODECS.get(codec_key)
-    if nvenc is not None and (hardware_video_encoding_enabled() if hardware is None else hardware) and nvenc_available(ffmpeg_exe, nvenc[0]):
+    if nvenc is not None and (hardware_video_encoding_enabled() if hardware is None else hardware) and nvenc_available(ffmpeg_exe, nvenc[0]) and nvenc_fits(ffmpeg_exe, nvenc[0], size):
         return nvenc[0], "yuv420p", ["-preset", "p5", *nvenc[1]]
     if codec_key == "libx264_8":
         return "libx264", "yuv420p", ["-crf", "10"]
@@ -123,17 +135,17 @@ def _get_video_codec_spec(codec_key: str | None, container: str | None, hardware
     return "libx264", "yuv420p", ["-crf", "10"]
 
 
-def get_video_encode_args(codec_key: str | None, container: str | None, hardware: bool | None = None) -> list[str]:
-    """Encoder arguments for WanGP's ffmpeg binary (ffmpeg_bins)."""
+def get_video_encode_args(codec_key: str | None, container: str | None, hardware: bool | None = None, size: tuple[int, int] | None = None) -> list[str]:
+    """Encoder arguments for WanGP's ffmpeg binary (ffmpeg_bins); size: the (width, height) of the frames encoded."""
     from .video_decode import resolve_media_binary
-    codec, pixel_format, output_params = _get_video_codec_spec(codec_key, container, hardware, resolve_media_binary("ffmpeg") or "ffmpeg")
+    codec, pixel_format, output_params = _get_video_codec_spec(codec_key, container, hardware, resolve_media_binary("ffmpeg") or "ffmpeg", size)
     return ["-c:v", codec, *output_params, "-pix_fmt", pixel_format]
 
 
-def get_imageio_codec_params(codec_key: str | None, container: str | None, hardware: bool | None = None) -> dict:
-    """Writer parameters for imageio, which runs its own ffmpeg binary."""
+def get_imageio_codec_params(codec_key: str | None, container: str | None, hardware: bool | None = None, size: tuple[int, int] | None = None) -> dict:
+    """Writer parameters for imageio, which runs its own ffmpeg binary; size: the (width, height) of the frames written."""
     import imageio_ffmpeg
-    codec, pixel_format, output_params = _get_video_codec_spec(codec_key, container, hardware, imageio_ffmpeg.get_ffmpeg_exe())
+    codec, pixel_format, output_params = _get_video_codec_spec(codec_key, container, hardware, imageio_ffmpeg.get_ffmpeg_exe(), size)
     # Alpha mattes must stay pixel-aligned with their source after VAE padding
     # is cropped away. ImageIO's default macroblock resizing breaks that alignment.
     return {"codec": codec, "quality": None, "pixelformat": pixel_format, "macro_block_size": 1, "output_params": [*output_params, "-hide_banner", "-nostats"]}

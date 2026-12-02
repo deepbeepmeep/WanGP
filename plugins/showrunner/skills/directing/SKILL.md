@@ -23,7 +23,10 @@ merges, this document and its actions replace them:
   pictures, the outline, the shots, `template_advice` and `warnings`. Read it first, and again after any long step: the user edits,
   approves, rejects and locks shots while you work. In a long production add `"sequence": "<name>"` to read one sequence's shots in full.
 - Locked shots and cast members are the user's: never change them. A take the user judged keeps the user's verdict. Shots marked
-  `changed_by_user` hold the user's changes: shoot them as they are and keep those changes when you revise them. A write based on a
+  `changed_by_user` hold the user's changes: shoot them as they are and keep those changes when you revise them. A shot marked
+  `prompt_stale` had what happens, its camera or its cast changed by the user after its prompt was written: write its prompt again from
+  the shot as it is now before you render it (render refuses it until then). A take the user approved stays the one in use: a new take
+  you render of that shot lands beside it, and you choose it only when the user asked you to change that shot. A write based on a
   revision the user changed since is refused with the current value: read it again and adapt.
 - Media paths come as you can use them in settings (@aliases or media ids). Use them as given.
 - You direct this production only. When the user's request concerns their other productions ("make it like my other film", "the

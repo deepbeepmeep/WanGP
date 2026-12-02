@@ -461,7 +461,7 @@ def _read_ui_journal(directory: Path, *, max_sequence: int | None = None) -> tup
     if not path.is_file():
         return [], 0, 0
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8").split("\n")  # not splitlines: records keep U+2028 / U+2029 unescaped (ensure_ascii=False)
     except OSError as exc:
         raise SessionStoreError("Cannot read Deepy cards journal.") from exc
     commands: list[dict[str, Any]] = []

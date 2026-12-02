@@ -48,7 +48,7 @@ import torch
 from tqdm import tqdm
 from torch.utils import _pytree as pytree
 from torch.utils._python_dispatch import TorchDispatchMode
-from . import graph_loop, memory_pressure, runtime
+from . import diagnostics, graph_loop, memory_pressure, runtime
 
 MAX_KEYS = 8  # graphs kept per block, the least recently used dropped first: weight locations, CFG branches of other lengths, resolutions
 # Graphs kept between generations: the number of generation settings whose graphs a model keeps when its blocks unload, the most recently
@@ -63,6 +63,7 @@ MAX_KEYS = 8  # graphs kept per block, the least recently used dropped first: we
 # stay. All the graphs go when the model is released (another model).
 GRAPH_CACHE = 2  # generation settings whose graphs a model keeps while unloaded (0: none); MMGP_GRAPH_CACHE overrides it (comparison switch)
 GRAPH_CACHE = int(os.environ.get("MMGP_GRAPH_CACHE", GRAPH_CACHE))
+GRAPH_SIDE_POOL = os.environ.get("MMGP_GRAPH_SIDE_POOL", "1") != "0"  # static buffers made after captures suspended with the graphs (BlockGraphs.clear); 0: comparison switch
 MOVE_BYTES = 32 << 20  # arguments from this size move into their static buffer when only their caller holds them
 ESCAPE_WARMUP = True  # comparison switch: the result of a key's first call leaves the graph pool (_escape)
 RECAPTURE_HELD = True  # comparison switch: a graph whose replay may overwrite a buffer held since a later capture is captured again
@@ -486,7 +487,17 @@ def release_blas_workspaces():
     torch.cuda.synchronize()
     torch._C._cuda_clearCublasWorkspaces()
     _blas_workspaces.clear()
+    for release in _blas_releases:
+        release()
     return True
+
+
+_blas_releases = []
+
+
+def on_blas_release(release):
+    """release() frees a kernel library's own cuBLAS workspace with PyTorch's, when no graph holds its address any more."""
+    _blas_releases.append(release)
 
 
 # With their composite operations, which reach a dispatch mode whole and call cuBLAS inside. An operation missing here costs a capture again, not
@@ -523,6 +534,9 @@ def release(managers):
         manager.clear()
         if manager in _managers:
             _managers.remove(manager)
+    if managers:
+        release_blas_workspaces()  # those prepared for their captures stayed for the process (does nothing while another model keeps graphs)
+        runtime._release_pending()  # the resources their graphs read (GGUF runtime buffers), waiting for no graph
 
 
 def _register_dataclass(cls):
@@ -708,6 +722,8 @@ def anchor_generator_state(device=None):
             graph.capture_end()
         torch.cuda.current_stream().wait_stream(stream)
     _generator_anchors[index] = (graph, value)
+    from . import allocator
+    allocator.lasting_pool(index)  # its pool holds nothing (value is outside it) and it runs no library
 
 
 SUSPEND_GRAPH_POOLS = os.environ.get("MMGP_SUSPEND_GRAPH_POOLS", "1") != "0"  # comparison switch: 0 keeps a suspended owner's graph pools in VRAM
@@ -990,6 +1006,9 @@ def _name_phase(error, failed):
         error.args = (f"{failed}: {error.args[0]}", *error.args[1:])
 
 
+_KEY_PARTS = ("module", "argument structure", "argument shapes", "extra input shapes", "weights (moved or reloaded)", "key providers", "static buffers", "method")
+
+
 def _pass_of(leaves):
     """The pass a block call belongs to (a generation setting, GRAPH_CACHE): the shape of its largest tensor argument (its hidden state)."""
     largest = max((leaf for leaf in leaves if isinstance(leaf, torch.Tensor)), key=torch.Tensor.numel, default=None)
@@ -1025,6 +1044,9 @@ class BlockGraphs:
         # entries: key -> graph; keys: block -> its keys, least recently used first; static: buffers shared by the graphs
         self.entries, self.keys, self.static, self.pool = {}, {}, {}, None
         self.suspended = False  # the pool gave its VRAM back while the blocks are unloaded (suspend): mapped again before the next replay
+        # the static buffers made outside the pool once graphs were captured in it (late inputs, pooled stage outputs) with graphs kept between
+        # generations: a pool of their own where no graph captures (no scratch over them), suspended with the pool (side_suspended)
+        self.side_pool, self.side_suspended = None, False
         self.captured = 0  # graphs captured since the blocks were last unloaded
         self.passes = set()  # passes whose graphs were captured or replayed since the blocks were loaded
         self.settings = []  # the passes of each generation setting whose graphs are kept, the most recently used last (GRAPH_CACHE)
@@ -1054,6 +1076,8 @@ class BlockGraphs:
         # (a buffer its caller holds makes the graphs go, unless it is registered state: its owner keeps it at its address by contract, through the unload too)
         state = {_storage(tensor) for tensors in self.state.values() for tensor in tensors}
         if not kept or self.pool is None or allocator.active != "vmm" or any(k in self.borrowed and not _unshared(self.static[k]) and _storage(self.static[k]) not in state for k in self.static):
+            if diagnostics.enabled and self.entries:
+                diagnostics.note(self.name, "graphs dropped", self._drop_reason(kept, state))
             moved = self._release_held()
             self.clear()
             for storage, ram in moved:  # back in VRAM, out of the pool released
@@ -1074,16 +1098,43 @@ class BlockGraphs:
             self.clear()
             return False
         self.suspended = True
+        # the side pool too when it holds only static buffers no caller holds (contents rewritten by their next calls, as the pool's)
+        # (the roots of the extra inputs, LoRA factors filled before each replay, are shared by their views: no caller holds them)
+        side = {_storage(buffer): buffer for buffer in self.static.values() if self.side_pool is not None and allocator.in_pool(buffer, self.side_pool)}
+        roots = {_storage(root) for root in self.extra_roots.values()}
+        self.side_suspended = (bool(side) and allocator.pool_live(self.side_pool) == len(side)
+                               and all((key in roots or _unshared(buffer)) and key not in state for key, buffer in side.items()) and allocator.suspend_pool(self.side_pool))
+        if diagnostics.enabled and side and not self.side_suspended:
+            held = [buffer for key, buffer in side.items() if key not in roots and not _unshared(buffer)]
+            diagnostics.note(self.name, "side pool kept", f"held by a caller: {diagnostics.shapes(held)}" if held else f"registered state" if any(key in state for key in side)
+                             else f"{allocator.pool_live(self.side_pool)} allocations in the side pool for {len(side)} static buffers")
         owners_changed()  # its graphs idle: their executables give their VRAM to the next ones made
         if self.forget is not None:  # the records of the blocks' tensors (their holders) would keep tensors the blocks drop
             self.forget()
         if self.verbose >= 2:
-            outside = {_storage(buffer): buffer.untyped_storage().nbytes() for buffer in self.static.values() if not allocator.in_pool(buffer, self.pool)}
+            outside = {_storage(buffer): buffer.untyped_storage().nbytes() for buffer in self.static.values() if not allocator.in_pool(buffer, self.pool)
+                       and not (self.side_suspended and allocator.in_pool(buffer, self.side_pool))}
             tqdm.write(f"[MMGP] CUDA graphs of '{self.name}' kept while unloaded, for {len(settings)} generation setting(s) ({len(kept)} passes): "
                        f"{len(self.entries)} graphs ({self.captured} captured and {self.rebuilt} rebuilt from their templates since the last load), "
                        f"{sum(outside.values()) / 2**20:.1f} MiB of their static buffers stay in VRAM.")
         self.captured = self.rebuilt = 0
         return True
+
+    def _drop_reason(self, kept, state):
+        # why suspend() could not keep the graphs (diagnostics)
+        from . import allocator
+        if not kept:
+            return "no generation setting kept (GRAPH_CACHE 0)"
+        if self.pool is None or allocator.active != "vmm":
+            return "no graph pool of the MMGP VRAM allocator"
+        held = []
+        for k in self.static:
+            try:
+                if k in self.borrowed and not _unshared(self.static[k]) and _storage(self.static[k]) not in state:
+                    held.append(self.static[k])
+            except RuntimeError:  # an emptied storage
+                pass
+        return f"a caller still holds {len(held)} of their input buffers: {diagnostics.shapes(held)}"
 
     def _release_held(self):
         # Static buffers that their callers still hold (latents moved into the input stage's buffer, a RoPE table kept by the pipeline) move to
@@ -1107,10 +1158,18 @@ class BlockGraphs:
                     storage.resize_(0)
         return moved
 
+    def _side(self):
+        # the side pool (clear), made at its first use; None when graphs are not kept between generations (ordinary memory)
+        from . import allocator
+        if self.side_pool is None and GRAPH_SIDE_POOL and (GRAPH_CACHE > 0 or self.keeping) and allocator.active == "vmm":
+            self.side_pool = torch.cuda.graph_pool_handle()
+        return self.side_pool
+
     def _resume(self):
         from . import allocator
         self.suspended = False
-        if not allocator.resume_pool(self.pool):  # VRAM has no room for the pool: its graphs are captured again
+        side, self.side_suspended = self.side_suspended, False
+        if not allocator.resume_pool(self.pool) or side and not allocator.resume_pool(self.side_pool):  # VRAM has no room: its graphs are captured again
             if self.verbose >= 1:
                 tqdm.write(f"[MMGP] CUDA graphs kept for '{self.name}' dropped: VRAM had no room for their memory.")
             self.clear()
@@ -1206,9 +1265,13 @@ class BlockGraphs:
                 lifetimes = ()
         retained_output = entry is not None and any(k in self.borrowed and not _unshared(self.static[k]) for k in entry.static_key[len(buffers):])
         if retained_output or entry is not None and self._held_later(entry):  # its replay would overwrite a buffer the caller holds
+            if diagnostics.enabled:
+                diagnostics.note(self.name, "capture", f"again: {type(module).__name__}'s replay would overwrite a buffer its caller holds")
             self._evict(key, static_key)
             entry = None
         if entry is None:  # first call of this key: eager (it compiles and tunes the kernels, makes the caches of the weights), then captured
+            if diagnostics.enabled and not retained_output:
+                diagnostics.note(self.name, "capture", f"{diagnostics.key_change(key, [k for k in keys if k != key], _KEY_PARTS)} ({type(module).__name__})")
             if lifetimes is None:
                 lifetimes = self._consumable(args, kwargs, leaves, positions, buffers)
             if len(keys) >= getattr(module, "_mm_graph_keys", MAX_KEYS):
@@ -1362,7 +1425,8 @@ class BlockGraphs:
                 # that takes it adopts it as its static buffer (no copy beside it)
                 kept += 1
                 continue
-            copy = torch.UntypedStorage(storage.nbytes(), device=leaf.device)
+            with allocator.pool_allocations(self._side()):  # (a block may adopt it as its static buffer)
+                copy = torch.UntypedStorage(storage.nbytes(), device=leaf.device)
             copy.copy_(storage)
             for tensor in tensors:
                 tensor.set_(copy, tensor.storage_offset(), tensor.shape, tensor.stride())
@@ -1511,19 +1575,22 @@ class BlockGraphs:
                 pooled = (GRAPH_CACHE > 0 or self.keeping) and allocator.active == "vmm" and not late
                 if pooled and self.pool is None:
                     self.pool = torch.cuda.graph_pool_handle()
-                # a source in the pool already (a warmup output) is adopted too: the capture then writes into it (OutputPlan), with no copy
-                if (source is not None and (allocator.in_pool(source, self.pool) if pooled else not (late and allocator.in_pool(source, self.pool)))
+                # a source in the pool already (a warmup output) is adopted too: the capture then writes into it (OutputPlan), with no copy. A
+                # late input of graphs kept between generations is adopted only from the side pool, suspended with them (not ordinary memory)
+                side = None if pooled or not late else self._side()
+                if (source is not None and (allocator.in_pool(source, self.pool) if pooled else allocator.in_pool(source, side) if side is not None
+                                            else not (late and allocator.in_pool(source, self.pool)))
                         and _adoptable(source, self)):
                     self.static[key] = _buffer_alias(source)
                     self.borrowed.add(key)
                 elif slot is not None:
-                    with torch.inference_mode(False), allocator.pool_allocations(self.pool if pooled else None):
+                    with torch.inference_mode(False), allocator.pool_allocations(self.pool if pooled else self._side()):
                         root = self.extra_roots.get((*slot, base[1]))
                         if root is None:
                             root = self.extra_roots[(*slot, base[1])] = torch.empty(slot[0], dtype=torch.uint8, device=device)
                         self.static[key] = root[:math.prod(shape) * dtype.itemsize].view(dtype).view(shape)
                 else:
-                    with torch.inference_mode(False), allocator.pool_allocations(self.pool if pooled else None):
+                    with torch.inference_mode(False), allocator.pool_allocations(self.pool if pooled else self._side()):
                         self.static[key] = torch.empty_strided(shape, stride, dtype=dtype, device=device)
                 self.static[key]._mm_graphs = weakref.ref(self)
                 _static_storages[_storage(self.static[key])] = self.static[key]

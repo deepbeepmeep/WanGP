@@ -179,6 +179,16 @@ def unused(*modules):
         module._mm_unused = True
 
 
+def next_block(block, following):
+    """The block MMGP loads ahead while `block` runs, when the model's order of blocks is known better than MMGP's guess: `following`, a
+    block of the same model, or None for none (the last block of a generation). Without it MMGP takes the next block of `block`'s tower,
+    and after the last block of a tower the block that came next when it last ran, a miss when that order changes between passes (a
+    head run at the last step only): the block loaded for nothing goes back and the right one loads without overlap. Call it before the
+    offload profile for a fixed order (a tower always followed by another), or before the pass for an order that changes."""
+    # a weak reference: no submodule (no parameters, no state dict entry), and no reference between modules that would delay their release
+    block.__dict__["_mm_next_block"] = None if following is None else weakref.ref(following)
+
+
 def ensure_loaded(module):
     """Load a managed model's base/preloaded weights; leave block swapping to MMGP.
 
@@ -562,3 +572,17 @@ def disposable(module, name, release):
     Disposable that is never released."""
     owner = _owner(module)
     return Disposable(None, None, name, release) if owner is None else Disposable(owner[0], owner[1], name, release)
+
+
+_reserved_caches = []  # (weak references of the module and of the cache) of reserved_cache(): neither is kept alive here
+
+
+def reserved_cache(module, cache):
+    """Declare a cache that module's code keeps in reserved RAM and can do without beyond a base size (e.g. a table's cache of rows read
+    from the drive). On a GPU sharing the system's memory (shared_memory()), MMGP grows it into the Reserved RAM left once module's model is
+    in memory, and shrinks it back to its base size first when reserved RAM runs short: the lowest priority of reserved RAM, below the
+    overflow of the model running and the parked blocks of every model. Elsewhere it keeps its base size. The cache has reserved_bytes (its
+    locked size now), base_bytes, wanted_bytes (the most it can use) and resize(nbytes) (False when the RAM was refused: it is then back at
+    its base size). MMGP calls resize at a quiet point: on the owner's thread while its model loads, or while its offload object is parked."""
+    _reserved_caches[:] = [(module_ref, cache_ref) for module_ref, cache_ref in _reserved_caches if module_ref() is not None and cache_ref() not in (None, cache)]
+    _reserved_caches.append((weakref.ref(module), weakref.ref(cache)))

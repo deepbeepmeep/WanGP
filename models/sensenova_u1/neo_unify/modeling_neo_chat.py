@@ -12,11 +12,12 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 from transformers.utils import logging
 
+from ..loras import convert_sensenova_lora
 from .configuration_neo_chat import NEOChatConfig, NEOMoELLMConfig
 from .conversation import get_conv_template
 from .modeling_neo_vit import NEOVisionModel
 from .modeling_qwen3 import Qwen3ForCausalLM, StaticKVCache, create_block_causal_mask
-from mmgp import cuda_graphs
+from mmgp import cuda_graphs, runtime
 from shared.llm_engines.cudagraph_kit import AutoRegressiveCudaGraphKit
 from .modeling_qwen3_moe import Qwen3MoeForCausalLM
 from .modeling_fm_modules import PositionEmbedding, TimestepEmbedder, FlowMatchingHead, RMSNorm, NerfEmbedder, SimpleMLPAdaLN, ConvDecoder
@@ -207,10 +208,7 @@ class NEOChatModel(PreTrainedModel):
         return torch.device("cuda") if torch.cuda.is_available() else next(self.parameters()).device
 
     def preprocess_loras(self, model_type, state_dict):
-        prefix = "diffusion_model."
-        if any(key.startswith(prefix) for key in state_dict):
-            return {key[len(prefix):] if key.startswith(prefix) else key: value for key, value in state_dict.items()}
-        return state_dict
+        return convert_sensenova_lora(self, state_dict)
 
     def _notify_layer_offload_phase(self, phase: str) -> None:
         callback = getattr(self, "_layer_offload_phase_callback", None)
@@ -595,6 +593,9 @@ class NEOChatModel(PreTrainedModel):
         outputs = []
         while hidden_states:
             hidden_states_list = [hidden_states.pop(0)]
+            if self.use_pixel_head:  # after the head, its next branch's run, else the next step's timestep embedder: what MMGP loads ahead
+                head = self.fm_modules['fm_head']
+                runtime.next_block(head.ps3, head.ps1 if hidden_states else self.fm_modules['timestep_embedder'].mlp[0])
             outputs.append(self._t2i_hidden_to_v(hidden_states_list, t, z, image_token_num, image_size))
         return outputs
 

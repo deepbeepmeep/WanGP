@@ -4,7 +4,7 @@ from shared import attention_kit, model_dropdowns
 from shared.attention import sagegp_ready, sparsegp_backend
 from shared.cuda_memory import COMPUTE_CACHE_KEY, COMPUTE_CACHE_PATH_DEFAULT, COMPUTE_CACHE_PATH_KEY, RAM_ALLOCATOR_DEFAULT, RAM_ALLOCATOR_KEY, compute_cache_folder, compute_cache_useful
 import gradio as gr
-from mmgp import runtime as mmgp_runtime
+from mmgp import runtime as mmgp_runtime, read_ahead as mmgp_read_ahead
 from shared.utils.plugins import WAN2GPPlugin
 import copy
 import html
@@ -236,6 +236,11 @@ Change the settings below only if needed:
 - **Your PC runs short of RAM:** lower *Reserved RAM for Pinning* and keep *Smart Memory Pinning* On.
 - **Out of VRAM errors:** lower the preloads, or choose a higher *VAE Tiling* preset or Profile 4+.
 - **Plenty of RAM and VRAM for your models:** Profile 1 is a bit faster."""
+
+SHARED_MEMORY_ADVICE = """**Your GPU shares its memory with the system (RTX Spark, DGX Spark): WanGP manages it for you.** Each model goes to VRAM first, as far as it fits; the parts that do not fit stay in *Reserved RAM*, where the GPU reads them in place, and the models you switch away from stay ready there instead of being unloaded, so switching back is fast. Memory Profiles, VRAM Preloads, Smart Memory Pinning, Lora pinning and keeping models in VRAM do not apply to this PC and are hidden.
+
+- **Your PC runs short of RAM:** lower *Reserved RAM for Pinning*.
+- **Out of VRAM errors:** choose a higher *VAE Tiling* preset."""
 
 class ConfigTabPlugin(WAN2GPPlugin):
     def __init__(self):
@@ -512,12 +517,13 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         label="VRAM Allocator (requires restart)",
                         info="The MMGP Optimized VRAM Allocator recycles more efficiently the VRAM that is no longer used: lower peak VRAM with long videos, large images and Deepy. Same as --vram-allocator, which takes precedence.",
                     )
-                    gr.Markdown(MEMORY_ADVICE)
+                    shared_memory = mmgp_runtime.shared_memory()  # VRAM first whatever the profile: profiles, preloads and pinning do not apply
+                    gr.Markdown(SHARED_MEMORY_ADVICE if shared_memory else MEMORY_ADVICE)
                     preload_info = "This part of each model stays in VRAM (shared by models that work side by side, the main one first): less to transfer at each step, faster for short steps such as images, at the cost of VRAM."
                     profiles, modes, preloads = {}, {}, {}
                     for output_type, title, profile in (("video", "Video", self.default_profile_video), ("image", "Image", self.default_profile_image), ("audio", "Audio", self.default_profile_audio)):
                         streamed, mode = profile not in IMPLICIT_DYNAMIC_PROFILES, self.server_config[f"{output_type}_preload_mode"]
-                        with gr.Group():
+                        with gr.Group(visible=not shared_memory):
                             with gr.Row():
                                 profiles[output_type] = gr.Dropdown(choices=self.memory_profile_choices, value=profile, label=f"{title} - Default Memory Profile", scale=6)
                                 modes[output_type] = gr.Dropdown(choices=PRELOAD_MODES, value=mode, label="VRAM Preload", scale=1, min_width=140, visible=streamed)
@@ -531,6 +537,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
                             value=self.server_config.get("smart_memory_pinning", True),
                             label="Smart Memory Pinning",
                             info="Helps most with Profile 5 and image models. Allocate a 1-2GB Reserved RAM buffer to accelerate transfers.",
+                            visible=not shared_memory,
                         )
                         self.perc_reserved_mem_max_choice = gr.Slider(
                             0, 80, value=self.server_config.get("perc_reserved_mem_max", 0), step=5,
@@ -556,15 +563,22 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         10000,
                         value=self.server_config.get("max_reserved_loras", -1),
                         step=1,
-                        label="Max Amount of Loras (in MB) to be Pinned To Reserved Memory (set it to 0-500MB if Out of Memory when starting Gen, -1= No limit)"
+                        label="Max Amount of Loras (in MB) to be Pinned To Reserved Memory (set it to 0-500MB if Out of Memory when starting Gen, -1= No limit)",
+                        visible=not shared_memory,
                     )
                     self.keep_loras_loaded_choice = gr.Dropdown(
                         choices=[("Auto: kept while at least 10% of the RAM is free", "auto"), ("On: always kept", "on"), ("Off: loaded again for each task", "off")],
                         value=self.server_config.get("keep_loras_loaded", "auto"), label="Keep Loras Loaded Between Tasks",
                         info="When the next task uses the same model with the same Loras (only their multipliers may change), they are not read again from disk, which saves one to a few seconds per task. Kept Loras stay in RAM until the model or the Loras change.",
                     )
+                    self.direct_checkpoint_reads_choice = gr.Dropdown(
+                        choices=[("Auto: on the drives where it is faster (measured once per drive)", "auto"), ("On: every drive", "on"), ("Off: always through the Windows file cache", "off")],
+                        value=self.server_config.get("direct_checkpoint_reads", "off"), label="Direct Checkpoint Reads (Windows, Experimental)",
+                        info="Model weights that stay in Reserved RAM or in VRAM are read by the drive straight into place instead of through the Windows file cache, which then holds no second copy of them. With Memory Profiles 2 and 4 the model is no longer pinned while it loads: each part is read as the first denoising step reaches it, the next parts read while the current one is processed, so a model starts sooner. A model loaded again reads its drive again rather than the file cache: Auto keeps the file cache on drives where reading directly is not clearly faster. No effect on Linux.",
+                        visible=not shared_memory,
+                    )
                     self.keep_models_loaded_choice = gr.Checkbox(value=bool(self.server_config.get("keep_models_loaded", False)), label="Keep Models in VRAM Between Samples and Tasks (Experimental)",
-                        info="A model stays in VRAM after each sample and for the next queued task of the same model instead of being unloaded, so its next run starts without transferring its weights again; other models and processors take that VRAM back as they need it. Needs a VRAM Preload (Automatic, Memory Profiles 1 and 3, or a manual preload) and helps most models that run their transformer alone, such as pi-H3 once its prompt is encoded: a model that loads its VAE or text encoder after its transformer keeps little.")
+                        info="A model stays in VRAM after each sample and for the next queued task of the same model instead of being unloaded, so its next run starts without transferring its weights again; other models and processors take that VRAM back as they need it. Needs a VRAM Preload (Automatic, Memory Profiles 1 and 3, or a manual preload) and helps most models that run their transformer alone, such as pi-H3 once its prompt is encoded: a model that loads its VAE or text encoder after its transformer keeps little.", visible=not shared_memory)
                     self.vae_config_choice = gr.Dropdown(
                         choices=[("Auto - All the VRAM that other programs leave free", 0), ("Up to 3/4 of the VRAM - Fastest, Best Quality", 1),
                                  ("Up to 1/2 of the VRAM - Medium", 2), ("Up to 1/3 of the VRAM - Slowest, Lowest Quality", 3)],
@@ -1149,7 +1163,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             self.video_profile_choice, self.image_profile_choice, self.audio_profile_choice, self.video_preload_choice, self.image_preload_choice, self.audio_preload_choice,
             self.video_preload_mode_choice, self.image_preload_mode_choice, self.audio_preload_mode_choice,
             self.postprocessor_preload_mode_choice, self.postprocessor_preload_choice,
-            self.smart_memory_pinning_choice, self.perc_reserved_mem_max_choice, self.vram_allocator_choice, self.ram_allocator_choice, self.max_reserved_loras_choice, self.keep_loras_loaded_choice, self.keep_models_loaded_choice,
+            self.smart_memory_pinning_choice, self.perc_reserved_mem_max_choice, self.vram_allocator_choice, self.ram_allocator_choice, self.max_reserved_loras_choice, self.keep_loras_loaded_choice, self.direct_checkpoint_reads_choice, self.keep_models_loaded_choice,
             self.llm_cpu_compute_choice, self.deepy_llm_engine_choice,
             *self.codex_config_ui.save_components,
             *self.claude_config_ui.save_components,
@@ -1277,7 +1291,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             video_profile_choice, image_profile_choice, audio_profile_choice, video_preload_choice, image_preload_choice, audio_preload_choice,
             video_preload_mode_choice, image_preload_mode_choice, audio_preload_mode_choice,
             postprocessor_preload_mode_choice, postprocessor_preload_choice,
-            smart_memory_pinning_choice, perc_reserved_mem_max_choice, vram_allocator_choice, ram_allocator_choice, max_reserved_loras_choice, keep_loras_loaded_choice, keep_models_loaded_choice,
+            smart_memory_pinning_choice, perc_reserved_mem_max_choice, vram_allocator_choice, ram_allocator_choice, max_reserved_loras_choice, keep_loras_loaded_choice, direct_checkpoint_reads_choice, keep_models_loaded_choice,
             llm_cpu_compute_choice, deepy_llm_engine_choice,
             codex_executable_choice, codex_model_choice, codex_reasoning_effort_choice,
             claude_executable_choice, claude_model_choice, claude_reasoning_effort_choice,
@@ -1446,7 +1460,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             "max_frames_multiplier": max_frames_multiplier_choice, "display_stats": display_stats_choice,
             "keep_resolution_on_model_switch": keep_resolution_on_model_switch_choice,
             "enable_4k_resolutions": enable_4k_resolutions_choice,
-            "max_reserved_loras": max_reserved_loras_choice, "keep_loras_loaded": keep_loras_loaded_choice, "keep_models_loaded": bool(keep_models_loaded_choice),
+            "max_reserved_loras": max_reserved_loras_choice, "keep_loras_loaded": keep_loras_loaded_choice, "direct_checkpoint_reads": direct_checkpoint_reads_choice, "keep_models_loaded": bool(keep_models_loaded_choice),
             "video_output_codec": video_output_codec_choice, "hdr_video_crf": hdr_video_crf_choice,
             "video_hardware_encoding": video_hardware_encoding_choice, "background_video_save": bool(background_video_save_choice),
             "rgba_video_output": rgba_video_output_choice,
@@ -1566,7 +1580,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             "prompt_enhancer_temperature", "prompt_enhancer_top_p", "prompt_enhancer_randomize_seed", "prompt_enhancer_quantization", PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, "enhancer_mode",
             DEEPY_ENABLED_KEY, DEEPY_TYPE_KEY, DEEPY_VRAM_MODE_KEY, DEEPY_ALLOW_READ_FILE_SYSTEM_KEY, DEEPY_FILE_SYSTEM_PATHS_KEY, DEEPY_READ_EVERYWHERE_KEY, DEEPY_CONTEXT_TOKENS_KEY, DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_ROUTE_TAIL_SKIP_KEY, DEEPY_FAST_CONTEXT_READING_KEY, DEEPY_COMPACTION_TYPE_KEY, DEEPY_COMPACTION_THINKING_KEY, DEEPY_REPETITION_PENALTY_KEY, DEEPY_KEPT_KV_CACHES_KEY, DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_MCP_SERVERS_KEY, DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY, PYTHON_APPS_KEY, DEEPY_ADVANCED_TRANSCRIPTION_KEY, DEEPY_TRANSCRIPTION_TERMS_KEY,
             LLM_CONFIG_KEY,
-            "max_frames_multiplier", "display_stats", "keep_resolution_on_model_switch", "enable_4k_resolutions", "max_reserved_loras", "keep_loras_loaded", "video_output_codec", "video_hardware_encoding", "background_video_save", "hdr_video_crf", "video_container",
+            "max_frames_multiplier", "display_stats", "keep_resolution_on_model_switch", "enable_4k_resolutions", "max_reserved_loras", "keep_loras_loaded", "direct_checkpoint_reads", "video_output_codec", "video_hardware_encoding", "background_video_save", "hdr_video_crf", "video_container",
             "embed_source_images", "image_output_codec", "audio_output_codec", "audio_stand_alone_output_codec", "checkpoints_paths", "loras_root", "save_queue_if_crash",
             "UI_theme", "floating_generate_button", "queue_color_scheme", gradio_queue_focus_patch.FOCUS_QUEUE_SERVER_CONFIG_KEY, "prevent_power_throttling",
             COMPUTE_CACHE_KEY, COMPUTE_CACHE_PATH_KEY, media_cache.CONFIG_KEY,
@@ -1637,6 +1651,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
             self.apply_int8_kernel_setting(new_server_config["int8_kernels"], True, resolved=int8_resolution)
         if "fp8_kernels" in changes:
             self.apply_fp8_kernel_setting(new_server_config["fp8_kernels"], resolved=fp8_resolution)
+        if "direct_checkpoint_reads" in changes:
+            mmgp_read_ahead.set_direct_mode("auto" if mmgp_runtime.shared_memory() else new_server_config["direct_checkpoint_reads"])
 
         model_type = state["model_type"]
         model_dropdowns.reconcile_model_output_filter_for_model_type(self._get_dropdown_deps(), state, model_type)

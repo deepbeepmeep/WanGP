@@ -73,5 +73,6 @@ def dense(q, k, v, *, scale=None, causal=False, mask=None, dropout=0.0):
             pass
         else:
             return sageattn(q, k, v, tensor_layout="HND", is_causal=causal, sm_scale=scale)
-    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal, scale=scale,
-                                          dropout_p=dropout, enable_gqa=q.size(1) != k.size(1))
+    from shared.attention import sdpa_backends  # here: shared.attention imports this module
+    with sdpa_backends(q, mask):
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal, scale=scale, dropout_p=dropout, enable_gqa=q.size(1) != k.size(1))

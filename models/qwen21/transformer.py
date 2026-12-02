@@ -23,7 +23,7 @@ from shared import attention_kit
 from shared.kernels import ops as kernels
 from shared.attention import pay_attention
 from shared.utils.phase_progress import check_abort
-from mmgp import cuda_graphs
+from mmgp import cuda_graphs, runtime
 
 
 def dispatch_attention_fn(qkv_list, attn_mask=None, recycle_q=False):
@@ -469,7 +469,7 @@ class QwenImage21Transformer2DModel(ModelMixin, ConfigMixin):
     _skip_keys = ['kv_cache']
 
     @register_to_config
-    def __init__(self, patch_size: int=1, in_channels: int=64, out_channels: int | None=64, num_layers: int=32, attention_head_dim: int=128, num_attention_heads: int=32, context_in_dim: int=4096, mlp_ratio: int=3, axes_dims_rope: tuple[int, int, int]=(16, 56, 56), eps: float=1e-06, causal_condition: bool=True):
+    def __init__(self, patch_size: int=1, in_channels: int=64, out_channels: int | None=64, num_layers: int=32, attention_head_dim: int=128, num_attention_heads: int=32, context_in_dim: int=4096, mlp_ratio: int=3, axes_dims_rope: tuple[int, int, int]=(16, 56, 56), eps: float=1e-06, causal_condition: bool=True, dwd_blocks: int=0):
         super().__init__()
         self.out_channels = out_channels or in_channels
         self.inner_dim = num_attention_heads * attention_head_dim
@@ -487,6 +487,12 @@ class QwenImage21Transformer2DModel(ModelMixin, ConfigMixin):
         self.norm_out = QwenImage21AdaLayerNormContinuous(self.inner_dim, self.inner_dim, eps=eps)
         self.proj_out = nn.Linear(self.inner_dim, patch_size * patch_size * self.out_channels, bias=False)
         self.gradient_checkpointing = False
+        self.dwd_tail = None
+        if dwd_blocks:  # P-Q-Image-2.1-DWD: the last step ends with these blocks and a pixel head instead of the last stock blocks and proj_out
+            from .dwd import QwenImage21DWDTail
+            self.dwd_tail = QwenImage21DWDTail(dwd_blocks, self.inner_dim, lambda: QwenImage21TransformerBlock(dim=self.inner_dim, num_attention_heads=num_attention_heads, attention_head_dim=attention_head_dim, mlp_ratio=mlp_ratio, eps=eps),
+                                               lambda: QwenImage21TimestepProjEmbeddings(embedding_dim=self.inner_dim), lambda: QwenImage21AdaLayerNormContinuous(self.inner_dim, self.inner_dim, eps=eps))
+            runtime.next_block(self.dwd_tail.transformer_blocks[-1], None)  # the tail ends the generation's last step
 
     @staticmethod
     def build_token_metadata(image_pad_mask: torch.Tensor, img_shapes: list[tuple[int, int, int]], num_target_images: int=1) -> tuple[torch.Tensor, torch.Tensor]:
@@ -556,7 +562,9 @@ class QwenImage21Transformer2DModel(ModelMixin, ConfigMixin):
             kv_cache.layout = (rotary_emb[prefix_len:].clone(), None if joint_key_valid is None else joint_key_valid[:, None, None, :], target_tokens)
         return dict(hidden_states=joint_hidden_states, modulation=modulation, rotary_emb=rotary_emb, attention_mask=attention_mask, target_token_mask=modulation_mask, target_start=prefix_len if modulation_mask is not None else None, kv_cache=kv_cache, kv_cache_mode=kv_cache_mode, cache_write_slice=cache_write_slice, segments=block_segments, key_valid=block_key_valid), temb
 
-    def forward(self, hidden_states=None, encoder_hidden_states=None, timestep=None, img_shapes=None, img_mask=None, encoder_hidden_states_mask=None, attention_kwargs=None, kv_cache=None, kv_cache_mode=None, return_dict=True, branches=None, nag_parameters=None, target_rope_offset=(0, 0)):
+    def forward(self, hidden_states=None, encoder_hidden_states=None, timestep=None, img_shapes=None, img_mask=None, encoder_hidden_states_mask=None, attention_kwargs=None, kv_cache=None, kv_cache_mode=None, return_dict=True, branches=None, nag_parameters=None, target_rope_offset=(0, 0), dwd=False):
+        """dwd: the DWD last step (no KV cache): the stock blocks before the tail, then the tail, its norm_out on the target rows and the
+        pixel head, whose (batch, target tokens, 768) tiles replace the prediction."""
         inputs = branches if branches is not None else [dict(hidden_states=hidden_states, encoder_hidden_states=encoder_hidden_states, timestep=timestep, img_shapes=img_shapes, img_mask=img_mask, encoder_hidden_states_mask=encoder_hidden_states_mask, attention_kwargs=attention_kwargs, kv_cache=kv_cache, kv_cache_mode=kv_cache_mode, target_rope_offset=target_rope_offset)]
         negative_state = None
         negative_cache = None
@@ -584,8 +592,13 @@ class QwenImage21Transformer2DModel(ModelMixin, ConfigMixin):
         attn, hidden = self.transformer_blocks[0].attn, prepared[0][0]['hidden_states']
         extreme = attention_kit.plan_extreme(attn, hidden.device, hidden.dtype, hidden.shape[0] * hidden.shape[1], hidden.shape[-1], attn.heads, attn.heads,
                                              attn.inner_dim // attn.heads, (attn.to_q, attn.to_k, attn.to_v), attn.to_out[0])
+        blocks = self.transformer_blocks
+        if self.dwd_tail is not None:  # what follows the block before the tail: the tail's first block at the last step, else the stock block
+            tail = self.dwd_tail.transformer_blocks
+            blocks = blocks[:-len(tail)] if dwd else blocks
+            runtime.next_block(self.transformer_blocks[-len(tail) - 1], tail[0] if dwd else self.transformer_blocks[-len(tail)])
         with extreme, cuda_graphs.scope(negative_state is None and all(item['kv_cache_mode'] != 'extract' for item in inputs)):
-            for index, block in enumerate(self.transformer_blocks):
+            for index, block in enumerate(blocks):
                 if negative_state is not None:
                     check_abort()
                     negative_args = {key: value for key, value in negative_state.items() if key != 'kv_cache'}
@@ -603,6 +616,8 @@ class QwenImage21Transformer2DModel(ModelMixin, ConfigMixin):
                     del block_args
                 if temporary_negative_cache:
                     negative_cache.get_layer(index).clear()
+            if dwd:
+                return self._dwd_tail_forward(prepared, inputs)
         outputs = []
         for state, temb in prepared:
             # Drop state ownership before the disposable normalization call.
@@ -611,3 +626,22 @@ class QwenImage21Transformer2DModel(ModelMixin, ConfigMixin):
         if branches is not None:
             return outputs
         return Transformer2DModelOutput(sample=outputs[0]) if return_dict else (outputs[0],)
+
+    def _dwd_tail_forward(self, prepared, inputs):
+        """The DWD tail on each branch's hidden states after the stock blocks before it: its own time embedding and modulation (the stock
+        timestep, a t = 0 row for the prefix), its blocks, its norm_out on the target rows, the head."""
+        tail, outputs = self.dwd_tail, []
+        for (state, _), item in zip(prepared, inputs):
+            hidden = state['hidden_states']
+            timestep = item['timestep'].to(hidden.dtype)
+            temb = tail.time_text_embed(torch.cat([timestep, timestep.new_zeros(1)], dim=0) if self.config.causal_condition else timestep, hidden)
+            state['modulation'] = tail.modulation(temb)
+            for block in tail.transformer_blocks:
+                check_abort()
+                state['hidden_states'] = block(**{key: value for key, value in state.items() if key != 'kv_cache'}, layer_cache=None)
+            hidden = state.pop('hidden_states')
+            start = state['target_start'] or 0
+            hidden_holder = [hidden[:, start:]]
+            del hidden
+            outputs.append(tail.head(tail.norm_out(hidden_holder, temb[:-1] if self.config.causal_condition else temb, None)))  # target rows: the real times
+        return outputs

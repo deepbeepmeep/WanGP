@@ -83,6 +83,24 @@ WanGP is a one-stop super app for open source generative models: create videos, 
 
 ## 🔥 Latest Updates : 
 
+## 2nd of December 2026: WanGP v20.40 - Drawing the Line
+
+- **H3 Lightx2v Turbo Fusion LoRAs**: Lightx2v, Pika Flex and Larry Turbo combined into one acceleration LoRA, available in **4-step and 8-step** profiles for **Ref2VA, Pruned Ref2VA and TTS**. Choose **Lightx2v Ref2V Fusion** in the accelerator profiles; the **8-step** version is now recommended for Ref2VA and is used by Deepy's existing Lightx2v templates.
+
+- **SVG Support**: view vector drawings in the **Gallery**, zoom without losing sharpness, and reuse them as **start or reference images** for models. WanGP converts the drawing to pixels when an image input needs them and preserves generation settings in SVG outputs.
+
+- **Unlimited-SVG Vectorizer**: turn an image into an **editable vector drawing**, directly from **Post Processing**, **Late Post Processing**, **Media Flow** or **Deepy**. Choose **Exact** for logos, icons and diagrams, or **Artistic** for photos and paintings. Save **SVG**, **PNG + SVG File** or **PNG Only**, and open the **Preview** panel to watch the drawing take shape. [Vectorizer guide](docs/SPATIAL_UPSAMPLERS.md#unlimited-svg-vectorizer).
+
+- **Qwen Image 2.1 Turbo DWD 7B**: **8-step** image generation and editing with up to **10 reference images**, with the final step drawing the pixels directly. Skipping VAE decoding reduces time and VRAM use, especially at **2K**. Results stay close to Turbo, with slightly softer fine textures. This version does not support masks, outpainting or RGBA output.
+
+- **Ming Image 0.2 Design-Layer**: split a finished design or character illustration into **transparent PNG layers**, also saved together in a **ZIP**. Adds **character-rigging parts** and **bounding-box object extraction** to the existing design decomposition. The optional **Build a Character-Rigging Layer Plan** prompt enhancer helps separate hair, facial features, clothing and limbs for 2D animation.
+
+- **RTX Spark Support**: for those fortunate to have one of these high end laptops, WanGP supports now their **shared-memory architecture** on Windows (only). Models fill available VRAM first, with overflow read in place from reserved system RAM. Models you switch away from can stay ready in RAM for faster switching back. Memory-profile, preload and pinning controls do not apply to these machines and will be hidden.
+
+- **Direct Checkpoint Reads (Experimental)**: a new **Windows** option in **Configuration > RAM/VRAM Management** can speed up loading weights into reserved RAM or VRAM without keeping a second copy in the Windows file cache. This is only relevant if you have a **fast NVMe SSD (with at least 4GB / s reads)** With Memory Profiles 2 and 4, loading overlaps the first denoising step instead of pinning the whole model beforehand. **Auto** measures each drive and enables direct reads only where they are clearly faster. 
+
+- **Showrunner Fixes**: approved takes stay selected when Showrunner creates an unrequested alternative. Changing a shot's action, camera or cast now flags an outdated prompt; **Fix…** rewrites it before rendering, while **Render again** uses the prompt as written.
+
 ## 27th of November 2026: WanGP v20.30 - Just for the Challenge ...
 
 - **MAGI-2 Preview**: while waiting for the full MAGI-2 model enjoy the largest open-source video-generation contender: **114B parameters**, a **70 GB NVFP4 transformer file**! Bow before the power of MMGP: MAGI-2 runs at full speed with only **8 GB of VRAM** ... if you have **96 GB of RAM**. But full speed doesn't mean fast: **100 steps**, with neither CFG nor step distillation.

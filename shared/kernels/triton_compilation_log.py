@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache, wraps
 from pathlib import Path
+import inspect
 import sysconfig
 from time import perf_counter
 
@@ -107,8 +108,8 @@ def _install_ptxas_routing():
         from triton.backends.nvidia import compiler
     except ImportError:  # Triton builds without the NVIDIA backend (ROCm)
         return
-    previous = compiler.get_ptxas
-    if getattr(previous, _LOGGER_MARKER, False):
+    previous = getattr(compiler, "get_ptxas", None)  # Triton 3.2 / 3.3 have none, 3.4 one without arch: none of them targets sm_121
+    if previous is None or "arch" not in inspect.signature(previous).parameters or getattr(previous, _LOGGER_MARKER, False):
         return
     newer = lru_cache(None)(lambda: compiler.knobs.NvidiaTool.from_path(str(Path(compiler.__file__).parents[3] / "nvidia" / "cuda_nvcc" / "bin" /("ptxas" + (sysconfig.get_config_var("EXE") or "")))))
 

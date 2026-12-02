@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import math
 
 import torch
-from mmgp import cuda_graphs
+from mmgp import cuda_graphs, runtime
 from shared import attention_kit
 from shared.kernels import ops
 from torch import Tensor, nn
@@ -178,6 +178,16 @@ class Flux(nn.Module):
                 for _ in range(params.depth_single_blocks)
             ]
         )
+        if params.depth and params.depth_single_blocks:  # each pass runs the double blocks then the single blocks: MMGP loads ahead across them from the first pass
+            runtime.next_block(self.double_blocks[-1], self.single_blocks[0])
+            if self.chroma:  # its distilled guidance runs first, norms[i] then layers[i] (two towers of 5 that MMGP's order would alternate wrongly)
+                guidance = self.distilled_guidance_layer
+                for i, (layer, norm) in enumerate(zip(guidance.layers, guidance.norms)):
+                    runtime.next_block(norm, layer)
+                    runtime.next_block(layer, guidance.norms[i + 1] if i + 1 < len(guidance.norms) else self.double_blocks[0])
+                runtime.next_block(self.single_blocks[-1], guidance.norms[0])
+            else:
+                runtime.next_block(self.single_blocks[-1], self.double_blocks[0])
 
         if self.radiance:
             inject_radiance_modules(self, params)

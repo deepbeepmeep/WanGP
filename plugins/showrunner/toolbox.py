@@ -749,6 +749,10 @@ class ShowrunnerToolbox:
         shot = model.find(target.snapshot()["shots"], shot_id, "shot")
         if shot["locked"] and by == "deepy":
             return {"shot": shot_id, "error": "locked by the user"}
+        if shot.get("prompt_stale") and by == "deepy":
+            return {"shot": shot_id, "error": "the user changed what happens in this shot (its intent, camera or cast) after its prompt was written: write its prompt again from the shot as it is now (update_shot prompt), keeping the user's changes, then render it"}
+        approved = (kept := model.chosen_take(shot)) and (kept.get("verdict") or {}).get("by") == "user" and kept["verdict"].get("ok") \
+            and by == "deepy" and shot_id not in (target.snapshot()["director"].get("shots") or [])  # a take the user approved stays the one in use, unless the user asked for this shot
         if issue := model.song_range_issue(shot):
             return {"shot": shot_id, "error": issue}
         if shot["generation"].get("template") == templates.DRAWN:
@@ -843,7 +847,9 @@ class ShowrunnerToolbox:
                 if (facts["duration_s"] or 0.0) < planned - 1.5 / float(facts["fps"]):  # its model's frame grid gave fewer frames than asked: said, not hidden
                     short = f"{shot_id} came out {facts['duration_s']:.2f} s long without the frames it shares with the shot before it, shorter than its {planned:g} s: its end is cut short in the edit."
             take = self.showrunner.add_take(target.id, shot_id, path, by=by, settings=self._real_paths(ctx, used), media_id=entry.get("media_id") if by == "deepy" and not shared else None, gpu_s=generated,
-                                            base_loras=base_loras, tier=tier, links=links)
+                                            base_loras=base_loras, tier=tier, links=links, choose=not approved)
+            if approved:  # beside the approved take, which keeps the shot approved
+                target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"status": "approved"}}], by="system", record=False)
         except Exception as error:  # the media exists: report it with the shot and render the next shots
             target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"status": "failed"}}], by=by, record=False)
             return {"shot": shot_id, "media_id": entry.get("media_id"), "error": f"the take could not be recorded ({error}): record it with record_take"}
@@ -851,7 +857,8 @@ class ShowrunnerToolbox:
         heard = self.showrunner.hear_take(target, shot_id, take["take"], listening=lambda: ctx.progress(done=index, total=total, text=f"Listening to {shot_id} ({index + 1}/{total})", force=True))
         measured = {key: value for key, value in self.check_take(ctx, target.id, shot_id, take["take"]).items() if key in ("ok", "cut_faults", "edge_bands")} if shot.get("source_range") else None  # a remake's take against its source
         # a continuation's media id would be WanGP's whole output, the shot it continued included: it is inspected by its path
-        return {"shot": shot_id, "take": take["take"], "media_id": None if shared else entry.get("media_id"), "path": ctx.virtualize(path), "duration_s": take.get("duration_s"), "size": f"{take.get('width')}x{take.get('height')}", **({"warning": short} if short else {}), **({"heard": heard} if heard else {}), **({"check": measured} if measured else {}),
+        kept_note = {"kept": f"The user approved take {kept['id']}: it stays the one in use and this take is beside it. Choose it (update_shot chosen_take) only if the user asked you to change {shot_id}."} if approved else {}
+        return {"shot": shot_id, "take": take["take"], "media_id": None if shared else entry.get("media_id"), "path": ctx.virtualize(path), "duration_s": take.get("duration_s"), "size": f"{take.get('width')}x{take.get('height')}", **({"warning": short} if short else {}), **({"heard": heard} if heard else {}), **({"check": measured} if measured else {}), **kept_note,
                         **{key: response[key] for key in ("cut_times_seconds", "canvas") if isinstance(response, dict) and key in response}}
 
     def _keep_source(self, ctx, target, shot: dict[str, Any], doc: dict[str, Any], by: str) -> dict[str, Any]:

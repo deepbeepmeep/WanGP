@@ -1142,6 +1142,7 @@ def _load_qwen4_exp_model(model_path: str, config_path: str, assets_dir: str, sp
     for block in model.blk:
         if block.ple is not None:
             block.ple.table = open_ngram_table(table_path, model_path, config)
+            block.ple.table.declare(block.ple)  # its cache of rows grows into the reserved RAM left on a GPU sharing the system's memory
     return model
 
 

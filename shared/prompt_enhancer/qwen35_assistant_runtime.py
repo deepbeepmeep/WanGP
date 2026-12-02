@@ -12,6 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 import torch
+from tqdm import tqdm
 
 from shared.llm_engines.lmgp import SamplingParams
 from shared.llm_engines.lmgp.engine.block_manager import BlockManager
@@ -51,6 +52,9 @@ The preceding thought reached its budget of {int(budget_tokens)} tokens. Continu
 
 
 ASSISTANT_THOUGHT_BUDGET_UPDATE = assistant_thought_budget_update(ASSISTANT_THOUGHT_BUDGET_TOKENS)
+ASSISTANT_THOUGHT_REPETITION_UPDATE = """<wangp_runtime_update>
+The preceding thought kept repeating the same text and was stopped. Do not write it again: answer, call a tool, or start a fresh thought only if needed.
+</wangp_runtime_update>"""
 
 
 def assistant_action_budget_tokens(context_window_tokens: int) -> int:
@@ -279,6 +283,7 @@ def _normalize_tool_call_dict(parsed: dict[str, Any]) -> dict[str, Any] | None:
     return {"name": name, "arguments": arguments}
 
 
+RUNAWAY_PHASE_WORDS = {"thought": "reasoning", "statement": "answer", "tool": "tool call"}
 RUNAWAY_MIN_REPEATS, RUNAWAY_MIN_CHARS, RUNAWAY_MAX_PERIOD = 40, 3000, 400  # a tool call ending in this much of one fragment has stopped progressing
 
 
@@ -1635,9 +1640,20 @@ class Qwen35AssistantRuntime:
                     stop_reason = "thought_start"
             if stop_reason is None and any(int(token_id) in stop_token_ids for token_id in sampled_tokens):
                 stop_reason = "tool_call" if action.phase == "tool" else "stop_token"
-            if stop_reason is None and boundary_candidate and action.phase == "tool" and action.generated_tokens - runaway_checked >= 128:
+            if stop_reason is None and action.generated_tokens - runaway_checked >= 128:  # every phase: an answer or a thought can loop too
                 runaway_checked = action.generated_tokens
-                stop_reason = "tool_repetition" if repeated_tail(raw_text) else None
+                if not (boundary_candidate or stream_due):
+                    raw_text = self.decode_completion(seq)
+                if repeated := repeated_tail(raw_text):  # said in the console, for the user's report: a model or a state that gives such text is a fault to find
+                    model_file = os.path.basename(str(getattr(self.model, "_prompt_enhancer_vllm_model_path", "") or "")) or type(self.model).__name__
+                    tqdm.write(f"[Deepy] The {RUNAWAY_PHASE_WORDS[action.phase]} kept repeating {ascii(repeated[0][-60:])} ({repeated[1]} times, {action.generated_tokens} tokens) and was stopped. Model: {model_file}. Please report this line with your WanGP version.")
+                if repeated and action.phase == "tool":
+                    stop_reason = "tool_repetition"
+                elif repeated and action.phase == "thought":
+                    self._append_action_suffix(f"\n{ASSISTANT_THOUGHT_REPETITION_UPDATE}\n</think>")
+                    return finish("thought_repetition")
+                elif repeated:  # the answer is shown and kept with one copy of what it repeated; the context is rendered again from it
+                    return finish("statement_repetition", last_token_id, raw_text[:len(raw_text) - (repeated[1] - 1) * len(repeated[0])])
             parse_seconds = time.perf_counter() - parse_started if decode_telemetry is not None else 0.0
             self._update_decode_telemetry(decode_telemetry, seq, emitted_tokens, runner_seconds, scheduler_seconds, postprocess_seconds, decode_seconds, parse_seconds, stream_seconds, stream_emitter is not None, stream_callback_called)
             if stop_reason is not None:

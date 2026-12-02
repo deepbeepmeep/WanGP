@@ -97,15 +97,15 @@ def make_room(size, device):
     return allocator.room(device) > room
 
 
-def make_room_parked(size, device, below=None):
-    """From any thread: room for size bytes that another program is about to take (a hardware video encoder's session), freed from the
-    parked models only (the models running keep theirs); below: only from the objects of a lower residency class (a shared-memory GPU's
-    models filling the VRAM, offload._fill_vram). Returns whether any VRAM was freed. Nothing without the VMM allocator."""
+def make_room_parked(size, device):
+    """From any thread: room for size bytes that another program is about to take (a hardware video encoder's session) or that a model
+    running fills (a shared-memory GPU's VRAM first, offload._fill_vram), freed from the parked models only (the models running keep theirs),
+    the lowest residency class and least recently used first. Returns whether any VRAM was freed. Nothing without the VMM allocator."""
     if allocator.active != "vmm":
         return False
     room = allocator.room(device)
     need = size + HEADROOM - room
-    candidates = [manager for manager in parked() if below is None or getattr(manager, "residency_class", 0) < below]
+    candidates = parked()
     if need <= 0 or not candidates:
         return False
     freed = 0

@@ -43,7 +43,7 @@ def _blocks(seq, layout, block):
 @triton.jit
 def _rows(X, W, WROW, ROPE, MEAN, base, seq, ok, c, batch, head, RB, RS, RH, MB, MH, WH, EPS, RP: tl.constexpr, RC: tl.constexpr, D: tl.constexpr,
           PAIRS: tl.constexpr, NORM: tl.constexpr, ROTATE: tl.constexpr, HAS_MEAN: tl.constexpr, SUB: tl.constexpr, LANES: tl.constexpr,
-          INTERLEAVED: tl.constexpr, SEGMENTED: tl.constexpr, ROPE_FIRST: tl.constexpr, FIXED_LANES: tl.constexpr = False):
+          INTERLEAVED: tl.constexpr, SEGMENTED: tl.constexpr, ROPE_FIRST: tl.constexpr, FIXED_LANES: tl.constexpr = False, ROUND_COSINE: tl.constexpr = False):
     """The rows at base (one head; c spans D rounded up to a power of two, the channels beyond D are zeros): weighted RMSNorm in FP32
     rounded to the activation dtype (NORM; the weight row of each token from WROW with SEGMENTED, else that of the head at stride WH,
     0 for one row), the rotation of the first 2 * PAIRS channels in FP32 (ROTATE, cos / sin pairs of ROPE), minus the head's MEAN row
@@ -95,7 +95,11 @@ def _rows(X, W, WROW, ROPE, MEAN, base, seq, ok, c, batch, head, RB, RS, RH, MB,
         cos = tl.load(ROPE + angle, mask, 1.0).to(tl.float32)
         sin = tl.load(ROPE + angle + RC, mask, 0.0).to(tl.float32)
         first = leading[None, :]
-        out = tl.fma(tl.where(first, cos, sin), tl.where(first, y, other), tl.where(first, -sin, cos) * tl.where(first, other, y))
+        if ROUND_COSINE:
+            base_cos = (cos * y).to(X.dtype.element_ty).to(tl.float32)
+            out = tl.fma(tl.where(first, -sin, sin), other, base_cos).to(X.dtype.element_ty).to(tl.float32)
+        else:
+            out = tl.fma(tl.where(first, cos, sin), tl.where(first, y, other), tl.where(first, -sin, cos) * tl.where(first, other, y))
         y = tl.where(rotated[None, :], out, y)
     if NORM and ROPE_FIRST:
         inv = libdevice.rsqrt(tl.sum(y * y, 1) / D + EPS)[:, None]
@@ -110,7 +114,7 @@ def _norm_rope_quant(X, W, WROW, ROPE, OUT, SCALE, MEAN, SUMS, SEQ, XB, XS, XH, 
                      SCALE_EPS, RP: tl.constexpr, RC: tl.constexpr, D: tl.constexpr, PAIRS: tl.constexpr, NORM: tl.constexpr, ROTATE: tl.constexpr,
                      SUM_ONLY: tl.constexpr, HAS_MEAN: tl.constexpr, LAYOUT: tl.constexpr, BLOCK: tl.constexpr, GROUPS: tl.constexpr,
                      SUB: tl.constexpr, LANES: tl.constexpr, INTERLEAVED: tl.constexpr, SEGMENTED: tl.constexpr, ROPE_FIRST: tl.constexpr,
-                     DP: tl.constexpr, OW: tl.constexpr, RECYCLE: tl.constexpr = False):
+                     DP: tl.constexpr, OW: tl.constexpr, RECYCLE: tl.constexpr = False, ROUND_COSINE: tl.constexpr = False):
     """One block of BLOCK rows (tokens) of one head of one batch item of X (batch, tokens, heads, D), by steps of SUB rows (_rows): the
     sum of the rows into SUMS (SUM_ONLY), or the rows times SM_SCALE as INT8 into OUT with the GROUPS scales of the LAYOUT into SCALE.
     DP: D rounded up to a power of two; OW: the channels written per row of OUT, D or DP (an attention that pads the heads to DP
@@ -127,7 +131,7 @@ def _norm_rope_quant(X, W, WROW, ROPE, OUT, SCALE, MEAN, SUMS, SEQ, XB, XS, XH, 
             seq = blk * BLOCK + start + r
             ok = seq < SEQ
             total += tl.sum(_rows(X, W, WROW, ROPE, MEAN, batch * XB + seq * XS + head * XH, seq, ok, c, batch, head, RB, RS, RH, MB, MH, WH, EPS,
-                                  RP, RC, D, PAIRS, NORM, ROTATE, HAS_MEAN, SUB, LANES, INTERLEAVED, SEGMENTED, ROPE_FIRST), 0)
+                                  RP, RC, D, PAIRS, NORM, ROTATE, HAS_MEAN, SUB, LANES, INTERLEAVED, SEGMENTED, ROPE_FIRST, ROUND_COSINE=ROUND_COSINE), 0)
         tl.store(SUMS + batch * PB + head * PH + blk * PK + c, total, c < D)
         return
     amax = tl.zeros([GROUPS], tl.float32)
@@ -135,7 +139,7 @@ def _norm_rope_quant(X, W, WROW, ROPE, OUT, SCALE, MEAN, SUMS, SEQ, XB, XS, XH, 
         seq = blk * BLOCK + start + r
         ok = seq < SEQ
         v = _rows(X, W, WROW, ROPE, MEAN, batch * XB + seq * XS + head * XH, seq, ok, c, batch, head, RB, RS, RH, MB, MH, WH, EPS,
-                  RP, RC, D, PAIRS, NORM, ROTATE, HAS_MEAN, SUB, LANES, INTERLEAVED, SEGMENTED, ROPE_FIRST) * SM_SCALE
+                  RP, RC, D, PAIRS, NORM, ROTATE, HAS_MEAN, SUB, LANES, INTERLEAVED, SEGMENTED, ROPE_FIRST, ROUND_COSINE=ROUND_COSINE) * SM_SCALE
         m = tl.max(tl.abs(v), 1)
         if LAYOUT == 1:  # row j of every step belongs to group j % 8
             amax = tl.maximum(amax, tl.max(tl.reshape(m, (SUB // 8, GROUPS)), 0))
@@ -151,7 +155,7 @@ def _norm_rope_quant(X, W, WROW, ROPE, OUT, SCALE, MEAN, SUMS, SEQ, XB, XS, XH, 
         seq = blk * BLOCK + start + r
         ok = seq < SEQ
         v = _rows(X, W, WROW, ROPE, MEAN, batch * XB + seq * XS + head * XH, seq, ok, c, batch, head, RB, RS, RH, MB, MH, WH, EPS,
-                  RP, RC, D, PAIRS, NORM, ROTATE, HAS_MEAN, SUB, LANES, INTERLEAVED, SEGMENTED, ROPE_FIRST) * SM_SCALE
+                  RP, RC, D, PAIRS, NORM, ROTATE, HAS_MEAN, SUB, LANES, INTERLEAVED, SEGMENTED, ROPE_FIRST, ROUND_COSINE=ROUND_COSINE) * SM_SCALE
         if LAYOUT == 1:
             q = v / tl.reshape(tl.broadcast_to(scale[None, :], (SUB // 8, GROUPS)), (SUB,))[:, None]
         elif LAYOUT == 2:
@@ -170,7 +174,7 @@ SUB_ROWS, LANE_SUMS = 8, True  # rows per step (the live tile of the in-place Ro
 
 
 def _launch(x, weight, rope, out, scale, mean, sums, eps, sm_scale, scale_eps, pairs, norm, rotate, sum_only, layout, block, warps, scratch=None,
-            stages=2, sub=None, lanes=None, interleaved=False, weight_rows=None, rope_first=False, recycle=False):
+            stages=2, sub=None, lanes=None, interleaved=False, weight_rows=None, rope_first=False, recycle=False, round_cosine=False):
     xx = x if scratch is None else scratch
     batch, seq, heads, dim = xx.shape
     blocks = _blocks(seq, layout, block) if not sum_only else triton.cdiv(seq, block)
@@ -185,7 +189,7 @@ def _launch(x, weight, rope, out, scale, mean, sums, eps, sm_scale, scale_eps, p
         seq, *xx.stride()[:3], *rope_args[1:4], *out_args[1:], *scale_args[1:], *mean_args[1:], *sums_args[1:],
         weight.stride(0) if _per_head(weight, weight_rows) else 0, eps, sm_scale, scale_eps, rope_args[4], rope_args[5], dim, pairs, norm, rotate,
         sum_only, mean is not None, layout, block, SCALES_PER_BLOCK[layout], SUB_ROWS if sub is None else sub, LANE_SUMS if lanes is None else lanes,
-        interleaved, weight_rows is not None, rope_first, triton.next_power_of_2(dim), dim if out is None else out.shape[-1], recycle,
+        interleaved, weight_rows is not None, rope_first, triton.next_power_of_2(dim), dim if out is None else out.shape[-1], recycle, round_cosine,
         num_warps=warps, num_stages=stages, enable_fp_fusion=False)
 
 
@@ -194,9 +198,9 @@ def _per_head(weight, weight_rows):
     return weight is not None and weight.dim() == 2 and weight_rows is None
 
 
-def _variant(weight, weight_rows, rope_first):
+def _variant(weight, weight_rows, rope_first, round_cosine):
     """Tuning identity suffix of the kernel variants added after the first cache entries (empty for those)."""
-    return ("F" if rope_first else "") + ("H" if _per_head(weight, weight_rows) else "")
+    return ("F" if rope_first else "") + ("H" if _per_head(weight, weight_rows) else "") + ("RC" if round_cosine else "")
 
 
 def _pairs(rope):
@@ -218,7 +222,7 @@ def _config(x, name, identity, block, norm, rotate, sum_only, layout, launch):
                          x.device, _LAUNCH_CONFIGS, prepare_scratch, batch * seq * heads >= _TUNE_ROWS)
 
 
-def norm_rope_mean(x, weight, rope, eps, block=64, *, interleaved=False, weight_rows=None, rope_first=False):
+def norm_rope_mean(x, weight, rope, eps, block=64, *, interleaved=False, weight_rows=None, rope_first=False, round_cosine=False):
     """Mean over the tokens of the normalized, rotated rows of x (batch, tokens, heads, D) per batch item and head, (batch, heads, D) FP32,
     from FP32 partial sums per block of rows; x is not modified. weight (D,) or one row per head (heads, D); None skips the norm, rope
     None the rotation (a table per head allowed: (1 | batch, tokens, heads, pairs, 2)); interleaved: pairs (2p, 2p + 1) instead of
@@ -231,15 +235,15 @@ def norm_rope_mean(x, weight, rope, eps, block=64, *, interleaved=False, weight_
     def launch(xx, config):
         _launch(x, weight, rope, None, None, None, sums if xx is x else sums[:1, :, :triton.cdiv(xx.shape[1], block)], eps, 1.0, 0.0, pairs,
                 weight is not None, rope is not None, True, 0, block, config[0], scratch=None if xx is x else xx, stages=config[1], interleaved=interleaved,
-                weight_rows=weight_rows, rope_first=rope_first)
+                weight_rows=weight_rows, rope_first=rope_first, round_cosine=round_cosine)
 
-    launch(x, _config(x, "norm_rope_sums", f"p{pairs}I{int(interleaved)}G{int(weight_rows is not None)}{_variant(weight, weight_rows, rope_first)}", block,
+    launch(x, _config(x, "norm_rope_sums", f"p{pairs}I{int(interleaved)}G{int(weight_rows is not None)}{_variant(weight, weight_rows, rope_first, round_cosine)}", block,
                       weight is not None, rope is not None, True, 0, launch))
     return sums.sum(dim=2).div_(seq)
 
 
 def norm_rope_quantize(x, weight, rope, eps, layout, block, *, mean=None, sm_scale=1.0, scale_eps=1e-7, interleaved=False, weight_rows=None,
-                       rope_first=False, width=None, recycle=False):
+                       rope_first=False, width=None, recycle=False, round_cosine=False):
     """INT8 rows and FP32 scales (batch, heads, blocks * scales per block) of the normalized (weight, eps), rotated (rope, interleaved,
     rope_first as norm_rope_mean) rows of x, minus mean (batch, heads, D) when given and times sm_scale, in the given scale layout and
     block of rows; x is not modified, except with recycle: the INT8 rows are written into the first bytes of x's own rows (an x the caller
@@ -253,14 +257,14 @@ def norm_rope_quantize(x, weight, rope, eps, layout, block, *, mean=None, sm_sca
     def launch(xx, config):
         if xx is x:
             _launch(x, weight, rope, out, scale, mean, None, eps, sm_scale, scale_eps, pairs, weight is not None, rope is not None, False, layout, block,
-                    config[0], stages=config[1], interleaved=interleaved, weight_rows=weight_rows, rope_first=rope_first, recycle=recycle)
+                    config[0], stages=config[1], interleaved=interleaved, weight_rows=weight_rows, rope_first=rope_first, recycle=recycle, round_cosine=round_cosine)
         else:  # tuning on a scratch copy of rows: a recycled launch writes into the scratch's own rows, never into x
             rows = xx.shape[1]
             _launch(x, weight, rope, xx.view(torch.int8)[..., :dim] if recycle else out[:1, :rows], scale[:1, :, :_blocks(rows, layout, block) * SCALES_PER_BLOCK[layout]],
                     mean, None, eps, sm_scale, scale_eps, pairs, weight is not None, rope is not None, False, layout, block, config[0], scratch=xx, stages=config[1],
-                    interleaved=interleaved, weight_rows=weight_rows, rope_first=rope_first, recycle=recycle)
+                    interleaved=interleaved, weight_rows=weight_rows, rope_first=rope_first, recycle=recycle, round_cosine=round_cosine)
 
-    launch(x, _config(x, "norm_rope_quant", f"p{pairs}M{int(mean is not None)}I{int(interleaved)}G{int(weight_rows is not None)}{_variant(weight, weight_rows, rope_first)}"
+    launch(x, _config(x, "norm_rope_quant", f"p{pairs}M{int(mean is not None)}I{int(interleaved)}G{int(weight_rows is not None)}{_variant(weight, weight_rows, rope_first, round_cosine)}"
                       f"{'' if width in (None, dim) else f'W{width}'}{'Y' if recycle else ''}", block, weight is not None, rope is not None, False, layout, launch))
     if recycle:
         torch.autograd.graph.increment_version(x)
@@ -270,14 +274,14 @@ def norm_rope_quantize(x, weight, rope, eps, layout, block, *, mean=None, sm_sca
 @triton.jit(do_not_specialize=["N", "H"])
 def _warp_query(X, W, WROW, ROPE, OUT, SCALES, N, H, D: tl.constexpr, XZ, XT, XH, RZ, RT, RH, RP: tl.constexpr,
                 RC: tl.constexpr, WH, EPS, PAIRS: tl.constexpr, INTERLEAVED: tl.constexpr, ROPE_FIRST: tl.constexpr,
-                RECYCLE: tl.constexpr):
+                RECYCLE: tl.constexpr, ROUND_COSINE: tl.constexpr):
     batch, head = tl.program_id(2).to(tl.int64), tl.program_id(1).to(tl.int64)
     tile = tl.program_id(0)
     row = tile.to(tl.int64) * 32 + tl.arange(0, 32)
     d = tl.arange(0, D)
     x = _rows(X, W, WROW, ROPE, X, batch * XZ + row * XT + head * XH, row, row < N, d, batch, head,
               RZ, RT, RH, 0, 0, WH, EPS, RP, RC, D, PAIRS, W is not None, ROPE is not None, False, 32,
-              True, INTERLEAVED, WROW is not None, ROPE_FIRST, True).to(X.dtype.element_ty).to(tl.float32)
+              True, INTERLEAVED, WROW is not None, ROPE_FIRST, True, ROUND_COSINE).to(X.dtype.element_ty).to(tl.float32)
     # The CUDA per-warp quantizer rounds the 16-bit input to nearest even and gives even its padded groups a scale.
     peak = tl.maximum(tl.max(tl.max(tl.abs(x), 1), 0), 1.e-7)
     tl.store(SCALES + (batch * H + head) * tl.num_programs(0) + tile, peak / 127.)
@@ -299,7 +303,7 @@ def _warp_query(X, W, WROW, ROPE, OUT, SCALES, N, H, D: tl.constexpr, XZ, XT, XH
              libdevice.rint(x * quant_scale).to(tl.int8), row[:, None] < N)
 
 
-def warp_query(x, norm, rope, *, interleaved=False, rope_first=False, recycle=False):
+def warp_query(x, norm, rope, *, interleaved=False, rope_first=False, recycle=False, round_cosine=False):
     """SM120 Sage2++ per-warp INT8 Q from the projected rows, preserving the rounding after norm and rotation."""
     batch, tokens, heads, dim = x.shape
     weight, eps, weight_rows = norm
@@ -311,7 +315,7 @@ def warp_query(x, norm, rope, *, interleaved=False, rope_first=False, recycle=Fa
         rope.stride(3), rope.stride(4))
     _warp_query[(groups, heads, batch)](x, weight, weight_rows, rope, out, scales, tokens, heads, dim,
         *x.stride()[:3], *strides, weight.stride(0) if _per_head(weight, weight_rows) else 0, eps, _pairs(rope),
-        interleaved, rope_first, recycle, num_warps=4, enable_fp_fusion=False)
+        interleaved, rope_first, recycle, round_cosine, num_warps=4, enable_fp_fusion=False)
     if recycle:
         torch.autograd.graph.increment_version(x)
     return out, scales

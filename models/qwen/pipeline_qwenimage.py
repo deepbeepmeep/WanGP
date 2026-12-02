@@ -1015,10 +1015,13 @@ class QwenImagePipeline(): #DiffusionPipeline
                     preview_latents = latents[:, :seq_len, :]
                 preview = self._unpack_latents(preview_latents, height, width, self.vae_scale_factor)
                 preview = preview.transpose(0,2).squeeze(0)
-                callback(i, preview, False)         
+                callback(i, preview, False)
 
 
         self._current_timestep = None
+        # the text masks take input buffers of the transformer's CUDA graphs (denoise holds them too): released before the VAE decodes, so that the
+        # graphs are kept for the next generations
+        prompt_embeds_mask = negative_prompt_embeds_mask = None
         if output_type == "latent":
             output_image = latents
         else:

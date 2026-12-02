@@ -29,7 +29,6 @@ from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.normalization import AdaLayerNormContinuous, RMSNorm
 from shared import attention_kit
 from shared.kernels import ops
-import functools
 
 def get_timestep_embedding(
     timesteps: torch.Tensor,
@@ -185,13 +184,19 @@ class QwenEmbedRope(nn.Module):
         return torch.stack([torch.cos(freqs), torch.sin(freqs)], dim=-1)
 
     def forward(self, video_fhw, txt_seq_lens, device):
+        # the tables on the device for this call only: kept there (plain attributes, not weights), they stayed in VRAM once the model unloaded
+        tables = self.pos_freqs, self.neg_freqs
+        self.pos_freqs, self.neg_freqs = self.pos_freqs.to(device), self.neg_freqs.to(device)
+        try:
+            return self._forward(video_fhw, txt_seq_lens, device)
+        finally:
+            self.pos_freqs, self.neg_freqs = tables
+
+    def _forward(self, video_fhw, txt_seq_lens, device):
         """
         Args: video_fhw: [frame, height, width] a list of 3 integers representing the shape of the video Args:
         txt_length: [bs] a list of 1 integers representing the length of the text
         """
-        if self.pos_freqs.device != device:
-            self.pos_freqs = self.pos_freqs.to(device)
-            self.neg_freqs = self.neg_freqs.to(device)
 
         if isinstance(video_fhw, list):
             video_fhw = video_fhw[0]
@@ -287,13 +292,19 @@ class QwenEmbedLayer3DRope(nn.Module):
         return torch.stack([torch.cos(freqs), torch.sin(freqs)], dim=-1)
 
     def forward(self, video_fhw, txt_seq_lens, device):
+        # the tables on the device for this call only: kept there (plain attributes, not weights), they stayed in VRAM once the model unloaded
+        tables = self.pos_freqs, self.neg_freqs
+        self.pos_freqs, self.neg_freqs = self.pos_freqs.to(device), self.neg_freqs.to(device)
+        try:
+            return self._forward(video_fhw, txt_seq_lens, device)
+        finally:
+            self.pos_freqs, self.neg_freqs = tables
+
+    def _forward(self, video_fhw, txt_seq_lens, device):
         """
         Args: video_fhw: [frame, height, width] a list of 3 integers representing the shape of the video Args:
         txt_length: [bs] a list of 1 integers representing the length of the text
         """
-        if self.pos_freqs.device != device:
-            self.pos_freqs = self.pos_freqs.to(device)
-            self.neg_freqs = self.neg_freqs.to(device)
 
         if isinstance(video_fhw, list):
             video_fhw = video_fhw[0]
@@ -325,7 +336,6 @@ class QwenEmbedLayer3DRope(nn.Module):
 
         return vid_freqs, txt_freqs
 
-    @functools.lru_cache(maxsize=None)
     def _compute_video_freqs(self, frame, height, width, idx=0):
         seq_lens = frame * height * width
         freqs_pos = self.pos_freqs.split([x // 2 for x in self.axes_dim], dim=1)
@@ -347,7 +357,6 @@ class QwenEmbedLayer3DRope(nn.Module):
         freqs = freqs.reshape(seq_lens, -1, 2)
         return freqs.clone().contiguous()
 
-    @functools.lru_cache(maxsize=None)
     def _compute_condition_freqs(self, frame, height, width):
         seq_lens = frame * height * width
         freqs_pos = self.pos_freqs.split([x // 2 for x in self.axes_dim], dim=1)

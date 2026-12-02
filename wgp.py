@@ -1,12 +1,15 @@
 ############# WanGP Copyright DeepBeepMeep 2025-2026 #############
 import os, sys
+p = os.path.dirname(os.path.abspath(__file__))
+if p not in sys.path:
+    sys.path.insert(0, p)  # before any local import: an embedded Python with a ._pth file does not add the script's folder
 from installation.restart import request_restart, supervise
 _restart_launch = supervise() if __name__ == "__main__" else False
 # A pipe or a file defaults to the ANSI code page with strict errors: any other character in a print would raise
 for _stream in (sys.stdout, sys.stderr): _stream.reconfigure(encoding="utf-8", errors="replace")
 from tqdm import tqdm
 
-WanGP_version = "20.30"
+WanGP_version = "20.40"
 _welcome_message = f" WanGP v{WanGP_version} - Copyright (c) 2024-2026 DeepBeepMeep "
 tqdm.write(f"\033[1m\033[93m{_welcome_message:*^100}\033[0m")
 
@@ -22,9 +25,6 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", str(min(8, os.cpu_count() or 8)))
 for _name, _value in (("TOKENIZERS_PARALLELISM", "false"), ("KMP_DUPLICATE_LIB_OK", "TRUE"), ("KMP_INIT_AT_FORK", "FALSE")): os.environ.setdefault(_name, _value)
 if "--offline" in sys.argv:  # before any Hugging Face library reads it at import: no download, a missing file is an error (shared/utils/download.py)
     os.environ["HF_HUB_OFFLINE"] = "1"
-p = os.path.dirname(os.path.abspath(__file__))
-if p not in sys.path:
-    sys.path.insert(0, p)
 from shared import startup_imports; startup_imports.install()  # before any library: parts of them WanGP does not use at startup load on first use
 import logging; logging.basicConfig()  # libraries log warnings and above to the console: one configuring INFO logging of its own (mcp's server) then leaves it as it is
 from shared.native_runtime import preload_preferred_libstdcxx, preload_sm121_cublas
@@ -68,7 +68,7 @@ warnings.filterwarnings('ignore', message='Failed to find.*', module='triton')
 warnings.filterwarnings("ignore", message=r"Failed to launch Triton kernels, likely due to missing CUDA toolkit; falling back to a slower .* implementation\.\.\.", category=UserWarning, module=r"whisper\.timing")
 from mmgp import offload, safetensors2, profile_type , quant_router, cuda_graphs, transfer, memory_pressure
 from optimum.quanto import QModuleMixin
-from mmgp import runtime as mmgp_runtime
+from mmgp import runtime as mmgp_runtime, read_ahead as mmgp_read_ahead
 try:
     import triton
 except ImportError:
@@ -196,6 +196,9 @@ from postprocessing import spatial_upsamplers as upsampler_api
 from postprocessing import validation as processor_validation
 from postprocessing import chunking
 from postprocessing import parameter_ui
+from postprocessing.preview import SvgPreview, postprocess_preview
+from shared.utils.svg_files import image_input, is_svg, open_image
+from shared.utils.side_files import MAIN_MEDIA
 from shared.utils import mesh_postprocessing
 from postprocessing.lanczos import resize_lanczos_spatial
 from shared.cli_args import parse_wgp_args
@@ -398,6 +401,8 @@ QUEUE_THUMBNAIL_SIZE = 256  # longest side of the queue and running-task thumbna
 def pil_to_base64_uri(pil_image, format="png", quality=75, max_size=None):
     if pil_image is None:
         return None
+    if isinstance(pil_image, SvgPreview):  # a post-processor's SVG preview: the browser draws it
+        return pil_image.data_uri()
 
     if isinstance(pil_image, str):
         virtual_image = get_virtual_image(pil_image)
@@ -408,7 +413,7 @@ def pil_to_base64_uri(pil_image, format="png", quality=75, max_size=None):
             from shared.utils.utils import get_video_frame
             pil_image = get_video_frame(pil_image, 0)
         elif has_image_file_extension(pil_image):
-            pil_image = Image.open(pil_image)
+            pil_image = open_image(pil_image)
         else:
             # Audio or unknown file type - can't convert to image
             return None
@@ -438,11 +443,16 @@ def pil_to_base64_uri(pil_image, format="png", quality=75, max_size=None):
         return None
 
 
+def write_media_file(path, content):
+    with open(path, "wb") as writer:
+        writer.write(content)
+    return path
+
 def _open_image_input(image):
     if not isinstance(image, str):
         return image
     virtual_image = get_virtual_image(image)
-    return virtual_image if virtual_image is not None else Image.open(strip_virtual_media_suffix(image))
+    return virtual_image if virtual_image is not None else open_image(strip_virtual_media_suffix(image))
 
 def is_number(n):
     try:
@@ -2157,7 +2167,7 @@ def _load_task_attachments(params, media_base_path, cache_dir=None, log_prefix="
                 print(f"{log_prefix} Using path: {final_path}")
             elif has_image_file_extension(final_path):
                 try:
-                    with Image.open(final_path) as loaded_image:
+                    with open_image(final_path) as loaded_image:
                         loaded_items.append(loaded_image.copy())
                     print(f"{log_prefix} Loaded image: {final_path}")
                 except Exception as e:
@@ -2982,6 +2992,7 @@ if not Path(config_load_filename).is_file():
         "enable_4k_resolutions": 0,
         "max_reserved_loras": -1,
         "keep_loras_loaded": "auto",
+        "direct_checkpoint_reads": "off",
         "keep_models_loaded": False,
         "video_preload_mode": "default",
         "image_preload_mode": "default",
@@ -3818,6 +3829,7 @@ int8_kernels = server_config.get("int8_kernels", "auto")
 apply_int8_kernel_setting(int8_kernels)
 fp8_kernels = server_config.get("fp8_kernels", "auto")
 apply_fp8_kernel_setting(fp8_kernels)
+mmgp_read_ahead.set_direct_mode("auto" if mmgp_runtime.shared_memory() else server_config.get("direct_checkpoint_reads", "off"))  # a shared-memory PC always reads directly
 attention_kit.configure(server_config.get(attention_kit.CHUNKER_CONFIG_KEY, attention_kit.CHUNKER_DEFAULT))
 # the global states that change what the blocks of a CUDA graph compute are part of the keys of their graphs
 cuda_graphs.register_key(lambda: (offload.shared_state.get("_attention"), attention_kit.chunker, kernel_policy.precision, int8_backend.revision, fp8_backend.revision))
@@ -5494,6 +5506,7 @@ def format_media_info(file_name, configs):
             img = _open_image_input(file_name)
             width, height = img.size
             is_image = True
+            image_type = " (SVG)" if is_svg(file_name) else ""
             frames_count = fps = 1
         else:
             fps, width, height, frames_count = get_video_info(file_name)
@@ -5574,7 +5587,7 @@ def format_media_info(file_name, configs):
                 labels += ["Prompt"]
             video_creation_date = "Deleted" if is_deleted else resolve_media_creation_date(file_name, configs)
             if is_image:
-                values += [f"{width}x{height}"]
+                values += [f"{width}x{height}{image_type}"]
                 labels += ["Resolution"]
             elif is_video:
                 values += [f"{width}x{height}", f"{frames_count} frames (duration={frames_count/fps:.1f}s, fps={round(fps)})"]
@@ -5595,7 +5608,7 @@ def format_media_info(file_name, configs):
             if is_audio:
                 pass
             elif is_image:
-                values += [f"{width}x{height}"]
+                values += [f"{width}x{height}{image_type}"]
                 labels += ["Resolution"]
             elif is_video:
                 values += [f"{width}x{height}",  f"{frames_count} frames (duration={frames_count/fps:.1f}s, fps={round(fps)})"]
@@ -6535,10 +6548,16 @@ def perform_temporal_upsampling(sample, previous_last_frame, temporal_upsampling
     return temporal_upsampler_api.temporal_upsample(temporal_upsampling, sample, previous_last_frame, fps, main_offloadobj=offloadobj, loaded_model_context=get_loaded_model_context(), processing_device=processing_device, to_uint8_callback=convert_video_tensor_to_uint8_chunked, process_files=process_files_def, init_pipe=partial(init_pipe, extension=temporal_upsampler_api), profile=0, abort_callback=abort_callback, progress_callback=progress_callback)
 
 
-def perform_spatial_upsampling(sample, spatial_upsampling, seed=0, flashvsr_continue_cache=None, return_flashvsr_continue_cache=False, vae_tile_size=None, still_image=False, abort_callback=None, progress_callback=None, fps=24.0, frame_offset=0, prompt="", negative_prompt="", audio_waveform=None, audio_sample_rate=0, source_audio_path=None, reference_images=None, image_refs_relative_size=100.0, parameter_values=None, audio_frame_offset=0):
+def perform_spatial_upsampling(sample, spatial_upsampling, seed=0, flashvsr_continue_cache=None, return_flashvsr_continue_cache=False, vae_tile_size=None, still_image=False, abort_callback=None, progress_callback=None, fps=24.0, frame_offset=0, prompt="", negative_prompt="", audio_waveform=None, audio_sample_rate=0, source_audio_path=None, reference_images=None, image_refs_relative_size=100.0, parameter_values=None, audio_frame_offset=0, side_files=None, preview=None):
+    """side_files: a dict the processor fills with the companions of its output (suffix -> bytes), for processors declaring "side_files";
+    preview: (send, is_open) of the generation's Preview panel, for processors declaring "preview_interval" (postprocessing.preview)."""
     wait_for_model_unload()
     edit_upsampler = upsampler_api.find_postprocessing_upsampler(spatial_upsampling)
     if edit_upsampler is not None:
+        handler_def = edit_upsampler.query_upsampler_def()
+        extra = {} if side_files is None or not handler_def.get("side_files", False) else {"side_files": side_files}
+        if preview is not None and (preview_callback := postprocess_preview(handler_def, *preview)) is not None:
+            extra["preview_callback"] = preview_callback
         profile_type = upsampler_api.profile_type_for_handler(edit_upsampler)
         if profile_type == upsampler_api.UPSAMPLER_PROFILE_IMAGE:
             profile = get_default_profile("image")
@@ -6546,7 +6565,7 @@ def perform_spatial_upsampling(sample, spatial_upsampling, seed=0, flashvsr_cont
             profile = get_default_profile("audio")
         else:
             profile = loaded_profile if loaded_profile >= 0 else get_default_profile("video")
-        sample, upsampler_cache = upsampler_api.upscale_postprocessing(edit_upsampler, sample, spatial_upsampling, main_offloadobj=offloadobj, loaded_model_context=get_loaded_model_context(), seed=seed, continue_cache=flashvsr_continue_cache, return_continue_cache=return_flashvsr_continue_cache, vae_tile_size=vae_tile_size, process_files=process_files_def, vae_config=vae_config, init_pipe=partial(init_pipe, output_type=profile_type, extension=upsampler_api), profile=profile, still_image=still_image, fps=fps, frame_offset=frame_offset, prompt=prompt, negative_prompt=negative_prompt, audio_waveform=audio_waveform, audio_sample_rate=audio_sample_rate, source_audio_path=source_audio_path, audio_frame_offset=audio_frame_offset, reference_images=reference_images, image_refs_relative_size=image_refs_relative_size, abort_callback=abort_callback, progress_callback=progress_callback, parameter_values=parameter_values)
+        sample, upsampler_cache = upsampler_api.upscale_postprocessing(edit_upsampler, sample, spatial_upsampling, main_offloadobj=offloadobj, loaded_model_context=get_loaded_model_context(), seed=seed, continue_cache=flashvsr_continue_cache, return_continue_cache=return_flashvsr_continue_cache, vae_tile_size=vae_tile_size, process_files=process_files_def, vae_config=vae_config, init_pipe=partial(init_pipe, output_type=profile_type, extension=upsampler_api), profile=profile, still_image=still_image, fps=fps, frame_offset=frame_offset, prompt=prompt, negative_prompt=negative_prompt, audio_waveform=audio_waveform, audio_sample_rate=audio_sample_rate, source_audio_path=source_audio_path, audio_frame_offset=audio_frame_offset, reference_images=reference_images, image_refs_relative_size=image_refs_relative_size, abort_callback=abort_callback, progress_callback=progress_callback, parameter_values=parameter_values, **extra)
         return (sample, upsampler_cache) if return_flashvsr_continue_cache else sample
     raise ValueError(f"No spatial upsampler registered for '{spatial_upsampling}'")
 
@@ -6585,15 +6604,23 @@ def perform_mesh_postprocessing(data, spatial_upsampling, temporal_upsampling, *
                                            process_files=process_files_def)
 
 
-def perform_image_spatial_upsampling(sample, spatial_upsampling, seed=0, vae_tile_size=None, abort_callback=None, progress_callback=None, fps=24.0, prompt="", negative_prompt="", parameter_values=None):
+def perform_image_spatial_upsampling(sample, spatial_upsampling, seed=0, vae_tile_size=None, abort_callback=None, progress_callback=None, fps=24.0, prompt="", negative_prompt="", parameter_values=None, side_files=None, preview=None):
     edit_upsampler = upsampler_api.find_postprocessing_upsampler(spatial_upsampling)
     if edit_upsampler is None or sample.shape[1] <= 1 or getattr(edit_upsampler, "batch_image_inputs", False):
-        return perform_spatial_upsampling(sample, spatial_upsampling, seed=seed, vae_tile_size=vae_tile_size, still_image=True, fps=fps, prompt=prompt, negative_prompt=negative_prompt, parameter_values=parameter_values, abort_callback=abort_callback, progress_callback=progress_callback)
+        sample = perform_spatial_upsampling(sample, spatial_upsampling, seed=seed, vae_tile_size=vae_tile_size, still_image=True, fps=fps, prompt=prompt, negative_prompt=negative_prompt, parameter_values=parameter_values, abort_callback=abort_callback, progress_callback=progress_callback, side_files=side_files, preview=preview)
+        if side_files is not None and isinstance(side_files.get(MAIN_MEDIA), tuple):
+            side_files[MAIN_MEDIA] = {0: side_files[MAIN_MEDIA]}
+        return sample
     frames = []
     for frame_no in range(sample.shape[1]):
         if abort_callback is not None and abort_callback():
             return None
-        frames.append(perform_spatial_upsampling(sample[:, frame_no:frame_no + 1], spatial_upsampling, seed=seed, vae_tile_size=vae_tile_size, still_image=True, fps=fps, prompt=prompt, negative_prompt=negative_prompt, parameter_values=parameter_values, abort_callback=abort_callback, progress_callback=progress_callback))
+        frame_files = None if side_files is None else {}
+        frames.append(perform_spatial_upsampling(sample[:, frame_no:frame_no + 1], spatial_upsampling, seed=seed, vae_tile_size=vae_tile_size, still_image=True, fps=fps, prompt=prompt, negative_prompt=negative_prompt, parameter_values=parameter_values, abort_callback=abort_callback, progress_callback=progress_callback, side_files=frame_files, preview=preview))
+        if frame_files and MAIN_MEDIA in frame_files:
+            side_files.setdefault(MAIN_MEDIA, {})[frame_no] = frame_files.pop(MAIN_MEDIA)
+        if frame_files:  # beside the image saved as <name>_<frame_no>
+            side_files.update({(f"_{frame_no}" if frame_no else "") + suffix: content for suffix, content in frame_files.items()})
     return torch.cat(frames, dim=1)
 
 
@@ -6835,6 +6862,7 @@ def edit_media(
     source_frames_count = frames_count
     frames_count = min(frames_count, max_frames_in_memory)
     sample = chunked_video = None
+    postprocess_side_files = {}  # companions of a processed image filled by its processor (an SVG drawing), saved beside it
 
     if mode == "edit_postprocessing":
         by_chunks = False
@@ -6877,7 +6905,8 @@ def edit_media(
 
         if len(spatial_upsampling) > 0 and sample is not None:
             if source_is_image:
-                sample = perform_image_spatial_upsampling(sample, spatial_upsampling, seed=seed, fps=output_fps, prompt=spatial_upsampling_prompt, negative_prompt=str(configs.get("negative_prompt", "")), parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images), abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress)
+                sample = perform_image_spatial_upsampling(sample, spatial_upsampling, seed=seed, fps=output_fps, prompt=spatial_upsampling_prompt, negative_prompt=str(configs.get("negative_prompt", "")), parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images), abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress,
+                                                          side_files=postprocess_side_files, preview=(lambda image: send_cmd("preview", image), lambda: gen.get("preview_open", False)))
                 flashvsr_continue_cache = None
             else:
                 sample = perform_spatial_upsampling(sample, spatial_upsampling, seed=seed, flashvsr_continue_cache=flashvsr_continue_cache, return_flashvsr_continue_cache=return_flashvsr_continue_cache, fps=output_fps, frame_offset=upsampler_frame_offset, prompt=spatial_upsampling_prompt, negative_prompt=str(configs.get("negative_prompt", "")), source_audio_path=conditioning_audio_path, reference_images=reference_images, image_refs_relative_size=image_refs_relative_size, parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images), abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress)
@@ -6916,11 +6945,14 @@ def edit_media(
             image_path = get_available_filename(image_save_path, video_source, "_post", force_extension=image_extension)
             image_paths = []
             set_saving_file_status(state, gen, send_cmd, image_path)
+            media = postprocess_side_files.pop(MAIN_MEDIA, {})  # files a processor gives instead of its raster (an SVG drawing)
             for no, img in enumerate(sample.transpose(1,0)):
-                img_path = get_available_filename(image_save_path, image_path, "" if no == 0 else f"_{no}")
-                image_paths.append(save_image(img, save_file=img_path, quality=server_config.get("image_output_codec", None)))
+                img_path = get_available_filename(image_save_path, image_path, "" if no == 0 else f"_{no}", force_extension=media[no][0] if no in media else None)
+                image_paths.append(write_media_file(img_path, media[no][1]) if no in media else save_image(img, save_file=img_path, quality=server_config.get("image_output_codec", None)))
             video_path = image_paths if len(image_paths) > 1 else image_paths[0]
             print(f"Postprocessed image saved to Path: {video_path}")
+            if postprocess_side_files:
+                process_side_files(image_paths[0], postprocess_side_files)
             configs["generation_time"] = round(time.time() - operation_start_time)
             record_file_metadata(video_path, configs, True, False, gen)
             if api_return_video_uint8 or api_return_audio or return_flashvsr_continue_cache:
@@ -8085,6 +8117,7 @@ def generate_media(
         if trans2_lora is not None:
             offload.sync_models_loras(trans_lora, trans2_lora)
     elif len(loras_selected) > 0:
+        kept_loras = None  # recorded again once the load completes: a load interrupted by an abort leaves partial adapters, unloaded at the end of the task
         pinnedLora = not is_mps and loaded_profile !=5  # and transformer_loras_filenames == None False # # #
         preprocess_target = trans_lora if trans_lora is not None else trans
         split_linear_modules_map = getattr(preprocess_target, "split_linear_modules_map", None)
@@ -9451,7 +9484,9 @@ def generate_media(
                     del processed
                 elif len(spatial_upsampling) > 0 and not upsampler_api.is_vae_upsampling(spatial_upsampling):
                     if is_image:
-                        sample = perform_image_spatial_upsampling(sample, spatial_upsampling, seed=seed, vae_tile_size=VAE_tile_size, fps=output_fps, prompt=prompt, negative_prompt=negative_prompt, parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images), abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress)
+                        side_files = dict(side_files)  # the processor's companions join the model's
+                        sample = perform_image_spatial_upsampling(sample, spatial_upsampling, seed=seed, vae_tile_size=VAE_tile_size, fps=output_fps, prompt=prompt, negative_prompt=negative_prompt, parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images), abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress,
+                                                                  side_files=side_files, preview=(lambda image: send_cmd("preview", image), lambda: gen.get("preview_open", False)))
                         flashvsr_continue_cache = None
                     else:
                         late_upsampler = upsampler_api.find_postprocessing_upsampler(spatial_upsampling)
@@ -9572,11 +9607,12 @@ def generate_media(
                     image_path = os.path.join(output_dir, file_name)
                     sample =  sample.transpose(1,0)  #c f h w -> f c h w 
                     new_image_path = []
+                    media = side_files.pop(MAIN_MEDIA, {})  # files a processor gives instead of its raster (an SVG drawing)
                     for no, img in enumerate(sample):  
-                        img_path = get_available_filename(output_dir, image_path, image_suffixes[no] if image_suffixes is not None else "" if no == 0 else f"_{no}")
+                        img_path = get_available_filename(output_dir, image_path, image_suffixes[no] if image_suffixes is not None else "" if no == 0 else f"_{no}", force_extension=media[no][0] if no in media else None)
                         img_name = os.path.basename(img_path)
                         set_progress_status(f"Saving File {img_name if len(img_name) <= 50 else img_name[:12] + '...' + img_name[-35:]}")
-                        new_image_path.append(save_image(img, save_file = img_path, quality = server_config.get("image_output_codec", None)))
+                        new_image_path.append(write_media_file(img_path, media[no][1]) if no in media else save_image(img, save_file = img_path, quality = server_config.get("image_output_codec", None)))
 
                     video_path= new_image_path
                 elif len(control_audio_tracks) > 0 or len(source_audio_tracks) > 0 or output_new_audio_filepath is not None or any_soundtrack_processor or output_new_audio_data is not None or audio_source is not None:
@@ -9751,7 +9787,7 @@ def generate_media(
     gen["loaded_source_plan"] = None
     clear_status(state)
     trans.cache = None
-    if kept_loras is None or gen.get("abort", False) or not keep_loras_loaded():
+    if kept_loras is None or not keep_loras_loaded():  # an aborted task keeps the Loras it loaded completely (kept_loras): the next one reuses them
         unload_task_loras((trans_lora, trans2_lora))
 
     if not trans2 is None:
@@ -9787,7 +9823,7 @@ def prepare_generate_media(state):
 
 
 def generate_preview(model_type, payload):
-    if isinstance(payload, (Image.Image, VideoPreview)):
+    if isinstance(payload, (Image.Image, VideoPreview, SvgPreview)):
         return payload
     if payload is None:
         return None
@@ -10036,7 +10072,7 @@ def _process_tasks(state):
                     current_model_type = queue[0]["params"].get("model_type")
             
             try:
-                if not isinstance(data, (Image.Image, VideoPreview)):
+                if not isinstance(data, (Image.Image, VideoPreview, SvgPreview)):
                     torch.cuda.current_stream().synchronize()
                 preview = None if data is None else generate_preview(current_model_type, data) 
                 gen["preview"] = preview
@@ -11012,26 +11048,26 @@ def image_to_ref_image_add(state, input_file_list, choice, target, target_name):
     one_image_ref_only = model_def.get("one_image_ref_only", False) and "I" in video_prompt_type and (model_def.get("one_image_ref_only_with_background", False) or not any_letters(video_prompt_type, "KF"))
     if model_def.get("one_image_ref_needed", False) or one_image_ref_only:
         gr.Info(f"Selected Image was set to {target_name}")
-        target =[file_list[choice]]
+        target =[image_input(file_list[choice])]
     else:
         gr.Info(f"Selected Image was added to {target_name}")
         if target == None:
             target =[]
-        target.append( file_list[choice])
+        target.append(image_input(file_list[choice]))
     return gr.update(value=target, selected_index=len(target) - 1)
 
 def image_to_ref_image_set(state, input_file_list, choice, target, target_name):
     file_list, file_settings_list = get_file_list(state, input_file_list)
     if len(file_list) == 0 or choice == None or choice < 0 or choice > len(file_list): return gr.update()
     gr.Info(f"Selected Image was copied to {target_name}")
-    return file_list[choice]
+    return image_input(file_list[choice])
 
 def image_to_ref_image_guide(state, input_file_list, choice):
     file_list, file_settings_list = get_file_list(state, input_file_list)
     if len(file_list) == 0 or choice == None or choice < 0 or choice > len(file_list): return gr.update(), gr.update(), gr.update()
     ui_settings = get_current_model_settings(state)
     gr.Info(f"Selected Image was copied to Control Image")
-    new_image = file_list[choice]
+    new_image = image_input(file_list[choice])
     if ui_settings.get("image_mode",0)==2 or True:
         return new_image, new_image, None
     else:
@@ -12469,6 +12505,11 @@ def refresh_video_prompt_type_video_custom_checkbox(state, video_prompt_type, vi
     return video_prompt_type
 
 
+# a new live preview (its <img> loaded) replaces the enlarged Preview's picture when that is open, keeping its zoom (WanGPImageZoom.update); inline,
+# so that a page left open across a server restart (its scripts not reloaded) still follows the preview
+PREVIEW_MODAL_SYNC = ("const m = document.querySelector('#image-modal-container img[data-wangp-preview]'); "
+                      "if (m &amp;&amp; m.src !== this.src) window.WanGPImageZoom.update ? window.WanGPImageZoom.update(m, this.src) : (m.src = this.src);")
+
 def refresh_preview(state):
     gen = get_gen_info(state)
     placeholder = '<div style="text-align: center; color: var(--body-text-color-subdued); padding: 16px 0;">Preview not yet Available</div>'
@@ -12486,7 +12527,7 @@ def refresh_preview(state):
     <div style="display: flex; justify-content: center; align-items: center; cursor: pointer;" onclick="showImageModal('preview_0')">
         <img src="{preview_base64}"
              style="display: block; height: auto; max-height: 200px; max-width: 100%; object-fit: contain;"
-             alt="Preview">
+             alt="Preview" onload="{PREVIEW_MODAL_SYNC}">
     </div>
     """
     return html_content
@@ -12500,12 +12541,17 @@ def init_process_queue_if_any(state):
         return gr.Button(visible=True), gr.Button(visible=False), gr.Column(visible=False), gr.Button(visible=False), gr.Button(visible=False)
 
 def get_modal_image(image_base64, label):
+    # the enlarged Preview follows the live preview (the preview <img> onload -> WanGPImageZoom.update), its zoom kept: an SVG preview is its own
+    # full-resolution source
+    mount = "window.WanGPImageZoom.mount(this, {source: this.src})" if label == "Preview" else "window.WanGPImageZoom.mount(this)"
+    marker = " data-wangp-preview" if label == "Preview" else ""
+    fill = " modal-fill" if label == "Preview" else ""  # the enlarged Preview takes the whole window, its picture fitted inside
     return f"""
     <div class="modal-flex-container" onclick="closeImageModal()">
-        <div class="modal-content-wrapper" onclick="event.stopPropagation()">
+        <div class="modal-content-wrapper{fill}" onclick="event.stopPropagation()">
             <div class="modal-close-btn" onclick="closeImageModal()">×</div>
             <div class="modal-label">{label}</div>
-            <div class="modal-image-viewport"><img src="{image_base64}" class="modal-image" alt="{label}" onload="window.WanGPImageZoom.mount(this)"></div>
+            <div class="modal-image-viewport"><img src="{image_base64}" class="modal-image" alt="{label}"{marker} onload="{mount}"></div>
         </div>
     </div>
     """
@@ -14227,11 +14273,12 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     override_values = generation_overrides.parse_overrides(ui_get("overrides"))
                     profile_type = get_profile_type_for_model(base_model_type, image_mode_value)
                     profile_type = profile_type[0].upper() + profile_type[1:]
-                    gr.Markdown("<B>You can set a more agressive Memory Profile if you generate only Short Videos or Images<B>")
+                    gr.Markdown("<B>You can set a more agressive Memory Profile if you generate only Short Videos or Images<B>", visible=not mmgp_runtime.shared_memory())
                     memory_profile_override = gr.Dropdown(
                         choices=[(f"Default {profile_type} Memory Profile", -1)] + memory_profile_choices,
                         value=override_values.get("memory_profile", -1),
-                        label=f"Override Memory Profile"
+                        label=f"Override Memory Profile",
+                        visible=not mmgp_runtime.shared_memory(),  # a shared-memory PC fills VRAM first whatever the profile
                     )
 
                     gr.Markdown("<B>You can override Transformer Compilation for this generation. Default uses the current Config choice.</B>")
@@ -14478,7 +14525,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                             earlystop_btn = gr.Button("Early Stop", visible = False, size='md', min_width=1)
                     add_to_queue_btn = gr.Button("Add New Prompt To Queue", visible=False)
                 with gr.Column(elem_classes=["wangp-generation-details"]) if floating_generate_button else current_gen_column:
-                    with gr.Accordion("Preview", open=False):
+                    with gr.Accordion("Preview", open=False) as preview_accordion:
                         preview = gr.HTML(value=refresh_preview(state_dict), label="Preview", show_label= False)
                         preview_trigger = gr.Text(visible= False)
                     with gr.Accordion("Current Prompt and Media", open=True, visible=False) as gen_info_accordion:
@@ -14602,6 +14649,9 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             show_advanced.change(fn=switch_advanced, inputs=[state, show_advanced, lset_name], outputs=[advanced_row, preset_buttons_rows, refresh_lora_btn, refresh2_row ,lset_name]).then(
                 fn=switch_prompt_type, inputs = [state, wizard_prompt_activated_var, wizard_variables_var, prompt, wizard_prompt, *prompt_vars], outputs = [wizard_prompt_activated_var, wizard_variables_var, prompt, wizard_prompt, prompt_column_advanced, prompt_column_wizard, prompt_column_wizard_vars, *prompt_vars]).then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
             preview_trigger.change(refresh_preview, inputs= [state], outputs= [preview], show_progress="hidden")
+            # post-processors build their previews only while the panel is open (postprocessing.preview)
+            preview_accordion.expand(lambda state: get_gen_info(state).update(preview_open=True), inputs=[state], show_progress="hidden", queue=False)
+            preview_accordion.collapse(lambda state: get_gen_info(state).update(preview_open=False), inputs=[state], show_progress="hidden", queue=False)
             WangpProgress.bind(download_lora_btn.click, download_lora, inputs=[state, lora_url], outputs=[lora_url], component=lora_progress).then(fn=refresh_lora_list, inputs=[state, lset_name,loras_choices], outputs=[lset_name, loras_choices], show_progress="hidden")
             def activate_status(state):
                 if state.get("validate_success",0) != 1:

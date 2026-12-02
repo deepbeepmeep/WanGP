@@ -807,7 +807,11 @@ def _native_split_half_norm_rope_(tensors, rope):
         rows = max(1, (256 << 20) // (tensor[0, 0].numel() * tensor.element_size()))
         for start in range(0, tensor.shape[1], rows):
             part = tensor[:, start:start + rows]
-            part.copy_(norm(part))
+            if isinstance(norm, tuple):
+                weight, eps = norm
+                part.copy_(F.rms_norm(part, (part.size(-1),), weight, eps))
+            else:
+                part.copy_(norm(part))
     if rope is not None:
         pairs = rope.shape[-2]
         cosine, sine = rope[..., 0], rope[..., 1]
@@ -930,7 +934,7 @@ def norm_rope_query_sample(q, ids, rope, q_norm, core, *, interleaved=False, rop
     return core.sample_projected_query(q, ids, rope, norm, interleaved=interleaved, rope_first=rope_first)
 
 
-def split_half_norm_rope_quant_(q, k, rope, q_norm, k_norm, core, settings, *, interleaved=False, rope_first=False):
+def split_half_norm_rope_quant_(q, k, rope, q_norm, k_norm, core, settings, *, interleaved=False, rope_first=False, round_cosine=False):
     """The staged SageAttention 2 quantization of q and / or k (batch, tokens, heads, head_dim; the other None) fused with their
     per-head RMSNorm (a module with .weight and .eps, a (weight, eps) tuple, None, or segments [(start, stop, module or tuple)] over
     the tokens, each with its own weights, in the activation dtype or FP32: a joint attention's streams; a tuple's weight may hold one
@@ -939,6 +943,7 @@ def split_half_norm_rope_quant_(q, k, rope, q_norm, k_norm, core, settings, *, i
     with p + pairs, or interleaved 2p with 2p + 1): (q_quantized, k_quantized) as the core's staged_quantize_q / staged_quantize_k
     return them, quantized from the FP32 rotated rows (one rounding fewer than the in-place kernel followed by the core's
     quantizer), k's mean from FP32 partial sums. The CUDA per-warp query path preserves the rotation's 16-bit rounding.
+    round_cosine reproduces native 16-bit mul_ then addcmul_ (round the cosine product and the final rotation before packing).
     rope_first rotates before the norm (Hi3D), both in FP32. Padded heads get INT8 rows with zeros beyond head_dim.
     The caller releases k after packing. A core with recycle_query enabled may pack into the disposable q projection
     before staged_attention writes its output there. Other calls preserve q during packing. None where the fusion does not apply
@@ -952,11 +957,15 @@ def split_half_norm_rope_quant_(q, k, rope, q_norm, k_norm, core, settings, *, i
     warp_key = getattr(core, "fused_warp_key", None) if layouts is None and q is None else None
     if (layouts is None and warp_query is None and warp_key is None) or width not in (64, 128) or not cuda_inference(x, dtypes=(torch.bfloat16, torch.float16)):
         return None
+    if round_cosine and layouts is None and not getattr(core, "fused_round_cosine", False):
+        return None
     q_weight, q_eps, q_rows = _norm_parameters(q_norm if q is not None else None, x.shape[1], x.device)
     k_weight, k_eps, k_rows = _norm_parameters(k_norm if k is not None else None, x.shape[1], x.device)
     if not all(w.device == x.device and w.dtype in (x.dtype, torch.float32) for w in (q_weight, k_weight) if w is not None):
         return None
     options = {"interleaved": interleaved, "rope_first": rope_first}
+    if round_cosine:
+        options["round_cosine"] = True
     if warp_key is not None:
         key = warp_key(k, rope, (k_weight, k_eps, k_rows), settings, **options)
         return None if key is None else (None, key)

@@ -130,8 +130,8 @@ class _Lanes:
         self.on_cpu = self.second.on_cpu
         return batches
 
-    def addresses(self, bank, batches):
-        return self.second.addresses(bank, batches)
+    def addresses(self, bank, batches, wanted=None):
+        return self.second.addresses(bank, batches, wanted)
 
     def wait(self, batch):
         batch.stream.wait(batch)
@@ -302,11 +302,13 @@ class ExpertStream:
                 self.cond.notify_all()
         return batches
 
-    def addresses(self, bank, batches):
-        """int64 [experts, tensors] on the GPU: where the experts of the batches of a bank land, zero for the others."""
+    def addresses(self, bank, batches, wanted=None):
+        """int64 [experts, tensors] on the GPU: where the experts of the batches of a bank land, zero for the others (and for those wanted, bool [experts], leaves out)."""
         table = np.zeros((bank.num_experts, len(bank.expert_tensor_names)), dtype=np.int64)
         for batch in batches:
             table[batch.experts] = batch.addresses(batch.stream.base + batch.index % batch.stream.regions * batch.stream.region_bytes)
+        if wanted is not None:
+            table[~wanted] = 0
         return torch.from_numpy(table).pin_memory().to(self.device, non_blocking=True)  # from locked RAM: a copy from pageable RAM would wait for the GPU's queued work
 
     def wait(self, batch):

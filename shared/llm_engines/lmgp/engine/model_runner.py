@@ -2772,6 +2772,13 @@ class ModelRunner:
             reset_context()
             
             if self.rank == 0:
+                if repetition_penalties is None and all(seq.top_k == 1 and seq.logits_processor is None and getattr(seq, "logits_bias", None) is None for seq in seqs):
+                    # greedy rows only: the sampler's own greedy choice (the first token at the largest logit, the temperature changing no order)
+                    # without its copy, softmax and noise over the vocabulary
+                    token_ids = logits.argmax(dim=-1).reshape(-1).tolist()
+                    if seqs and seqs[0].logits_processor_update_state is not None:
+                        seqs[0].logits_processor_update_state(token_ids[0])
+                    return token_ids
                 logits = logits.clone()
                 # Apply repetition penalty to logits
                 if repetition_penalties is not None:

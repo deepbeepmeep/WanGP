@@ -67,7 +67,7 @@ LOCAL_ENGINE_TO_ENHANCER_ID = {
     ENGINE_INKLING2_MINI: 8,
 }
 ENHANCER_ID_TO_LOCAL_ENGINE = {value: key for key, value in LOCAL_ENGINE_TO_ENHANCER_ID.items()}
-QWEN38_FLASH_NEXT_VISIBLE = False  # Qwen3.8 Flash-Next among the Deepy / Prompt Enhancer engines and models; False hides it
+QWEN38_FLASH_NEXT_VISIBLE = True  # Qwen3.8 Flash-Next among the Deepy / Prompt Enhancer engines and models; False hides it
 INKLING2_MINI_VISIBLE = True  # Inkling 2 Mini among them; False hides it
 
 LLM_ENGINE_CHOICES = [

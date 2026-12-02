@@ -392,6 +392,7 @@ struct Device {
     int64_t mark_peak = 0;  // peak of the allocated memory since vmm_mark_reset, apart from the peaks torch.cuda.reset_peak_memory_stats resets
     int64_t weights = 0;     // live ordinary allocations made in weights scopes (vmm_weights_scope): the models' weights
     int64_t probe_peak = 0;  // peak of the allocated memory but the weights since vmm_probe_reset: a second phase, independent of the first one's users
+    int64_t work_peak = 0;   // the same since vmm_work_reset: a third phase, the working memory of the model a shared-memory GPU runs (mmgp offload)
     int64_t recoveries = 0;  // allocations that found the VRAM short: they waited for other streams or synchronized the device to reuse memory
     unsigned long long small_seen = 0, mid_seen = 0;  // reserved sizes of the driver pools at the last check, to notice their growth
     std::unordered_map<CUdeviceptr, Spilled> live_spilled;
@@ -721,6 +722,7 @@ void count(Device& d, int64_t delta) {
     d.peak_allocated = std::max(d.peak_allocated, d.allocated);
     d.mark_peak = std::max(d.mark_peak, d.allocated);
     d.probe_peak = std::max(d.probe_peak, d.allocated - d.weights);
+    d.work_peak = std::max(d.work_peak, d.allocated - d.weights);
 }
 
 void mark_weight(Device& d, CUdeviceptr ptr, int64_t size) {  // an allocation of a weights scope, already in Device::weights
@@ -2762,7 +2764,12 @@ EXPORT int vmm_pool_resume(int device, unsigned long long first, unsigned long l
     int64_t freed = callback(d.pools.at(id).chunks.size() * chunk_size, device);
     in_pressure_callback = false;
     guard.lock();
-    return freed > 0 && resume_pool(d, d.pools.at(id), id, stream);
+    if (freed <= 0) return 0;
+    if (resume_pool(d, d.pools.at(id), id, stream)) return 1;
+    // what the application freed (ordinary blocks) went to the caches of ordinary allocations: a pool maps memory of its own
+    cu.CtxSynchronize();
+    release_cached_memory(d);
+    return resume_pool(d, d.pools.at(id), id, stream);
 }
 
 bool map_held(Device& d, CUdeviceptr va) {  // the memory of a suspended (or new) held buffer, at its addresses
@@ -2824,7 +2831,12 @@ bool map_held_recovering(std::unique_lock<std::mutex>& guard, Device& d, CUdevic
     int64_t freed = callback(size, device);
     in_pressure_callback = false;
     guard.lock();
-    return freed > 0 && attempt();
+    if (freed <= 0) return false;
+    if (attempt()) return true;
+    // what the application freed (ordinary blocks) went to the caches of ordinary allocations: a held buffer maps memory of its own
+    cu.CtxSynchronize();
+    release_cached_memory(d);
+    return attempt();
 }
 
 EXPORT void* vmm_held_alloc(size_t size, int device, int weight) {  // a held buffer of size bytes, mapped; null when VRAM has no room
@@ -3167,6 +3179,18 @@ EXPORT int64_t vmm_probe_peak(int device) {
     std::lock_guard<std::mutex> guard(lock);
     auto found = devices.find(device);
     return found == devices.end() ? 0 : found->second.probe_peak;
+}
+
+EXPORT void vmm_work_reset(int device) {  // starts a phase whose peak of allocated memory but the weights vmm_work_peak returns, apart from the others
+    std::lock_guard<std::mutex> guard(lock);
+    auto found = devices.find(device);
+    if (found != devices.end()) found->second.work_peak = found->second.allocated - found->second.weights;
+}
+
+EXPORT int64_t vmm_work_peak(int device) {
+    std::lock_guard<std::mutex> guard(lock);
+    auto found = devices.find(device);
+    return found == devices.end() ? 0 : found->second.work_peak;
 }
 
 EXPORT int64_t vmm_probe_now(int device) {  // the allocated memory but the weights, as vmm_probe_peak counts it

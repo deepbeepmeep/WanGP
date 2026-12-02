@@ -35,7 +35,7 @@ from shared.kernels import ops as kernels
 from shared.utils.lora_mapping import convert_lora_keys
 from .pdd import MiniMaxH3ParallelHead
 from shared.sol_core import Layout as SolLayout
-from mmgp import cuda_graphs, offload
+from mmgp import cuda_graphs, offload, runtime
 from .components.packing import (
     MINIMAX_H3_AUDIO_TAG,
     MINIMAX_H3_KEYFRAME_NOISE_AUG,
@@ -237,6 +237,7 @@ class Attention(nn.Module):
                                                     attention_fn=self.vsa if use_vsa else self.veda if use_veda else None,
                                                     sol_tau=self.sol_attention.tau if self.sol_attention is not None else None,
                                                     sol3_prefix_tokens=self.sol_attention.sink_tokens if self.sol_attention is not None else 0,
+                                                    sol_blocks=self.sol_attention.blocks if self.sol_attention is not None else None,
                                                     extra_proj=self.gate_proj if use_vsa else None, head_split_level=VSA_HEAD_SPLIT_LEVEL if use_vsa else None,
                                                     out_proj=self.out_proj, residual=residual, gate=gate, segments=segments)
             return output if residual is not None else output.view(seq_len, -1)
@@ -271,7 +272,8 @@ class Attention(nn.Module):
         else:
             attention = pay_attention(qkv_list, recycle_q=True,
                                       sol3_prefix_tokens=self.sol_attention.sink_tokens if self.sol_attention is not None else 0,
-                                      sol_tau=self.sol_attention.tau if self.sol_attention is not None else None)
+                                      sol_tau=self.sol_attention.tau if self.sol_attention is not None else None,
+                                      sol_blocks=self.sol_attention.blocks if self.sol_attention is not None else None)
         attention_list, attention = [attention], None
         return self._out_projection(attention_list, seq_len, residual, gate, segments)
 
@@ -741,6 +743,7 @@ class MiniMaxH3Model(nn.Module):
             from .dwd import MiniMaxH3DWDHead
             self.dwd_head = MiniMaxH3DWDHead(hidden_size)
             fp32_modules += [self.dwd_head.adaln_proj, self.dwd_head.refiner.norm_out, self.dwd_head.refiner.proj_out, self.dwd_head.refiner.first_frame_proj_out]
+            runtime.next_block(self.dwd_head.refiner.transformer_blocks[-1], None)  # the refiner ends the generation's last step
         if self.control_layers:
             self.control_patch_proj = nn.Linear(control_in_dim * math.prod(self.patch_size), hidden_size, bias=True, dtype=torch.float32, device=device)
             fp32_modules.append(self.control_patch_proj)
@@ -890,6 +893,9 @@ class MiniMaxH3Model(nn.Module):
                           or self.endpoint_gate is not None or payload.get("hyperflow_lora") or hasattr(self, "veda_attention") or hasattr(self, "vsa_attention")
                           or hasattr(self.blocks[0].attn, "vdn") or offload.shared_state.get("_attention") == "sol"):
             raise ValueError("MiniMax H3 generates several images at once with the standard attention, without step skipping, masks, ControlNet or HyperFlow")
+        if self.dwd_head is not None:  # what follows the last block: the head's refiner at the last step, else the next step's first block
+            weighted = [block for block in self.blocks if not isinstance(block, DroppedBlock)]
+            runtime.next_block(weighted[-1], self.dwd_head.refiner.transformer_blocks[0] if "dwd_convert" in payload else weighted[0])
         sigma_video = sigma_video.flatten()
         if sigma_video.numel() not in (1, latent_t):
             raise ValueError(f"MiniMax H3 received {sigma_video.numel()} video sigmas for {latent_t} latent frames")
@@ -1044,7 +1050,8 @@ class MiniMaxH3Model(nn.Module):
         mode = offload.shared_state.get("_attention")
         if mode == "sol" and target_video_order is not None:
             raise ValueError("MiniMax H3 grouped masked denoising is not compatible with Sol Attention")
-        self.sol_attention.update(layout.video_indices[layout.num_condition_video_rows], payload["attention_sparsity"], mode)
+        self.sol_attention.update(layout.video_indices[layout.num_condition_video_rows], payload["attention_sparsity"], mode,
+                                  (latent_t, latent_h // self.patch_size[1], latent_w // self.patch_size[2]), device, self)
         if hasattr(self, "veda_attention"):
             self.veda_attention.begin_forward(layout, (latent_t, latent_h // self.patch_size[1], latent_w // self.patch_size[2]), payload, device, dtype)
         if hasattr(self, "vsa_attention"):

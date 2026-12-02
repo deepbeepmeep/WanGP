@@ -13,7 +13,21 @@ from .gradio_save_image_cache_patch import save_image_by_content
 FilePath = str
 ImageLike = Union["PIL.Image.Image", Any]
 
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".pjpeg", ".PNG", ".JPG", ".JPEG", ".BMP", ".GIF", ".WEBP", ".TIF", ".TIFF", ".JFIF", ".PJPEG"}
+
+def _extract_svg_content(image_file):
+    """Gradio's SVG reader with UTF-8 (its own open() takes the system encoding: non-ASCII drawings garbled or refused on Windows)."""
+    from gradio.image_utils import is_http_url_like
+    if is_http_url_like(str(image_file)):
+        return _gradio_extract_svg_content(image_file)
+    with open(image_file, encoding="utf-8") as file:
+        return file.read()
+
+
+from gradio import image_utils as _gradio_image_utils
+_gradio_extract_svg_content = _gradio_image_utils.extract_svg_content
+_gradio_image_utils.extract_svg_content = _extract_svg_content  # SVG drawings shown inline by the galleries
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".pjpeg", ".svg", ".PNG", ".JPG", ".JPEG", ".BMP", ".GIF", ".WEBP", ".TIF", ".TIFF", ".JFIF", ".PJPEG"}
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".mpeg", ".mpg", ".ogv", ".MP4", ".MOV", ".AVI", ".MKV", ".WEBM", ".M4V", ".MPEG", ".MPG", ".OGV" }
 
 def get_state(state):
