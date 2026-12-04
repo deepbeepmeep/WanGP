@@ -151,11 +151,11 @@
             },
             "ptxas_cu129": {
                 "label": "CUDA 12.9 ptxas for Triton (RTX Spark / sm_121, Windows)",
-                "cmd": "\"nvidia-cuda-nvcc-cu12==12.9.86; sys_platform == 'win32'\""
+                "cmd": { "win": "nvidia-cuda-nvcc-cu12==12.9.86" }
             },
             "cublas_sm121": {
                 "label": "cuBLAS 13.10 for PyTorch (RTX Spark / sm_121, Windows)",
-                "cmd": "\"nvidia-cublas==13.10.0.20; sys_platform == 'win32'\""
+                "cmd": { "win": "nvidia-cublas==13.10.0.20" }
             },
             "gguf": {
                 "label": "GGUF llama.cpp CUDA Kernels (PyTorch 2.10 / CUDA 13)",
