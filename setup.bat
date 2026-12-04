@@ -82,6 +82,42 @@ if not exist "loras\ltx2\ltx-2.3-foley-400-steps.safetensors" (
 :: Now setup the FastAPI server wrapper
 pushd "wgp_fastapi"
 call conda run -n wan2gp --live-stream uv sync
+popd
+
+:: ===== Optional DLSS 5 runtime =====
+:: Detect the DLSS 5 Neural Rendering / Frame Generation runtime files and
+:: auto-install them (checksum-verified) when missing, mirroring the approach
+:: of scripts/install_dlss5.ps1. See docs/DLSS5.md for the license and
+:: security warning covering these third-party binaries.
+set "DLSS5_MISSING=0"
+for %%F in (
+    "dlss5\host\dxgi.dll"
+    "dlss5\host\renodx-dlss5.addon64"
+    "dlss5\host\nvngx_dlssnr.dll"
+    "dlss5\host\nr-depth-worker.exe"
+    "dlss5\dlss\nvngx_dlss.dll"
+    "dlss5\dlssg\nvngx_dlssg.dll"
+    "dlss5\dlssg\dlssg-worker.exe"
+) do (
+    if not exist %%F set "DLSS5_MISSING=1"
+)
+
+if "%DLSS5_MISSING%"=="0" (
+    echo DLSS 5 runtime already installed, skipping.
+) else (
+    echo.
+    echo ===== Installing optional DLSS 5 runtime =====
+    echo WARNING: This downloads native third-party binaries with GPU and
+    echo filesystem access. The RenoDX and DLSSNR downloads are community-
+    echo hosted, not official NVIDIA/RenoDX releases. Continue only if you
+    echo accept the copyright, licensing, and security risks. See docs/DLSS5.md.
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\install_dlss5.ps1" -WanGPRoot "%~dp0." -AcceptThirdPartyRisk
+    if errorlevel 1 (
+        echo DLSS 5 installation failed. The upscale endpoint will report it as unavailable until the runtime is installed.
+    ) else (
+        echo DLSS 5 runtime installed.
+    )
+)
 
 echo Setup done. Please open 'run.bat' to run the server.
 

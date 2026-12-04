@@ -603,6 +603,212 @@ async def upscale(scale: int, image: UploadFile = File(None)):
     return Response(upscaler.upscale(image_path, scale))
 
 
+# --- DLSS 5 image and video upscaling ---
+
+_DLSS5_TARGET_RESOLUTIONS = {
+    "720p": (1280, 720),
+    "1080p": (1920, 1080),
+    "1440p": (2560, 1440),
+    "4k": (3840, 2160),
+}
+
+_DLSS5_VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".wmv", ".flv"}
+
+
+def _dlss5_target_size(target_resolution: str) -> tuple[int, int]:
+    key = target_resolution.strip().lower()
+    if key not in _DLSS5_TARGET_RESOLUTIONS:
+        supported = ", ".join(sorted(_DLSS5_TARGET_RESOLUTIONS))
+        raise HTTPException(status_code=400, detail=f"Unknown target_resolution '{target_resolution}'. Supported targets: {supported}.")
+    return _DLSS5_TARGET_RESOLUTIONS[key]
+
+
+def _dlss5_is_video_upload(upload_file: UploadFile) -> bool:
+    if Path(upload_file.filename or "").suffix.lower() in _DLSS5_VIDEO_EXTENSIONS:
+        return True
+    return (upload_file.content_type or "").lower().startswith("video/")
+
+
+def _dlss5_load_frames(path: str, is_video: bool):
+    """Decode media into RGB uint8 frames. Returns (frames [N,H,W,3], fps, source_height, source_width)."""
+    import cv2
+    import numpy as np
+
+    if not is_video:
+        frame = cv2.imread(path, cv2.IMREAD_COLOR)
+        if frame is None:
+            raise ValueError(f"Could not read image: {path}")
+        frames = np.expand_dims(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), axis=0)
+        return frames, 0.0, frame.shape[0], frame.shape[1]
+
+    capture = cv2.VideoCapture(path)
+    if not capture.isOpened():
+        raise ValueError(f"Could not open video: {path}")
+    fps = capture.get(cv2.CAP_PROP_FPS)
+    if not fps or fps != fps or fps <= 0:  # NaN or missing
+        fps = 30.0
+    frames = []
+    while True:
+        ok, frame = capture.read()
+        if not ok:
+            break
+        frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    capture.release()
+    if not frames:
+        raise ValueError(f"No frames decoded from video: {path}")
+    stacked = np.stack(frames, axis=0)
+    return stacked, fps, stacked.shape[1], stacked.shape[2]
+
+
+def _dlss5_neural_upscale(frames, scale: float, still_image: bool):
+    """Run the DLSS 5 Neural Rendering worker over RGB uint8 frames [N,H,W,3]."""
+    import torch
+
+    from postprocessing.dlss5 import runtime
+
+    reason = runtime.unavailable_reason(temporal=False)
+    if reason:
+        raise RuntimeError(f"DLSS 5 Neural Rendering is unavailable: {reason}. See docs/DLSS5.md.")
+
+    sample = torch.from_numpy(frames).permute(3, 0, 1, 2)  # [3, N, H, W] uint8
+    output = runtime.neural_render(
+        sample,
+        scale,
+        still_image=still_image,
+        depth_resolution="half",
+        motion_vector="original",
+        intensity=1.0,
+    )
+    if output is None:
+        raise RuntimeError("DLSS 5 Neural Rendering was aborted before completing")
+    return output.permute(0, 2, 3, 1).contiguous().cpu().numpy()  # [N, H, W, 3]
+
+
+def _dlss5_resize_frames(frames, target_width: int, target_height: int):
+    import cv2
+
+    return [cv2.resize(frame, (target_width, target_height), interpolation=cv2.INTER_LANCZOS4) for frame in frames]
+
+
+def _dlss5_write_video(frames, path: str, fps: float) -> None:
+    import cv2
+
+    height, width = frames[0].shape[:2]
+    writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+    if not writer.isOpened():
+        raise RuntimeError(f"Could not open video writer for {path}")
+    try:
+        for frame in frames:
+            writer.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+    finally:
+        writer.release()
+
+
+def _dlss5_remux_audio(source_path: str, output_path: str) -> str:
+    """Copy the source video's audio tracks onto the upscaled output, if any."""
+    import uuid
+
+    from shared.utils.audio_video import (
+        extract_audio_tracks,
+        combine_video_with_audio_tracks,
+        cleanup_temp_audio_files,
+    )
+
+    audio_tracks, audio_metadata = extract_audio_tracks(source_path, temp_format="wav")
+    if not audio_tracks:
+        return output_path
+    name, ext = os.path.splitext(output_path)
+    remuxed_path = f"{name}_dlss5_{uuid.uuid4().hex[:8]}{ext}"
+    combine_video_with_audio_tracks(output_path, audio_tracks, remuxed_path, audio_metadata=audio_metadata)
+    cleanup_temp_audio_files(audio_tracks)
+    return remuxed_path
+
+
+def _dlss5_upscale_media(media_path: str, is_video: bool, target_width: int, target_height: int, nr: bool):
+    """Upscale one image or video to the target resolution. Returns (output_path, width, height)."""
+    import uuid
+
+    import numpy as np
+
+    frames, fps, source_height, source_width = _dlss5_load_frames(media_path, is_video)
+
+    # Scale so the output height matches the target, preserving the source aspect ratio.
+    scale = target_height / source_height
+
+    if nr:
+        upscaled = _dlss5_neural_upscale(frames, scale, still_image=not is_video)
+    else:
+        upscaled = np.stack(_dlss5_resize_frames(frames, target_width, target_height))
+
+    # The DLSS 5 worker rounds output dimensions to even values; snap to the exact target if needed.
+    out_height, out_width = upscaled.shape[1], upscaled.shape[2]
+    if (out_width, out_height) != (target_width, target_height):
+        upscaled = np.stack(_dlss5_resize_frames(upscaled, target_width, target_height))
+
+    os.makedirs(output_dir, exist_ok=True)
+    extension = ".mp4" if is_video else ".png"
+    output_path = os.path.join(output_dir, f"dlss5_{uuid.uuid4().hex[:12]}{extension}")
+
+    if is_video:
+        _dlss5_write_video(upscaled, output_path, fps)
+        try:
+            output_path = _dlss5_remux_audio(media_path, output_path)
+        except Exception as error:
+            print(f"[DLSS5] Audio remux failed (returning silent video): {error}")
+    else:
+        import cv2
+
+        cv2.imwrite(output_path, cv2.cvtColor(upscaled[0], cv2.COLOR_RGB2BGR))
+
+    return output_path, target_width, target_height
+
+
+@app.post(
+    "/api/v1/upscale/dlss5",
+    summary="DLSS 5 Image and Video Upscale",
+    description=(
+        "Upscale an image or video to a target resolution (720p, 1080p, 1440p, 4K) while preserving the source aspect ratio. "
+        "With nr=true (default) the upscale runs through DLSS 5 Neural Rendering, which requires the optional DLSS 5 runtime "
+        "(see docs/DLSS5.md and scripts/install_dlss5.bat) and a compatible NVIDIA RTX GPU; the endpoint returns 503 when it "
+        "is unavailable. With nr=false the media is upscaled with a standard Lanczos resize. "
+        "Video audio tracks are preserved when present."
+    ),
+)
+async def upscale_dlss5(
+    request: Request,
+    target_resolution: str = Form(...),
+    nr: bool = Form(True),
+    media: UploadFile = File(...),
+):
+    _dlss5_target_size(target_resolution)  # validate before reading the upload
+
+    is_video = _dlss5_is_video_upload(media)
+    suffix = Path(media.filename or "").suffix.lower() or (".mp4" if is_video else ".png")
+    media_path = _save_upload_file(media, suffix=suffix)
+
+    try:
+        output_path, width, height = await asyncio.to_thread(
+            _dlss5_upscale_media, media_path, is_video, *_dlss5_target_size(target_resolution), nr
+        )
+    except HTTPException:
+        raise
+    except RuntimeError as error:
+        # Runtime availability / worker failures
+        raise HTTPException(status_code=503, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error))
+
+    return JSONResponse(
+        content={
+            "file_url": _build_file_url(request, output_path),
+            "width": width,
+            "height": height,
+            "target_resolution": target_resolution,
+            "nr": nr,
+        }
+    )
+
+
 @app.post(
     "/api/v1/i2v",
     summary="Image to Video Generation",

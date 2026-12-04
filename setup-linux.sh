@@ -1,14 +1,16 @@
 #!/bin/bash
 # Linux setup script — installs miniconda and creates 'wan2gp' conda env
-# Usage: ./setup-linux.sh [--skip-lora-download]
+# Usage: ./setup-linux.sh [--skip-lora-download] [--skip-dlss5]
 
 set -e
 
 SKIP_LORA_DOWNLOAD=false
+SKIP_DLSS5=false
 
 for arg in "$@"; do
     case $arg in
         --skip-lora-download) SKIP_LORA_DOWNLOAD=true ;;
+        --skip-dlss5) SKIP_DLSS5=true ;;
         *) echo "Unknown option: $arg"; exit 1 ;;
     esac
 done
@@ -80,6 +82,68 @@ if [ "$SKIP_LORA_DOWNLOAD" = false ]; then
     fi
 else
     echo "Skipping LoRA downloads (--skip-lora-download specified)"
+fi
+
+# ===== Optional DLSS 5 runtime =====
+# Native Linux Neural Rendering is not supported; DLSS 5 NR runs through the
+# Windows worker under WSL, and native Linux gets the experimental DLSS Frame
+# Generation x2 worker. See docs/DLSS5.md for licenses and security warnings
+# covering these third-party binaries.
+if [ "$SKIP_DLSS5" = true ]; then
+    echo "Skipping DLSS 5 runtime (--skip-dlss5 specified)"
+elif grep -qi microsoft /proc/version 2>/dev/null; then
+    # WSL: DLSS 5 Neural Rendering uses the Windows worker via Windows
+    # interoperability. Install the Windows runtime from a Windows prompt:
+    #   scripts\install_dlss5.bat
+    # keeping this checkout on a Windows drive (e.g. under /mnt/e/).
+    echo ""
+    echo "WSL detected: DLSS 5 Neural Rendering runs through the Windows worker."
+    echo "Install the Windows runtime from Windows (keep this checkout on a Windows drive):"
+    echo "  scripts\\install_dlss5.bat"
+    echo "Windows executable interoperability must be enabled in WSL."
+else
+    DLSSG_WORKER="dlss5/dlssg/dlssg-worker"
+    DLSSG_NVIDIA_LIB="dlss5/dlssg/libnvidia-ngx-dlssg.so.310.9.16"
+    if [ -f "$DLSSG_WORKER" ] && [ -f "$DLSSG_NVIDIA_LIB" ]; then
+        echo "DLSS 5 Frame Generation runtime already installed, skipping."
+    else
+        echo ""
+        echo "===== Installing optional DLSS 5 Frame Generation runtime (experimental, Linux x2) ====="
+        echo "WARNING: this downloads native third-party binaries with GPU and filesystem access."
+        echo "See docs/DLSS5.md for the copyright, licensing, and security warning."
+
+        DLSS5_RELEASE="https://github.com/DeepBeepMeep/dlss5-visual-enhancer/releases/download/wangp-linux-v0.1.0"
+        DLSS5_ARCHIVE="WanGP-DLSSG-linux-x86_64-v0.1.0.tar.gz"
+
+        if [ ! -f "$DLSS5_ARCHIVE" ]; then
+            echo "Downloading $DLSS5_ARCHIVE..."
+            curl -L -o "$DLSS5_ARCHIVE" "$DLSS5_RELEASE/$DLSS5_ARCHIVE"
+            curl -L -o SHA256SUMS.txt "$DLSS5_RELEASE/SHA256SUMS.txt"
+        fi
+
+        echo "Verifying checksums..."
+        grep " $DLSS5_ARCHIVE\$" SHA256SUMS.txt | sha256sum -c -
+
+        echo "Extracting DLSS 5 worker into dlss5/..."
+        mkdir -p dlss5
+        tar -xzf "$DLSS5_ARCHIVE" -C dlss5
+        rm -f "$DLSS5_ARCHIVE" SHA256SUMS.txt
+
+        # The worker package does not contain NVIDIA's runtime shared library.
+        # Obtain it from the pinned official NVIDIA SDK and keep its license.
+        if [ ! -f "$DLSSG_NVIDIA_LIB" ]; then
+            echo "Fetching NVIDIA DLSS runtime (pinned SDK commit)..."
+            rm -rf NVIDIA-DLSS
+            git clone --filter=blob:none --no-checkout https://github.com/NVIDIA/DLSS.git NVIDIA-DLSS
+            git -C NVIDIA-DLSS sparse-checkout set include lib/Linux_x86_64
+            git -C NVIDIA-DLSS checkout 9981c6350dc58c0ce21f024fd65e31e851c31689
+            cp NVIDIA-DLSS/lib/Linux_x86_64/rel/libnvidia-ngx-dlssg.so.310.9.16 "$DLSSG_NVIDIA_LIB"
+            cp NVIDIA-DLSS/LICENSE.txt dlss5/dlssg/LICENSE-NVIDIA-DLSS-Linux.txt
+            rm -rf NVIDIA-DLSS
+        fi
+
+        echo "DLSS 5 Frame Generation runtime installed. Restart the server to refresh available modes."
+    fi
 fi
 
 echo "===== Setup complete ====="
