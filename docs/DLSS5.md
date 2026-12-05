@@ -86,7 +86,7 @@ The remaining sections document the same installation manually and provide integ
 
 Download [WanGP-DLSS5-workers-v1.1.3.zip](https://github.com/DeepBeepMeep/dlss5-visual-enhancer/releases/download/wangp-v1.1.3/WanGP-DLSS5-workers-v1.1.3.zip) from the [DeepBeepMeep dlss5-visual-enhancer fork release](https://github.com/DeepBeepMeep/dlss5-visual-enhancer/releases/tag/wangp-v1.1.3). The ZIP contains the two buildable WanGP workers, the optional legacy Merserk no-depth worker, attribution/license notices, and the required directory structure. It intentionally does **not** contain NVIDIA, ReShade, or RenoDX binaries.
 
-Version 1.1.3 fixes x3 Neural Rendering for portrait outputs that exceed 4320 pixels in height while remaining inside the supported rotated 8K boundary.
+Neural Rendering supports up to 7680 pixels on the long edge and 4320 on the short edge. WanGP checks the output canvas after scaling and padding its width for the worker. Portrait canvases taller than 4320 pixels require worker v1.1.3 or newer.
 
 ```text
 Size:   132627 bytes

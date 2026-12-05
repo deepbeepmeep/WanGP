@@ -37,6 +37,7 @@ DEEPY_KV_CACHE_QUANTIZATION_KEY = "deepy_kv_cache_quantization"
 DEEPY_KEPT_KV_CACHES_KEY = "deepy_kept_kv_caches"
 DEEPY_FAST_CONTEXT_READING_KEY = "deepy_fast_context_reading"  # local Qwen with a quantized KV cache: contexts are read through dense FP16 keys and values (faster, more VRAM while reading)
 DEEPY_ROUTE_TAIL_SKIP_KEY = "deepy_route_tail_skip"  # Qwen3.8 Flash-Next: low-ranked experts missing from VRAM are left out of decoding (faster, slightly less precise)
+DEEPY_LOOP_CONTRAST_KEY = "deepy_loop_contrast"  # Inkling 2 Mini: loop contrastive decoding (the loop's last pass extrapolated away from its first; no extra work)
 DEEPY_COMPACTION_TYPE_KEY = "deepy_compaction_type"
 DEEPY_COMPACTION_THINKING_KEY = "deepy_compaction_thinking"
 DEEPY_REPETITION_PENALTY_KEY = "deepy_repetition_penalty"
@@ -163,14 +164,17 @@ DEEPY_CONFIG_FILENAME = "wgp_config.json"
 # Deepy's existing read/write filesystem permission in addition to this switch.
 DEEPY_LONG_TEXT_TOOLS_EXPERIMENT = True
 
-DEEPY_QWEN_ENHANCER_IDS = {3, 4, 5, 6, 7}
-_DEEPY_QWEN_VARIANT_LABELS = {3: "Qwen3.5-4B", 4: "Qwen3.5-9B", 5: "Qwen3.8-27B", 6: "Qwen3.8-9B", 7: "Qwen3.8 Flash-Next"}
+DEEPY_QWEN_ENHANCER_IDS = {3, 4, 5, 6, 7, 8}  # the local models of the LM engine
+_DEEPY_QWEN_VARIANT_LABELS = {3: "Qwen3.5-4B", 4: "Qwen3.5-9B", 5: "Qwen3.8-27B", 6: "Qwen3.8-9B", 7: "Qwen3.8 Flash-Next", 8: "Inkling 2 Mini"}
 _DEEPY_QWEN_KV_CACHE_SPECS = {
     3: {"num_kv_cache_layers": 8, "num_key_value_heads": 4, "head_dim": 256, "dtype_bytes": 2, "kvcache_block_size": 256},
     4: {"num_kv_cache_layers": 8, "num_key_value_heads": 4, "head_dim": 256, "dtype_bytes": 2, "kvcache_block_size": 256},
     5: {"num_kv_cache_layers": 16, "num_key_value_heads": 4, "head_dim": 256, "dtype_bytes": 2, "kvcache_block_size": 256},
     6: {"num_kv_cache_layers": 8, "num_key_value_heads": 4, "head_dim": 256, "dtype_bytes": 2, "kvcache_block_size": 256},
     7: {"num_kv_cache_layers": 12, "num_key_value_heads": 2, "head_dim": 256, "dtype_bytes": 2, "kvcache_block_size": 256},
+    # its 8 full-attention passes are paged; its 40 sliding-window passes keep 1,056 positions each whatever the context (fixed_bytes, BF16)
+    8: {"num_kv_cache_layers": 8, "num_key_value_heads": 8, "head_dim": 128, "dtype_bytes": 2, "kvcache_block_size": 256, "fixed_bytes": 40 * 1056 * 2 * 8 * 128 * 2,
+        "draft_bytes": int(0.69 * 2**30) + (57 << 20), "draft_bytes_per_token": 4096},  # its drafter (speculative decoding): weights and head table, then its context cache
 }
 _DEEPY_DEFAULT_GEN_IMAGE_ALIASES = {"Z_Image_Turbo": "Z Image Turbo", **DEEPY_TEMPLATE_CONFIG_MIGRATIONS[DEEPY_TOOL_GEN_IMAGE_KEY]}
 _DEEPY_DEFAULT_EDIT_IMAGE_ALIASES = {"Qwen_Edit": DEEPY_DEFAULT_EDIT_IMAGE, **DEEPY_TEMPLATE_CONFIG_MIGRATIONS[DEEPY_TOOL_EDIT_IMAGE_KEY]}
@@ -355,7 +359,7 @@ def get_gguf_kernels_version() -> str:
         return ""
 
 
-GGUF_KERNELS_VERSION = "1.0.30"  # the GGUF kernels of this WanGP release (docs/INSTALLATION.md), never looked up online
+GGUF_KERNELS_VERSION = "1.0.31"  # the GGUF kernels of this WanGP release (docs/INSTALLATION.md), never looked up online
 GGUF_KERNELS_RELEASE_URL = f"https://github.com/deepbeepmeep/kernels/releases/tag/gguf-v{GGUF_KERNELS_VERSION}"
 
 
@@ -442,8 +446,8 @@ def validate_deepy_version_config(deepy_type: Any, compaction_type: Any, context
     except (TypeError, ValueError):
         enhancer_no = 0
     if normalized_type == DEEPY_TYPE_PRIME:
-        if enhancer_no not in (5, 6, 7):
-            raise ValueError("Deepy Prime requires a Qwen3.8 VL model.")
+        if enhancer_no not in (5, 6, 7, 8):
+            raise ValueError("Deepy Prime requires a Qwen3.8 VL or Inkling 2 model.")
         if normalized_compaction != DEEPY_COMPACTION_TYPE_SUMMARIZE:
             raise ValueError("Deepy Prime requires Summarize compaction.")
     validate_deepy_compaction_config(compaction_type, normalized_tokens, compaction_thinking=compaction_thinking)
@@ -657,14 +661,17 @@ def estimate_deepy_kv_cache_mb(enhancer_enabled: Any, context_tokens: Any, kv_ca
     block_size = max(1, int(spec.get("kvcache_block_size", 256) or 256))
     num_blocks = (tokens + block_size - 1) // block_size
     layers, heads, head_dim = int(spec["num_kv_cache_layers"]), int(spec["num_key_value_heads"]), int(spec["head_dim"])
-    mode = resolve_deepy_kv_cache_quantization(kv_cache_quantization)[0]
-    if mode:
-        from shared.llm_engines.lmgp.layers.kv_formats import parse_layout
-        layout = parse_layout(mode)
-        total_bytes = num_blocks * block_size * layout.body_bytes_per_token(layers, heads, head_dim) + layout.overlay_bytes(layers, heads, head_dim, block_size, 1)
-    else:
-        total_bytes = 2 * layers * num_blocks * block_size * heads * head_dim * int(spec["dtype_bytes"])
-    return _DEEPY_QWEN_VARIANT_LABELS.get(enhancer_no, "Qwen3.5"), int(round(total_bytes / (1024 * 1024)))
+    from shared.llm_engines.lmgp.layers.kv_formats import paged_kv_bytes
+    total_bytes = paged_kv_bytes(layers, heads, head_dim, num_blocks * block_size, resolve_deepy_kv_cache_quantization(kv_cache_quantization)[0], block_size, int(spec["dtype_bytes"]))
+    return _DEEPY_QWEN_VARIANT_LABELS.get(enhancer_no, "Qwen3.5"), int(round((total_bytes + spec.get("fixed_bytes", 0)) / (1024 * 1024)))
+
+
+def estimate_deepy_draft_mb(enhancer_enabled: Any, context_tokens: Any) -> int | None:
+    """The VRAM speculative decoding adds for a model whose drafter keeps a cache of the whole context (None for the others)."""
+    spec = _DEEPY_QWEN_KV_CACHE_SPECS.get(int(enhancer_enabled or 0), {})
+    if "draft_bytes" not in spec:
+        return None
+    return int(round((spec["draft_bytes"] + normalize_deepy_context_tokens(context_tokens) * spec["draft_bytes_per_token"]) / (1024 * 1024)))
 
 
 def format_deepy_context_tokens_label(enhancer_enabled: Any, context_tokens: Any, kv_cache_quantization: Any = "") -> str:
@@ -674,7 +681,9 @@ def format_deepy_context_tokens_label(enhancer_enabled: Any, context_tokens: Any
     if variant_label is None or cache_mb is None:
         return "Context Window Tokens (KV cache: N/A)"
     auto_label = " Auto" if requested_quantization == DEEPY_KV_CACHE_QUANTIZATION_AUTO else ""
-    return f"Context Window Tokens (KV cache ~{cache_mb} MB {describe_deepy_kv_cache_quantization(quantization)}{auto_label} on {variant_label})"
+    draft_mb = estimate_deepy_draft_mb(enhancer_enabled, context_tokens)
+    draft_label = "" if draft_mb is None else f", ~{draft_mb} MB more with Speculative Decoding"
+    return f"Context Window Tokens (KV cache ~{cache_mb} MB {describe_deepy_kv_cache_quantization(quantization)}{auto_label} on {variant_label}{draft_label})"
 
 
 def normalize_deepy_runtime_config(server_config: dict[str, Any] | None) -> dict[str, Any]:
@@ -751,6 +760,7 @@ def get_deepy_default_runtime_config() -> dict[str, Any]:
         DEEPY_REPETITION_PENALTY_KEY: DEEPY_REPETITION_PENALTY_DEFAULT,
         DEEPY_KEPT_KV_CACHES_KEY: DEEPY_KEPT_KV_CACHES_DEFAULT,
         DEEPY_ROUTE_TAIL_SKIP_KEY: False,
+        DEEPY_LOOP_CONTRAST_KEY: False,
         DEEPY_FAST_CONTEXT_READING_KEY: False,
         DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY: "",
         DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY: DEEPY_PRIME_GUIDANCE_DEFAULT,

@@ -173,11 +173,12 @@ def get_gpu_info():
         return "Apple Silicon (MPS)", "APPLE"
 
     try:
-        name = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+        rows = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=uuid,name", "--format=csv,noheader"],
             encoding='utf-8',
             stderr=subprocess.DEVNULL
-        ).strip()
+        ).splitlines()
+        name = "\n".join(name.strip() for uuid, _, name in (row.partition(",") for row in rows) if uuid.strip().startswith("GPU-"))  # without the NPU of RTX Spark laptops (DLA-...)
         return name, "NVIDIA"
     except: pass
 
@@ -311,6 +312,10 @@ def get_env_details(name, env_data):
         return {'error': inspection["error"], 'type': env_type, 'path': dir_name}
     packages = inspection["packages"]
     data = {key: packages.get(distribution) or "Missing" for key, distribution in (("torch", "torch"), ("sageattention", "sageattention"), ("spas_sage_attn", "spas-sage-attn"), ("flash_attn", "flash-attn"))}
+    if packages.get("sparsegp"):
+        data["spas_sage_attn"] = "SparseGP " + packages["sparsegp"]
+    if packages.get("sagegp"):
+        data["sageattention"] = "SageGP " + packages["sagegp"]
     data["triton"] = packages["triton"] or packages["triton-windows"] or "Missing"
     return {**data, "python": inspection["python"], "path": dir_name, "type": env_type}
 
@@ -424,6 +429,9 @@ def install_logic(env_name, env_type, env_path, py_k, torch_k, triton_k, sage_k,
         cmd = resolve_cmd(config['components']['sage'][sage_k]['cmd'])
         cmd = cmd.replace("{py}", "cp" + py_k.replace(".", ""))  # wheels built for each Python version
         if cmd.startswith("http") or cmd.startswith("sageattention"):
+            if "sagegp" in cmd:  # SageGP ships the sageattention package under its own distribution: the old one goes first
+                uninstall = pip.replace(" install", " uninstall", 1).replace("--index-strategy unsafe-best-match ", "")
+                run_cmd(f"{uninstall} sageattention" if uninstall.startswith("uv ") else f"{uninstall} -y sageattention")
             run_cmd(f"{pip} {cmd}")
         else:
             if env_type == "venv" or env_type == "uv":
@@ -435,10 +443,14 @@ def install_logic(env_name, env_type, env_path, py_k, torch_k, triton_k, sage_k,
     if sparge_k:
         cmd = resolve_cmd(config['components']['sparge'][sparge_k]['cmd'])
         if cmd:
+            if sparge_k == "sparsegp":
+                uninstall = pip.replace(" install", " uninstall", 1).replace("--index-strategy unsafe-best-match ", "")
+                run_cmd(f"{uninstall} spas-sage-attn" if uninstall.startswith("uv ") else f"{uninstall} -y spas-sage-attn")
             try:
-                run_pip_component(pip, cmd, env_path=env_path if env_type != "none" else None, component="SpargeAttention")
+                run_pip_component(pip, cmd, env_path=env_path if env_type != "none" else None,
+                                  component="SparseGP" if sparge_k == "sparsegp" else "SpargeAttention")
                 expected_flag = {"RTX_30": "SM80_ENABLED", "RTX_40": "SM89_ENABLED", "RTX_50": "SM89_ENABLED"}.get(gpu_key)
-                if not IS_WIN:
+                if not IS_WIN and sparge_k != "sparsegp":
                     verify_sparge_install(env_type, env_path, expected_flag)
             except Exception as e:
                 print(f"\n[!] SpargeAttention install failed: {e}")
@@ -515,7 +527,7 @@ def do_install_interactive(env_type, config, detected_key):
         torch_k = menu("Torch Version", config['components']['torch'], base['torch'])
         triton_k = menu("Triton", config['components']['triton'], recommended_triton(base, torch_k))
         sage_k = menu("Sage Attention", config['components']['sage'], base['sage'])
-        sparge_k = menu("Sparge Attention", config['components']['sparge'], base.get('sparge'))
+        sparge_k = menu("SparseGP Attention", config['components']['sparge'], base.get('sparge'))
         flash_k = menu("Flash Attention", config['components']['flash'], base['flash'])
         kernels = base['kernels']
 
@@ -911,7 +923,7 @@ def do_upgrade(config, profile_key=None):
     torch_k = menu("Torch Version", config['components']['torch'], rec['torch'])
     triton_k = menu("Triton", config['components']['triton'], recommended_triton(rec, torch_k))
     sage_k = menu("Sage Attention", config['components']['sage'], rec['sage'])
-    sparge_k = menu("Sparge Attention", config['components']['sparge'], rec.get('sparge'))
+    sparge_k = menu("SparseGP Attention", config['components']['sparge'], rec.get('sparge'))
     flash_k = menu("Flash Attention", config['components']['flash'], rec['flash'])
 
     install_logic(env_name, env_data['type'], env_data['path'], py_k, torch_k, triton_k, sage_k, sparge_k, flash_k, rec['kernels'], config, gpu_key=profile_key)

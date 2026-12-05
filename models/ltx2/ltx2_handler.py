@@ -474,6 +474,26 @@ def _notify_control_video_phase2(base_model_type, model_def, inputs, any_outpain
     return ""
 
 
+def _fill_self_refiner_plan(model_def, inputs):
+    """An enabled Self Refiner without rules takes the plan suggested for the first stage's schedule."""
+    if not inputs.get("self_refiner_setting", 0) or not model_def.get("self_refiner", False):
+        return None
+    from shared.utils.self_refiner import fill_automatic_plan
+    custom = (inputs.get("custom_sigmas") or "").split(";")[0].strip()
+    if custom:
+        try:
+            sigmas = [float(value) for value in custom.split(",") if value.strip()]
+        except ValueError:  # malformed custom sigmas: WanGP reports them
+            return None
+    elif model_def.get("ltx2_pipeline", "two_stage") == "distilled" or inputs.get("sample_solver", "") in ("distilled_8_steps", "distilled_8_steps_ancestral"):
+        from .ltx_pipelines.utils.constants import DISTILLED_SIGMA_VALUES
+        sigmas = DISTILLED_SIGMA_VALUES[:-1]
+    else:  # the scheduler's shift also follows the token count: the largest one's schedule
+        from .ltx_core.components.schedulers import LTX2Scheduler
+        sigmas = LTX2Scheduler().execute(steps=int(inputs["num_inference_steps"]), device="cpu")[:-1].tolist()
+    return fill_automatic_plan(inputs, sigmas, max_plans=model_def.get("self_refiner_max_plans", 1))
+
+
 class family_handler:
     @staticmethod
     def query_supported_types():
@@ -792,7 +812,7 @@ class family_handler:
             "overlap_step": 8,
             "overlap_default": 9,
             "window_min": 5,
-            "window_max": 501,
+            "window_max": 961,  # 40 s at 24 fps
             "window_step": 4,
             "window_default": 241,
         }
@@ -913,6 +933,10 @@ class family_handler:
         return download_def
 
     def validate_generative_settings(base_model_type, model_def, inputs):
+        error = family_handler._validate_generative_settings(base_model_type, model_def, inputs)
+        return error if error else _fill_self_refiner_plan(model_def, inputs)
+
+    def _validate_generative_settings(base_model_type, model_def, inputs):
         pipeline_kind = model_def.get("ltx2_pipeline", "two_stage")
         alpha = model_def.get("ltx2_alpha_gen", False)
         layout = model_def.get("ltx2_layout_to_render", False)

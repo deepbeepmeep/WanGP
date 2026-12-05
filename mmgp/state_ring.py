@@ -73,7 +73,11 @@ model's block before it starts (lead()).
 
 A minimal ring (minimal=True, the least VRAM) has one slot, made when its block starts and released once the block has run (after the
 copies reading it): the GPU holds the state of the block running only, nothing between passes; its blocks are not prefetched (each record
-transferred when its block starts, from locked RAM or through the lane; the updated rows go back without the GPU waiting)."""
+transferred when its block starts, from locked RAM or through the lane; the updated rows go back without the GPU waiting).
+
+TensorStateStream schedules different-size records explicitly for layers whose state is read before their forward. Each record uses
+a minimal ring: prefetch the following record, read this one, then write its replacement directly from the producer. One upload stream
+and one save stream serve them all. Pageable records use the same two-way transfer lane as KV updates."""
 import ctypes
 import functools
 import itertools
@@ -1142,11 +1146,12 @@ class StateRing:
             self._save(block, rows, None if resident else slot)
         self._skip(block, skip)
 
-    def _save(self, block, rows, slot):
+    def _save(self, block, rows, slot, sources=None):
         """The updated rows of block (in its slot, or in its tensors kept in VRAM) copied into its record: asynchronously on the ring's save
         stream into locked RAM (its event guards the record and the source), through the lane into pageable RAM (the event guards the
         source, the future the record), blocking into pageable RAM without the lane."""
         ram, locked = self.records[block]
+        sources = self.handles[block] if sources is None else sources
         self._unstage(block)
         lane = None if locked else self._lane()
         if locked or lane is not None:
@@ -1155,20 +1160,20 @@ class StateRing:
             self.save_stream.wait_stream(torch.cuda.current_stream())  # the rows written by the pass
         if locked:
             with torch.cuda.stream(self.save_stream):
-                for target, source in zip([view[rows] for view in self._views(ram)], [tensor[rows] for tensor in self.handles[block]]):
+                for target, source in zip([view[rows] for view in self._views(ram)], [tensor[rows] for tensor in sources]):
                     target.copy_(source, non_blocking=True)  # into locked RAM, which every reader reaches through this event
             event = torch.cuda.Event()
             event.record(self.save_stream)
         elif lane is not None:
             pieces = []
             for index, first, end in self._ranges(block, (rows.start or 0, rows.stop)):
-                source, address = _flat(self.handles[block][index]), ram.data_ptr() + self.layout[index][2]
+                source, address = _flat(sources[index]), ram.data_ptr() + self.layout[index][2]
                 pieces += [(source[start:min(end, start + LANE_PIECE)], min(end, start + LANE_PIECE) - start, address + start) for start in range(first, end, LANE_PIECE)]
             event, future = lane.download(self.save_stream, pieces)
             if future is not None:
                 self.writebacks[block] = future
         else:
-            for target, source in zip([view[rows] for view in self._views(ram)], [tensor[rows] for tensor in self.handles[block]]):
+            for target, source in zip([view[rows] for view in self._views(ram)], [tensor[rows] for tensor in sources]):
                 target.copy_(source)  # blocking (device to host)
             event = None
         if event is not None:
@@ -1286,3 +1291,71 @@ class StateRing:
         for module in self.modules:
             _unhook(module, self)
         self.modules = []
+
+
+class TensorStateStream:
+    """Independent variable-size records for layers which read state before their forward and return its replacement.
+
+    Each record uses a minimal StateRing. The caller prefetches the next record while consuming the current one.
+    All writes use one save stream and the same revision, event and pageable transfer paths as KV updates.
+    """
+    def __init__(self, device, manager, name):
+        self.device, self.manager, self.name = device, manager, name
+        self.uploads = getattr(manager, "transfer_stream", None)
+        if self.uploads is None:
+            self.uploads = torch.cuda.Stream(device)
+        self.saves = torch.cuda.Stream(device)
+        self.records = []
+
+    def new_record(self):
+        record = _TensorRecord(1, self.device, self.manager, self.name, minimal=True)
+        record.upload_stream = self.uploads
+        record.save_stream = self.saves
+        self.records.append(record)
+        return record
+
+    def release(self):
+        for record in self.records:
+            record.release()
+        self.records.clear()
+
+
+class _TensorRecord(StateRing):
+    def _stream(self):
+        return self.upload_stream
+
+    def prefetch(self):
+        self._ensure_slots()
+        self.lead(0)
+
+    def read(self):
+        self.fetch(0)
+        return self.handles[0][0].as_strided(self.shape, self.strides)
+
+    def write(self, tensor, capacity=0):
+        """Archive the produced tensor asynchronously. Its storage may be dropped immediately and must stay unmodified during transfer."""
+        # A causal cache is commonly channels-last. Move its dense storage in physical order;
+        # preserve that layout on read and compact strided views with gaps.
+        order = sorted(range(tensor.ndim), key=tensor.stride, reverse=True)
+        dense = tensor.permute(order).contiguous()
+        flat = dense.view(-1)
+        self.shape = tensor.shape
+        self.strides = dense.permute([order.index(dim) for dim in range(tensor.ndim)]).stride()
+        if self.slots is not None:
+            # A speculative read may be replaced before its layer consumes it. Finish reading its RAM
+            # before the save stream overwrites the record, including uploads queued by the lane's copier.
+            current = torch.cuda.current_stream(self.device)
+            self._slot_filled(0, current)
+            current.wait_event(self.ready[0])
+            self.end(0)
+        length = flat.numel()
+        if self.capacity is not None and (length > self.capacity[0][0][0] or flat.dtype != self.capacity[0][1]):
+            self._free()
+        if self.capacity is None:
+            self._prepare(0, [((max(capacity, length),), flat.dtype)])
+        capacity = self.capacity[0][0][0]
+        self._skip(0, slice(length, capacity))
+        self.stored.add(0)
+        # The producer owns this storage already. Save directly from it, including the first write.
+        self._save(0, slice(0, length), None, sources=(flat,))
+        flat.record_stream(self.save_stream)

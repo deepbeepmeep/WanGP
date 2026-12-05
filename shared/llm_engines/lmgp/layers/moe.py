@@ -50,6 +50,21 @@ class SigmoidBiasRouter(nn.Module):
         return sigmoid_bias_topk(F.linear(x.float(), self.weight.float()), self.e_score_correction_bias, self.top_k, self.normalize, self.scaling)
 
 
+class SoftmaxRouter(nn.Module):
+    """Router of DeepSeek-V2-style MoE layers: float32 logits of an unquantized weight, softmax top-k, weights optionally normalized, then scaled."""
+    def __init__(self, hidden, experts, top_k, normalize, scaling):
+        super().__init__()
+        self.top_k, self.normalize, self.scaling = top_k, normalize, scaling
+        self.weight = nn.Parameter(torch.zeros(experts, hidden))
+        # precision lock: the routing stays unquantized (ConvRot exports skip the module) and the weight as stored
+        self._lock_dtype = torch.float32
+        self.weight._lock_dtype = None
+
+    def forward(self, x):
+        ids, weights = softmax_topk(F.linear(x.float(), self.weight.float()), self.top_k, self.normalize)
+        return ids, weights if self.scaling == 1 else weights * self.scaling
+
+
 def routed_experts(experts, x, ids, weights, packed=None, meanwhile=None):
     """[rows, hidden] sum of the selected experts in x's dtype (float32 accumulation). meanwhile: work of the caller that does not read the result, queued while the CPU computes its
     experts (a decoding pass), else run first."""

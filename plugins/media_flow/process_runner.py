@@ -11,6 +11,7 @@ import gradio as gr
 from PIL import Image
 
 from shared.utils.hdr import VIDEO_PROMPT_HDR_OUTPUT_FLAG
+from shared.utils.side_files import saved_side_files
 from shared.utils.utils import has_image_file_extension
 from postprocessing import parameter_ui
 
@@ -29,6 +30,7 @@ from . import status_ui
 from . import video_buffers as video
 from .mux_session import MuxSession
 from .run_preparation import ProcessInfoExit, prepare_run
+from shared.utils.svg_files import open_image
 
 
 @dataclass(frozen=True)
@@ -208,6 +210,16 @@ class ProcessRunner:
         return sum(1 for item in list(state.get("items") or []) if str(item.get("status") or "") == "failed")
 
     @staticmethod
+    def _batch_completion_status(state: dict, media_kind: str, message: str):
+        items = state["items"]
+        elapsed_seconds = sum(item["elapsed_seconds"] for item in items)
+        if media_kind == "image":
+            return status_ui.render_process_status_html("Batch Completed", message, elapsed_seconds=elapsed_seconds, eta_seconds=0)
+        total = sum(item["chunks_total"] for item in items)
+        completed = sum(item["chunks_completed"] for item in items)
+        return status_ui.render_chunk_status_html(total, completed, total, "Batch Completed", message, elapsed_seconds=elapsed_seconds, eta_seconds=0)
+
+    @staticmethod
     def _batch_resume_index(state: dict, total_items: int) -> int:
         for index, item in enumerate(list(state.get("items") or [])[:total_items]):
             if str(item.get("status") or "") not in {"success", "failed"}:
@@ -297,10 +309,17 @@ class ProcessRunner:
     def _move_image_output(self, generated_path: str, target_path: str) -> str:
         generated = Path(generated_path)
         target = Path(target_path)
+        if generated.suffix.lower() != target.suffix.lower():  # a processor's own format (an SVG drawing) keeps its extension
+            target = target.with_suffix(generated.suffix)
         target.parent.mkdir(parents=True, exist_ok=True)
         if generated.resolve() == target.resolve():
             return str(target)
         shutil.copy2(str(generated), str(target))
+        companions = saved_side_files(generated)  # the files a processor saved beside its output (an SVG beside its picture) follow it
+        for suffix, companion in companions.items():
+            shutil.copy2(str(companion), str(target.with_name(target.stem + suffix)))
+        if companions:
+            target.with_name(target.name + ".wangp-files.json").write_text(generated.with_name(generated.name + ".wangp-files.json").read_text(encoding="utf-8"), encoding="utf-8")
         return str(target)
 
     def _start_image_process(self, request: RunRequest, process_definition: dict, system_handler, *, process_display_name: str, active_process_strength: float, use_lora_strength_override: bool, active_target_ratio: str, system_target_control: str, batch_internal: bool, batch_name: str, batch_source_path: str):
@@ -419,7 +438,7 @@ class ProcessRunner:
                 image_preview = self._image_preview_from_result(result)
                 try:
                     if image_preview is None:
-                        with Image.open(final_output_path) as preview:
+                        with open_image(final_output_path) as preview:
                             image_preview = preview.copy()
                     if image_preview is not None:
                         try:
@@ -522,7 +541,7 @@ class ProcessRunner:
             message = "Batch already completed. Nothing to do."
             gr.Info(message)
             yield self.ui_update(
-                status_ui.render_process_status_html("Batch Completed", message) if media_kind == "image" else status_ui.render_chunk_status_html(0, 0, 0, "Batch Completed", message),
+                self._batch_completion_status(batch_state, media_kind, message),
                 self.ui_skip,
                 self.ui_skip,
                 batch_status=status_ui.render_batch_status_html(len(items), completed_files, len(items), "", message, failed_files),
@@ -604,7 +623,7 @@ class ProcessRunner:
                     result = ProcessRunResult(source_path=item.source_path, output_path=item.output_path, success=False, message=common.get_error_message(exc) or str(exc))
                 elapsed_seconds = max(0.0, time.time() - file_started_at)
                 item_state["ended_at"] = batch_queue.now_iso()
-                item_state["elapsed_seconds"] = elapsed_seconds
+                item_state["elapsed_seconds"] += elapsed_seconds
                 item_state["actual_output_path"] = result.output_path
                 item_state["chunks_completed"] = int(result.chunks_completed)
                 item_state["chunks_total"] = int(result.chunks_total)
@@ -632,7 +651,7 @@ class ProcessRunner:
             batch_queue.write_state(files.state_path, batch_state)
             batch_queue.append_log(files.log_path, "completed", batch_name=batch_name, total_files=len(items), completed_files=completed_files, failed_files=failed_files)
             yield self.ui_update(
-                status_ui.render_process_status_html("Batch Completed", f"Batch completed. {completed_files} file(s) processed.") if media_kind == "image" else status_ui.render_chunk_status_html(0, 0, 0, "Batch Completed", f"Batch completed. {completed_files} file(s) processed."),
+                self._batch_completion_status(batch_state, media_kind, f"Batch completed. {completed_files} file(s) processed."),
                 self.ui_skip,
                 self.ui_skip,
                 batch_status=status_ui.render_batch_status_html(len(items), completed_files, len(items), "", "Completed.", failed_files),
