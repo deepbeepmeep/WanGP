@@ -207,7 +207,7 @@ def encode_frames(frames, output_path: str, fps: float, *, video_codec: str | No
     width, height = first.size
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
     command = [_get_ffmpeg_path(), "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", f"{fps:g}", "-i", "pipe:0",
-               *(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"] if width % 2 or height % 2 else []), *get_video_encode_args(video_codec, video_container),
+               *(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"] if width % 2 or height % 2 else []), *get_video_encode_args(video_codec, video_container, size=(width + width % 2, height + height % 2)),
                *(["-movflags", "+faststart"] if str(video_container or "mp4").strip().lower() == "mp4" else []), output_path]
     _pipe_frames(command, first, frames, "ffmpeg could not encode the frames.")
     return output_path
@@ -229,7 +229,7 @@ def overlay_frames(frames, video_path: str, output_path: str, fps: float, start_
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
     command = [_get_ffmpeg_path(), "-y", "-v", "error", "-i", video_path, "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{first.width}x{first.height}", "-framerate", f"{fps:g}", "-i", "pipe:0",
                "-filter_complex", f"[1:v]setpts=PTS-STARTPTS+{float(start_s):g}/TB[drawing];[0:v][drawing]overlay=eof_action=pass[video]", "-map", "[video]", "-map", "0:a?", "-map", "0:s?",
-               *get_video_encode_args(video_codec, video_container), *(["-c:a", "copy"] if os.path.splitext(video_path)[1].lower() == output_extension else _get_mp4_audio_encode_args(audio_codec)), *subtitle_args,
+               *get_video_encode_args(video_codec, video_container, size=first.size), *(["-c:a", "copy"] if os.path.splitext(video_path)[1].lower() == output_extension else _get_mp4_audio_encode_args(audio_codec)), *subtitle_args,
                *(["-movflags", "+faststart"] if str(video_container or "mp4").strip().lower() == "mp4" else []), output_path]
     _pipe_frames(command, first, frames, "ffmpeg could not draw over the video.")
     return output_path
@@ -282,7 +282,7 @@ def merge_videos(videos: list[str], output_path: str, *, transitions: str | list
             total += duration - transition_s
         video, sound = f"[vj{index}]", f"[aj{index}]"
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-    command = [arg for path in videos for arg in ("-i", path)] + ["-filter_complex", ";".join(filters), "-map", video, *(["-map", sound] if audio else []), *get_video_encode_args(video_codec, video_container)]
+    command = [arg for path in videos for arg in ("-i", path)] + ["-filter_complex", ";".join(filters), "-map", video, *(["-map", sound] if audio else []), *get_video_encode_args(video_codec, video_container, size=(width, height))]
     if audio:
         command += _get_mp4_audio_encode_args(audio_codec)
     if str(video_container or "mp4").strip().lower() == "mp4":
@@ -431,7 +431,7 @@ def side_by_side_media(source_paths: list[str], output_path: str, layout: str | 
         audio_index = next((index for index, (path, is_video) in enumerate(zip(source_paths, videos)) if is_video and _has_audio_stream(path)), None)
         if audio_index is not None:
             cmd += ["-map", f"{audio_index}:a:0", "-af", "apad", *_get_mp4_audio_encode_args(audio_codec)]
-        cmd += [*get_video_encode_args(video_codec, video_container), "-t", duration_text]
+        cmd += [*get_video_encode_args(video_codec, video_container, size=(output_width, output_height)), "-t", duration_text]
         if str(video_container or "mp4").strip().lower() == "mp4":
             cmd += ["-movflags", "+faststart"]
         cmd += [output_path]
@@ -458,12 +458,15 @@ def view_clip(view_path: str, cut_dir: str | os.PathLike | None = None) -> str:
         output_path = os.path.join(cut_dir, name + extension)
     else:
         output_path = os.path.join(os.path.dirname(view_path), ".cut", os.path.basename(view_path))
+    if not output_path.lower().endswith(".mp4"):  # cut to H.264 / AAC below: an MP4 whatever the source's container (a .webm muxer rejects them)
+        output_path += ".mp4"
     if not os.path.isfile(output_path):
         fps = get_precise_video_fps(view["source"]) or float(get_video_info(view["source"])[0])
         start_s, seconds = view["start_frame"] / fps, (view["end_frame"] - view["start_frame"] + 1) / fps
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         _run_ffmpeg(["-i", view["source"], "-vf", f"select=between(n\\,{view['start_frame']}\\,{view['end_frame']}),setpts=PTS-STARTPTS", "-frames:v", str(view["end_frame"] - view["start_frame"] + 1), "-map", "0:v:0", "-map", "0:a?",
-                     "-af", f"atrim=start={start_s:.6f}:duration={seconds:.6f},asetpts=PTS-STARTPTS", "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", output_path])
+                     "-af", f"atrim=start={start_s:.6f}:duration={seconds:.6f},asetpts=PTS-STARTPTS", "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", output_path[:-4] + ".part.mp4"])
+        os.replace(output_path[:-4] + ".part.mp4", output_path)  # a failed cut leaves no file that later calls would take for the clip
     return output_path
 
 
@@ -480,8 +483,9 @@ def extract_video(source_path: str, output_path: str, start_time: float | int = 
     cmd = ["-ss", start_str, "-i", source_path]
     if duration_str is not None:
         cmd += ["-t", duration_str]
+    source = _probe_video_stream(source_path)
     cmd += ["-map", "0:v:0", "-map", "0:a?"]
-    cmd += get_video_encode_args(video_codec, video_container)
+    cmd += get_video_encode_args(video_codec, video_container, size=(int(source["width"]), int(source["height"])))
     cmd += _get_mp4_audio_encode_args(audio_codec)
     if str(video_container or "mp4").strip().lower() == "mp4":
         cmd += ["-movflags", "+faststart"]
@@ -957,7 +961,8 @@ def resize_crop_video(source_path: str, output_path: str, *, width: int | None =
         filters.append(f"scale={scale_w}:{scale_h}")
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
     cmd = ["-i", source_path, "-vf", ",".join(filters), "-map", "0:v:0", "-map", "0:a?"]
-    cmd += get_video_encode_args(video_codec, video_container)
+    size = (cropped_width, cropped_height) if width is None and height is None else (int(width) if width is not None else round(cropped_width * int(height) / cropped_height), int(height) if height is not None else round(cropped_height * int(width) / cropped_width))
+    cmd += get_video_encode_args(video_codec, video_container, size=size)
     cmd += _get_mp4_audio_encode_args(audio_codec)
     if str(video_container or "mp4").strip().lower() == "mp4":
         cmd += ["-movflags", "+faststart"]

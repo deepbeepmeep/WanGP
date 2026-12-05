@@ -5,6 +5,16 @@ separated by commas, for example "attention_mode='sage2', memory_profile=4". Onl
 import ast
 
 OVERRIDE_DEFAULTS = {"memory_profile": -1, "compilation": "", "attention_mode": "", "transformer_quantization": "", "text_encoder_quantization": ""}
+ATTENTION_MODE_ALIASES = {"sol": "sol3", "xformers": "sdpa", "radial": "auto"}  # removed attention modes that saved settings and API calls may still name
+
+
+def resolve_aliases(values):
+    """The overrides with removed attention modes replaced by the mode that serves them."""
+    mode = values.get("attention_mode")
+    for alias, current in ATTENTION_MODE_ALIASES.items():
+        if mode == alias:
+            return {**values, "attention_mode": current}
+    return values
 
 
 def parse_overrides(text):
@@ -23,10 +33,11 @@ def parse_overrides(text):
     unknown = [name for name in values if name not in OVERRIDE_DEFAULTS]
     if unknown:
         raise ValueError(f"Unknown override{'s' if len(unknown) > 1 else ''} {', '.join(unknown)}: the overrides are {', '.join(OVERRIDE_DEFAULTS)}")
-    return values
+    return resolve_aliases(values)
 
 
 def format_overrides(values):
+    values = resolve_aliases(values)
     return ", ".join(f"{name}={values[name]!r}" for name, default in OVERRIDE_DEFAULTS.items() if name in values and values[name] != default)
 
 

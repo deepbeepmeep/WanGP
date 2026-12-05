@@ -48,7 +48,7 @@ _TRANSPORT_ALIASES = {
     "streamable-http": "streamable-http",
     "streamable_http": "streamable-http",
 }
-_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".svg"}
 _AUDIO_EXTENSIONS = {".wav", ".mp3", ".aac", ".m4a", ".flac", ".ogg", ".opus"}
 _VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
 _MESH_EXTENSIONS = set(MESH_EXTENSIONS)  # every mesh format the loader reads; the 3D gallery itself stores GLB and splat PLY
@@ -963,9 +963,9 @@ def _register_gallery_media(session, path: str) -> dict[str, Any]:
         if not media_type:
             raise ValueError(f"Unsupported media file extension: {Path(resolved_path).suffix}")
         if media_type == "image":
-            from PIL import Image
+            from shared.utils.svg_files import open_image
 
-            with Image.open(resolved_path) as image:
+            with open_image(str(resolved_path)) as image:
                 image.verify()
         elif media_type == "video":
             from shared.utils.video_decode import probe_video_stream_metadata
@@ -1690,16 +1690,18 @@ def build_server_for_session(session, settings: dict[str, Any] | None = None, to
 
     jobs = _JobStore(session)
     agent_instructions = None
-    plugin_instructions = ""
+    routing_instructions = ""
     if api_version == "2.1":
         from .plugin_toolbox import instructions as plugin_toolbox_instructions
-        from .skills import SkillMCP
+        from .skills import SkillStore, skill_mcp
 
-        plugin_instructions = plugin_toolbox_instructions()  # routing declared by the enabled plugins, for Prime and external agents alike
+        skills = SkillStore(session._root / "user_skills")
+        # The enabled plugins' routing and the user's skills, for Prime and external agents alike, taken once per server (a Prime session)
+        routing_instructions = "\n\n".join(part for part in (plugin_toolbox_instructions(), skills.instructions()) if part)
         if not compact_model_tools:  # Prime already carries these rules in its system prompt
             from shared.deepy import load_agent_instructions
-            agent_instructions = "\n\n".join(part for part in (_AGENT_INSTRUCTIONS_HEADER, load_agent_instructions(), plugin_instructions) if part)
-        mcp = SkillMCP("WanGP", instructions=agent_instructions, skills_root=session._root / "user_skills", **dict(settings or {}))
+            agent_instructions = "\n\n".join(part for part in (_AGENT_INSTRUCTIONS_HEADER, load_agent_instructions(), routing_instructions) if part)
+        mcp = skill_mcp("WanGP", instructions=agent_instructions, skills=skills, **dict(settings or {}))
     else:
         mcp = FastMCP("WanGP", **dict(settings or {}))
     default_job_event_limit = max(0, min(int(default_job_event_limit), _MAX_STORED_EVENTS))
@@ -1843,7 +1845,7 @@ def build_server_for_session(session, settings: dict[str, Any] | None = None, to
             return agent_instructions
         if api_version != "1":
             guide = f"WanGP MCP API {api_version}. Use toolbox descriptions to choose a domain. Use declared shortcuts and known call recipes directly; otherwise discover actions, read the selected contract, then execute. Reuse known contracts. Specialized workflows are available in wangp://guides/workflows."
-            return f"{guide}\n\n{plugin_instructions}" if plugin_instructions else guide
+            return f"{guide}\n\n{routing_instructions}" if routing_instructions else guide
         return _AGENT_GUIDE_PATH.read_text(encoding="utf-8")
 
     def legacy_model_tool(function):
@@ -2064,7 +2066,8 @@ def build_server_for_session(session, settings: dict[str, Any] | None = None, to
         if len(matches) != 1:
             raise ValueError(f"Post-processing process '{process_id}' is {'not available' if not matches else 'ambiguous'} for {media_type}.")
         process_def = matches[0]
-        normalized_parameters, error = postprocessing_catalog.normalize_parameters(process_def, parameters)
+        mcp_parameter_defs = [{**parameter, "name": _POSTPROCESS_PATH_PARAMETERS.get(parameter["name"], parameter["name"])} for parameter in process_def.get("parameters", ())]  # the names discovery shows
+        normalized_parameters, error = postprocessing_catalog.normalize_parameters({**process_def, "parameters": mcp_parameter_defs}, parameters)
         if error:
             raise ValueError(error)
         for parameter_name in set(_POSTPROCESS_PATH_PARAMETERS.values()) & normalized_parameters.keys():

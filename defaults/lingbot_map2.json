@@ -1,0 +1,14 @@
+{
+    "model": {
+        "name": "LingBot-Map 2.0 Base Streaming",
+        "architecture": "lingbot_map2",
+        "description": "Reconstructs a coloured 3D scene and the camera path from an ordered sequence of photos or a video. Supply at least eight overlapping views of a static scene. The reconstruction has relative scale.",
+        "group": "recon3d",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/lingbot_map2_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/lingbot_map2_int8_convrot.safetensors"
+        ]
+    },
+    "prompt": "Courtyard walk",
+    "batch_size": 1
+}

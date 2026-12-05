@@ -1,13 +1,16 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from models import goals_3d
+from models.lingbot_map2 import settings as lingbot
 
 from .prompts import (DA3_DEEPY_INFOS, DA3_INFOS, DEEPY_PROMPT_INFOS, MAPANYTHING_DEEPY_INFOS, MAPANYTHING_INFOS, MOGE2_DEEPY_INFOS, MOGE2_INFOS,
                       PROMPT_INFOS)
 from .settings import CUSTOM_SETTINGS, MOGE2_MODES
 
-ARCHITECTURES = ["moge2", "mapanything", "da3_points"]
-INFOS = {"moge2": (MOGE2_INFOS, MOGE2_DEEPY_INFOS), "mapanything": (MAPANYTHING_INFOS, MAPANYTHING_DEEPY_INFOS), "da3_points": (DA3_INFOS, DA3_DEEPY_INFOS)}
+ARCHITECTURES = ["moge2", "mapanything", "da3_points", lingbot.ARCH]
+INFOS = {"moge2": (MOGE2_INFOS, MOGE2_DEEPY_INFOS), "mapanything": (MAPANYTHING_INFOS, MAPANYTHING_DEEPY_INFOS), "da3_points": (DA3_INFOS, DA3_DEEPY_INFOS),
+         lingbot.ARCH: (lingbot.INFOS, lingbot.DEEPY_INFOS)}
 SPECIALITIES = {
+    lingbot.ARCH: [lingbot.SPECIALITY],
     "moge2": [{"name": "photo to 3D", "aliases": ["point cloud", "depth to 3D", "2.5D mesh"],
                "description": "Turns one photo into a metric point cloud or a textured mesh of its visible surface."}],
     "mapanything": [{"name": "multi-view reconstruction", "aliases": ["photogrammetry", "video to 3D", "camera poses", "point cloud"],
@@ -57,7 +60,7 @@ class family_handler:
             "inference_steps": False,
             "lock_inference_steps": True,
             "image_batch_size_max": 1,
-            "custom_settings": [one.copy() for one in CUSTOM_SETTINGS[base_model_type]],
+            "custom_settings": [one.copy() for one in (lingbot.SETTINGS if base_model_type == lingbot.ARCH else CUSTOM_SETTINGS[base_model_type])],
             "prompt_enhancer_def": {"selection": [], "labels": {}, "default": ""},
             "profiles_dir": [base_model_type],
             "infos": infos,
@@ -81,10 +84,14 @@ class family_handler:
                 "skip_video_guide_preprocess": True,  # generate() samples its frames from the file
                 "video_guide_label": "Reference Video",
             })
+        if base_model_type == lingbot.ARCH:
+            extra_model_def["capability_overrides"] = {"text_to_3d": False}
         return extra_model_def
 
     @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
+        if base_model_type == lingbot.ARCH:
+            return [{"repoId": "DeepBeepMeep/3D", "sourceFolderList": [lingbot.ARCH], "fileList": [[lingbot.CONFIG_FILE]]}]
         if base_model_type != "da3_points":
             return []
         from preprocessing.depth_anything_v3.assets import query_download_def
@@ -93,12 +100,18 @@ class family_handler:
 
     @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):
+        if base_model_type == lingbot.ARCH and "V" not in inputs["video_prompt_type"] and ("I" not in inputs["video_prompt_type"] or len(inputs["image_refs"] or []) < 8):
+            return "LingBot-Map 2.0 needs at least eight ordered photos or video frames."
         if base_model_type != "moge2" and "I" not in inputs["video_prompt_type"] and "V" not in inputs["video_prompt_type"]:
             return "Add Photos, a Reference Video or both to reconstruct."
         return None
 
     @staticmethod
     def load_model(model_filename, model_type, base_model_type, model_def, save_quantized=False, **kwargs):
+        if base_model_type == lingbot.ARCH:
+            from models.lingbot_map2.pipeline import Pipeline
+            model = Pipeline(model_filename[0], model_type, save_quantized)
+            return model, {"transformer": model.transformer}
         from .recon3d_main import model_factory
 
         model = model_factory(model_filename, model_type, base_model_type, save_quantized=save_quantized)

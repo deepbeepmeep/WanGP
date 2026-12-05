@@ -123,7 +123,8 @@ def convert_to_quanto(state_dict, default_dtype, verboseLevel=1, detection=None,
     for spec in specs:
         base = spec["name"]
         state_dict[base + ".weight._data"] = state_dict.pop(base + ".weight")
-        state_dict[base + ".weight._s_rel"] = state_dict.pop(base + ".weight_s_rel")
+        s_rel = state_dict.pop(base + ".weight_s_rel")  # relative group scales are E4M3: some exporters store their bytes as U8, which a numeric cast reads as 0-255
+        state_dict[base + ".weight._s_rel"] = s_rel.view(torch.float8_e4m3fn) if s_rel.dtype == torch.uint8 else s_rel
         state_dict[base + ".weight._s_channel"] = state_dict.pop(base + ".weight_s_channel")
         if spec["codebook"] is not None:
             state_dict[base + ".weight._codebook"] = state_dict.pop(base + ".weight_codebook")
@@ -515,6 +516,11 @@ class _W4A8RowProjection:
     @staticmethod
     def rows(module, prepared, start, stop):
         return _w4a8_rows(prepared, module.weight, module.bias, start, stop)
+
+    @staticmethod
+    def slice_input(prepared, start, stop):  # rows of the input (offload.linear_input_rows): activations quantized per row
+        activation, activation_scale, correction_input, dtype = prepared
+        return activation[start:stop], activation_scale[start:stop], None if correction_input is None else correction_input[start:stop], dtype
 
 
 from mmgp import offload
