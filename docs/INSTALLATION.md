@@ -247,6 +247,35 @@ python -m pip uninstall -y spas-sage-attn
 python -m pip install https://github.com/deepbeepmeep/SparseGP/releases/download/v1.2.2/sparsegp-1.2.2-py3-none-any.whl
 ```
 
+#### Windows Install Sparge Attention for Pytorch 2.7.1 / Python 3.10 / Cuda 12.8
+```
+pip install https://github.com/woct0rdho/SpargeAttn/releases/download/v0.1.0-windows.post3/spas_sage_attn-0.1.0%2Bcu128torch2.7.1.post3-cp39-abi3-win_amd64.whl
+```
+
+#### Linux Install Sparge Attention
+For the recommended **Python 3.11 / PyTorch 2.10 / CUDA 13** environment the installer uses a prebuilt wheel, no compilation needed:
+```
+# run with WanGP's environment activated
+pip install https://github.com/deepbeepmeep/kernels/releases/download/SpargeAttn/spas_sage_attn-0.1.0%2Bcu130torch2.10-cp311-cp311-linux_x86_64.whl
+```
+The `cp311` part of the file name (it appears twice) is the Python version (3.11) and must match your environment's Python. On Python 3.10 or 3.12 no wheel exists and you have to build SpargeAttn yourself.
+
+Activate your WanGP Python environment before running the build commands; SpargeAttn compiles against that environment and invokes `python` from `PATH` to generate its kernels.
+
+A plain source build on CUDA 13 stops with `error: identifier "__assert_fail" is undefined` in `cuda_fp8.hpp`, `cuda_fp6.hpp` or `cuda_fp4.hpp`: CUDA 13 calls `assert()` inside `__forceinline__` host/device functions, `assert()` expands to `__assert_fail()`, and nvcc's device frontend does not know that symbol. Passing `-DNDEBUG` to nvcc disables the assert macro and the build completes:
+```
+python -m pip install ninja wheel packaging
+NVCC_PREPEND_FLAGS='-DNDEBUG' python -m pip install --no-build-isolation git+https://github.com/woct0rdho/SpargeAttn.git
+```
+
+`NVCC_PREPEND_FLAGS` is read by nvcc itself and prepended to every invocation, so the flag works with any torch version and nothing inside SpargeAttn has to be edited.
+
+`scripts/install-spargeattn.sh` runs the whole build for you: it exports `NVCC_PREPEND_FLAGS='-DNDEBUG'`, puts the build environment's `bin` directory first on `PATH`, patches the generator call and checks the installed kernels. The second problem is silent: SpargeAttn runs its kernel generators with a bare `python` and ignores their exit status, so when `python` is not the build interpreter (pyenv shim, unactivated virtual environment) the wheel ships without kernels and `_qattn_sm89` cannot be imported.
+```
+scripts/install-spargeattn.sh
+```
+To cut the build time, set `TORCH_CUDA_ARCH_LIST` to your GPU family only: `8.6` for RTX 30xx, `8.9` for RTX 40xx, `12.0` for RTX 50xx.
+
 Select **Sol3** in **Configuration → Performance → Attention Type** or under generation overrides. Eligible bidirectional self-attention uses INT8 mixed-block routing. When Sol3 is selected, **Settings → Configs → Sol3 Tau** sets its routing threshold (default 0.8). Conditioning, VAE decoding, cross-attention, masked calls and short sequences use a compatible dense backend. The same seed can give visibly different results from Sage2. In the SparseGP clip comparison, MiniMax H3 changed more than Wan 2.2. The first-step precision checkbox also protects the first transformer block in later steps. See the [SparseGP README](https://github.com/deepbeepmeep/SparseGP#attention-modes) for kernel coverage.
 
 For a token mask, both the attention kit and direct attention calls prefer the masked SageGP/SageAttention 2 core, followed by mask-capable SageAttention 1 on Turing, then PyTorch SDPA. SageGP ships the SageAttention 2 interface used by that core. Selecting SDPA explicitly keeps SDPA. Ming Design, Krea 2 and HunyuanVideo can omit padding rows when their conditioning allows it.
