@@ -14,7 +14,7 @@ from shared.utils import files_locator as fl
 
 
 VIDEO_FILE_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".mpeg", ".mpg", ".ogv"}
-IMAGE_FILE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".pjpeg"}
+IMAGE_FILE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".pjpeg", ".svg"}
 CHECKPOINT_FILE_EXTENSIONS = {".safetensors", ".safetensor", ".sft", ".ckpt", ".bin", ".binn", ".pt", ".pth", ".gguf", ".onnx"}
 LAST_DIRECTORY_CONFIG_KEY = "local_file_picker_last_dir"
 _server_config: dict | None = None
@@ -160,6 +160,7 @@ class LocalFilePickerTextbox:
         browse_label: str = "\U0001F4C2",
         browse_tooltip: str | None = None,
         lines: int | None = None,
+        placeholder: str | None = None,
         textbox_scale: int = 8,
         button_min_width: int = 34,
         browser_height: int = 320,
@@ -177,6 +178,7 @@ class LocalFilePickerTextbox:
         self.browse_tooltip = browse_tooltip or ("Browse local files" if self.multiselect else "Browse local file")
         self.tooltip_class = f"wangp-local-file-picker-tooltip-{next(_tooltip_counter)}"
         self.lines = lines if lines is not None else (4 if self.multiselect else 1)
+        self.placeholder = placeholder
         self.textbox_scale = textbox_scale
         self.button_min_width = button_min_width
         self.browser_height = browser_height
@@ -201,7 +203,7 @@ class LocalFilePickerTextbox:
     def mount(self) -> gr.Textbox:
         gr.HTML(f"<style>{self.get_css()}{self._tooltip_css()}</style>", elem_classes=["wangp-local-file-picker-style"])
         with gr.Column(elem_classes=["wangp-local-file-picker-field", self.tooltip_class]):
-            self.textbox = gr.Textbox(label=self.label, value=self.value, lines=self.lines, scale=self.textbox_scale)
+            self.textbox = gr.Textbox(label=self.label, value=self.value, lines=self.lines, placeholder=self.placeholder, scale=self.textbox_scale)
             self.browse_button = gr.Button(self.browse_label, min_width=1, elem_classes=["wangp-local-file-picker-browse-btn"])
         self._mount_popup()
         self._wire_events()
@@ -300,8 +302,8 @@ class LocalFilePickerTextbox:
             current_paths.extend(selected)
             return self._format_paths(current_paths, compress_root), gr.update()
         selected_text = self._format_paths(selected, compress_root)
-        if not selected_text:
-            return gr.skip(), gr.update(visible=True)
+        if not selected_text:  # an emptied list (a folder reload answering after the pick) leaves the pop-up as it is
+            return gr.skip(), gr.skip()
         current_text = self._format_paths(self._parse_text(current_text, compress_root), compress_root)
         return selected_text, gr.update(visible=selected_text == current_text and bool(selected_text))
 
@@ -630,6 +632,10 @@ class LocalFilePickerTextbox:
 .wangp-local-file-picker-content .file-explorer,
 .wangp-local-file-picker-content [data-testid="file-explorer"] {
     overflow-y: auto !important;
+}
+/* Gradio marks a closed folder's arrow, the only control that opens it, with the class "hidden": a page-wide .hidden rule must not remove it. */
+.wangp-local-file-picker-content .file-wrap .icon.hidden {
+    display: inline-flex !important;
 }
 .wangp-local-file-picker-exit-btn {
     align-self: flex-end !important;

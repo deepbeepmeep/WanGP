@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import weakref
 from copy import copy
 import torch
 import torch.distributed as dist
@@ -31,9 +33,11 @@ except Exception:  # pragma: no cover
 
 try:
     from fla.modules import FusedRMSNormGated, ShortConvolution
+    from fla.modules import fused_norm_gate as _fla_fused_norm_gate
 except Exception:  # pragma: no cover
     FusedRMSNormGated = None
     ShortConvolution = None
+    _fla_fused_norm_gate = None
 
 _DEFAULT_FLASH_ATTN_VARLEN_FUNC = flash_attn_varlen_func
 _DEFAULT_FAST_CHUNK_GATED_DELTA_RULE = fast_chunk_gated_delta_rule
@@ -71,7 +75,7 @@ def configure_qwen35_safe_legacy_kernels(enabled: bool) -> None:
 
 from ..layers.activation import SiluAndMul
 from ..layers.attention import Attention, _efficient_causal_attention
-from shared.kernels.dispatch import choose
+from shared.kernels.dispatch import capability, choose, triton_dtype_supported
 try:
     from shared.kernels import static_cache_attention as _static_cache_attention
 except (ImportError, OSError, RuntimeError):
@@ -80,19 +84,27 @@ from ..layers.layernorm import RMSNorm
 from shared.kernels import bf16_bits
 from ..layers.linear import ColumnParallelLinear, RowParallelLinear
 from ..utils.context import get_context
-from mmgp import cuda_graphs
+from .base import LMEngineModel
+from mmgp import cuda_graphs, runtime as mmgp_runtime
+from gguf import GGMLQuantizationType
+from shared.qtypes.gguf import GGUFWeightTensor
 
 _CU_SEQLENS_CACHE: dict[tuple[tuple[int, ...], str], torch.Tensor] = {}
 _MROPE_FREQ_CACHE: dict[tuple[str, int, int, float], torch.Tensor] = {}
 
 
-def _safe_legacy_kernels_enabled(config) -> bool:
-    return bool(getattr(config, "_prompt_enhancer_safe_legacy", False) or getattr(config, "_prompt_enhancer_safe_fused_kernels", False))
+def _triton_kernels(config) -> bool:
+    """The LM features' Triton switch (off with WGP_LLM_DISABLE=triton, or for a model keeping its encoder on PyTorch). Each kernel then
+    decides per call from its tensors' GPU and dtype: native Triton, BF16 read as bits on Turing (shared.kernels.bf16_bits), or PyTorch."""
+    return not getattr(config, "_prompt_enhancer_safe_legacy", False)
 
 
-def _bf16_bits_kernels(config) -> bool:
-    """Turing on the vllm engine: Triton runs without BF16 conversions, the norms and SiLU read BF16 as bits (shared.kernels.bf16_bits)."""
-    return bool(getattr(config, "_prompt_enhancer_safe_fused_kernels", False)) and not getattr(config, "_prompt_enhancer_safe_legacy", False) and bf16_bits.eligible()
+def _slow_bf16_gemm(x: torch.Tensor) -> bool:
+    """A BF16 GEMM of a few rows on an NVIDIA GPU without BF16 tensor cores (before Ampere) runs on a slow SIMT kernel."""
+    found = capability(x.device.index) if x.is_cuda else None
+    return x.dtype == torch.bfloat16 and found is not None and found < (8, 0)
+
+
 
 
 def _get_tp_size() -> int:
@@ -118,24 +130,18 @@ def _build_cu_seqlens(lengths: list[int], device: torch.device) -> torch.Tensor:
     return cached
 
 
-def _build_mrope_freq_cache(
-    device: torch.device,
-    max_position: int,
-    rotary_dim: int,
-    rope_theta: float,
-) -> torch.Tensor:
-    cache_key = (str(device), int(max_position), int(rotary_dim), float(rope_theta))
-    cached = _MROPE_FREQ_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
+def _build_mrope_freq_cache(device: torch.device, max_position: int, rotary_dim: int, rope_theta: float, *, cache=None) -> torch.Tensor:
+    if cache is None:
+        cache = _MROPE_FREQ_CACHE  # eager calls outside runtime preparation
+    key = (str(device), max_position, rotary_dim, rope_theta)
+    if key in cache:
+        return cache[key]
     inv_freq = 1.0 / (
         rope_theta ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=device) / rotary_dim)
     )
     positions = torch.arange(max_position, dtype=torch.float32, device=device)
-    cached = torch.einsum("i,j->ij", positions, inv_freq)
-    _MROPE_FREQ_CACHE[cache_key] = cached
-    return cached
+    table = cache[key] = torch.einsum("i,j->ij", positions, inv_freq)
+    return table
 
 
 def _interleave_axis_halves(tensor: torch.Tensor, dim: int) -> torch.Tensor:
@@ -265,6 +271,17 @@ def clear_qwen35_runtime_caches(device: torch.device | None = None) -> None:
         _MROPE_FREQ_CACHE.pop(cache_key, None)
 
 
+def _rotate_in_place(tensor: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> None:
+    rotary_dim = cos.shape[-1]
+    half = rotary_dim // 2
+    first = tensor[..., :half]
+    second = tensor[..., half:rotary_dim]
+    scratch = torch.empty_like(first)
+    scratch.copy_(first)
+    first.mul_(cos[..., :half]).sub_(second * sin[..., :half])
+    second.mul_(cos[..., half:]).add_(scratch * sin[..., half:])
+
+
 def apply_rotary_pos_emb(
     qk_list: list[torch.Tensor],
     cos: torch.Tensor,
@@ -272,18 +289,10 @@ def apply_rotary_pos_emb(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     q, k = qk_list
     qk_list.clear()
-    rotary_dim = cos.shape[-1]
     cos = cos.unsqueeze(2)
     sin = sin.unsqueeze(2)
-    half = rotary_dim // 2
-    for tensor in (q, k):
-        first = tensor[..., :half]
-        second = tensor[..., half:rotary_dim]
-        scratch = torch.empty_like(first)
-        scratch.copy_(first)
-        first.mul_(cos[..., :half]).sub_(second * sin[..., :half])
-        second.mul_(cos[..., half:]).add_(scratch * sin[..., half:])
-        scratch = None
+    _rotate_in_place(q, cos, sin)
+    _rotate_in_place(k, cos, sin)
     return q, k
 
 
@@ -294,6 +303,38 @@ def _take_tensor(x_list: list[torch.Tensor]) -> torch.Tensor:
 
 
 _AB_ROWS_GEMV_MAX = 16  # verification passes (at most 9 rows) and small batches; prefill chunks keep the GEMM
+_BRANCHES = "gemm_branches" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the switch goes with the others at the end
+_BRANCH_ROWS_MAX = 8
+_BRANCH_STREAMS = {}
+
+
+def _branches(owner, hidden_states, *projections):
+    """The independent projections of one input as concurrent branches of the CUDA graph being captured, for short passes (decoding,
+    verification) whose small linears each leave the GPU's bandwidth unused: Q4_K_M 27B MTP-4 passes 16.8 -> 16.4 ms, for about 10 MB of
+    card memory. The same kernels: the same outputs. Outside a capture (warmups, eager passes) they run one after the other, and so do
+    - other weight formats than the GGUF K and I quants: side by side, the Q8_0 projections of the 9B are 2-3 % slower and its Quanto INT8
+      ones 1-3 % (WGPKernels streams with their own split-K counters, wgpkernels.int8.prepare_stream);
+    - the blocks of a model (owner: a weak reference to it) that is not all in VRAM: streamed blocks gain nothing, and their graphs cost
+      54 MB with branches (27B Q4_K_M, 20 of its 64 blocks streamed)."""
+    if not (_BRANCHES and owner is not None and hidden_states.is_cuda and hidden_states.numel() // hidden_states.shape[-1] <= _BRANCH_ROWS_MAX
+            and torch.cuda.is_current_stream_capturing()
+            and all(isinstance(projection.weight, GGUFWeightTensor) and projection.weight._tensor_type != GGMLQuantizationType.Q8_0 for projection in projections)
+            and mmgp_runtime.weights_resident(owner())):
+        return [projection(hidden_states) for projection in projections]
+    main = torch.cuda.current_stream(hidden_states.device)
+    streams = _BRANCH_STREAMS.setdefault(hidden_states.device, [])
+    while len(streams) < len(projections) - 1:
+        streams.append(torch.cuda.Stream(hidden_states.device))
+    outputs = [None] * len(projections)
+    for index, stream in enumerate(streams[:len(projections) - 1], start=1):
+        stream.wait_stream(main)
+        with torch.cuda.stream(stream):
+            outputs[index] = projections[index](hidden_states)
+    outputs[0] = projections[0](hidden_states)
+    for index, stream in enumerate(streams[:len(projections) - 1], start=1):
+        main.wait_stream(stream)
+        outputs[index].record_stream(main)  # made on the branch, read on the main stream
+    return outputs
 
 
 def _rows_linear(module, hidden_states):
@@ -502,9 +543,18 @@ class Qwen3_5StaticCache(Qwen3_5DynamicCache):
         key_cache, value_cache = self.key_cache[layer_idx], self.value_cache[layer_idx]
         key_cache.index_copy_(1, positions, key)
         value_cache.index_copy_(1, positions, value)
+        return self.attend_written(query, self.cache_seqlens, layer_idx, scaling)
+
+    def attends_in_place(self, query: torch.Tensor, layer_idx: int) -> bool:
+        return self.triton_kernels and _static_cache_attention is not None and _static_cache_attention.usable(query, self.key_cache[layer_idx])
+
+    def attend_written(self, query: torch.Tensor, seqlens: torch.Tensor, layer_idx: int, scaling: float) -> torch.Tensor:
+        """Attention of query rows at positions seqlens, seqlens + 1, ... whose keys and values are already written."""
+        positions = seqlens + self.cache_positions[:query.shape[1]]
+        key_cache, value_cache = self.key_cache[layer_idx], self.value_cache[layer_idx]
         if self.triton_kernels and _static_cache_attention is not None and choose("Static Cache Attention", owned_triton=_static_cache_attention.usable(query, key_cache)):
             # reads each row's keys up to its own position only, in FP32: no copy of the cache, no score matrix
-            return _static_cache_attention.attention(query.contiguous(), key_cache, value_cache, self.cache_seqlens, scaling)
+            return _static_cache_attention.attention(query.contiguous(), key_cache, value_cache, seqlens, scaling)
         # the slots past the written ones are zeros (finite), which the mask hides
         key, value = key_cache.transpose(1, 2), value_cache.transpose(1, 2)
         repeats = query.shape[2] // key.shape[1]
@@ -587,13 +637,24 @@ class Qwen3_5TextRotaryEmbedding(nn.Module):
         self.max_position_embeddings = int(getattr(config, "max_position_embeddings", 32768))
         self.rope_theta = rope_theta
         self.rotary_dim = rotary_dim
+        self._freq_cache = None
 
     def prepare_sequence_state(self, max_batch_size: int, device: torch.device, dtype: torch.dtype):
-        # the table the decoding graphs read, made before their capture and held as engine state while the runtime lives
-        self._freq_cache = _build_mrope_freq_cache(device, max_position=self.max_position_embeddings, rotary_dim=self.rotary_dim, rope_theta=self.rope_theta)
+        self.prepare_shared_sequence_state(device, {})
+
+    def prepare_shared_sequence_state(self, device, tables):
+        # The target and drafter share this table within one runner's suspendable pool.
+        self._freq_cache = _build_mrope_freq_cache(device, self.max_position_embeddings, self.rotary_dim, self.rope_theta, cache=tables)
 
     def release_sequence_state(self):
         self._freq_cache = None
+
+    def freq_table(self, device, max_position):
+        """Use the registered table at its captured address, or the eager cache for positions outside it."""
+        table = self._freq_cache
+        if table is None or table.device != device or table.shape[0] < max_position:
+            table = _build_mrope_freq_cache(device, max_position, self.rotary_dim, self.rope_theta)
+        return table
 
     def apply_interleaved_mrope(self, freqs: torch.Tensor) -> torch.Tensor:
         freqs_t = freqs[0]
@@ -611,12 +672,7 @@ class Qwen3_5TextRotaryEmbedding(nn.Module):
         max_position = self.max_position_embeddings
         if not (position_ids.is_cuda and torch.cuda.is_current_stream_capturing()):
             max_position = max(max_position, int(position_ids.max().item()) + 1)
-        freq_cache = _build_mrope_freq_cache(
-            position_ids.device,
-            max_position=max_position,
-            rotary_dim=self.rotary_dim,
-            rope_theta=self.rope_theta,
-        )
+        freq_cache = self.freq_table(position_ids.device, max_position)
         freqs = torch.stack([freq_cache[position_ids[axis].long()] for axis in range(3)], dim=0)
         freqs = self.apply_interleaved_mrope(freqs)
         emb = torch.cat((freqs, freqs), dim=-1)
@@ -628,7 +684,7 @@ class Qwen3_5RMSNormGated(nn.Module):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
-        self.use_bf16_bits = False
+        self.use_triton = False  # the LM features' Triton switch; forward_list picks FLA's kernel, the bits one or PyTorch per call
 
     def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
@@ -641,8 +697,11 @@ class Qwen3_5RMSNormGated(nn.Module):
     def forward_list(self, state_list: list[torch.Tensor]) -> torch.Tensor:
         hidden_states, gate = state_list
         state_list.clear()
-        if self.use_bf16_bits and hidden_states.dtype == gate.dtype == torch.bfloat16:
-            return bf16_bits.gated_rms_norm(hidden_states, gate, self.weight, self.eps)
+        if self.use_triton and hidden_states.is_cuda and gate.dtype == hidden_states.dtype:
+            if _fla_fused_norm_gate is not None and triton_dtype_supported(hidden_states.device, hidden_states.dtype):
+                return _fla_fused_norm_gate.rms_norm_gated(hidden_states, gate, self.weight, None, "swish", eps=self.eps)
+            if bf16_bits.applies(hidden_states):
+                return bf16_bits.gated_rms_norm(hidden_states, gate, self.weight, self.eps)
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.float()
         hidden_states.mul_(torch.rsqrt(hidden_states.square().mean(-1, keepdim=True).add_(self.eps)))
@@ -738,20 +797,40 @@ def _flash_attention(
     return padded
 
 
+class DirectionProjection(nn.Module):
+    """Removes scale times their component along a unit direction from the rows of a residual writer's output, in place: the rank-one
+    uncensoring adapter B (A x) with B = -r, A = r^T W of Bonsai 2.5 (y - scale * r (r . y)), whatever the basis of the layer's input."""
+
+    def __init__(self, direction: torch.Tensor, scale: float, use_triton: bool):
+        super().__init__()
+        self.register_buffer("direction", direction.to(torch.float32))
+        self.scale, self.use_triton = float(scale), use_triton
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_triton and x.is_cuda:
+            from shared.kernels.direction_projection_triton import project_out_
+            return project_out_(x, self.direction, self.scale)
+        flat = x.view(-1, x.shape[-1])
+        flat.sub_(torch.outer(flat.float() @ self.direction * self.scale, self.direction).to(x.dtype))
+        return x
+
+
 class Qwen3_5Block(nn.Module):
     def __init__(self, config, layer_idx: int):
         super().__init__()
-        safe_legacy_kernels = _safe_legacy_kernels_enabled(config)
+        self.refusal_projection = None  # a DirectionProjection of the outputs of attention and FFN, set by the loader of an uncensored checkpoint
+        self._owner = None  # a weak reference to the model, which sets it: its residency decides the concurrent projections (_branches)
+        triton_kernels = _triton_kernels(config)
         self.layer_type = str(config.layer_types[layer_idx])
         self.attn_norm = RMSNorm(int(config.hidden_size), eps=float(config.rms_norm_eps))
         self.post_attention_norm = RMSNorm(int(config.hidden_size), eps=float(config.rms_norm_eps))
-        self.attn_norm.use_triton_rmsnorm = not safe_legacy_kernels
-        self.post_attention_norm.use_triton_rmsnorm = not safe_legacy_kernels
+        self.attn_norm.use_triton_rmsnorm = triton_kernels
+        self.post_attention_norm.use_triton_rmsnorm = triton_kernels
         self.ffn_gate = ColumnParallelLinear(int(config.hidden_size), int(config.intermediate_size), bias=False)
         self.ffn_up = ColumnParallelLinear(int(config.hidden_size), int(config.intermediate_size), bias=False)
         self.ffn_gate_up = None
         self.ffn_down = RowParallelLinear(int(config.intermediate_size), int(config.hidden_size), bias=False)
-        self.mlp_act_fn = SiluAndMul(use_triton=not safe_legacy_kernels)
+        self.mlp_act_fn = SiluAndMul(use_triton=triton_kernels)
 
         if self.layer_type == "full_attention":
             tp_size = _get_tp_size()
@@ -788,27 +867,23 @@ class Qwen3_5Block(nn.Module):
                 bias=bool(config.attention_bias),
             )
             self.attn = Attention(self.num_heads, self.head_dim, self.scaling, self.num_kv_heads)
-            # Selected once by the loader for BF16 on pre-Ampere NVIDIA GPUs (no FlashAttention): memory-efficient FP32 prefill attention
-            self.attn.efficient_prefill = bool(getattr(config, "_prompt_enhancer_safe_fused_kernels", False))
             # FlashAttention goes with the Triton kernels unless the loader decides it from what is installed
-            flash_attention = getattr(config, "_prompt_enhancer_flash_attention", not safe_legacy_kernels)
+            flash_attention = getattr(config, "_prompt_enhancer_flash_attention", triton_kernels)
             if not flash_attention:
                 self.attn.flash_attn_varlen_func = None
                 self.attn.flash_attn_with_kvcache = None
-            if safe_legacy_kernels:
+            if not triton_kernels:
                 self.attn.use_triton_kv_cache = False
             self.attn_q_norm = RMSNorm(self.head_dim, eps=float(config.rms_norm_eps))
             self.attn_k_norm = RMSNorm(self.head_dim, eps=float(config.rms_norm_eps))
-            self.attn_q_norm.use_triton_rmsnorm = not safe_legacy_kernels
-            self.attn_k_norm.use_triton_rmsnorm = not safe_legacy_kernels
+            self.attn_q_norm.use_triton_rmsnorm = triton_kernels
+            self.attn_k_norm.use_triton_rmsnorm = triton_kernels
             self._flash_attn_varlen_func = _DEFAULT_FLASH_ATTN_VARLEN_FUNC if flash_attention else None
         else:
-            self._short_convolution_cls = None if safe_legacy_kernels else _DEFAULT_SHORT_CONVOLUTION
-            self._fast_recurrent_gated_delta_rule = None if safe_legacy_kernels else _DEFAULT_FAST_RECURRENT_GATED_DELTA_RULE
-            self._fast_chunk_gated_delta_rule = None if safe_legacy_kernels else _DEFAULT_FAST_CHUNK_GATED_DELTA_RULE
-            # GPUs without BF16 tensor cores (sm < 80) run a BF16 GEMM of a few rows on a slow SIMT kernel: the dense BF16 alpha/beta
-            # projection of a speculative verification goes row by row through the single-token GEMV instead (_rows_linear)
-            self._ab_rows_gemv = bool(getattr(config, "_prompt_enhancer_safe_fused_kernels", False))
+            # FLA's Triton kernels where the Triton switch allows; each forward then runs them only for dtypes its GPU converts
+            self._short_convolution_cls = _DEFAULT_SHORT_CONVOLUTION if triton_kernels else None
+            self._fast_recurrent_gated_delta_rule = _DEFAULT_FAST_RECURRENT_GATED_DELTA_RULE if triton_kernels else None
+            self._fast_chunk_gated_delta_rule = _DEFAULT_FAST_CHUNK_GATED_DELTA_RULE if triton_kernels else None
             self.num_v_heads = int(config.linear_num_value_heads)
             self.num_k_heads = int(config.linear_num_key_heads)
             self.head_k_dim = int(config.linear_key_head_dim)
@@ -844,18 +919,15 @@ class Qwen3_5Block(nn.Module):
                     padding=self.conv_kernel_size - 1,
                 )
                 self._use_short_convolution = False
-            if not safe_legacy_kernels and _DEFAULT_FUSED_RMSNORM_GATED is not None:
-                self.ssm_norm = _DEFAULT_FUSED_RMSNORM_GATED(self.head_v_dim, eps=float(config.rms_norm_eps))
-                self._use_fused_rmsnorm_gated = True
-            else:
-                self.ssm_norm = Qwen3_5RMSNormGated(self.head_v_dim, eps=float(config.rms_norm_eps))
-                self._use_fused_rmsnorm_gated = False
+            self.ssm_norm = Qwen3_5RMSNormGated(self.head_v_dim, eps=float(config.rms_norm_eps))
+            self.ssm_norm.use_triton = triton_kernels
             self.ssm_out = RowParallelLinear(self.value_dim, hidden_size, bias=False)
             self.conv_state_buffer = torch.empty(0)
             self.recurrent_state_buffer = torch.empty(0)
             self.speculative_conv_state_buffer = torch.empty(0)
             self.speculative_recurrent_state_buffer = torch.empty(0)
             self.speculative_replay = None
+            self.tree_conv_inputs = None
             self._gguf_interleave_ssm_ab = False
             self._gguf_v_head_reordered = False
             self._gguf_ssm_param_reordered = False
@@ -864,12 +936,15 @@ class Qwen3_5Block(nn.Module):
             self._gdn_recurrent_raw = None
             self._gdn_replay_verification = False
             self._gdn_replay_probe = None
+            self._gdn_fused = None
+            self._gdn_state_dtype = None  # the dtype of its recurrent and convolution states, when it is not the model's
 
     def prepare_sequence_state(self, max_batch_size: int, device: torch.device, dtype: torch.dtype):
         if self.layer_type != "linear_attention":
             return
         conv_shape = (int(max_batch_size), self.key_dim * 2 + self.value_dim, self.conv_kernel_size)
         recurrent_shape = (int(max_batch_size), self.num_v_heads, self.head_k_dim, self.head_v_dim)
+        dtype = self._gdn_state_dtype or dtype
         with torch.inference_mode():
             if (
                 self.conv_state_buffer.numel() == 0
@@ -899,9 +974,28 @@ class Qwen3_5Block(nn.Module):
             if self.recurrent_state_buffer.numel() > 0:
                 self.recurrent_state_buffer.zero_()
 
-    def prepare_speculative_state(self, max_verify_tokens: int) -> None:
+    def snapshot_sequence_state(self):
+        # the live buffers with their copies: a restore writes into the tensors that graphs read, even if a side request replaced them
+        if self.layer_type != "linear_attention":
+            return None
+        return {name: (getattr(self, name), getattr(self, name).to("cpu", copy=True)) for name in ("conv_state_buffer", "recurrent_state_buffer")}
+
+    def restore_sequence_state(self, snapshot):
+        for name, (tensor, copy) in (snapshot or {}).items():
+            setattr(self, name, tensor)
+            tensor.copy_(copy)
+
+    def prepare_speculative_state(self, max_verify_tokens: int, tree_rows: int = 0) -> None:
+        """tree_rows: the rows of a draft tree this layer verifies too (0: chains only). The replay buffers then hold one row per tree node
+        and the node's convolution inputs are kept, for the commit to replay the accepted path."""
         if self.layer_type != "linear_attention":
             return
+        replay_tokens = max(int(max_verify_tokens), int(tree_rows))  # the snapshots serve chains only: their size stays the chain's
+        channels = self.conv_state_buffer.shape[1]
+        if not tree_rows:
+            self.tree_conv_inputs = None
+        elif self.tree_conv_inputs is None or tuple(self.tree_conv_inputs.shape) != (tree_rows, channels) or self.tree_conv_inputs.device != self.conv_state_buffer.device:
+            self.tree_conv_inputs = torch.empty((tree_rows, channels), device=self.conv_state_buffer.device, dtype=self.conv_state_buffer.dtype)
         # Final verification states are written to the live buffers. Only
         # prefixes before a rejected suffix need separate snapshots.
         conv_shape = (int(max_verify_tokens) - 1, *self.conv_state_buffer.shape)
@@ -912,8 +1006,12 @@ class Qwen3_5Block(nn.Module):
             # Accepted prefixes are replayed from the state before verification: no recurrent snapshot per draft token.
             from shared.kernels.qwen_gdn import RecurrentReplay
             state = self.recurrent_state_buffer
-            if self.speculative_replay is None or not self.speculative_replay.fits(state, int(max_verify_tokens), state.dtype, state.dtype):
-                self.speculative_replay = RecurrentReplay(state, self.num_k_heads, self.head_k_dim, int(max_verify_tokens), state.dtype, state.dtype)
+            if self.speculative_replay is None or not self.speculative_replay.fits(state, replay_tokens, state.dtype, state.dtype):
+                if self._gdn_fused is not None:
+                    from shared.kernels.gdn_fused import FusedReplay
+                    self.speculative_replay = FusedReplay(state, self.key_dim * 2 + self.value_dim, int(max_verify_tokens))
+                else:
+                    self.speculative_replay = RecurrentReplay(state, self.num_k_heads, self.head_k_dim, replay_tokens, state.dtype, state.dtype)
                 # the commit replays run in the engine's own graphs, which must not read weights that MMGP may stream: copies of the two
                 # small per-head parameters stay with the replay buffers
                 self._replay_ssm_parameters = tuple(t.detach().to(device=state.device, copy=True) for t in self._recurrence_ssm_parameters(getattr(self, "_gdn_direct_layout", True)))
@@ -934,10 +1032,69 @@ class Qwen3_5Block(nn.Module):
 
     def replay_speculative_state(self, processed_tokens: int) -> None:
         # The recurrent state the last verification held after its first processed tokens, with the same kernel and arithmetic.
+        if self._gdn_fused is not None:
+            from shared.kernels.gdn_fused import step_replay
+            replay = self.speculative_replay
+            step_replay(replay.h, replay.gate, replay.beta, self.recurrent_state_buffer, replay.pre, int(processed_tokens))
+            return
         from shared.kernels.qwen_gdn import recurrent_raw_replay
         direct_recurrent_layout = getattr(self, "_gdn_direct_layout", True)
         ssm_a, ssm_dt = self._replay_ssm_parameters
         recurrent_raw_replay(self.speculative_replay, ssm_a, ssm_dt, int(processed_tokens), self.recurrent_state_buffer, **self._recurrence_layout(direct_recurrent_layout))
+
+    def _tree_convolution(self, mixed_qkv_input: torch.Tensor, conv_state: torch.Tensor, context) -> torch.Tensor:
+        """The convolution of a draft tree: each root-to-leaf path from the live window, which stays as it is ([P * T, C] path rows). The
+        nodes' inputs are kept: the window after the accepted path is rebuilt from them at the commit."""
+        from shared.llm_engines.lmgp.layers.speculative_state import conv_verify
+        paths = context.tree_paths
+        count, steps = paths.shape
+        inputs = mixed_qkv_input.reshape(-1, mixed_qkv_input.shape[-1])  # [N, C], one row per node
+        self.tree_conv_inputs[:inputs.shape[0]].copy_(inputs)
+        state = conv_state[:1].expand(count, *conv_state.shape[1:]).contiguous()
+        windows = torch.empty((steps - 1, count, *conv_state.shape[1:]), device=conv_state.device, dtype=conv_state.dtype)
+        output, _ = conv_verify(inputs.index_select(0, paths.reshape(-1)).view(count, steps, -1), state, self.ssm_conv1d.weight, self.ssm_conv1d.bias, windows)
+        return output.reshape(count * steps, -1)
+
+    def _tree_recurrence(self, query, key, value, a, b, ssm_a, ssm_dt, recurrent_state, context, direct_recurrent_layout) -> torch.Tensor:
+        """The recurrence of a draft tree: each path from a copy of the live state, which stays as it is. Returns the nodes' outputs
+        [1, N, HV, Dv]; the replay buffers receive the live state and one row of inputs per node, for the commit to replay the accepted path."""
+        paths, rows = context.tree_paths, context.tree_rows
+        count, steps = paths.shape
+        nodes = rows.numel()
+        a, b = a.reshape(nodes, -1), b.reshape(nodes, -1)
+        a_paths = a.index_select(0, paths.reshape(-1)).view(count, steps, -1)
+        b_paths = b.index_select(0, paths.reshape(-1)).view(count, steps, -1)
+        from shared.kernels import qwen_gdn
+        layout = self._recurrence_layout(direct_recurrent_layout)
+        if self._gdn_recurrent_raw is qwen_gdn.recurrent_raw_gates:  # every path reads the live state itself, and none writes it back
+            output, _ = qwen_gdn.recurrent_raw_gates(query, key, value, a_paths, b_paths, ssm_a, ssm_dt, recurrent_state, None, None, shared_initial=True, **layout)
+        else:  # the checked launches of other GPUs: a copy of the live state per path
+            state = recurrent_state[:1].expand(count, *recurrent_state.shape[1:]).contiguous()
+            output, _ = self._gdn_recurrent_raw(query, key, value, a_paths, b_paths, ssm_a, ssm_dt, state, None, None, **layout)
+        replay = self.speculative_replay
+        replay.pre.copy_(recurrent_state)
+        replay.k[0, :nodes].copy_(key.reshape(count * steps, *key.shape[2:]).index_select(0, rows))
+        replay.v[0, :nodes].copy_(value.reshape(count * steps, *value.shape[2:]).index_select(0, rows))
+        replay.a[0, :nodes].copy_(a)
+        replay.b[0, :nodes].copy_(b)
+        return output.reshape(count * steps, *output.shape[2:]).index_select(0, rows).unsqueeze(0)
+
+    def commit_tree_state(self, nodes: torch.Tensor) -> None:
+        """After a tree verification: the live states advanced along the accepted path, `nodes` the node indices from the anchor (j + 1 of
+        them). The path's inputs move to the first replay rows and the replay kernel recomputes the state; the window is the path's last inputs."""
+        if self.layer_type != "linear_attention":
+            return
+        from shared.kernels.qwen_gdn import recurrent_raw_replay
+        replay, count = self.speculative_replay, nodes.numel()
+        for buffer in (replay.k, replay.v, replay.a, replay.b):
+            buffer[0, :count].copy_(buffer[0].index_select(0, nodes))
+        ssm_a, ssm_dt = self._replay_ssm_parameters
+        # from the live state itself, which the tree's pass left as it was (each program reads its tile once, then writes it)
+        recurrent_raw_replay(replay, ssm_a, ssm_dt, count, self.recurrent_state_buffer,
+                             **self._recurrence_layout(getattr(self, "_gdn_direct_layout", True)))
+        window = self.conv_state_buffer.shape[-1]
+        history = torch.cat((self.conv_state_buffer[0], self.tree_conv_inputs.index_select(0, nodes).T), dim=-1)
+        self.conv_state_buffer[0].copy_(history[:, -window:])
 
     def _recurrence_ssm_parameters(self, direct_recurrent_layout: bool):
         # The raw recurrence addresses checkpoint heads directly. Other paths
@@ -975,13 +1132,15 @@ class Qwen3_5Block(nn.Module):
             self.speculative_conv_state_buffer = torch.empty(0)
             self.speculative_recurrent_state_buffer = torch.empty(0)
             self.speculative_replay = None
+            self.tree_conv_inputs = None
+            self._replay_ssm_parameters = None  # its GPU copies of ssm_a / ssm_dt, made again with the next replay
 
     def _get_runtime_conv_state(self, batch_size: int, hidden_states: torch.Tensor) -> torch.Tensor:
         if (
             self.conv_state_buffer.numel() == 0
             or self.conv_state_buffer.shape[0] < int(batch_size)
             or self.conv_state_buffer.device != hidden_states.device
-            or self.conv_state_buffer.dtype != hidden_states.dtype
+            or self.conv_state_buffer.dtype != (self._gdn_state_dtype or hidden_states.dtype)
         ):
             self.prepare_sequence_state(batch_size, hidden_states.device, hidden_states.dtype)
         return self.conv_state_buffer[:batch_size]
@@ -991,10 +1150,38 @@ class Qwen3_5Block(nn.Module):
             self.recurrent_state_buffer.numel() == 0
             or self.recurrent_state_buffer.shape[0] < int(batch_size)
             or self.recurrent_state_buffer.device != hidden_states.device
-            or self.recurrent_state_buffer.dtype != hidden_states.dtype
+            or self.recurrent_state_buffer.dtype != (self._gdn_state_dtype or hidden_states.dtype)
         ):
             self.prepare_sequence_state(batch_size, hidden_states.device, hidden_states.dtype)
         return self.recurrent_state_buffer[:batch_size]
+
+    def _fused_qkv(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.attn_qkv_full(hidden_states).split([self.num_heads * self.head_dim * 2, self.num_kv_heads * self.head_dim, self.num_kv_heads * self.head_dim], dim=-1)
+
+    def _keys_values(self, hidden_states: torch.Tensor, fused_key: torch.Tensor | None, fused_value: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
+        batch_size, seq_len, _ = hidden_states.shape
+        if fused_key is not None:
+            key_states = fused_key.reshape(batch_size, seq_len, self.num_kv_heads, self.head_dim)
+            value_states = fused_value.reshape(batch_size, seq_len, self.num_kv_heads, self.head_dim)
+        elif self.attn_kv is None:
+            key_states = self.attn_k(hidden_states).view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
+            value_states = self.attn_v(hidden_states).view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
+        else:
+            key_value_states = self.attn_kv(hidden_states).view(batch_size, seq_len, self.num_kv_heads, self.head_dim * 2)
+            key_states, value_states = torch.chunk(key_value_states, 2, dim=-1)
+            key_states = key_states.contiguous()
+            value_states = value_states.contiguous()
+        return self.attn_k_norm(key_states), value_states
+
+    def _store_keys_values(self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor], layer_idx: int, past_key_values: Qwen3_5DynamicCache) -> None:
+        """Tokens whose output nothing reads (those of a prompt in the MTP layer): later passes only read their K/V, which the attention does not change."""
+        fused_key = fused_value = None
+        if self.attn_qkv_full is not None:
+            _, fused_key, fused_value = self._fused_qkv(hidden_states)
+        key_states, value_states = self._keys_values(hidden_states, fused_key, fused_value)
+        cos, sin = position_embeddings
+        _rotate_in_place(key_states, cos.unsqueeze(2), sin.unsqueeze(2))
+        past_key_values.update(key_states.transpose(1, 2), value_states.transpose(1, 2), layer_idx)
 
     def _forward_full_attention(
         self,
@@ -1007,30 +1194,19 @@ class Qwen3_5Block(nn.Module):
         hidden_states = _take_tensor(x_list)
         batch_size, seq_len, _ = hidden_states.shape
         is_cuda = hidden_states.is_cuda
-        if self.attn_qkv_full is None:
+        if self.attn_qkv_full is not None:
+            q_and_gate, fused_key, fused_value = self._fused_qkv(hidden_states)
+        elif self.attn_kv is None:
+            q_and_gate, fused_key, fused_value = _branches(self._owner, hidden_states, self.attn_q, self.attn_k, self.attn_v)
+        else:
             q_and_gate = self.attn_q(hidden_states)
             fused_key = fused_value = None
-        else:
-            q_and_gate, fused_key, fused_value = self.attn_qkv_full(hidden_states).split(
-                [self.num_heads * self.head_dim * 2, self.num_kv_heads * self.head_dim, self.num_kv_heads * self.head_dim], dim=-1
-            )
         q_and_gate = q_and_gate.reshape(batch_size, seq_len, self.num_heads, self.head_dim * 2)
         query_states, gate = torch.chunk(q_and_gate, 2, dim=-1)
         gate = gate.reshape(batch_size, seq_len, -1)
 
         query_states = self.attn_q_norm(query_states)
-        if fused_key is not None:
-            key_states = fused_key.reshape(batch_size, seq_len, self.num_kv_heads, self.head_dim)
-            value_states = fused_value.reshape(batch_size, seq_len, self.num_kv_heads, self.head_dim)
-        elif self.attn_kv is None:
-            key_states = self.attn_k(hidden_states).view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
-            value_states = self.attn_v(hidden_states).view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
-        else:
-            key_value_states = self.attn_kv(hidden_states).view(batch_size, seq_len, self.num_kv_heads, self.head_dim * 2)
-            key_states, value_states = torch.chunk(key_value_states, 2, dim=-1)
-            key_states = key_states.contiguous()
-            value_states = value_states.contiguous()
-        key_states = self.attn_k_norm(key_states)
+        key_states, value_states = self._keys_values(hidden_states, fused_key, fused_value)
         hidden_states = None
 
         cos, sin = position_embeddings
@@ -1057,8 +1233,12 @@ class Qwen3_5Block(nn.Module):
                 softmax_scale=self.scaling,
                 causal=True,
             ).reshape(batch_size, seq_len, -1)
-        elif isinstance(past_key_values, Qwen3_5StaticCache) and cache_prepared:
+        elif isinstance(past_key_values, Qwen3_5StaticCache) and (cache_prepared or past_key_values.attends_in_place(query_states, layer_idx)):
+            if not cache_prepared:
+                past_key_values.prepare_append()
             attn_output = past_key_values.graph_attention(query_states, key_states, value_states, layer_idx, self.scaling).reshape(batch_size, seq_len, -1)
+            if not cache_prepared:
+                past_key_values.advance(seq_len)
         elif past_key_values is not None:
             key_states, value_states = past_key_values.update(
                 key_states.transpose(1, 2),
@@ -1076,7 +1256,7 @@ class Qwen3_5Block(nn.Module):
                 key_lengths=[key_length] * batch_size,
                 scaling=self.scaling,
                 flash_attention_fn=self._flash_attn_varlen_func,
-                efficient=self.attn.efficient_prefill,
+                efficient=qkv_list[0].is_cuda and not triton_dtype_supported(qkv_list[0].device, qkv_list[0].dtype),  # pre-Ampere BF16: FP32 SDPA
             ).reshape(batch_size, seq_len, -1)
         else:
             qkv_list = [
@@ -1106,6 +1286,9 @@ class Qwen3_5Block(nn.Module):
         batch_size, seq_len, _ = hidden_states.shape
         hidden_dtype = hidden_states.dtype
         is_cuda = hidden_states.is_cuda
+        fla = is_cuda and triton_dtype_supported(hidden_states.device, hidden_dtype)  # FLA's kernels convert this dtype on this GPU
+        fast_recurrent = self._fast_recurrent_gated_delta_rule if fla else None
+        fast_chunk = self._fast_chunk_gated_delta_rule if fla else None
         context = get_context()
         if cache_params is not None:
             conv_state = cache_params.conv_states[layer_idx]
@@ -1120,10 +1303,15 @@ class Qwen3_5Block(nn.Module):
         use_raw_recurrent = (self._gdn_recurrent_raw is not None and is_cuda
                              and cache_params is None and (use_precomputed_states or speculative_verify))
         direct_recurrent_layout = use_raw_recurrent and getattr(self, "_gdn_direct_layout", True)
-        if speculative_verify:
+        if speculative_verify and context.tree_mask is None:
             recurrent_capacity = self.speculative_replay.tokens - 1 if self.speculative_replay is not None else self.speculative_recurrent_state_buffer.shape[0]
             if self.speculative_conv_state_buffer.shape[0] < seq_len - 1 or recurrent_capacity < seq_len - 1:
                 raise RuntimeError(f"Predictive state buffers do not cover a {seq_len}-token verification pass.")
+        tree = speculative_verify and context.tree_mask is not None
+        if tree and not (use_raw_recurrent and self._gdn_fused is None and self.speculative_replay is not None and self.tree_conv_inputs is not None and self.speculative_replay.tokens >= seq_len):
+            raise RuntimeError("Tree verification needs the raw recurrence with replayed commits, prepared for the tree's rows.")
+        if self._gdn_fused is not None and is_cuda and cache_params is None and (use_precomputed_states or speculative_verify):
+            return self._gdn_fused(self, hidden_states, conv_state, recurrent_state, speculative_verify)
 
         if self.attn_qkv_gate is not None:
             mixed_qkv_input, z = self.attn_qkv_gate(hidden_states).split([self.key_dim * 2 + self.value_dim, self.value_dim], dim=-1)
@@ -1131,16 +1319,19 @@ class Qwen3_5Block(nn.Module):
             # A multi-token slice of the combined projection has a wider stride.
             mixed_qkv_input = mixed_qkv_input.contiguous()
             z = z.reshape(batch_size, seq_len, -1, self.head_v_dim)
-            ab_rows = self._ab_rows_gemv and hidden_dtype == torch.bfloat16 and 1 < batch_size * seq_len <= _AB_ROWS_GEMV_MAX
-            a, b = (_rows_linear(self.ssm_ab, hidden_states) if ab_rows else self.ssm_ab(hidden_states)).chunk(2, dim=-1)
+            # the dense BF16 alpha/beta projection of a speculative verification row by row through the single-token GEMV (_rows_linear)
+            ab_rows = 1 < batch_size * seq_len <= _AB_ROWS_GEMV_MAX and _slow_bf16_gemm(hidden_states)
+            # Bonsai 2 stores alpha/beta in BF16, Bonsai 2.5 in FP32: an FP32 pair reads FP32 rows, as llama.cpp computes it
+            ab_input = hidden_states if self.ssm_ab.weight.dtype == hidden_states.dtype else hidden_states.to(self.ssm_ab.weight.dtype)
+            a, b = (_rows_linear(self.ssm_ab, ab_input) if ab_rows else self.ssm_ab(ab_input)).to(hidden_states.dtype).chunk(2, dim=-1)
+            ab_input = None
         elif self.attn_gate_ab is None:
             mixed_qkv_input = self.attn_qkv(hidden_states)
             z = self.attn_gate(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
             a = self.ssm_alpha(hidden_states)
             b = self.ssm_beta(hidden_states)
         else:
-            mixed_qkv_input = self.attn_qkv(hidden_states)
-            gate_ab = self.attn_gate_ab(hidden_states)
+            mixed_qkv_input, gate_ab = _branches(self._owner, hidden_states, self.attn_qkv, self.attn_gate_ab)
             gate_proj, a, b = torch.split(gate_ab, [self.value_dim, self.num_v_heads, self.num_v_heads], dim=-1)
             z = gate_proj.reshape(batch_size, seq_len, -1, self.head_v_dim)
         hidden_states = None
@@ -1171,12 +1362,14 @@ class Qwen3_5Block(nn.Module):
             a = _interleave_axis_halves(a, dim=-1)
 
         use_short_convolution = (
-            self._use_short_convolution
+            fla and self._use_short_convolution
             and self._short_convolution_cls is not None
             and isinstance(self.ssm_conv1d, self._short_convolution_cls)
         )
 
-        if speculative_verify and use_short_convolution and is_cuda:
+        if tree:
+            mixed_qkv, last_conv_state = self._tree_convolution(mixed_qkv_input, conv_state, context), conv_state  # the live window is left as it is
+        elif speculative_verify and use_short_convolution and is_cuda:
             from shared.llm_engines.lmgp.layers.speculative_state import conv_verify
             mixed_qkv, last_conv_state = conv_verify(mixed_qkv_input, conv_state, self.ssm_conv1d.weight, self.ssm_conv1d.bias, self.speculative_conv_state_buffer)
         elif speculative_verify and use_short_convolution:
@@ -1190,6 +1383,8 @@ class Qwen3_5Block(nn.Module):
             last_conv_state = conv_state
         elif use_short_convolution:
             short_conv_cache = conv_state if has_previous_state and conv_state is not None else None
+            if self._gdn_state_dtype is not None and short_conv_cache is not None:  # FLA's kernels take the history in the dtype of their input
+                short_conv_cache = short_conv_cache.to(mixed_qkv_input.dtype)
             mixed_qkv, last_conv_state = self.ssm_conv1d(
                 mixed_qkv_input,
                 cache=short_conv_cache,
@@ -1264,7 +1459,7 @@ class Qwen3_5Block(nn.Module):
                         seq_idx=None,
                     )
                 else:
-                    mixed_qkv = F.silu(self.ssm_conv1d(conv_input)[:, :, :seq_len])
+                    mixed_qkv = F.silu(nn.Conv1d.forward(self.ssm_conv1d, conv_input)[:, :, :seq_len])  # FLA's module as the plain convolution
                 mixed_qkv = mixed_qkv.to(hidden_dtype)
             mixed_qkv = mixed_qkv.transpose(1, 2)
 
@@ -1277,9 +1472,10 @@ class Qwen3_5Block(nn.Module):
         mixed_qkv_input = None
 
         query, key, value = torch.split(mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
-        query = query.reshape(batch_size, seq_len, -1, self.head_k_dim)
-        key = key.reshape(batch_size, seq_len, -1, self.head_k_dim)
-        value = value.reshape(batch_size, seq_len, -1, self.head_v_dim)
+        rows = tuple(context.tree_paths.shape) if tree else (batch_size, seq_len)  # a tree's rows are those of its paths
+        query = query.reshape(*rows, -1, self.head_k_dim)
+        key = key.reshape(*rows, -1, self.head_k_dim)
+        value = value.reshape(*rows, -1, self.head_v_dim)
         if self._gguf_v_head_reordered and not direct_recurrent_layout:
             value = _reorder_v_head_axis_tiled_to_grouped(
                 value,
@@ -1289,7 +1485,10 @@ class Qwen3_5Block(nn.Module):
             )
 
         ssm_a, ssm_dt = self._recurrence_ssm_parameters(direct_recurrent_layout)
-        if use_raw_recurrent:
+        if tree:
+            core_attn_out = self._tree_recurrence(query, key, value, a, b, ssm_a, ssm_dt, recurrent_state, context, direct_recurrent_layout)
+            last_recurrent_state, g, beta = recurrent_state, None, None  # the live state is left as it is: the commit replays the accepted path
+        elif use_raw_recurrent:
             core_attn_out, last_recurrent_state = self._gdn_recurrent_raw(
                 query, key, value, a, b, ssm_a, ssm_dt, recurrent_state,
                 self.speculative_recurrent_state_buffer if speculative_verify and self.speculative_replay is None else None,
@@ -1310,15 +1509,15 @@ class Qwen3_5Block(nn.Module):
 
         if use_raw_recurrent:
             pass
-        elif speculative_verify and self._fast_recurrent_gated_delta_rule is not None and is_cuda:
+        elif speculative_verify and fast_recurrent is not None:
             from shared.llm_engines.lmgp.layers.speculative_state import recurrent_verify
             core_attn_out, last_recurrent_state = recurrent_verify(query, key, value, g, beta, recurrent_state, self.speculative_recurrent_state_buffer)
         elif speculative_verify:
             recurrent_outputs = []
             current_recurrent_state = recurrent_state
             for token_idx in range(seq_len):
-                if self._fast_recurrent_gated_delta_rule is not None and is_cuda:
-                    recurrent_output, current_recurrent_state = self._fast_recurrent_gated_delta_rule(
+                if fast_recurrent is not None:
+                    recurrent_output, current_recurrent_state = fast_recurrent(
                         query[:, token_idx:token_idx + 1],
                         key[:, token_idx:token_idx + 1],
                         value[:, token_idx:token_idx + 1],
@@ -1344,8 +1543,8 @@ class Qwen3_5Block(nn.Module):
             core_attn_out = torch.cat(recurrent_outputs, dim=1)
             last_recurrent_state = current_recurrent_state
         elif use_precomputed_states:
-            if self._fast_recurrent_gated_delta_rule is not None and is_cuda:
-                core_attn_out, last_recurrent_state = self._fast_recurrent_gated_delta_rule(
+            if fast_recurrent is not None:
+                core_attn_out, last_recurrent_state = fast_recurrent(
                     query,
                     key,
                     value,
@@ -1367,8 +1566,8 @@ class Qwen3_5Block(nn.Module):
                 )
         else:
             recurrent_initial_state = recurrent_state if has_previous_state else None
-            if self._fast_chunk_gated_delta_rule is not None and is_cuda:
-                core_attn_out, last_recurrent_state = self._fast_chunk_gated_delta_rule(
+            if fast_chunk is not None:
+                core_attn_out, last_recurrent_state = fast_chunk(
                     query,
                     key,
                     value,
@@ -1418,6 +1617,7 @@ class Qwen3_5Block(nn.Module):
         attention_mask: torch.Tensor | None = None,
         past_key_values: Qwen3_5DynamicCache | None = None,
         cache_prepared: bool = False,
+        store_only: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         hidden_states, residual = x_list
         x_list.clear()
@@ -1429,6 +1629,9 @@ class Qwen3_5Block(nn.Module):
             hidden_states = residual = None
             hidden_states, residual = self.attn_norm.forward_list(norm_state_list)
 
+        if store_only:
+            self._store_keys_values(hidden_states, position_embeddings, layer_idx, past_key_values)
+            return None, None
         if self.layer_type == "full_attention":
             x_list = [hidden_states]
             hidden_states = None
@@ -1437,6 +1640,8 @@ class Qwen3_5Block(nn.Module):
             x_list = [hidden_states]
             hidden_states = None
             hidden_states = self._forward_linear_attention(x_list, layer_idx, past_key_values, attention_mask)
+        if self.refusal_projection is not None:
+            self.refusal_projection(hidden_states)
 
         norm_state_list = [hidden_states, residual]
         hidden_states = residual = None
@@ -1451,28 +1656,28 @@ class Qwen3_5Block(nn.Module):
             hidden_states = self.ffn_down(gate_up_list)
         else:
             hidden_states = self.ffn_down(self.mlp_act_fn.forward_list(gate_up_list))
+        if self.refusal_projection is not None:
+            self.refusal_projection(hidden_states)
         return hidden_states, residual
 
 
-class Qwen3_5ForCausalLM(nn.Module):
+class Qwen3_5ForCausalLM(LMEngineModel):
     _lm_engine_tower_prefix = "blk."  # the blocks MMGP streams: the engine's own graphs read the rest of the model
 
     def __init__(self, config) -> None:
         super().__init__()
         self.config = config
-        safe_legacy_kernels = _safe_legacy_kernels_enabled(config)
         self.token_embd = nn.Embedding(int(config.vocab_size), int(config.hidden_size))
         self.rotary_emb = Qwen3_5TextRotaryEmbedding(config)
         self.blk = nn.ModuleList([Qwen3_5Block(config, idx) for idx in range(int(config.num_hidden_layers))])
         self.output_norm = RMSNorm(int(config.hidden_size), eps=float(config.rms_norm_eps))
-        self.output_norm.use_triton_rmsnorm = not safe_legacy_kernels
+        self.output_norm.use_triton_rmsnorm = _triton_kernels(config)
         self.output = nn.Linear(int(config.hidden_size), int(config.vocab_size), bias=False)
         self.mtp = Qwen3_5MTP(config) if bool(getattr(config, "_prompt_enhancer_enable_mtp_speculative", False)) else None
-        if _bf16_bits_kernels(config):
-            for module in self.modules():
-                if isinstance(module, (RMSNorm, Qwen3_5RMSNormGated, SiluAndMul, Attention)):
-                    module.use_bf16_bits = True
+        for block in (*self.blk, *(() if self.mtp is None else (self.mtp.block,))):
+            block._owner = weakref.ref(self)
         self._block_draft = False
+        self._block_draft_tree = None  # a draft_tree.StaticTree: the block drafter's tokens verified as a tree
         self._draft_features = None
 
     @property
@@ -1592,7 +1797,6 @@ class Qwen3_5MTP(nn.Module):
 
     def __init__(self, config):
         super().__init__()
-        safe_legacy_kernels = _safe_legacy_kernels_enabled(config)
         mtp_config = copy(config)
         mtp_config.num_hidden_layers = 1
         mtp_config.layer_types = ["full_attention"]
@@ -1606,7 +1810,7 @@ class Qwen3_5MTP(nn.Module):
         self.norm = RMSNorm(hidden_size, eps=float(config.rms_norm_eps))
         self.lm_head = nn.Linear(hidden_size, int(config.vocab_size), bias=False)
         for module in (self.pre_fc_norm_embedding, self.pre_fc_norm_hidden, self.norm):
-            module.use_triton_rmsnorm = not safe_legacy_kernels
+            module.use_triton_rmsnorm = _triton_kernels(config)
         self.block.attn._exclude_paged_kv_cache = True
         self._cache = None
         self._cache_config = mtp_config
@@ -1634,12 +1838,17 @@ class Qwen3_5MTP(nn.Module):
             clear_head_cache()
         self._cache = None
 
-    def snapshot_sequence_state(self, previous: dict | None = None, reuse_tokens: int = 0) -> dict:
+    def snapshot_sequence_state(self, previous: dict | None = None, reuse_tokens: int = 0) -> dict | None:
+        if self._cache is None:  # no cache: an empty state (speculative decoding off, or released)
+            return None
         if not isinstance(self._cache, Qwen3_5StaticCache):
             raise RuntimeError("MTP static cache is not prepared.")
         return self._cache.snapshot(previous=previous, reuse_tokens=reuse_tokens)
 
-    def restore_sequence_state(self, snapshot: dict) -> None:
+    def restore_sequence_state(self, snapshot: dict | None) -> None:
+        if snapshot is None:
+            self.reset_sequence_state()
+            return
         if not isinstance(self._cache, Qwen3_5StaticCache):
             raise RuntimeError("MTP static cache is not prepared.")
         self._cache.restore(snapshot)
@@ -1671,6 +1880,11 @@ class Qwen3_5MTP(nn.Module):
         position_embeddings = self.rotary_emb(hidden_states, positions)
         if self._cache is None:
             self._cache = Qwen3_5DynamicCache(self._cache_config)
+        if not compute_logits:  # the tokens of a prompt: the drafts read their K/V, nothing else of this layer
+            x_list = [hidden_states, None]
+            hidden_states = None
+            self.block(x_list, position_embeddings, layer_idx=0, past_key_values=self._cache, store_only=True)
+            return None, None
         static_flash_cache = isinstance(self._cache, Qwen3_5StaticCache) and self.block.attn.flash_attn_with_kvcache is not None and hidden_states.is_cuda
         if static_flash_cache and not cache_prepared:
             self._cache.prepare_append()

@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import functools
 import os
@@ -20,6 +21,11 @@ def _is_mps_available():
 
 
 def _check_triton_runtime_smoke():
+    from shared.kernels import startup_probes
+    return startup_probes.result("triton", _run_triton_runtime_smoke)
+
+
+def _run_triton_runtime_smoke():
     global _TRITON_SMOKE_CACHE, tl  # Older Triton resolves kernel names from function globals.
     if _TRITON_SMOKE_CACHE is not None:
         return _TRITON_SMOKE_CACHE
@@ -27,6 +33,8 @@ def _check_triton_runtime_smoke():
         import torch
         import triton
         import triton.language as tl
+        from shared.kernels.triton_compilation_log import install_triton_compilation_logger
+        install_triton_compilation_logger()  # the startup probe runs before any kernel module: its ptxas routing first (sm_121)
 
         if not torch.cuda.is_available():
             _TRITON_SMOKE_CACHE = (False, "CUDA is not available")
@@ -43,7 +51,7 @@ def _check_triton_runtime_smoke():
         n_elements = 128
         block_size = 128
         device = torch.device("cuda", torch.cuda.current_device())
-        if torch.cuda.get_device_capability(device) == (12, 0) and tuple(map(int, triton.__version__.split(".")[:2])) < (3, 3):
+        if torch.cuda.get_device_capability(device)[0] == 12 and tuple(map(int, triton.__version__.split(".")[:2])) < (3, 3):
             _TRITON_SMOKE_CACHE = (False, "RTX50xx requires Triton 3.3 or newer; the installed compiler cannot compile SM120 reductions")
             return _TRITON_SMOKE_CACHE
         x = torch.arange(n_elements, dtype=torch.float32, device=device)
@@ -150,6 +158,54 @@ def resolve_lm_features():
     return LMFeatures(graphs[0], triton[0], flash[0], graphs[1], triton[1], flash[1])
 
 
+@functools.cache
+def _prompt_enhancer_triton_check():
+    """Check Qwen's block accesses, including their masked lowering on Triton 3.9."""
+    global tl
+    import torch
+    import triton
+    import triton.language as tl
+    from tqdm import tqdm
+
+    try:
+        @triton.jit
+        def _smoke_block_pointer_kernel(X, Y, N: tl.constexpr, BLOCK: tl.constexpr):
+            offset = tl.program_id(0) * BLOCK
+            source = tl.make_block_ptr(X, (N,), (1,), (offset,), (BLOCK,), (0,))
+            target = tl.make_block_ptr(Y, (N,), (1,), (offset,), (BLOCK,), (0,))
+            value = tl.load(source, boundary_check=(0,), padding_option="zero")
+            tl.store(target, value + 1, boundary_check=(0,))
+
+        if tuple(map(int, triton.__version__.split(".")[:2])) >= (3, 9):
+            from shared.kernels.fla_block_pointers import lower_block_pointers
+            from shared.kernels.fla_inference import configure_fla_inference_kernels
+            lower_block_pointers(_smoke_block_pointer_kernel)
+            configure_fla_inference_kernels()
+        device = torch.device("cuda", torch.cuda.current_device())
+        x = torch.arange(129, dtype=torch.float32, device=device)
+        y = torch.empty_like(x)
+        _smoke_block_pointer_kernel[(2,)](x, y, N=x.numel(), BLOCK=128)
+        torch.cuda.synchronize(device)
+        if not torch.equal(y, x + 1):
+            raise RuntimeError("incorrect output from the block-pointer kernel")
+    except Exception as exc:
+        message = str(exc).strip().splitlines()
+        reason = f"Triton {triton.__version__} block-pointer test failed: {(message[-1] if message else type(exc).__name__)[:260]}"
+        tqdm.write(f"[WARNING] {reason}. Triton kernels are disabled for Deepy and the prompt enhancer; using PyTorch kernels (slower). Reinstall the supported Triton version for your GPU/PyTorch profile from the WanGP installation guide.")
+        return False, reason
+    return True, "ok"
+
+
+def resolve_prompt_enhancer_lm_features():
+    """Apply Qwen's additional compatibility check without disabling Triton for other model families."""
+    features = resolve_lm_features()
+    if features.triton:
+        supported, reason = _prompt_enhancer_triton_check()
+        if not supported:
+            features = features._replace(triton=False, triton_reason=reason)
+    return features
+
+
 def configure_engine_kernels(model, features):
     """The kernels of the LM engine's layers in model: Triton or PyTorch ones, FlashAttention 2 or PyTorch attention, as features allow
     (CUDA graphs are decided separately)."""
@@ -186,6 +242,7 @@ class TextEngine:
         self._max_num_seqs_hint = None
         self._max_num_batched_tokens_hint = None
         self._last_failure_reason = ""
+        self._disposable = None  # its runtime (KV cache, graphs, state) declared to MMGP as disposable (mmgp.runtime.disposable)
 
     @staticmethod
     def _compute_runtime_hints(prompt_len: int, max_tokens: int, cfg_scale: float, num_seqs: int = 1):
@@ -221,7 +278,7 @@ class TextEngine:
         self._max_model_len_hint = max_model_len
         self._max_num_seqs_hint = max_num_seqs
         self._max_num_batched_tokens_hint = max_num_batched_tokens
-        self.close()
+        self.close()  # made again larger
 
     def reserve_runtime(self, prompt_len: int, max_tokens: int, cfg_scale: float, num_seqs: int = 1, min_model_len: int | None = None):
         req_model_len, req_num_seqs, req_num_batched = self._compute_runtime_hints(
@@ -236,6 +293,9 @@ class TextEngine:
 
     def _ensure_llm(self):
         if self._llm is not None:
+            if self._disposable is None or self._disposable.released:  # suspended: declared again, it resumes at its next request
+                from mmgp import runtime
+                self._disposable = runtime.disposable(self.model, "the language model's KV cache", self._suspend_engine)
             return
         try:
             import torch._inductor.config as inductor_config
@@ -275,6 +335,28 @@ class TextEngine:
             **self._kv_cache_options,
         )
         self._sampling_params_cls = SamplingParams
+        from mmgp import cuda_graphs, runtime
+        # MMGP takes it back only when VRAM runs short while the engine is not in use (its model parked, or idle()): after the blocks of the
+        # idle models; the owner of a live context saves it first (close)
+        self._disposable = runtime.disposable(self.model, "the language model's KV cache", self._suspend_engine)
+        runtime.on_release(self.model, self.close)  # its model released (a model switch, a reset): the engine goes for good
+        cuda_graphs.register_purge(self._purge_if_suspended)  # RAM short: a suspended engine frees its graphs and saved state
+
+    def has_live_context(self) -> bool:
+        """A sequence kept between requests (an assistant's conversation): other requests run beside it (LLMEngine.aside)."""
+        scheduler = None if self._llm is None else self._llm.scheduler
+        return scheduler is not None and bool(scheduler.running or scheduler.waiting)
+
+    def idle(self):
+        """A scope in which the caller's thread runs other models and the engine is not used: MMGP may release its runtime if VRAM runs short."""
+        return contextlib.nullcontext() if self._disposable is None else self._disposable.idle()
+
+    def save_context(self) -> None:
+        """Before the live context goes (the engine closed, or a request run as alone): its owner, while away (the model's
+        _lm_engine_context_saver, e.g. Deepy parked), saves it to RAM, to restore it at its next use."""
+        saver = getattr(self.model, "_lm_engine_context_saver", None)
+        if saver is not None and self.has_live_context():
+            saver()
 
     def release_runtime_allocations(self):
         if self._llm is None:
@@ -291,6 +373,38 @@ class TextEngine:
         return not enforce_eager
 
     def close(self):
+        try:
+            self.save_context()  # the live context of an owner away (Deepy parked) goes to RAM first
+        finally:
+            self._close()
+
+    def suspend(self):
+        """The engine stays with its graphs and gives its VRAM back (KV cache, the pools of its graphs: their addresses kept): at its next
+        request it resumes instead of being made again and its graphs replay. The live context of an owner away is saved to RAM first."""
+        disposable, self._disposable = getattr(self, "_disposable", None), None
+        try:
+            self._suspend_engine()
+        finally:
+            if disposable is not None:
+                disposable.close()
+
+    def _purge_if_suspended(self):
+        llm = getattr(self, "_llm", None)
+        runner = None if llm is None else getattr(llm, "model_runner", None)
+        if runner is not None and runner._suspended:  # its context was saved when it was suspended
+            self._close()
+
+    def _suspend_engine(self):  # also MMGP's release of the disposable KV cache, when VRAM runs short while the engine is not in use
+        try:
+            self.save_context()
+        finally:
+            if self._llm is not None:
+                self._llm.suspend()
+
+    def _close(self):
+        disposable, self._disposable = getattr(self, "_disposable", None), None
+        if disposable is not None:
+            disposable.close()
         llm = getattr(self, "_llm", None)
         self._llm = None
         if llm is not None:
@@ -318,13 +432,12 @@ class TextEngine:
                 pass
         self._sampling_params_cls = None
         try:
-            import torch
+            from mmgp import cuda_graphs
             # DO NOT add `from torch._inductor import cudagraph_trees` here.
             # Its import registers borrowed Python objects in native TLS on PyTorch
             # 2.10, causing use-after-free and process crashes when a worker exits.
-            # Call the same cleanup as its clear_cublass_cache() helper directly.
             # Our CUDA graphs use torch.cuda.CUDAGraph, not Inductor's graph trees.
-            torch._C._cuda_clearCublasWorkspaces()
+            cuda_graphs.release_blas_workspaces()
         except Exception:
             pass
 

@@ -253,7 +253,7 @@ class CodexBackend:
             method = str(payload.get("method", "") or "")
             params = dict(payload.get("params", {}) or {})
             if method == "item/tool/call" and "id" in payload:
-                self._handle_tool_request(payload["id"], params)
+                threading.Thread(target=self._handle_tool_request, args=(payload["id"], params), name="wangp-codex-tool", daemon=True).start()  # this loop keeps reading: Stop gets its answer during a long tool
             elif method == "account/login/completed" and (not self._login_id or str(params.get("loginId", "") or "") == self._login_id):
                 self._login_id = ""
                 self._login_url = ""
@@ -357,8 +357,8 @@ class CodexBackend:
             raise RuntimeError(self._turn_error)
         return self._text.strip()
 
-    def one_shot(self, text: str, *, system_prompt: str, images: Sequence[str], max_output_tokens: int) -> str:
-        return self.run_turn(text, system_prompt=system_prompt, tools=[], images=images, on_event=lambda _event: None, call_tool=lambda _name, _args: {}, should_stop=lambda: False)
+    def one_shot(self, text: str, *, system_prompt: str, images: Sequence[str], max_output_tokens: int, should_stop: StopCallback | None = None) -> str:
+        return self.run_turn(text, system_prompt=system_prompt, tools=[], images=images, on_event=lambda _event: None, call_tool=lambda _name, _args: {}, should_stop=should_stop or (lambda: False))
 
     def interrupt(self) -> None:
         if self._thread_id and self._turn_id:

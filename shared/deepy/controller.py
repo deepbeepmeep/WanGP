@@ -13,9 +13,14 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 import gradio as gr
+from mmgp import runtime as mmgp_runtime
 from shared.utils.config_store import config_lock, write_config
 
+from shared.deepy.onboarding import deepy_performance_warning
 from shared.deepy.config import (
+    DEEPY_KEPT_KV_CACHES_DEFAULT,
+    DEEPY_KEPT_KV_CACHES_KEY,
+    normalize_deepy_kept_kv_caches,
     DEEPY_CONTEXT_TOKENS_DEFAULT,
     DEEPY_CONTEXT_TOKENS_KEY,
     DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY,
@@ -29,6 +34,7 @@ from shared.deepy.config import (
     DEEPY_TYPE_KEY,
     DEEPY_TYPE_PRIME,
     DEEPY_VRAM_MODE_KEY,
+    DEEPY_VRAM_MODE_ALWAYS_LOADED,
     DEEPY_VRAM_MODE_UNLOAD,
     DEEPY_QWEN_ENHANCER_IDS,
     deepy_available,
@@ -136,6 +142,7 @@ class DeepyController:
     def __init__(self, deps: DeepyDeps):
         self._deps = deps
         self._active_assistant_session: Any | None = None
+        self._kept_contexts: dict[str, dict[str, Any]] = {}  # the KV caches (copies in RAM) of the conversations set aside: one per owner, oldest first
         self._queue_state_lock = threading.RLock()
         self._session_mode = normalize_deepy_session_mode(self._server_config().get(DEEPY_MULTI_SESSION_KEY, DEEPY_MULTI_SESSION_DEFAULT))
         self._multi_session_enabled = normalize_deepy_multi_session(self._session_mode)
@@ -367,13 +374,15 @@ class DeepyController:
         server_config = self._server_config()
         if not normalize_deepy_enabled(server_config.get(DEEPY_ENABLED_KEY, 0)) or is_remote_engine(resolve_role_engine(server_config, "deepy")):
             return DEEPY_VRAM_MODE_UNLOAD
+        if mmgp_runtime.shared_memory():  # VRAM and RAM are one memory: Deepy stays, in VRAM or parked in reserved RAM (no reload after a tool)
+            return DEEPY_VRAM_MODE_ALWAYS_LOADED
         return normalize_deepy_vram_mode(server_config.get(DEEPY_VRAM_MODE_KEY, DEEPY_VRAM_MODE_UNLOAD))
 
     def get_deepy_type(self) -> str:
         return normalize_deepy_type(self._server_config().get(DEEPY_TYPE_KEY, ""))
 
-    def _ensure_vision_loaded(self, override_profile=-1):
-        self._deps.ensure_prompt_enhancer_loaded(override_profile=override_profile)
+    def _ensure_vision_loaded(self, override_profile=-1, **loading_kwargs):
+        self._deps.ensure_prompt_enhancer_loaded(override_profile=override_profile, **loading_kwargs)
         image_caption_model = self._deps.get_image_caption_model()
         image_caption_processor = self._deps.get_image_caption_processor()
         if image_caption_model is None or image_caption_processor is None:
@@ -383,7 +392,7 @@ class DeepyController:
     def _unload_weights(self) -> None:
         enhancer_offloadobj = self._deps.get_enhancer_offloadobj()
         if enhancer_offloadobj is not None:
-            enhancer_offloadobj.unload_all()
+            enhancer_offloadobj.suspend()  # the VRAM of unload_all(), the CUDA graphs kept for its next load
 
     def answer_visual_query(self, state, media_record, question: str, frame_no: int | None = None, max_image_edge: int | None = None) -> dict[str, Any]:
         """The prompt enhancer's Qwen VL model answers an external agent's visual question directly from the images, as Deepy's inspection does.
@@ -744,6 +753,10 @@ class DeepyController:
         if self.get_deepy_type() == DEEPY_TYPE_PRIME:
             from shared.deepy.prime_tools import DeepyPrimeTools
 
+            allow_async = is_remote_engine(resolve_role_engine(self._server_config(), "deepy"))
+            if active_session.prime_toolbox is not None and active_session.prime_toolbox.allow_async != allow_async:  # the tools' job options follow the engine
+                active_session.prime_toolbox.close()
+                active_session.prime_toolbox = None
             if active_session.prime_toolbox is not None and self.workspace_host is not None:
                 from shared.deepy.filesystem import build_file_access_policy
                 workspace_id = self.workspace_host.deepy_workspace_id()
@@ -757,7 +770,7 @@ class DeepyController:
             if active_session.prime_toolbox is None:
                 gen = self._deps.get_gen_info(state)
                 zero_tools = DeepyZeroTools(gen, self._deps.get_processed_queue, send_cmd, session=active_session, get_output_filepath=self._deps.get_output_filepath, record_file_metadata=self._deps.record_file_metadata, get_server_config=self._server_config)
-                active_session.prime_toolbox = DeepyPrimeTools(state, send_cmd, active_session, zero_tools=zero_tools)
+                active_session.prime_toolbox = DeepyPrimeTools(state, send_cmd, active_session, zero_tools=zero_tools, allow_async=allow_async)
             else:
                 active_session.prime_toolbox.bind_turn(state, send_cmd)
             return active_session.prime_toolbox
@@ -807,6 +820,12 @@ class DeepyController:
         return system_prompt, custom_system_prompt_key
 
     def _build_local_engine(self, state, session, tools, send_cmd, system_prompt: str, custom_system_prompt_key: str, *, thinking_enabled: bool, override_profile=-1) -> AssistantEngine:
+        from shared.deepy.loading_progress import DeepyLoadingProgress
+
+        loading = DeepyLoadingProgress(
+            lambda text: send_cmd("chat_output", assistant_chat.build_status_event(text, kind="loading", session=session)),
+            lambda: session.interrupt_requested,
+        )
         return AssistantEngine(
             session,
             AssistantRuntimeHooks(
@@ -814,11 +833,12 @@ class DeepyController:
                 release_gpu=lambda keep_resident = False, release_vram_callback = None, force_release_on_acquire = True: self._deps.release_gpu(state, keep_resident=keep_resident, release_vram_callback=release_vram_callback, force_release_on_acquire=force_release_on_acquire),
                 register_gpu_resident=lambda release_vram_callback = None, force_release_on_acquire = True: self._deps.register_gpu_resident(state, release_vram_callback=release_vram_callback, force_release_on_acquire=force_release_on_acquire),
                 clear_gpu_resident=lambda: self._deps.clear_gpu_resident(state),
-                ensure_loaded=lambda: self._deps.ensure_prompt_enhancer_loaded(override_profile=override_profile),
+                ensure_loaded=lambda: self._deps.ensure_prompt_enhancer_loaded(override_profile=override_profile, progress=loading, gen=loading.gen, name="Deepy"),
                 unload_runtime=self._deps.unload_prompt_enhancer_runtime,
                 unload_weights=self._unload_weights,
-                ensure_vision_loaded=lambda: self._ensure_vision_loaded(override_profile=override_profile),
+                ensure_vision_loaded=lambda: self._ensure_vision_loaded(override_profile=override_profile, progress=loading, gen=loading.gen, name="Deepy"),
                 get_offload_manager=self._deps.get_enhancer_offloadobj,
+                loading_scope=loading.scope,
             ),
             tools,
             send_cmd,
@@ -877,6 +897,12 @@ class DeepyController:
         from shared.deepy.drivers import gradio_chat_updates
         yield from gradio_chat_updates(self.iter_commands(state, ask_request, client_submission_id, steering), lambda: self._deps.get_new_refresh_id())
 
+    def _warn_about_performance(self, session) -> None:
+        """Settings too heavy for this GPU are the first thing to look at when Deepy is slow: a note in the chat, once per conversation, that the model does not read."""
+        note = deepy_performance_warning(self._server_config(), icons=True)
+        if note and not any(block.get("text") == note for record in session.chat_transcript for block in record.get("blocks", [])):
+            assistant_chat.add_assistant_note(session, note)
+
     def iter_commands(self, state, ask_request, client_submission_id: str = "", steering: bool = False, *, media: list[dict[str, str]] | None = None, author: str = "You"):
         debug_enabled = self._sync_debug_enabled()
         submission_id = str(client_submission_id or "").strip()[:128]
@@ -911,6 +937,7 @@ class DeepyController:
                 self._prepare_session_request_locked(session, request_blocks[0])
             # The host lock must be acquired outside all queue-lock scopes.
             self.workspace_host.ensure_session_workspace()
+        self._warn_about_performance(session)
         if steering:
             with self._queue_state_lock:
                 steering_active = bool(session.worker_active and session.control_queue is not None)
@@ -1120,6 +1147,7 @@ class DeepyController:
         session = get_or_create_assistant_session(state)
         with session.turn_lock:
             parked = {"chat_session_id": session.chat_session_id, "gallery_workspace_id": session.gallery_workspace_id}
+            self._keep_context(session, session.chat_session_id)
             if session.storage_session_id:
                 session_store.flush_session(session)
                 parked["storage_id"] = session.storage_session_id
@@ -1134,12 +1162,32 @@ class DeepyController:
             self.release_vram(state, True, discard_runtime_snapshot=True, preserve_reset_base=True)
         return parked
 
+    def _keep_context(self, session, owner: str) -> None:
+        """A conversation set aside (a plugin job that ends, the user's chat during a job) leaves its KV cache in RAM: when it comes back it goes on from it, without a prefill."""
+        self._kept_contexts.pop(owner, None)
+        if session.runtime_snapshot is not None and session.rendered_token_ids and session.pending_action_replay is None:
+            self._kept_contexts[owner] = {"runtime_snapshot": session.runtime_snapshot, "rendered_token_ids": list(session.rendered_token_ids), "rendered_messages_len": session.rendered_messages_len,
+                                          "rendered_system_prompt_signature": session.rendered_system_prompt_signature, "rendered_context_window_tokens": session.rendered_context_window_tokens}
+
+    def _take_kept_context(self, session, owner: str | None, live: bool = False) -> None:
+        """The conversation now current, once loaded, takes its KV cache back: it reaches the GPU with its next request, and what no longer matches token for token prefills as usual.
+        The oldest others make way so that at most the configured number stays, the current one's included (live: it is about to have one)."""
+        kept = self._kept_contexts.pop(owner, None)
+        if kept is not None:
+            for name, value in kept.items():
+                setattr(session, name, value)
+            session.pending_replay_reason = ""
+        room = normalize_deepy_kept_kv_caches(self._server_config().get(DEEPY_KEPT_KV_CACHES_KEY, DEEPY_KEPT_KV_CACHES_DEFAULT)) - (live or session.runtime_snapshot is not None)
+        while len(self._kept_contexts) > max(room, 0):
+            self._kept_contexts.pop(next(iter(self._kept_contexts)))
+
     def open_external_session(self, state, directory, title: str | None, new_title: str) -> dict[str, Any]:
         """Make a session folder outside the catalog the conversation; an empty folder starts a new session."""
         session = get_or_create_assistant_session(state)
         storage_id = session_store.open_external_session(directory)
         with session.turn_lock:
             if storage_id is None:
+                self._take_kept_context(session, None, live=True)
                 session.storage_title = title or new_title
                 session_store.ensure_session(session, "", self.get_deepy_type(), session_store.GALLERY_MEDIA_LINK, self._session_environment(session), media_import=True, directory=directory)
                 return {"event": assistant_chat.build_reset_event(session), "resumed": False, "missing_media": []}
@@ -1151,6 +1199,7 @@ class DeepyController:
                 raise
             if title:
                 session.storage_title = title
+            self._take_kept_context(session, storage_id, live=True)
             return {"event": assistant_chat.build_replay_batch(session, loaded["replay_commands"]), "resumed": True, "missing_media": loaded["missing_media"]}
 
     def unpark_conversation(self, state, parked: dict[str, Any]) -> dict[str, Any]:
@@ -1158,12 +1207,14 @@ class DeepyController:
         session = get_or_create_assistant_session(state)
         with session.turn_lock:
             plugin_id = session.storage_session_id
+            self._keep_context(session, plugin_id)
             session_store.start_new_session(session)
             session_store.close_external_session(plugin_id)
             self.release_vram(state, True, discard_runtime_snapshot=True, preserve_reset_base=True)
             storage_id = parked.get("storage_id") or parked.get("parked_id")
             if storage_id is None:
                 session.chat_session_id, session.gallery_workspace_id = parked["chat_session_id"], parked["gallery_workspace_id"]
+                self._take_kept_context(session, parked["chat_session_id"])
                 return {"event": assistant_chat.build_reset_event(session), "prefill": False}
             loaded = session_store.load_session(session, storage_id, self.get_deepy_type())
             if "parked_id" in parked:
@@ -1172,9 +1223,11 @@ class DeepyController:
                 session_store.close_external_session(storage_id)
                 shutil.rmtree(parked["parked_dir"])
             session.chat_session_id, session.gallery_workspace_id = parked["chat_session_id"], parked["gallery_workspace_id"]
-            return {"event": assistant_chat.build_replay_batch(session, loaded["replay_commands"]), "prefill": True}
+            self._take_kept_context(session, parked["chat_session_id"])
+            # Its cards are back; its context comes back when the user writes to it, unless an interrupted action has to go on.
+            return {"event": assistant_chat.build_replay_batch(session, loaded["replay_commands"]), "prefill": session.pending_action_replay is not None}
 
-    def prefill_restored_session_context(self, state, *, replay_pending: bool = False):
+    def prefill_restored_session_context(self, state, *, replay_pending: bool = False, on_status: Callable[[str], None] | None = None):
         session = get_or_create_assistant_session(state)
         with session.turn_lock:
             prefill_tokens = 0
@@ -1185,7 +1238,7 @@ class DeepyController:
                 thinking_enabled = True if session.pending_action_replay is None else bool(session.pending_action_replay["thinking_enabled"])
                 assistant = self._build_local_engine(state, session, tools, send_cmd, system_prompt, custom_system_prompt_key, thinking_enabled=thinking_enabled)
                 with deepy_log_scope(start_if_needed=self._sync_debug_enabled()):
-                    prefill_tokens = assistant.prefill_restored_context()
+                    prefill_tokens = assistant.prefill_restored_context(on_status=on_status)
             else:
                 session.pending_replay_reason = ""
             session_store.schedule_autosave(session)

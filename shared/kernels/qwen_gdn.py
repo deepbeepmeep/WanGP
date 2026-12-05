@@ -25,11 +25,11 @@ class GDNShortConvolution(ShortConvolution):
         return y, cache
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("HEADS", "REPEAT"), do_not_specialize_on_alignment=("HEADS", "REPEAT"))  # strides, head counts at runtime
 def _prepare_kernel(Q, K, A, B, SSM_A, SSM_DT, Q_OUT, K_OUT, G, BETA,
-                    Q_BATCH: tl.constexpr, Q_HEAD: tl.constexpr,
-                    A_BATCH: tl.constexpr, B_BATCH: tl.constexpr,
-                    HEADS: tl.constexpr, REPEAT: tl.constexpr, DIM: tl.constexpr,
+                    Q_BATCH, Q_HEAD,
+                    A_BATCH, B_BATCH,
+                    HEADS, REPEAT, DIM: tl.constexpr,
                     BLOCK: tl.constexpr):
     head = tl.program_id(0)
     batch = tl.program_id(1)
@@ -71,12 +71,13 @@ def install_gdn_decode(model):
     capability = torch.cuda.get_device_capability(0)
     if capability[0] < 8:
         return _install_turing_recurrence(model, capability)
-    validated_launches = capability == (12, 0)
+    from shared.kernels import gdn_fused
+    validated_launches = capability[0] == 12  # GeForce Blackwell: RTX 50 (12.0) and RTX Spark (12.1) run the same Triton kernels
     count = 0
     for block in model.blk:
         # The 27B hidden-width reduction benefits from more threads for a
         # single decode row. Other widths/batches retain defaults.
-        for norm in (block.attn_norm, block.post_attention_norm):
+        for norm in (block.attn_norm, block.post_attention_norm) if hasattr(block, "attn_norm") else ():  # models with hyper-connections have no layer norms
             if validated_launches and norm.weight.numel() == 5120:
                 norm._small_batch_num_warps = 16
         if block.layer_type != "linear_attention":
@@ -93,6 +94,9 @@ def install_gdn_decode(model):
             # instead of storing a snapshot per draft token; checked launches first verify that it is exact.
             block._gdn_replay_verification = validated_launches
             block._gdn_replay_probe = None if validated_launches else probe_replay_verification
+            if validated_launches and gdn_fused.ENABLED and gdn_fused.eligible(block):
+                block._gdn_fused = gdn_fused.mixer
+                block._gdn_state_dtype = gdn_fused.STATE_DTYPE
             count += 1
     if count:
         mode = "Validated SM120 Launches" if validated_launches else "Numerical Checks Before Capture"
@@ -104,11 +108,11 @@ def install_gdn_decode(model):
 from fla.ops.utils.op import exp
 
 
-@triton.jit(do_not_specialize=("T", "BATCH", "QS0", "QS1", "QS2", "KS0", "KS1", "KS2", "VS0", "VS1", "VS2", "AS0", "AS1", "BS0", "BS1", "SAVE_TOKENS"),
+@triton.jit(do_not_specialize=("T", "BATCH", "QS0", "QS1", "QS2", "KS0", "KS1", "KS2", "VS0", "VS1", "VS2", "AS0", "AS1", "BS0", "BS1", "SAVE_TOKENS", "H", "HV"),
             do_not_specialize_on_alignment=("T", "BATCH", "QS0", "QS1", "QS2", "KS0", "KS1", "KS2", "VS0", "VS1", "VS2", "AS0", "AS1", "BS0", "BS1", "SAVE_TOKENS"))
 def _recurrent_raw_kernel(Q, K, V, A, BETA_IN, SSM_A, DT, STATE, STATE_OUT, OUT, SNAPSHOTS,
                           PRE, K_SAVE, V_SAVE, A_SAVE, B_SAVE,
-                          T, H: tl.constexpr, HV: tl.constexpr,
+                          T, H, HV,
                           DK: tl.constexpr, DV: tl.constexpr,
                           QS0, QS1, QS2,
                           KS0, KS1, KS2,
@@ -118,7 +122,8 @@ def _recurrent_raw_kernel(Q, K, V, A, BETA_IN, SSM_A, DT, STATE, STATE_OUT, OUT,
                           BATCH, BK: tl.constexpr, BV: tl.constexpr,
                           SAVE_PREFIX: tl.constexpr, SAVE_INPUTS: tl.constexpr, SAVE_TOKENS,
                           V_HEADS_TILED: tl.constexpr, SSM_PARAMS_TILED: tl.constexpr,
-                          INTERLEAVE_AB: tl.constexpr):
+                          INTERLEAVE_AB: tl.constexpr, SHARED_STATE: tl.constexpr):
+    # SHARED_STATE: every batch entry (a draft tree's path) starts from the one state of batch 0 and none writes a state back
     vb, bh = tl.program_id(0), tl.program_id(1)
     batch, head = bh // HV, bh % HV
     kh = head // (HV // H)
@@ -131,7 +136,7 @@ def _recurrent_raw_kernel(Q, K, V, A, BETA_IN, SSM_A, DT, STATE, STATE_OUT, OUT,
     values = vb * BV + tl.arange(0, BV)
     state_index = bh * DK * DV + keys[:, None] * DV + values[None, :]
     mask = (keys[:, None] < DK) & (values[None, :] < DV)
-    raw_state = tl.load(STATE + state_index, mask, 0)
+    raw_state = tl.load(STATE + (head * DK * DV + keys[:, None] * DV + values[None, :] if SHARED_STATE else state_index), mask, 0)
     state = raw_state.to(tl.float32)
     if SAVE_INPUTS:  # what a replay of any accepted prefix needs: the state before verification and every input as read
         tl.store(PRE + state_index, raw_state, mask)
@@ -177,7 +182,8 @@ def _recurrent_raw_kernel(Q, K, V, A, BETA_IN, SSM_A, DT, STATE, STATE_OUT, OUT,
         if SAVE_PREFIX:
             if token + 1 < T:
                 tl.store(SNAPSHOTS + token * BATCH * HV * DK * DV + state_index, state, mask)
-    tl.store(STATE_OUT + state_index, state, mask)
+    if not SHARED_STATE:
+        tl.store(STATE_OUT + state_index, state, mask)
 
 
 class RecurrentReplay:
@@ -201,8 +207,9 @@ class RecurrentReplay:
 
 
 def recurrent_raw_gates(q, k, v, a, b, ssm_a, ssm_dt, initial, snapshots=None, replay=None,
-                        *, v_heads_tiled=False, ssm_params_tiled=False, interleave_ab=False):
-    """Read projection layouts directly; keep state and snapshots in grouped order."""
+                        *, v_heads_tiled=False, ssm_params_tiled=False, interleave_ab=False, shared_initial=False):
+    """Read projection layouts directly; keep state and snapshots in grouped order. shared_initial: each batch entry starts from the state of
+    batch 0 of `initial`, which stays as it is (the paths of a draft tree)."""
     batch, tokens, heads, dim_k = q.shape
     hv, dim_v = v.shape[-2:]
     output = torch.empty(v.shape, device=v.device, dtype=v.dtype)
@@ -215,7 +222,7 @@ def recurrent_raw_gates(q, k, v, a, b, ssm_a, ssm_dt, initial, snapshots=None, r
         *q.stride()[:3], *k.stride()[:3], *v.stride()[:3],
         *a.stride()[:2], *b.stride()[:2], batch,
         triton.next_power_of_2(dim_k), 8, snapshots is not None, replay is not None, replay.tokens if replay is not None else 0,
-        v_heads_tiled, ssm_params_tiled, interleave_ab,
+        v_heads_tiled, ssm_params_tiled, interleave_ab, shared_initial,
         num_warps=1, num_stages=3,
     )
     return output, initial
@@ -231,7 +238,7 @@ def recurrent_raw_replay(replay, ssm_a, ssm_dt, tokens, state, *, v_heads_tiled=
         *replay.k.stride()[:3], *replay.k.stride()[:3], *replay.v.stride()[:3],
         *replay.a.stride()[:2], *replay.b.stride()[:2], batch,
         triton.next_power_of_2(dim_k), 8, False, False, 0,
-        v_heads_tiled, ssm_params_tiled, interleave_ab,
+        v_heads_tiled, ssm_params_tiled, interleave_ab, False,
         num_warps=1, num_stages=3,
     )
 
@@ -486,10 +493,10 @@ def _store_fp32(pointer, value, mask, BITS: tl.constexpr):
         tl.store(pointer, value.to(pointer.dtype.element_ty), mask)
 
 
-@triton.jit(do_not_specialize=("T", "BATCH", "QS0", "QS1", "QS2", "QS3", "KS0", "KS1", "KS2", "KS3", "VS0", "VS1", "VS2", "VS3", "AS0", "AS1", "BS0", "BS1"),
+@triton.jit(do_not_specialize=("T", "BATCH", "QS0", "QS1", "QS2", "QS3", "KS0", "KS1", "KS2", "KS3", "VS0", "VS1", "VS2", "VS3", "AS0", "AS1", "BS0", "BS1", "H", "HV"),
             do_not_specialize_on_alignment=("T", "BATCH", "QS0", "QS1", "QS2", "QS3", "KS0", "KS1", "KS2", "KS3", "VS0", "VS1", "VS2", "VS3", "AS0", "AS1", "BS0", "BS1"))
 def _recurrent_ieee_kernel(Q, K, V, A, BETA_IN, SSM_A, DT, STATE, OUT, SNAPSHOTS,
-                           T, H: tl.constexpr, HV: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr,
+                           T, H, HV, DK: tl.constexpr, DV: tl.constexpr,
                            QS0, QS1, QS2, QS3, KS0, KS1, KS2, KS3, VS0, VS1, VS2, VS3, AS0, AS1, BS0, BS1,
                            BATCH, BK: tl.constexpr, BV: tl.constexpr, SAVE_PREFIX: tl.constexpr,
                            V_HEADS_TILED: tl.constexpr, SSM_PARAMS_TILED: tl.constexpr, INTERLEAVE_AB: tl.constexpr,

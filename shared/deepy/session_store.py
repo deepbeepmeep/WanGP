@@ -237,7 +237,7 @@ def close_external_session(storage_id: str) -> None:
 
 def session_folder_in_use(directory: Path) -> bool:
     lock_path = directory / ".session.lock"
-    return lock_path.is_file() and _process_alive(int(_read_json(lock_path).get("pid", 0) or 0))
+    return lock_path.is_file() and _lock_held(_read_json(lock_path))
 
 
 class SessionReferences:
@@ -353,6 +353,21 @@ def _json_safe(value: Any) -> Any:
     return str(value)
 
 
+def _tool_arguments_as_mappings(messages: list[Any]) -> list[Any]:
+    """Sessions saved after a turn of an external engine hold its tool-call arguments as JSON text: the local engines' chat templates
+    read them as a mapping."""
+    for message in messages:
+        for call in (message.get("tool_calls") or []) if isinstance(message, dict) else []:
+            function = call.get("function") if isinstance(call, dict) else None
+            if isinstance(function, dict) and isinstance(function.get("arguments"), str):
+                try:
+                    arguments = json.loads(function["arguments"] or "{}")
+                except json.JSONDecodeError:
+                    arguments = None
+                function["arguments"] = arguments if isinstance(arguments, dict) else {}
+    return messages
+
+
 def _read_json(path: Path) -> dict[str, Any]:
     try:
         # Windows cannot replace a file while another thread has it open.
@@ -417,12 +432,36 @@ def _compact_replay_event_classes(event: dict[str, Any]) -> dict[str, Any]:
     return event
 
 
+def read_ui_updates(directory: str | os.PathLike, after: int = 0) -> dict[str, Any]:
+    """What Deepy's window needs to show a saved conversation: the updates its journal gained since `after` (a position in the file, 0 for all of it),
+    each message and block at its latest. A journal that went back (the conversation was rewound) starts again, with `restart`."""
+    path = Path(directory) / UI_JOURNAL_FILENAME
+    if not path.is_file():
+        return {"next": 0, "restart": after > 0, "events": []}
+    restart = after > path.stat().st_size
+    with path.open("rb") as file:
+        file.seek(0 if restart else after)
+        data = file.read()
+    data = data[:data.rfind(b"\n") + 1]  # a line still being written waits for the next call
+    latest: dict[tuple, dict[str, Any]] = {}
+    for line in data.splitlines():
+        event = json.loads(line).get("event") or {}
+        if event.get("type") == "upsert_message":  # it holds its blocks
+            latest = {key: value for key, value in latest.items() if key[0] != event["message"]["id"]}
+            latest[(event["message"]["id"], "")] = event
+        elif event.get("type") == "upsert_block":
+            latest[(event["message_id"], event["block_id"])] = event
+        elif event.get("type") in ("remove_message", "remove_block"):
+            latest[(event["message_id"], event.get("block_id") or "", "removed", len(latest))] = event
+    return {"next": (0 if restart else after) + len(data), "restart": restart, "events": list(latest.values())}
+
+
 def _read_ui_journal(directory: Path, *, max_sequence: int | None = None) -> tuple[list[dict[str, Any]], int, int]:
     path = directory / UI_JOURNAL_FILENAME
     if not path.is_file():
         return [], 0, 0
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8").split("\n")  # not splitlines: records keep U+2028 / U+2029 unescaped (ensure_ascii=False)
     except OSError as exc:
         raise SessionStoreError("Cannot read Deepy cards journal.") from exc
     commands: list[dict[str, Any]] = []
@@ -670,6 +709,16 @@ def _process_alive(pid: int) -> bool:
         return False
 
 
+def _lock_held(lock: dict) -> bool:
+    """Whether the process that wrote this session lock still holds it. A lock naming this process that it did not take was left by an earlier run
+    with the same PID (containers restart their numbering), not by a live session."""
+    pid = int(lock.get("pid", 0) or 0)
+    if pid == os.getpid():
+        with _ROOT_LOCK:
+            return str(lock.get("token", "")) in _OWNED_LOCKS
+    return _process_alive(pid)
+
+
 def _acquire_session_lock(session, directory: Path) -> None:
     current_path = str(session.session_lock_path or "")
     if current_path and Path(current_path) == directory / ".session.lock":
@@ -684,8 +733,8 @@ def _acquire_session_lock(session, directory: Path) -> None:
             existing = _read_json(lock_path)
             existing_pid = int(existing.get("pid", 0) or 0)
         except Exception:
-            existing_pid = 0
-        if _process_alive(existing_pid):
+            existing, existing_pid = {}, 0
+        if existing_pid and _lock_held(existing):
             raise SessionLockedError(f"Deepy session is already open by process {existing_pid}.")
         lock_path.unlink(missing_ok=True)
         descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -1154,7 +1203,7 @@ def validate_session(storage_id: str, deepy_type: str, active_session=None) -> d
     active_lock = active_session is not None and active_session.storage_session_id == storage_id and Path(str(active_session.session_lock_path or "")) == lock_path
     if lock_path.is_file() and not active_lock:
         lock = _read_json(lock_path)
-        if _process_alive(int(lock.get("pid", 0) or 0)):
+        if _lock_held(lock):
             raise SessionLockedError(f"Deepy session is already open by process {int(lock.get('pid', 0) or 0)}.")
     return manifest
 
@@ -1237,7 +1286,7 @@ def load_session(session, storage_id: str, deepy_type: str) -> dict[str, Any]:
     session.gallery_workspace_id = str(manifest.get("gallery_workspace_id", "") or "")
     session.session_environment = _json_safe(context.get("environment", {}))
     session.chat_session_id = storage_id
-    session.messages = list(chat.get("messages", []) or [])
+    session.messages = _tool_arguments_as_mappings(list(chat.get("messages", []) or []))
     session.chat_turn_durations = dict(durations)
     session.chat_transcript = list(chat.get("transcript", []) or [])
     for record_index, record in enumerate(session.chat_transcript):
@@ -1389,7 +1438,7 @@ def rename_stored_session(storage_id: str, title: str, active_session=None) -> d
     directory = _validated_session_dir(storage_id)
     if (directory / ".session.lock").is_file():
         lock = _read_json(directory / ".session.lock")
-        if _process_alive(int(lock.get("pid", 0) or 0)):
+        if _lock_held(lock):
             raise SessionLockedError("Close this Deepy session before renaming it.")
     normalized_title = _unique_title(title, storage_id)
     manifest = _read_json(directory / "session.json")
@@ -1467,6 +1516,7 @@ def start_new_session(session, *, save_current: bool = True) -> None:
     session.storage_deepy_type = ""
     session.storage_created_at = ""
     session.storage_updated_at = ""
+    session.gallery_workspace_id = ""  # a new conversation takes the workspace shown at its first request
     session.session_environment = {}
     session.model_selection_runtime_signature = ""
     session.safe_checkpoint_revision = 0
@@ -1531,7 +1581,7 @@ def delete_session(storage_id: str, active_session=None) -> Path:
         release_session_lock(active_session)
     elif (directory / ".session.lock").is_file():
         lock = _read_json(directory / ".session.lock")
-        if _process_alive(int(lock.get("pid", 0) or 0)):
+        if _lock_held(lock):
             raise SessionLockedError("Close this Deepy session before deleting it.")
         (directory / ".session.lock").unlink(missing_ok=True)
     trash = sessions_root() / ".trash"
@@ -1556,7 +1606,7 @@ def export_stored_session(storage_id: str, active_session=None) -> Path:
     active_lock = active_session is not None and active_session.storage_session_id == storage_id and Path(str(active_session.session_lock_path or "")) == lock_path
     if lock_path.is_file() and not active_lock:
         lock = _read_json(lock_path)
-        if _process_alive(int(lock.get("pid", 0) or 0)):
+        if _lock_held(lock):
             raise SessionLockedError("Close this Deepy session before exporting it.")
     exports = sessions_root() / "_exports"
     exports.mkdir(parents=True, exist_ok=True)

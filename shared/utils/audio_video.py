@@ -22,7 +22,7 @@ import zlib
 import re
 from .hdr import hdr10_x265_params, hdr10_zscale_filter, iter_hdr_gbrpf32_frames, iter_video_chunks
 
-from .video_decode import probe_video_stream_metadata, resolve_media_binary
+from .video_decode import picture_duration, probe_video_stream_metadata, resolve_hdr_ffmpeg, resolve_media_binary
 from .video_codecs import SUPPORTED_VIDEO_CONTAINERS, get_imageio_codec_params, get_video_encode_args, validate_video_output_settings
 from .virtual_media import get_virtual_media_entry, parse_virtual_media_path, strip_virtual_media_suffix
 
@@ -371,13 +371,27 @@ def _validate_video_save_settings(codec_type, container, tensor):
 
 
 def _video_frame_tensor_to_uint8(frame, normalize=True, value_range=(-1, 1)):
-    if frame.dtype == torch.uint8:
-        return frame.detach().cpu().contiguous().numpy()
+    if frame.dtype == torch.uint8:  # NumPy copies on this thread alone: PyTorch's CPU copy wakes its pool of threads, which spin while a generation runs beside a background save
+        return np.ascontiguousarray(frame.detach().cpu().numpy())
     frame = frame.detach().to(dtype=torch.float32, copy=True)
     if normalize:
         value_min, value_max = min(value_range), max(value_range)
         frame.clamp_(value_min, value_max).sub_(value_min).div_(value_max - value_min)
     return frame.mul_(255.0).round_().clamp_(0, 255).to(torch.uint8).cpu().contiguous().numpy()
+
+
+def _append_video_chunk(writer, chunk, normalize, value_range):
+    if chunk.ndim != 4:
+        writer.append_data(chunk)
+        return
+    frames = chunk if chunk.shape[-1] in (1, 3, 4) else chunk.permute(1, 2, 3, 0)
+    for index in range(len(frames)):
+        pixels = _video_frame_tensor_to_uint8(frames[index], normalize=normalize, value_range=value_range)
+        # imageio-ffmpeg holds its last input while waiting for the next one.
+        # A contiguous NumPy view of one frame can keep the whole chunk alive.
+        if index + 1 == len(frames) and not pixels.flags.owndata:
+            pixels = pixels.copy()
+        writer.append_data(pixels)
 
 
 def _crf_from_video_codec(codec_key: str | None, default: str = "18") -> str:
@@ -418,7 +432,7 @@ def _run_ffmpeg_encode(input_path, output_path, codec, bitrate=None, sample_rate
     if sample_rate:
         cmd += ["-ar", str(int(sample_rate))]
     cmd.append(output_path)
-    subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    subprocess.run(cmd, stdin=subprocess.DEVNULL, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
 def save_audio_file(path, audio_data, sample_rate, codec_key="wav"):
@@ -454,8 +468,14 @@ def _resolve_virtual_audio_segment(video_path: str) -> tuple[str, dict[str, Any]
     time_args: dict[str, Any] = {}
     if spec is None:
         return source_path, time_args, 0
-    metadata = probe_video_stream_metadata(video_path)
-    if metadata is not None and metadata.get("virtual_end_frame") is not None:
+    if spec.start_s is not None or spec.end_s is not None:  # named in seconds: the sound at those seconds (an audio file has no frames; a video's picture takes the nearest ones)
+        time_args["ss"] = spec.start_s or 0.0
+        if spec.end_s is not None:
+            time_args["to"] = max(time_args["ss"], spec.end_s)
+    elif (metadata := probe_video_stream_metadata(video_path)) is None:
+        if spec.start_frame or spec.end_frame is not None:
+            raise ValueError(f"An audio file has no frames: name its part in seconds (start_s, end_s): {video_path}")
+    elif metadata.get("virtual_end_frame") is not None:
         start_frame = int(metadata.get("virtual_start_frame") or 0)
         end_frame = int(metadata.get("virtual_end_frame") or start_frame)
         fps_float = float(metadata.get("fps_float") or metadata.get("fps") or 0.0)
@@ -478,7 +498,7 @@ def extract_audio_track_to_wav(video_path, output_path):
     import ffmpeg
     try:
         output_kwargs = {"map": f"0:a:{audio_track_index}", "acodec": "pcm_s16le"}
-        ffmpeg.input(source_path, **time_args).output(output_path, **output_kwargs).overwrite_output().run(cmd=_ffmpeg_binary(), quiet=True)
+        ffmpeg.input(source_path, **time_args).output(output_path, **output_kwargs).overwrite_output().global_args("-nostdin").run(cmd=_ffmpeg_binary(), quiet=True)
     except ffmpeg.Error as err:
         stderr = getattr(err, "stderr", b"")
         if isinstance(stderr, (bytes, bytearray)):
@@ -564,7 +584,7 @@ def extract_audio_tracks(source_video, verbose=False, query_only=False, codec_ke
             output_kwargs['b:a'] = audio_settings["bitrate"]
         if audio_settings.get("sample_fmt"):
             output_kwargs["sample_fmt"] = audio_settings["sample_fmt"]
-        ffmpeg.input(source_path, **time_args).output(temp_path, **output_kwargs).overwrite_output().run(cmd=_ffmpeg_binary(), quiet=not verbose)
+        ffmpeg.input(source_path, **time_args).output(temp_path, **output_kwargs).overwrite_output().global_args("-nostdin").run(cmd=_ffmpeg_binary(), quiet=not verbose)
 
     return file_paths, metadata
 
@@ -614,6 +634,9 @@ def combine_and_concatenate_video_with_audio_tracks(
             else:
                 filters.append(f'anullsrc=r={audio_sampling_rate}:cl={channel_layout},apad=pad_dur=100[aout{i}]')
         else:
+            # the kept sound gives way to the new one at the source's last frame; when both follow the source's timeline, at the end of
+            # the kept sound if it stops before that frame: padded to the frame, it left a short silence at the join
+            handover = min(source_audio_duration, sf.info(s).duration) if s and n and not new_audio_from_start else source_audio_duration
             if s:
                 inputs += ['-i', s]
                 needs_filter = (
@@ -625,10 +648,10 @@ def combine_and_concatenate_video_with_audio_tracks(
                 if needs_filter:
                     filters.append(
                         f'[{idx}:a]aresample={audio_sampling_rate},aformat=channel_layouts={channel_layout},'
-                        f'apad=pad_dur={source_audio_duration},atrim=0:{source_audio_duration},asetpts=PTS-STARTPTS[s{i}]')
+                        f'apad=pad_dur={handover},atrim=0:{handover},asetpts=PTS-STARTPTS[s{i}]')
                 else:
                     filters.append(
-                        f'[{idx}:a]apad=pad_dur={source_audio_duration},atrim=0:{source_audio_duration},asetpts=PTS-STARTPTS[s{i}]')
+                        f'[{idx}:a]apad=pad_dur={handover},atrim=0:{handover},asetpts=PTS-STARTPTS[s{i}]')
                 if lang := meta.get('language'):
                     metadata_args += ['-metadata:s:a:' + str(i), f'language={lang}']
                 idx += 1
@@ -638,7 +661,7 @@ def combine_and_concatenate_video_with_audio_tracks(
 
             if n:
                 inputs += ['-i', n]
-                start = '0' if new_audio_from_start else source_audio_duration
+                start = '0' if new_audio_from_start else handover
                 filters.append(
                     f'[{idx}:a]aresample={audio_sampling_rate},aformat=channel_layouts={channel_layout},'
                     f'atrim=start={start},asetpts=PTS-STARTPTS[n{i}]')
@@ -650,10 +673,8 @@ def combine_and_concatenate_video_with_audio_tracks(
 
         maps += ['-map', f'[aout{i}]']
 
-    duration_args = ['-shortest']
-    if audio_tail_seconds > 0:
-        video_duration = float(next(s for s in ffmpeg.probe(video_path, cmd=_ffprobe_binary())['streams'] if s['codec_type'] == 'video')['duration'])
-        duration_args = ['-t', str(video_duration + audio_tail_seconds)]
+    # the sound ends with the picture, or with its tail: -shortest drops the last partial audio frame (AAC: up to 21 ms, a hole at each join of a merge)
+    duration_args = ['-t', f'{picture_duration(video_path) + audio_tail_seconds:.6f}']
     cmd = [_ffmpeg_binary(), '-y', *inputs,
            '-filter_complex', ';'.join(filters),  # ✅ Only change made
            *maps, *metadata_args,
@@ -666,7 +687,7 @@ def combine_and_concatenate_video_with_audio_tracks(
     if verbose:
         print(f"ffmpeg command: {cmd}")
     try:
-        subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        subprocess.run(cmd, stdin=subprocess.DEVNULL, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
     except subprocess.CalledProcessError as e:
         raise Exception(f"FFmpeg error: {e.stderr}")
 
@@ -678,9 +699,10 @@ def subtitle_stream_count(path):
 
 
 def combine_video_with_audio_tracks(target_video, audio_tracks, output_video,
-                                     audio_metadata=None, audio_codec_key="aac_128", verbose=False, video_duration=None, subtitle_source=None):
-    """Mux audio tracks, and the subtitle tracks of subtitle_source when given, with the video stream of target_video."""
-    extra_audio_args = get_video_audio_extra_args(audio_codec_key, output_video)
+                                     audio_metadata=None, audio_codec_key="aac_128", verbose=False, video_duration=None, subtitle_source=None, audio_start_time=0.0):
+    """Mux audio from audio_start_time, limited to the picture's duration. The 'copy' codec preserves encoded audio packets.
+    Also mux the subtitle tracks of subtitle_source when given."""
+    extra_audio_args = [] if audio_codec_key == "copy" else get_video_audio_extra_args(audio_codec_key, output_video)
     if not audio_tracks and subtitle_source is None:
         if verbose: print("No audio tracks to combine."); return False
 
@@ -692,6 +714,8 @@ def combine_video_with_audio_tracks(target_video, audio_tracks, output_video,
 
     cmd = [_ffmpeg_binary(), '-y', '-i', target_video]
     for path in audio_tracks:
+        if audio_start_time > 0:
+            cmd += ['-ss', str(audio_start_time)]
         cmd += ['-i', path]
     if subtitle_source is not None:
         source_path, time_args, _ = _resolve_virtual_audio_segment(subtitle_source)
@@ -716,18 +740,34 @@ def combine_video_with_audio_tracks(target_video, audio_tracks, output_video,
         if (lang := meta.get('language')):
             cmd += ['-metadata:s:a:' + str(i), f'language={lang}']
 
-    audio_settings = get_mp4_audio_codec_settings(audio_codec_key)
+    audio_settings = {"codec": "copy", "bitrate": None} if audio_codec_key == "copy" else get_mp4_audio_codec_settings(audio_codec_key)
     cmd += ['-c:v', 'copy', '-c:a', audio_settings["codec"], *extra_audio_args]
     if audio_settings["bitrate"]:
         cmd += ['-b:a', audio_settings["bitrate"]]
     cmd += ['-t', str(dur), output_video]
 
-    result = subprocess.run(cmd, capture_output=not verbose, text=True, encoding="utf-8", errors="replace")
+    result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=not verbose, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         raise Exception(f"FFmpeg error:\n{result.stderr}")
     if verbose:
         print(f"Created {output_video} with {len(audio_tracks)} audio track(s)")
     return True
+
+
+def subtitled_video_extension(source_video):
+    """The container of a copy of source_video with an added text subtitle track: MP4 and MOV keep theirs (mov_text), others become MKV."""
+    extension = os.path.splitext(source_video)[1].lower()
+    return ".mov" if extension == ".mov" else ".mp4" if extension in (".mp4", ".m4v") else ".mkv"
+
+
+def add_subtitle_track(source_video, subtitles, output_video, title=None):
+    """Copy the video and audio streams of source_video (no re-encoding) into output_video with the SRT file subtitles as its subtitle track,
+    shown by default (the source's own subtitle tracks are not kept)."""
+    cmd = [_ffmpeg_binary(), '-y', '-v', 'error', '-i', source_video, '-i', subtitles, '-map', '0:V', '-map', '0:a?', '-map', '1:s', '-c:v', 'copy', '-c:a', 'copy',
+           '-c:s', 'srt' if output_video.lower().endswith('.mkv') else 'mov_text', '-disposition:s:0', 'default', *(['-metadata:s:s:0', f'title={title}'] if title else []), output_video]
+    result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if result.returncode != 0:
+        raise Exception(f"FFmpeg error:\n{result.stderr}")
 
 
 def cleanup_temp_audio_files(audio_tracks, verbose=False):
@@ -761,6 +801,55 @@ def cleanup_temp_audio_files(audio_tracks, verbose=False):
     return deleted_count
 
 
+class FrameChunks:
+    """Frames given to save_video a few at a time: read(start, count) returns frames start to start + count - 1 as a (frames, H, W, C)
+    tensor. A long video is encoded without being held in memory."""
+    def __init__(self, read, frames_count, chunk_frames):
+        self.read, self.frames_count, self.chunk_frames = read, int(frames_count), max(1, int(chunk_frames))
+
+    def __iter__(self):
+        for start in range(0, self.frames_count, self.chunk_frames):
+            yield self.read(start, min(self.chunk_frames, self.frames_count - start))
+
+
+def video_stream_facts(video_path):
+    """What tells whether two files hold video streams encoded alike, so that one can follow the other without being encoded again:
+    codec, pixel format, size and the encoder's parameter sets; with them the number of pictures the file really holds (counted, not
+    announced) and when its picture starts inside the file (a sound track can shift it)."""
+    command = [_ffprobe_binary(), "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_data_hash", "md5",
+               "-show_entries", "stream=codec_name,profile,pix_fmt,width,height,extradata_hash,nb_read_packets,start_time:format=start_time", "-of", "json", os.fspath(video_path)]
+    probe = json.loads(subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=True).stdout)
+    stream, start_times = probe["streams"][0], []
+    for value in (stream.get("start_time"), probe["format"].get("start_time")):
+        try:
+            start_times.append(float(value))
+        except (TypeError, ValueError):
+            start_times.append(0.0)
+    return {"encoding": tuple(stream.get(key) for key in ("codec_name", "profile", "pix_fmt", "width", "height", "extradata_hash")),
+            "frames": int(stream.get("nb_read_packets") or 0), "picture_start": start_times[0] - start_times[1]}
+
+
+def join_video_streams(video_paths, frame_counts, fps, output_path, picture_starts=None):
+    """Write to output_path the pictures of video_paths one after the other, copied as they are (nothing is encoded again; sound is left
+    out). The files must be encoded alike (video_stream_facts). Each file lasts its frame_counts frames at fps whatever length its
+    container states: a sound track running past the last picture does not open a gap before the next file."""
+    starts = [video_stream_facts(path)["picture_start"] for path in video_paths] if picture_starts is None else list(picture_starts)
+    listing = os.fspath(output_path) + ".txt"
+    with open(listing, "w", encoding="utf-8") as writer:
+        for no, (path, frames) in enumerate(zip(video_paths, frame_counts)):
+            duration = frames / fps + (starts[no] - starts[no + 1] if no + 1 < len(starts) else 0.0)
+            writer.write("file '" + os.path.abspath(path).replace("\\", "/").replace("'", "'\\''") + f"'\nduration {duration:.9f}\n")
+    try:
+        # auto_convert 0: the pictures keep their bytes (the demuxer would otherwise write the encoder's parameter sets again in each key frame)
+        result = subprocess.run([_ffmpeg_binary(), "-y", "-v", "error", "-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", listing, "-map", "0:v:0", "-c", "copy", os.fspath(output_path)],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    finally:
+        os.remove(listing)
+    if result.returncode != 0:
+        raise Exception(f"FFmpeg error: {result.stderr}")
+    return output_path
+
+
 def save_video(tensor,
                 save_file=None,
                 fps=30,
@@ -769,8 +858,10 @@ def save_video(tensor,
                 nrow=8,
                 normalize=True,
                 value_range=(-1, 1),
-                retry=5):
-    """Save tensor as video with configurable codec and container options."""
+                retry=5,
+                hardware=None):
+    """Save tensor as video with configurable codec and container options. hardware: encode on NVENC when available (None: the Hardware Video
+    Encoding config); the windows of one video are encoded alike so that they join by copy."""
         
     if torch.is_tensor(tensor) and len(tensor.shape) == 4:
         tensor = tensor.unsqueeze(0)
@@ -783,14 +874,19 @@ def save_video(tensor,
         cache_file = osp.splitext(cache_file)[0] + suffix
     
     # Configure codec parameters
-    codec_params = _get_codec_params(codec_type, container)
+    codec_params = _get_codec_params(codec_type, container, hardware, _infer_video_dimensions(tensor))  # NVENC only takes some frame sizes
+    if float(fps) != int(fps):  # the writer rounds a rate to 2 decimals: 23.98 for 23.976 drifts from the sound. A later -r replaces it
+        codec_params = {**codec_params, "input_params": ["-r", f"{fps:.9f}"]}
     
     # Process and save
     error = None
     for _ in range(retry):
         try:
             # Write video (silence ffmpeg logs)
-            writer = imageio.get_writer(cache_file, fps=fps, ffmpeg_log_level='error', **codec_params)
+            chunks = iter(tensor) if isinstance(tensor, FrameChunks) else None  # made one at a time: their frame size is known from the first one
+            held = [next(chunks, None)] if chunks is not None else [None]
+            params = codec_params if held[0] is None else {**codec_params, **_get_codec_params(codec_type, container, hardware, _infer_video_dimensions(held[0]))}
+            writer = imageio.get_writer(cache_file, fps=fps, ffmpeg_log_level='error', **params)
             try:
                 if torch.is_tensor(tensor):
                     # Stream frames to avoid materializing the full video on CPU.
@@ -808,19 +904,11 @@ def save_video(tensor,
                             )
                             frame = grid.mul(255).type(torch.uint8).permute(1, 2, 0).cpu().numpy()
                             writer.append_data(frame)
-                elif isinstance(tensor, (list, tuple)) and tensor and torch.is_tensor(tensor[0]):
-                    for chunk in tensor:
-                        if chunk is None:
-                            continue
-                        if chunk.ndim == 4:
-                            if chunk.shape[-1] in (1, 3, 4):
-                                frames = chunk
-                            else:
-                                frames = chunk.permute(1, 2, 3, 0)
-                            for frame in frames:
-                                writer.append_data(_video_frame_tensor_to_uint8(frame, normalize=normalize, value_range=value_range))
-                        else:
-                            writer.append_data(chunk)
+                elif chunks is not None or isinstance(tensor, (list, tuple)) and tensor and torch.is_tensor(tensor[0]):
+                    for chunk in (tensor if chunks is None else _first_then(held, chunks)):
+                        if chunk is not None:
+                            _append_video_chunk(writer, chunk, normalize, value_range)
+                        del chunk  # release the views before the iterator computes its next window
                 else:
                     for frame in tensor:
                         writer.append_data(frame)
@@ -847,9 +935,7 @@ def save_hdr_video(
     output_file = osp.join('/tmp', rand_name(suffix=suffix)) if save_file is None else save_file
     if not output_file.endswith(suffix):
         output_file = osp.splitext(output_file)[0] + suffix
-    ffmpeg_path = resolve_media_binary("ffmpeg")
-    if ffmpeg_path is None:
-        raise RuntimeError("ffmpeg binary not found")
+    ffmpeg_path = resolve_hdr_ffmpeg()
 
     width = height = None
     for chunk in iter_video_chunks(tensor):
@@ -901,9 +987,15 @@ def save_hdr_video(
     raise error or RuntimeError(f"Failed to save HDR video: {save_file}")
 
 
-def _get_codec_params(codec_type, container):
+def _first_then(held, rest):
+    """The chunk held (popped: nothing keeps it once given), then the rest."""
+    yield held.pop()
+    yield from rest
+
+
+def _get_codec_params(codec_type, container, hardware=None, size=None):
     """Get codec parameters based on codec type and container."""
-    return get_imageio_codec_params(codec_type, container)
+    return get_imageio_codec_params(codec_type, container, hardware, size)
 
 
 
@@ -1072,6 +1164,9 @@ def save_image_metadata(image_path, metadata_dict, **save_kwargs):
             _write_png_comment_metadata(image_path, j); return True
         if ext in (".jpg", ".jpeg", ".webp"):
             _insert_exif_user_comment(image_path, j, ext); return True
+        if ext == ".svg":
+            from shared.utils.svg_files import write_metadata
+            write_metadata(image_path, metadata_dict); return True
         raise ValueError("Unsupported format")
     except Exception as e:
         print(f"Error saving metadata: {e}"); return False
@@ -1079,6 +1174,9 @@ def save_image_metadata(image_path, metadata_dict, **save_kwargs):
 def read_image_metadata(image_path):
     try:
         ext = os.path.splitext(image_path)[1].lower()
+        if ext == ".svg":
+            from shared.utils.svg_files import read_metadata
+            return read_metadata(image_path)
         if ext == ".png":
             # Read text chunks without inflating IDAT (including text after IDAT).
             with open(image_path, "rb") as fp:

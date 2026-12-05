@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import types
 from collections import OrderedDict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 import torch
 
+from accelerate import init_empty_weights
 from mmgp import offload
 from PIL import Image
 from tqdm.auto import tqdm
@@ -20,11 +22,11 @@ from transformers.models.qwen2_vl.video_processing_qwen2_vl import Qwen2VLVideoP
 from shared.llm_io import known_token_ids, llm_io_enabled, log_llm_io, media_descriptor
 from shared.llm_engines.lmgp.models.qwen3_5 import Qwen3_5DynamicCache
 from shared.llm_engines.lmgp.utils.context import reset_context
-from shared.qtypes.gguf import materialize_module_source_tensors
 from shared.utils import files_locator as fl
 from shared.utils.cancellation import cancellation_context, check_cancelled
 
 from .assets import (
+    QWEN_CHECKPOINTS, qwen_download_defs,
     QWEN35_4B_TEXT_GGUF_FILENAME,
     QWEN35_4B_TEXT_INT8_FILENAME,
     QWEN35_4B_VISION_FILENAME,
@@ -32,13 +34,16 @@ from .assets import (
     QWEN35_ABLITERATED_TEXT_REQUIRED_FILES,
     QWEN35_TEXT_GGUF_FILENAME,
     QWEN35_TEXT_INT8_FILENAME,
+    INKLING2_VARIANT_MINI,
     QWEN35_VARIANT_4B,
     QWEN35_VARIANT_9B,
     QWEN35_VARIANT_SPECS,
     QWEN35_VISION_FILENAME,
     QWEN38_VARIANT_27B,
     QWEN38_VARIANT_9B,
+    QWEN38_VARIANT_FLASH_NEXT,
 )
+from . import chat_formats
 from .qwen3_5 import load_qwen35_model_class
 from .progress import EnhancementProgress
 
@@ -48,12 +53,14 @@ enhancer_quantization_GGUF = "gguf"
 enhancer_quantization_GGUF_Q3 = "gguf_q3"
 enhancer_quantization_GGUF_Q2 = "gguf_q2"
 enhancer_quantization_GGUF_PTQ1 = "gguf_ptq1"
+enhancer_quantization_GGUF_PTQ1_25 = "gguf_ptq1_25"
 enhancer_quantization_GGUF_Q8 = "gguf_q8"
 enhancer_quantization_SAFETENSORS = "safetensors"
 enhancer_quantization_QUANTO_INT8 = "quanto_int8"
 QWEN35_GGUF_LLAMACPP_ENV = "WGP_GGUF_LLAMACPP_CUDA"
 QWEN35_PROMPT_MIN_NEW_TOKENS = 4
 QWEN35_IMAGE_CAPTION_MAX_EDGE = 1024
+INKLING2_CAPTION_MAX_IMAGE_TOKENS = 1024  # per captioned image, after the edge limit above (a 1024-pixel square is 676 cells of 40 pixels)
 QWEN35_VARIANT_ALIASES = {
     "": QWEN35_VARIANT_9B,
     "9": QWEN35_VARIANT_9B,
@@ -73,6 +80,8 @@ QWEN35_VARIANT_ALIASES = {
     "qwen3.8-27b uncensored": QWEN38_VARIANT_27B,
     "qwen3.8-9b": QWEN38_VARIANT_9B,
     "qwen3.8-9b uncensored": QWEN38_VARIANT_9B,
+    "qwen3.8 flash-next": QWEN38_VARIANT_FLASH_NEXT,
+    "inkling 2 mini": INKLING2_VARIANT_MINI,
 }
 
 
@@ -88,36 +97,38 @@ def get_qwen35_assets_dir_name(variant: str | None = None) -> str:
 
 
 def get_qwen35_prompt_enhancer_variant(model_no) -> str:
-    return {3: QWEN35_VARIANT_4B, 4: QWEN35_VARIANT_9B, 5: QWEN38_VARIANT_27B, 6: QWEN38_VARIANT_9B}[int(model_no)]
+    return {3: QWEN35_VARIANT_4B, 4: QWEN35_VARIANT_9B, 5: QWEN38_VARIANT_27B, 6: QWEN38_VARIANT_9B, 7: QWEN38_VARIANT_FLASH_NEXT, 8: INKLING2_VARIANT_MINI}[int(model_no)]
 
 
 def get_qwen35_quantization(backend: str, variant: str | None = None) -> str:
     spec = get_qwen35_variant_spec(variant)
-    if backend in (enhancer_quantization_GGUF_Q2, enhancer_quantization_GGUF_Q3, enhancer_quantization_GGUF_PTQ1, enhancer_quantization_GGUF_Q8):
-        quantization = backend.rsplit("_", 1)[-1]
-        if f"text_gguf_{quantization}_filename" not in spec:
-            raise ValueError(f"{spec['display_name']} does not provide a GGUF {quantization.upper()} checkpoint.")
+    if backend in QWEN_CHECKPOINTS and backend.startswith("gguf_"):
+        if QWEN_CHECKPOINTS[backend][0] not in spec:
+            raise ValueError(f"{spec['display_name']} does not provide a GGUF {backend.removeprefix('gguf_').upper()} checkpoint.")
         return backend
     return spec.get("backend", backend)
 
 
 def _get_qwen35_gguf_filename(spec: dict, backend: str) -> str:
-    key = {
-        enhancer_quantization_GGUF: "text_gguf_filename",
-        enhancer_quantization_GGUF_Q3: "text_gguf_q3_filename",
-        enhancer_quantization_GGUF_Q2: "text_gguf_q2_filename",
-        enhancer_quantization_GGUF_PTQ1: "text_gguf_ptq1_filename",
-        enhancer_quantization_GGUF_Q8: "text_gguf_q8_filename",
-    }[backend]
-    return spec[key]
+    return spec[QWEN_CHECKPOINTS[backend][0]]
+
+
+def locate_qwen35_folder(folder_name: str) -> str | None:
+    """A Qwen model's folder among the checkpoint roots: the first that holds its config.json, else the first that exists. Its large files may sit in
+    the folder of the same name of another root (a table moved to a faster drive), which _resolve_qwen35_checkpoint_file finds."""
+    if not os.path.isabs(folder_name):
+        configured = fl.installed_copies(os.path.join(folder_name, "config.json"))
+        if configured:
+            return os.path.dirname(configured[0])
+    return fl.locate_folder(folder_name, error_if_none=False)
 
 
 def _resolve_qwen35_assets_dir(assets_dir: str | None, variant: str | None = None, error_if_none: bool = True) -> str | None:
     folder_name = get_qwen35_assets_dir_name(variant)
     candidate = folder_name if assets_dir is None else assets_dir
-    resolved = fl.locate_folder(candidate, error_if_none=False)
+    resolved = locate_qwen35_folder(candidate)
     if resolved is None and assets_dir is not None and candidate != folder_name:
-        resolved = fl.locate_folder(folder_name, error_if_none=False)
+        resolved = locate_qwen35_folder(folder_name)
     if resolved is None and error_if_none:
         raise FileNotFoundError(f"Missing Qwen3.5 assets folder '{candidate}'")
     return resolved
@@ -147,7 +158,9 @@ def _resolve_qwen35_checkpoint_file(
     del variant
     if assets_dir is None:
         return None
-    resolved = fl.locate_file(filename, error_if_none=False, extra_paths=[assets_dir])
+    # the downloads' relative path (folder/file) in the first root that has it, so that a model's files may be spread over the roots
+    resolved = fl.locate_file(filename, error_if_none=False) or fl.locate_file(os.path.join(os.path.basename(os.path.normpath(assets_dir)), filename), error_if_none=False) \
+        or fl.locate_file(filename, error_if_none=False, extra_paths=[assets_dir])
     if resolved is not None:
         return resolved
     fallback_path = os.path.join(assets_dir, filename)
@@ -167,36 +180,8 @@ def ensure_qwen35_prompt_enhancer_assets(process_files_def, backend: str = enhan
         speculative_decoding = False
     spec = get_qwen35_variant_spec(variant)
     backend = get_qwen35_quantization(backend, variant=variant)
-    repo_subfolder = spec.get("repo_subfolder", "")
-    qwen35_shared_files = list(spec["root_files"])
-    if spec["root_repo"] == spec.get("gguf_repo"):
-        gguf_backend = backend in (enhancer_quantization_GGUF, enhancer_quantization_GGUF_Q3, enhancer_quantization_GGUF_Q2, enhancer_quantization_GGUF_PTQ1, enhancer_quantization_GGUF_Q8)
-        checkpoint_filename = _get_qwen35_gguf_filename(spec, backend) if gguf_backend else spec["text_int8_filename"]
-        qwen35_shared_files.append(spec["vision_filename"])
-        checkpoint_folder = spec.get("gguf_repo_subfolder", repo_subfolder)
-        if checkpoint_folder == repo_subfolder:
-            qwen35_shared_files.append(checkpoint_filename)
-        else:
-            process_files_def(repoId=spec["gguf_repo"], sourceFolderList=[checkpoint_folder], targetFolderList=[spec["assets_dir_name"]], fileList=[[checkpoint_filename]])
-        if speculative_decoding:
-            mtp_filename = spec.get("text_gguf_q3_mtp_filename" if backend == enhancer_quantization_GGUF_Q3 else "text_mtp_filename")
-            if mtp_filename:
-                qwen35_shared_files.append(mtp_filename)
-    download_def = {"repoId": spec["root_repo"], "sourceFolderList": [repo_subfolder], "fileList": [qwen35_shared_files]}
-    if len(repo_subfolder) == 0:
-        download_def["targetFolderList"] = [spec["assets_dir_name"]]
-    process_files_def(**download_def)
-    if spec["root_repo"] != spec.get("gguf_repo"):
-        if backend not in (enhancer_quantization_GGUF, enhancer_quantization_GGUF_Q3, enhancer_quantization_GGUF_Q2, enhancer_quantization_GGUF_PTQ1, enhancer_quantization_GGUF_Q8):
-            raise ValueError(f"{spec['display_name']} supports only the GGUF backend.")
-        gguf_files = [spec["vision_filename"], _get_qwen35_gguf_filename(spec, backend)]
-        if speculative_decoding and backend == enhancer_quantization_GGUF_Q3:
-            gguf_files.append(spec["text_gguf_q3_mtp_filename"])
-        if speculative_decoding and backend == enhancer_quantization_GGUF_PTQ1:
-            gguf_files.append(spec["text_gguf_ptq1_mtp_filename"])
-        process_files_def(repoId=spec["gguf_repo"], sourceFolderList=[spec.get("gguf_repo_subfolder", "")], fileList=[gguf_files])
-    if spec.get("text_repo") and spec.get("text_required_files"):
-        process_files_def(repoId=spec["text_repo"], sourceFolderList=[repo_subfolder], fileList=[list(spec["text_required_files"])])
+    for definition in qwen_download_defs(spec, backend, speculative_decoding):
+        process_files_def(**definition)
     qwen35_modeling_path = get_qwen35_modeling_path()
     if not os.path.isfile(qwen35_modeling_path):
         raise FileNotFoundError(f"Missing repo-local Qwen3.5 modeling file: {qwen35_modeling_path}")
@@ -268,7 +253,9 @@ def _load_qwen35_image_processor(assets_dir: str):
 def get_qwen35_text_gguf_path(assets_dir: str, variant: str | None = None, backend: str = enhancer_quantization_GGUF) -> str:
     spec = get_qwen35_variant_spec(variant)
     filename = _get_qwen35_gguf_filename(spec, get_qwen35_quantization(backend, variant=variant))
-    return _resolve_qwen35_checkpoint_file(assets_dir, filename, variant=variant, error_if_none=False)
+    # where the download puts it (the 9B: the GGUF folder of the 27B, beside the 27B's), else beside the tokenizer or at a checkpoint root
+    downloaded = fl.locate_file(f"{spec['gguf_repo_subfolder']}/{filename}", error_if_none=False) if "gguf_repo_subfolder" in spec else None
+    return downloaded or _resolve_qwen35_checkpoint_file(assets_dir, filename, variant=variant, error_if_none=False)
 
 
 def _build_qwen35_vl_gguf_preprocess_sd(patch_shape):
@@ -276,6 +263,10 @@ def _build_qwen35_vl_gguf_preprocess_sd(patch_shape):
         new_sd = OrderedDict()
         patch_slices = []
         for name, tensor in sd.items():
+            # Floating GGUF tensors already have their storage dtype and shape.
+            # Keep their mmap storage through the QKV views and MMGP assignment.
+            if tensor.is_floating_point():
+                tensor = tensor.as_subclass(torch.Tensor)
             if name in ("v.pos_embed.weight", "v.position_embd.weight"):
                 target_name = "pos_embed.weight"
                 target_tensor = tensor
@@ -519,10 +510,95 @@ class _Qwen35CaptionWrapper(torch.nn.Module):
     def forward(self, *args, **kwargs):
         return self._caption_runtime_model(*args, **kwargs)
 
+    def share_text_embedding(self, shared: bool):
+        """The prompt's text embeddings from the resident language model's own token table (shared), instead of the separate alias MMGP
+        would load with the tower (a second copy)."""
+        adapter = self.model.language_model
+        if shared:
+            object.__setattr__(self, "_alias_embedding_model", adapter._input_embedding_model)
+        object.__setattr__(adapter, "_input_embedding_model", self._prompt_enhancer_text_model.token_embd if shared else self._alias_embedding_model)
+
     def eval(self):
         self._caption_runtime_model.eval()
         self.vision_tower_model.eval()
         return super().eval()
+
+
+class _Inkling2TextEmbedding(torch.nn.Module):
+    """The token table of the shared Inkling 2 language model with its norm, as a model MMGP loads without the blocks: the rows a prompt's
+    text tokens stand for (inputs_embeds)."""
+    def __init__(self, text_model: torch.nn.Module):
+        super().__init__()
+        table = text_model.embed
+        self.embed = torch.nn.Embedding(table.num_embeddings, table.embedding_dim, dtype=table.weight.dtype, device="meta")
+        self.embed.weight = table.weight
+        self.embed_norm = torch.nn.Module()
+        self.embed_norm.weight = text_model.embed_norm.weight
+        self.eps = text_model.c.eps
+
+    def forward(self, input_ids):
+        from shared.llm_engines.lmgp.models.inkling2_core import rms
+        return rms(self.embed(input_ids), self.eps, self.embed_norm.weight).to(self.embed_norm.weight.dtype)
+
+
+class _Inkling2CaptionWrapper(torch.nn.Module):
+    """Inkling 2's vision tower with its shared language model, behind the names the callers of the Qwen wrapper use. An image is a run of
+    placeholder tokens, one per 40-pixel cell, whose rows are the tower's features as they are (after the embedding norm of the text rows);
+    positions are the sequence's."""
+    def __init__(self, vision_tower_model: torch.nn.Module, text_model: torch.nn.Module, embedding_model: torch.nn.Module, tokenizer):
+        super().__init__()
+        from .inkling2 import preprocess_images
+        for name, value in (("vision_tower_model", vision_tower_model), ("_prompt_enhancer_text_model", text_model), ("_embedding_model", embedding_model), ("_text_embedding", embedding_model)):
+            object.__setattr__(self, name, value)
+        self._prompt_enhancer_tokenizer = tokenizer
+        self._prompt_enhancer_processor = preprocess_images
+        self._prompt_enhancer_image_token_id = tokenizer.convert_tokens_to_ids(chat_formats.of(tokenizer).image_token)
+
+    def share_text_embedding(self, shared: bool):
+        object.__setattr__(self, "_text_embedding", self._prompt_enhancer_text_model.embed_ids if shared else self._embedding_model)
+
+    def eval(self):
+        self.vision_tower_model.eval()
+        return super().eval()
+
+    def image_prompt(self, messages, *, max_tokens: int, features: dict | None = None, resize=None, progress=None, image_count: int = 1):
+        """(prompt token ids, prompt embeddings, position ids, position offset, prompt text) of a one-shot prompt whose image parts carry
+        PIL images, each reduced to max_tokens cells at most. The tower encodes one image per call, which bounds its activations;
+        features keeps them by image on the CPU for the prompts that show an image again."""
+        from mmgp import runtime
+        tokenizer, tower = self._prompt_enhancer_tokenizer, self.vision_tower_model
+        device = runtime.execution_device(tower)
+        features = {} if features is None else features
+        rendered, rows = [], []
+        with torch.inference_mode():
+            for message in messages:
+                content = message["content"]
+                if not isinstance(content, str):
+                    parts = []
+                    for part in content:
+                        if part["type"] == "image":
+                            image = part["image"]
+                            if id(image) not in features:
+                                check_cancelled()
+                                inputs = self._prompt_enhancer_processor(image if resize is None else resize(image), max_tokens=max_tokens)
+                                with progress.vision(tower.blocks, len(features), image_count) if progress is not None else nullcontext():
+                                    features[id(image)] = tower(inputs.pixel_patches.to(device), inputs.grids).to("cpu")
+                            rows.append(features[id(image)])
+                            part = {"type": "image", "image_tokens": rows[-1].shape[0]}
+                        parts.append(part)
+                    message = {**message, "content": parts}
+                rendered.append(message)
+            text = chat_formats.of(tokenizer).render_prompt(tokenizer, rendered, False)
+            prompt_token_ids = [int(token_id) for token_id in tokenizer.encode(text, add_special_tokens=False)]
+            input_ids = torch.tensor(prompt_token_ids, dtype=torch.long, device=device)
+            prompt_embeds = self._text_embedding(input_ids)
+            image_rows = input_ids == self._prompt_enhancer_image_token_id
+            if int(image_rows.sum()) != sum(row.shape[0] for row in rows):
+                raise RuntimeError("The image placeholders of the prompt do not match the image features.")
+            if rows:
+                prompt_embeds[image_rows] = torch.cat(rows).to(device, prompt_embeds.dtype)
+            position_ids = torch.arange(len(prompt_token_ids), dtype=torch.long, device=device).expand(3, -1).contiguous()  # the engine's layout; this model reads the sequence order only
+        return prompt_token_ids, prompt_embeds, position_ids, 0, text
 
 
 def _clean_generated_text(text: str) -> str:
@@ -563,7 +639,7 @@ def _collect_stop_token_ids(tokenizer, *config_objects):
             stop_token_ids.append(token_id)
 
     add(getattr(tokenizer, "eos_token_id", None))
-    for token in ("<|im_end|>", "<|endoftext|>"):
+    for token in chat_formats.of(tokenizer).stop_tokens:
         add(tokenizer.convert_tokens_to_ids(token))
 
     for config_object in config_objects:
@@ -578,7 +654,7 @@ def _collect_stop_token_ids(tokenizer, *config_objects):
 def _collect_suppressed_token_ids(tokenizer):
     suppressed = []
     seen = set()
-    for token in ("<think>", "</think>"):
+    for token in chat_formats.of(tokenizer).thinking_tokens:
         token_id = tokenizer.convert_tokens_to_ids(token)
         try:
             token_id = int(token_id)
@@ -807,158 +883,243 @@ def _prepare_multimodal_vllm_prompt(self, model_inputs, image_features=None):
     return prompt_token_ids, prompt_embeds, prompt_position_ids, position_offset
 
 
-def _generate_image_captions_vllm(self, images, *, image_contexts=None, offload_manager=None, enhancement_progress=None):
+TEXT_MODEL_ID = "llm_model"
+VISION_MODEL_ID = "vision_tower_model"
+
+
+@contextmanager
+def vision_beside_text(caption_model, manager):
+    """The vision tower loads beside the resident language model, whose weights stay (MMGP co-tenants), and the prompt's text embeddings
+    read the language model's own token table (the separate embedding alias would load a second copy). Yields unload_vision, which
+    releases the tower alone."""
+    cotenants = manager.cotenants_map
+
+    def unload_vision():
+        if VISION_MODEL_ID not in manager.active_models_ids:
+            return
+        torch.cuda.synchronize()
+        # MMGP owns the CPU originals, including any streamed vision blocks.
+        prefix = VISION_MODEL_ID + "/"
+        for name in manager.blocks_of_modules:
+            if name == VISION_MODEL_ID or name.startswith(prefix):
+                manager.gpu_unload_blocks(VISION_MODEL_ID, None if name == VISION_MODEL_ID else name[len(prefix):])
+        index = manager.active_models_ids.index(VISION_MODEL_ID)
+        manager.active_models_ids.pop(index)
+        manager.active_models.pop(index)
+        torch.cuda.empty_cache()
+
+    try:
+        manager.cotenants_map = {**cotenants, TEXT_MODEL_ID: [*cotenants.get(TEXT_MODEL_ID, []), VISION_MODEL_ID], VISION_MODEL_ID: [*cotenants.get(VISION_MODEL_ID, []), TEXT_MODEL_ID]}
+        caption_model.share_text_embedding(True)
+        yield unload_vision
+    finally:
+        unload_vision()
+        caption_model.share_text_embedding(False)
+        manager.cotenants_map = cotenants
+
+
+def _captions_beside(self, offload_manager) -> bool:
+    """An assistant's live context in the engine (Deepy kept loaded) and the MMGP dynamic preload: the captions run beside it (the tower
+    beside the resident language model, the requests in the free pages of its cache) instead of closing it."""
+    from mmgp import runtime as mmgp_runtime
+    text_model = self._prompt_enhancer_text_model
+    engine = getattr(text_model, "_prompt_enhancer_vllm_engine", None)
+    return (offload_manager is not None and engine is not None and engine.has_live_context() and mmgp_runtime.dynamic_preload(text_model)
+            and offload_manager.models.get(TEXT_MODEL_ID) is text_model and TEXT_MODEL_ID in offload_manager.active_models_ids)
+
+
+def _resize_image_for_vision(image: Image.Image, max_pixels: int) -> Image.Image:
+    # a model's vision stage (images.vision_settings): read at up to max_pixels, e.g. to read small text, never enlarged
+    if image.width * image.height <= max_pixels:
+        return image
+    scale = math.sqrt(max_pixels / (image.width * image.height))
+    return image.resize((max(1, int(image.width * scale)), max(1, int(image.height * scale))), Image.Resampling.LANCZOS)
+
+
+def _vision_message(vision, content):
+    # the model's instructions as system prompt, with the user's request where they ask for it ({{request}}: a request beside the images
+    # can bias what the vision stage reports, e.g. a transcript corrected towards the intended wording)
+    return [{"role": "system", "content": vision["instructions"].replace("{{request}}", vision["request"])}, {"role": "user", "content": content}]
+
+
+def _generate_image_captions_vllm(self, images, *, image_contexts=None, offload_manager=None, enhancement_progress=None, beside=False, vision=None):
     qwen35_text_mod = _get_qwen35_text_runtime_helpers()
     text_model = self._prompt_enhancer_text_model
     tokenizer = self._prompt_enhancer_tokenizer
     processor = self._prompt_enhancer_processor
-    # Finish every vision pass before loading the shared decoder. A previous
-    # request's graphs must be closed before MMGP can change its weight storage.
-    text_model.unload()
-    if offload_manager is not None:
-        offload_manager.unload_all()
+    live = text_model._prompt_enhancer_vllm_engine if beside else None
+    inkling2 = isinstance(self, _Inkling2CaptionWrapper)
+    if not beside:
+        # Finish every vision pass before loading the shared decoder. A previous
+        # request's graphs must be closed before MMGP can change its weight storage.
+        text_model.unload()
+        if offload_manager is not None:
+            offload_manager.unload_all()
     groups = [([image], None) for image in images] if image_contexts is None else [(context.images, context.labels) for context in image_contexts]
     progress = enhancement_progress or EnhancementProgress()
     image_count = len({id(image) for group, _ in groups for image in group})
     prepared = []
     features = {}
     outputs = []
-    for group_images, labels in tqdm(groups, desc="Encoding Prompt Images", dynamic_ncols=True, leave=False):
-        check_cancelled()
-        if not group_images:
-            prepared.append(None)
-            continue
-        caption_tokens = 128 if labels is None else 128 * len(group_images) + 128
-        content = []
-        for index, image in enumerate(group_images):
-            if labels is not None:
-                content.append({"type": "text", "text": labels[index]})
-            content.append({"type": "image", "image": image})
-        if labels is None:
-            message = [{"role": "user", "content": content + [{"type": "text", "text": "Describe this image accurately in one concise paragraph, focusing on the main subject, setting, and notable objects. Output only the description."}]}]
-        else:
-            names = "; ".join(labels)
-            instructions = f"Describe these labeled images accurately: {names}. Use each exact image name as a heading, followed by a concise description of its subject, setting and notable details. Start and end images anchor the opening and ending of this window; frame labels locate intermediate anchors within it. Reference images guide appearance. Distinguish the images and mention visible relationships without inventing motion or unseen events. Output only the labeled descriptions."
-            headings = "\n".join(f"{label}: <visible details>" for label in labels)
-            content.append({"type": "text", "text": f"Describe all {len(labels)} separate still images in the order shown. Use each heading below exactly once, without renaming, adding or omitting any heading. Describe only visible details; do not infer movement from still images.\n{headings}"})
-            message = [{"role": "system", "content": instructions}, {"role": "user", "content": content}]
-        text = processor.apply_chat_template(
-            message,
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=False,
-        )
-        # PIL sources and pending pixel batches stay in RAM even if another
-        # model left PyTorch's default device set to CUDA.
-        with torch.device("cpu"):
-            model_inputs = processor(
-                text=[text],
-                images=[_resize_image_for_caption(image) for image in group_images],
-                return_tensors="pt",
-                padding=True,
-                return_mm_token_type_ids=True,
+    # beside: the tower may take the idle cache's VRAM if it runs short (its owner saves the context first)
+    with vision_beside_text(self, offload_manager) if beside else nullcontext(), live.idle() if beside else nullcontext():
+        for group_images, labels in tqdm(groups, desc="Encoding Prompt Images", dynamic_ncols=True, leave=False):
+            check_cancelled()
+            if not group_images:
+                prepared.append(None)
+                continue
+            caption_tokens = vision["max_tokens"] if vision is not None else 128 if labels is None else 128 * len(group_images) + 128
+            content = []
+            for index, image in enumerate(group_images):
+                if labels is not None:
+                    content.append({"type": "text", "text": labels[index]})
+                content.append({"type": "image", "image": image})
+            if vision is not None:
+                message = _vision_message(vision, content)
+            elif labels is None:
+                message = [{"role": "user", "content": content + [{"type": "text", "text": "Describe this image accurately in one concise paragraph, focusing on the main subject, setting, and notable objects. Output only the description."}]}]
+            else:
+                names = "; ".join(labels)
+                instructions = f"Describe these labeled images accurately: {names}. Use each exact image name as a heading, followed by a concise description of its subject, setting and notable details. Start and end images anchor the opening and ending of this window; frame labels locate intermediate anchors within it. Reference images guide appearance. Distinguish the images and mention visible relationships without inventing motion or unseen events. Output only the labeled descriptions."
+                headings = "\n".join(f"{label}: <visible details>" for label in labels)
+                content.append({"type": "text", "text": f"Describe all {len(labels)} separate still images in the order shown. Use each heading below exactly once, without renaming, adding or omitting any heading. Describe only visible details; do not infer movement from still images.\n{headings}"})
+                message = [{"role": "system", "content": instructions}, {"role": "user", "content": content}]
+            resize = _resize_image_for_caption if vision is None else lambda image: _resize_image_for_vision(image, vision["max_pixels"])
+            if inkling2:
+                from .inkling2 import CELL_SIZE
+                image_tokens = INKLING2_CAPTION_MAX_IMAGE_TOKENS if vision is None else math.ceil(math.sqrt(vision["max_pixels"]) / CELL_SIZE) ** 2
+                prompt_token_ids, prompt_embeds, prompt_position_ids, position_offset, text = self.image_prompt(message, max_tokens=image_tokens, features=features, resize=resize, progress=progress, image_count=image_count)
+                prepared.append((prompt_token_ids, prompt_embeds.to("cpu"), prompt_position_ids.to("cpu"), position_offset, caption_tokens, message, text))
+                del prompt_embeds, prompt_position_ids
+                continue
+            text = processor.apply_chat_template(
+                message,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
             )
-        # Bound vision activation memory to one image and reuse repeated window
-        # anchors. Retain features/embeddings on CPU between phases.
-        pixels = model_inputs.pop("pixel_values")
-        grids = model_inputs["image_grid_thw"]
-        image_features, first_patch = [], 0
-        with torch.inference_mode():
-            for image, grid in zip(group_images, grids.tolist()):
-                check_cancelled()
-                patch_count = grid[0] * grid[1] * grid[2]
-                key = (id(image), tuple(grid))
-                if key not in features:
-                    with progress.vision(self.vision_tower_model.blocks, len(features), image_count):
-                        output = self.model.get_image_features(pixels[first_patch:first_patch + patch_count], grids.new_tensor([grid]), return_dict=True)
-                    features[key] = output.pooler_output[0].to("cpu")
-                    del output
-                image_features.append(features[key])
-                first_patch += patch_count
-            prompt_token_ids, prompt_embeds, prompt_position_ids, position_offset = _prepare_multimodal_vllm_prompt(self, model_inputs, image_features=image_features)
-            prepared.append((prompt_token_ids, prompt_embeds.to("cpu"), None if prompt_position_ids is None else prompt_position_ids.to("cpu"), position_offset, caption_tokens, message, text))
-        del pixels, image_features, model_inputs, prompt_embeds, prompt_position_ids
+            # PIL sources and pending pixel batches stay in RAM even if another
+            # model left PyTorch's default device set to CUDA.
+            with torch.device("cpu"):
+                model_inputs = processor(
+                    text=[text],
+                    images=[resize(image) for image in group_images],
+                    return_tensors="pt",
+                    padding=True,
+                    return_mm_token_type_ids=True,
+                )
+            # Bound vision activation memory to one image and reuse repeated window
+            # anchors. Retain features/embeddings on CPU between phases.
+            pixels = model_inputs.pop("pixel_values")
+            grids = model_inputs["image_grid_thw"]
+            image_features, first_patch = [], 0
+            with torch.inference_mode():
+                for image, grid in zip(group_images, grids.tolist()):
+                    check_cancelled()
+                    patch_count = grid[0] * grid[1] * grid[2]
+                    key = (id(image), tuple(grid))
+                    if key not in features:
+                        with progress.vision(self.vision_tower_model.blocks, len(features), image_count):
+                            output = self.model.get_image_features(pixels[first_patch:first_patch + patch_count], grids.new_tensor([grid]), return_dict=True)
+                        features[key] = output.pooler_output[0].to("cpu")
+                        del output
+                    image_features.append(features[key])
+                    first_patch += patch_count
+                prompt_token_ids, prompt_embeds, prompt_position_ids, position_offset = _prepare_multimodal_vllm_prompt(self, model_inputs, image_features=image_features)
+                prepared.append((prompt_token_ids, prompt_embeds.to("cpu"), None if prompt_position_ids is None else prompt_position_ids.to("cpu"), position_offset, caption_tokens, message, text))
+            del pixels, image_features, model_inputs, prompt_embeds, prompt_position_ids
     features.clear()
-    if offload_manager is not None:
-        offload_manager.unload_all()
-    # Captioning and enhancement use the same cache policy and engine identity.
-    engine = qwen35_text_mod._get_or_create_vllm_engine(text_model, usage_mode="text")
-    for request in prepared:
-        if request is not None:
-            engine.reserve_runtime(prompt_len=len(request[0]), max_tokens=request[4], cfg_scale=1.0, min_model_len=qwen35_text_mod.QWEN35_PROMPT_MIN_MODEL_LEN)
-    for index, request in enumerate(prepared):
-        check_cancelled()
-        if request is None:
-            outputs.append("")
-            continue
-        prompt_token_ids, prompt_embeds, prompt_position_ids, position_offset, caption_tokens, message, text = request
-        progress.caption(index, len(groups), caption_tokens)
-        engine._ensure_llm()
-        if engine._llm is None:
-            raise RuntimeError("Qwen3.5 caption vLLM runtime is not available.")
-        temp, normalized_top_p, normalized_top_k = qwen35_text_mod._normalize_vllm_sampling(
-            do_sample=False,
-            temperature=None,
-            top_p=None,
-            top_k=None,
-        )
-        if llm_io_enabled():
-            log_llm_io("OUT", "local-image-captioner", "qwen-visual-generation", {
-                "prompt": text,
-                "messages": message,
-                "input_token_ids": prompt_token_ids,
-                "known_token_ids": known_token_ids(tokenizer),
-                "prompt_embeddings": prompt_embeds,
-                "prompt_position_ids": prompt_position_ids,
-                "position_offset": position_offset,
-                "generation": {"max_new_tokens": caption_tokens, "temperature": temp, "top_p": normalized_top_p, "top_k": normalized_top_k, "do_sample": False},
-            })
-        response = engine.generate_embedded(
-            prompt_token_ids=prompt_token_ids,
-            prompt_embeds=prompt_embeds,
-            prompt_position_ids=prompt_position_ids,
-            max_tokens=caption_tokens,
-            temperature=temp,
-            top_p=normalized_top_p,
-            top_k=normalized_top_k,
-            cfg_scale=1.0,
-            seed=None,
-            use_tqdm=True,
-            release_vram_after=False,
-            ignore_eos=False,
-            position_offset=position_offset,
-            stream_callback=progress.tokens if enhancement_progress is not None else None,
-        )
-        raw_text = "" if response is None else response.get("text", "")
-        log_llm_io("IN", "local-image-captioner", "qwen-visual-generation", {"text": raw_text, "response": response})
-        outputs.append(_clean_generated_text(raw_text))
-        reset_context()
+    # MMGP may have released the idle cache meanwhile, or the requests may not fit beside the context: then as without it
+    beside = beside and live.has_live_context() and live._llm.can_aside(max((len(request[0]) + request[4] for request in prepared if request is not None), default=0))
+    if beside:
+        engine = live
+    else:
+        if live is not None:
+            live.save_context()  # no room beside it: its owner saves it to RAM (restored at its next use), the captions run as alone
+        elif offload_manager is not None:
+            offload_manager.unload_all()
+        # Captioning and enhancement use the same cache policy and engine identity.
+        engine = qwen35_text_mod._get_or_create_vllm_engine(text_model, usage_mode="text")
+        for request in prepared:
+            if request is not None:
+                engine.reserve_runtime(prompt_len=len(request[0]), max_tokens=request[4], cfg_scale=1.0, min_model_len=qwen35_text_mod.QWEN35_PROMPT_MIN_MODEL_LEN)
+    with live._llm.aside() if beside else nullcontext():
+        for index, request in enumerate(prepared):
+            check_cancelled()
+            if request is None:
+                outputs.append("")
+                continue
+            prompt_token_ids, prompt_embeds, prompt_position_ids, position_offset, caption_tokens, message, text = request
+            progress.caption(index, len(groups), caption_tokens)
+            engine._ensure_llm()
+            if engine._llm is None:
+                raise RuntimeError("Qwen3.5 caption vLLM runtime is not available.")
+            temp, normalized_top_p, normalized_top_k = qwen35_text_mod._normalize_vllm_sampling(
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+            )
+            if llm_io_enabled():
+                log_llm_io("OUT", "local-image-captioner", "qwen-visual-generation", {
+                    "prompt": text,
+                    "messages": message,
+                    "input_token_ids": prompt_token_ids,
+                    "known_token_ids": known_token_ids(tokenizer),
+                    "prompt_embeddings": prompt_embeds,
+                    "prompt_position_ids": prompt_position_ids,
+                    "position_offset": position_offset,
+                    "generation": {"max_new_tokens": caption_tokens, "temperature": temp, "top_p": normalized_top_p, "top_k": normalized_top_k, "do_sample": False},
+                })
+            response = engine.generate_embedded(
+                prompt_token_ids=prompt_token_ids,
+                prompt_embeds=prompt_embeds,
+                prompt_position_ids=prompt_position_ids,
+                max_tokens=caption_tokens,
+                temperature=temp,
+                top_p=normalized_top_p,
+                top_k=normalized_top_k,
+                cfg_scale=1.0,
+                seed=0,  # greedy: the seed settles exact ties, so an image's caption does not depend on the sampler's state
+                use_tqdm=True,
+                release_vram_after=False,
+                ignore_eos=False,
+                position_offset=position_offset,
+                stream_callback=progress.tokens if enhancement_progress is not None else None,
+            )
+            raw_text = chat_formats.decode_response(tokenizer, response, prompt_token_ids)
+            log_llm_io("IN", "local-image-captioner", "qwen-visual-generation", {"text": raw_text, "response": response})
+            outputs.append(_clean_generated_text(raw_text))
+            reset_context()
     return outputs
 
 
-def _generate_image_captions(self, images, *, image_contexts=None, offload_manager=None, stop_requested=None, enhancement_progress=None):
+def _generate_image_captions(self, images, *, image_contexts=None, offload_manager=None, stop_requested=None, enhancement_progress=None, vision=None):
     qwen35_text_mod = _get_qwen35_text_runtime_helpers()
     if qwen35_text_mod._use_vllm_prompt_enhancer(self._prompt_enhancer_text_model) or qwen35_text_mod._use_legacy_cuda_runner_prompt_enhancer(self._prompt_enhancer_text_model):
         def check_stop():
             if stop_requested is not None and stop_requested():
                 raise InterruptedError("Prompt Enhancement Cancelled")
         hooks = [block.register_forward_pre_hook(lambda *_: check_cancelled()) for block in self.vision_tower_model.blocks]
+        beside = _captions_beside(self, offload_manager)
         try:
             with cancellation_context(check_stop) if stop_requested is not None else nullcontext():
-                return _generate_image_captions_vllm(self, images, image_contexts=image_contexts, offload_manager=offload_manager, enhancement_progress=enhancement_progress)
+                return _generate_image_captions_vllm(self, images, image_contexts=image_contexts, offload_manager=offload_manager, enhancement_progress=enhancement_progress, beside=beside, vision=vision)
         except BaseException:
-            self._prompt_enhancer_text_model.unload()
-            if offload_manager is not None:
-                offload_manager.unload_all()
+            if not beside:  # beside, the tower is already released and the assistant's context stays
+                self._prompt_enhancer_text_model.unload()
+                if offload_manager is not None:
+                    offload_manager.unload_all()
             raise
         finally:
             for hook in hooks:
                 hook.remove()
-    images = [_resize_image_for_caption(image) for image in images]
+    images = [_resize_image_for_caption(image) if vision is None else _resize_image_for_vision(image, vision["max_pixels"]) for image in images]
     outputs = []
     processor = self._prompt_enhancer_processor
+    caption_tokens = 128 if vision is None else vision["max_tokens"]
     for image in images:
-        message = [
+        message = _vision_message(vision, [{"type": "image", "image": image}]) if vision is not None else [
             {
                 "role": "user",
                 "content": [
@@ -991,12 +1152,12 @@ def _generate_image_captions(self, images, *, image_contexts=None, offload_manag
                 "image": media_descriptor(image),
                 "input_token_ids": model_inputs["input_ids"].tolist(),
                 "known_token_ids": known_token_ids(self._prompt_enhancer_tokenizer),
-                "generation": {"max_new_tokens": 128, "do_sample": False},
+                "generation": {"max_new_tokens": caption_tokens, "do_sample": False},
             })
         decoded = _generate_and_decode(
             self,
             model_inputs,
-            max_new_tokens=128,
+            max_new_tokens=caption_tokens,
             do_sample=False,
             temperature=None,
             top_p=None,
@@ -1007,6 +1168,17 @@ def _generate_image_captions(self, images, *, image_contexts=None, offload_manag
         log_llm_io("IN", "local-image-captioner", "qwen-visual-generation", {"text": decoded})
         outputs.extend(decoded)
     return outputs
+
+
+def load_inkling2_vl_prompt_enhancer(assets_dir: str, text_model: torch.nn.Module, variant: str | None = None):
+    """(caption model, vision tower, text embedding alias) of Inkling 2: the tower is read from its own file, apart from the language model's."""
+    from .inkling2 import load_inkling2_vision_tower
+    assets_dir = _resolve_qwen35_assets_dir(assets_dir, variant=variant)
+    vision_tower_model = load_inkling2_vision_tower(get_qwen35_vision_path(assets_dir, variant=variant), _resolve_qwen35_asset_file(assets_dir, "config.json", error_if_none=True))
+    caption_model = _Inkling2CaptionWrapper(vision_tower_model, text_model, _Inkling2TextEmbedding(text_model).eval(), text_model._prompt_enhancer_tokenizer)
+    caption_model.generate_image_captions = types.MethodType(_generate_image_captions, caption_model)
+    caption_model.unload = types.MethodType(_unload_prompt_enhancer_vl_runtime, caption_model)
+    return caption_model.eval(), vision_tower_model, caption_model._embedding_model
 
 
 def _unload_prompt_enhancer_vl_runtime(self):
@@ -1057,7 +1229,15 @@ def load_qwen35_vl_prompt_enhancer(
         raise FileNotFoundError(f"Qwen3.5VL checkpoint not found: {model_path}")
 
     model_class = load_qwen35_model_class(modeling_path, class_name="Qwen3_5ForConditionalGeneration")
-    config = AutoConfig.from_pretrained(assets_dir, trust_remote_code=True)
+    if get_qwen35_variant_spec(variant).get("architecture") == "qwen4_exp":
+        # the vision tower of Qwen3.5 under the name of this architecture; the text model is the shared one below
+        with open(config_path, "r", encoding="utf-8") as reader:
+            config_values = json.load(reader)
+        for values in (config_values, config_values["text_config"], config_values["vision_config"]):
+            values["model_type"] = values["model_type"].replace("qwen4_exp", "qwen3_5")
+        config = AutoConfig.for_model(**config_values)
+    else:
+        config = AutoConfig.from_pretrained(assets_dir, trust_remote_code=True)
     config._prompt_enhancer_safe_legacy = legacy_safe_mode
     config._attn_implementation = attn_implementation
     if hasattr(config, "text_config") and config.text_config is not None:
@@ -1067,7 +1247,8 @@ def load_qwen35_vl_prompt_enhancer(
         config.vision_config._attn_implementation = attn_implementation
     with torch.device("meta"):
         model = model_class(config)
-    model.model.visual = model.model.visual.__class__._from_config(config.vision_config)
+    with init_empty_weights(include_buffers=False):
+        model.model.visual = model.model.visual.__class__._from_config(config.vision_config)
     model.model.language_model = _SharedQwen35TextAdapter(text_model, input_embedding_model)
     model.lm_head = _SharedQwen35LmHeadAdapter(text_model.lm_head)
     if str(model_path).lower().endswith(".gguf"):
@@ -1077,10 +1258,9 @@ def load_qwen35_vl_prompt_enhancer(
             model_path,
             preprocess_sd=preprocess_sd,
             writable_tensors=False,
-            default_dtype=torch.bfloat16,
+            default_dtype=torch.float16,
         )
-        materialize_module_source_tensors(model.model.visual)
-        model.model.visual.to(dtype=torch.float16)
+        model.model.visual.rotary_pos_emb.to(dtype=torch.float16)
     else:
         offload.load_model_data(
             model.model.visual,
@@ -1150,6 +1330,7 @@ __all__ = [
     "enhancer_quantization_GGUF_Q3",
     "enhancer_quantization_GGUF_Q2",
     "enhancer_quantization_GGUF_PTQ1",
+    "enhancer_quantization_GGUF_PTQ1_25",
     "enhancer_quantization_GGUF_Q8",
     "enhancer_quantization_SAFETENSORS",
     "enhancer_quantization_QUANTO_INT8",

@@ -178,5 +178,11 @@ window.WanGPImageZoom ||= (() => {
             if (image.src !== src) image.src = src;
         });
     });
-    return {mount, destroy(image) { viewers.get(image)?.destroy(); }};
+    // A new picture of the same view (a live preview): shown at once, kept as the zoomed source too, scale and position unchanged.
+    function update(image, src) {
+        const state = viewers.get(image);
+        if (state) state.source = state.preview = src;
+        if (image.src !== src) image.src = src;
+    }
+    return {mount, update, destroy(image) { viewers.get(image)?.destroy(); }};
 })();

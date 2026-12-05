@@ -150,41 +150,10 @@ function wangpSameProp(previous, next) {
 // runs no update cycle for it: Textbox reads layout before every update and
 // Slider rewrites its range input, both forcing a layout of the whole form.
 // Object values keep Gradio's handling: components react to their identity.
-// Gradio hands every event-stream message to its own setTimeout(0). Chrome
-// throttles those timers in a hidden tab (one per second, less after five
-// minutes), so a generation running while the page is away leaves a backlog
-// of intermediate outputs that replays, one flush each, when the tab returns.
-// Queue the messages instead and drain them in one task. An intermediate
-// process_generating output superseded by a later one in the same batch still
-// feeds the client's accumulated diff, but no longer reaches the components:
-// the page goes straight to the newest state. A foreground page has no
-// backlog, so every message is still applied as before.
-const wangpStreamQueues = new Map();
-let wangpStreamDrain = null;
-function wangpStreamEnqueue(id, handler, message) {
-    let queue = wangpStreamQueues.get(id);
-    if (!queue) wangpStreamQueues.set(id, queue = {handler, messages: []});
-    queue.handler = handler;
-    queue.messages.push(message);
-    if (wangpStreamDrain === null) wangpStreamDrain = setTimeout(wangpStreamFlush, 0);
-}
-function wangpStreamFlush() {
-    wangpStreamDrain = null;
-    const queues = [...wangpStreamQueues.values()];
-    wangpStreamQueues.clear();
-    for (const {handler, messages} of queues) {
-        for (let i = 0; i < messages.length; i++) {
-            const message = messages[i];
-            if (message.msg === "process_generating" && !message.output?.render_config) {
-                const next = messages.slice(i + 1).find(later => later.msg === "process_generating" || later.msg === "process_completed");
-                if (next?.msg === "process_generating") message.wangp_superseded = true;
-            }
-            handler(message);
-        }
-    }
-}
 function wangpSkipUpdate(node, update, next) {
     const prop = update.prop;
+    // RenderComponent reports its own initial props back to the layout store.
+    if (prop === "elem_classes" && node.wangpStudioRender && update.value === node.wangpStudioRender.classes) return true;
     // A label/visibility-only update clears the mark; a node whose mark is already
     // cleared has nothing to apply (Svelte would not invalidate it either).
     if (prop === "value_is_output" && next === false && node.props.value_is_output === false) return true;
@@ -193,6 +162,42 @@ function wangpSkipUpdate(node, update, next) {
         return (value === null || typeof value !== "object") && Object.is(node.props.value, value);
     }
     return prop !== "loading_status" && next !== null && typeof next === "object" && wangpSameProp(node.props[prop], next);
+}
+"""
+
+# Studio roles are presentation metadata. Keep the plugin's elem_classes in
+# the layout store and compose the two lists only when passing props to Svelte.
+_STUDIO_CLASSES = """
+function wangpStudioClasses(node, props) {
+    const roles = node.wangpStudioMap?.get(node.props.elem_id || `component-${node.id}`);
+    const authored = node.props.elem_classes;
+    const cached = node.wangpStudioRender;
+    if (!roles) {
+        if (cached) {
+            props.elem_classes = authored || [];
+            delete node.wangpStudioRender;
+        }
+        return;
+    }
+    if (!cached || cached.authored !== authored || cached.roles !== roles) {
+        const classes = [].concat(authored || [], roles);
+        node.wangpStudioRender = {authored, roles, classes: [...new Set(classes)]};
+    }
+    props.elem_classes = node.wangpStudioRender.classes;
+}
+"""
+_STUDIO_ROLE_MAP = """
+function wangpStudioRoles(components) {
+    const byId = new Map();
+    for (const component of components) {
+        const roles = component.wangp_studio_classes;
+        if (!roles) continue;
+        const id = component.props.elem_id || `component-${component.id}`;
+        const previous = byId.get(id);
+        // Existing Generate/Edit forms can use the same explicit element ID.
+        byId.set(id, previous ? [...new Set([...previous, ...roles])] : roles);
+    }
+    return byId.size ? byId : null;
 }
 """
 # Gradio's status store replaces an entry on each actual status/progress change.
@@ -347,7 +352,12 @@ _PATCHES = {
         # update, forcing a layout of the whole form between the flush's DOM
         # writes. Only a value change can move the scroll position: a label or
         # visibility update needs no read and performs no scroll.
-        ('tt(()=>{x=v&&v.offsetHeight+v.scrollTop>v.scrollHeight-100})', 'tt(()=>{x=v&&(l.$$.dirty[0]&1)!==0&&v.offsetHeight+v.scrollTop>v.scrollHeight-100})'),
+        # Gradio keeps hidden textboxes mounted. Inspect its visibility classes
+        # without a geometry read, including when a parent column is hidden.
+        ('tt(()=>{x=v&&v.offsetHeight+v.scrollTop>v.scrollHeight-100})',
+         'const wangpCanScroll=()=>J&&v&&!v.closest(".block.hidden,.column.hide,[hidden]");'
+         'tt(()=>{x=(l.$$.dirty[0]&1)!==0&&wangpCanScroll()&&v.offsetHeight+v.scrollTop>v.scrollHeight-100})'),
+        ('x&&J&&!$&&v.scrollTo(0,v.scrollHeight)', 'x&&!$&&wangpCanScroll()&&v.scrollTo(0,v.scrollHeight)'),
     ],
     'AudioPlayer-DG1QBBp6.js': [
         # Svelte invalidates timeRef after this DOM write, re-running the
@@ -424,9 +434,15 @@ _PATCHES = {
             if (closest) {event.preventDefault(); event.stopPropagation(); closest.click();}
         }
         function wangpGalleryDrag(event) {
-            const thumbnail = event.target.closest('.thumbnail-item[data-wangp-video-url]');
+            // Videos and image previews drag their original file's URL, so every drop target receives the original.
+            const thumbnail = event.target.closest('.thumbnail-item');
             if (!thumbnail || !this.contains(thumbnail)) return;
-            const source = new URL(thumbnail.dataset.wangpVideoUrl, location.href).href;
+            const url = thumbnail.dataset.wangpVideoUrl || thumbnail.querySelector('img')?.getAttribute('src');
+            if (!url) return;
+            const original = new URL(url, location.href);
+            if (!thumbnail.dataset.wangpVideoUrl && !original.searchParams.has('__wangp_gallery_preview')) return;
+            original.searchParams.delete('__wangp_gallery_preview');
+            const source = original.href;
             event.dataTransfer.effectAllowed = 'copy';
             event.dataTransfer.setData('application/x-wangp-gallery-media', source);
             event.dataTransfer.setData('text/uri-list', source);
@@ -441,6 +457,8 @@ _PATCHES = {
         ('function dt(n){', '''function wangpGalleryVideoThumbnail(button, item) {
             B(button, 'draggable', item.video ? 'true' : null);
             B(button, 'data-wangp-video-url', item.video?.url);
+            // The listed file's own name: Gradio's cache copy and the fast video preview serve it under another one.
+            B(button, 'data-wangp-name', (item.video || item.image)?.orig_name);
         }
         function wangpGalleryImage(src, edge) {
             if (!src || !edge) return src;
@@ -513,6 +531,9 @@ _PATCHES = {
         ('if (await R0(), !wn() || (await Q(!0, !1, wn), !wn())) return;', 'if (await R0(), !wn() || (await Q(!1, !1, wn), !wn())) return;'),
     ],
     'Blocks-BMC4HgbM.js': [
+        ('function Mu(l){', _STUDIO_CLASSES + 'function Mu(l){'),
+        ('e=new ku({props:c})', 'wangpStudioClasses(l[0],c),e=new ku({props:c})'),
+        ('Oi(()=>n=!1)),e.$set(u)', 'Oi(()=>n=!1)),("elem_classes"in u||"elem_id"in u)&&wangpStudioClasses(r[0],u),e.$set(u)'),
         ('requestAnimationFrame(()=>{Jt(he,pe,oe)})', 'wangpScheduleUpdate(()=>{Jt(he,pe,oe)})'),
         ('async function No(S,J,K){', 'const wangpMetadataPending=new Map(),wangpMetadataSent=new Map();async function No(S,J,K){'),
         ('const R=pe;if(dn.length>0)', 'const R=pe;' + metadata_events.PREPARE_JS + 'if(dn.length>0)'),
@@ -555,6 +576,10 @@ _PATCHES = {
         ('return l.$$set=w=>{' + _NODE_INPUTS, 'return l.$$set=w=>{' + _NODE_SKIP + _NODE_INPUTS),
     ],
     'index-Do3LSwBC.js': [
+        # Use the same element identity on initial mount and keyed rerenders.
+        ('function Nw(e){', _STUDIO_ROLE_MAP + 'function Nw(e){let wangpStudioMap;'),
+        ('q(),u=k,B(c),c=g,', 'q(),wangpStudioMap=wangpStudioRoles(g),u=k,B(c),c=g,'),
+        ('async function M(k,g,P,v){const f=s[k.id];', 'async function M(k,g,P,v){const f=s[k.id];if(wangpStudioMap)f.wangpStudioMap=wangpStudioMap;'),
         # UI submissions include State slots and private events absent from
         # /info. Their dependency inputs describe the actual positional payload.
         # Named API calls retain the public parameter/keyword validation.
@@ -564,9 +589,11 @@ _PATCHES = {
         ('function Qo(e,o,t,r){', _UPDATE_SCHEDULER + 'function Qo(e,o,t,r){'),
         ('uv(q)', 'wangpScheduleUpdate(q)'),
         ('function lf(e,o={}){', 'function lf(e,o={}){' + _NATIVE_EVENT_STREAM),
-        ('let h=e[_];typeof window<"u"&&typeof document<"u"?setTimeout(h,0,u):h(u)', 'let h=e[_];typeof window<"u"&&typeof document<"u"?wangpStreamEnqueue(_,h,u):h(u)'),
-        ('(ae==="generating"||ae==="streaming")&&(i({type:"status",time:new Date,...oe,stage:oe?.stage,queue:!0,endpoint:w,fn_index:b}),Y&&g.connection!=="stream"&&["sse_v2","sse_v2.1","sse_v3"].includes(j)&&af(B,I,Y));Y&&(i({type:"data",time:new Date,data:Ee(Y.data,g,m.components,"output",G.with_null_state),endpoint:w,fn_index:b}),',
-         '(ae==="generating"||ae==="streaming")&&(Xe.wangp_superseded||i({type:"status",time:new Date,...oe,stage:oe?.stage,queue:!0,endpoint:w,fn_index:b}),Y&&g.connection!=="stream"&&["sse_v2","sse_v2.1","sse_v3"].includes(j)&&af(B,I,Y));Y&&!Xe.wangp_superseded&&(i({type:"data",time:new Date,data:Ee(Y.data,g,m.components,"output",G.with_null_state),endpoint:w,fn_index:b}),'),
+        # Deliver every partial output in its own task: gr.skip() must not erase
+        # an earlier queue/abort trigger, and consumers must read object updates
+        # before the next diff mutates them. Posted tasks avoid hidden-tab timer
+        # throttling while preserving Gradio's microtask boundaries.
+        ('let h=e[_];typeof window<"u"&&typeof document<"u"?setTimeout(h,0,u):h(u)', 'let h=e[_];typeof window<"u"&&typeof document<"u"?wangpScheduleUpdate(()=>h(u)):h(u)'),
         # Inspect only the actual gallery-view output, never unrelated text.
         # Its whole response must be discarded before an old index can paint.
         ('for(let g=0;g<ge.length;g++)for(let P=0;', 'for(let g=0;g<ge.length;g++){const view=ge[g].find(v=>v&&v.prop==="value"&&s[v.id]?.props.elem_id==="wangp-gallery-view");if(view&&window.WanGPGallerySelection?.acceptView(view.value)===false)continue;for(let P=0;'),
