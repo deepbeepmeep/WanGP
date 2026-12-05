@@ -1,7 +1,10 @@
 # Adapted from nano-vllm (https://github.com/GeeeekExplorer/nano-vllm), Copyright (c) 2025 Xingkai Yu,
 # MIT License (see docs/third_party_licenses/MIT.txt). Modified for WanGP.
 # Modifications Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+import functools
 import gc
+import importlib.util
+import os
 import time
 import math
 import torch
@@ -10,10 +13,68 @@ from mmgp import cuda_graphs, transfer
 from ..config import Config
 from .sequence import Sequence
 from ..layers import kv_formats as kvf
-from .speculative_sampling import bounded_support, draft_probabilities
+from . import chain_verdicts
+from .draft_sources import CompactDrafts, ConfidentDrafts, DeviceDrafts, MeasuredDrafts, SuffixDrafter, WindowCosts
+from .speculative_sampling import bounded_support, capture_sampling_graph, draft_probabilities
 from ..layers.sampler import Sampler, _REPETITION_INCREMENT_LIMIT, apply_min_p_mask_, apply_sparse_repetition_penalty_
-from ..utils.context import set_context, get_context, reset_context
+from ..utils.context import set_context, get_context, reset_context, use_context
 
+_OUTPUT_STAGE = "output_stage" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the logits of a window in a graph, until the switches are removed
+_DRAFT = "draft" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the drafter of models with routed experts as MMGP stages (decoding A/B: specs/QWEN38_FLASH_NEXT_STRATA_DRAFT.md)
+_SUFFIX = "suffix" in os.environ.get("WGP_FN_ENABLE", "").split(",")  # drafts from repeated text, until proven
+_FIRST_ALWAYS = "firstdraft" in os.environ.get("WGP_FN_ENABLE", "").split(",")  # measuring only: the first draft always goes out, another while the one before was sure
+_CHAIN = "chain" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the drafts of a window read from mapped RAM, the switch goes with the others at the end
+_DRAFT_COSTS = "draftcost" in os.environ.get("WGP_FN_ENABLE", "").split(",")  # a greedy window's drafts decided by what they bring at the measured costs, until proven
+_TRITON = importlib.util.find_spec("triton") is not None  # its kernels (sampling, draft chains, the single decode's context) are optional
+_SINGLE_DECODE = "host_py" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # _prepare_single_decode and its kept sampling parameters, proven: the switch goes with the others at the end
+_GPU_CHAIN = "gpu_chain" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # a sampled window's drafts drawn on the GPU in one graph, no host wait per draft: MTP-4 on Deepy's prose 17.1 -> 16.75 ms per pass
+_LONG_CHAIN = "long_chain" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the model's long draft chain while its recent drafts are accepted (Qwen3.8 27B Q4_K_M on Deepy's tool calls: 4.6 -> 5.8 tokens per pass, 12% faster)
+# The acceptance from which the drafts beyond the usual chain bring more than they cost: their drafter passes, and from a sixth row a second
+# reading of the KV cache by the verification attention (32 query rows per program: 1.2 ms of a pass at 20K tokens, 3.6 ms at 60K on Qwen3.8 27B).
+_LONG_CHAIN_RATE = 0.9  # until the passes of both lengths are measured on this machine (_LONG_CHAIN_SAMPLES of each)
+_LONG_CHAIN_FADE = 0.8  # what the verifications before one weigh against it: a tool call takes the long chain three windows after the thought before it
+_LONG_CHAIN_SAMPLES = 8
+_LONG_CHAIN_MARGIN = 1.07  # the long chain has to bring this many times what it costs: the recent rate is that of the first drafts, the later ones hold less often
+_LONG_CHAIN_RATES = (0.85, 0.99)  # the rule's bounds; at the upper one the long chain runs on text accepted almost whole
+
+
+@functools.lru_cache(maxsize=256)
+def long_chain_rate(usual: int, long: int, cost_ratio: float) -> float:
+    """The acceptance rate of the recent drafts from which a window of `long` drafts brings more tokens per millisecond than one of `usual` drafts
+    when its pass costs cost_ratio times as much, as measured on the machine (GPU, kernels, weights in VRAM or streamed, length of the context):
+    at a rate p per draft a chain of n drafts brings (1 - p^(n+1)) / (1 - p) tokens. Qwen3.8 27B Q4_K_M on an RTX 5090 at 20K tokens of
+    context: 7 drafts cost 1.3 times 4 drafts, rate 0.9; where they cost 1.4 times, 0.96; from 1.5 times, the upper bound. Where the long pass
+    costs as much as its drafts can bring at best ((long + 1) / (usual + 1) times: no rate pays), 1.0: only a request whose every draft was
+    accepted so far takes it, which keeps its time measured."""
+    if cost_ratio * (usual + 1) >= long + 1:
+        return 1.0
+    low, high = _LONG_CHAIN_RATES
+    need = _LONG_CHAIN_MARGIN * cost_ratio
+    gain = lambda rate: (1 - rate ** (long + 1)) / (1 - rate ** (usual + 1))
+    if gain(low) >= need:
+        return low
+    if gain(high) <= need:
+        return high
+    for _ in range(24):
+        middle = (low + high) / 2
+        low, high = (middle, high) if gain(middle) < need else (low, middle)
+    return high
+_DRAFT_PREFETCH = "draft_prefetch" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the n-gram rows of a window read while its drafts are computed: Deepy's context 141 -> 147 tok/s, a short prompt 168 -> 184 (drive calm); the switch goes with the others at the end
+
+
+
+_PROMPT_GRAPH_MIN_SIZE = 0  # (a comparison: the smallest padded size a prompt pass may take, to measure what more padding changes)
+_PROMPT_GRAPHS = "prompt_graphs" not in os.environ.get("WGP_LMGP_DISABLE", "").split(",")  # short prompt passes of the models that offer it padded and replayed as MMGP graphs (lm_engine_prompt_graph_rows)
+
+class _DraftStage:
+    """A pass of a drafter as an MMGP stage, under the replay() of the graphs it stands for."""
+    def __init__(self, model, buffers):
+        self.model, self.buffers = model, buffers
+
+    def replay(self):
+        buffers = self.buffers
+        with cuda_graphs.scope(gated=False):
+            cuda_graphs.run(self.model.mtp, buffers["input_ids"], buffers["positions"], buffers["hidden_states"], buffers["outputs"], buffers["logits"], buffers["next_token"], owner=self.model, method="lm_engine_graph_forward")
 
 
 def _state_tensors(value, depth=0):
@@ -41,10 +102,14 @@ def _kv_page_tensors(runner) -> list[tuple[str, torch.Tensor, int]]:
         tensors = [("kv_cache", runner.kv_views[0], 1), ("kv_cache", runner.kv_views[1], 1), ("kv_cache_scales", runner.kv_cache_scales, 2)]
         if getattr(runner, "kv_cache_mins", None) is not None:
             tensors.append(("kv_cache_mins", runner.kv_cache_mins, 2))
+        if getattr(runner, "kv_index_pool", None) is not None:
+            tensors.append(("kv_index_pool", runner.kv_index_pool, 1))
         return tensors
     tensors = [("kv_cache", runner.kv_cache, 2)]
     if runner.config.kv_cache_int8:
         tensors.append(("kv_cache_scales", runner.kv_cache_scales, 2))
+    if getattr(runner, "kv_index_pool", None) is not None:
+        tensors.append(("kv_index_pool", runner.kv_index_pool, 1))
     return tensors
 
 
@@ -74,6 +139,21 @@ def _advance_spans(span: tuple[bool, bool, bool], text: str) -> tuple[bool, bool
     return fence, inline, quote
 
 
+_HELD_STATE = ("kv_cache", "kv_cache_scales", "kv_cache_mins", "kv_overlay", "kv_overlay_scales")  # the runtime buffers suspend_runtime gives back
+
+
+def _held_zeros(shape, dtype, device):
+    """A runtime buffer of zeros on an MMGP held buffer, whose VRAM suspend_runtime gives back with its addresses kept (a plain tensor without
+    the VMM allocator)."""
+    from mmgp import allocator
+    nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+    with torch.inference_mode(False):  # also written outside inference mode (an assistant's runner thread)
+        buffer = allocator.held_empty(nbytes, device) if nbytes and torch.device(device).type == "cuda" else None
+    if buffer is None:
+        return torch.zeros(shape, device=device, dtype=dtype)
+    return buffer.view(dtype).view(shape).zero_()
+
+
 class ModelRunner:
 
     _MAX_SPECULATIVE_DRAFT_TOKENS = 8
@@ -86,7 +166,7 @@ class ModelRunner:
         
         self.config = config
         hf_config = config.hf_config
-        self.use_triton_sampling = not bool(getattr(hf_config, "_prompt_enhancer_safe_legacy", False))
+        self.use_triton_sampling = _TRITON and not bool(getattr(hf_config, "_prompt_enhancer_safe_legacy", False))
         self.block_size = config.kvcache_block_size
         self.kv_layout = kvf.layout_of(config)  # None: BF16 cache; otherwise the body formats and exact overlays
         self.enforce_eager = config.enforce_eager
@@ -121,11 +201,17 @@ class ModelRunner:
         self.dtype = config_dtype  # Save for later use
         self._runtime_ready = False
         self._runtime_initializing = False
+        self._suspended = False  # suspend_runtime: its held buffers and graph pools gave their VRAM back, resumed by ensure_runtime_ready
+        self.rebuilt = 0  # executables of its graphs made again from their templates (mmgp.cuda_graphs.Graph)
+        self._state_pool = None  # the pool of the models' sequence state (recurrent states, drafter cache), suspended with its contents in RAM
+        self._saved_state = []  # while suspended: (storage on the GPU, its contents in RAM)
+        self._saved_graph_pools = []  # while suspended: the graph pools cuda_graphs.suspend_graph_pools suspended, with their contents
         self._graph_cache = {}
         self._graph_cache_order = []
         self._logits_bias_cache = {}
         self._repetition_token_cache = {}
         self._speculative_sampling_graphs = {}
+        self._sampling_graph_pool = None
         self._sampling_generator = None
         self._runtime_signature = None
         self._model_storage_signature = None
@@ -133,6 +219,7 @@ class ModelRunner:
         self._guard_counts = {}
         self._guard_seen_details = set()
         self._speculative_drafts = {}
+        self._draft_chain = None
         self._speculative_pending = {}
         self._speculative_commit_destinations = []
         self._speculative_commit_sources = {}
@@ -158,8 +245,9 @@ class ModelRunner:
         self.mmgp = self.mmgp_graphs or bool(getattr(model_object, "_lm_engine_mmgp", False))
         if self.mmgp_graphs:  # only MMGP moves its weights: the weights key of a whole-model graph is checked in constant time
             model_object._mm_graph_placement_key = True
-        self._max_speculative_draft_tokens = min(self._MAX_SPECULATIVE_DRAFT_TOKENS, max(1, int(getattr(self.model, "_prompt_enhancer_speculative_tokens", 2))))
+        self._max_speculative_draft_tokens = min(self._MAX_SPECULATIVE_DRAFT_TOKENS, max(1, int(getattr(self.model, "_prompt_enhancer_speculative_tokens", 2)), self._long_chain_tokens()))
         self.speculative_stats = self._new_speculative_stats()
+        self._window_counts = [0, 0, 0]  # since the last report (suspend_runtime): decoding passes, those that verified drafts, tokens they gave
         self.sampler = Sampler()
         
         # Pre-allocate buffers for sampling (optimization: avoid repeated tensor creation)
@@ -171,6 +259,8 @@ class ModelRunner:
 
 
     def ensure_runtime_ready(self):
+        if self._suspended:
+            self._resume_runtime()
         if self.mmgp_graphs:
             from mmgp import runtime
             runtime.ensure_loaded(self.model)  # the base block's addresses are those the engine's graphs capture
@@ -196,7 +286,11 @@ class ModelRunner:
         self._runtime_initializing = True
         try:
             self.allocate_kv_cache()
-            self._prepare_model_sequence_state()
+            from mmgp import allocator
+            if self._state_pool is None and allocator.active == "vmm":
+                self._state_pool = torch.cuda.graph_pool_handle()
+            with allocator.pool_allocations(self._state_pool):  # suspend_runtime gives this state's VRAM back, its contents saved
+                self._prepare_model_sequence_state()
             if not self.enforce_eager:
                 self.capture_cudagraph()
             self._register_graph_state()
@@ -208,25 +302,150 @@ class ModelRunner:
         finally:
             self._runtime_initializing = False
 
+    def _held_state(self):
+        return [tensor for tensor in (getattr(self, name, None) for name in _HELD_STATE) if tensor is not None]
+
+    def suspend_runtime(self):
+        """The runtime stays prepared and gives its VRAM back, its addresses kept, so that its graphs replay once it resumes
+        (ensure_runtime_ready) instead of being captured again: its KV cache (held buffers, contents lost: the sequences go), the models'
+        sequence state (its pool, contents copied to RAM and back) and the pools of its own graphs (cuda_graphs.suspend_graph_pools: the
+        contents of their live allocations, such as the state the MTP drafter keeps between replays, copied to RAM and back). Without the MMGP
+        VRAM allocator, it is reset."""
+        if not self._runtime_ready or self._suspended:
+            return
+        from mmgp import allocator
+        held = self._held_state()
+        if allocator.active != "vmm" or not all(allocator.held_mapped(tensor) for tensor in held):
+            self.reset_runtime_state()
+            return
+        torch.cuda.synchronize()
+        for tensor in held:
+            allocator.suspend_held(tensor)
+        if self._state_pool is not None:
+            self._saved_state = allocator.save_pool(self._state_pool)
+            if not allocator.suspend_pool(self._state_pool):  # it keeps its VRAM, and its contents
+                self._saved_state = []
+        self._saved_graph_pools = cuda_graphs.suspend_graph_pools(self)
+        self._suspended = True
+        cuda_graphs.owners_changed()  # its graphs idle: their executables give their VRAM to the next graphs made
+        self._report(f"suspended: its graphs kept ({self.rebuilt} rebuilt from their templates since it resumed), its KV cache and state out of VRAM")
+        passes, drafted, tokens = self._window_counts
+        self._window_counts = [0, 0, 0]
+        from mmgp import runtime
+        if passes and runtime.verbose_level(self.model) >= 1:  # what the drafts gave since the model was loaded, at each unload
+            from tqdm import tqdm
+            tqdm.write(f"[LM Engine] Speculative decoding since the model was loaded: {passes:,} passes, {100 * drafted / passes:.0f} % of them with drafts, {tokens / passes:.2f} tokens per pass.")
+        self.rebuilt = 0
+
+    def _resume_runtime(self):
+        from mmgp import allocator
+        self._suspended = False
+        held = self._held_state()
+        saved, self._saved_state = self._saved_state, []
+        graph_pools, self._saved_graph_pools = self._saved_graph_pools, []
+        if (not all(allocator.resume_held(tensor) for tensor in held) or self._state_pool is not None and not allocator.resume_pool(self._state_pool)
+                or not cuda_graphs.resume_graph_pools(graph_pools)):
+            self._note_guard("runtime_resume_no_room", "VRAM had no room for the suspended runtime: prepared again, graphs captured again")
+            self.reset_runtime_state()
+            return
+        for tensor in held:  # zeros, as at their allocation (the attention reads the unwritten slots of a sequence's last page)
+            tensor.zero_()
+        allocator.restore_pool(saved)
+        self._report("resumed: its graphs replay without a capture")
+
+    def _report(self, text):
+        from mmgp import runtime
+        if runtime.verbose_level(self.model) >= 2:
+            from tqdm import tqdm
+            tqdm.write(f"[LM Engine] Runtime {text}.")
+
+    @property
+    def graphs_idle(self):
+        return self._suspended
+
     def _register_graph_state(self):
         """MMGP mode: the CUDA tensors the target model's graphs read besides weights and arguments (KV pages, recurrent and speculative
         states, the context buffers of the decoding passes), read in place at their fixed addresses until the runtime is reset."""
         if not self.mmgp_graphs or self.enforce_eager:
             return
         from mmgp import cuda_graphs
-        tensors = [getattr(self, name, None) for name in ("kv_cache", "kv_cache_scales", "kv_cache_mins", "kv_overlay", "kv_overlay_scales")]
-        for graph_vars in (getattr(self, "graph_vars", None) or {}, *(getattr(self, "speculative_graph_vars", None) or {}).values()):
+        tensors = [getattr(self, name, None) for name in ("kv_cache", "kv_cache_scales", "kv_cache_mins", "kv_overlay", "kv_overlay_scales", "kv_index_pool")]
+        for graph_vars in (getattr(self, "graph_vars", None) or {}, *(getattr(self, "speculative_graph_vars", None) or {}).values(), getattr(self, "_tree_graph_vars", None) or {},
+                           *(getattr(self, "prompt_graph_vars", None) or {}).values()):
             tensors.extend(graph_vars.values())
+        if isinstance(getattr(self, "mtp_graph", None), _DraftStage):
+            for graph_vars in (self.mtp_graph_vars, *self.mtp_refresh_graphs.values()):
+                tensors.extend(graph_vars.values())
         for module in self.model.modules():
             for name, value in vars(module).items():
                 if name not in ("_parameters", "_buffers", "_modules", "_hf_hook") and not name.startswith("_mm_"):  # MMGP's own records hold the weights
                     tensors.extend(_state_tensors(value))
         cuda_graphs.register_state(self.model, "lmgp", tensors)
 
+    def _prompt_graph_pass(self, input_ids: torch.Tensor | None, inputs_embeds: torch.Tensor | None) -> torch.Tensor | None:
+        """MMGP mode: a short prompt pass of a model with prompt graphs (lm_engine_prompt_graph_rows) padded to the smallest of its sizes and replayed as an MMGP graph, recorded at
+        its first use: the hidden states of its real rows [1, rows, hidden]; None where it runs eagerly (another model, embeddings, a pass longer than the largest size, the model
+        not ready: experts out of VRAM). The padded rows write nothing: their KV slots are -1 and the model's rings take the real rows only (real)."""
+        buckets = getattr(self, "prompt_graph_vars", None)
+        stats = self.__dict__.setdefault("prompt_graph_stats", {})  # why each prompt pass ran as it did (diagnostics)
+        if not buckets or inputs_embeds is not None or input_ids is None:
+            stats["no buckets or embeddings"] = stats.get("no buckets or embeddings", 0) + 1
+            return None
+        rows = input_ids.numel()
+        size = next((size for size in sorted(buckets) if size >= rows and size >= _PROMPT_GRAPH_MIN_SIZE), None)
+        context = get_context()
+        if size is None or context.block_tables is None or context.cu_seqlens_q is None or context.cu_seqlens_q.numel() != 2:
+            stats["size or context"] = stats.get("size or context", 0) + 1
+            return None
+        from mmgp import runtime
+        if not runtime.weights_resident(self.model) or not self.model.lm_engine_prompt_graph_ready():
+            stats["not resident"] = stats.get("not resident", 0) + 1
+            return None
+        with cuda_graphs.scope(gated=False):
+            ready = cuda_graphs.is_enabled(self.model)
+        if not ready:  # no graph manager now (released, being rebuilt): run() would run the pass eagerly in its scope, where the blocks capture their own graphs
+            stats["graphs off"] = stats.get("graphs off", 0) + 1
+            return None
+        stats[size] = stats.get(size, 0) + 1
+        graph_vars = buckets[size]
+        graph_vars["input_ids"][:rows].copy_(input_ids.reshape(-1))
+        graph_vars["slot_mapping"].fill_(-1)
+        graph_vars["slot_mapping"][:rows].copy_(context.slot_mapping)
+        graph_vars["overlay_mapping"].fill_(-1)
+        if context.overlay_mapping is not None:
+            graph_vars["overlay_mapping"][:rows].copy_(context.overlay_mapping)
+            graph_vars["overlay_base"].copy_(context.overlay_base[:1])
+            graph_vars["ring_start"].copy_(context.ring_start[:1])
+        else:
+            graph_vars["overlay_base"].fill_(-1)
+            graph_vars["ring_start"].fill_(1 << 30)
+        table = context.block_tables[0]
+        graph_vars["block_tables"][0, :table.shape[0]].copy_(table)
+        graph_vars["cu_seqlens_k"].copy_(context.cu_seqlens_k)
+        graph_vars["cu_seqlens_k"][1:].add_(size - rows)  # the padded rows after the real ones: the first position stays
+        graph_vars["real"].fill_(rows)
+        draft_features = self._draft_feature_buffer(graph_vars, size, register=False)
+        set_context(True, graph_vars["cu_seqlens_q"], graph_vars["cu_seqlens_k"], size, self.config.max_model_len, graph_vars["slot_mapping"], None, graph_vars["block_tables"],
+                    has_previous_state=context.has_previous_state, overlay_mapping=graph_vars["overlay_mapping"], overlay_base=graph_vars["overlay_base"], ring_start=graph_vars["ring_start"])
+        try:
+            with cuda_graphs.scope(gated=False):
+                cuda_graphs.run(self.model, graph_vars["input_ids"], graph_vars["positions"], graph_vars["outputs"], graph_vars["real"], draft_features, method="lm_engine_prompt_forward")
+        finally:
+            use_context(context)
+        if draft_features is not None:
+            self.model._draft_features = draft_features[:, :rows]
+        return graph_vars["outputs"][:, :rows].clone()
+
     def _run_target_stage(self, input_ids: torch.Tensor, positions: torch.Tensor, outputs: torch.Tensor, draft_features: torch.Tensor | None = None) -> None:
         """MMGP mode: a decoding pass of the target model into outputs, one MMGP graph while its weights are all in VRAM; otherwise its
         tower runs block by block, each run of blocks kept in VRAM replayed as one graph, the others streamed."""
         from mmgp import cuda_graphs, runtime
+        segmented = getattr(self.model, "lm_engine_segmented_graph_forward", None)
+        if segmented is not None:
+            # A stage with host-side routing owns its graph scopes. Its device-only
+            # blocks still use the registered KV/recurrent state and MMGP block hooks.
+            segmented(input_ids, positions, outputs, draft_features)
+            return
         with cuda_graphs.scope(gated=False):
             cuda_graphs.run(self.model, input_ids, positions, outputs, draft_features, method="lm_engine_graph_forward", enabled=runtime.weights_resident(self.model))
         if draft_features is not None:
@@ -236,9 +455,13 @@ class ModelRunner:
                                ring_start: torch.Tensor) -> None:
         """MMGP mode, the model in VRAM: the decoding passes run once on dummy pages (as the engine's own graphs are captured), which
         records their MMGP graphs before the first request instead of during its decoding."""
-        from mmgp import runtime
+        from mmgp import allocator, runtime
         for rows, graph_vars in [(self.graph_bs[-1], self.graph_vars), *self.speculative_graph_vars.items()]:
             self._draft_feature_buffer(graph_vars, rows, register=False)  # all made before the state is registered once
+        if _OUTPUT_STAGE and getattr(getattr(self.model, "output", None), "lm_engine_graph_forward", None) is not None:
+            for graph_vars in self.speculative_graph_vars.values():  # the logits of the verification windows too: a buffer made at a window's first pass registers the state again, which drops the model's graphs
+                with allocator.pool_allocations(self._state_pool):  # (with the sequence state: out of VRAM while the runtime is suspended)
+                    graph_vars["verify_logits"] = torch.empty_like(self.model.output(graph_vars["outputs"]))
         self._register_graph_state()
         if not runtime.weights_resident(self.model):
             return  # the runs of resident blocks change with the dynamic preload: their graphs are recorded as they run
@@ -338,12 +561,25 @@ class ModelRunner:
             "emitted_tokens": 0,
             "drafted_by_position": [0] * self._max_speculative_draft_tokens,
             "accepted_by_position": [0] * self._max_speculative_draft_tokens,
+            "lookup_windows": 0,
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "rows_by_window": {},  # rows -> [windows, milliseconds, accepted drafts]
+            "recent_accepted": 0.0,  # the drafts of the latest verifications, fading: those accepted, and those verified (the accepted ones and the one refused)
+            "recent_verified": 0.0,
         }
+
+    def _long_chain_tokens(self) -> int:
+        """The drafts of a window while the recent ones are accepted (0: the usual count always)."""
+        return int(getattr(self.model, "_prompt_enhancer_speculative_long_tokens", 0)) if _LONG_CHAIN else 0
 
     def speculative_telemetry(self, seq_id: int, sequence_tokens: int) -> dict:
         stats = self.speculative_stats
         mtp_cache_tokens = self.model.mtp.get_cache_length()
+        usual, long_drafts = int(getattr(self.model, "_prompt_enhancer_speculative_tokens", 1)), min(self._max_speculative_draft_tokens, self._long_chain_tokens())
         return {
+            "pass_ms": {drafts: round(entry[1], 2) for drafts, entry in sorted(self._draft_costs().passes.items())},  # what a pass costs here, by its drafts
+            "long_chain_rate": round(self._long_chain_rate(usual, long_drafts), 3) if long_drafts > usual else None,  # the acceptance the long chain asks for
             "drafted": int(stats["drafted"]),
             "accepted": int(stats["accepted"]),
             "target_passes": int(stats["target_passes"]),
@@ -437,10 +673,15 @@ class ModelRunner:
         if self.model is None:
             return
         runtime_device = self._get_runtime_device()
-        if self.model.__class__.__name__ == "Qwen3_5ForCausalLM" and self.use_triton_sampling:
+        if self.model.__class__.__name__ in ("Qwen3_5ForCausalLM", "Qwen4ExpForCausalLM") and self.use_triton_sampling:
             from ..models.qwen3_5 import configure_qwen35_fla_prefill_autotune
             configure_qwen35_fla_prefill_autotune(runtime_device)
+        shared_state = {}  # immutable tables shared by modules in this preparation, never borrowed from a suspended pool
         for module in self.model.modules():
+            prepare_shared = getattr(module, "prepare_shared_sequence_state", None)
+            if callable(prepare_shared):
+                prepare_shared(runtime_device, shared_state)
+                continue
             prepare = getattr(module, "prepare_sequence_state", None)
             if callable(prepare):
                 prepare(self.config.max_num_seqs, runtime_device, self.dtype)
@@ -454,11 +695,16 @@ class ModelRunner:
                     prepare(self._max_speculative_draft_tokens + 1, max_num_blocks)
             self._prepare_target_speculative_state()
 
+    def _speculative_tree(self):
+        """The static draft tree verified in one pass instead of a chain (block drafters with a tree), or None."""
+        return None
+
     def _prepare_target_speculative_state(self) -> None:
+        tree = self._speculative_tree()
         for module in self.model.blk:
             prepare_speculative_state = getattr(module, "prepare_speculative_state", None)
             if callable(prepare_speculative_state):
-                prepare_speculative_state(self._max_speculative_draft_tokens + 1)
+                prepare_speculative_state(self._max_speculative_draft_tokens + 1, *(() if tree is None else (tree.size,)))
         stateful_modules = [module for module in self.model.blk if getattr(module, "layer_type", None) == "linear_attention"]
         # Recurrent states of replaying layers are recomputed from one saved state; the others are copied from their snapshots.
         snapshot_modules = [module for module in stateful_modules if module.speculative_replay is None]
@@ -550,9 +796,11 @@ class ModelRunner:
         except Exception:
             pass
         # the cache and every view of it (kv_views keep the whole cache alive), the minimums and the exact overlays
-        for name in ("kv_cache", "kv_cache_scales", "kv_cache_mins", "kv_views", "kv_min_views", "kv_overlay", "kv_overlay_scales"):
+        for name in ("kv_cache", "kv_cache_scales", "kv_cache_mins", "kv_views", "kv_min_views", "kv_overlay", "kv_overlay_scales", "kv_index_pool"):
             if hasattr(self, name):
                 delattr(self, name)
+        self._suspended = False
+        self._saved_state, self._saved_graph_pools = [], []  # (their pools go with the graphs cleared below)
         # CUDA graphs captured against previous model/KV pointers are unsafe after runtime reset.
         # Force recapture on next prepare to avoid stale-pointer illegal memory access.
         try:
@@ -580,6 +828,7 @@ class ModelRunner:
         self._logits_bias_cache.clear()
         self._repetition_token_cache.clear()
         self._speculative_drafts.clear()
+        self._draft_chain = None
         self._speculative_pending.clear()
         self._mtp_sample_params = None
         self._sampling_generator = None
@@ -603,6 +852,13 @@ class ModelRunner:
     def invalidate_graphs_if_model_storage_changed(self) -> bool:
         if not self._runtime_ready or self.enforce_eager:
             return False
+        if self.mmgp_graphs:  # its base back in VRAM first: unloaded (suspended), its tensors are their RAM copies until it loads again
+            from mmgp import runtime
+            runtime.ensure_loaded(self.model)
+            # Loading the base can purge this suspended runner under RAM pressure. Its graphs
+            # are already gone; the owner will recreate the engine and restore the saved context.
+            if not self._runtime_ready:
+                return True
         current_signature = self._get_model_storage_signature()
         if current_signature == self._model_storage_signature:
             return False
@@ -674,6 +930,7 @@ class ModelRunner:
     def clear_graph_cache(self):
         self._speculative_sampling_graphs.clear()
         self._speculative_acceptance_graphs = {}
+        self._sampling_graph_pool = None
         if self._graph_cache:
             for key in list(self._graph_cache.keys()):
                 self._drop_graph_cache_entry(key)
@@ -759,6 +1016,8 @@ class ModelRunner:
         for name, (shape, dtype, value) in buffers.items():
             setattr(self, name, storage[offsets[name]:offsets[name] + math.prod(shape) * dtype.itemsize].view(dtype).view(shape).fill_(value))
         self._prefill_copied = None  # the event of the last copies from the prefill buffers: chunked prefills queue without synchronizing
+        self._decode_words = self._decode_words_gpu = self._single_decode = None  # mapped RAM of _prepare_single_decode, whether it runs here
+        self._kept_sample_params = None
 
     def _release_sample_buffers(self):
         buffer_names = [
@@ -785,6 +1044,10 @@ class ModelRunner:
             "_cpu_block_tables",
             "_seq_token_ids_buffer",
             "_prefill_copied",
+            "_decode_words",
+            "_decode_words_gpu",
+            "_single_decode",
+            "_kept_sample_params",
         ]
         if getattr(self, "_pinned_buffers", None) is not None:
             from mmgp import pinned
@@ -848,36 +1111,45 @@ class ModelRunner:
         config, layout = self.config, self.kv_layout
         blocks = config.num_kvcache_blocks
         if layout is None or not layout.mixed:
-            self.kv_cache = torch.zeros(2, layers, blocks, self.block_size, num_kv_heads, head_dim, device=runtime_device, dtype=torch.int8 if config.kv_cache_int8 else self.dtype)
+            self.kv_cache = _held_zeros((2, layers, blocks, self.block_size, num_kv_heads, head_dim), torch.int8 if config.kv_cache_int8 else self.dtype, runtime_device)
             self.kv_views = (self.kv_cache[0], self.kv_cache[1])
             self.kv_min_views = (None, None)
             if config.kv_cache_int8:
-                self.kv_cache_scales = torch.zeros(2, layers, blocks, self.block_size, num_kv_heads, scale_elements, device=runtime_device, dtype=torch.float16)
+                self.kv_cache_scales = _held_zeros((2, layers, blocks, self.block_size, num_kv_heads, scale_elements), torch.float16, runtime_device)
             return
         shape = lambda width: (layers, blocks, self.block_size, num_kv_heads, width)
         widths = (layout.k.width(head_dim), layout.v.width(head_dim))
         sizes = [math.prod(shape(width)) for width in widths]
-        self.kv_cache = torch.zeros(sum(sizes), device=runtime_device, dtype=torch.uint8)
+        self.kv_cache = _held_zeros((sum(sizes),), torch.uint8, runtime_device)
         self.kv_views = tuple(self.kv_cache[offset:offset + size].view(fmt.dtype).view(shape(width))
                               for fmt, width, size, offset in zip((layout.k, layout.v), widths, sizes, (0, sizes[0])))
-        self.kv_cache_scales = torch.zeros(2, *shape(scale_elements), device=runtime_device, dtype=torch.float16)
+        self.kv_cache_scales = _held_zeros((2, *shape(scale_elements)), torch.float16, runtime_device)
         asymmetric = [fmt.asymmetric for fmt in (layout.k, layout.v)]
-        self.kv_cache_mins = torch.zeros(sum(asymmetric), *shape(scale_elements), device=runtime_device, dtype=torch.float16) if any(asymmetric) else None
+        self.kv_cache_mins = _held_zeros((sum(asymmetric), *shape(scale_elements)), torch.float16, runtime_device) if any(asymmetric) else None
         mins = iter(self.kv_cache_mins) if self.kv_cache_mins is not None else None
         self.kv_min_views = tuple(next(mins) if flag else None for flag in asymmetric)
         if layout.overlay and getattr(self, "kv_overlay", None) is None:
             rows = config.max_num_seqs * layout.overlay_rows(self.block_size) + 1  # plus a scratch row for tokens without an overlay (PyTorch store path)
-            self.kv_overlay = torch.zeros(2, layers, rows, num_kv_heads, head_dim, device=runtime_device, dtype=torch.int8)
-            self.kv_overlay_scales = torch.zeros(2, layers, rows, num_kv_heads, scale_elements, device=runtime_device, dtype=torch.float16)
+            self.kv_overlay = _held_zeros((2, layers, rows, num_kv_heads, head_dim), torch.int8, runtime_device)
+            self.kv_overlay_scales = _held_zeros((2, layers, rows, num_kv_heads, scale_elements), torch.float16, runtime_device)
+
+    def _allocate_index_pool(self, modules, runtime_device) -> None:
+        """The paged cache of indexed attention (attention_indexed): a row per block of tokens, per layer."""
+        indexed = [module for module in modules if hasattr(module, "index_pool")]
+        if indexed:
+            self.kv_index_pool = torch.zeros(len(indexed), self.config.num_kvcache_blocks + 1, self.block_size // indexed[0].ratio, indexed[0].index_dim, device=runtime_device, dtype=torch.bfloat16)  # one more page for writes that land nowhere
 
     def _bind_kv_modules(self, modules) -> None:
         config, layout = self.config, self.kv_layout
         for layer_id, module in enumerate(modules):
             module.k_cache, module.v_cache = self.kv_views[0][layer_id], self.kv_views[1][layer_id]
+            if hasattr(module, "index_pool"):
+                module.index_pool = self.kv_index_pool[layer_id]
             if not config.kv_cache_int8:
                 continue
             module.k_scale, module.v_scale = self.kv_cache_scales[0, layer_id], self.kv_cache_scales[1, layer_id]
             module.kv_layout = layout
+            module.dense_prefill = bool(getattr(self.model, "_prompt_enhancer_dense_prefill", False))
             module.k_min = None if self.kv_min_views[0] is None else self.kv_min_views[0][layer_id]
             module.v_min = None if self.kv_min_views[1] is None else self.kv_min_views[1][layer_id]
             if layout.overlay:
@@ -895,6 +1167,8 @@ class ModelRunner:
             items["kv_cache_scales"] = (self.kv_cache_scales, 2)
         if getattr(self, "kv_cache_mins", None) is not None:
             items["kv_cache_mins"] = (self.kv_cache_mins, 2)
+        if getattr(self, "kv_index_pool", None) is not None:
+            items["kv_index_pool"] = (self.kv_index_pool, 1)
         return items
 
     def snapshot_overlay(self, seq: Sequence) -> dict | None:
@@ -984,13 +1258,8 @@ class ModelRunner:
             raise RuntimeError(f"INT8 KV cache requires a head dimension divisible by 32; got {head_dim}.")
         kv_cache_modules = self._get_kv_cache_modules()
         kv_cache_layer_count = len(kv_cache_modules)
-        cache_element_size = torch.empty((), dtype=torch.int8 if config.kv_cache_int8 else self.dtype).element_size()
         scale_elements = head_dim // 32 if config.kv_cache_int8 else 0
-        scale_element_size = torch.float16.itemsize if config.kv_cache_int8 else 0
-        if config.kv_cache_int8:
-            block_bytes = self.block_size * self.kv_layout.body_bytes_per_token(kv_cache_layer_count, num_kv_heads, head_dim)
-        else:
-            block_bytes = 2 * kv_cache_layer_count * self.block_size * num_kv_heads * head_dim * cache_element_size
+        block_bytes = kvf.paged_kv_bytes(kv_cache_layer_count, num_kv_heads, head_dim, self.block_size, self.kv_layout if config.kv_cache_int8 else None, dtype_bytes=self.dtype.itemsize, overlays=False)
 
         # Default consumers reserve the full limit; token generators can opt into growth.
         cache_length = config.max_model_len
@@ -1018,6 +1287,7 @@ class ModelRunner:
                 )
         try:
             self._allocate_kv_tensors(kv_cache_layer_count, num_kv_heads, head_dim, scale_elements, runtime_device)
+            self._allocate_index_pool(kv_cache_modules, runtime_device)
         except RuntimeError as exc:
             if "out of memory" in str(exc).lower():
                 extra = ""
@@ -1100,6 +1370,12 @@ class ModelRunner:
         slot_mapping = []
         block_tables = None
         has_previous_state = any(int(getattr(seq, "num_cached_tokens", 0) or 0) > 0 for seq in seqs)
+        if has_previous_state and getattr(self.model, "_lm_engine_adaptive_experts", False):
+            # the suffix of a live context (a turn): its working storage exists, so the experts are placed in VRAM first when the model has just come back, and the pass is
+            # computed as when the model stays loaded (a first prompt keeps its measuring pass: the placement follows it)
+            from mmgp import runtime
+            runtime.ensure_loaded(self.model)  # (its blocks first: the placement waits for them, and a pass replayed as a kept graph would then run before it)
+            runtime.place_experts(self.model)
         for seq in seqs:
             seqlen = len(seq)
             input_ids.extend(seq[seq.num_cached_tokens:])
@@ -1143,14 +1419,14 @@ class ModelRunner:
                     end = seq.block_table[i] * self.block_size + seq.last_block_num_tokens
                 if end > start:
                     slot_mapping.extend(list(range(start, end)))
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
+        if cu_seqlens_k[-1] > cu_seqlens_q[-1] or getattr(self.model, "_lm_engine_prefill_block_tables", False):    # prefix cache, or a model reading the cache in every pass
             block_tables = self.prepare_block_tables(seqs)
         overlay_mapping, overlay_base, ring_start = self._overlay_context(seqs, [(seq.num_cached_tokens, len(seq)) for seq in seqs])
         if self._prefill_copied is not None:
             self._prefill_copied.synchronize()  # the previous prefill's copies have read the buffers refilled below
         staged = lambda buffer, values: self._to_runtime_device(buffer[:len(values)].copy_(torch.tensor(values, dtype=buffer.dtype)))
         if use_prompt_embeds:
-            input_ids = None
+            input_ids = staged(self._cpu_prefill_input_ids, input_ids) if getattr(self.model, "_lm_engine_ids_with_embeds", False) else None
             positions = self._to_runtime_device(torch.cat(prompt_position_ids, dim=1).unsqueeze(1).contiguous())
             inputs_embeds = self._to_runtime_device(torch.cat(prompt_embeds, dim=0).unsqueeze(0).contiguous())
         else:
@@ -1169,7 +1445,8 @@ class ModelRunner:
     def prefill_only(self, seqs: list[Sequence]) -> None:
         self.ensure_runtime_ready()
         input_ids, positions, inputs_embeds = self.prepare_prefill(seqs)
-        self.run_model(input_ids, positions, True, inputs_embeds=inputs_embeds)
+        if self._prompt_graph_pass(input_ids, inputs_embeds) is None:  # (a short prompt pass replayed as a graph: its logits are not read here)
+            self.run_model(input_ids, positions, True, inputs_embeds=inputs_embeds)
         for seq in seqs:
             seq.clear_prompt_data()
         reset_context()
@@ -1191,8 +1468,51 @@ class ModelRunner:
             seq.num_tokens = num_tokens
             seq.token_ids = token_ids
 
+    def _single_decode_supported(self) -> bool:
+        if self._single_decode is None:
+            from shared.kernels import host_doorbell
+            self._single_decode = _TRITON and self.mmgp_graphs and not self.enforce_eager and self.graph_vars["input_ids"].shape[0] == 1 and host_doorbell.supported(self._get_runtime_device())
+        return self._single_decode
+
+    def _prepare_single_decode(self, seq: Sequence):
+        """One sequence in MMGP graphs: its values are written where a kernel reads them for the buffers the graphs read, which keep them between passes; no tensor is made and the page table goes only when it changed.
+        The GPU waits for this between two passes, while what the host does after the launch costs it nothing."""
+        graph_vars, length = self.graph_vars, len(seq)
+        prefetch = getattr(self.model, "lm_engine_prefetch", None)
+        if prefetch is not None:
+            prefetch(seq.token_ids, length - 1)
+        words = self._decode_words
+        if words is None:
+            from mmgp import mapped
+            host, gpu = mapped.empty(8 * 8, self._get_runtime_device(), "lm")
+            words = self._decode_words = host.view(torch.int64).numpy()
+            self._decode_words_gpu = gpu.view(torch.int64)
+        words[0], words[1], words[2], words[3] = seq.last_token, length - 1 + int(getattr(seq, "position_offset", 0) or 0), seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1, length
+        layout = self.kv_layout
+        if layout is not None and layout.overlay:
+            base = seq.overlay_slot * layout.overlay_rows(self.block_size) if seq.overlay_slot >= 0 else -1
+            if base >= 0 and seq.ring_high < length - 1:
+                self._fill_overlays_from_body(seq, length - 1)
+            seq.ring_high = max(seq.ring_high, length)
+            words[4], words[5], words[6] = base + layout.overlay_row(length - 1, self.block_size) if base >= 0 else -1, base, layout.ring_start(seq.ring_high, self.block_size)
+        else:
+            words[4], words[5], words[6] = -1, -1, 1 << 30
+        from ..layers.decode_context import load_decode_context
+        load_decode_context(self._decode_words_gpu, graph_vars["input_ids"], graph_vars["positions"], graph_vars["slot_mapping"], graph_vars["context_lens"], graph_vars["overlay_mapping"], graph_vars["overlay_base"], graph_vars["ring_start"])
+        block_tables = graph_vars["block_tables"]
+        if graph_vars.get("decode_block_table") != seq.block_table:
+            count = len(seq.block_table)
+            self._cpu_block_tables[0, :count] = torch.tensor(seq.block_table, dtype=torch.int32, device="cpu")
+            block_tables.fill_(-1)
+            block_tables[:, :count].copy_(self._cpu_block_tables[:1, :count], non_blocking=True)
+            graph_vars["decode_block_table"] = list(seq.block_table)
+        set_context(False, slot_mapping=graph_vars["slot_mapping"], context_lens=graph_vars["context_lens"], block_tables=block_tables, overlay_mapping=graph_vars["overlay_mapping"], overlay_base=graph_vars["overlay_base"], ring_start=graph_vars["ring_start"])
+        return graph_vars["input_ids"], graph_vars["positions"]
+
     def prepare_decode(self, seqs: list[Sequence]):
         """Optimized decode preparation using pre-allocated buffers."""
+        if _SINGLE_DECODE and len(seqs) == 1 and self._single_decode_supported():
+            return self._prepare_single_decode(seqs[0])
         bs = len(seqs)
         
         # Use pre-allocated CPU buffers
@@ -1226,6 +1546,16 @@ class ModelRunner:
 
     def prepare_sample(self, seqs: list[Sequence], is_cfg_batch: bool = False):
         """Optimized sample preparation using pre-allocated buffers."""
+        if _SINGLE_DECODE and len(seqs) == 1 and not is_cfg_batch:
+            seq = seqs[0]
+            key = (seq.temperature, seq.cfg_scale, seq.top_k, seq.top_p, seq.min_p, seq.repetition_penalty)
+            if self._kept_sample_params is None or self._kept_sample_params[0] != key:
+                self._kept_sample_params = None
+                self._kept_sample_params = key, self._prepare_sample(seqs, is_cfg_batch)
+            return self._kept_sample_params[1]
+        return self._prepare_sample(seqs, is_cfg_batch)
+
+    def _prepare_sample(self, seqs: list[Sequence], is_cfg_batch: bool = False):
         if is_cfg_batch:
             num_seqs = len(seqs) // 2
             target_seqs = seqs[:num_seqs]
@@ -1417,9 +1747,7 @@ class ModelRunner:
             values = universe_logits.clone()
             ids = None if universe_ids is None else universe_ids.clone()
             self._filter_speculative_distribution(logits, values, ids, top_p, min_p)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, capture_error_mode="thread_local"):
-                probabilities = self._filter_speculative_distribution(logits, values, ids, top_p, min_p)
+            graph, probabilities = capture_sampling_graph(self, lambda: self._filter_speculative_distribution(logits, values, ids, top_p, min_p))
             state = graph, values, ids, probabilities
         self._speculative_sampling_graphs[key] = state
         graph, values, ids, probabilities = state
@@ -1475,8 +1803,8 @@ class ModelRunner:
         return int(self._sample_distribution_tensor(probabilities).item())
 
     def _commit_speculative_target_state(self, processed_tokens: int, verified_tokens: int) -> None:
-        if processed_tokens == verified_tokens:
-            return
+        if processed_tokens == verified_tokens or not self._speculative_commit_destinations and not self._speculative_replay_modules:
+            return  # (a model whose state is kept by position has nothing to commit: its rejected rows are overwritten)
         graph = self.speculative_commit_graphs.get(int(processed_tokens))
         if graph is not None:
             graph.replay()
@@ -1497,9 +1825,14 @@ class ModelRunner:
             "positions": pending_position.detach().clone(),
         }
 
+    def _prefill_chunk(self, tokens: int) -> int:
+        """The tokens of a prompt of this length read together: the model's choice (by the free VRAM), or its fixed chunks, 0: no chunks."""
+        choose = getattr(self.model, "lm_engine_prefill_chunk", None)
+        return choose(tokens) if choose is not None else int(getattr(self.model, "_prefill_chunk_tokens", 0))
+
     def _prime_mtp_context(self, seq: Sequence) -> None:
-        chunk_tokens = int(getattr(self.model, "_prefill_chunk_tokens", 0))
-        if chunk_tokens and seq.prompt_embeds is not None and len(seq) > chunk_tokens:
+        chunk_tokens = self._prefill_chunk(len(seq))
+        if chunk_tokens and (seq.prompt_embeds is not None or getattr(self.model, "_lm_engine_prefill_block_tables", False)) and len(seq) > chunk_tokens:
             self._prime_embedded_mtp_chunks(seq, chunk_tokens)
             return
         self.model.mtp.reset_sequence_state()
@@ -1534,7 +1867,7 @@ class ModelRunner:
                 if previous_hidden is None:
                     mtp_hidden = hidden_states[:, :-1]
                     mtp_positions = positions[..., :-1]
-                    mtp_embeds = inputs_embeds[:, 1:]
+                    mtp_embeds = None if inputs_embeds is None else inputs_embeds[:, 1:]
                     shifted_ids = token_ids[start + 1:end]
                 else:
                     # Carry the preceding target hidden state and its full 3D position.
@@ -1570,7 +1903,9 @@ class ModelRunner:
         previous_pending = self._speculative_pending.pop(seq.seq_id, None)
         seq.num_cached_tokens = previous_token_count if previous_pending is not None else previous_token_count - 1
         input_ids, positions, inputs_embeds = self.prepare_prefill([seq])
-        hidden_states = self.model(input_ids=input_ids, positions=positions, inputs_embeds=inputs_embeds)
+        hidden_states = self._prompt_graph_pass(input_ids, inputs_embeds)
+        if hidden_states is None:
+            hidden_states = self.model(input_ids=input_ids, positions=positions, inputs_embeds=inputs_embeds)
         target_logits = self.model.compute_logits(hidden_states)[0]
         suffix_ids = torch.tensor(seq.token_ids[previous_token_count:], dtype=torch.long, device=hidden_states.device).unsqueeze(0)
         if previous_pending is None:
@@ -1629,6 +1964,9 @@ class ModelRunner:
 
     def _prepare_speculative_verify(self, seq: Sequence, draft_tokens: list[int] | torch.Tensor):
         verify_length = len(draft_tokens) + 1
+        prefetch = getattr(self.model, "lm_engine_prefetch", None) if _SINGLE_DECODE and not torch.is_tensor(draft_tokens) else None
+        if prefetch is not None:
+            prefetch([*seq.token_ids[-8:], *draft_tokens], min(len(seq.token_ids), 8) - 1, len(seq.token_ids) - min(len(seq.token_ids), 8))
         current_slot = seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1
         start_position = len(seq) - 1 + int(getattr(seq, "position_offset", 0) or 0)
         if self.enforce_eager:
@@ -1680,6 +2018,26 @@ class ModelRunner:
                     overlay_mapping=overlay_mapping, overlay_base=overlay_base, ring_start=ring_start)
         return input_ids, positions
 
+    def _prepare_draft_stages(self, output_size: int, device: torch.device) -> None:
+        """The buffers of the drafter's passes, for a drafter that reads what MMGP places (routed experts). Its passes are MMGP stages, captured as they run and dropped with MMGP's graphs when a placement changes;
+        a graph captured here would keep the placement of this moment, before any expert has its GPU copy: experts missing from the graph, and skipped by the CPU once placed."""
+        vocab = int(getattr(self.model.mtp, "draft_vocab_size", None) or self.config.hf_config.vocab_size)
+
+        def stage(count):
+            buffers = dict(input_ids=torch.zeros((1, count), dtype=torch.int64, device=device), positions=torch.arange(count, dtype=torch.int64, device=device),
+                           hidden_states=torch.zeros((1, count, output_size), dtype=self.dtype, device=device), outputs=torch.zeros((1, 1, output_size), dtype=torch.float32, device=device),
+                           logits=torch.zeros((1, 1, vocab), dtype=self.dtype, device=device), next_token=torch.zeros(1, dtype=torch.int64, device=device))
+            return buffers, _DraftStage(self.model, buffers)
+        self.mtp_graph_vars, self.mtp_graph = stage(1)
+        self.mtp_graph_pool = torch.cuda.graph_pool_handle()
+        for count in range(2, self._max_speculative_draft_tokens + 2):
+            buffers, graph = stage(count)
+            self.mtp_refresh_graphs[count] = dict(buffers, graph=graph)
+        # its kernels launch once here, while VRAM is free: their first launches take the driver's memory, which the placement that follows leaves little of
+        vars = self.mtp_graph_vars
+        self.model.mtp._cache.cache_seqlens.zero_()
+        self.model.mtp(vars["input_ids"], vars["positions"], vars["hidden_states"], last_logits_only=True, cache_prepared=True)
+
     def _run_mtp_forward(self, input_ids: torch.Tensor, positions: torch.Tensor, hidden_states: torch.Tensor, inputs_embeds: torch.Tensor | None = None, compute_logits: bool = True, last_logits_only: bool = False):
         if self.enforce_eager or inputs_embeds is not None or positions.numel() != input_ids.numel() or getattr(self, "mtp_graph", None) is None:
             return self.model.mtp(input_ids, positions, hidden_states, inputs_embeds=inputs_embeds, compute_logits=compute_logits, last_logits_only=last_logits_only)
@@ -1713,6 +2071,182 @@ class ModelRunner:
         next_token = graph_vars["next_token"] if graph_vars is not None else torch.argmax(mtp_logits[0, -1]).reshape(1)
         self._speculative_drafts[seq.seq_id] = {"logits": mtp_logits[0, -1].clone(), "hidden_states": mtp_hidden[:, -1:].clone(), "next_token": next_token.clone()}
 
+    def _draft_costs(self) -> WindowCosts:
+        costs = getattr(self, "_window_costs", None)
+        if costs is None:
+            costs = self._window_costs = WindowCosts(self._max_speculative_draft_tokens + 1)
+        return costs
+
+    def _suffix_proposal(self, seq: Sequence, count: int) -> tuple[list[int], int]:
+        state = getattr(self, "_suffix_state", None)
+        if state is None or state[0] != seq.seq_id:
+            state = self._suffix_state = (seq.seq_id, SuffixDrafter())
+        self._draft_costs()
+        state[1].sync(seq.token_ids)
+        return state[1].propose(count)
+
+    def _observe_window(self, rows: int, started: float, accepted: int) -> None:
+        milliseconds = 1000.0 * (time.perf_counter() - started)
+        stats = self.speculative_stats
+        entry = stats["rows_by_window"].setdefault(rows, [0, 0.0, 0])
+        entry[0] += 1
+        entry[1] += milliseconds
+        entry[2] += accepted
+        counts = self._window_counts
+        counts[0], counts[1], counts[2] = counts[0] + 1, counts[1] + (rows > 1), counts[2] + accepted + 1
+        lookup = getattr(self, "_window_lookup", 0)
+        if lookup:
+            stats["lookup_windows"] += 1
+            stats["lookup_drafted"] += rows - 1
+            stats["lookup_accepted"] += accepted
+        if rows > 1:
+            stats["recent_accepted"] = _LONG_CHAIN_FADE * stats["recent_accepted"] + accepted
+            stats["recent_verified"] = _LONG_CHAIN_FADE * stats["recent_verified"] + min(accepted + 1, rows - 1)
+        costs = self._draft_costs()
+        if rows > 1 and not lookup:
+            self._measured_drafts().observe(rows - 1, accepted)
+        costs.observe(rows, milliseconds, accepted, bool(lookup), lookup)
+        costs.observe_confidences(getattr(self, "_window_confidences", ()), accepted)
+
+    def _measured_drafts(self) -> MeasuredDrafts:
+        measured = getattr(self, "_measured_draft_counts", None)
+        if measured is None:
+            measured = self._measured_draft_counts = MeasuredDrafts(self._draft_costs(), self._max_speculative_draft_tokens)
+        return measured
+
+    def _confident_drafts(self) -> ConfidentDrafts:
+        confident = getattr(self, "_confident_draft_counts", None)
+        if confident is None:
+            confident = self._confident_draft_counts = ConfidentDrafts(self._measured_drafts())
+        return confident
+
+    def _long_chain_rate(self, usual: int, long: int) -> float:
+        ratio = self._draft_costs().pass_ratio(usual, long, _LONG_CHAIN_SAMPLES)
+        return _LONG_CHAIN_RATE if ratio is None else long_chain_rate(usual, long, round(ratio, 2))
+
+    def _record_long_chain(self, usual: int, long: int, context: int) -> None:
+        """Once both pass lengths are measured: whether the long chain can pay on this machine, for the next loads (chain_verdicts). A verdict
+        against it leaves it, and the graphs of its windows, out of them: it is taken from a short context only."""
+        costs = self._draft_costs()
+        if costs.verdict_recorded or not self.model._prompt_enhancer_long_chain_key:
+            return
+        ratio = costs.pass_ratio(usual, long, _LONG_CHAIN_SAMPLES)
+        if ratio is None:
+            return
+        costs.verdict_recorded = True
+        pays = ratio * (usual + 1) < long + 1
+        if pays or context <= chain_verdicts.SHORT_CONTEXT:
+            chain_verdicts.record(self.model._prompt_enhancer_long_chain_key, ratio, pays, context)
+
+    def _chain_drafts(self, seq: Sequence, draft_state: dict, draft_count: int, start_position: int, cache_length: int, rejection_sampling: bool, threshold: float):
+        """The drafts of a window read from mapped RAM (layers/draft_chain.py): a proposal that ignores the sampler's rules, which the verification of the window applies. threshold: the confidence a draft must reach to go out."""
+        chain = self._draft_chain
+        graph_vars, cache = self.mtp_graph_vars, self.model.mtp._cache
+        temperature, top_p = (float(seq.temperature), float(seq.top_p) if seq.top_p is not None and 0.0 < float(seq.top_p) < 1.0 else 1.0) if rejection_sampling else (1.0, 1.0)
+        if rejection_sampling and threshold <= 0.0 and _GPU_CHAIN and getattr(self.model, "lm_engine_prefetch", None) is None:
+            return self._gpu_chain_drafts(draft_state, draft_count, start_position, cache_length, temperature, top_p)
+        logits, hidden = draft_state["logits"], draft_state["hidden_states"]
+        chain.seqlens = cache.cache_seqlens
+        step_logits = graph_vars["logits"][0, -1]
+        confidences = self._window_confidences = []
+        tokens = []
+        # the n-gram rows of the window (a drive read per row the cache misses) start while the drafter works: its first token's now, each draft's once drawn
+        prefetch = getattr(self.model, "lm_engine_prefetch", None) if _DRAFT_PREFETCH else None
+        recent = seq.token_ids[-8:]
+        first, offset = len(recent) - 1, len(seq.token_ids) - len(recent)
+        if prefetch is not None:
+            prefetch(recent, first, offset)
+        for index in range(draft_count):
+            count = chain.top(logits, index, temperature, top_p)
+            if rejection_sampling:
+                top = float(chain.probs[index, 0] / chain.probs[index, :count].sum())
+                if top < threshold:  # before the draw: stopping does not depend on it, and each draft stays a draw of its law
+                    break
+                token = chain.draw(index, count, self._sampling_generator)
+            else:
+                top = float(chain.probs[index, 0])
+                if top < threshold:
+                    break
+                token = int(chain.ids[index, 0])
+            confidences.append(top)
+            chain.draft_ids[index] = token
+            tokens.append(token)
+            if index + 1 == draft_count:
+                if prefetch is not None:
+                    prefetch([*recent, *tokens], first, offset)
+                break
+            chain.feed(token, start_position + index, cache.get_seq_length(), graph_vars, hidden)
+            self.mtp_graph.replay()
+            if prefetch is not None:  # while the GPU computes the next draft
+                prefetch([*recent, *tokens], first, offset)
+            cache.advance(1)
+            logits, hidden = step_logits, graph_vars["outputs"]
+        if not rejection_sampling:
+            return tokens, cache_length, None
+        return (chain.draft_ids_gpu[:len(tokens)], cache_length, CompactDrafts(chain, len(tokens))) if tokens else ([], cache_length, None)
+
+    def _gpu_chain_drafts(self, draft_state: dict, draft_count: int, start_position: int, cache_length: int, temperature: float, top_p: float):
+        """The drafts of a sampled window in one CUDA graph: each proposal drawn on the GPU (draft_chain._select_draw) from a uniform of the
+        sampling generator, the drafter's passes in between; the host waits for none of them. The acceptance reads the same normalized
+        proposals, so verification stays exact."""
+        chain, cache = self._draft_chain, self.model.mtp._cache
+        key = (id(self.mtp_graph), id(cache), cache.key_cache[0].data_ptr(), draft_count, temperature, top_p)
+        entry = chain.graphs.get(key)
+        if entry is None:
+            chain.graphs = {k: v for k, v in chain.graphs.items() if k[:3] == key[:3]}  # the drafter's graph or cache changed: their chains go with them
+            entry = chain.graphs[key] = self._capture_gpu_chain(draft_state, draft_count, start_position, temperature, top_p)
+        entry["logits"].copy_(draft_state["logits"])
+        entry["hidden"].copy_(draft_state["hidden_states"].reshape_as(entry["hidden"]))
+        entry["host_bases"][0], entry["host_bases"][1] = start_position, cache.get_seq_length()
+        entry["bases"].copy_(entry["host_bases"], non_blocking=True)  # pinned: the previous pass's copy has completed (its acceptance read back)
+        entry["uniforms"].uniform_(generator=self._sampling_generator)
+        entry["graph"].replay()
+        cache.advance(draft_count - 1)
+        self._window_confidences = ()
+        return chain.device_draft_ids[:draft_count], cache_length, DeviceDrafts(chain, draft_count)
+
+    def _capture_gpu_chain(self, draft_state: dict, draft_count: int, start_position: int, temperature: float, top_p: float) -> dict:
+        from mmgp import allocator
+        chain, mtp, graph_vars = self._draft_chain, self.model.mtp, self.mtp_graph_vars
+        cache = mtp._cache
+        device = graph_vars["input_ids"].device
+        entry = dict(logits=draft_state["logits"].clone(), hidden=graph_vars["hidden_states"].clone().copy_(draft_state["hidden_states"].reshape_as(graph_vars["hidden_states"])),
+                     uniforms=torch.full((draft_count,), 0.5, device=device), bases=torch.tensor([start_position, cache.get_seq_length()], dtype=torch.int64, device=device),
+                     host_bases=torch.zeros(2, dtype=torch.int64, pin_memory=True), input_ids=torch.zeros((1, 1), dtype=torch.int64, device=device),
+                     positions=torch.zeros(1, dtype=torch.int64, device=device))
+
+        def run():
+            logits, hidden = entry["logits"], entry["hidden"]
+            for index in range(draft_count):
+                feed = index + 1 < draft_count
+                chain.select_draw(logits, index, temperature, top_p, entry["uniforms"], entry["bases"], entry["input_ids"], entry["positions"], cache.cache_seqlens, feed)
+                if feed:
+                    hidden, step_logits = mtp(entry["input_ids"], entry["positions"], hidden, last_logits_only=True, cache_prepared=True)
+                    logits = step_logits[0, -1]
+        pool = torch.cuda.graph_pool_handle()
+        stream = torch.cuda.Stream(device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        # the warmup compiles the kernels; its drafter passes write the cache rows past its length, which every replay rewrites before reading
+        with torch.cuda.stream(stream), allocator.graph_warmup(pool):
+            run()
+        graph = cuda_graphs.Graph(self)
+        with torch.cuda.graph(graph, pool, stream=stream, capture_error_mode="thread_local"):
+            run()
+        torch.cuda.synchronize()
+        entry["graph"] = graph
+        return entry
+
+    def _chain_ready(self, graph_vars, target_vocab: int) -> bool:
+        if self._draft_chain is None:
+            device = self._get_runtime_device()
+            vocab = int(graph_vars["logits"].shape[-1])
+            self._draft_chain = False
+            if _CHAIN and not (_SUFFIX or _DRAFT_COSTS or _FIRST_ALWAYS) and self.use_triton_sampling:
+                from ..layers import draft_chain  # Triton kernels
+                if draft_chain.supported(device, vocab):
+                    self._draft_chain = draft_chain.DraftChain(device, vocab, target_vocab, self._max_speculative_draft_tokens)
+        return self._draft_chain is not False
+
     def _build_mtp_drafts(self, seq: Sequence, sample_params, draft_count: int, start_position: int, profile: dict | None = None) -> tuple[list[int] | torch.Tensor, int, list[torch.Tensor] | None]:
         draft_state = self._speculative_drafts[seq.seq_id]
         graph_vars = self.mtp_graph_vars if getattr(self, "mtp_graph", None) is not None and not self.enforce_eager else None
@@ -1720,9 +2254,19 @@ class ModelRunner:
         cache_length = self.model.mtp.get_cache_length()
         rejection_sampling = seq.top_k != 1
         confidence_threshold = 0.0 if rejection_sampling else float(getattr(self.model, "_prompt_enhancer_speculative_confidence", 0.0))
+        if graph_vars is not None and profile is None and self._chain_ready(graph_vars, int(self.config.hf_config.vocab_size)):
+            self._window_lookup = 0
+            return self._chain_drafts(seq, draft_state, draft_count, start_position, cache_length, rejection_sampling, float(getattr(self.model, "_prompt_enhancer_speculative_sampling_confidence", 0.0)) if rejection_sampling else confidence_threshold)
         predictive_processor = self._speculative_logits_processor(seq, predictive=True)
         predictive_repetition = sample_params[-1] is not None and seq.predictive_penalty
-        if not rejection_sampling and draft_count == 2 and confidence_threshold <= 0.0 and not predictive_repetition and predictive_processor is None:
+        sampling_gate = float(getattr(self.model, "_prompt_enhancer_speculative_sampling_confidence", 0.0)) if rejection_sampling else 0.0
+        suffix, match = self._suffix_proposal(seq, draft_count) if _SUFFIX else ((), 0)
+        self._window_lookup = 0
+        costs = self._draft_costs() if _DRAFT_COSTS and not rejection_sampling else None
+        confidences = self._window_confidences = []
+        if costs is not None:
+            costs.start_chain()
+        if not suffix and costs is None and not rejection_sampling and draft_count == 2 and confidence_threshold <= 0.0 and not predictive_repetition and predictive_processor is None:
             initial_logits = draft_state["logits"]
             bias = self._get_logits_bias(seq, initial_logits.unsqueeze(0))
             if bias is not None:
@@ -1750,6 +2294,8 @@ class ModelRunner:
         for draft_idx in range(draft_count):
             if rejection_sampling:
                 probabilities = self._speculative_distribution(seq, draft_logits, sample_params, () if sample_drafts_on_device else draft_tokens, draft_vocab_size, predictive=True, profile=profile, profile_role=f"draft{draft_idx}")
+                if sampling_gate > 0.0 and float(probabilities.max()) < sampling_gate:  # before the draw: stopping does not depend on it, and each draft stays a draw of its law
+                    break
                 draft_index = self._sample_distribution_tensor(probabilities) if sample_drafts_on_device else self._sample_distribution(probabilities)
                 draft_distributions.append(probabilities)
             else:
@@ -1757,15 +2303,28 @@ class ModelRunner:
                 penalty = 1.0 if repetition_penalties is None else float(repetition_penalties[0].item())
                 processed_logits = self._apply_speculative_logit_rules(seq, draft_logits, penalty, draft_tokens, draft_vocab_size, predictive=True)
                 top_logit, top_token = torch.max(processed_logits, dim=0)
-                if confidence_threshold > 0.0:
+                if confidence_threshold > 0.0 or costs is not None:
                     confidence = torch.exp(top_logit.float() - torch.logsumexp(processed_logits.float(), dim=0))
                     draft_index, confidence = torch.stack((top_token.float(), confidence)).tolist()
-                    if confidence < confidence_threshold:
+                    keep = costs.keep_draft(draft_idx + 1, confidence) if costs is not None else (draft_idx == 0 or confidences[-1] >= confidence_threshold) if _FIRST_ALWAYS else confidence >= confidence_threshold
+                    if not keep and not (suffix and draft_idx == 0 and int(draft_index) == suffix[0]):
                         break
+                    confidences.append(confidence)
                 else:
                     draft_index = int(top_token.item())
             draft_token = draft_index.reshape(1) if sample_drafts_on_device else int(draft_index)
             draft_tokens.append(draft_token)
+            if suffix and draft_idx == 0 and int(draft_index) == suffix[0]:  # the text repeats where the drafter's guess agrees: its first draft stays a draw of its law, what follows depends on it alone
+                rows = self._window_costs.lookup_rows(len(suffix), match)
+                if rows:
+                    self._window_lookup = match
+                    for token in suffix[1:rows - 1]:
+                        draft_tokens.append(torch.tensor([token], device=draft_hidden.device) if sample_drafts_on_device else token)
+                        if rejection_sampling:
+                            point = torch.zeros(max(probabilities.numel(), token + 1), dtype=probabilities.dtype, device=probabilities.device)
+                            point[token] = 1.0  # a draft that is certain: accepted with the target's probability of it, the target's other tokens take the rejection
+                            draft_distributions.append(point)
+                    break
             if draft_idx + 1 == draft_count:
                 break
             if graph_vars is not None:
@@ -1781,12 +2340,16 @@ class ModelRunner:
                 mtp_input_ids = draft_token.view(1, 1) if sample_drafts_on_device else torch.tensor([[draft_token]], dtype=torch.long, device=draft_hidden.device)
             draft_hidden, draft_logits = self._run_mtp_forward(mtp_input_ids, draft_position, draft_hidden, last_logits_only=True)
             draft_logits = draft_logits[0, -1]
-        return torch.cat(draft_tokens) if sample_drafts_on_device else draft_tokens, cache_length, draft_distributions
+        return torch.cat(draft_tokens) if sample_drafts_on_device and draft_tokens else draft_tokens, cache_length, draft_distributions
 
-    def _run_native_mtp_target_token(self, seq: Sequence, sample_params) -> list[list[int]]:
+    def _run_native_mtp_target_token(self, seq: Sequence, sample_params, started: float | None = None) -> list[list[int]]:
+        started = time.perf_counter() if started is None else started  # a pass whose drafts were computed then not verified counts their time
         input_ids, positions = self.prepare_decode([seq])
         hidden_states = self._run_decode_hidden(input_ids, positions)
         target_token = self._sample_speculative_target(seq, self.model.compute_logits(hidden_states)[0], sample_params, [])
+        self._window_lookup, self._window_confidences = 0, ()
+        self._observe_window(1, started, 0)
+        self._measured_drafts().observe_pass(0, 1000.0 * (time.perf_counter() - started))
         self._advance_mtp(seq, [target_token], positions, hidden_states)
         reset_context()
         self.speculative_stats["target_passes"] += 1
@@ -1807,7 +2370,12 @@ class ModelRunner:
             execution = "eager" if self.enforce_eager else "CUDA graph"
             draft_tokens = self.model._prompt_enhancer_speculative_sampling_tokens if seq.top_k != 1 else self.model._prompt_enhancer_speculative_tokens
             method = self.model.mtp.method if getattr(self.model, "_block_draft", False) else "native MTP"
-            print(f"[Deepy][Speculative] method={method} ({sampling_method}, up to {draft_tokens} draft tokens, {execution} verification).")
+            long_chain = f", {self._long_chain_tokens()} while they are accepted" if self._long_chain_tokens() > draft_tokens else ""
+            if long_chain and getattr(self.model, "_lm_engine_measured_drafts", False):
+                drafts = f"0 to {self._long_chain_tokens()} draft tokens per window, chosen from the measured passes and acceptance"
+            else:
+                drafts = f"up to {draft_tokens} draft tokens{long_chain}"
+            print(f"[Deepy][Speculative] method={method} ({sampling_method}, {drafts}, {execution} verification).")
             self.model._prompt_enhancer_speculative_method_logged = True
         sample_key = (seq.temperature, seq.cfg_scale, seq.top_k, seq.top_p, seq.min_p, seq.repetition_penalty)
         if self._mtp_sample_params is None or self._mtp_sample_params[0] != sample_key:
@@ -1827,30 +2395,77 @@ class ModelRunner:
         max_drafts = min(self._max_speculative_draft_tokens, max(1, int(getattr(self.model, "_prompt_enhancer_speculative_tokens", 1))))
         if seq.top_k != 1:
             max_drafts = min(max_drafts, max(1, int(getattr(self.model, "_prompt_enhancer_speculative_sampling_tokens", max_drafts))))
+        stats = self.speculative_stats
+        long_drafts = min(self._max_speculative_draft_tokens, self._long_chain_tokens())
+        confident = None
+        if long_drafts > max_drafts and getattr(self.model, "_lm_engine_measured_drafts", False) and getattr(self.model.mtp, "confident_drafts", False):
+            confident = self._confident_drafts()
+            max_drafts = confident.span(long_drafts, seq.top_k != 1)  # the chain the count is chosen from, once its drafts' probabilities are known
+        elif long_drafts > max_drafts and getattr(self.model, "_lm_engine_measured_drafts", False):
+            max_drafts = self._measured_drafts().choose(long_drafts)  # an automatic count of a drafter whose block comes in one pass: 0 to all its drafts, by what they bring here
+        elif long_drafts > max_drafts:
+            self._record_long_chain(max_drafts, long_drafts, len(seq))
+            if stats["recent_accepted"] >= self._long_chain_rate(max_drafts, long_drafts) * stats["recent_verified"] > 0:
+                max_drafts = long_drafts  # predictable text (a tool call, code, a list): the drafts beyond the usual chain are accepted too, often enough for what they cost here
+        tree = self._speculative_tree()
+        if tree is not None and remaining_tokens > tree.depth and seq.last_block_num_tokens + tree.size - 1 <= self.block_size:
+            return self._run_tree_pass(seq, sample_params)  # its rows fit the last KV page and its longest path the token budget
         draft_count = min(max_drafts, remaining_tokens - 1, self.block_size - seq.last_block_num_tokens - 1)
         if draft_count < 1:
             return self._run_native_mtp_target_token(seq, sample_params)
 
         profile = self._start_mtp_stage_profile()
         start_position = len(seq) - 1 + int(getattr(seq, "position_offset", 0) or 0)
-        stage_started = time.perf_counter()
+        stage_started = pass_started = time.perf_counter()
         draft_tokens, mtp_cache_length, draft_distributions = self._build_mtp_drafts(seq, sample_params, draft_count, start_position, profile=profile)
         self._mark_mtp_stage_profile(profile, 1, "draft", stage_started)
+        if len(draft_tokens) > 1 and not self._window_lookup:
+            self._draft_costs().observe_draft(1000.0 * (time.perf_counter() - stage_started) / (len(draft_tokens) - 1))
         if len(draft_tokens) == 0:
             self._cancel_mtp_stage_profile(profile)
             return self._run_native_mtp_target_token(seq, sample_params)
-        stage_started = time.perf_counter()
+        window_confidences = None
+        if confident is not None and getattr(self, "_draft_confidences", None) is not None:
+            # the window's count from its drafts' probabilities: one readback of the chain's few values, before the verification it sizes
+            values = torch.cat((self._draft_confidences[:len(draft_tokens)], self._draft_valid_length.reshape(1).to(self._draft_confidences.dtype))).tolist()
+            available = min(len(draft_tokens), int(values[-1]))
+            chosen = confident.choose(values[:available], available, seq.top_k != 1)
+            if chosen == 0:
+                self._cancel_mtp_stage_profile(profile)
+                return self._run_native_mtp_target_token(seq, sample_params, started=pass_started)
+            draft_tokens, window_confidences = draft_tokens[:chosen], values[:chosen]
+            draft_distributions = None if draft_distributions is None else draft_distributions[:chosen]
+            self._draft_valid_length = self._draft_valid_length.clamp(max=chosen)
+        elif confident is not None:  # drafts of the reference chain (rules the GPU chain cannot take): the count from the measured history
+            chosen = self._measured_drafts().choose(len(draft_tokens))
+            if chosen == 0:
+                self._cancel_mtp_stage_profile(profile)
+                return self._run_native_mtp_target_token(seq, sample_params, started=pass_started)
+            draft_tokens = draft_tokens[:chosen]
+            draft_distributions = None if draft_distributions is None else draft_distributions[:chosen]
+            if torch.is_tensor(getattr(self, "_draft_valid_length", None)):
+                self._draft_valid_length = self._draft_valid_length.clamp(max=chosen)
+        stage_started = window_started = time.perf_counter()
         input_ids, positions = self._prepare_speculative_verify(seq, draft_tokens)
         self._mark_mtp_stage_profile(profile, 2, "verify_setup", stage_started)
         stage_started = time.perf_counter()
         hidden_states = self._run_speculative_verify_graph(input_ids, positions)
         self._mark_mtp_stage_profile(profile, 3, "verify", stage_started)
+        if getattr(self.model, "_lm_engine_adaptive_experts", False):
+            from mmgp import runtime
+            runtime.plan_experts(self.model)
         stage_started = time.perf_counter()
-        logits = self.model.output(hidden_states)[0]
+        logits = self._verify_logits(hidden_states)
         self._mark_mtp_stage_profile(profile, 4, "output", stage_started)
         reset_context()
         self.speculative_stats["target_passes"] += 1
         emitted, accepted_count = self._sample_verified_block(seq, logits, draft_tokens, draft_distributions, sample_params, profile)
+        self._observe_window(len(draft_tokens) + 1, window_started, accepted_count)
+        if window_confidences is not None:
+            confident.observe(window_confidences, len(draft_tokens), accepted_count, seq.top_k != 1)
+        if not self._window_lookup:
+            self._draft_costs().observe_pass(len(draft_tokens), 1000.0 * (time.perf_counter() - pass_started))
+            self._measured_drafts().observe_pass(len(draft_tokens), 1000.0 * (time.perf_counter() - pass_started))
         stage_started = time.perf_counter()
         self._commit_speculative_target_state(len(emitted), len(draft_tokens) + 1)
         self._mark_mtp_stage_profile(profile, 7, "commit", stage_started)
@@ -1926,6 +2541,9 @@ class ModelRunner:
         return emitted, accepted_count
 
     def _replay_decode_graph_hidden(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        if input_ids is self.graph_vars["input_ids"]:  # already in the buffers of the graphs (_prepare_single_decode)
+            self._run_target_stage(input_ids, positions, self.graph_vars["outputs"], self._draft_feature_buffer(self.graph_vars, 1))
+            return self.graph_vars["outputs"]
         bs = input_ids.size(0)
         context = get_context()
         graph_bs = next((x for x in self.graph_bs if x >= bs), None)
@@ -1966,6 +2584,23 @@ class ModelRunner:
             return self.model(input_ids=input_ids, positions=positions)
         hidden_states = self._replay_decode_graph_hidden(input_ids, positions)
         return hidden_states.unsqueeze(1) if hidden_states.ndim == 2 else hidden_states
+
+    def _verify_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The logits of a verification window: with the model's weights in VRAM, a graph stage after the pass, for the models that have it: the head and its mix cost a few launches, but about 2 ms of Python."""
+        from mmgp import cuda_graphs, runtime
+        stage = getattr(self.model.output, "lm_engine_graph_forward", None)
+        if not _OUTPUT_STAGE or stage is None or not self.mmgp_graphs or self.enforce_eager or not runtime.weights_resident(self.model):
+            return self.model.output(hidden_states)[0]
+        graph_vars = self.speculative_graph_vars[hidden_states.shape[1]]
+        logits = graph_vars.get("verify_logits")
+        if logits is None:
+            first = self.model.output(hidden_states)
+            logits = graph_vars["verify_logits"] = torch.empty_like(first)
+            self._register_graph_state()
+            return first[0]
+        with cuda_graphs.scope(gated=False):
+            cuda_graphs.run(self.model.output, hidden_states, logits, owner=self.model, method="lm_engine_graph_forward")
+        return logits[0]
 
     def _run_speculative_verify_graph(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         if self.enforce_eager:
@@ -2025,11 +2660,16 @@ class ModelRunner:
             
             return self.model.compute_logits(self._replay_decode_graph_hidden(input_ids, positions))
 
+    @torch.inference_mode()
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         """Run model forward and sampling. For CFG sequences, batch is structured as:
         [cond_seq1, cond_seq2, ..., uncond_seq1, uncond_seq2, ...]
-        where uncond_seqi is the paired unconditional sequence of cond_seqi."""
+        where uncond_seqi is the paired unconditional sequence of cond_seqi.
+        In inference mode whoever calls it (Deepy's worker thread is not): its buffers and the decode graphs' are inference tensors written in place."""
         self.ensure_runtime_ready()
+        if not is_prefill and getattr(self.model, "_lm_engine_adaptive_experts", False):
+            from mmgp import runtime
+            runtime.adapt_experts(self.model)
         # Check if this is a CFG batch (contains paired conditional and unconditional sequences)
         is_cfg_batch = seqs[0].cfg_scale > 1.0 and seqs[0].paired_seq is not None
         if not is_cfg_batch and len(seqs) == 1 and getattr(self.model, "mtp", None) is not None and bool(getattr(self.model, "_prompt_enhancer_speculative_decoding", False)):
@@ -2113,7 +2753,7 @@ class ModelRunner:
         else:
             # Normal batch (non-CFG)
             if is_prefill:
-                chunk_tokens = int(getattr(self.model, "_prefill_chunk_tokens", 0))
+                chunk_tokens = self._prefill_chunk(seqs[0].num_tokens)
                 if chunk_tokens and len(seqs) == 1:
                     self._prefill_prefix_chunks(seqs[0], chunk_tokens)
                 input_ids, positions, inputs_embeds = self.prepare_prefill(seqs)
@@ -2132,6 +2772,13 @@ class ModelRunner:
             reset_context()
             
             if self.rank == 0:
+                if repetition_penalties is None and all(seq.top_k == 1 and seq.logits_processor is None and getattr(seq, "logits_bias", None) is None for seq in seqs):
+                    # greedy rows only: the sampler's own greedy choice (the first token at the largest logit, the temperature changing no order)
+                    # without its copy, softmax and noise over the vocabulary
+                    token_ids = logits.argmax(dim=-1).reshape(-1).tolist()
+                    if seqs and seqs[0].logits_processor_update_state is not None:
+                        seqs[0].logits_processor_update_state(token_ids[0])
+                    return token_ids
                 logits = logits.clone()
                 # Apply repetition penalty to logits
                 if repetition_penalties is not None:
@@ -2153,6 +2800,8 @@ class ModelRunner:
                 # Prepare input_ids for sampler
                 # seq_input_ids = torch.tensor([seq.token_ids for seq in seqs], device=logits.device)
                 
+                # what the sampler would read back from the GPU is known here: nothing waits for the host before its result
+                k_max = (seqs[0].top_k if 0 < (seqs[0].top_k or 0) < logits.shape[-1] else 1) if _SINGLE_DECODE and len(seqs) == 1 and top_ks is not None else None
                 token_ids = self.sampler(
                     logits, 
                     temperatures,
@@ -2161,6 +2810,8 @@ class ModelRunner:
                     min_ps=min_ps if min_ps is not None else None,
                     repetition_penalties=None,  # Already applied above
                     generator=self._sampling_generator,
+                    k_max=k_max,
+                    min_p_active=_SINGLE_DECODE,
                     # input_ids=seq_input_ids,
                 ).tolist()
                 
@@ -2193,6 +2844,7 @@ class ModelRunner:
                 self.graph_bs = cached["bs"]
                 self.speculative_graphs = cached.get("speculative_graphs", {})
                 self.speculative_graph_vars = cached.get("speculative_vars", {})
+                self.prompt_graph_vars = cached.get("prompt_vars", {})
                 self.speculative_commit_graphs = cached.get("speculative_commit_graphs", {})
                 self.mtp_graph = cached.get("mtp_graph")
                 self.mtp_graph_pool = cached.get("mtp_pool")
@@ -2215,7 +2867,8 @@ class ModelRunner:
         overlay_mapping = torch.full((max_bs,), -1, dtype=torch.int32, device=model_device)
         overlay_base = torch.full((max_bs,), -1, dtype=torch.int32, device=model_device)
         ring_start = torch.full((max_bs,), 1 << 30, dtype=torch.int32, device=model_device)
-        outputs = torch.zeros(max_bs, hf_config.hidden_size, device=model_device, dtype=self.dtype)
+        output_size = getattr(self.model, "_lm_engine_output_size", None) or hf_config.hidden_size  # what the target model's forward returns per token
+        outputs = torch.zeros(max_bs, output_size, device=model_device, dtype=self.dtype)
         base_graph_bs = [1, 2, 4, 8]
         self.graph_bs = [bs for bs in base_graph_bs if bs <= max_bs]
         if max_bs > 8:
@@ -2247,7 +2900,7 @@ class ModelRunner:
             choose_short_batch_kernels()
             choose_short_batch_kernels = None
         for bs in reversed(self.graph_bs if not self.mmgp_graphs else ()):
-            graph = torch.cuda.CUDAGraph()
+            graph = cuda_graphs.Graph(self)
             set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs],
                         overlay_mapping=overlay_mapping[:bs], overlay_base=overlay_base[:bs], ring_start=ring_start[:bs])
             capture_stream.wait_stream(torch.cuda.current_stream(model_device))
@@ -2300,12 +2953,12 @@ class ModelRunner:
                 speculative_cu_seqlens_k = torch.tensor([0, verify_length], dtype=torch.int32, device=model_device)
                 speculative_block_tables = torch.full((1, max_num_blocks), -1, dtype=torch.int32, device=model_device)
                 speculative_block_tables[0, 0] = dummy_block
-                speculative_outputs = torch.zeros(1, verify_length, hf_config.hidden_size, device=model_device, dtype=self.dtype)
+                speculative_outputs = torch.zeros(1, verify_length, output_size, device=model_device, dtype=self.dtype)
                 speculative_overlay_mapping = torch.full((verify_length,), -1, dtype=torch.int32, device=model_device)
                 speculative_overlay_base = torch.full((1,), -1, dtype=torch.int32, device=model_device)
                 speculative_ring_start = torch.full((1,), 1 << 30, dtype=torch.int32, device=model_device)
                 if not self.mmgp_graphs:
-                    graph = torch.cuda.CUDAGraph()
+                    graph = cuda_graphs.Graph(self)
                     set_context(True, speculative_cu_seqlens_q, speculative_cu_seqlens_k, verify_length, config.max_model_len, speculative_slot_mapping, None, speculative_block_tables, has_previous_state=True, speculative_verify=True,
                                 overlay_mapping=speculative_overlay_mapping, overlay_base=speculative_overlay_base, ring_start=speculative_ring_start)
                     capture_stream.wait_stream(torch.cuda.current_stream(model_device))
@@ -2336,7 +2989,7 @@ class ModelRunner:
                     capture_stream.wait_stream(torch.cuda.current_stream(model_device))
                     with torch.cuda.stream(capture_stream):
                         self._commit_speculative_target_state_eager(processed_tokens)    # warmup
-                    graph = torch.cuda.CUDAGraph()
+                    graph = cuda_graphs.Graph(self)
                     with torch.cuda.graph(graph, pool, stream=capture_stream, capture_error_mode="thread_local"):
                         self._commit_speculative_target_state_eager(processed_tokens)
                     self.speculative_commit_graphs[processed_tokens] = graph
@@ -2345,10 +2998,15 @@ class ModelRunner:
             defer_commits = self.mmgp_graphs and not getattr(self.model, "_block_draft", False)
             if self._speculative_replay_modules and not defer_commits:
                 capture_commits(self.graph_pool)
-            if not getattr(self.model, "_block_draft", False):
+            if not getattr(self.model, "_block_draft", False) and _DRAFT and self.mmgp_graphs and hasattr(self.model.mtp, "lm_engine_graph_forward"):
+                self._prepare_draft_stages(output_size, model_device)
+                self.model.mtp._cache.cache_seqlens.zero_()
+                if self._speculative_replay_modules and defer_commits:
+                    capture_commits(self.mtp_graph_pool)
+            elif not getattr(self.model, "_block_draft", False):
                 mtp_input_ids = torch.zeros((1, 1), dtype=torch.int64, device=model_device)
                 mtp_positions = torch.zeros(1, dtype=torch.int64, device=model_device)
-                mtp_hidden_states = torch.zeros((1, 1, hf_config.hidden_size), dtype=self.dtype, device=model_device)
+                mtp_hidden_states = torch.zeros((1, 1, output_size), dtype=self.dtype, device=model_device)
                 self.model.mtp._cache.cache_seqlens.zero_()
                 capture_stream.wait_stream(torch.cuda.current_stream(model_device))
                 # the warmups run on the MTP graphs' pool: their temporaries are the memory the graphs then use, not memory beside it
@@ -2356,7 +3014,7 @@ class ModelRunner:
                 mtp_pool = torch.cuda.graph_pool_handle()
                 with torch.cuda.stream(capture_stream), allocator.graph_warmup(mtp_pool):
                     self.model.mtp(mtp_input_ids, mtp_positions, mtp_hidden_states, last_logits_only=True, cache_prepared=True)
-                mtp_graph = torch.cuda.CUDAGraph()
+                mtp_graph = cuda_graphs.Graph(self)
                 with torch.cuda.graph(mtp_graph, mtp_pool, stream=capture_stream, capture_error_mode="thread_local"):
                     mtp_outputs, mtp_logits = self.model.mtp(mtp_input_ids, mtp_positions, mtp_hidden_states, last_logits_only=True, cache_prepared=True)
                     mtp_next_token = torch.argmax(mtp_logits[0, -1]).reshape(1)
@@ -2374,12 +3032,12 @@ class ModelRunner:
                 for count in reversed(range(2, self._max_speculative_draft_tokens + 2)):
                     refresh_ids = torch.zeros((1, count), dtype=torch.int64, device=model_device)
                     refresh_positions = torch.arange(count, dtype=torch.int64, device=model_device)
-                    refresh_hidden = torch.zeros((1, count, hf_config.hidden_size), dtype=self.dtype, device=model_device)
+                    refresh_hidden = torch.zeros((1, count, output_size), dtype=self.dtype, device=model_device)
                     self.model.mtp._cache.cache_seqlens.zero_()
                     capture_stream.wait_stream(torch.cuda.current_stream(model_device))
                     with torch.cuda.stream(capture_stream), allocator.graph_warmup(self.mtp_graph_pool):
                         self.model.mtp(refresh_ids, refresh_positions, refresh_hidden, last_logits_only=True, cache_prepared=True)
-                    refresh_graph = torch.cuda.CUDAGraph()
+                    refresh_graph = cuda_graphs.Graph(self)
                     with torch.cuda.graph(refresh_graph, self.mtp_graph_pool, stream=capture_stream, capture_error_mode="thread_local"):
                         refresh_outputs, refresh_logits = self.model.mtp(refresh_ids, refresh_positions, refresh_hidden, last_logits_only=True, cache_prepared=True)
                         refresh_next_token = refresh_logits[0, -1].argmax().reshape(1)
@@ -2396,9 +3054,21 @@ class ModelRunner:
                 self.model.mtp._cache.cache_seqlens.zero_()
                 if self._speculative_replay_modules and defer_commits:
                     capture_commits(self.mtp_graph_pool)
+        self.prompt_graph_vars = {}
+        if self.mmgp_graphs and _PROMPT_GRAPHS:
+            for rows in getattr(self.model, "lm_engine_prompt_graph_rows", ()):  # short prompt passes padded to these sizes: MMGP graphs recorded at their first use
+                graph_vars = self.prompt_graph_vars[rows] = dict(
+                    input_ids=torch.zeros(rows, dtype=torch.int64, device=model_device), positions=torch.zeros(rows, dtype=torch.int64, device=model_device),
+                    slot_mapping=torch.full((rows,), -1, dtype=torch.int32, device=model_device), cu_seqlens_q=torch.tensor([0, rows], dtype=torch.int32, device=model_device),
+                    cu_seqlens_k=torch.tensor([0, rows], dtype=torch.int32, device=model_device), block_tables=torch.full((1, max_num_blocks), -1, dtype=torch.int32, device=model_device),
+                    overlay_mapping=torch.full((rows,), -1, dtype=torch.int32, device=model_device), overlay_base=torch.full((1,), -1, dtype=torch.int32, device=model_device),
+                    ring_start=torch.full((1,), 1 << 30, dtype=torch.int32, device=model_device), real=torch.zeros(1, dtype=torch.int32, device=model_device),
+                    outputs=torch.zeros(1, rows, output_size, device=model_device, dtype=self.dtype))
+                self._draft_feature_buffer(graph_vars, rows, register=False)
         if self.mmgp_graphs:
             self._capture_target_stages(slot_mapping, context_lens, block_tables, overlay_mapping, overlay_base, ring_start)
         self._graph_cache[cache_key] = {
+            "prompt_vars": self.prompt_graph_vars,
             "graphs": self.graphs,
             "pool": self.graph_pool,
             "vars": self.graph_vars,

@@ -22,10 +22,10 @@ Model links below select a model when this guide is opened inside WanGP. When re
 | Short audio-video clips with a smaller model | [Kandinsky 6 Lite Distilled](modeltype:k6_lite_distill) | A 3B generator for text or a start image, with speech, music and effects. Start with five seconds and the supplied ten-step settings. |
 | A planned camera move from an image | [Fun Control-Camera 1.3B](modeltype:fun_camera_1.3B), [Uni3C 14B](modeltype:uni3c) | Pick a camera preset or supply a custom path. Fun is smaller; Uni3C uses the start image's estimated geometry to guide the shot. |
 | Video following reference subjects, scenes or voices | [MiniMax H3 Ref2VA Pruned](modeltype:minimax_h3_ref2va_pruned), [LTX 2.5 MSR](modeltype:ltx2_25_22B_msr) | Ref2VA accepts image, video and audio references. MSR combines subject/object references, with an optional background reference. |
-| Character animation and replacement | [SCAIL-2](modeltype:scail2_14B), [Wan 2.2 Animate 2](modeltype:animate2), [Viggle Animate](modeltype:viggle_animate) | SCAIL-2 and Animate 2 are Wan-derived workflows. Viggle is H3-derived and needs an edited frame from the original driving video. |
+| Character animation and replacement | [SCAIL-2](modeltype:scail2_14B), [Wan 2.2 Animate 2](modeltype:animate2), [Viggle Animate](modeltype:viggle_animate), [Viggle Remake Pruned 20B Swap](modeltype:viggle_remake) | SCAIL-2 and Animate 2 are Wan-derived workflows. The Viggle models are H3-derived and need an edited frame from the original video. Viggle Remake also takes a prompt, keeps the soundtrack and recasts several people at once. |
 | General text-to-video or image-to-video | [Wan 2.2 T2V](modeltype:t2v_2_2), [Wan 2.2 I2V](modeltype:i2v_2_2) | General-purpose generation with a broad choice of LoRAs and specialist variants. |
 | Connected stories with recurring characters | [JoyAI-Echo Surgical](modeltype:joyai_echo_surgical) | This LTX-2 variant reuses character, voice, object and location memories between shots. |
-| Video editing and outpainting | [H3 ControlNet-Union Pruned](modeltype:minimax_h3_control_pruned), [Wan VACE](modeltype:vace_14B), [Bernini-R](modeltype:bernini) | Pick H3 for controlled audio-video generation, VACE for mask/control editing, or Bernini for video edits and multiple references. |
+| Video editing and outpainting | [H3 ControlNet-Union Pruned](modeltype:minimax_h3_control_pruned), [Wan VACE](modeltype:vace_14B), [Bernini-R](modeltype:bernini), [Viggle Remake Pruned 20B Edit](modeltype:viggle_remake_edit) | Pick H3 for controlled audio-video generation, VACE for mask/control editing, Bernini for video edits and multiple references, or Viggle Remake Edit to change objects, setting, weather or light from a painted frame while keeping the people, motion and soundtrack. |
 | Talking characters and longer dialogue | [LongCat Avatar 1.5](modeltype:longcat_avatar_v1_5), [InfiniteTalk](modeltype:infinitetalk), [Magi Human Distill](modeltype:magi_human_distill) | LongCat Avatar and InfiniteTalk follow speech audio. Magi Human can generate speech with motion or follow supplied audio. |
 | General image generation | [Krea 2 Turbo](modeltype:krea2_turbo), [Z-Image Turbo](modeltype:z_image), [Flux 2 Klein 4B](modeltype:flux2_klein_4b) | Distilled choices for iteration. Compare their appearance, reference support and memory use on your own prompts. |
 | Image editing and references | [Qwen Image 2.1](modeltype:qwen_image_21_7B), [Qwen Image Edit Plus 2511](modeltype:qwen_image_edit_plus2_20B), [Krea 2 Identity Edit](modeltype:krea2_raw_edit) | Qwen 2.1 combines generation and editing with up to ten references. Edit Plus emphasizes image edits and identity. Krea Identity Edit accepts up to two references. |
@@ -65,8 +65,6 @@ Acceleration choices have different trade-offs. **PDD** variants use a fixed eig
 **Veda Sparse** adds learned sparse attention to **[FL2VA 33B](modeltype:minimax_h3_fl2va_veda) / [Pruned 20B](modeltype:minimax_h3_fl2va_pruned_veda)** and **[Ref2VA 33B](modeltype:minimax_h3_ref2va_veda) / [Pruned 20B](modeltype:minimax_h3_ref2va_pruned_veda)**. It reuses the corresponding standard model's settings, LoRAs and step counts, with the largest speed benefits on longer or higher-resolution videos. It requires Triton and an NVIDIA GPU with compute capability 8.0 or newer. Sparse attention can change fine detail or motion, so compare results with the standard variant. Veda uses its own attention mode and runs without CUDA Graphs or transformer compilation.
 
 **[Viggle Animate](modeltype:viggle_animate) is an H3-derived character-replacement model.** Supply the original control video and one frame from it in which an image editor has replaced the character. Preserve that frame's pose, background, framing and dimensions. Viggle follows the original motion in a fixed three-step workflow, using sliding windows for longer footage. Its text generation prompt is ignored: express the change in the edited frame. Large pose changes, interacting characters and cuts are more challenging.
-
-**[P-H3-Image](modeltype:minimax_h3_image) is an H3-derived image model**, listed with H3 although it makes no video or audio. It generates a single image from text, or edits an image with up to eight input images, in a fixed eight-step workflow. It works best at 8 megapixels and is strongest at photorealism, film and editorial looks and graphic styles with short quoted text. It renders full, specific prompts much better than short requests, so write them out or use the optional **Write** button.
 
 The family also provides an audio-only **[H3 Voice Clone](modeltype:minimax_h3_tts_ref2va_pruned)** preset and **H3 Face Refiner** for finishing video; these are related H3 workflows, not separate model families.
 
@@ -145,7 +143,7 @@ Other specialist entries remain in the selector. Use their own Help for required
 
 **[Qwen Image 2.1 7B](modeltype:qwen_image_21_7B)** combines image generation and editing. It accepts up to ten references and supports masked editing, LanPaint, outpainting, pose/depth/edge guidance and resolutions up to 4K. Enable **RGBA** and request a transparent background to save cutouts as PNG with an alpha channel.
 
-Its optional **KV Cache** trades extra GPU memory for faster denoising; its **INT8** choice gives the same speedup in about half that memory. **Viggle Turbo** and **Pruna** acceleration profiles apply the matching adapter, scheduler and step settings; these image accelerators are unrelated to the H3-based Viggle Animate video workflow. Prefer short text in Qwen 2.1 images and proofread it; use a design-oriented model for dense infographics.
+Its optional **KV Cache** (INT8) trades extra GPU memory for faster denoising. **Viggle Turbo** and **Pruna** acceleration profiles apply the matching adapter, scheduler and step settings; these image accelerators are unrelated to the H3-based Viggle Animate video workflow. Prefer short text in Qwen 2.1 images and proofread it; use a design-oriented model for dense infographics.
 
 The older 20B family remains useful:
 
@@ -154,6 +152,12 @@ The older 20B family remains useful:
 - **[Qwen Image Layered](modeltype:qwen_image_layered_20B)** for decomposing an image into editable RGBA layers.
 
 Selected 20B variants have Nunchaku checkpoints for supported hardware. Qwen 2.1 uses its own model and adapter formats: do not assume older Qwen Image LoRAs or VAEs are interchangeable.
+
+### H3
+
+**[MiniMax H3-Image 33B](modeltype:minimax_h3_image)** is MiniMax's image model on the H3 architecture. It generates a single image from text, or edits and combines up to 16 input images, in six steps without guidance. It works best around 16 megapixels and follows long, detailed descriptions much better than short requests: write them out or use the optional **Write** button, which produces the detailed captions and edit descriptions the model expects. **[H3-Image Pruned 20B](modeltype:minimax_h3_image_pruned)** is a smaller download that loads faster for nearly identical images. H3-Image shares the MiniMax H3 LoRA list: style, realism or character LoRAs made for the video models can carry over, often with a weaker or different effect, while LoRAs for video motion, control or fewer steps do not suit it.
+
+**[P-H3-Image](modeltype:minimax_p_h3_image)** is Pruna's image model derived from H3 FL2VA. It generates a single image from text, or edits an image with up to eight input images, in eight steps, or in two to four steps with its pDMD accelerator profiles. It works best at 8 megapixels and is strongest at photorealism, film and editorial looks and graphic styles with short quoted text. It also renders full, specific prompts much better than short requests. It shares the MiniMax H3 LoRA list.
 
 ### Ming Image
 
@@ -184,7 +188,7 @@ Choose LoRAs and reference workflows for the exact Flux architecture and variant
 
 ### Z-Image
 
-**[Z-Image Turbo](modeltype:z_image)** is a distilled 6B generator. **Base**, **Fun ControlNet**, **TwinFlow** and supported **Nunchaku** variants offer different control, sampling and memory choices. Use a ControlNet variant when you need its particular pose/depth/edge or editing workflow, rather than expecting those controls on every Z-Image entry.
+**[Z-Image Turbo](modeltype:z_image)** is a distilled 6B generator. **Base**, **Fun ControlNet**, **TwinFlow** and supported **Nunchaku** variants offer different control, sampling and memory choices. **[NitroFusion2](modeltype:z_image_nitrofusion2)** needs only 1 to 4 steps (2 by default): pick the step count with its Accelerator profiles, which also set the matching Shift Scale and De-distillation LoRA strengths. Use a ControlNet variant when you need its particular pose/depth/edge or editing workflow, rather than expecting those controls on every Z-Image entry.
 
 ### Ideogram 4
 
@@ -304,7 +308,7 @@ Open results in the **3D gallery** to rotate, zoom and inspect them. Gaussian sp
 
 Generation models and finishing tools are separate choices. Select a processor in **Post Processing**, use **Late Post Processing** on a gallery result, or use **Media Flow** for supported batch workflows.
 
-- **Spatial upscaling and detail**: SeedVR2, FlashVSR and LTX-based upscaling offer different appearance and memory trade-offs. LTX 2.5 Detail Refiner can restore texture in soft or compressed video. Lanczos provides conventional resizing; latent/VAE upsamplers apply only to compatible generation workflows.
+- **Spatial upscaling and detail**: SeedVR2, FlashVSR, RelayVSR and LTX-based upscaling offer different appearance, speed and memory trade-offs; RelayVSR is the fast choice for x2 and x4 upscaling (its X2 model serves ratios up to x2). LTX 2.5 Detail Refiner can restore texture in soft or compressed video. Lanczos provides conventional resizing; latent/VAE upsamplers apply only to compatible generation workflows.
 - **Smoother motion**: RIFE supports x2/x3/x4 interpolation. Optional DLSS Frame Generation offers hardware-dependent multipliers on compatible RTX GPUs.
 - **Neural refinement**: optional DLSS 5 can refine lighting, material appearance and detail at native or enlarged resolution, on supported hardware. See the [DLSS 5 guide](DLSS5.md) for setup and limits.
 - **Faces**: H3 Face Refiner and TaoMate-FVSR Face Refiner refine up to five detected, tracked faces in a video, both using the soundtrack; TaoMate-FVSR pushes the mouth toward it much harder. See [Processing](PROCESSING.md#face-refinement).
@@ -324,6 +328,15 @@ For a new workflow:
 4. Test a short clip or moderate image resolution before increasing duration, batch size or references.
 5. Use sliding windows for supported long-video workflows, and tiling where the model exposes it. Look for seams or continuity changes when tuning these options.
 6. Add compatible LoRAs, controls and upsampling one feature at a time so their effects are easy to compare.
+
+### VAE Tiling
+
+The last step of a generation turns the result into pixels with the model's VAE; large pictures and frames can need several GB of VRAM there. **VAE Tiling** (Configuration > RAM/VRAM Management) sets the VRAM this step may use, the VAE itself included:
+
+- **Auto** (default): all the VRAM that other programs leave free when the generation starts. The fastest choice, but not a predictable one: with a browser or a game open, the same job can be cut into smaller tiles than the day before.
+- **Up to 3/4**, **1/2** or **1/3 of the VRAM**: a fixed share of your GPU, whatever else is running. The same job is always cut the same way. Choose a smaller share when other programs need VRAM, or if you see out of memory errors while decoding.
+
+WanGP estimates what each tile size needs at your resolution and picks the largest that fits. When the whole picture or frame fits, it is not tiled at all, which is both the fastest and free of any tile blending. Smaller tiles take longer, and very small ones can show slight differences where tiles meet. A few models still use fixed tile sizes. MiniMax H3 always works in 256-pixel tiles, the only size its video VAE handles; for it the setting decides how many tiles are decoded together: more at once is a little faster and needs more VRAM.
 
 INT8, FP8, GGUF, NVFP4, NF4 and Nunchaku are checkpoint/quantization choices, not separate creative model families. Availability, memory savings, speed and output can vary with the model, GPU and installed kernels. Follow the [installation guide](INSTALLATION.md) or [AMD guide](AMD-INSTALLATION.md) for hardware-specific setup.
 

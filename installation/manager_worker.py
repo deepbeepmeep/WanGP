@@ -4,6 +4,8 @@ import argparse
 import json
 import os
 from pathlib import Path
+import platform
+import shutil
 import subprocess
 import sys
 import threading
@@ -31,7 +33,7 @@ from .version import local_version
 
 
 PROTOCOL = 1
-ACTIONS = {"hardware", "conda_environments", "detect_installation", "catalog", "sources", "register", "inspect", "preview", "apply", "recover", "versions", "remove_version", "launch", "demo", "manager_update"}
+ACTIONS = {"hardware", "conda_environments", "detect_installation", "catalog", "sources", "register", "inspect", "preview", "apply", "recover", "versions", "remove_version", "launch", "demo", "manager_update", "latest_versions"}
 
 
 def application_root(root):
@@ -71,7 +73,9 @@ def installation_info(root, python=None, data=None):
         python = installation_environments(root)["python"]
         if not python:
             raise InstallError("python_required", "Choose the Python environment used by this WanGP installation. Use Detect environment to find env_uv, venv or the saved selection")
-    inspection = inspect_interpreter(plain_path(python))
+    python = Path(os.path.abspath(python))
+    # Its folders must be plain; outside Windows the interpreter itself may be a link (a venv's or Conda's bin/python).
+    inspection = inspect_interpreter(plain_path(python) if os.name == "nt" else plain_path(python.parent) / python.name)
     if inspection["status"] != "inspected":
         raise InstallError("python_unavailable", inspection["error"])
     demo = (root / "setup_config.json").is_file() and set(load_config(root / "setup_config.json")["gpu_profiles"]) == {"Demo"}
@@ -92,6 +96,20 @@ def source_catalog(source):
 
 def catalog_summary(config):
     return {"profiles": {key: {"python": config["components"]["python"][value["python"]]["ver"], "torch": config["components"]["torch"][value["torch"]]["label"], "label": key.replace("_", " "), "platforms": value.get("platforms", ["win", "linux", "macos"])} for key, value in config["gpu_profiles"].items()}}
+
+
+def check_linux_install_tools(runtime):
+    path = runtime.environment()["PATH"]
+    missing = [tool for tool in ("cc", "git") if shutil.which(tool, path=path) is None]
+    if not missing:
+        return
+    try:
+        release = platform.freedesktop_os_release()
+    except OSError:
+        release = {}
+    ubuntu = release.get("ID") == "ubuntu" or "ubuntu" in release.get("ID_LIKE", "").split()
+    instruction = "Run 'sudo apt install build-essential git' in a terminal" if ubuntu else "Install the missing tools with your distribution's package manager"
+    raise InstallError("missing_install_tools", f"Missing Linux installation tools: {', '.join(missing)}. {instruction}, then retry the installation.")
 
 
 def snapshot_checkout(source, destination, release_id, runner, emit):
@@ -140,18 +158,22 @@ def run_action(action, args, data, runtime, cancelled, emit, request_id):
         return {"root": str(root), **installation_environments(root)}
     if action == "manager_update":
         from urllib.request import Request, urlopen
+        from .sources import tls_context
         request = Request("https://api.github.com/repos/deepbeepmeep/WanGP/releases/latest", headers={"Accept": "application/vnd.github+json", "User-Agent": "WanGP-Manager"})
-        with urlopen(request, timeout=20) as response:
+        with urlopen(request, timeout=20, context=tls_context()) as response:
             release = json.load(response)
         tag = release["tag_name"]
         if not tag.startswith("manager-v"):
             raise InstallError("manager_release_unavailable", "The latest release is not a Manager release. Visit the download page")
-        return {"version": tag.removeprefix("manager-v"), "url": "https://github.com/deepbeepmeep/WanGP/releases/latest/download/WanGPManager.exe"}
+        asset = "WanGPManager-x86_64.AppImage" if sys.platform.startswith("linux") else "WanGPManager.exe"
+        return {"version": tag.removeprefix("manager-v"), "url": f"https://github.com/deepbeepmeep/WanGP/releases/latest/download/{asset}"}
     if action == "catalog":
         if args.get("repository"):
             config, version = remote_catalog(args["repository"], args["commit"], runner)
             return {**catalog_summary(config), "bundled": True, "release": version, "commit": args["commit"], "repository": args["repository"]}
         return source_catalog(args["source"])
+    if action == "latest_versions":  # the newest official builds, for the update notice of the Overview: no progress shown
+        return list_versions(OFFICIAL_REPOSITORY, data, runner, lambda event: None)
     if action == "sources":
         return list_versions(args.get("repository", OFFICIAL_REPOSITORY), data, runner, emit, refresh=bool(args.get("refresh", False)), page=args.get("page", 1), catalog_id=args.get("catalog_id"))
     if action in ("register", "inspect"):
@@ -178,6 +200,8 @@ def run_action(action, args, data, runtime, cancelled, emit, request_id):
         operation = args["operation"]
         if operation not in ("install", "update", "repair", "switch-version", "rollback"):
             raise InstallError("invalid_operation", "Unknown installation action")
+        if sys.platform == "linux" and operation == "install" and args["profile"] != "Demo":
+            check_linux_install_tools(runtime)
         preview = data / "previews" / request_id
         preview.mkdir(parents=True, exist_ok=False)
         existing = installation_info(args["root"], args.get("python"), data) if operation != "install" else None
@@ -266,13 +290,13 @@ def run_action(action, args, data, runtime, cancelled, emit, request_id):
         arguments = [*manager_arguments(args.get("launch_options")), "--server-port", str(port)]
         try:
             if info["ownership"] == "managed":
-                return launch_managed(info["root"], runtime, arguments, emit, cancelled.is_set, started, args.get("launch_options"), args.get("auth_password"))
+                return launch_managed(info["root"], runtime, arguments, emit, cancelled.is_set, started, args.get("launch_options"), args.get("auth_password"), args.get("github_opened", False))
             # The lease is in Manager data, never inside an externally owned checkout.
             import hashlib
             lease = Path(info["root"]) if info.get("maintenance") in ("conda", "venv") else data / "external-leases" / hashlib.sha256(os.path.normcase(info["root"]).encode()).hexdigest()
             with InstallationLock(lease):
                 root = Path(info["root"])
-                with launch_context(runtime, info["python"], args.get("launch_options"), args.get("auth_password"), emit) as (env, output_events):
+                with launch_context(runtime, info["python"], args.get("launch_options"), args.get("auth_password"), emit, args.get("github_opened", False)) as (env, output_events):
                     runner.events = output_events
                     if info.get("maintenance") == "venv":
                         ensure_pip(info["python"], runtime, runner)
@@ -323,7 +347,9 @@ def main(argv=None):
                     pass
             cancelled.set()
         threading.Thread(target=controls, daemon=True).start()
-        runtime = UvRuntime(args.uv, data / "runtime", base_python=sys.executable)
+        # The Linux AppImage mounts the bundled runtime at a new path on each start: environments built on it would break,
+        # so they use uv's managed Python in the data folder, as other Python versions already do.
+        runtime = UvRuntime(args.uv, data / "runtime", base_python=sys.executable if os.name == "nt" else None)
         result = run_action(request["action"], request.get("args", {}), data, runtime, cancelled, emit, request_id)
         emit({"type": "finished", "result": result})
         return 0

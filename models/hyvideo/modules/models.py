@@ -20,7 +20,7 @@ from .mlp_layers import MLP, MLPEmbedder, FinalLayer
 from .modulate_layers import ModulateDiT, modulate, modulate_ , apply_gate, apply_gate_and_accumulate_
 from .token_refiner import SingleTokenRefiner
 import numpy as np
-from mmgp import offload
+from mmgp import offload, runtime
 from ..text_encoder.byT5 import ByT5Mapper
 from shared.attention import pay_attention
 from .audio_adapters import AudioProjNet2, PerceiverAttentionCA
@@ -270,6 +270,7 @@ class MMDoubleStreamBlock(nn.Module):
             attention_mask=attn_mask,                
             q_lens=seqlens_q,
             k_lens=seqlens_kv,
+            sol3_suffix_tokens=txt.shape[1],
         )
         b, s, a, d = attn.shape
         attn = attn.reshape(b, s, -1)        
@@ -471,6 +472,7 @@ class MMSingleStreamBlock(nn.Module):
             attention_mask=attn_mask,                
             q_lens = seqlens_q,
             k_lens = seqlens_kv,
+            sol3_suffix_tokens=txt.shape[1],
         )
         b, s, a, d = attn.shape
         attn = attn.reshape(b, s, -1)        
@@ -758,6 +760,9 @@ class HYVideoDiffusionTransformer(ModelMixin, ConfigMixin):
                 for _ in range(mm_single_blocks_depth)
             ]
         )
+        if mm_double_blocks_depth and mm_single_blocks_depth:  # each pass runs the double blocks then the single blocks: MMGP loads ahead across them from the first pass
+            runtime.next_block(self.double_blocks[-1], self.single_blocks[0])
+            runtime.next_block(self.single_blocks[-1], self.double_blocks[0])
 
         self.final_layer = FinalLayer(
             self.hidden_size,
@@ -834,8 +839,10 @@ class HYVideoDiffusionTransformer(ModelMixin, ConfigMixin):
         layer_list = [self.final_layer, self.final_layer.linear, self.final_layer.adaLN_modulation[1]]
         for layer in layer_list:
             layer._lock_dtype = dtype
-
-        self._lock_dtype = dtype
+        # These hold no weights themselves: their FP32 locks keep MMGP from rounding the float32 timesteps / guidance to BF16 before their sinusoids
+        for module in (self, self.time_in, self.txt_in, self.guidance_in, self.time_r_in):
+            if module is not None:
+                module._lock_dtype = torch.float32
 
     def enable_deterministic(self):
         for block in self.double_blocks:
@@ -1083,14 +1090,6 @@ class HYVideoDiffusionTransformer(ModelMixin, ConfigMixin):
         else:
             ref_length = ref_latents.shape[-2]
             img = torch.cat([ref_latents, img], dim=-2) # t c
-        txt_seq_len = txt.shape[1]
-        img_seq_len = img.shape[1]
-
-        text_len = text_mask.sum(1)
-        total_len = text_len + img_seq_len
-        seqlens_q = seqlens_kv = total_len 
-        attn_mask = None
-
         freqs_cis = (freqs_cos, freqs_sin) if freqs_cos is not None else None
         should_calc = True
         skip_steps_cache  = self.cache
@@ -1138,6 +1137,12 @@ class HYVideoDiffusionTransformer(ModelMixin, ConfigMixin):
                 skip_steps_cache.previous_residual[x_id] = None
                 ori_img = img[0:1].clone()
             # --------------------- Pass through DiT blocks ------------------------
+            # The block calls already process one example at a time. Their length
+            # contract admits only this prefix after the image. Discard padding once.
+            lengths = text_mask.sum(1).tolist()
+            captions = [txt[i:i + 1, :max(n, 1)] for i, n in enumerate(lengths)]
+            # An empty caption keeps a masked dummy for projections that require a row.
+            limits = [None if n else text_mask.new_full((1,), img.shape[1], dtype=torch.int32) for n in lengths]
             for layer_num, block in enumerate(self.double_blocks):
                 for i in range(len(img)):
                     if callback != None:
@@ -1146,18 +1151,18 @@ class HYVideoDiffusionTransformer(ModelMixin, ConfigMixin):
                         return None
                     double_block_args = [
                         img[i:i+1],
-                        txt[i:i+1],
+                        captions[i],
                         vec[i:i+1],
-                        attn_mask,                
-                        seqlens_q[i:i+1],
-                        seqlens_kv[i:i+1],
+                        None,
+                        limits[i],
+                        limits[i],
                         freqs_cis,
                         self.i2v_condition_type,
                         token_replace_vec,
                         frist_frame_token_num,                    
                     ]
 
-                    img[i], txt[i] = block(*double_block_args)
+                    img[i:i+1], captions[i][:] = block(*double_block_args)
                     double_block_args = None
                     # insert audio feature to img 
                     if audio_prompts != None: 
@@ -1182,19 +1187,19 @@ class HYVideoDiffusionTransformer(ModelMixin, ConfigMixin):
                     single_block_args = [
                         # x,
                         img[i:i+1],
-                        txt[i:i+1],
+                        captions[i],
                         vec[i:i+1],
-                        txt_seq_len,
-                        attn_mask,                
-                        seqlens_q[i:i+1],
-                        seqlens_kv[i:i+1],
+                        captions[i].shape[1],
+                        None,
+                        limits[i],
+                        limits[i],
                         (freqs_cos, freqs_sin),
                         self.i2v_condition_type,
                         token_replace_vec,
                         frist_frame_token_num,                    
                     ]
 
-                    img[i], txt[i] = block(*single_block_args)
+                    img[i:i+1], captions[i][:] = block(*single_block_args)
                     single_block_args = None
 
             # img = x[:, :img_seq_len, ...]

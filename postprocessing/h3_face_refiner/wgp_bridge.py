@@ -6,7 +6,7 @@ from typing import Any
 
 from PIL import Image
 
-from postprocessing.face_refiner.bridge import ASSET_DOWNLOAD_DEF, FaceRefineJob, FaceRefinerBridge, FaceSegment, UNDETECTED_FRAMES_CHOICES, face_count_parameter, face_reference_images_parameter, face_strength_parameter
+from postprocessing.face_refiner.bridge import ASSET_DOWNLOAD_DEFS, FaceRefineJob, FaceRefinerBridge, FaceSegment, UNDETECTED_FRAMES_CHOICES, face_count_parameter, face_reference_images_parameter, face_strength_parameter
 from postprocessing.spatial_upsamplers import PARAMETER_UI_LATE_POSTPROCESSING, POSTPROCESSING_CATEGORY_REFINER, UPSAMPLER_PROFILE_VIDEO, UPSAMPLER_TYPE_POSTPROCESSING
 
 from .runtime import DEFAULT_MODEL_TYPE, DEFAULT_WINDOW_FRAMES, DEFAULT_WINDOW_OVERLAP, MAX_WINDOW_FRAMES, RUNTIME_NAME, TEMPORAL_STRIDE, TEXT_ENCODER_CONFIG
@@ -51,7 +51,7 @@ class H3Engine:
         for track_index, (transform, strengths, matched_reference) in enumerate(tracked_faces):
             track_references = [matched_reference] if INJECT_REFERENCE_IMAGE and matched_reference is not None else None
             if INJECT_REFERENCE_IMAGE and track_references is None and self.reference_mode:
-                reference_frame, reference_crop = best_reference_crop(job.frames, transform, job.insightface_model_dir)
+                reference_frame, reference_crop = best_reference_crop(job.frames, transform)
                 track_references = [Image.fromarray(reference_crop.permute(1, 2, 0).numpy())]
                 print(f"[FaceRefine] Face track {track_index + 1}: using stabilized single-face crop from pose-aware source frame {reference_frame + 1} as reference")
             track_prompt = self.prompt if not track_references or "<Picture 1>" in self.prompt else REFERENCE_BINDING + "\n" + self.prompt
@@ -141,7 +141,7 @@ class H3FaceRefinerBridge(FaceRefinerBridge):
             "media": ("video",),
             "profile": UPSAMPLER_PROFILE_VIDEO,
             "config_key": "h3_face_refiner",
-            "pos": 44,
+            "pos": 10_001,
             "methods": [("H3 Face Refiner", METHOD)],
             "vae_methods": [],
             "default_spatial_upsampling": METHOD,
@@ -149,7 +149,8 @@ class H3FaceRefinerBridge(FaceRefinerBridge):
             "progress_label": "Face Refiner",
             "default_prompt": DEFAULT_PROMPT,
             "source_audio_conditioning": True,
-            "description": "Restore blurred or damaged faces while keeping the surrounding video and resolution. Tracks up to five faces; more faces take longer.",
+            "description": "Restore blurred or damaged faces while keeping the surrounding video and resolution. Tracks up to five faces; more faces take longer. Choose it to keep mouths close to the source, or for small or distant faces; TaoMate-FVSR Face Refiner gives more detail on close-ups and corrects mouths harder.",
+            "media_descriptions": {"video": "**Pros**\n\n- Mouths stay close to the source.\n- More natural than TaoMate-FVSR on small or distant faces.\n- Accepts a prompt (Late Post Processing).\n- Reuses H3 when it is already loaded.\n- Faster than TaoMate-FVSR with several faces, and uses a little less VRAM.\n\n**Cons**\n\n- Less skin, eye and teeth detail than TaoMate-FVSR on close-ups.\n- Expressions and the upper face can change.\n- Does little to correct a mouth that looks wrong.\n- Slower than TaoMate-FVSR on a single close-up."},
             "method_parameters": {METHOD: [
                 face_count_parameter(),
                 face_strength_parameter(0.75, "Face Refinement Strength - lower preserves more of the original face", "Controls how strongly H3 replaces source facial detail. Lower values preserve more of the original face."),
@@ -192,7 +193,7 @@ class H3FaceRefinerBridge(FaceRefinerBridge):
         from models.minimax_h3.minimax_h3_handler import REF2VA_PRUNED_ARCHITECTURE, family_handler
 
         model_def = family_handler.query_model_def(REF2VA_PRUNED_ARCHITECTURE, {})
-        return family_handler.query_model_files(lambda filename: [os.path.basename(filename)], REF2VA_PRUNED_ARCHITECTURE, model_def) + [ASSET_DOWNLOAD_DEF]
+        return family_handler.query_model_files(lambda filename: [os.path.basename(filename)], REF2VA_PRUNED_ARCHITECTURE, model_def) + ASSET_DOWNLOAD_DEFS
 
     @staticmethod
     def _private_model_def(wgp):

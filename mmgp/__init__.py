@@ -2,7 +2,7 @@
 import enum
 from tqdm import tqdm
 
-__version__ = "4.5.1"
+__version__ = "4.8.0"
 
 class profile_type(int, enum.Enum): 
     @staticmethod

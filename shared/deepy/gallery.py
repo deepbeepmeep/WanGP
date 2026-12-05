@@ -9,7 +9,7 @@ from shared.deepy.engine import get_or_create_assistant_session
 from shared.utils.gallery_sources import APP_EXTENSIONS, GALLERY_SOURCES, VIDEO, WORLD_EXTENSIONS, gallery_source, source_for_kind
 from shared.utils.utils import get_video_info, has_mesh_file_extension
 
-_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".pjpeg"}
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".pjpeg", ".svg"}
 _VIDEO_EXTENSIONS = {".mkv", ".mov", ".mp4", ".webm"}
 _AUDIO_EXTENSIONS = {".wav", ".mp3", ".aac", ".flac", ".m4a", ".ogg", ".wma", ".opus"}
 _SCOPE_GROUPS = {"media": ("Media", VIDEO.id, None), "image": ("Images", VIDEO.id, "image"), "video": ("Videos", VIDEO.id, "video"), "audio": ("Audio", "audio", None), "3d": ("3D Assets", "mesh", None), "world": ("Worlds", "world", None), "app": ("Apps", "app", None)}

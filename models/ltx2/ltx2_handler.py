@@ -474,6 +474,26 @@ def _notify_control_video_phase2(base_model_type, model_def, inputs, any_outpain
     return ""
 
 
+def _fill_self_refiner_plan(model_def, inputs):
+    """An enabled Self Refiner without rules takes the plan suggested for the first stage's schedule."""
+    if not inputs.get("self_refiner_setting", 0) or not model_def.get("self_refiner", False):
+        return None
+    from shared.utils.self_refiner import fill_automatic_plan
+    custom = (inputs.get("custom_sigmas") or "").split(";")[0].strip()
+    if custom:
+        try:
+            sigmas = [float(value) for value in custom.split(",") if value.strip()]
+        except ValueError:  # malformed custom sigmas: WanGP reports them
+            return None
+    elif model_def.get("ltx2_pipeline", "two_stage") == "distilled" or inputs.get("sample_solver", "") in ("distilled_8_steps", "distilled_8_steps_ancestral"):
+        from .ltx_pipelines.utils.constants import DISTILLED_SIGMA_VALUES
+        sigmas = DISTILLED_SIGMA_VALUES[:-1]
+    else:  # the scheduler's shift also follows the token count: the largest one's schedule
+        from .ltx_core.components.schedulers import LTX2Scheduler
+        sigmas = LTX2Scheduler().execute(steps=int(inputs["num_inference_steps"]), device="cpu")[:-1].tolist()
+    return fill_automatic_plan(inputs, sigmas, max_plans=model_def.get("self_refiner_max_plans", 1))
+
+
 class family_handler:
     @staticmethod
     def query_supported_types():
@@ -653,16 +673,17 @@ class family_handler:
             if ltx25 and not (msr or editanything_ref):
                 extra_model_def.update({"deepy_infos": LTX2_25_DEEPY_INFOS, "deepy_prompt_infos": LTX2_25_DEEPY_PROMPT_INFOS})
 
+            # AS / KS keep the soundtrack, as in H3; A or K alone, saved before, still do (fix_settings adds S); A1OF is a reference voice
             if msr:
-                audio_prompt_selection = ["", "A"]
+                audio_prompt_selection = ["", "AS"]
             elif editanything_ref and not distilled:
-                audio_prompt_selection = ["", "A", "K"]
+                audio_prompt_selection = ["", "AS", "KS"]
             else:
-                audio_prompt_selection = ["", "A", "K", "2", "A1OF"]
+                audio_prompt_selection = ["", "AS", "KS", "2", "A1OF"]
             audio_prompt_labels = {
                 "": "Generate Video & Soundtrack based on Text Prompt",
-                "A": "Generate Video based on Soundtrack and Text Prompt",
-                "K": "Generate Video based on Control Video + its Audio Track and Text Prompt",
+                "AS": "Generate Video based on Soundtrack and Text Prompt",
+                "KS": "Generate Video based on Control Video + its Audio Track and Text Prompt",
                 "2": "Generate Audio based on Control Video and Text Prompt",
                 "A1OF": "Generate Video based on Reference Voice (ID-LoRA) and Text Prompt",
             }
@@ -685,9 +706,9 @@ class family_handler:
                             "1": "Reference Voice (ID-LoRA)",
                             "2": "Generate Audio based on Control Video and Text Prompt",
                         },
-                        "letters_filter": "A1OFK2",
+                        "letters_filter": "A1OFKS2",
                         "show_label": False,
-                        "default": "K" if editanything_ref else "",
+                        "default": "KS" if editanything_ref else "",
                     },
                     "prompt_infos": LTX2_PROMPT_INFOS,
                     "prompt_enhancer_def": {
@@ -791,7 +812,7 @@ class family_handler:
             "overlap_step": 8,
             "overlap_default": 9,
             "window_min": 5,
-            "window_max": 501,
+            "window_max": 961,  # 40 s at 24 fps
             "window_step": 4,
             "window_default": 241,
         }
@@ -878,6 +899,12 @@ class family_handler:
         return "ltx2"
 
     @staticmethod
+    def query_retired_files(model_type):
+        """Checkpoints that earlier releases of a model type downloaded and its current definition no longer names (Models Manager
+        lists them with the model, to delete them)."""
+        return {"ltx2_19B": ["ltx-2-19b-ic-lora-canny-control.safetensors", "ltx-2-19b-ic-lora-depth-control.safetensors", "ltx-2-19b-ic-lora-pose-control.safetensors"]}.get(model_type, [])
+
+    @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
         spec = _get_arch_spec(base_model_type)
 
@@ -906,6 +933,10 @@ class family_handler:
         return download_def
 
     def validate_generative_settings(base_model_type, model_def, inputs):
+        error = family_handler._validate_generative_settings(base_model_type, model_def, inputs)
+        return error if error else _fill_self_refiner_plan(model_def, inputs)
+
+    def _validate_generative_settings(base_model_type, model_def, inputs):
         pipeline_kind = model_def.get("ltx2_pipeline", "two_stage")
         alpha = model_def.get("ltx2_alpha_gen", False)
         layout = model_def.get("ltx2_layout_to_render", False)
@@ -1175,11 +1206,14 @@ class family_handler:
         if settings_version < 2.58 and pipeline_kind == "distilled":
             ui_defaults["guidance_phases"]=2
 
-        if settings_version < 2.65: 
+        if settings_version < 2.65:
             audio_prompt_type = ui_defaults.get("audio_prompt_type", None)
             if audio_prompt_type is not None and "L" in audio_prompt_type:
                 audio_prompt_type =audio_prompt_type.replace("L", "")
                 ui_defaults["audio_prompt_type"] = audio_prompt_type
+        audio_prompt_type = ui_defaults.get("audio_prompt_type", "") or ""
+        if any(letter in audio_prompt_type for letter in "AK") and not any(letter in audio_prompt_type for letter in "S1O"):
+            ui_defaults["audio_prompt_type"] = audio_prompt_type + "S"  # a kept soundtrack was A or K alone before AS / KS; A1OF (a reference voice) stays
 
             
     @staticmethod
@@ -1204,7 +1238,7 @@ class family_handler:
         if _is_editanything_model(model_def):
             ui_defaults.update(
                 {
-                    "audio_prompt_type": "K",
+                    "audio_prompt_type": "KS",
                     "video_prompt_type": "VGI",
                     "remove_background_images_ref": 1,
                 }

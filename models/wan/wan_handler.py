@@ -263,6 +263,7 @@ class family_handler():
         extra_model_def["i2v_2_2"] = i2v_2_2 = test_i2v_2_2(base_model_type)
         if base_model_type == "kiwi_edit":
             extra_model_def.update(get_kiwi_variant_model_def(model_def))
+            extra_model_def["prompt_enhancer_def"] = {"selection": [], "labels": {}, "default": ""}  # its prompt is a short edit instruction
             text_encoder_folder = override_text_encoder_folder or extra_model_def["kiwi_text_encoder_folder"]
             kiwi_mllm_repo_id = extra_model_def["kiwi_mllm_repo_id"]
             if override_text_encoder_urls is None:
@@ -999,6 +1000,15 @@ class family_handler():
         return latent_rgb_factors, latent_rgb_factors_bias
     
     @staticmethod
+    def query_retired_files(model_type):
+        """Checkpoints that earlier releases of a model type downloaded and its current definition no longer names (Models Manager
+        lists them with the model, to delete them)."""
+        return {
+            "i2v_2_2": ["WAN22.XX_Palingenesis_high_i2v_fix.safetensors", "WAN22.XX_Palingenesis_low_i2v_fix.safetensors"],
+            "t2v_2_2": ["WAN22.XX_Palingenesis_high_t2v.safetensors", "WAN22.XX_Palingenesis_low_t2v.safetensors", "Wan2.2-T2V-A14B-4steps-250928-dyno-high-lightx2v.safetensors"],
+        }.get(model_type, [])
+
+    @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
         download_def = []
         if base_model_type == "kiwi_edit":
@@ -1052,6 +1062,10 @@ class family_handler():
             from preprocessing.depth_anything_v3.assets import query_download_def as query_depth_files
 
             download_def.append(query_depth_files(metric=True))
+        elif test_lynx(base_model_type):
+            from preprocessing.face_analysis.assets import query_download_def as query_face_files
+
+            download_def.append(query_face_files(("detection", "recognition_ir_se50")))
 
         return download_def
 
@@ -1488,3 +1502,12 @@ class family_handler():
             model_mode = inputs["model_mode"]
             inputs["video_length"] = 5 if model_mode==0 else 29
             inputs["image_mode"] = 0 if model_mode==2 else 1
+
+        if model_def.get("self_refiner", False):  # an enabled Self Refiner without rules takes the plan suggested for this schedule
+            from shared.utils.self_refiner import fill_automatic_plan, shifted_grid_sigmas
+            slots = [slot.strip() for slot in (inputs.get("custom_sigmas") or "").split(";")]
+            try:  # a fully explicit custom schedule is the schedule; otherwise the shifted grid of the default schedulers
+                sigmas = [float(value) for slot in slots for value in slot.split(",") if value.strip()] if all(slots) else shifted_grid_sigmas(inputs["num_inference_steps"], inputs["flow_shift"])
+            except ValueError:  # malformed custom sigmas: WanGP reports them
+                return None
+            return fill_automatic_plan(inputs, sigmas)

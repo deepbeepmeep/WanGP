@@ -100,6 +100,7 @@ class GenerationRuntime:
                     expected_args = set(inspect.signature(self._deps.generate_media).parameters.keys())
                     filtered_params = {key: value for key, value in params.items() if key in expected_args}
                     filtered_params.setdefault("client_id", "")
+                    filtered_params.setdefault("model_type", "")  # validation drops it from edit tasks (late post-processing, audio, remux), as in wgp.py's queues
                     plugin_data = task.get("plugin_data", {}) if isinstance(task, dict) else {}
                     self._deps.generate_media(task, task_stream.output_queue.push, plugin_data=plugin_data, **filtered_params)
                 except Exception as exc:

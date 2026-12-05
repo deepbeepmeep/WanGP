@@ -25,6 +25,7 @@ from pathlib import Path
 from PIL import Image, ImageColor
 
 from shared.deepy.image_channels import exif_orientation, upright
+from shared.utils.svg_files import open_image
 
 SVG_NS, XLINK_NS = "http://www.w3.org/2000/svg", "http://www.w3.org/1999/xlink"
 HREFS = ("href", f"{{{XLINK_NS}}}href")
@@ -89,7 +90,7 @@ def data_uri(path: str) -> str:
     """An image file as a data URI: PNG, JPEG and GIF as they are, other formats and EXIF-rotated photos (resvg ignores the
     orientation) converted to upright PNG (first frame)."""
     mime = EMBEDDED_TYPES.get(Path(path).suffix.lower())
-    with Image.open(path) as image:
+    with open_image(path) as image:
         if mime is not None and exif_orientation(image) == 1:
             data = Path(path).read_bytes()
         else:

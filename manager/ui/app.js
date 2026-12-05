@@ -5,7 +5,7 @@ const state = {
   page:"overview", preferences:{installations:[],selected:null,port:7860}, jobs:new Map(), pending:new Map(),
   hardware:null, catalog:null, inspection:null, versions:[], preview:null, demo:null, message:null, runtime_error:null,
   form:{source:"",root:"",release_id:"",profile:"",device:"",extras:true,environment:"auto",operation:"install"},
-  registration:{root:"",python:""}, detected:{environments:[],loading:false,error:null}, managerUpdate:null, selectedLog:null, consoleExpanded:false, progressExpanded:false, launchDraft:null, preferencesDraft:null, authenticationDraft:{password:""}, savingPreferences:false,
+  registration:{root:"",python:""}, detected:{environments:[],loading:false,error:null}, managerUpdate:null, latest:null, selectedLog:null, consoleExpanded:false, progressExpanded:false, launchDraft:null, preferencesDraft:null, authenticationDraft:{password:""}, savingPreferences:false,
   conda:{environments:[],warnings:[],loading:false,loaded:false,error:null},
   renderedView:null, scrollPositions:new Map(), flowKey:"install", flows:new Map()
 };
@@ -49,6 +49,28 @@ const selected = () => state.preferences.installations.find(x=>x.root===state.pr
 const usesConda = item => item?.maintenance==="conda"||item?.ownership==="conda"||Boolean(item?.inspection?.conda_environment);
 const canMaintain = item => item?.ownership==="managed"||["conda","venv"].includes(item?.maintenance)||["conda","venv"].includes(item?.ownership);
 const server = () => [...state.jobs.values()].find(x=>x.action==="launch"&&!x.done&&x.args?.root===selected()?.root);
+// The official builds newer than an installation's: after its own build when the newest builds list it, else those of a higher version.
+function updatesFor(item){
+  const builds=state.latest?.versions||[],release=String(item?.release||"");
+  const version=release.match(/^\d+(?:\.\d+)*/)?.[0],commit=release.match(/([0-9a-f]{7,40})$/)?.[1],index=commit?builds.findIndex(x=>x.commit.startsWith(commit)):-1;
+  if(!builds.length||item?.test_workspace||!version&&!commit)return null;  // a checkout of unknown version: nothing to say
+  const newer=index>=0?builds.slice(0,index):version?builds.filter(x=>newerVersion(x.version,version)):[];
+  return {latest:builds[0],newer,more:index<0&&newer.length===builds.length&&state.latest.has_more};
+}
+function whatsNew(item){
+  const news=updatesFor(item);
+  if(!news?.newer.length)return "";
+  return html('<section class="card whats-new"><div class="row"><div><h3>{title}</h3><p class="hint">What changed since your version, newest first.</p></div>{update}</div><ul class="changes">{items}</ul>{more}</section>',{
+    title:"WanGP "+esc(news.latest.version)+" is available",
+    update:canMaintain(item)?button("navigate","Update WanGP","primary",!!server()||!!busyJob(),'data-page="maintenance"'):'<span class="hint">Update this checkout with Git.</span>',
+    items:news.newer.slice(0,12).map(x=>'<li><strong>'+esc(x.version)+'</strong><span class="hint">'+esc(new Date(x.date).toLocaleDateString())+'</span><span>'+esc((x.message||"").split("\n")[0])+'</span></li>').join(""),
+    more:news.newer.length>12||news.more?'<p class="hint">And older changes: the full list is in Update WanGP.</p>':""
+  });
+}
+function checkUpdates(){  // once per start, quietly: offline, Manager shows no notice; without an installation there is nothing to compare
+  if(selected())state.latestCheck=run("latest_versions").then(value=>{state.latest=value;render();}).catch(()=>{});
+  run("manager_update").then(value=>{state.managerUpdate=value;render();}).catch(()=>{});
+}
 const busyJob = () => [...state.jobs.values()].find(x=>!x.done&&["preview","apply","recover","remove_version","demo","register","sources","catalog"].includes(x.action));
 const launchLog = () => [...state.jobs.values()].reverse().find(x=>x.action==="launch"&&x.args?.root===selected()?.root);
 const usingRemote = () => !state.remote.manual||state.remote.kind==="github";
@@ -59,6 +81,7 @@ const button = (action,label,style="",off=false,attributes="") => html('<button 
 const iconButton = (action,icon,label,off=false,attributes="") => button(action,svg(icon),"icon-button",off,'title="'+esc(label)+'" aria-label="'+esc(label)+'" '+attributes);
 const heading = (label,title,description,extra="") => html('<div class="page-head"><div><div class="eyebrow">{label}</div><h1>{title}</h1><p>{description}</p></div>{extra}</div>',{label,title,description,extra});
 const notice = (message,type="") => '<div class="notice '+type+'">'+message+'</div>';
+const hardwareNotices = () => (state.hardware?.notices||[]).map(message=>notice(esc(message))).join("");  // e.g. a paging file too small for an integrated GPU
 const field = (group,key,label,placeholder="",kind=null) => html('<div class="field"><label for="{id}">{label}</label><div class="input-action"><input id="{id}" data-group="{group}" data-key="{key}" value="{value}" placeholder="{placeholder}" autocomplete="off">{browse}</div></div>',{
   id:group+"-"+key,group,key,label,value:esc(state[group][key]),placeholder:esc(placeholder),
   browse:kind?button("browse","Browse…","",false,'data-group="'+group+'" data-key="'+key+'" data-kind="'+kind+'"'):""
@@ -102,11 +125,13 @@ function render(){
   state.renderedView=nextView;
   const nav=state.preferences.installations.length?[["overview","home","Overview"],["install","install","Install / Add"],["maintenance","maintain","Update WanGP"],["diagnostics","diagnostic","Diagnostics"],["activity","activity","Activity"],["preferences","settings","Preferences"]]:[["install","install","Install / Add"]];
   document.querySelector("#app").innerHTML=html(
-    '<div class="shell" {shellState}><aside class="sidebar"><div class="brand"><img class="brand-icon" src="manager.png" alt=""><div><div class="brand-name">WanGP</div><div class="brand-sub">Manager</div></div></div><div class="nav-label">YOUR INSTALLATIONS</div><nav class="nav">{nav}</nav><div class="sidebar-bottom"><div><span class="dot {warn}"></span>{runtime}</div><div class="badge-label">VERSION {version} · EXPERIMENTAL</div></div></aside><main class="main"><header class="topbar"><div class="breadcrumb">WanGP Manager / <strong>{page}</strong></div>{picker}</header><div class="content">{error}{message}{progress}{content}</div></main></div>{expandedConsole}<dialog id="close-dialog"><h2>Work is still running</h2><p>Keep Manager open, or stop its servers and cancel active operations before exiting. Interrupted installation work can be recovered when you return.</p><div class="actions">{keep}{exit}</div></dialog>',{
+    '<div class="shell" {shellState}><aside class="sidebar"><div class="brand"><img class="brand-icon" src="manager.png" alt=""><div><div class="brand-name">WanGP</div><div class="brand-sub">Manager</div></div></div><div class="nav-label">YOUR INSTALLATIONS</div><nav class="nav">{nav}</nav><div class="sidebar-bottom"><div><span class="dot {warn}"></span>{runtime}</div><div class="badge-label">VERSION {version} · EXPERIMENTAL</div>{managerNew}{star}</div></aside><main class="main"><header class="topbar"><div class="breadcrumb">WanGP Manager / <strong>{page}</strong></div>{picker}</header><div class="content">{error}{message}{progress}{content}</div></main></div>{expandedConsole}<dialog id="close-dialog"><h2>Work is still running</h2><p>Keep Manager open, or stop its servers and cancel active operations before exiting. Interrupted installation work can be recovered when you return.</p><div class="actions">{keep}{exit}</div></dialog>',{
       shellState:state.consoleExpanded?'inert aria-hidden="true"':"",
       expandedConsole:state.consoleExpanded?consoleMarkup(launchLog(),"server-log","Start WanGP to see its console output here."):"",
       nav:nav.map(([page,icon,label])=>button("navigate",svg(icon)+label,state.page===page?"active":"",false,'data-page="'+page+'"')).join(""),
       warn:state.runtime_error?"warn":"",runtime:state.runtime_error?"Runtime needs attention":"Local runtime ready",version:esc(state.version||"0.1.0"),
+      managerNew:state.managerUpdate&&newerVersion(state.managerUpdate.version,state.version||"0")?button("navigate","Manager "+esc(state.managerUpdate.version)+" is available","text-link small manager-new",false,'data-page="preferences"'):"",
+      star:button("github-star","★ Star WanGP on GitHub","text-link small manager-new",false,'title="Opens the WanGP project page in your browser"'),
       page:nav.find(x=>x[0]===state.page)?.[2],
       picker:state.preferences.installations.length?'<select id="installation-picker" aria-label="Active installation">'+state.preferences.installations.map(x=>option(x.root,(x.test_workspace?"Test installation":x.name)+(x.test_workspace?" · Test":""),selected()?.root)).join("")+'</select>':'<span class="pill">WanGP installations</span>',
       error:state.runtime_error?notice(esc(state.runtime_error),"error"):"",
@@ -126,14 +151,15 @@ function overview(){
     });
   const status=item.pending_operation?"Recovery needed":live?.stopping?"Stopping":live?.server_url?"Server ready":live?"Starting":"Stopped";
   return heading("YOUR INSTALLATIONS",item.test_workspace?"Your test installation.":"Ready when you are.","Launch WanGP here, or open it in your browser.")+html(
-    '<section class="card hero"><div class="hero-header"><div><div class="row"><span class="pill {statusClass}">{status}</span><span class="pill purple">{ownership}</span></div><div class="spacer"></div><h2>{name}</h2><p class="path">{root}</p></div><div class="hero-art">{box}</div></div><div class="actions">{actions}</div>{launching}{url}{console}</section><div class="cards">{cards}</div>{test}<section class="card"><div class="row"><div><h3>{heading}</h3><p class="hint">{description}</p></div>{manage}</div></section>',{
+    '<section class="card hero"><div class="hero-header"><div><div class="row"><span class="pill {statusClass}">{status}</span><span class="pill purple">{ownership}</span></div><div class="spacer"></div><h2>{name}</h2><p class="path">{root}</p></div><div class="hero-art">{box}</div></div><div class="actions">{actions}</div>{launching}{url}{console}</section><div class="cards">{cards}</div>{whatsNew}{test}<section class="card"><div class="row"><div><h3>{heading}</h3><p class="hint">{description}</p></div>{manage}</div></section>',{
+      whatsNew:whatsNew(item),
       statusClass:live?.server_url?"green":item.pending_operation?"amber":"",status,ownership:item.test_workspace?"Test installation":item.ownership==="managed"?"Managed installation":"Existing installation",name:esc(item.test_workspace?"Test installation":item.name),root:esc(item.root),box:svg("box"),
       actions:button("start",live&&!live.server_url?'<span class="spinner"></span> '+(live.stopping?"Stopping…":"Starting…"):"Start WanGP","primary",live||item.pending_operation||busyJob()||state.runtime_error)+button("navigate","Update WanGP","",live||busyJob()||!canMaintain(item),'data-page="maintenance"')+button("open-app","Open in App","",!live?.server_url)+button("open-browser","Open in Browser","",!live?.server_url)+(live?'<span class="separator"></span>'+button("stop",live.stopping?"Stopping…":"Stop","danger",live.stopping):"")+(item.pending_operation?button("recover","Recover installation","primary"):""),
       launching:live&&!live.server_url?'<div class="launch-progress" role="status"><p class="hint">'+(live.stopping?"Waiting for WanGP to stop…":"Starting WanGP. The opening buttons become available when the server is ready.")+'</p><div class="progress"></div></div>':"",
       console:state.consoleExpanded?"":consoleMarkup(launchLog(),"server-log","Start WanGP to see its console output here."),
       url:live?.server_url?'<p class="footer-note">'+esc(live.server_url)+' · Same server in both views</p>':"",
       cards:[
-        ["WanGP version",item.release||"Not activated",canMaintain(item)?"Source and environment can be restored together":"Source remains under your control"],
+        ["WanGP version",item.release||"Not activated",(canMaintain(item)?"Source and environment can be restored together":"Source remains under your control")+(updatesFor(item)?"\n"+(updatesFor(item).newer.length?"Update available: WanGP "+updatesFor(item).latest.version:"Up to date"):"")],
         ["Environment",item.ownership==="managed"?"WanGP · uv":usesConda(item)?"Conda":"Registered Python",environmentDetails(item.inspection||state.inspection?.inspection)],
         ["Launch port",state.preferences.port,"Change it in Preferences"]
       ].map(([label,value,detail])=>html('<div class="card"><div class="metric-label">{label}</div><div class="metric-value">{value}</div><div class="metric-detail">{detail}</div></div>',{label,value:esc(value),detail:esc(detail)})).join(""),
@@ -178,6 +204,7 @@ function installForm(maintaining){
     '<div class="grid2">'+selectField('device','GPU',[["",state.catalog?.profiles.Demo?'Sample installation — no GPU needed':state.hardware?'Choose a detected GPU':'Detecting GPUs…'],...devices.map(x=>[x.id,x.name+(x.memory_bytes?' · '+Math.round(x.memory_bytes/1024**3)+' GB':'' )])],form.device)+
     '<div class="field"><label>Installation profile · Automatic</label><div class="inferred-profile"><strong>'+esc(profile?profileName(form.profile,profile.label):(state.catalog?'No compatible profile':'Waiting for version configuration'))+'</strong></div></div></div>'+
     '<p class="profile-stack">'+esc(profile?'Python '+profile.python+' · '+profile.torch:'Select a version to find the right packages for your GPU.')+'</p>'+
+    hardwareNotices()+
     (state.catalog&&!form.profile?notice(devices.length?'This version has no supported profile for the selected GPU. Choose another detected GPU or version.':'No supported GPU was detected. Check the GPU driver, then refresh hardware.','error'):'')+
     button('refresh-hardware','Refresh hardware','small',busyJob())+
     '</section><section class="install-step" aria-labelledby="destination-step"><div class="form-title"><span class="step">3</span><div><h3 id="destination-step">'+(maintaining?'Update options':'Choose where to install')+'</h3><p class="hint">'+(maintaining?'Keep the current environment when compatible, or create a separate one.':'Python and packages will be installed automatically in this folder.')+'</p></div></div>'+
@@ -228,10 +255,10 @@ function savedVersionRow(version){
 function diagnostics(){
   const hardware=state.hardware,info=state.inspection,packages=info?.inspection?.packages||{};
   return heading("DIAGNOSTICS","Know what is ready.","Inspect this computer and the selected installation.",button("refresh-diagnostics","Refresh checks"))+
-    html('<div class="grid2"><section class="card"><div class="row"><h2>Manager runtime</h2><span class="pill {runtimeClass}">{runtime}</span></div><p class="hint">Bundled Python and uv are checked before the worker starts.</p><div class="path-block path">{data}</div></section><section class="card"><h2>This computer</h2><div class="metric-value">{ram}</div><p class="hint">{platform}</p></section></div><div class="spacer"></div><section class="card"><h2>Detected GPUs</h2><ul class="list">{gpus}</ul><p class="footer-note">Hardware detection does not establish GPU execution or generation quality.</p></section><section class="card"><div class="row"><h2>Selected environment</h2><span class="pill">{status}</span></div><p class="path">{python}</p><p class="metric-detail">{environment}</p>{error}{packages}<p class="footer-note">These are interpreter and package metadata checks. Server readiness and generation validation are separate.</p></section><div class="actions">{export}<span class="hint">Includes local paths and operation logs. Saved locally; never uploaded.</span></div>',{
+    html('<div class="grid2"><section class="card"><div class="row"><h2>Manager runtime</h2><span class="pill {runtimeClass}">{runtime}</span></div><p class="hint">Bundled Python and uv are checked before the worker starts.</p><div class="path-block path">{data}</div></section><section class="card"><h2>This computer</h2><div class="metric-value">{ram}</div><p class="hint">{platform}</p></section></div><div class="spacer"></div><section class="card"><h2>Detected GPUs</h2><ul class="list">{gpus}</ul>{gpuNotices}<p class="footer-note">Hardware detection does not establish GPU execution or generation quality.</p></section><section class="card"><div class="row"><h2>Selected environment</h2><span class="pill">{status}</span></div><p class="path">{python}</p><p class="metric-detail">{environment}</p>{error}{packages}<p class="footer-note">These are interpreter and package metadata checks. Server readiness and generation validation are separate.</p></section><div class="actions">{export}<span class="hint">Includes local paths and operation logs. Saved locally; never uploaded.</span></div>',{
       runtimeClass:state.runtime_error?"amber":"green",runtime:state.runtime_error?"Needs attention":"Verified",data:esc(state.data_directory),
       ram:hardware?.ram_bytes?Math.round(hardware.ram_bytes/1024**3)+" GB RAM":"Waiting for hardware check",platform:esc(hardware?[hardware.platform,hardware.machine].join(" · "):""),
-      gpus:(hardware?.devices||[]).map(x=>'<li><div><strong>'+esc(x.name)+'</strong><p>'+esc(x.id)+'</p></div><span class="pill">'+(x.memory_bytes?Math.round(x.memory_bytes/1024**3)+" GB":esc(x.vendor))+'</span></li>').join("")||'<li><p class="hint">No device inventory yet. Run Refresh checks.</p></li>',
+      gpus:(hardware?.devices||[]).map(x=>'<li><div><strong>'+esc(x.name)+'</strong><p>'+esc(x.id)+'</p></div><span class="pill">'+(x.memory_bytes?Math.round(x.memory_bytes/1024**3)+" GB":esc(x.vendor))+'</span></li>').join("")||'<li><p class="hint">No device inventory yet. Run Refresh checks.</p></li>',gpuNotices:hardwareNotices(),
       environment:esc(environmentDetails(info?.inspection)),status:esc(info?.inspection?.status||"Not checked"),python:esc(info?.python||selected()?.python||"Add an installation to inspect its environment."),error:info?.inspection?.error?notice(esc(info.inspection.error),"error"):"",
       packages:Object.keys(packages).length?'<table><thead><tr><th>Package</th><th>Installed version</th></tr></thead><tbody>'+Object.entries(packages).filter(([,v])=>v).map(([k,v])=>'<tr><td>'+esc(k)+'</td><td>'+esc(v)+'</td></tr>').join("")+'</tbody></table>':"",export:button("export","Export diagnostic report…")
     });
@@ -241,7 +268,31 @@ function environmentDetails(info){
   if(info.status!=="inspected")return info.error||"Environment unavailable";
   return ["Python "+info.python,"PyTorch "+(info.packages.torch||"not installed"),"CUDA "+(info.cuda||(info.packages.torch?"not included in this PyTorch build":"not installed")),...(info.conda_environment?["Conda: "+info.conda_environment]:[])].join("\n");
 }
-function jobLog(job){return job.events.map(e=>e.text||([e.title,e.message].filter(Boolean).join(" — ")||(e.type==="finished"?"Operation "+(e.result?.status||"completed")+(e.result?.error?": "+e.result.error.message:""):e.type==="server_ready"?"Server ready: "+e.url:""))+"\n").join("").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g,"").slice(-180000);}
+// Console text as a terminal shows it: output chunks joined as they came (they carry their own line ends), a carriage return or a
+// cursor move rewriting the line it points at (progress bars), other escape sequences (colours) dropped.
+function terminalText(text){
+  const lines=[""];let row=0,col=0;
+  for(const m of text.matchAll(/\x1b\[([0-9;?]*)[ -\/]*([@-~])|\x1b[@-_]?|\r?\n|\r|[^\x1b\r\n]+/g)){
+    const s=m[0],n=parseInt(m[1])||1;
+    if(s.endsWith("\n")){row++;col=0;if(row===lines.length)lines.push("");}
+    else if(s==="\r")col=0;
+    else if(m[2]==="A"||m[2]==="F"){row=Math.max(0,row-n);if(m[2]==="F")col=0;}
+    else if(m[2]==="B"||m[2]==="E"){row+=n;while(lines.length<=row)lines.push("");if(m[2]==="E")col=0;}
+    else if(m[2]==="G")col=n-1;
+    else if(m[2]==="K")lines[row]=m[1]==="2"?"":m[1]==="1"?" ".repeat(col)+lines[row].slice(col):lines[row].slice(0,col);
+    else if(!m[2]&&s[0]!=="\x1b"){const line=lines[row];lines[row]=line.slice(0,col).padEnd(col)+s+line.slice(col+s.length);col+=s.length;}
+  }
+  return lines.join("\n");
+}
+function jobLog(job){
+  let text="";
+  for(const e of job.events){
+    if(e.type==="log"){text+=e.text;continue;}
+    const line=[e.title,e.message].filter(Boolean).join(" — ")||(e.type==="finished"?"Operation "+(e.result?.status||"completed")+(e.result?.error?": "+e.result.error.message:""):e.type==="server_ready"?"Server ready: "+e.url:"");
+    if(line)text+=(text&&!text.endsWith("\n")?"\n":"")+line+"\n";
+  }
+  return terminalText(text).slice(-180000);
+}
 function consoleMarkup(job,id,placeholder){
   const attributes='data-id="'+(job?.id||"")+'"';
   const actions=[
@@ -270,7 +321,14 @@ function activity(){
     (active?.result?'<details><summary>Result details</summary><pre>'+pretty(active.result)+'</pre></details>':"")+'</section><p class="footer-note">The live view keeps recent events. Durable installation journals remain with each managed installation.</p>';
 }
 function savedLaunchOptions(){return {listen:false,verbose:false,authentication:false,password_mode:"generated",debug_deepy:false,telemetry:false,...state.preferences.launch_options,debug_directory:state.preferences.launch_options?.debug_directory||state.data_directory+"/logs/deepy",telemetry_file:state.preferences.launch_options?.telemetry_file||state.data_directory+"/logs/telemetry.log"};}
-function preferencesDirty(){return !!state.authenticationDraft.password||String(state.preferencesDraft?.port??state.preferences.port)!==String(state.preferences.port)||!!state.launchDraft&&Object.entries(savedLaunchOptions()).some(([key,value])=>state.launchDraft[key]!==value);}
+function savedAppPreferences(){
+  return {port:String(state.preferences.port),app_without_gpu:!!state.preferences.app_without_gpu,app_window_mode:state.preferences.app_window_mode??"windowed"};
+}
+function preferencesDirty(){
+  return !!state.authenticationDraft.password
+    || !!state.preferencesDraft&&Object.entries(savedAppPreferences()).some(([key,value])=>state.preferencesDraft[key]!==value)
+    || !!state.launchDraft&&Object.entries(savedLaunchOptions()).some(([key,value])=>state.launchDraft[key]!==value);
+}
 function updatePreferenceStatus(){
   const dirty=preferencesDirty(),save=document.querySelector('[data-action="save-launch-options"]'),discard=document.querySelector('[data-action="discard-preferences"]'),status=document.getElementById('preferences-status');
   if(save)save.disabled=!dirty||state.savingPreferences;
@@ -279,15 +337,21 @@ function updatePreferenceStatus(){
 }
 function preferences(){
   state.launchDraft??=savedLaunchOptions();
-  state.preferencesDraft??={port:state.preferences.port};
+  state.preferencesDraft??=savedAppPreferences();
   const draft=state.launchDraft;
   const launchOption=(key,label,help)=>'<div class="field"><label class="check" for="launch-'+key+'"><input id="launch-'+key+'" type="checkbox" data-group="launchDraft" data-key="'+key+'" '+(draft[key]?'checked':'')+'>'+label+'</label><p class="hint">'+help+'</p></div>';
-  return heading("PREFERENCES","Make yourself at home.","Changes apply the next time you start WanGP.")+
+  return heading("PREFERENCES","Make yourself at home.","Choose how Manager launches WanGP and opens its app window.")+
     '<fieldset class="preferences-fields" '+disabled(state.savingPreferences)+'><section class="card"><h2>Launching</h2><p class="hint">Open in App and Open in Browser connect to the same running server.</p><div class="spacer"></div><div class="field"><label for="port">Server port</label><input id="port" type="number" min="1024" max="65535" data-group="preferencesDraft" data-key="port" value="'+esc(state.preferencesDraft.port)+'"></div>'+
     launchOption('listen','Accessible on the local network','Connect from another device on your network. Adds --listen.')+'</section>'+
+    '<section class="card"><h2>App window</h2><div class="field"><label for="app-window-mode">Window mode</label><select id="app-window-mode" data-group="preferencesDraft" data-key="app_window_mode">'+
+    option('windowed','Windowed',state.preferencesDraft.app_window_mode)+option('maximized','Maximized',state.preferencesDraft.app_window_mode)+option('fullscreen','Full screen',state.preferencesDraft.app_window_mode)+'</select>'+
+    '<p class="hint">Applies when Open in App creates a window. In full screen, press Alt+F4 to close the window and keep the server running.</p></div>'+
+    '<div class="field"><label class="check" for="app-without-gpu"><input id="app-without-gpu" type="checkbox" data-group="preferencesDraft" data-key="app_without_gpu" '+(state.preferencesDraft.app_without_gpu?'checked':'')+'>Run the App window without the graphics card</label>'+
+    '<p class="hint">Leaves the graphics memory the App window would use to WanGP. Pages and video previews are then drawn by the processor, so scrolling and playback can be less smooth. Open in Browser is not affected: your browser has its own setting.</p>'+
+    (!!state.preferences.app_without_gpu!==!!state.app_without_gpu_active?'<p class="hint" role="status"><strong>Restart Manager to apply this change.</strong></p>':'<p class="hint">Applies when Manager starts.</p>')+'</div></section>'+
     '<section class="card"><h2>Authentication</h2>'+launchOption('authentication','Require a password','Optional password protection for the WanGP web interface.')+
     (draft.authentication?'<div class="field"><label for="password-mode">Password</label><select id="password-mode" data-group="launchDraft" data-key="password_mode">'+option('generated','Generate a password at every launch',draft.password_mode)+option('custom','Use my own password',draft.password_mode)+'</select></div>'+
-    (draft.password_mode==='custom'?'<div class="field"><label for="custom-password">Custom password</label><input id="custom-password" type="password" autocomplete="new-password" data-group="authenticationDraft" data-key="password" value="'+esc(state.authenticationDraft.password)+'" placeholder="'+(state.preferences.password_saved?'Password saved — leave blank to keep it':'Enter your password')+'"><p class="hint">Saved with Windows protection for your user account.</p></div>':'<p class="hint">WanGP generates a fresh password and displays it in the launch console.</p>'):'')+'</section>'+
+    (draft.password_mode==='custom'?'<div class="field"><label for="custom-password">Custom password</label><input id="custom-password" type="password" autocomplete="new-password" data-group="authenticationDraft" data-key="password" value="'+esc(state.authenticationDraft.password)+'" placeholder="'+(state.preferences.password_saved?'Password saved — leave blank to keep it':'Enter your password')+'"><p class="hint">'+(state.platform==='linux'?'Saved in your desktop keyring.':'Saved with Windows protection for your user account.')+'</p></div>':'<p class="hint">WanGP generates a fresh password and displays it in the launch console.</p>'):'')+'</section>'+
     '<section class="card"><h2>Debug</h2>'+launchOption('verbose','Detailed console','Adds --verbose 2.')+
     launchOption('debug_deepy','Deepy debug logs','Adds --debug-deepy and enables verbose level 2.')+
     (draft.debug_deepy?field('launchDraft','debug_directory','Deepy log folder','Choose where Deepy saves its debug logs','folder'):'')+
@@ -352,6 +416,7 @@ function inferProfile(){
 }
 async function loadSources(refresh=false,older=false){
   const flow=currentFlow(),remote=flow.remote,repository=remote.repository,page=older?remote.page+1:1;
+  await state.latestCheck;  // both write the same catalog cache: Windows refuses a file replaced while another process replaces it
   const result=await run("sources",{repository,refresh,page,catalog_id:older?remote.catalog_id:null});
   if(repository!==remote.repository)return;
   if(older){
@@ -430,6 +495,8 @@ document.addEventListener("click",async event=>{
     else if(action==="detect-installation")await detectInstallation();
     else if(action==="manager-update"){state.managerUpdate=await run("manager_update");render();}
     else if(action==="manager-download")await invoke("open_manager_download");
+    // WanGP asks for the star itself; the next launch tells it the project page was opened here.
+    else if(action==="github-star"){state.preferences=await invoke("github_star");render();}
     else if(action==="new-view"){state.registerView=false;render();}
     else if(action==="browse"){
       const value=await invoke("pick_path",{kind:el.dataset.kind});
@@ -493,9 +560,9 @@ document.addEventListener("click",async event=>{
       if(!Number.isInteger(port)||port<1024||port>65535)throw new Error("Choose a port between 1024 and 65535.");
       state.savingPreferences=true;render();
       try{
-        state.preferences=await invoke("set_launch_options",{options:{...state.launchDraft},password:state.authenticationDraft.password||null,port});
-        state.authenticationDraft.password="";state.launchDraft=savedLaunchOptions();state.preferencesDraft={port:state.preferences.port};
-        notify("Preferences saved. They will apply the next time you start WanGP.");
+        state.preferences=await invoke("set_launch_options",{options:{...state.launchDraft},password:state.authenticationDraft.password||null,port,appWithoutGpu:!!state.preferencesDraft.app_without_gpu,appWindowMode:state.preferencesDraft.app_window_mode});
+        state.authenticationDraft.password="";state.launchDraft=savedLaunchOptions();state.preferencesDraft=savedAppPreferences();
+        notify("Preferences saved.");
       }finally{state.savingPreferences=false;render();}
     }
     else if(action==="export"){const path=await invoke("export_diagnostics");if(path)notify("Diagnostic report saved: "+path);}
@@ -529,6 +596,7 @@ await listen("manager:close-requested",()=>document.querySelector("#close-dialog
 try{
   const initial=await invoke("get_state");Object.assign(state,initial);state.jobs=new Map(initial.jobs.map(x=>[x.id,x]));state.form.root=initial.default_installation;render();
   if(!state.runtime_error)run("hardware").then(value=>{state.hardware=value;inferProfile();render();}).catch(error=>notify(error.message,"error"));
+  if(!state.runtime_error)checkUpdates();
   if(!state.runtime_error&&selected())refreshInspection().catch(error=>notify(error.message,"error"));
   if(!state.runtime_error&&!selected())loadSources().catch(error=>notify(error.message,"error"));
 }catch(error){document.querySelector("#app").textContent="Manager could not start: "+(error.message||String(error));}

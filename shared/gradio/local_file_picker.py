@@ -14,7 +14,7 @@ from shared.utils import files_locator as fl
 
 
 VIDEO_FILE_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".mpeg", ".mpg", ".ogv"}
-IMAGE_FILE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".pjpeg"}
+IMAGE_FILE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".pjpeg", ".svg"}
 CHECKPOINT_FILE_EXTENSIONS = {".safetensors", ".safetensor", ".sft", ".ckpt", ".bin", ".binn", ".pt", ".pth", ".gguf", ".onnx"}
 LAST_DIRECTORY_CONFIG_KEY = "local_file_picker_last_dir"
 _server_config: dict | None = None
@@ -632,6 +632,10 @@ class LocalFilePickerTextbox:
 .wangp-local-file-picker-content .file-explorer,
 .wangp-local-file-picker-content [data-testid="file-explorer"] {
     overflow-y: auto !important;
+}
+/* Gradio marks a closed folder's arrow, the only control that opens it, with the class "hidden": a page-wide .hidden rule must not remove it. */
+.wangp-local-file-picker-content .file-wrap .icon.hidden {
+    display: inline-flex !important;
 }
 .wangp-local-file-picker-exit-btn {
     align-self: flex-end !important;

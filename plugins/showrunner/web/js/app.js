@@ -1,7 +1,7 @@
 // Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 // Showrunner page: state, routing, the shell (top bar, view rail, side panel), live events and global shortcuts.
 import { api, listen } from './api.js';
-import { icon, esc, h, toast, debounce, aspectValue, kindOfFile, closeMenu, confirmDialog, formatDuration, count, $, adviceBar, bindAdvice } from './ui.js';
+import { icon, esc, h, toast, debounce, throttle, aspectValue, kindOfFile, closeMenu, confirmDialog, formatDuration, count, $, adviceBar, bindAdvice } from './ui.js';
 import { renderHome } from './home.js';
 import { openDefaultModels } from './models.js';
 import { openSettings } from './settings.js';
@@ -20,13 +20,13 @@ export const state = {
   embedded: params.has('embedded'), catalog: [], directorInfo: { available: false }, kinds: [], aspects: [],
   pid: null, doc: null, view: 'storyboard', side: 'inspector', sideOpen: dockOpen(), deepyTab: false,
   selection: new Set(), focus: null, live: { text: '', tools: [], status: null, progress: null, running: false, task: null },
-  renders: {}, filter: 'all', cardWidth: +(localStorage.getItem('sr.card') || 250), binOpen: localStorage.getItem('sr.bin') !== '0',
+  renders: {}, filter: 'all', shootTier: localStorage.getItem('sr.tier') === 'final' ? 'final' : 'draft', cardWidth: +(localStorage.getItem('sr.card') || 250), binOpen: localStorage.getItem('sr.bin') !== '0',
 };
 const VIEWS = { brief: ['Brief', 'brief', mountBrief], storyboard: ['Board', 'grid', mountStoryboard], timeline: ['Timeline', 'timeline', mountTimeline], cast: ['Cast', 'users', mountCast], deliver: ['Deliver', 'download', mountDeliver] };
 const UNDONE = { add_take: 'a new take', update_shot: 'a shot edit', verdict: 'a verdict', add_shots: 'new shots', replace_plan: 'the plan', remove_shot: 'a deletion',
   move_shots: 'a move', reorder: 'a move', remove_take: 'a removed take', brief: 'a brief edit', add_cast: 'a new cast member', update_cast: 'a cast edit',
   remove_cast: 'a cast removal', edit: 'a sound edit', add_overlay: 'a text', update_overlay: 'a text edit', remove_overlay: 'a text deletion', style: 'a style edit',
-  outline: 'the outline', deliverable: 'an export', bin_add: 'a bin import', bin_remove: 'a bin removal', bin_to_take: 'a take from the bin', stage: 'a stage change' };
+  outline: 'the outline', deliverable: 'an export', bin_add: 'a bin import', bin_remove: 'a bin removal', bin_to_take: 'a take from the bin', bin_to_track: 'a sound from the bin',stage: 'a stage change' };
 const GUIDE_PAGES = { home: 'Quick Start', brief: 'Starting a Production', storyboard: 'Reviewing and Changing the Plan', timeline: 'The Timeline', cast: 'The Cast', deliver: 'Delivering' };
 const STAGES = [['brief', 'Brief'], ['planning', 'Plan'], ['review', 'Review'], ['shooting', 'Shoot'], ['editing', 'Edit'], ['delivered', 'Deliver']];
 // What each stage's button opens: its view, on the Board the shots of that step, and its tooltip
@@ -46,7 +46,7 @@ function applyTheme() {
   document.documentElement.dataset.theme = theme;
 }
 applyTheme();
-window.addEventListener('focus', applyTheme);
+window.addEventListener('focus', () => { applyTheme(); mounted?.refreshSingerVoice?.(); });
 
 export const actions = {
   async ops(ops, { quiet = false } = {}) {
@@ -86,9 +86,9 @@ export const actions = {
     renderSide();
     mounted?.selection?.();
   },
-  async direct(task, message = '', shots = [], { show = false } = {}) {  // show: the user just asked for it and wants to see it taken up, even with a shot open
+  async direct(task, message = '', shots = [], { show = false, newVersion = true } = {}) {  // show: the user just asked for it and wants to see it taken up, even with a shot open
     try {
-      const status = await api.direct(state.pid, task, message, shots);
+      const status = await api.direct(state.pid, task, message, shots, newVersion);
       state.directorBaseline = structuredClone(state.doc);
       state.live = { text: '', tools: [], status: null, progress: null, running: true, task, summary: null };
       if (show || !(state.side === 'inspector' && state.selection.size)) state.side = 'director';  // a shot being looked at stays in view
@@ -97,6 +97,12 @@ export const actions = {
       renderTopbar();
       return status;
     } catch (error) { toast(error.message, 'error', 7000); }
+  },
+  async queue(text) {  // for after the current task
+    try { await api.queue(state.pid, text); } catch (error) { toast(error.message, 'error', 6000); }
+  },
+  async unqueue(index) {
+    try { await api.unqueue(state.pid, index); } catch (error) { toast(error.message, 'error', 6000); }
   },
   async steer(text) {
     try { await api.steer(state.pid, text); } catch (error) { toast(error.message, 'error', 6000); }
@@ -150,6 +156,9 @@ export const actions = {
     document.querySelectorAll('video, audio').forEach(media => media.pause());
   },
   file: (path, download = false) => api.file(state.pid, path, download),
+  sourcePart: shot => api.sourcePart(state.pid, shot.id),  // what a remake's shot delivers, as a video of its own
+  takePart: (shot, take) => api.takePart(state.pid, shot.id, take.id),
+  sourceFrame: (shot, frame) => api.sourceFrame(state.pid, shot.id, frame),  // one frame of a remake's source, to paint elsewhere
   templateRoles(refresh = false) {  // the template picker's roles, once per production unless a pick changed them
     if (refresh || !state.templateRoles || state.templateRoles.pid !== state.pid) {
       state.templateRoles = { pid: state.pid, promise: api.templates(state.pid).then(result => result.roles) };
@@ -170,6 +179,7 @@ export const actions = {
   },
   async redo() { if (!state.pid) return; const result = await api.redo(state.pid); if (result.revision == null) toast('Nothing to redo.'); else setDoc(result.doc); },
   rerender: () => route(),
+  tierChanged() { mounted?.update?.(state.doc); inspector?.update?.(state.doc); },
   // Assemble the edit from the page: warns about shots left out, reports once, and says when the video is ready.
   async assemble() {
     const doc = state.doc;
@@ -224,6 +234,10 @@ const refreshDoc = debounce(async () => {
   try { setDoc(await api.get(state.pid)); } catch (error) { if (error.status === 404) location.hash = '#/'; }
 }, 120);
 
+// The showrunner streams its words and steps many times a second, and a render its progress: the page shows them at most ten times a second.
+const drawLive = throttle(() => { director?.live?.(); inspector?.update?.(); renderTopbar(); });  // the shot panel redraws only when its buttons change
+const drawProgress = throttle(() => { mounted?.progress?.(); renderTopbar(); });  // the pill says how far the user's renders are
+
 function eventsFor(pid) {
   stopEvents?.();
   stopEvents = listen(pid, {
@@ -253,13 +267,24 @@ function eventsFor(pid) {
         reportChanges(event.event);
         conversation?.finished();
       }
-      director?.live?.();
-      renderTopbar();
+      drawLive();
     },
     render: event => {
       if (event.done) delete state.renders[event.shot];
       else state.renders[event.shot] = event.progress ?? 0;
-      mounted?.progress?.();
+      drawProgress();
+    },
+    song_voice: event => {  // the song sung in another voice, changed from the Brief
+      state.songVoice = event.done ? null : { progress: event.progress, status: event.status };
+      if (event.error) toast(`The singer's voice could not be changed: ${event.error}`, 'error', 8000);
+      else if (event.done) toast('The song is sung in its new voice. The former version is in the bin.', 'ok');
+      mounted?.songVoice?.();
+    },
+    upscale: event => {  // a version made larger, from Deliver
+      state.upscaling = event.done ? null : { version: event.version, progress: event.progress, status: event.status };
+      if (event.error) toast(`The version could not be upscaled: ${event.error}`, 'error', 8000);
+      else if (event.done) toast('The upscaled version is ready: it is the newest in Versions.', 'ok');
+      mounted?.upscaling?.();
     },
     assemble: event => {
       if (!state.userAssembling) {  // an assembly the user started reports on its own button
@@ -274,6 +299,7 @@ function eventsFor(pid) {
 // After events were missed (the page was hidden or the connection dropped): the production, its renders and the showrunner's state now.
 async function catchUp() {
   state.renders = {};  // a render still running reports again with its next progress
+  mounted?.refreshSingerVoice?.();  // the SeedVC choice may have changed while Configuration was open
   refreshDoc();
   let changed = true;
   try {
@@ -289,6 +315,7 @@ async function catchUp() {
   mounted?.progress?.();
   if (!changed) return;  // the showrunner's state is unchanged: its panel and the top bar stay as they are (no flash when the tab comes back)
   director?.live?.();
+  inspector?.update?.();
   conversation?.catchUp();
   renderTopbar();
 }
@@ -354,6 +381,8 @@ function draw(element, html) {
   return true;
 }
 
+// The pill's dot calls for a new turn for a few seconds: a later redraw of the bar (another page, a saved edit) must not play it again.
+let calledTurn = '', callingUntil = 0;
 function renderTopbar() {
   const bar = document.getElementById('topbar');
   if (!bar) return;
@@ -363,20 +392,26 @@ function renderTopbar() {
   }
   const doc = state.doc;
   const stageIndex = STAGES.findIndex(([key]) => key === doc.stage);
-  const working = actions.busy(doc) || state.live.running, next = nextStep(doc);
+  const working = actions.busy(doc) || state.live.running, next = nextStep(doc), turn = next ? `${doc.id}|${next.label}|${next.text}` : '', renders = userRenders(doc);
+  if (turn !== calledTurn) { calledTurn = turn; callingUntil = turn ? performance.now() + 4800 : 0; }
   const html = `${brand()}
     <span class="sep"></span>
     <input class="input bare crumb-title" id="title" value="${esc(doc.title)}" aria-label="Production title" spellcheck="false">
     <div class="stages">${STAGES.map(([key, label], index) => `${index ? icon('chevron', 'stage-arrow') : ''}<button class="stage ${index < stageIndex ? 'done' : index === stageIndex ? 'current' : ''} ${key === openStage() ? 'open' : ''}" data-stage="${key}" title="${label}: ${STAGE_VIEWS[key][2]}"><span class="dot">${index < stageIndex ? icon('check') : index + 1}</span><span>${label}</span></button>`).join('')}</div>
     <button class="btn ghost icon" id="undo" title="Undo (Ctrl+Z)">${icon('undo')}</button>
     <button class="btn ghost icon" id="redo" title="Redo (Ctrl+Shift+Z)">${icon('redo')}</button>
-    <button class="director-pill ${working ? 'working' : ''} ${next ? 'turn' : ''}" id="pill" title="${esc(next ? `Your turn: ${next.text}` : 'Showrunner')}"><span class="avatar">${icon('director')}</span>${next ? `<span class="state">Your turn: ${esc(next.label)}</span>` : `<span>Showrunner</span><span class="state">${esc(directorLabel(doc))}</span>`}</button>
+    <button class="director-pill" id="pill"></button>
     ${guideButton()}${themeButton()}`;
   const tab = document.querySelector('#side [data-panel="director"]');
   tab?.classList.toggle('working', !!working);
   tab?.classList.toggle('turn', !!next);
   renderNextStep();
-  if (!draw(bar, html)) return;
+  // the pill changes in place: a render's progress redraws it every few seconds, where the title being typed and the buttons being pressed would be lost
+  const pill = { className: `director-pill ${working || renders ? 'working' : ''} ${next ? 'turn' : ''} ${performance.now() < callingUntil ? 'call' : ''}`, title: next ? `Your turn: ${next.text}` : renders?.title || 'Showrunner',
+                 innerHTML: `<span class="avatar">${icon('director')}</span>${next ? `<span class="state">Your turn: ${esc(next.label)}</span>` : `<span>Showrunner</span><span class="state">${esc(directorLabel(doc))}</span>`}` };
+  const drawn = draw(bar, html), shown = bar.querySelector('#pill'), key = Object.values(pill).join('|');
+  if (shown.dataset.shown !== key) Object.assign(shown, pill).dataset.shown = key;
+  if (!drawn) return;
   wangpButton(bar);
   const title = document.getElementById('title');
   title.addEventListener('change', () => title.value.trim() && actions.ops([{ op: 'brief', fields: { title: title.value.trim() } }]));
@@ -436,7 +471,7 @@ function renderNextStep() {
 // the media bin until the user closes it, on every page (the toast at the end of a task passes unseen, and not at all while the page is out of sight).
 // look: a page to see first; action: what its button does on that page, or at once without one.
 export function nextStep(doc) {
-  if (!doc || actions.busy(doc) || state.live.running) return null;
+  if (!doc || actions.busy(doc) || state.live.running || userRenders(doc)) return null;
   const last = doc.director.last?.status, latest = doc.deliverables.at(-1);
   const takes = doc.shots.filter(shot => shot.included && shot.takes.length).length, todo = toShoot(doc).length;
   const toReview = doc.shots.filter(shot => shot.included && shot.status === 'rendered').length;
@@ -477,9 +512,23 @@ export function activity(live) {
   return shot ? `Shooting ${shot[1]} · ${shot[2]} of ${shot[3]}` : phase;
 }
 
+// Renders the user started without the showrunner (Render now, Render again): their shots show rendering from the click, the one WanGP works on
+// reports its progress, with the neighbours a remake renders together with it.
+function userRenders(doc) {
+  const shots = doc.shots.filter(shot => shot.status === 'rendering');
+  if (!shots.length || actions.busy(doc) || state.live.running) return null;
+  const current = shots.find(shot => state.renders[shot.id] != null), now = current ? [current, ...shots.filter(shot => shot.rendering_with === current.id)] : [];
+  const later = shots.filter(shot => !now.includes(shot)), progress = current ? Math.round(state.renders[current.id]) : 0, ids = list => list.map(shot => shot.id).join(' + ');
+  return now.length ? { label: `Rendering ${ids(now)}${progress ? ` · ${progress}%` : ''}${later.length ? ` · ${later.length} more` : ''}`,
+                        title: `Rendering what you asked for, without the showrunner: ${ids(now)} now${progress ? ` (${progress}%)` : ''}${later.length ? `, then ${later.map(shot => shot.id).join(', ')}` : ''}. Each card shows its progress.` }
+    : { label: `Rendering ${count(shots.length, 'shot')}…`, title: `${count(shots.length, 'shot')} to render, without the showrunner: ${shots.map(shot => shot.id).join(', ')}. Its progress shows once WanGP works on it.` };
+}
+
 function directorLabel(doc) {
   const next = nextStep(doc);
   if (next) return next.label;
+  const renders = userRenders(doc);
+  if (renders) return renders.label;
   if (state.live.running && state.live.queued) return 'Waiting its turn';
   if (state.live.running || doc.director.state === 'running') return activity(state.live).replace(/ s\d+ ·/, '') || { plan: 'Planning…', shoot: 'Shooting…', reshoot: 'Fixing…', assemble: 'Assembling…' }[doc.director.task] || 'Working…';
   if (doc.director.state === 'queued') return 'Queued';
