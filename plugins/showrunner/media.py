@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from shared.utils.video_decode import resolve_media_binary
+from shared.utils.video_decode import frame_passthrough_args, resolve_media_binary
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
@@ -200,7 +200,7 @@ def cut_flash(path: str | Path, cut: int, fps: float) -> tuple[int, int]:
     of the three frames before the cut, how many look like the shot after it (the cut came early), and of the three from it, how many look like the shot
     before (it came late). Each frame is compared with the frames 4 before and 3 after the cut, at 160x90. Upstream holds two; Skate Queen had a cut 3
     frames early."""
-    data = _run([ffmpeg(), "-v", "error", "-i", str(path), "-vf", f"select=between(n\\,{cut - 4}\\,{cut + 3}),scale=160:90", "-fps_mode", "passthrough", "-frames:v", "8",  # by index: a seek can land a frame off
+    data = _run([ffmpeg(), "-v", "error", "-i", str(path), "-vf", f"select=between(n\\,{cut - 4}\\,{cut + 3}),scale=160:90", *frame_passthrough_args(ffmpeg()), "-frames:v", "8",  # by index: a seek can land a frame off
                  "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]).stdout
     frames = np.frombuffer(data, dtype=np.uint8).reshape(-1, 90, 160, 3).astype(np.float32)
     if len(frames) < 8 or cut < 4:
@@ -261,10 +261,18 @@ def fit_picture(path: str | Path, size: str, out_folder: str | Path) -> Path:
 
 def audio_slice(path: str | Path, start_s: float, end_s: float, out_folder: str | Path) -> Path:
     """The [start_s, end_s] excerpt of an audio file as a WAV in out_folder, cut once and reused (a shot's driving audio)."""
-    out = Path(out_folder) / f"{Path(path).stem}-{start_s:.3f}-{end_s:.3f}.wav"
+    out = Path(out_folder) / cache_key(path) / f"{Path(path).stem}-{start_s:.3f}-{end_s:.3f}.wav"
     if not out.is_file():
         out.parent.mkdir(parents=True, exist_ok=True)
-        _run([ffmpeg(), "-y", "-v", "error", "-ss", f"{start_s:.3f}", "-t", f"{end_s - start_s:.3f}", "-i", str(path), "-vn", "-c:a", "pcm_s16le", str(out)])
+        making = out.with_name(f"{uuid.uuid4().hex}.wav")
+        try:
+            _run([ffmpeg(), "-y", "-v", "error", "-ss", f"{start_s:.3f}", "-t", f"{end_s - start_s:.3f}", "-i", str(path), "-vn", "-c:a", "pcm_s16le", str(making)])
+            try:
+                making.rename(out)
+            except FileExistsError:  # another validation or render already published the same slice
+                pass
+        finally:
+            making.unlink(missing_ok=True)
     return out
 
 
@@ -283,6 +291,20 @@ def padded_audio(path: str | Path, duration_s: float, out_folder: str | Path) ->
     if not out.is_file():
         out.parent.mkdir(parents=True, exist_ok=True)
         _run([ffmpeg(), "-y", "-v", "error", "-i", str(path), "-vn", "-af", f"apad=whole_dur={duration_s:.3f}", "-c:a", "pcm_s16le", str(out)])
+    return out
+
+
+def prefixed_audio(clip: str | Path, path: str | Path, frames: int, fps: float, out_folder: str | Path) -> Path:
+    """The sound of a clip's `frames` frames (silence when it has none) followed by an audio file, as a WAV in out_folder: the driving audio of a
+    shot that continues that clip, which WanGP reads from the first frame it shares with it."""
+    duration = frames / fps
+    out = Path(out_folder) / f"{Path(clip).stem}-then-{Path(path).stem}.wav"
+    if not out.is_file():
+        out.parent.mkdir(parents=True, exist_ok=True)
+        head = ["-i", str(clip)] if probe(clip)["has_audio"] else ["-f", "lavfi", "-t", f"{duration:.6f}", "-i", "anullsrc=r=48000:cl=stereo"]
+        same = "aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo"
+        _run([ffmpeg(), "-y", "-v", "error", *head, "-i", str(path), "-filter_complex",
+              f"[0:a]atrim=end={duration:.6f},apad=whole_dur={duration:.6f},{same}[head];[1:a]{same}[rest];[head][rest]concat=n=2:v=0:a=1[out]", "-map", "[out]", "-c:a", "pcm_s16le", str(out)])
     return out
 
 

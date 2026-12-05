@@ -10,6 +10,7 @@ import numpy as np
 
 from shared.deepy.video_tools import _get_ffmpeg_path
 from shared.utils.utils import get_video_info
+from shared.utils.video_decode import frame_passthrough_args
 
 EDIT_FPS = 24
 WIDTH = 832  # the detector's thresholds were measured on frames of this size, read one pixel in four
@@ -30,7 +31,8 @@ def read_thumbnails(path: str, *, start: int = 0, count: int | None = None, fps:
     filters = [*([f"fps={fps:g}"] if fps else []), f"scale={frame_width}:{frame_height}"]
     if start or count is not None:
         filters.insert(len(filters) - 1, f"select=between(n\\,{start}\\,{start + (count or 10**9) - 1})")
-    command = [_get_ffmpeg_path(), "-v", "error", "-i", str(path), "-vf", ",".join(filters), "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    ffmpeg_path = _get_ffmpeg_path()
+    command = [ffmpeg_path, "-v", "error", "-i", str(path), "-vf", ",".join(filters), *frame_passthrough_args(ffmpeg_path), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     size = frame_width * frame_height * 3
     thumbnails = []

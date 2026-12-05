@@ -166,7 +166,7 @@ A start image or reference image can set the canvas shape. With a start image, o
 | `NAG_tau` | number | NAG tau value. |
 | `NAG_alpha` | number | NAG alpha value. |
 | `self_refiner_setting` | integer | Self-refiner mode. `0` disables; other values select the normalization strategy. |
-| `self_refiner_plan` | list or string | Self-refiner step/iteration rules. WanGP normalizes this through `normalize_self_refiner_plan`. |
+| `self_refiner_plan` | list or string | Self-refiner rules as comma-separated `start-end:iterations` entries on steps counted from 0, for example `2-8:3`. Empty means automatic: each generation picks its steps from its noise schedule (3 iterations on steps starting at noise 0.97-0.995, 2 at 0.92-0.97) and its saved settings record the plan used; models with two denoising stages take a second plan after `;`. An optional `@strength` (above 0, at most 1, default 1) sets how much new noise each refinement pass draws: `1` replaces the noise, lower values keep part of it, for gentler refinement (`2-5:3,6-12:2@0.5`). In list form, each rule is `{"start", "end", "steps"}` with an optional `"strength"`. |
 | `self_refiner_f_uncertainty` | number | Self-refiner uncertainty threshold. |
 | `self_refiner_certain_percentage` | number | Self-refiner certainty skip percentage. |
 | `motion_amplitude` | number | Motion acceleration/intensity multiplier for models exposing motion amplitude. |

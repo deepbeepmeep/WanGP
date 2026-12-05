@@ -8,7 +8,7 @@ import threading
 
 import torch
 
-from mmgp import mapped, pinned
+from mmgp import mapped, pinned, runtime
 from mmgp.expert_compute import DOORBELL, launch_host_job
 from shared.kernels import cpu_linear
 
@@ -16,6 +16,7 @@ if DOORBELL:
     from shared.kernels import host_doorbell
 
 ROW_CACHE_BYTES = 512 << 20
+ROW_WAYS = 8  # rows.inc ROW_WAYS: the sets of its cache of rows
 QUEUED_ROWS = 16  # decoding and verification passes: a host function in the stream (and in the graphs); larger passes run eagerly
 
 
@@ -29,12 +30,12 @@ class NgramTable:
     """path: the file; offset, rows, row_bytes: the IQ4_NL table in it; values: floats per row. multipliers, head_offsets, vocab_sizes: the hash."""
     def __init__(self, path, offset, rows, row_bytes, values, ngram_size, heads_per_ngram, multipliers, head_offsets, vocab_sizes, cache_bytes=ROW_CACHE_BYTES):
         self.library = cpu_linear.library()
-        # locked: under memory pressure a hit stays a hit, instead of a read of the page file. Refused by the reserved RAM: ordinary RAM
-        self.cache = pinned.empty(cache_bytes, "n-gram rows") if cache_bytes else None
-        encoded = os.fsencode(os.fspath(path)) if os.name != "nt" else os.fspath(path).encode("utf-8")
-        self.table = self.library.row_table_open(encoded, offset, row_bytes, rows, cache_bytes, None if self.cache is None else self.cache.data_ptr())
-        if not self.table:
-            raise FileNotFoundError(f"The n-gram table could not be opened: {path}")
+        self.path, self.offset, self.rows, self.row_bytes = path, offset, rows, row_bytes
+        # its cache of rows: base_bytes, grown up to the whole table (wanted_bytes) into the reserved RAM left on a GPU sharing the system's
+        # memory and shrunk back first when reserved RAM runs short (mmgp runtime.reserved_cache, declared with its module: declare())
+        self.base_bytes, self.wanted_bytes, self.reserved_bytes = cache_bytes, rows * (row_bytes + 4) + rows // ROW_WAYS + (1 << 20), 0
+        self.table = self.cache = None
+        self._open(cache_bytes)
         self.values, self.ngram_size, self.heads_per_ngram = values, ngram_size, heads_per_ngram
         self.heads = (ngram_size - 1) * heads_per_ngram
         self.width = self.heads * values
@@ -46,6 +47,41 @@ class NgramTable:
         self._doorbell_jobs = {}  # tokens -> (job, its number, CUDA views of its mapped context and result, the host view of their RAM)
         self._prefetch_job = self._prefetch_context = None
 
+    def _open(self, cache_bytes):
+        # the native table with an empty cache of rows of cache_bytes, locked: under memory pressure a hit stays a hit, instead of a read of
+        # the page file. Refused by the reserved RAM: ordinary RAM at the base size, nothing beyond it (False)
+        self.cache = pinned.empty(cache_bytes, "n-gram rows") if cache_bytes else None
+        if self.cache is None and cache_bytes > self.base_bytes:
+            return False
+        encoded = os.fsencode(os.fspath(self.path)) if os.name != "nt" else os.fspath(self.path).encode("utf-8")
+        self.table = self.library.row_table_open(encoded, self.offset, self.row_bytes, self.rows, cache_bytes, None if self.cache is None else self.cache.data_ptr())
+        if not self.table:
+            raise FileNotFoundError(f"The n-gram table could not be opened: {self.path}")
+        self.reserved_bytes = 0 if self.cache is None else cache_bytes
+        return True
+
+    def declare(self, module):
+        """Its cache of rows grows into the reserved RAM left on a GPU sharing the system's memory, as part of module's model (MMGP)."""
+        runtime.reserved_cache(module, self)
+
+    def resize(self, cache_bytes):
+        """Its cache of rows at cache_bytes, empty (mmgp runtime.reserved_cache): at a quiet point, no pass reading the table meanwhile. The
+        jobs (graph replays, doorbell, prefetch) are repointed to the new table: they keep their addresses. False if the RAM was refused (the
+        base size then)."""
+        if self._ahead is not None:
+            self._ahead.join()
+            self._ahead = None
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()  # the host jobs queued read the table
+        self.library.row_table_close(self.table)  # its prefetch thread stops first
+        self.table = self.cache = None  # unlocked now: nothing reads it any more
+        self.reserved_bytes = 0
+        grown = self._open(cache_bytes) or self._open(self.base_bytes)
+        for job in [self._prefetch_job, *(entry[0] for entry in self._jobs.values()), *(entry[0] for entry in self._doorbell_jobs.values())]:
+            if job is not None:
+                job.table = self.table
+        return grown
+
     def close(self):
         if self.table:
             if self._ahead is not None:
@@ -56,6 +92,7 @@ class NgramTable:
             if self.cache is not None:
                 pinned.retire(self.cache)  # unlocked at the next quiet point
                 self.cache = None
+            self.reserved_bytes = 0
 
     def __del__(self):
         self.close()

@@ -55,16 +55,18 @@ class TextEncoder(nn.Module):
         width = config.num_attention_heads * config.head_dim
         self.split_linear_modules_map = {'q_gate_proj': {'mapped_modules': ['q_proj', 'gate_proj'], 'split_sizes': [width, width]}}
 
-    def forward(self, input_ids):
+    def forward(self, input_ids, skip_layers=0):
+        """The final normed hidden state, or with skip_layers the raw output of the layer that many before the last
+        (transformers' hidden_states[-(skip_layers + 1)]): the remaining layers do not run."""
         hidden = self.embed_tokens(input_ids)
         positions = torch.arange(input_ids.shape[1], device=input_ids.device).unsqueeze(0)
         embeddings = self.rotary_emb(hidden, positions)
         mask = torch.ones((1, input_ids.shape[1], 1, input_ids.shape[1]), device=hidden.device, dtype=torch.bool).transpose(1, 2).tril().transpose(1, 2)
-        for layer in self.layers:
+        for layer in self.layers[:len(self.layers) - skip_layers]:
             hidden = layer(hidden, position_embeddings=embeddings, attention_mask=mask if layer.layer_type == 'full_attention' else None)
             if self._interrupt:
                 raise GenerationAborted
-        return self.norm(hidden)
+        return hidden if skip_layers else self.norm(hidden)
 
 
 def encode_prompt(encoder, tokenizer, prompt):

@@ -51,7 +51,7 @@ def library():
             lib.cpu_linear_supported.restype = ctypes.c_int
             lib.cpu_linear.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.POINTER(Weight), ctypes.c_int]
             lib.cpu_linear.restype = ctypes.c_int
-            lib.gguf_moe_forward.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 3 + [ctypes.c_void_p] * 5 + [ctypes.c_int64] * 5 + [ctypes.c_int] * 2
+            lib.gguf_moe_forward.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 3 + [ctypes.c_void_p] * 5 + [ctypes.c_int64] * 5 + [ctypes.c_int] * 2 + [ctypes.c_float] * 2
             lib.gguf_moe_forward.restype = ctypes.c_int64
             lib.gguf_moe_host_job.argtypes = [ctypes.c_void_p]
             lib.gguf_moe_host_job.restype = None
@@ -242,7 +242,7 @@ class MoeJob(ctypes.Structure):
     """One routed call in GGUF storage, run by a CUDA host function (experts_gguf.inc MoeJob): the addresses stay fixed while graphs replay it."""
     _fields_ = [(name, ctypes.c_void_p) for name in ("gate", "up", "down", "payload", "resident", "usage", "out")] + \
                [(name, ctypes.c_int32) for name in ("gate_type", "up_type", "down_type", "tokens", "h", "i", "experts", "topk", "threads", "tail_rank", "status")] + \
-               [("share", ctypes.POINTER(MoeShare)), ("share_rows", ctypes.c_void_p)]
+               [("share", ctypes.POINTER(MoeShare)), ("share_rows", ctypes.c_void_p), ("gate_cap", ctypes.c_float), ("up_cap", ctypes.c_float)]
 
 
 def moe_host_function():
@@ -254,10 +254,10 @@ def moe_server_function():
     return ctypes.cast(library().gguf_moe_server_job, ctypes.c_void_p).value
 
 
-def moe_forward(gate, up, down, types, x, ids, probabilities, resident, out, tokens, h, i, experts, topk, threads):
+def moe_forward(gate, up, down, types, x, ids, probabilities, resident, out, tokens, h, i, experts, topk, threads, caps=(0.0, 0.0)):
     """Addresses of contiguous CPU buffers: the bank's rows, float32 x/probabilities/out, int32 ids and a uint8 resident flag per expert (or 0).
     Returns how many pairs were computed (out is left unwritten when there are none)."""
-    count = library().gguf_moe_forward(gate, up, down, *types, x, probabilities, ids, resident, out, tokens, h, i, experts, topk, max(1, threads), 0)
+    count = library().gguf_moe_forward(gate, up, down, *types, x, probabilities, ids, resident, out, tokens, h, i, experts, topk, max(1, threads), 0, *caps)
     if count < 0:
         raise RuntimeError(f"CPU GGUF expert kernel failed ({count}), types {types}")
     return count

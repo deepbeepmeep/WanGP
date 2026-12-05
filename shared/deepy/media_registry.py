@@ -15,7 +15,7 @@ from shared.utils.gallery_sources import APP_EXTENSIONS, GALLERY_SOURCES, WORLD_
 from shared.utils.media_settings import peek_settings
 
 
-_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".pjpeg"}
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".pjpeg", ".svg"}
 _VIDEO_EXTENSIONS = {".mkv", ".mov", ".mp4", ".m4v", ".webm", ".avi"}
 _AUDIO_EXTENSIONS = {".wav", ".mp3", ".aac", ".m4a", ".flac", ".ogg", ".opus", ".wma"}
 _MEDIA_TYPES = {"image", "video", "audio", "3d", "world", "app", "any", "all"}
@@ -63,7 +63,7 @@ _REFERENCE_STOPWORDS = {
 }
 _SEARCH_LIMIT = 5
 _GALLERY_MEDIA_ID_RE = re.compile(r"(?:visual|audio|3d|world):[a-f0-9]{12}", re.IGNORECASE)
-_VIRTUAL_MEDIA_PATH_RE = re.compile(r"@[A-Za-z0-9_-]+/[^\r\n<>]*?\.(?:png|jpe?g|webp|bmp|gif|tiff?|jfif|pjpeg|mkv|mov|mp4|m4v|webm|avi|wav|mp3|aac|m4a|flac|ogg|opus|wma|glb|ply|wgpworld)(?=$|[\s\]\[(){}\"'`,.;:!?])", re.IGNORECASE)
+_VIRTUAL_MEDIA_PATH_RE = re.compile(r"@[A-Za-z0-9_-]+/[^\r\n<>]*?\.(?:png|jpe?g|webp|bmp|gif|tiff?|jfif|pjpeg|svg|mkv|mov|mp4|m4v|webm|avi|wav|mp3|aac|m4a|flac|ogg|opus|wma|glb|ply|wgpworld)(?=$|[\s\]\[(){}\"'`,.;:!?])", re.IGNORECASE)
 
 
 def normalize_media_type(media_type: str | None, reference: str | None = None) -> str:

@@ -143,6 +143,8 @@ class SystemUpsamplerProcessHandler:
 
 
 RIFE_HANDLER = SystemUpsamplerProcessHandler("rife", "rife", True, "RIFE temporal upsampling")
+KANDINSKY_IMAGESR_HANDLER = SystemUpsamplerProcessHandler("kandinsky_imagesr", "kandinsky_imagesr", False, "Kandinsky ImageSR 2.0 upscaling")
+UNLIMITED_SVG_HANDLER = SystemUpsamplerProcessHandler("unlimited_svg", "unlimited_svg", False, "Unlimited-SVG vectorization")
 DLSSG_HANDLER = SystemUpsamplerProcessHandler("dlssg", "dlssg", True, "DLSS 5 Frame Generation")
 # DLSS 5 builds each frame from the ones before it: a chunk starts cold, and fades in over 16 shared frames while it settles (with a single
 # shared frame the picture changed in one frame at every chunk start)

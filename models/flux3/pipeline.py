@@ -75,14 +75,16 @@ class Flux3Pipeline:
         set_phase_status('Preparing Timesteps')
         h, w = height // 16, width // 16
         ids = image_ids(h, w, device)
-        frequencies = {'image': [rope_embed(ids)] * len(texts), 'text': [], 'single': []}
-        if reference is not None:
-            frequencies['image_cond'] = [rope_embed(ref_ids)] * len(texts)
-        for text in texts:
-            txt_ids = torch.zeros((text.shape[0], 4), device=device, dtype=torch.float32)
-            txt_ids[:, 3] = torch.arange(text.shape[0], device=device)
-            frequencies['text'].append(rope_embed(txt_ids))
-            frequencies['single'].append(rope_embed(torch.cat([ids] + ([ref_ids] if ref_ids is not None else []) + [txt_ids])))
+        def rope_tables():
+            frequencies = {'image': [rope_embed(ids)] * len(texts), 'text': [], 'single': []}
+            if reference is not None:
+                frequencies['image_cond'] = [rope_embed(ref_ids)] * len(texts)
+            for text in texts:
+                txt_ids = torch.zeros((text.shape[0], 4), device=device, dtype=torch.float32)
+                txt_ids[:, 3] = torch.arange(text.shape[0], device=device)
+                frequencies['text'].append(rope_embed(txt_ids))
+                frequencies['single'].append(rope_embed(torch.cat([ids] + ([ref_ids] if ref_ids is not None else []) + [txt_ids])))
+            return frequencies
         # The released schedule and random generator run on CPU, independent of
         # PyTorch's default device; Euler state remains FP32 between steps.
         schedule = torch.linspace(1, 0, sampling_steps + 1, device='cpu')
@@ -92,6 +94,8 @@ class Flux3Pipeline:
         for image_no in range(batch_size):
             generator = torch.Generator(device='cpu').manual_seed(seed + image_no)
             latents = torch.randn((h * w, 128), device='cpu', generator=generator).bfloat16().float().to(device)
+            # per image, dropped before the VAE decodes: they take the input buffers of the transformer's CUDA graphs, kept only when no one holds them
+            frequencies = rope_tables()
             if callback is not None:
                 callback(-1, None, True)
             with torch.autocast('cuda', dtype=torch.bfloat16):
@@ -106,6 +110,7 @@ class Flux3Pipeline:
                         preview = preview * self.preview_std.to(preview) + self.preview_mean.to(preview)
                         preview = preview.reshape(1, 32, 2, 2, h, w).permute(0, 1, 4, 2, 5, 3).reshape(1, 32, h * 2, w * 2).transpose(0, 1)
                         callback(step, preview, False)
+            del frequencies
             z = latents.reshape(h, w, 128).permute(2, 0, 1).unsqueeze(0)
             set_phase_status('VAE Decoding')
             with torch.autocast('cuda', dtype=torch.bfloat16):

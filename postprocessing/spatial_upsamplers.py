@@ -18,8 +18,10 @@ Every spatial upsampler (built-in or extension) class is listed in
     "vae_methods": [],                       # VAE methods (label, method key); model-pipeline integration
     "multipliers": {"flashvsr": (2.0, 4.0)}, # optional; omit when a refiner has no scale
     "default_spatial_upsampling": "flashvsr*2",
-    "postprocessing_category": "upsampler",   # "upsampler" or "refiner"
+    "postprocessing_category": "upsampler",   # "upsampler", "refiner" or "vectorizer"
     "source_audio_conditioning": False,        # request a decoded source-audio input without changing final remux audio
+    "side_files": False,                       # upscale() receives side_files, a dict it fills with companions of its output (suffix -> bytes)
+    "preview_interval": None,                  # seconds between live previews: upscale() receives preview_callback (postprocessing.preview)
     "description": "Restore detail while spatially upscaling media.", # processor-owned help/discovery description
     "method_descriptions": {"flashvsr": "..."}, # optional descriptions per method
     "method_parameters": {"flashvsr": [{      # optional runtime/UI/assistant descriptors
@@ -110,7 +112,9 @@ UPSAMPLER_TYPE_POSTPROCESSING = "postprocessing"
 UPSAMPLER_TYPE_VAE = "vae"
 POSTPROCESSING_CATEGORY_UPSAMPLER = "upsampler"
 POSTPROCESSING_CATEGORY_REFINER = "refiner"
-POSTPROCESSING_CATEGORIES = (POSTPROCESSING_CATEGORY_UPSAMPLER, POSTPROCESSING_CATEGORY_REFINER)
+POSTPROCESSING_CATEGORY_VECTORIZER = "vectorizer"  # redraws images as vector drawings (the raster of the drawing, the drawing as a side file)
+POSTPROCESSING_CATEGORIES = (POSTPROCESSING_CATEGORY_UPSAMPLER, POSTPROCESSING_CATEGORY_REFINER, POSTPROCESSING_CATEGORY_VECTORIZER)
+CATEGORY_LABELS = {POSTPROCESSING_CATEGORY_UPSAMPLER: "Spatial Upsampler", POSTPROCESSING_CATEGORY_REFINER: "Visual Refiner", POSTPROCESSING_CATEGORY_VECTORIZER: "Vectorizer"}
 PARAMETER_UI_POSTPROCESSING = "postprocessing"
 PARAMETER_UI_LATE_POSTPROCESSING = "late_postprocessing"
 PARAMETER_UI_MEDIA_FLOW = "media_flow"
@@ -130,6 +134,8 @@ spatial_upsampler_handlers = [
     "postprocessing.dlss5.spatial_upsampler.DLSS5SpatialUpsampler",
     "postprocessing.flashvsr.wgp_bridge.FlashVSRBridge",
     "postprocessing.relayvsr.wgp_bridge.RelayVSRBridge",
+    "postprocessing.kandinsky_sr.wgp_bridge.ImageSR",
+    "postprocessing.unlimited_svg.wgp_bridge.UnlimitedSVGBridge",
     "postprocessing.seedvr2.wgp_bridge.SeedVR2Bridge",
     "postprocessing.pid.wgp_bridge.PiDBridge",
     "postprocessing.h3_face_refiner.wgp_bridge.H3FaceRefinerBridge",
@@ -818,7 +824,7 @@ def spatial_help_markdown(method_choices, *, media_profile: str, field_help=None
     for handler, choices in handler_choices.items():
         handler_def = _handler_def(handler)
         name = str(handler_def.get("name", choices[0][0]))
-        category = slot_label(media_profile) if media_profile == UPSAMPLER_PROFILE_3D else "Visual Refiner" if str(handler_def.get("postprocessing_category", POSTPROCESSING_CATEGORY_UPSAMPLER)).lower() == POSTPROCESSING_CATEGORY_REFINER else "Spatial Upsampler"
+        category = slot_label(media_profile) if media_profile == UPSAMPLER_PROFILE_3D else CATEGORY_LABELS.get(str(handler_def.get("postprocessing_category", POSTPROCESSING_CATEGORY_UPSAMPLER)).lower(), "Spatial Upsampler")
         description = str(handler_def.get("description", "") or "").strip()
         media_descriptions = handler_def.get("media_descriptions", {})
         media_description = str(media_descriptions.get(media_profile, "") or "").strip() if isinstance(media_descriptions, dict) else ""

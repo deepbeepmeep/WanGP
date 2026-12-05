@@ -16,6 +16,25 @@ PROJECT = "qwen_image_21"
 REPO = "DeepBeepMeep/Qwen_image_2"
 ENCODER_REPO = "DeepBeepMeep/Ideogram4"
 VISION_FILE = ENCODER + "_vision_bf16.safetensors"
+DWD_INFOS = ("**Qwen Image 2.1 Turbo DWD (7B)** is Qwen Image 2.1 Turbo with Pruna AI's *Decoding Without a Decoder*: the last of its 8 steps "
+             "ends with a retrained copy of the transformer's last 4 blocks and a small head that writes the pixels directly, so the picture needs no VAE decoding. "
+             "It is faster and lighter than Turbo, most at high resolutions (the VAE is not even loaded for text-to-image), with pictures nearly identical to Turbo's; "
+             "fine textures can be a little softer.\n\n"
+             "### Settings\n\n- **8 steps, guidance 1** and the Qwen Image 2.1 Turbo schedule: the head was trained for this last step, so they are fixed.\n"
+             "- Trained around 1 MP; 2K sizes (2048x2048, 2528x1696, 2752x1536 and their portrait versions) also work.\n\n"
+             "### Images\n\nReference images work as with Turbo: refer to them as `<image1>`, `<image2>`... in the order you add them. "
+             "Masks, outpainting and RGBA output are not available: the head paints the whole picture in RGB.\n\n"
+             "### Limits\n\nKV Cache speeds up the first 7 steps only: the last step runs on the whole sequence. LoRAs made for Qwen Image 2.1 load, "
+             "but the head was trained on plain Turbo. The weights are under the Qwen Research License.")
+DWD_PROMPT_INFOS = ("Describe the finished image: subject, composition, lighting and style; put exact visible text in quotes and keep it short.\n\n"
+                    "**Generation:** A red ceramic teapot on a wooden table, soft window light, detailed product photograph.\n\n"
+                    "**Editing:** Add gently falling snow to the whole scene. Keep the people and their poses unchanged.\n\n"
+                    "**Several references:** Put the person from `<image1>` in the jacket from `<image2>`. Keep the face and pose.")
+DWD_DEEPY_INFOS = ("Qwen Image 2.1 Turbo with Pruna's DWD (Decoding Without a Decoder): steps 1-7 are Turbo's, the 8th ends with a retrained copy of the "
+                   "last 4 blocks and a pixel head, so no VAE decode (faster, less VRAM, most at 2K). Fixed: 8 steps, guidance 1, sample_solver='qwen21_turbo'. "
+                   "Text-to-image and reference editing (up to 10 ordered refs, <image1>...); no masks, outpainting or RGBA. Trained near 1 MP, 2K sizes work. "
+                   "Pictures nearly identical to Turbo's, fine textures slightly softer. custom_settings.qwen21_kv_cache speeds up steps 1-7 only. "
+                   "Weights: Qwen Research License.")
 PROCESSOR_FILES = ["config_legacy.json", "tokenizer_legacy.json", "tokenizer_config_legacy.json", "preprocessor_config.json", "chat_template.jinja", "merges.txt", "vocab.json", "added_tokens.json", "special_tokens_map.json", "video_preprocessor_config.json"]
 
 
@@ -145,6 +164,21 @@ class family_handler:
                 infos="**Qwen Image 2.1 Turbo (7B)** generates images from text and edits images using ordered references. This is Qwen's full distilled checkpoint; no acceleration LoRA is needed. Start with **8 steps**, **guidance 1** and the **Qwen Image 2.1 Turbo** scheduler. Its eight released sigma values are fixed, without dynamic or terminal shifting. FlowMatch Euler remains available for experiments, but vanilla sigmas and other step counts have not been quality-validated for this checkpoint. Negative prompts have no effect at guidance 1. Do not apply the base model's Viggle or Pruna acceleration profiles.\n\nDescribe the desired result, quote exact visible text, and refer to ordered inputs as `<image1>`, `<image2>`, etc. The shared pipeline accepts up to 10 reference images, control-image masks and outpainting. Those inherited editing controls still need Turbo-specific validation. Upstream examples use roughly 2K output; 1024 pixels is a practical smaller starting point. KV Cache defaults to Disabled to reduce memory; choose INT8 to reuse text and reference conditioning across steps; the cache stays in VRAM as far as it fits and the rest streams from system RAM. VAE tiling and the shared BF16 VAE remain available.\n\nRGBA defaults to Disabled. To preserve generated transparency, enable RGBA and request an RGBA image with an alpha channel and transparent background; output is saved as PNG. Proofread rendered text. Prompt enhancement remains optional and disabled by default. Qwen Image 2.1 7B adapters share the tensor layout; older Qwen 20B LoRAs are incompatible.",
                 deepy_infos="Qwen's full distilled Qwen Image 2.1 Turbo 7B checkpoint, for text-to-image and reference editing. Default: 8 steps, guidance 1, sample_solver=qwen21_turbo. The named Turbo scheduler uses the released fixed sigmas, with no dynamic/terminal shifting; it requires 8 steps. No acceleration LoRA is needed. Do not use the base model's Viggle/Pruna profiles. Vanilla FlowMatch Euler remains experimental for this checkpoint. Negative prompts are inactive at CFG 1. The shared pipeline accepts up to 10 ordered references, masks and outpainting; inherited controls need Turbo-specific quality validation. Upstream examples use roughly 2K; defaults start at 1024. KV Cache (qwen21_kv_cache INT8; layers that do not fit in VRAM stream from RAM, INT8_RAM always streams) and RGBA default off. Enable RGBA and explicitly request transparency to retain alpha in PNG. Prompt enhancement defaults off; proofread rendered text.",
             )
+        if model_def.get("qwen21_dwd"):  # P-Q-Image-2.1-DWD: Turbo whose last step ends with a trained tail and a pixel head, no VAE decode
+            for key in ("inpaint_support", "inpaint_video_prompt_type", "inpaint_with_image_ref", "image_ref_inpaint", "mask_strength_always_enabled", "inpaint_color", "guide_inpaint_color",
+                        "video_guide_outpainting", "outpainting_quantize_margins", "guide_preprocessing", "mask_preprocessing", "model_modes"):
+                del definition[key]
+            definition.update(
+                custom_settings=definition["custom_settings"][:1],
+                specialities=[],
+                sample_solvers=[("Qwen Image 2.1 Turbo", "qwen21_turbo")],
+                lock_inference_steps=True,
+                guidance_max_phases=0,  # no CFG: guidance and negative prompt hidden, guidance forced to 1 by validate_generative_settings
+                no_negative_prompt=True,
+                infos=DWD_INFOS,
+                prompt_infos=DWD_PROMPT_INFOS,
+                deepy_infos=DWD_DEEPY_INFOS,
+            )
         elif model_def.get("qwen21_variant") == "viggle_image_swap":  # the base model with the Viggle Image Swap LoRA built in
             for key in ("inpaint_support", "inpaint_video_prompt_type", "inpaint_with_image_ref", "image_ref_inpaint", "mask_strength_always_enabled", "inpaint_color", "guide_inpaint_color",
                         "video_guide_outpainting", "outpainting_quantize_margins", "guide_preprocessing", "mask_preprocessing", "model_modes"):
@@ -208,7 +242,9 @@ class family_handler:
         from .vae import AutoencoderKLQwenImage21
 
         config = os.path.join(os.path.dirname(__file__), "configs", "qwen_image_21_7B.json")
-        transformer = offload.fast_load_transformers_model(model_filename[0], writable_tensors=False, modelClass=QwenImage21Transformer2DModel, defaultConfigPath=config, do_quantize=quantizeTransformer and not save_quantized)
+        # a DWD model's module (its tail and pixel head) loads into the transformer beside the stock checkpoint
+        transformer = offload.fast_load_transformers_model(model_filename, writable_tensors=False, modelClass=QwenImage21Transformer2DModel, defaultConfigPath=config, do_quantize=quantizeTransformer and not save_quantized,
+                                                           configKwargs={"dwd_blocks": model_def.get("qwen21_dwd", 0)})
         if save_quantized:
             from wgp import save_quantized_model
             save_quantized_model(transformer, model_type, model_filename[0], torch.bfloat16, config)

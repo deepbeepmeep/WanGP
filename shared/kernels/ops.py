@@ -7,9 +7,12 @@ contracts are explicit: split-half RMS/RoPE rounds after normalization, matrix
 RoPE keeps FP32 until its final cast, and complex RoPE rounds before rotation.
 Whole-head normalization and compact rotary layouts remain model supplied.
 """
+import collections
+import weakref
+
 import torch
 import torch.nn.functional as F
-from mmgp import offload
+from mmgp import cuda_graphs, offload, quant_router
 from . import int8_backend, kernel_policy, native_ops
 from .dispatch import choose, cuda_inference, device_supported, packed_fma, take
 
@@ -69,6 +72,10 @@ def _lora_output(out, y, factor, scale, rank_first):
 
 
 offload.register_lora_output(_lora_output)
+if _triton is not None:  # the row stores of CUDA graph loops over row ranges (offload's RowSource preparation)
+    from . import row_loop_triton as _row_loop_triton
+    offload.register_row_store_at(_row_loop_triton.store_rows_at)
+    offload.register_row_copy_at(_row_loop_triton.copy_rows_at)
 
 
 def project_many(modules, x_list):
@@ -121,6 +128,123 @@ def norm_modulate(x_list, norm, shift, scale, segments, *, dtype=None):
     for start, stop, row in segments:
         x[start:stop].mul_(1.0 + scale[row]).add_(shift[row])
     return x
+
+
+def _fused_norm(norm, dtype):
+    """(weight, eps, layer) of a norm shared.kernels.norm_quant_triton computes (RMSNorm; LayerNorm without bias, weightless or with
+    LayerNorm's own forward), None for another."""
+    if isinstance(norm, torch.nn.RMSNorm):
+        return norm.weight, norm.eps if norm.eps is not None else torch.finfo(dtype).eps, False
+    if isinstance(norm, torch.nn.LayerNorm) and norm.bias is None and (norm.weight is None or type(norm).forward is torch.nn.LayerNorm.forward):
+        return norm.weight, norm.eps, True
+    return None
+
+
+def norm_modulate_rows(x, norm, shift, scale, segments, shape=None, dtype=None):
+    """norm_modulate of rows x (rows, dim), borrowed (cast to dtype when given; shift / scale None: norm(x) alone), as an mmgp
+    offload.RowSource of `shape` (x's by default) made by ranges of rows, for inputs only their projections read (an attention that makes
+    them again by head group, an FFN chunk by chunk: attention_kit.extreme_low_vram()): never whole beside x, rows as from the whole
+    (row-wise operations). Its INT8 / FP8 forms come in one pass from the residual where the norm is one shared.kernels.norm_quant_triton
+    computes (RowSource.fill_prepared: the norm and modulation in FP32, rounded once)."""
+    def fill(start, stop):
+        if scale is None:
+            rows = norm(x[start:stop])
+        else:
+            spans = [(max(first, start) - start, min(last, stop) - start, row) for first, last, row in segments if first < stop and last > start]
+            rows = norm_modulate([x[start:stop]], norm, shift, scale, spans)
+        return rows if dtype is None else rows.to(dtype)
+    source = offload.RowSource(x.shape if shape is None else shape, x.dtype if dtype is None else dtype, x.device, fill)
+    fused = _fused_norm(norm, x.dtype) if dtype in (None, x.dtype) else None
+    if fused is not None:
+        source.fill_prepared, source.fill_prepared_at = row_fills(x, fused[0], fused[1], scale, shift, segments, fused[2])
+    return source
+
+
+def row_fills(x, weight, eps, scale, shift, segments, layer=False):
+    """shared.kernels.norm_quant_triton.row_fills (a RowSource's fill_prepared and fill_prepared_at) where Triton is installed, else (None, None)."""
+    if _triton is None:
+        return None, None
+    from . import norm_quant_triton
+    return norm_quant_triton.row_fills(x, weight, eps, scale, shift, segments, layer)
+
+
+def rms_norm_(x, eps, weight=None):
+    """x normalized in place over its last dimension by its RMS (times weight), in one Triton pass in FP32 rounded once (as precise as
+    the norm then the weight in 16 bits, two roundings, or more); None where it cannot run (no Triton, a layout whose rows are not one
+    stride apart, D above 16384): the caller keeps its own path."""
+    width = x.shape[-1]
+    if (_triton is None or not cuda_inference(x, dtypes=(torch.bfloat16, torch.float16)) or x.stride(-1) != 1 or width > 16384
+            or weight is not None and (weight.device != x.device or weight.numel() != width)):
+        return None
+    try:
+        rows = x.view(-1, width)
+    except RuntimeError:
+        return None
+    if not choose("RMSNorm", owned_triton=True):
+        return None
+    from . import row_loop_triton
+    row_loop_triton.rms_norm_rows_(rows, eps, None if weight is None else weight.contiguous())
+    return x
+
+
+def gather_rms_norm(x, eps, count, index=None, first=0, weight=None, offset=0.0, counter=None, step=0):
+    """`count` rows of x (R, D), 16-bit with unit column stride (rows index[first + r], or first + r, + counter[0] * step in a CUDA graph
+    loop), RMS-normalized times (weight + offset), in one Triton pass in FP32 rounded once (rms_norm_'s values), a new (count, D); None
+    where it cannot run (the caller keeps its own path)."""
+    if (_triton is None or not cuda_inference(x, dtypes=(torch.bfloat16, torch.float16)) or x.stride(-1) != 1 or x.shape[-1] > 16384
+            or weight is not None and weight.device != x.device or not choose("RMSNorm", owned_triton=True)):
+        return None
+    from . import row_loop_triton
+    return row_loop_triton.gather_rms_norm(x, eps, count, index, weight, offset, counter=counter, first=first, step=step)
+
+
+def gather_rows(x, index, count, counter=None, first=0, step=0):
+    """x's rows index[first + r] (+ counter[0] * step) for r < count, exactly, in one Triton pass (a new tensor); None where it cannot run."""
+    if _triton is None or not x.is_cuda or x.stride(-1) != 1 or not x.view(x.shape[0], -1).is_contiguous():
+        return None
+    from . import row_loop_triton
+    return row_loop_triton.gather_rows(x, index, count, counter, first, step)
+
+
+def scatter_rows_(x, index, y, add=False, counter=None, first=0, step=0):
+    """x's rows index[first + r] (+ counter[0] * step) = the rows of y in x's dtype (add: += in FP32, rounded once, as x[rows].add_(y)), the
+    indices distinct, in one Triton pass; None where it cannot run (the caller keeps its own path)."""
+    if _triton is None or not cuda_inference(x, dtypes=(torch.bfloat16, torch.float16, torch.float32)) or x.stride(-1) != 1 or y.device != x.device:
+        return None
+    from . import row_loop_triton
+    return row_loop_triton.scatter_rows_(x, index, y, add, counter, first, step)
+
+
+def rms_norm_modulate_supported(rows, shift=None, scale=None):
+    """Whether rms_norm_modulate runs for these rows (R, D) and modulation rows: Triton, a 16-bit CUDA tensor, D at most 16384."""
+    return (_triton is not None and cuda_inference(rows, dtypes=(torch.bfloat16, torch.float16)) and rows.stride(-1) == 1 and rows.shape[-1] <= 16384
+            and (shift is None or shift.stride(-1) == 1 and scale.stride(-1) == 1 and shift.device == rows.device)
+            and bool(choose("RMSNorm + Modulation", owned_triton=True)))
+
+
+def rms_norm_modulate(rows, eps, count, first=0, shift=None, scale=None, span=0, counter=None, step=0):
+    """The weightless RMSNorm of `count` rows of rows (R, D) from first (+ counter * step, the counter on the device: a CUDA graph loop's),
+    with shift / scale (segments, D) x * (1 + scale[s]) + shift[s] for the segment s = row // span: one Triton pass in FP32, rounded once
+    (against FP64 at most the error of rms_norm then the modulation in 16 bits: tests/test_rms_norm_modulate_precision.py), a new tensor
+    (count, D). Check rms_norm_modulate_supported first."""
+    from . import row_loop_triton
+    return row_loop_triton.rms_norm_modulate(rows, eps, count, first, shift, scale, span, counter, step)
+
+
+def mean_square_scale_(rows, squares, eps, weight):
+    """rows.mul_(squares.add(eps).rsqrt_()).mul_(weight) in one pass, bit-identical (an RMSNorm over all heads applied to a group of
+    heads from statistics taken beforehand): rows (B, T, C), squares (B, T, 1) FP32, weight (C,)."""
+    if (_triton is not None and cuda_inference(rows, dtypes=_LORA_DTYPES) and rows.ndim == 3 and rows.stride(2) == 1 and squares.dtype == torch.float32
+            and squares.shape == (*rows.shape[:2], 1) and weight.shape == rows.shape[2:] and weight.is_contiguous() and choose("Mean-Square Scale", owned_triton=True)):
+        return _triton.mean_square_scale_(rows, squares, eps, weight)
+    return rows.mul_(squares.add(eps).rsqrt_()).mul_(weight)
+
+
+def square_div_(x, count):
+    """x.square_().div_(count) in one pass, bit-identical: x FP32 and contiguous (per-token mean squares from vector norms)."""
+    if _triton is not None and cuda_inference(x, dtypes=(torch.float32,)) and x.is_contiguous() and choose("Square / Divide", owned_triton=True):
+        return _triton.square_div_(x, count)
+    return x.square_().div_(count)
 
 
 def scale_shift(x_list, scale, shift=None, *, in_place=True, frames=False, fused_add=False):
@@ -225,6 +349,33 @@ def _swiglu_of_linear(layer, x):
     return swiglu([out])
 
 
+LORA_RESIDUAL_FUSION = True  # comparison switch
+
+
+_lora_residual_kernel = weakref.WeakKeyDictionary()  # layer -> whether its last _lora_linear_residual_ took lora_triton.residual_ (graph loops follow it)
+
+
+def _lora_linear_residual_(layer, x, residual, scale):
+    """residual += scale * layer(x) (scale: None or one value per output) for a layer whose LoRAs add one low-rank product: its
+    output pass and the residual update in one pass over the rows, with the roundings of layer(x) followed by add_ / addcmul_.
+    False where it does not apply: the caller runs them."""
+    if (not LORA_RESIDUAL_FUSION or _lora_triton is None or residual.dtype != x.dtype or residual.ndim != 2 or residual.stride(1) != 1
+            or not cuda_inference(x, dtypes=_LORA_DTYPES) or not choose("LoRA Output", owned_triton=True)):
+        return False
+    split = offload.linear_output_and_lora(layer, x)
+    if split is None:
+        _lora_residual_kernel[layer] = False
+        return False
+    out, (y, factor, lora_scale, rank_first) = split
+    _lora_residual_kernel[layer] = _lora_triton.supported(out, y, factor, rank_first)
+    if _lora_residual_kernel[layer]:
+        _lora_triton.residual_(residual, out, y, factor, lora_scale, rank_first, scale)
+        return True
+    out.addmm_(y, factor if rank_first else factor.T, beta=1, alpha=lora_scale)
+    residual.add_(out) if scale is None else residual.addcmul_(out, scale)
+    return True
+
+
 def gated_mlp(x_list, gate_proj, up_proj, down_proj, activation):
     """Separate projections with native activation rounding and module hooks.
 
@@ -237,6 +388,28 @@ def gated_mlp(x_list, gate_proj, up_proj, down_proj, activation):
     del x
     gate_list, gate = [gate], None
     return linear(down_proj, gate_list)
+
+
+SWIGLU7_CHUNK_BYTES = 64 << 20  # FP32 rows per pass of swiglu7: its temporaries stay this size whatever the rows (a chunk of an FFN's rows)
+
+
+def swiglu7(x_list):
+    """GPT-OSS style SwiGLU with interleaved columns (gate 2i, linear 2i + 1): gate clamped at 7, linear to +-7,
+    gate * sigmoid(1.702 * gate) * (linear + 1), in FP32 and rounded once (MAGI-2), by ranges of rows so that the FP32 temporaries stay
+    within SWIGLU7_CHUNK_BYTES (elementwise: the same values whatever the ranges). The input is consumed."""
+    x = take(x_list)
+    shape, rows = x.shape, x.view(-1, x.shape[-1])
+    out = rows.new_empty(rows.shape[0], rows.shape[1] // 2)
+    del x
+    if _triton is not None and cuda_inference(rows, dtypes=(torch.bfloat16, torch.float16)) and rows.stride(-1) == 1:
+        return _triton.swiglu7(rows, out).view(*shape[:-1], -1)  # one pass, the same values
+    step = max(1, SWIGLU7_CHUNK_BYTES // (rows.shape[1] * 4))
+    for start in range(0, rows.shape[0], step):
+        t = rows[start:start + step].float()
+        gate, linear = t[:, ::2].clamp_(max=7.0), t[:, 1::2].clamp_(min=-7.0, max=7.0).add_(1)
+        out[start:start + step] = torch.mul(gate, 1.702).sigmoid_().mul_(gate).mul_(linear)  # the same products (commuted) in place
+        del t, gate, linear
+    return out.view(*shape[:-1], -1)
 
 
 def situ(x_list, *, packed=True):
@@ -295,11 +468,39 @@ def linear_residual_(layer, x_list, residual, scale=None):
     return residual.add_(y, alpha=scale) if isinstance(scale, (int, float)) else residual.addcmul_(y, scale.to(y.dtype))
 
 
+def column_input(layer, rows, dtype, device, segments=None, residual=None):
+    """For a layer whose input (rows, in_features) in dtype is computed by ranges of columns (an attention output by groups of
+    heads: attention_kit out_proj=) and then read by project(layer, [input], residual, gate, segments): an object that takes each
+    range as it is ready (append(x_list)) and keeps it as the layer's weight format reads it, smaller than the 16-bit input (INT8
+    layers: half), LoRAs included. The layer's weight format declares it (the column_input of its quantization handler, through
+    mmgp.quant_router.column_input); None when the layer cannot read its input that way."""
+    return quant_router.column_input(layer, rows, dtype, device, segments, residual)
+
+
+def project(layer, x_list, residual=None, gate=None, segments=None):
+    """layer(x), x (..., in_features) handed off in x_list or the layer's column_input(): returned, (..., out_features) ((rows,
+    out_features) from a column input); or, with residual (..., out_features), added to it and residual returned: linear_residual_
+    with gate as its scale, or with segments [(start, stop, row)] over the rows gated_linear with the gate table."""
+    x = take(x_list)
+    if not torch.is_tensor(x):  # a column_input(): its handler's own projection
+        return x.linear() if residual is None else x.linear_residual(residual, gate) if segments is None else x.gated_linear(residual, gate, segments)
+    if residual is None:
+        return layer(x)
+    x_list, x = [x.reshape(*residual.shape[:-1], x.shape[-1])], None
+    return linear_residual_(layer, x_list, residual, gate) if segments is None else gated_linear(layer, x_list, residual, gate, segments)
+
+
+SEGMENT_GATED_GEMM = True  # comparison switch: False runs one linear per segment
+
+
 def gated_linear(layer, x_list, residual, gate, segments):
     """residual[start:stop] += gate[row] * layer(x[start:stop]) for each segment (start, stop, row), written into residual: the INT8
     backend's residual epilogue (one rounding) where the layer supports it, else the layer's output scaled and added in place."""
     x = take(x_list)
     fused = can_linear(layer, x) and residual.dtype == x.dtype and residual.is_contiguous()
+    if fused and SEGMENT_GATED_GEMM and segments and x.dim() == 2 and int8_backend.segment_gated_linear_supported(layer, x):  # one GEMM per chunk of rows
+        from . import row_loop_triton
+        return int8_backend.segment_gated_linear_(layer, x, residual, gate, row_loop_triton.segment_runs(segments))
     for start, stop, row in segments:
         if stop > start:
             target = residual[start:stop]
@@ -315,7 +516,8 @@ def gated_linear(layer, x_list, residual, gate, segments):
 MLP_MIN_ROWS = 512  # fewer rows per chunk make the GEMMs less efficient (RTX 4090: 3744 rows within noise, 936 rows 3-5 % slower)
 MLP_MIN_CHUNKS = 4  # an FFN with two expanded operands per chunk (gate | up, or activation | prefix) keeps its working set within a quarter of the whole expansion, as the models' former loops did; a single expansion follows the L2 budget alone (Qwen Image: 2304-row chunks, 6 % faster than 1024)
 MLP_ROW_MULTIPLE = 256  # chunks of whole GEMM row tiles: 980 rows ran a Flux single block 6 % slower than 768 (a partial last tile)
-MLP_MAX_CHUNKS = 16  # per call: every chunk adds its kernels to a block's CUDA graph
+MLP_MAX_CHUNKS = 16  # per call: every chunk adds its kernels to a block's CUDA graph, where graph loops cannot run its chunks
+MLP_MAX_LOOPED_CHUNKS = 64  # where they can (cuda_graphs.loop_available): a 1080p MAGI-2 refiner FFN (517k rows) 693 -> 689 ms, peak 2.22 -> 0.56 GiB
 MLP_L2_FRACTION = 0.75  # of the device's L2 cache for a chunk's working set, so that the activation kernel reads it from L2
 _l2_cache_bytes = {}
 
@@ -332,8 +534,171 @@ def mlp_chunk_rows(tokens, expanded_row_bytes, device, double=False):
     budget = int(_l2_cache_bytes[index] * MLP_L2_FRACTION) // expanded_row_bytes
     if double:
         budget = min(budget, -(-tokens // MLP_MIN_CHUNKS))
-    rows = max(MLP_MIN_ROWS, budget // MLP_ROW_MULTIPLE * MLP_ROW_MULTIPLE, -(-tokens // MLP_MAX_CHUNKS))  # whole GEMM row tiles
+    max_chunks = MLP_MAX_LOOPED_CHUNKS if cuda_graphs.loop_available(device) else MLP_MAX_CHUNKS
+    rows = max(MLP_MIN_ROWS, budget // MLP_ROW_MULTIPLE * MLP_ROW_MULTIPLE, -(-tokens // max_chunks))  # whole GEMM row tiles
     return min(tokens, rows)
+
+
+MLP_PROBE = True  # comparison switch: False keeps mlp_chunk_rows' size
+MLP_PROBED_CHUNKS = 64  # per call with a probed size: a size faster per row may take more chunks than MLP_MAX_CHUNKS
+_mlp_probing = False
+
+
+def _probed_chunk_rows(x, out, fc1, fc2, act, up, residual, scale, rows):
+    """Rows per chunk of this FFN from the probe of its chunk sizes on this GPU (shared.kernels.chunk_rows: once per FFN and GPU, a
+    second or so, on scratch copies of the call's first rows): the size, of at most the rule's `rows` (so never a larger working set),
+    that computes the call's rows fastest, in at most MLP_PROBED_CHUNKS chunks. `rows` where nothing faster is known."""
+    global _mlp_probing
+    from . import chunk_rows
+
+    def kind(layer):  # what changes the kernels a layer runs
+        return f"{getattr(getattr(layer, 'weight_qtype', None), 'name', layer.weight.dtype)}{'+lora' if offload.lora_active(layer) else ''}"
+
+    identity = (f"mlp {act} {fc1.in_features}x{fc1.out_features}x{fc2.out_features} {kind(fc1)} {kind(fc2)}{'' if up is None else ' up ' + kind(up)} "
+                f"{str(x.dtype).rsplit('.', 1)[-1]} int8={int8_backend._backend} residual={'none' if residual is None else 'gated' if scale is not None else 'plain'}")
+
+    def prepare(most):
+        source = x.fill(0, most) if isinstance(x, offload.RowSource) else x[:most].clone()
+        target = None if residual is None else out[:most].clone()
+
+        def launch(count):
+            global _mlp_probing
+            _mlp_probing = True
+            try:
+                mlp([source[:count]], fc1, fc2, act, up=up, residual=None if target is None else target[:count], gate=scale)
+            finally:
+                _mlp_probing = False
+        return launch
+
+    total = x.rows() if isinstance(x, offload.RowSource) else x.shape[0]
+    times = chunk_rows.curve(identity, x.device, "FFN", prepare, min(rows, total))
+    return rows if times is None else chunk_rows.choose(times, total, rows, MLP_PROBED_CHUNKS) or rows
+
+
+MLP_LOOP_COST = 0.001  # share of a turn's chunks' time its pause (as probed: a real body pays somewhat more) may cost: chunks per turn follow (cuda_graphs.loop_turn_size; LTX-2.5 720p FFN, ~1 ms chunks, ConvRot Triton: 1 per turn +0.9 %, 2-3 +0.5 %, 8 +0.3 %)
+MLP_LOOP_CHUNKS_PER_TURN = None  # a fixed number of chunks per turn instead (comparisons, tests)
+_LOOP_ACTIVATIONS = {"gelu": lambda h: torch.ops.aten.gelu_(h, approximate="tanh"), "gelu_erf": lambda h: torch.ops.aten.gelu_(h, approximate="none"),
+                     "silu": torch.ops.aten.silu_}
+mlp_loop_refusals = collections.Counter()  # why mlp() calls recorded in graphs ran without a loop ("looped": those with one)
+cuda_graphs.register_key(lambda: (MLP_LOOP_COST, MLP_LOOP_CHUNKS_PER_TURN, SEGMENT_GATED_GEMM))  # (cuda_graphs.GRAPH_LOOPS is in the key: graphs with and without loops)
+def _chunk_ms(fc2, rows):
+    """The time of a chunk of `rows` rows of this FFN in its block's eager warmup (the call before its capture), None if not timed."""
+    return cuda_graphs.loop_turn_ms(fc2, ("mlp chunk", rows))
+
+
+def _mlp_graph_loop(x, out, fc1, fc2, act, residual, chunks, segments, up=None, chunk_fn=None):
+    """While a CUDA graph is captured, runs mlp()'s chunks as graph loops (mmgp.cuda_graphs.loop): the evenly spaced chunks of one size (a
+    position inside each frame when frames are cut in chunks of two sizes) take one loop, one turn of MLP_LOOP_CHUNKS_PER_TURN chunks recorded
+    once instead of the nodes of every chunk. Two routes, both with the usual path's chunks, kernels and order of operations (the same bits):
+    - kernels: the INT8 kernels find their rows through the loop's counter (ConvRot and Quanto INT8 linears on WGPKernels with row-offset
+      entry points or on the Triton backend, LoRAs through their counter forms), an activation in place, one fc2 fuses into its quantizer
+      (packed SwiGLU, WGPKernels) or a SwiGLU of a separate up projection: no copies (the Triton backend adds fc2's output to the
+      residual rows by the counter, as the usual path's own addition);
+    - generic (any other weight format and backend: Kitchen, FP8, 16-bit, GGUF): the turn's input rows, residual rows and segment
+      gate gathered at fixed addresses (row_loop_triton), mlp()'s own chunk (chunk_fn) run on them, the output rows stored back: three
+      copies of a chunk's rows; it needs the loop's allocations in the graph's pool (cuda_graphs.loop_allocations).
+    One gate, or one per segment of equal size from row 0. x may be an offload.RowSource with fill_at, whose rows each turn then makes in
+    the loop's body. Returns the chunks left for the usual path."""
+    source = None if isinstance(x, torch.Tensor) else x
+    sample = lambda rows, width: torch.empty((rows, width), dtype=x.dtype, device=x.device)  # shapes for the kernels' choices (no kernel runs)
+    refusal = "no loops" if not cuda_graphs.loop_available(x.device) else "gate without residual" if residual is None and segments[0][2] is not None else None
+    span, gate = 0, segments[0][2]
+    if refusal is None and len(segments) > 1:  # a gate per segment: the kernels read the vector of their rows' segment
+        span = segments[0][1] - segments[0][0]
+        if any(start != index * span or stop != start + span for index, (start, stop, _) in enumerate(segments)):
+            refusal = "uneven segments"
+        gate = torch.stack([scale for *_, scale in segments])
+    if refusal:
+        mlp_loop_refusals[refusal] += 1
+        return chunks
+    from . import row_loop_triton
+    generic = chunk_fn is not None and cuda_graphs.loop_allocations()
+    fusable = act if up is None and act in ("gelu", "swiglu") else None
+    fused = fusable if fusable and can_linear(fc2, sample(1, fc1.out_features), act=fusable) else None  # the usual path's choice
+    lora1, lora2, lora_up = offload.lora_active(fc1), offload.lora_active(fc2), up is not None and offload.lora_active(up)
+    kernel_refusal = ("SwiGLU of fc1's LoRA pass" if fusable == "swiglu" and fused is None
+                      else "activation" if fused is None and act not in _LOOP_ACTIVATIONS and not (act == "swiglu" and up is not None)
+                      else "LoRA without graph pool" if (lora1 or lora2 or lora_up) and not cuda_graphs.loop_allocations()
+                      else "LoRA output" if lora2 and (residual is None or not _lora_residual_kernel.get(fc2, False)) else None)
+    if kernel_refusal and not generic:
+        mlp_loop_refusals[kernel_refusal] += 1
+        return chunks
+    left, groups = [], {}
+    for chunk in chunks:
+        groups.setdefault(chunk[1] - chunk[0], []).append(chunk)
+    counter, activation = None, None if fused is not None or up is not None or act not in _LOOP_ACTIVATIONS else _LOOP_ACTIVATIONS[act]
+    for size, members in groups.items():
+        stride = members[1][0] - members[0][0] if len(members) > 1 else 0
+        if len(members) < 2 or any(first != members[0][0] + index * stride for index, (first, *_) in enumerate(members)):
+            left += members
+            continue
+        per_turn = (min(MLP_LOOP_CHUNKS_PER_TURN, len(members)) if MLP_LOOP_CHUNKS_PER_TURN
+                    else cuda_graphs.loop_turn_size(x.device, _chunk_ms(fc2, size), len(members), MLP_LOOP_COST))
+        turns = len(members) // per_turn
+        if turns == 1:  # chunks too short for their pauses: one turn would hold them all, as many nodes as without a loop
+            mlp_loop_refusals["short chunks"] += 1
+            left += members
+            continue
+        base, step = members[0][0], per_turn * stride
+        fills = None if source is None else [source.fill_at(base + index * stride, step, size) for index in range(per_turn)]
+        if fills is not None and None in fills:
+            mlp_loop_refusals["row source fill"] += 1
+            left += members
+            continue
+        linears = None
+        if kernel_refusal is None:
+            h, value = sample(size, fc1.out_features), None if up is None else sample(size, up.out_features)
+            # a linear with LoRAs runs as in the usual path (module hooks, cuBLAS) on rows at fixed addresses made in the body: fc1 (and up)
+            # on the turn's rows gathered or filled there, fc2 on h, its LoRA output and residual update by the counter form of lora_triton.residual_
+            x_rows = sample(size, fc1.in_features) if source is not None else x
+            first_linear = None if lora1 else int8_backend.row_loop_linear(fc1, x_rows, size)
+            up_linear = None if up is None or lora_up else int8_backend.row_loop_linear(up, x_rows, size)
+            second_linear = None if lora2 else int8_backend.row_loop_linear(fc2, h, size, act=fused, out_at=True)
+            if not (first_linear is None and not lora1 or second_linear is None and not lora2 or up is not None and up_linear is None and not lora_up):
+                linears = first_linear, up_linear, second_linear
+        if linears is None and not generic:
+            mlp_loop_refusals["linears"] += 1
+            left += members  # the groups looped already stay looped
+            continue
+        counter = torch.empty(1, dtype=torch.int64, device=x.device) if counter is None else counter
+
+        def project(linear, module, lora, rows, target):  # module(the turn's rows): rows gathered or filled at fixed addresses, else by the counter
+            if lora:
+                return module(rows)
+            linear(x, target, counter, x_at=(first, step)) if rows is None else linear(rows, target, counter)
+            return target
+        with cuda_graphs.loop(turns, counter):
+            for index in range(per_turn):
+                first = base + index * stride
+                rows = None
+                if linears is None:  # generic: mlp()'s own chunk on the turn's rows gathered at fixed addresses, its output rows stored back
+                    rows = fills[index](counter) if source is not None else row_loop_triton.copy_rows_at(x, counter, first, step, size)
+                    target = rows if residual is None else row_loop_triton.copy_rows_at(out, counter, first, step, size)  # out is x without residual
+                    scale = gate if not span else row_loop_triton.segment_row_at(gate, counter, first, step, span)
+                    chunk_fn(rows, target, scale)
+                    row_loop_triton.store_rows_at(out, target, counter, first, step)
+                    rows = target = scale = None
+                    continue
+                first_linear, up_linear, second_linear = linears
+                if source is not None or lora1 or lora_up:  # the turn's input rows, made in the body (from the graph's pool)
+                    rows = fills[index](counter) if source is not None else row_loop_triton.copy_rows_at(x, counter, first, step, size)
+                h = project(first_linear, fc1, lora1, rows, h)
+                if up is not None:  # silu(gate) * value in place on h, as the usual path
+                    h = swiglu([h, project(up_linear, up, lora_up, rows, value)], packed=False)
+                elif activation is not None:
+                    activation(h)
+                rows = None
+                if lora2:
+                    base_out, (y, factor, lora_scale, rank_first) = offload.linear_output_and_lora(fc2, h)
+                    row_loop_triton.lora_residual_at(out, base_out, y, factor, lora_scale, rank_first, gate, counter, first, step, span)
+                    del base_out, y
+                else:
+                    second_linear(h, out, counter, out_at=(first, step), residual=residual, residual_scale=gate, scale_span=span)
+        mlp_loop_refusals["looped"] += 1
+        mlp_loop_refusals["generic route" if linears is None else "kernel route"] += 1
+        mlp_loop_refusals[f"{per_turn} per turn ({_chunk_ms(fc2, size) or 0:.2f} ms chunks)"] += 1
+        left += members[turns * per_turn:]
+    return left
 
 
 def gate_segments(gate, batch, tokens):
@@ -347,48 +712,81 @@ def gate_segments(gate, batch, tokens):
 def mlp(x_list, fc1, fc2, act, *, up=None, prefix=None, residual=None, gate=None, segments=None):
     """fc2(act(fc1(x))) by chunks of tokens (mlp_chunk_rows): each chunk's output replaces its input rows, or is added to residual
     scaled by gate and written into residual. x, handed off in x_list, and residual have shape (..., dim) and are contiguous.
-    act: 'gelu' (tanh approximation), 'gelu_erf', 'silu', 'situ' (fc1 rows value | gate), or 'swiglu' (fc1 rows gate | value).
+    act: 'gelu' (tanh approximation), 'gelu_erf', 'silu', 'situ' (fc1 rows value | gate), 'swiglu' (fc1 rows gate | value), or
+    'swiglu7' (fc1 rows interleaved gate / linear, GPT-OSS clamps: swiglu7).
     With up, fc1 is the gate and up is the value projection for situ/swiglu. prefix: rows
     (..., p) borrowed and concatenated before the activated fc1 output as fc2's input (fc2 reads p + the activation's width: the
     single-stream blocks of Flux, whose second linear takes the attention output and the MLP together). gate is one vector per channel
     for all tokens, or segments [(start, stop, vector)] over the flattened tokens (frames, spans, batch rows: gate_segments). Where
     the INT8 backend supports it, the activation is fused into fc2's kernel (gelu, packed swiglu, without prefix) and the gated residual
-    into its epilogue, rounded once; otherwise the activation runs in place and the residual update follows. Returns x, or residual."""
+    into its epilogue, rounded once; otherwise the activation runs in place and the residual update follows. Returns x, or residual.
+    x may be an mmgp offload.RowSource when residual is given: each chunk of rows is made (its fill) just before fc1 reads it, so that
+    the input is never whole (a normalized and modulated copy of the residual: a chunk reads its own rows before its output is added)."""
     x = take(x_list)
-    shape, x = x.shape, x.view(-1, x.shape[-1])
-    out = x if residual is None else residual.view(-1, x.shape[-1])
+    source = x if isinstance(x, offload.RowSource) else None
+    shape, dim = x.shape, x.shape[-1]
+    total = source.rows() if source is not None else x.numel() // dim
+    if source is None:
+        x = x.view(-1, dim)
+    out = x if residual is None else residual.view(-1, dim)
+    chunk_of = source.fill if source is not None else lambda first, last: x[first:last]
     prefix = None if prefix is None else prefix.view(-1, prefix.shape[-1])
     # working set per row: the fc1 (and up) output, plus the concatenated fc2 input that coexists with it for a prefix MLP
     width = fc1.out_features + (0 if up is None else up.out_features) + (0 if prefix is None else prefix.shape[-1] + fc1.out_features)
-    rows = mlp_chunk_rows(x.shape[0], width * x.element_size(), x.device, double=up is not None or prefix is not None)
+    rows = total if _mlp_probing else mlp_chunk_rows(total, width * x.dtype.itemsize, x.device, double=up is not None or prefix is not None)
+    if (MLP_PROBE and not _mlp_probing and prefix is None and rows < total
+            and cuda_inference(source.fill(0, 1) if source is not None else x, dtypes=_LORA_DTYPES)):
+        # a chunk size that this GPU computes faster per row than the rule's, when its probe knows one
+        rows = _probed_chunk_rows(x, out, fc1, fc2, act, up, residual, gate if segments is None else segments[0][2], rows)
     fusable = act if up is None and prefix is None and act in ("gelu", "swiglu") else None
-    for start, stop, scale in [(0, x.shape[0], gate)] if segments is None else segments:
-        scale = None if scale is None else scale.reshape(-1).to(out.dtype)
-        for first in range(start, stop, rows):
-            last = min(first + rows, stop)
-            # an activation that fc2's kernel cannot take (fc2 has a LoRA, whose product needs it) can still share fc1's pass over its rows
-            h = _swiglu_of_linear(fc1, x[first:last]) if fusable == "swiglu" and not can_linear(fc2, x, act=fusable) else None
-            activated = h is not None
-            h = h if activated else fc1(x[first:last])
-            fused = fusable if not activated and fusable and can_linear(fc2, h, act=fusable) else None
-            if fused is None and not activated:
-                h = (situ([h, up(x[first:last])], packed=False) if act == "situ" and up is not None else situ([h]) if act == "situ"
-                     else swiglu([h, up(x[first:last])], packed=False) if up is not None else swiglu([h]) if act == "swiglu"
-                     else torch.ops.aten.silu_(h) if act == "silu" else torch.ops.aten.gelu_(h, approximate="tanh" if act == "gelu" else "none"))
-            if prefix is not None:
-                h = torch.cat((prefix[first:last], h), dim=-1)
-            target = out[first:last]
-            if target.dtype == h.dtype and (fused is not None or (residual is not None and can_linear(fc2, h))):
-                linear(fc2, [h], input_act=fused, residual=None if residual is None else target, residual_scale=scale, out=target)
-                continue
-            y = linear(fc2, [h], input_act=fused) if fused is not None else fc2(h)
-            del h
-            if residual is None:
-                target.copy_(y)
-            elif scale is None:
-                target.add_(y)
+    segments = [(start, stop, None if scale is None else scale.reshape(-1).to(out.dtype)) for start, stop, scale in ([(0, total, gate)] if segments is None else segments)]
+    chunks = [(first, min(first + rows, stop), scale) for start, stop, scale in segments for first in range(start, stop, rows)]
+
+    def chunk(rows_in, target, scale, prefix_rows=None):
+        """One chunk: rows_in (the chunk's input rows) through the FFN into target (its output rows: residual rows updated, else written),
+        gated by scale. CUDA graph loops run it on rows at fixed addresses (_mlp_graph_loop's generic route): the same calls."""
+        # an activation that fc2's kernel cannot take (fc2 has a LoRA, whose product needs it) can still share fc1's pass over its rows
+        h = _swiglu_of_linear(fc1, rows_in) if fusable == "swiglu" and not can_linear(fc2, rows_in, act=fusable) else None
+        activated = h is not None
+        h = h if activated else fc1(rows_in)
+        fused = fusable if not activated and fusable and can_linear(fc2, h, act=fusable) else None
+        if fused is None and not activated:
+            h = (situ([h, up(rows_in)], packed=False) if act == "situ" and up is not None else situ([h]) if act == "situ"
+                 else swiglu7([h]) if act == "swiglu7"
+                 else swiglu([h, up(rows_in)], packed=False) if up is not None else swiglu([h]) if act == "swiglu"
+                 else torch.ops.aten.silu_(h) if act == "silu" else torch.ops.aten.gelu_(h, approximate="tanh" if act == "gelu" else "none"))
+        rows_in = None
+        if prefix_rows is not None:
+            h = torch.cat((prefix_rows, h), dim=-1)
+        if target.dtype == h.dtype and (fused is not None or (residual is not None and can_linear(fc2, h))):
+            linear(fc2, [h], input_act=fused, residual=None if residual is None else target, residual_scale=scale, out=target)
+            return
+        if fused is None and residual is not None and _lora_linear_residual_(fc2, h, target, scale):
+            return  # fc2's LoRA output and the residual update share one pass
+        y = linear(fc2, [h], input_act=fused) if fused is not None else fc2(h)
+        del h
+        if residual is None:
+            target.copy_(y)
+        elif scale is None:
+            target.add_(y)
+        else:
+            target.addcmul_(y, scale)
+
+    with int8_backend.chunked_rows():  # the chunks are sized here: the INT8 kernels take each one whole
+        loops = not _mlp_probing and cuda_graphs.recording() and cuda_graphs.loop_available(out.device)
+        if loops and torch.cuda.is_current_stream_capturing():
+            refusal = ("row source" if source is not None and (source.fill_at is None or not cuda_graphs.loop_allocations()) else "prefix" if prefix is not None
+                       else "up projection" if up is not None and act not in ("swiglu", "situ") else None)
+            if refusal:
+                mlp_loop_refusals[refusal] += 1
             else:
-                target.addcmul_(y, scale)
+                chunks = _mlp_graph_loop(source if source is not None else x, out, fc1, fc2, act, residual, chunks, segments, up, chunk)
+        timed = loops and not torch.cuda.is_current_stream_capturing()  # the eager warmup: every chunk timed (the shortest of a size is kept)
+        for first, last, scale in chunks:
+            end = cuda_graphs.loop_turn_begin(fc2, ("mlp chunk", last - first)) if timed else None
+            chunk(chunk_of(first, last), out[first:last], scale, None if prefix is None else prefix[first:last])
+            if end is not None:
+                end()
     return out.view(shape)
 
 
@@ -409,7 +807,11 @@ def _native_split_half_norm_rope_(tensors, rope):
         rows = max(1, (256 << 20) // (tensor[0, 0].numel() * tensor.element_size()))
         for start in range(0, tensor.shape[1], rows):
             part = tensor[:, start:start + rows]
-            part.copy_(norm(part))
+            if isinstance(norm, tuple):
+                weight, eps = norm
+                part.copy_(F.rms_norm(part, (part.size(-1),), weight, eps))
+            else:
+                part.copy_(norm(part))
     if rope is not None:
         pairs = rope.shape[-2]
         cosine, sine = rope[..., 0], rope[..., 1]
@@ -429,6 +831,16 @@ def split_half_norm_rope_(q, k, rope, packed, q_norm, k_norm, *, allow_fusion=Tr
         return split_half_rms_rope_(q, k, rope, packed, q_norm, k_norm)
     _native_split_half_norm_rope_([(x, norm) for x, norm in ((q, q_norm), (k, k_norm)) if x is not None], rope)
     return q, k
+
+
+def norm_rope_once_(x, weight, eps, rope):
+    """In place on x (batch, tokens, heads, head_dim), 16-bit with contiguous channels: per-head RMSNorm times weight (head_dim,), then the
+    split-half rotation of its first 2 * pairs channels by rope (1 | batch, tokens, 1, pairs, 2) cos / sin, in FP32 rounded once (the
+    norm output not rounded before the rotation). One Triton pass; None where it cannot run (the caller keeps its own path)."""
+    if (_triton is None or not cuda_inference(x, dtypes=(torch.bfloat16, torch.float16)) or x.stride(-1) != 1 or weight.device != x.device
+            or not choose("RMSNorm + RoPE", owned_triton=True)):
+        return None
+    return _triton.rms_rope_(x, weight, rope, eps, round_norm=False)
 
 
 def interleaved_norm_rope_(q, k, rope, q_norm, k_norm, *, rope_first=False):
@@ -510,7 +922,19 @@ def _norm_parameters(norm, tokens, device):
     return norm.weight, torch.finfo(torch.float32).eps if norm.eps is None else norm.eps, None
 
 
-def split_half_norm_rope_quant_(q, k, rope, q_norm, k_norm, core, settings, *, interleaved=False, rope_first=False):
+def norm_rope_query_sample(q, ids, rope, q_norm, core, *, interleaved=False, rope_first=False):
+    """Apply the fused quantizer's per-head norm and the original positions' RoPE to sampled Q rows."""
+    if isinstance(q_norm, list) or (rope is not None and (rope.ndim not in (5, 6) or rope.shape[3] > 64)):
+        return None
+    norm = _norm_parameters(q_norm, q.size(1), q.device)
+    weight = norm[0]
+    if weight is not None and (weight.device != q.device or weight.dtype not in (q.dtype, torch.float32)
+                               or weight.ndim not in (1, 2) or weight.size(-1) != 128 or weight.stride(-1) != 1):
+        return None
+    return core.sample_projected_query(q, ids, rope, norm, interleaved=interleaved, rope_first=rope_first)
+
+
+def split_half_norm_rope_quant_(q, k, rope, q_norm, k_norm, core, settings, *, interleaved=False, rope_first=False, round_cosine=False):
     """The staged SageAttention 2 quantization of q and / or k (batch, tokens, heads, head_dim; the other None) fused with their
     per-head RMSNorm (a module with .weight and .eps, a (weight, eps) tuple, None, or segments [(start, stop, module or tuple)] over
     the tokens, each with its own weights, in the activation dtype or FP32: a joint attention's streams; a tuple's weight may hold one
@@ -518,20 +942,36 @@ def split_half_norm_rope_quant_(q, k, rope, q_norm, k_norm, core, settings, *, i
     or (..., pairs, 2, 2) rotation matrices [[cos, -sin], [sin, cos]], read through their strides; None for no rotation; channel p
     with p + pairs, or interleaved 2p with 2p + 1): (q_quantized, k_quantized) as the core's staged_quantize_q / staged_quantize_k
     return them, quantized from the FP32 rotated rows (one rounding fewer than the in-place kernel followed by the core's
-    quantizer), k's mean from FP32 partial sums. rope_first: the rotation before the norm (Hi3D), both in FP32. Heads that the core
-    pads (settings["padded_dim"]: 96 attended as 128) get INT8 rows of the padded width, zeros beyond head_dim. q is left as it is
-    (staged_attention writes the output into it) and k is not modified (the caller releases it). None where the fusion does not apply
+    quantizer), k's mean from FP32 partial sums. The CUDA per-warp query path preserves the rotation's 16-bit rounding.
+    round_cosine reproduces native 16-bit mul_ then addcmul_ (round the cosine product and the final rotation before packing).
+    rope_first rotates before the norm (Hi3D), both in FP32. Padded heads get INT8 rows with zeros beyond head_dim.
+    The caller releases k after packing. A core with recycle_query enabled may pack into the disposable q projection
+    before staged_attention writes its output there. Other calls preserve q during packing. None where the fusion does not apply
     (a core without fused_qk_layouts or a quantization layout the kernels do not reproduce, no CUDA inference, attended head_dim not
     64 / 128, norm weights on another device / dtype): the caller runs norm_rope and the core's quantizers."""
     x = q if q is not None else k
     width = settings.get("padded_dim") or x.shape[-1]
-    (q_weight, q_eps, q_rows), (k_weight, k_eps, k_rows) = (_norm_parameters(norm, x.shape[1], x.device) for norm in (q_norm, k_norm))
     layouts = core.fused_qk_layouts(settings, x.shape[-1]) if _qk_quant is not None and hasattr(core, "fused_qk_layouts") else None
     # the kernel reads the weights in their own dtype (FP32 scales of some INT8 checkpoints included) and multiplies in FP32
-    if (layouts is None or width not in (64, 128) or not cuda_inference(x, dtypes=(torch.bfloat16, torch.float16))
-            or not all(w.device == x.device and w.dtype in (x.dtype, torch.float32) for w in (q_weight, k_weight) if w is not None)):
+    warp_query = getattr(core, "fused_warp_query", None) if layouts is None and k is None else None
+    warp_key = getattr(core, "fused_warp_key", None) if layouts is None and q is None else None
+    if (layouts is None and warp_query is None and warp_key is None) or width not in (64, 128) or not cuda_inference(x, dtypes=(torch.bfloat16, torch.float16)):
+        return None
+    if round_cosine and layouts is None and not getattr(core, "fused_round_cosine", False):
+        return None
+    q_weight, q_eps, q_rows = _norm_parameters(q_norm if q is not None else None, x.shape[1], x.device)
+    k_weight, k_eps, k_rows = _norm_parameters(k_norm if k is not None else None, x.shape[1], x.device)
+    if not all(w.device == x.device and w.dtype in (x.dtype, torch.float32) for w in (q_weight, k_weight) if w is not None):
         return None
     options = {"interleaved": interleaved, "rope_first": rope_first}
+    if round_cosine:
+        options["round_cosine"] = True
+    if warp_key is not None:
+        key = warp_key(k, rope, (k_weight, k_eps, k_rows), settings, **options)
+        return None if key is None else (None, key)
+    if warp_query is not None:
+        query = warp_query(q, rope, (q_weight, q_eps, q_rows), settings, **options)
+        return None if query is None else (query, None)
     quantized = [None, None]
     if k is not None:
         layout, block, sm_scale, scale_eps = layouts["k"]
@@ -542,8 +982,9 @@ def split_half_norm_rope_quant_(q, k, rope, q_norm, k_norm, core, settings, *, i
         del mean
     if q is not None:
         layout, block, sm_scale, scale_eps = layouts["q"]
+        recycle = hasattr(core, "fused_query_recycle") and core.fused_query_recycle(q, settings)
         quantized[0] = _qk_quant.norm_rope_quantize(q, q_weight, rope, q_eps, layout, block, sm_scale=sm_scale, scale_eps=scale_eps,
-                                                    weight_rows=q_rows, width=width, **options)
+                                                    weight_rows=q_rows, width=width, recycle=recycle, **options)
     return tuple(quantized)
 
 
@@ -556,11 +997,13 @@ def sol_rms_rope_(x, weight, rope, eps):
     return x
 
 
-def compact_rope_(x, cache, layout, head_start=0, dim_head=None):
+def compact_rope_(x, cache, layout, head_start=0, dim_head=None, token0=0, counter=None, step=0):
     """Try compact split RoPE without materializing token-sized tables.
 
     False leaves x untouched for the model's layout-specific PyTorch fallback.
     Norm over all heads and its prepared statistics are deliberately external.
+    token0 (+ counter * step, a CUDA graph loop's turn: the native Triton kernel only): x's tokens are the layout's from that token,
+    rotated with the layout's whole tables in one launch.
     """
     native = _triton is not None and cuda_inference(x, approximate=True)
     bits = not native and _bf16_bits_eligible(x, approximate=True)  # below the BF16 floor: x and BF16 tables as bits
@@ -572,9 +1015,12 @@ def compact_rope_(x, cache, layout, head_start=0, dim_head=None):
     dtype = torch.float32 if cache.use_fp32_freqs else x.dtype
     valid = valid and all(t.device == x.device and t.dtype == dtype and t.is_contiguous()
                           for t in (*layout.axis_cos, *layout.axis_sin))
-    if not choose("Compact Split RoPE", owned_triton=valid):
+    if (token0 or counter is not None) and bits or not choose("Compact Split RoPE", owned_triton=valid):
         return False
-    (_bits_triton if bits else _triton).split_rope(x, cache, layout, head_start, dim_head)
+    if token0 or counter is not None:
+        _triton.split_rope(x, cache, layout, head_start, dim_head, token0, counter, step)
+    else:
+        (_bits_triton if bits else _triton).split_rope(x, cache, layout, head_start, dim_head)
     torch.autograd.graph.increment_version(x)
     return True
 
@@ -621,6 +1067,24 @@ def matrix_rope(x_list, freqs):
     output = freqs[..., 0] * x[..., 0]
     x = freqs[..., 1] * x[..., 1]
     return output.add_(x).reshape(shape).to(dtype)
+
+
+def rounded_norm_rope_(x, rope, norm=None, *, interleaved=False):
+    """Native per-head norm, rounded to the projection dtype, then paired FP32 rotation into x."""
+    if (x.ndim != 4 or rope.ndim != 5 or rope.device != x.device or rope.size(0) not in (1, x.size(0))
+            or rope.size(1) != x.size(1) or rope.size(2) not in (1, x.size(2)) or rope.shape[-2:] != (x.size(3) // 2, 2)
+            or x.size(3) % 2):
+        raise ValueError("Expected a full rotary table for the projection's tokens, heads and channel pairs.")
+    if (_triton is not None and cuda_inference(x, dtypes=(torch.bfloat16, torch.float16))
+            and x.shape[-1] in (32, 64, 128, 256) and x.stride(-1) == 1):
+        normalized = x if norm is None else norm(x)
+        return _triton.rounded_rope_(x, normalized, rope, interleaved)
+    rows = max(1, (64 << 20) // (x.shape[0] * x.shape[2] * x.shape[3] * 4))
+    for first in range(0, x.size(1), rows):
+        part = x[:, first:first + rows]
+        values = (part if norm is None else norm(part).to(x.dtype)).float()
+        table = rope[:, first:first + rows]
+        part.copy_(paired_rope_(values, table[..., 0], table[..., 1], interleaved=interleaved))
 
 
 def paired_rope_(x, cosine, sine, scratch=None, *, interleaved=False):

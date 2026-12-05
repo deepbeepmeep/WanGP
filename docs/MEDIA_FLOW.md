@@ -32,6 +32,10 @@ Each process applies one task with one model. Pick the model first: the **Proces
 
 Some processes need a large model and a recent GPU, others (such as Lanczos) are almost instant. Processes marked **Legacy** use an older model version and are kept for comparison.
 
+To redraw images as editable SVG drawings, choose **Image → WanGP System Image Postprocessing → Unlimited-SVG Vectorize**. Each result is saved as an SVG drawing by default; **Output** can also save an image of the drawing with its SVG file beside it. **Drawing Style** is **Exact** for logos, icons and diagrams, or **Artistic** for photos.
+
+For a single image or a batch, choose **Image → WanGP System Image Postprocessing → Kandinsky ImageSR 2.0 Upscaling**. Select **×2** (default) or **×4**. **Creativity** ranges from 0 to 8 and defaults to 4. Higher values allow the model to introduce more detail.
+
 **Your own settings:** in WanGP, select a model that can continue a source video, enable its **Control Video**, disable **Reference Images** and audio inputs, and save your settings. In Media Flow, choose **Add User Settings** in the **Model** list, pick that settings file in **Process** and click the **+** button. Linked settings appear under their model, marked with an asterisk; the bin button unlinks them. Image settings work the same way with an image model.
 
 ## Sources and Batches
