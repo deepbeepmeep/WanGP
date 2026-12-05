@@ -16,6 +16,7 @@
 from mmgp import runtime, transfer
 from shared.image_vae.output import blend_edge_
 from shared.image_vae.tiles import halo_plan
+from shared.kernels import vae_ops
 from shared.utils.phase_progress import vae_decoding_progress
 from typing import Optional, Tuple, Union
 
@@ -199,6 +200,8 @@ class TurboVAEDCausalConv3d(nn.Module):
     @_identity_compile
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         time_kernel_size = self.kernel_size[0]
+        if time_kernel_size == 3:  # replicate time padding as parts: the streamed 3x3x3 Triton convolution where eligible, no concatenated copy
+            return vae_ops.temporal_conv(self.conv, [hidden_states[:, :, :1], hidden_states, hidden_states[:, :, -1:]])
 
         if time_kernel_size > 1:
             pad_left = hidden_states[:, :, :1, :, :].repeat((1, 1, (time_kernel_size - 1) // 2, 1, 1))
@@ -333,32 +336,21 @@ class TurboVAEDResnetBlock3d(nn.Module):
 
     @_identity_compile
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        hidden_states = inputs
-
-        hidden_states = self.norm1(hidden_states)
-
-        if self.is_upsampler_modified:
-            hidden_states = self.replace_nonlinearity(hidden_states)
-        else:
-            hidden_states = self.nonlinearity(hidden_states)
+        # per-pixel RMS norm (no affine, FP32 statistics as RMSNorm's) + SiLU / ReLU in one pass (vae_ops.pixel_norm_silu: Triton, the modules otherwise)
+        act = self.replace_nonlinearity if self.is_upsampler_modified else self.nonlinearity
+        hidden_states = vae_ops.pixel_norm_silu([inputs], self.norm1, act, channel_norm=True, fp32_stats=True)
 
         hidden_states = self.conv1(hidden_states)
-
-        hidden_states = self.norm2(hidden_states)
-
-        hidden_states = self.nonlinearity(hidden_states)
-        hidden_states = self.dropout(hidden_states)
-
+        hidden_states = vae_ops.pixel_norm_silu([hidden_states], self.norm2, self.nonlinearity, channel_norm=True, fp32_stats=True)
         hidden_states = self.conv2(hidden_states)
 
         if self.norm3 is not None:
-            inputs = self.norm3(inputs)
+            inputs = vae_ops.pixel_norm_silu([inputs], self.norm3, None, channel_norm=True, fp32_stats=True)
 
         if self.conv_shortcut is not None:
             inputs = self.conv_shortcut(inputs)
 
-        hidden_states = hidden_states + inputs
-        return hidden_states
+        return hidden_states.add_(inputs)
 
 
 class WanUpsample(nn.Upsample):
@@ -373,7 +365,8 @@ class WanUpsample(nn.Upsample):
     """
 
     def forward(self, x):
-        return super().forward(x.float()).type_as(x)
+        # nearest-exact copies values: upsampling in the input's dtype gives the same tensor without its float32 copy
+        return super().forward(x)
 
 
 class WanResample(nn.Module):
@@ -703,6 +696,7 @@ class TurboVAEDDecoder3d(nn.Module):
         if self.use_unpatchify and self.patch_size >= 2:
             conv_out_channels = self.out_channels * self.patch_size * self.patch_size
 
+        self.norm_out = RMSNorm(output_channel, eps=1e-8, elementwise_affine=False)  # no weights: the former inline norm before conv_out
         self.conv_out = TurboVAEDCausalConv3d(
             in_channels=output_channel, out_channels=conv_out_channels, kernel_size=3, stride=1, is_causal=is_causal
         )
@@ -743,13 +737,8 @@ class TurboVAEDDecoder3d(nn.Module):
                 hidden_states_array.append(h)
             hidden_states = torch.stack(hidden_states_array, dim=2)
 
-        # RMSNorm
-        input_dtype = hidden_states.dtype
-        variance = hidden_states.to(torch.float32).pow(2).mean(1, keepdim=True)
-        hidden_states = hidden_states * torch.rsqrt(variance + 1e-8)
-        hidden_states = hidden_states.to(input_dtype)
-
-        hidden_states = self.conv_act(hidden_states)
+        # RMSNorm (no affine) + activation, fused where vae_ops can (the same arithmetic as the former inline norm otherwise)
+        hidden_states = vae_ops.pixel_norm_silu([hidden_states], self.norm_out, self.conv_act, channel_norm=True, fp32_stats=True)
 
         hidden_states = self.conv_out(hidden_states)
 

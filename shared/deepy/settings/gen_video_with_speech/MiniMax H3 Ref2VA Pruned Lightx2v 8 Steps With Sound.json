@@ -10,7 +10,7 @@
     "multi_prompts_gen_type": "PW",
     "audio_prompt_type": "AS",
     "activated_loras": [
-        "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/loras/minimax_h3_lightx2v_ref2v_turbo_8step_alpha8_v1.0_768p_bf16.safetensors"
+        "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/loras/minimax_h3_lightx2v_ref2v_turbo_fusion_8step_v1.0_lite_r32_bf16.safetensors"
     ],
     "loras_multipliers": "1.0",
     "type": "MiniMax H3 Ref2VA Pruned Lightx2v 8 Steps",

@@ -822,6 +822,7 @@ def euler_denoising_loop(
                     generators=[self_refiner_generator, self_refiner_generator],
                     devices=[video_state.latent.device, audio_state.latent.device],
                     noise_masks=[video_state.denoise_mask, audio_state.denoise_mask],
+                    strength=self_refiner_handler.get_strength(step_idx),
                 )
                 if refine_failed or refined_latents is None or any(latent is None for latent in refined_latents):
                     return None, None
@@ -868,6 +869,7 @@ def euler_denoising_loop(
                     generator=self_refiner_generator,
                     device=video_state.latent.device,
                     noise_mask=video_state.denoise_mask,
+                    strength=self_refiner_handler.get_strength(step_idx),
                 )
                 if refine_failed or latents_refined is None:
                     return None, None

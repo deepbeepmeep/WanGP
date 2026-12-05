@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -133,8 +134,7 @@ def _missing(files: tuple[Path, ...]) -> list[Path]:
     return [path for path in files if not path.is_file()]
 
 
-@lru_cache(maxsize=1)
-def dlssg_capabilities() -> dict:
+def _probe_dlssg() -> dict:
     if _missing(DLSSG_FILES) or (os.name != "nt" and not DLSSG_LINUX):
         return {}
     try:
@@ -145,8 +145,31 @@ def dlssg_capabilities() -> dict:
         return {}
 
 
+# The worker's probe (and nvidia-smi for the GPU series) take most of a second: started when this module loads, they run while WanGP
+# goes on starting, and the UI that lists the DLSS choices reads their results.
+_startup_probes = {}
+
+
+def _start_probes():
+    import concurrent.futures
+    pool = concurrent.futures.ThreadPoolExecutor(2, thread_name_prefix="dlss_probe")
+    _startup_probes.update(dlssg=pool.submit(_probe_dlssg), gpu_series=pool.submit(_read_gpu_series))
+    pool.shutdown(wait=False)
+
+
+@lru_cache(maxsize=1)
+def dlssg_capabilities() -> dict:
+    probe = _startup_probes.pop("dlssg", None)
+    return _probe_dlssg() if probe is None else probe.result()
+
+
 @lru_cache(maxsize=1)
 def _gpu_series() -> int:
+    probe = _startup_probes.pop("gpu_series", None)
+    return _read_gpu_series() if probe is None else probe.result()
+
+
+def _read_gpu_series() -> int:
     if os.name != "nt" and not NR_WSL:
         return 0
     try:
@@ -419,6 +442,11 @@ def _nr_canvas_size(width: int, height: int, scale: float) -> tuple[int, int, in
     return target_width, target_height, render_width, render_height, worker_scale
 
 
+def validate_nr_dimensions(width: int, height: int, scale: float) -> str:
+    _, _, render_width, render_height, worker_scale = _nr_canvas_size(width, height, scale)
+    return NeuralRenderingSession.output_size_error(_scaled_dimension(render_width, worker_scale), _scaled_dimension(render_height, worker_scale), scale)
+
+
 def _frame_to_rgba(sample: torch.Tensor, index: int, width: int | None = None, height: int | None = None) -> np.ndarray:
     channels = sample.shape[0]
     frame = sample[:, index].detach()
@@ -458,12 +486,36 @@ class NeuralRenderingSession(Worker):
     DEPTH_SETUP_MAGIC = 0x3152574E
     FRAME_MAGIC = 0x314D5246
     OUT_MAGIC = 0x3154554F
+    # Released depth workers before v1.1.3 cap height at 4320 in both orientations.
+    _FIXED_HEIGHT_WORKERS = {
+        "092e2b7bf476022c59c85a4c11995f8e37109c083a069481e0d5bcbe122c0596",  # v1.0.0 and v1.1.0
+        "1af14d9443ec13b717c41c4e64020b8af81322b027985761c417c3bb37381c19",  # v1.1.1
+        "0d267c770ed74dfafea26cb5cb14146ef6320f26b3e0b576cd42cbdc7f2cb1f1",  # v1.1.2
+    }
+
+    @classmethod
+    def output_size_error(cls, output_width, output_height, requested_scale):
+        canvas = f"DLSS 5 Neural Rendering at x{requested_scale:g} needs a {output_width}x{output_height} output canvas including alignment padding."
+        if max(output_width, output_height) > 7680 or min(output_width, output_height) > 4320:
+            return (
+                f"{canvas} The maximum is 7680 pixels on the long edge and 4320 on the short edge. "
+                "Reduce the scale or resize the source."
+            )
+        if USE_DEPTH_GUIDE and output_height > 4320:
+            if hashlib.sha256(NR_WORKER.read_bytes()).hexdigest() in cls._FIXED_HEIGHT_WORKERS:
+                return (
+                    f"{canvas} The installed worker supports up to 4320 pixels in height. "
+                    "Install DLSS worker bundle v1.1.3 or newer for this portrait size, or reduce the output height."
+                )
+        return ""
 
     def __init__(self, width: int, height: int, frames: int, scale: float, intensity: float = 1.0, quality_scale: float | None = None):
         output_width = _scaled_dimension(width, scale)
         output_height = _scaled_dimension(height, scale)
-        if max(output_width, output_height) > 7680 or min(output_width, output_height) > 4320:
-            raise ValueError(f"DLSS output {output_width}x{output_height} exceeds the 7680x4320 limit")
+        requested_scale = scale if quality_scale is None else quality_scale
+        error = self.output_size_error(output_width, output_height, requested_scale)
+        if error:
+            raise ValueError(error)
         intensity = max(0.0, min(2.0, float(intensity)))
         command = [str(NR_WORKER), "--nr-intensity", f"{intensity:.4f}", "--wangp-video"] if USE_DEPTH_GUIDE else [str(NR_WORKER), "--video"]
         super().__init__(command, HOST_DIR)
@@ -472,18 +524,19 @@ class NeuralRenderingSession(Worker):
         if USE_DEPTH_GUIDE:
             self.process.stdin.write(struct.pack("<10I", self.DEPTH_VIDEO_MAGIC, width, height, output_width, output_height, frames, 0, 60, 0, 0))
         else:
-            _name, perf_quality = NR_MODES[scale if quality_scale is None else quality_scale]
+            _name, perf_quality = NR_MODES[requested_scale]
             self.process.stdin.write(struct.pack("<14I4f", self.VIDEO_MAGIC, width, height, output_width, output_height, 0, frames, perf_quality, 0, 0, 0, 0, 0, 0, intensity, 1.0, 1.0, -1.0))
         self.process.stdin.flush()
+        setup_operation = f"DLSS Neural Rendering setup ({width}x{height} render canvas, {output_width}x{output_height} output)"
         if USE_DEPTH_GUIDE:
-            response = struct.unpack("<6I", self.read_exact(struct.calcsize("<6I"), "DLSS Neural Rendering setup"))
+            response = struct.unpack("<6I", self.read_exact(struct.calcsize("<6I"), setup_operation))
             if response[0] != self.DEPTH_SETUP_MAGIC or response[1]:
                 self.close(abort=True)
                 raise RuntimeError(f"DLSS Neural Rendering depth setup failed (NGX 0x{response[1]:08X}).\n{self.error()}")
             self.render_width, self.render_height = response[2], response[3]
             negotiated_output = response[4], response[5]
         else:
-            response = struct.unpack("<12I", self.read_exact(struct.calcsize("<12I"), "DLSS Neural Rendering setup"))
+            response = struct.unpack("<12I", self.read_exact(struct.calcsize("<12I"), setup_operation))
             if response[0] != self.SETUP_MAGIC or not response[1]:
                 self.close(abort=True)
                 raise RuntimeError(f"DLSS Neural Rendering setup failed (NGX 0x{response[2]:08X}).\n{self.error()}")
@@ -641,3 +694,6 @@ def frame_generate(sample: torch.Tensor, previous_last_frame: torch.Tensor | Non
         output = output[1:]
     result = _from_rgba_frames(output, dtype, device, channels)
     return result, next_previous, fps * scale
+
+
+_start_probes()

@@ -1,0 +1,14 @@
+{
+    "image_mode": 0,
+    "num_inference_steps": 100,
+    "guidance_scale": 5.0,
+    "audio_guidance_scale": 7.0,
+    "flow_shift": 7.0,
+    "sample_solver": "unipc",
+    "video_length": 125,
+    "resolution": "896x512",
+    "image_prompt_type": "",
+    "type": "MAGI-2 Preview 114B",
+    "model_type": "magi2",
+    "prompt_enhancer": "T"
+}

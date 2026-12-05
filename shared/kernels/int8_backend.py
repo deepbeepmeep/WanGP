@@ -46,7 +46,7 @@ _rotated_triton = None  # fused ConvRot Triton kernels for large inputs (Triton 
 _column_triton = None  # the same kernels' quantizer writing in place into a ColumnInput, when WGPKernels is the backend
 _blockwise_triton = None
 _blockwise_required = False
-_kitchen_dlpack_export = None  # (Kitchen module, its own DLPack exporter) while the direct exporter replaces it
+_kitchen_dlpack_export = None  # (Kitchen module, its own DLPack exporter, its own Hadamard builder) while WanGP's replace them
 _prepared_capture_streams = set()
 # Bump when changes to INT8 custom operators invalidate compiled graphs.
 _COMPILE_CACHE_VERSION = 4
@@ -113,6 +113,11 @@ def _probe_kitchen():
 
 
 def _probe_wgpkernels():
+    from shared.kernels import startup_probes
+    return startup_probes.result("int8", _selftest_wgpkernels)
+
+
+def _selftest_wgpkernels():
     if not torch.cuda.is_available():
         return None, "requires a GPU"
     if torch.version.hip is not None and not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx1201"):
@@ -196,15 +201,19 @@ def chunked_rows():
         _chunked_rows.reset(token)
 
 
+def _wgp_gemm_rows(k, path, budget):
+    row_bytes = (2 * k if path == "exact" else k) + 4 * (-(-k // 128) if path == "block" else 1)
+    return max(128, budget // row_bytes // 128 * 128)
+
+
 def _wgp_linear(x, weight, scale, bias, group, precise, act=None, act_weight=None, eps=0.0, residual=None, residual_scale=None, out=None):
     x = _wgp_aligned(x)
     if not (_chunked_rows.get() and CHUNK_SCRATCH_BYTES):
         return _wgp.linear(x, weight, scale, bias, group, precise, act=act, act_weight=act_weight, eps=eps, residual=residual, residual_scale=residual_scale, out=out)
     path = _wgp.choose_path(x, weight, scale, bias, group, precise, act, act_weight, eps)
     (m, k), n = (x.shape[0], weight.shape[1]), weight.shape[0]
-    row_bytes = (2 * k if path == "exact" else k) + 4 * (-(-k // 128) if path == "block" else 1)  # the kernels' own rule (_gemm_path)
-    rows = max(128, CHUNK_SCRATCH_BYTES // row_bytes // 128 * 128)
-    if path in ("lines", "small") or m <= max(128, _wgp.SCRATCH_BYTES // row_bytes // 128 * 128):
+    rows = _wgp_gemm_rows(k, path, CHUNK_SCRATCH_BYTES)
+    if path in ("lines", "small") or m <= _wgp_gemm_rows(k, path, _wgp.SCRATCH_BYTES):
         return _wgp.linear(x, weight, scale, bias, group, precise, mode=path, act=act, act_weight=act_weight, eps=eps, residual=residual, residual_scale=residual_scale, out=out)
     out = torch.empty((m, n), dtype=x.dtype, device=x.device) if out is None else out
     for start in range(0, m, rows):
@@ -669,12 +678,12 @@ def _weight_scale(weight, n, device):
     # bound steps (image models run about a thousand INT8 linears per step)
     if torch.compiler.is_compiling():
         return triton._prepare_weight_scale(weight._scale, n, device)
-    scale = weight.__dict__.get("_kitchen_scale", None)
+    scale = weight.__dict__.get("_float32_scale", None)
     if scale is None:
         from mmgp import allocator
         # A converted weight scale outlives this block. A later block's warmup must not place it in scratch used by an earlier graph.
         with allocator.normal_allocations():
-            scale = weight._kitchen_scale = triton._prepare_weight_scale(weight._scale, n, device)
+            scale = weight._float32_scale = triton._prepare_weight_scale(weight._scale, n, device)
     return scale
 
 
@@ -1113,7 +1122,7 @@ def _wgp_quanto_forward(ctx, input, weight, bias=None):
 class _WgpRowProjection:
     """mmgp row projection (offload.linear_rows) of the INT8 ConvRot and Quanto INT8 layers computed with WGPKernels: the input is
     prepared once (rotated and quantized for the path chosen with the first module's weight), shared by the modules of the same rotation
-    group and precision, and each range of output rows is the same linear on a view of the weight rows. The prepared input is at most as
+    group, output width and precision, and each range of output rows is the same linear on a view of the weight rows. The prepared input is at most as
     large as the input it replaces (prepare_linear_input releases it)."""
     @staticmethod
     def supports(module, x):
@@ -1130,11 +1139,12 @@ class _WgpRowProjection:
     @staticmethod
     def key(module):
         group = module._convrot_group_size if module.weight_qtype.name == "qint8_convrot" else 0
-        return "wgp_rows", group, hasattr(module, "_int8_residual_forward")
+        # WGPKernels chooses the activation format by GEMM shape. GQA projections can pick different formats.
+        return "wgp_rows", group, hasattr(module, "_int8_residual_forward"), module.out_features
 
     @staticmethod
     def prepare(module, x):
-        _, group, precise = _WgpRowProjection.key(module)
+        _, group, precise, _ = _WgpRowProjection.key(module)
         return _wgp.prepare(x, group, _wgp_path(module, x, group, precise))
 
     @staticmethod
@@ -1145,7 +1155,7 @@ class _WgpRowProjection:
         are quantized by ranges into a bounded scratch, then copied over 16-bit rows already read: row r's INT8 bytes [r K, (r + 1) K)
         lie in the 16-bit rows below r / 2 + 1, so a range [a, b) is safe once b <= 2 a (the first one from its scratch alone). The
         same values as prepare(); None (x untouched) for another path."""
-        _, group, precise = _WgpRowProjection.key(module)
+        _, group, precise, _ = _WgpRowProjection.key(module)
         path = _wgp_path(module, x, group, precise)
         if path not in ("block", "row") or not x.is_contiguous() or x.element_size() != 2:
             return None
@@ -1168,7 +1178,7 @@ class _WgpRowProjection:
         """prepare() of rows [start, start + len(x)) of an input of `rows` rows (an offload.RowSource), into prepared, None for the first
         range: its path, chosen on that range (the rows of a source span several thousands: the block path where m decides), serves
         every range. Rows are prepared on their own: the same as preparing the whole input."""
-        _, group, precise = _WgpRowProjection.key(module)
+        _, group, precise, _ = _WgpRowProjection.key(module)
         part = _wgp.prepare(x, group, _wgp_path(module, x, group, precise) if prepared is None else prepared.path)
         if prepared is None:
             whole = lambda t: None if t is None else t.new_empty((rows, *t.shape[1:]))
@@ -1178,6 +1188,18 @@ class _WgpRowProjection:
             if into is not None:
                 into.copy_(value)
         return prepared
+
+    @staticmethod
+    def block_form(module, rows):
+        """The 'block' form (ConvRot group, 128 columns per scale) a range of `rows` rows of this module's input is prepared in, whatever its
+        values (an outside quantizer may then make it: offload.prepare_rows), None where the path is chosen on the input."""
+        _, group, precise, _ = _WgpRowProjection.key(module)
+        return (group, 128) if not precise and rows > _wgp.DECIDE_MAX_ROWS else None
+
+    @staticmethod
+    def block_prepared(module, q, scales, dtype):
+        """The prepared input of INT8 rows q and their scales (rows, K / 128), made in the 'block' form by an outside quantizer."""
+        return _wgp.Prepared("block", q, None, scales, dtype)
 
     @staticmethod
     def prepare_into_at(module, prepared, x, counter, first, step):
@@ -1194,6 +1216,18 @@ class _WgpRowProjection:
         weight, bias = module.qweight, module.bias
         scale = _weight_scale(weight, weight._data.shape[0], weight._data.device)[start:stop]
         bias = None if bias is None else bias[start:stop].to(prepared.dtype)
+        # A GEMM on the last short tile can round differently. Keep the layer's normal tiling for a full projection.
+        if start == 0 and stop == module.out_features and prepared.path not in ("lines", "small"):
+            count, width = prepared.x.shape
+            rows = _wgp_gemm_rows(width, prepared.path, _wgp.SCRATCH_BYTES)
+            if count > rows:
+                if _chunked_rows.get() and CHUNK_SCRATCH_BYTES:
+                    rows = _wgp_gemm_rows(width, prepared.path, CHUNK_SCRATCH_BYTES)
+                out = torch.empty((count, stop), device=prepared.x.device, dtype=prepared.dtype)
+                for first in range(0, count, rows):
+                    last = min(first + rows, count)
+                    _wgp.linear_prepared(prepared.rows(first, last), weight._data, scale, bias, out=out[first:last])
+                return out
         return _wgp.linear_prepared(prepared, weight._data[start:stop], scale, bias)
 
     @staticmethod
@@ -1423,10 +1457,29 @@ class _Int8RowProjection:
     @staticmethod
     def prepare(module, x):
         from shared.qtypes.int8_convrot import _rotate_activation
-        x = _rotate_activation(x, getattr(module, "_convrot_group_size", 0))
-        if (_backend == "triton" and x.is_cuda and not triton._prefer_native_quanto_path(x)):
-            return triton._TRITON_MODULE.prepare_blockscale_input(x, module.out_features)
-        return x
+        group = getattr(module, "_convrot_group_size", 0)
+        if (_backend == "triton" and x.is_cuda and not triton._prefer_native_quanto_path(x)):  # rotated chunk by chunk, never whole in 16 bits
+            return triton._TRITON_MODULE.prepare_blockscale_input(x, module.out_features, (lambda part: _rotate_activation(part, group)) if group else None)
+        return _rotate_activation(x, group)
+
+    @staticmethod
+    def block_form(module, rows):
+        """With the Triton backend, the 'block' form (ConvRot group, the K tile of its GEMM: columns per scale) that prepare() gives `rows`
+        rows of this module's input (prepare_blockscale_input), so that an outside quantizer may make it (offload.prepare_rows: the norm,
+        modulation and quantization of shared.kernels.norm_quant_triton in one pass, the rotation in FP32 rather than 16 bits). None with
+        PyTorch, rows the native path takes, or a group or tile that quantizer does not make."""
+        group = getattr(module, "_convrot_group_size", 0)
+        if (_backend != "triton" or triton._TRITON_MODULE is None or rows <= triton._NATIVE_FALLBACK_MAX_M or group not in (0, 16, 64, 256)
+                or module.in_features % 256):
+            return None
+        block = triton._TRITON_MODULE._select_triton_int8_config(rows, module.in_features, module.out_features, device=module.qweight._data.device, kernel_kind="fused")[2]
+        return (group, block) if block in (64, 128, 256) else None
+
+    @staticmethod
+    def block_prepared(module, q, scales, dtype):
+        """prepare()'s form of INT8 rows q and their scales (rows, K / the K tile), made in the 'block' form by an outside quantizer."""
+        m, k = q.shape
+        return q, scales, dtype, triton._TRITON_MODULE._select_triton_int8_config(m, k, module.out_features, device=q.device, kernel_kind="fused")
 
     @staticmethod
     def slice_input(prepared, start, stop):  # rows of the input (offload.linear_input_rows): every row is computed on its own
@@ -1497,6 +1550,19 @@ class _KitchenRowProjection:
         return q, scales, x.dtype
 
     @staticmethod
+    def block_form(module, rows):
+        """The 'block' form (ConvRot group, 0: one FP32 scale per row) of prepare(), so that an outside quantizer may make it
+        (offload.prepare_rows: shared.kernels.norm_quant_triton, the norm, modulation, rotation and quantization in one pass, in FP32).
+        The rows count only through supports(), which chose this projection."""
+        convrot = module.weight_qtype.name == "qint8_convrot"
+        return (256 if convrot else 0, 0)
+
+    @staticmethod
+    def block_prepared(module, q, scales, dtype):
+        """prepare()'s form of INT8 rows q and their scales (rows, 1), made in the 'block' form by an outside quantizer."""
+        return q, scales, dtype
+
+    @staticmethod
     def slice_input(prepared, start, stop):  # rows of the input (offload.linear_input_rows)
         q, scales, dtype = prepared
         return q[start:stop], scales[start:stop], dtype
@@ -1532,7 +1598,7 @@ def configure(selection, verbose_level=0, *, resolved=None):
     kernel_policy.configure_families(selection)
     previous_backend = _backend
     if _kitchen_dlpack_export is not None:
-        _kitchen_dlpack_export[0]._wrap_for_dlpack = _kitchen_dlpack_export[1]
+        _kitchen_dlpack_export[0]._wrap_for_dlpack, _kitchen_dlpack_export[0]._build_hadamard = _kitchen_dlpack_export[1:]
         _kitchen_dlpack_export = None
     if _original_forward is not None:
         from optimum.quanto.tensor.weights import qbytes
@@ -1567,8 +1633,12 @@ def configure(selection, verbose_level=0, *, resolved=None):
         _kitchen = module
         _kitchen_hip = torch.version.hip is not None
         if not _kitchen_hip:
-            _kitchen_dlpack_export = (module, module._wrap_for_dlpack)
+            from shared.qtypes.int8_convrot import _regular_hadamard
+            _kitchen_dlpack_export = (module, module._wrap_for_dlpack, module._build_hadamard)
             module._wrap_for_dlpack = _export_dlpack
+            # Kitchen's unfused ConvRot route (Turing's 48 KiB shared memory, k >= 4096) reads a Hadamard from its own cache, which CUDA
+            # graphs reject: WanGP's is the same matrix, registered as a graph constant
+            module._build_hadamard = _regular_hadamard
         if not _kitchen_hip and not module._DISABLE_CUTLASS_INT8:
             capability = torch.cuda.get_device_capability()
             _sm120_cutlass = capability == (12, 0)

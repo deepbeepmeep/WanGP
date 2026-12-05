@@ -48,7 +48,7 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--settings", type=str, default="settings", help="Path to settings folder")
     add("--config", type=str, default="", help=f"Path to config folder for {config_filename} and queue.zip")
     add("--profile", type=str, default=-1, help="Profile No")
-    add("--verbose", type=str, default=1, help="Verbose level")
+    add("--verbose", type=str, default=1, help="Verbosity level (default: 1). Level 2 or higher shows WGPKernels autotuning details.")
     add("--log-timestamp", dest="log_timestamp", type=_arg_on_off, nargs="?", const=True, default=False, metavar="on|off",
         help="Stamp every line WanGP prints to the console with the time of day, for instance '2026-10-12 15:06:41 | '. "
              "Default: off in every mode - a plain run prints exactly what it printed before. 'on' stamps this "
@@ -131,4 +131,10 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
         configure_llm_io(args.llm_io)
     if args.ask_deepy and not _arg_provided(argv, "--verbose"):
         args.verbose = "0"
+    try:
+        import wgpkernels
+    except ImportError:
+        pass  # Optional on installations using other kernel backends.
+    else:
+        wgpkernels.verbose_level = int(args.verbose)
     return args

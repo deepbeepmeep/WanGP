@@ -452,17 +452,20 @@ def attention(q, k, v, chunk_bytes=64 << 20):
     return out
 
 
-def pixel_norm_silu(x_list, norm, act, *, channel_norm):
+def pixel_norm_silu(x_list, norm, act, *, channel_norm, fp32_stats=False):
+    """act(norm(x)) for a weightless per-pixel RMS norm over the channels; act a SiLU, a ReLU or None (the norm alone). The kernels
+    reproduce LTX's PixelNorm (squares and mean in the activation dtype); fp32_stats for a norm whose statistics are FP32 (an RMSNorm
+    computing in FP32: in FP16 the 16-bit squares overflow above 256), Triton only."""
     x = take(x_list)
-    valid = (cuda_inference(x, dtypes=_DTYPES, approximate=True) and x.ndim == 5 and x.numel() > 0 and channel_norm
-             and isinstance(act, torch.nn.SiLU))
-    family = choose("PixelNorm + SiLU", wgpkernels=valid and native_ops.available(x.device),
+    code = 0 if isinstance(act, torch.nn.SiLU) else 1 if isinstance(act, torch.nn.ReLU) else 2 if act is None else None
+    valid = cuda_inference(x, dtypes=_DTYPES, approximate=True) and x.ndim == 5 and x.numel() > 0 and channel_norm and code is not None
+    family = choose("PixelNorm + SiLU" if code == 0 else "PixelNorm", wgpkernels=valid and code == 0 and not fp32_stats and native_ops.available(x.device),
                     triton=valid and _stream is not None and _conv.supported(x.device))
     if family == "wgpkernels":
         return native_ops.implementation.pixel_norm_silu(x, norm.eps)
     if family == "triton":
-        return _stream.norm_silu(x, norm.eps)
-    return act(norm(x))
+        return _stream.norm_silu(x, norm.eps, code, fp32_stats)
+    return norm(x) if act is None else act(norm(x))
 
 
 def temporal_conv(conv, parts):

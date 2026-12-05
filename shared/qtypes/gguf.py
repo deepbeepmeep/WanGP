@@ -1,4 +1,5 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+import weakref
 import ast
 import ctypes
 import functools
@@ -627,6 +628,9 @@ def load_gguf_state_dict(
     parsed = _gguf_get_index(file_path)
     orig_shapes = dict(parsed.orig_shapes)
     mmap_data = np.memmap(file_path, mode="r")
+    from mmgp import read_ahead  # a read-only view: its weights not in RAM may be read by the drive straight into the staging buffers
+    read_ahead.register_view(mmap_data.ctypes.data, int(mmap_data.nbytes), file_path, 0)
+    weakref.finalize(mmap_data._mmap, read_ahead.unregister_view, mmap_data.ctypes.data)
     if verboseLevel >= 2:
         try:
             from mmgp import safetensors2
@@ -1599,7 +1603,7 @@ class GGUFWeightTensor(QTensor):
 
         return dense_rows.reshape(*input.shape, embedding_dim)
 
-    def linear(self, input, bias=None):
+    def linear(self, input, bias=None, *, packed_only=False):
         if torch.is_tensor(input):
             target_dtype = _resolve_default_dtype(self._gguf_default_dtype, fallback=input.dtype)
             target_device = input.device
@@ -1616,6 +1620,8 @@ class GGUFWeightTensor(QTensor):
             fast_out = _try_llamacpp_cuda_linear(self, input, bias, target_dtype)
             if fast_out is not None:
                 return fast_out
+        if packed_only:
+            raise RuntimeError(f"A packed linear kernel for {self._tensor_type.name} is required on {target_device}.")
         _gguf_log_once(f"torch_linear_{self._tensor_type.name}", f"[GGUF] linear backend=PyTorch dense weight materialization for {self._tensor_type.name}.")
         weight = self.dequantize(dtype=target_dtype, device=target_device)
         if torch.is_tensor(input) and input.dtype != weight.dtype:
@@ -1787,10 +1793,11 @@ offload.register_row_projection(_GGUF_ROW_PROJECTION)
 class GGUFFirstRowsLinear(torch.nn.Module):
     """Zero-copy linear view over a contiguous prefix of GGUF weight rows."""
 
-    def __init__(self, source: torch.nn.Module, row_count: int):
+    def __init__(self, source: torch.nn.Module, row_count: int, *, packed_only=False):
         super().__init__()
         self.register_parameter("weight", source.weight)
         self.row_count = int(row_count)
+        self.packed_only = packed_only
         object.__setattr__(self, "_cached_raw", None)
         object.__setattr__(self, "_cached_weight", None)
 
@@ -1805,6 +1812,8 @@ class GGUFFirstRowsLinear(torch.nn.Module):
         full_rows, in_features = map(int, source_weight._tensor_shape)
         if not 0 < self.row_count <= full_rows or source_weight._data.numel() % full_rows:
             raise RuntimeError(f"Cannot make a {self.row_count}-row view of GGUF weight {tuple(source_weight._tensor_shape)}.")
+        if self.packed_only and self.row_count == full_rows:
+            return source_weight.linear(input, packed_only=self.packed_only)
         source_raw = source_weight._data
         if self._cached_raw is not source_raw:
             row_bytes = source_raw.numel() // full_rows
@@ -1812,7 +1821,7 @@ class GGUFFirstRowsLinear(torch.nn.Module):
             weight = GGUFWeightTensor.create(raw, (self.row_count, in_features), (in_features, 1), source_weight.dtype, tensor_type=source_weight._tensor_type, tensor_shape=(self.row_count, in_features))
             object.__setattr__(self, "_cached_raw", source_raw)
             object.__setattr__(self, "_cached_weight", weight)
-        return self._cached_weight.linear(input)
+        return self._cached_weight.linear(input, packed_only=self.packed_only)
 
 
 _DRAFT_HEAD_GROUPS, _DRAFT_HEAD_KEEP = 256, 4  # the rows scored exactly at each draft: the 4 best of each of 256 groups of the head's one-bit copy
@@ -1820,14 +1829,44 @@ _DRAFT_HEAD_FLOOR = -30000.0  # the logit of the other rows: no probability, and
 _DRAFT_HEAD_DISABLED = "draft_candidates" in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the whole head at each draft, to compare
 
 
+def _candidate_module(row_count: int, columns: int):
+    """The kernel package when it selects candidate rows on this GPU for a head of this shape, else None."""
+    module = _gguf_cuda_module() if _gguf_cuda_kernels_enabled() and torch.cuda.is_available() else None
+    if _DRAFT_HEAD_DISABLED or module is None or not hasattr(module, "head_group_bits") or not module.has_head_candidates(torch.cuda.current_device()):
+        return None
+    return module if row_count % _DRAFT_HEAD_GROUPS == 0 and _DRAFT_HEAD_KEEP <= row_count // _DRAFT_HEAD_GROUPS <= 1024 and columns % 128 == 0 and columns <= 8192 else None
+
+
 def draft_candidates_supported(source: torch.nn.Module, row_count: int) -> bool:
     """GGUFCandidateRowsLinear serves this head: the GGUF kernel package has its selection kernel for this GPU and the head's shape fits it."""
-    module = _gguf_cuda_module() if _gguf_cuda_kernels_enabled() and torch.cuda.is_available() else None
     weight = getattr(source, "weight", None)
-    if _DRAFT_HEAD_DISABLED or module is None or not hasattr(module, "head_group_bits") or not module.has_head_candidates(torch.cuda.current_device()) or not isinstance(weight, GGUFWeightTensor):
-        return False
-    columns = int(weight._tensor_shape[1])
-    return row_count % _DRAFT_HEAD_GROUPS == 0 and _DRAFT_HEAD_KEEP <= row_count // _DRAFT_HEAD_GROUPS <= 1024 and columns % 128 == 0 and columns <= 8192
+    return isinstance(weight, GGUFWeightTensor) and _candidate_module(row_count, int(weight._tensor_shape[1])) is not None
+
+
+def _candidate_tensors(module, row_count: int, dense_rows):
+    """(group bits, scales as int32 bits, row ids) of the one-bit copy of a head's first row_count rows; dense_rows(start, stop): those rows
+    in float32 on the GPU, built by chunks (about 100 MB at a time) and kept on the CPU, dealt into groups by a fixed shuffle."""
+    bits, scales = [], []
+    for start in range(0, row_count, 1024):
+        chunk_bits, chunk_scale = module.head_sign_bits(dense_rows(start, min(start + 1024, row_count)))
+        bits.append(chunk_bits.cpu())
+        scales.append(chunk_scale.cpu())
+    shuffle = torch.randperm(row_count, generator=torch.Generator(device="cpu").manual_seed(0), device="cpu")
+    return module.head_group_bits(torch.cat(bits)[shuffle], _DRAFT_HEAD_GROUPS), torch.cat(scales)[shuffle].contiguous().view(torch.int32), shuffle.to(torch.int32)
+
+
+def dense_head_candidates(weight: torch.Tensor, row_count: int):
+    """The one-bit copy (group bits, scales as int32 bits, row ids) of the first row_count rows of a dense (BF16 / FP16 / FP32) head, for
+    select_candidate_rows, or None when the kernel package does not select candidates on this GPU or for this shape."""
+    module = _candidate_module(row_count, int(weight.shape[1]))
+    if module is None or weight.shape[0] < row_count:
+        return None
+    return _candidate_tensors(module, row_count, lambda start, stop: weight[start:stop].to("cuda", torch.float32))
+
+
+def select_candidate_rows(input: torch.Tensor, bits: torch.Tensor, scale: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    """The ids (int64) of the head rows a one-bit copy ranks best for one input row: the _DRAFT_HEAD_KEEP best of each of _DRAFT_HEAD_GROUPS groups."""
+    return _gguf_cuda_module().head_candidates(input, bits, scale.view(torch.float32), ids, _DRAFT_HEAD_GROUPS, _DRAFT_HEAD_KEEP)[0].long()
 
 
 class GGUFCandidateRowsLinear(GGUFFirstRowsLinear):
@@ -1839,24 +1878,18 @@ class GGUFCandidateRowsLinear(GGUFFirstRowsLinear):
     the tokens left out hold 0.1 % of its probability at a temperature of 0.6 (0.4 % at 1);
     a token missed is a draft less likely to be accepted, never a different output: the verification does not depend on the drafts."""
 
-    def __init__(self, source: torch.nn.Module, row_count: int):
-        super().__init__(source, row_count)
+    def __init__(self, source: torch.nn.Module, row_count: int, *, packed_only=False):
+        super().__init__(source, row_count, packed_only=packed_only)
         weight = source.weight
         values, size = _quantization_sizes(weight._tensor_type)
         full_rows, columns = map(int, weight._tensor_shape)
         raw = weight._data.reshape(full_rows, -1)
-        dequantize, module = _DEQUANTIZE_FUNCTIONS[_quantization_type(weight._tensor_type)], _gguf_cuda_module()
-        device = torch.device("cuda")  # built on the GPU by chunks of rows (about 100 MB at a time), kept as buffers that MMGP places with the model
-        bits, scales = [], []
-        for start in range(0, self.row_count, 1024):
-            dense = dequantize(raw[start:min(start + 1024, self.row_count)].to(device).reshape(-1, size), values, size, torch.float32).reshape(-1, columns)
-            chunk_bits, chunk_scale = module.head_sign_bits(dense)
-            bits.append(chunk_bits.cpu())
-            scales.append(chunk_scale.cpu())
-        shuffle = torch.randperm(self.row_count, generator=torch.Generator(device="cpu").manual_seed(0), device="cpu")
-        self.register_buffer("candidate_bits", module.head_group_bits(torch.cat(bits)[shuffle], _DRAFT_HEAD_GROUPS), persistent=False)  # by group and by part of a row: read as contiguous runs
-        self.register_buffer("candidate_scale", torch.cat(scales)[shuffle].contiguous().view(torch.int32), persistent=False)  # float32 kept as its bits: no dtype conversion touches it
-        self.register_buffer("candidate_ids", shuffle.to(torch.int32), persistent=False)
+        dequantize = _DEQUANTIZE_FUNCTIONS[_quantization_type(weight._tensor_type)]
+        dense_rows = lambda start, stop: dequantize(raw[start:stop].to("cuda").reshape(-1, size), values, size, torch.float32).reshape(-1, columns)
+        bits, scale, ids = _candidate_tensors(_gguf_cuda_module(), self.row_count, dense_rows)  # kept as buffers that MMGP places with the model
+        self.register_buffer("candidate_bits", bits, persistent=False)  # by group and by part of a row: read as contiguous runs
+        self.register_buffer("candidate_scale", scale, persistent=False)  # float32 kept as its bits: no dtype conversion touches it
+        self.register_buffer("candidate_ids", ids, persistent=False)
         # the candidates' quantized rows, gathered at each draft: one buffer for every graph that drafts, instead of a temporary in each graph's own memory
         self.register_buffer("candidate_rows", torch.empty((_DRAFT_HEAD_GROUPS * _DRAFT_HEAD_KEEP, raw.shape[1]), dtype=torch.uint8), persistent=False)
 
@@ -1865,15 +1898,21 @@ class GGUFCandidateRowsLinear(GGUFFirstRowsLinear):
         source_raw = source_weight._data
         if not (input.is_cuda and bits.device == input.device and gathered.device == input.device and source_raw.device == input.device and input.numel() == input.shape[-1] and input.dtype in (torch.float16, torch.bfloat16, torch.float32)):
             return super().forward(input)  # several rows at once, or weights not placed with the input: the whole head
-        module = _gguf_cuda_module()
-        full_rows, in_features = map(int, source_weight._tensor_shape)
-        count = _DRAFT_HEAD_GROUPS * _DRAFT_HEAD_KEEP
-        index = module.head_candidates(input, bits, self.candidate_scale.view(torch.float32), self.candidate_ids, _DRAFT_HEAD_GROUPS, _DRAFT_HEAD_KEEP)[0].long()
-        rows = GGUFWeightTensor.create(torch.index_select(source_raw.reshape(full_rows, -1), 0, index, out=gathered), (count, in_features), (in_features, 1), source_weight.dtype, tensor_type=source_weight._tensor_type, tensor_shape=(count, in_features))
-        exact = rows.linear(input)
-        _gguf_log_once("draft_candidates", f"[GGUF][llama.cpp CUDA] draft head: {count} candidate rows of {self.row_count} scored at each draft (one-bit copy of the head, {bits.numel() * 4 >> 20} MB).")
+        exact, index = self.score_candidates(input)
         logits = torch.full((*input.shape[:-1], self.row_count), _DRAFT_HEAD_FLOOR, dtype=exact.dtype, device=exact.device)
         return logits.scatter_(-1, index.view(*([1] * (input.dim() - 1)), -1), exact)
+
+    def score_candidates(self, input: torch.Tensor):
+        """Scores and indices of the selected rows, for draft chains that consume the compact distribution."""
+        source_weight, bits, gathered = self.weight, self.candidate_bits, self.candidate_rows
+        source_raw = source_weight._data
+        full_rows, in_features = map(int, source_weight._tensor_shape)
+        count = _DRAFT_HEAD_GROUPS * _DRAFT_HEAD_KEEP
+        index = select_candidate_rows(input, bits, self.candidate_scale, self.candidate_ids)
+        rows = GGUFWeightTensor.create(torch.index_select(source_raw.reshape(full_rows, -1), 0, index, out=gathered), (count, in_features), (in_features, 1), source_weight.dtype, tensor_type=source_weight._tensor_type, tensor_shape=(count, in_features))
+        exact = rows.linear(input, packed_only=self.packed_only)
+        _gguf_log_once("draft_candidates", f"[GGUF][llama.cpp CUDA] draft head: {count} candidate rows of {self.row_count} scored at each draft (one-bit copy of the head, {bits.numel() * 4 >> 20} MB).")
+        return exact, index
 
 
 @torch.library.custom_op("wangp_gguf::linear_fused", mutates_args=())
@@ -2387,10 +2426,10 @@ from mmgp.expert_compute import ExpertFormat
 class GgufExperts(ExpertFormat):
     """gate_exps and up_exps: uint8 [experts, intermediate, row bytes] rows of hidden values, down_exps: uint8 [experts, hidden, row bytes] rows of
     intermediate values, in the ggml block format of each tensor (a bank's blocks: the three ggml types, read from the row widths). The CPU kernels
-    run in place (shared.kernels.cpu_linear), the GPU kernels read the same rows (shared.kernels.expert_gguf_triton)."""
+    read these rows in place. Inkling's soft-capped experts use the native GGUF GPU package."""
     name = "gguf"
     reports_usage = True
-    _TYPES = tuple(int(gguf.GGMLQuantizationType[name]) for name in ("IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL")) + (int(GgmlExtraQuantizationType.Q2_0),) if gguf is not None else ()
+    _TYPES = tuple(int(gguf.GGMLQuantizationType[name]) for name in ("IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL", "IQ1_S", "IQ1_M", "IQ2_XS", "IQ2_XXS")) + (int(GgmlExtraQuantizationType.Q2_0),) if gguf is not None else ()
 
     @staticmethod
     def _width(type, columns):
@@ -2421,7 +2460,7 @@ class GgufExperts(ExpertFormat):
         gate, up, down = self._addresses(bank)
         job = cpu_linear.MoeJob(gate=gate, up=up, down=down, payload=payload, resident=resident, usage=bank.usage.data_ptr(), out=out, gate_type=bank.blocks[0], up_type=bank.blocks[1], down_type=bank.blocks[2],
                                 tokens=tokens, h=bank.hidden, i=bank.intermediate, experts=bank.num_experts, topk=topk, threads=threads, tail_rank=bank.tail_rank if tokens <= bank.TAIL_WINDOW else 0, status=0,
-                                share=None if share is None else ctypes.pointer(share), share_rows=share_rows)
+                                share=None if share is None else ctypes.pointer(share), share_rows=share_rows, gate_cap=bank.caps[0] if bank.caps else 0., up_cap=bank.caps[1] if bank.caps else 0.)
         return job, cpu_linear.moe_host_function()
 
     def cpu_share(self, fields):
@@ -2446,13 +2485,16 @@ class GgufExperts(ExpertFormat):
 
     def cpu_forward(self, bank, x, ids, probabilities, resident, out, tokens, topk, threads):
         from shared.kernels import cpu_linear
-        return cpu_linear.moe_forward(*self._addresses(bank), bank.blocks, x, ids, probabilities, resident, out, tokens, bank.hidden, bank.intermediate, bank.num_experts, topk, threads)
+        return cpu_linear.moe_forward(*self._addresses(bank), bank.blocks, x, ids, probabilities, resident, out, tokens, bank.hidden, bank.intermediate, bank.num_experts, topk, threads, bank.caps or (0., 0.))
 
     def doorbell(self, device):
         from shared.kernels import cpu_linear, host_doorbell
         return (host_doorbell, cpu_linear.moe_server_function()) if host_doorbell.supported(device) else None
 
     def gpu_forward(self, bank, x, ids, probabilities, pointers, out=None, mid=None):
+        if bank.caps:
+            from llamacpp_gguf_cuda import routed_iq
+            return routed_iq.forward(x, ids, probabilities, pointers, bank.intermediate, bank.blocks, bank.caps, out=out, mid=mid)
         from shared.kernels import expert_gguf_triton
         return expert_gguf_triton.forward(x, ids, probabilities, pointers, bank.intermediate, bank.blocks, out=out, mid=mid)
 
@@ -2465,14 +2507,15 @@ class GgufExperts(ExpertFormat):
         return kernel_policy.allow_approximate()
 
     def gpu_pass(self, bank, x, host_ids, probabilities, order, zero=False):
+        if bank.caps:
+            from llamacpp_gguf_cuda import routed_iq
+            return routed_iq.GroupedPass(x, host_ids, probabilities, bank.intermediate, bank.blocks, bank.caps, order, zero=zero)
         from shared.kernels import expert_gguf_groups
         return expert_gguf_groups.prompt_pass(x, host_ids, probabilities, bank.intermediate, bank.blocks, order, zero)
 
     @staticmethod
     def _matrix(raw, type, rows, columns):
-        type = _quantization_type(type)
-        values, size = _quantization_sizes(type)
-        return _DEQUANTIZE_FUNCTIONS[type](raw.reshape(-1, size), values, size, torch.float32).reshape(rows, columns)
+        return _gguf_dequantize_tensor(raw, _quantization_type(type), (rows, columns), torch.float32)
 
     def dequantize(self, bank, tensors):
         gate = self._matrix(tensors["gate_exps"], bank.blocks[0], bank.intermediate, bank.hidden)

@@ -42,9 +42,10 @@ class MagiVAE(Wan2_2_VAE):
     nothing, or left it to the decoder's table of frame sizes, which ignores the card)."""
     # TurboVAED (FP16), exact tiles (TurboVAED.decode_to_ram: each window by tiles with their halo, the whole-frame result within a
     # rounding): megapixels of a tile (clipped to the frame) and GiB above the weights (+ 10 %), measured at 1280x704 x 121; the
-    # length of the clip does not count (windows of 7 latent frames). Larger tiles are faster: 1280x704 x 121 in 8.1 s with tiles of
-    # 256 pixels, 7.0 s with 384, 6.6 s with 512, 5.6 s with 768 or 1024, 5.4 s whole (blended tiles of 256 before: 10.6 s).
-    TURBO_COSTS = {"weights": 0.2, "decode": [(0.0655, 1.6), (0.147, 2.83), (0.262, 4.62), (0.541, 8.2), (0.721, 10.8), (0.901, 14.3)]}
+    # length of the clip does not count (windows of 7 latent frames). Larger tiles are faster: 1280x704 x 121 in 5.3 s with tiles of
+    # 256 pixels, 4.3 s with 384, 4.1 s with 512, 3.3 s with 768 or 1024, 3.0 s whole (fused per-pixel norms and Triton temporal
+    # convolutions; 8.1 / 7.0 / 6.6 / 5.6 / 5.4 s and 1.45x these costs before).
+    TURBO_COSTS = {"weights": 0.2, "decode": [(0.0655, 1.16), (0.147, 1.97), (0.262, 3.15), (0.541, 5.43), (0.721, 7.24), (0.901, 9.88)]}
     turbo_tile = None  # pixels of a decoded tile (0: whole frames), chosen by get_VAE_tile_size; None: not chosen
 
     def get_VAE_tile_size(self, vae_config, device_mem_capacity, mixed_precision, output_height=None, output_width=None):

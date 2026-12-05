@@ -138,7 +138,7 @@ class OpenCodeBackend:
     @staticmethod
     def _utf8_sse_lines(response):
         response.encoding = "utf-8"
-        return response.iter_lines(decode_unicode=True)
+        return response.iter_lines(decode_unicode=True, delimiter="\n")  # not str.splitlines: U+2028 / U+2029 inside a JSON event would split it
 
     def _server_api(self, timeout: float) -> int | None:
         """The API of the OpenCode server at base_url: 2 (it answers /api/info), 1 (/global/health), None when no server answers."""
@@ -262,7 +262,7 @@ class OpenCodeBackend:
                 raise
 
     def _ensure_session_v2(self, tools: Sequence[dict[str, Any]]) -> None:
-        body: dict[str, Any] = {"permissions": OPENCODE2_PERMISSIONS}
+        body: dict[str, Any] = {"permissions": OPENCODE2_PERMISSIONS if self.toolbox is not None and tools else OPENCODE2_PERMISSIONS[:1]}  # a session without tools is denied WanGP's too: the server shares them between sessions
         if model := self._model():
             body["model"] = {"id": model["modelID"], "providerID": model["providerID"], **({"variant": effort} if (effort := str(self.profile.get("reasoning_effort", "") or "").strip()) else {})}
         self._session_id = str((self._request("POST", "/api/session", json=body).get("data") or {}).get("id", "") or "")
@@ -341,7 +341,7 @@ class OpenCodeBackend:
         body: dict[str, Any] = {
             "parts": [{"type": "text", "text": str(text or "")}],
             "system": self._system_text(system_prompt, tools),
-            "tools": {"*": False, f"{OPENCODE_MCP_SERVER}_*": True},  # OpenCode's own tools stay off, including the ones later versions add
+            "tools": {"*": False, f"{OPENCODE_MCP_SERVER}_*": bool(tools)},  # OpenCode's own tools stay off, including the ones later versions add; WanGP's too in a turn without tools (the server shares them between sessions)
         }
         if model := self._model():
             body["model"] = model
@@ -494,6 +494,10 @@ class OpenCodeBackend:
         if error_box and not self._abort:
             self._call_tool = None
             raise error_box[0]
+        if (error := (result_box.get("info") or {}).get("error")) and not self._abort:  # a failed turn still answers its message, the error in its info: {name, data: {message}}
+            self._call_tool = None
+            details = (error.get("data") or {}) if isinstance(error, dict) else {}
+            raise RuntimeError(f"OpenCode: {details.get('message') or (error.get('name') if isinstance(error, dict) else error) or 'the turn failed'}")
         answer = self._answer_text(result_box)
         final_parts = [part for part in result_box.get("parts", []) if isinstance(part, dict) and part.get("type") == "text"]
         if final_parts:
@@ -526,7 +530,7 @@ class OpenCodeBackend:
                     response.raise_for_status()
                     response.encoding = "utf-8"
                     # events as they arrive: read by blocks, the small ones (server.connected, the end of the turn) would wait for later traffic
-                    for raw_line in response.iter_lines(chunk_size=None, decode_unicode=True):
+                    for raw_line in response.iter_lines(chunk_size=None, decode_unicode=True, delimiter="\n"):
                         if stream_stop.is_set():
                             break
                         line = str(raw_line or "")
@@ -620,8 +624,8 @@ class OpenCodeBackend:
             on_event(BackendEvent("commentary_promote", part, {"item_id": key}))
         return "".join(part for _key, part in final_parts).strip()
 
-    def one_shot(self, text: str, *, system_prompt: str, images: Sequence[str], max_output_tokens: int) -> str:
-        return self.run_turn(text, system_prompt=system_prompt, tools=[], images=images, on_event=lambda _event: None, call_tool=lambda _name, _args: {}, should_stop=lambda: False)
+    def one_shot(self, text: str, *, system_prompt: str, images: Sequence[str], max_output_tokens: int, should_stop: StopCallback | None = None) -> str:
+        return self.run_turn(text, system_prompt=system_prompt, tools=[], images=images, on_event=lambda _event: None, call_tool=lambda _name, _args: {}, should_stop=should_stop or (lambda: False))
 
     def interrupt(self) -> None:
         self._abort = True

@@ -110,7 +110,7 @@ _POINTER_INLINE_Q = True
 
 def _use_pointer_arch(arch):
     """Architectures where the pointer forward wins or TMA is unavailable."""
-    return arch in ((8, 6), (8, 9), (12, 0))
+    return arch in ((8, 6), (8, 9), (12, 0), (12, 1))
 
 
 @_tuned(_TMA_CONFIGS)

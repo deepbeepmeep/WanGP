@@ -11,6 +11,7 @@ import gradio as gr
 from PIL import Image
 
 from shared.utils.hdr import VIDEO_PROMPT_HDR_OUTPUT_FLAG
+from shared.utils.side_files import saved_side_files
 from shared.utils.utils import has_image_file_extension
 from postprocessing import parameter_ui
 
@@ -29,6 +30,7 @@ from . import status_ui
 from . import video_buffers as video
 from .mux_session import MuxSession
 from .run_preparation import ProcessInfoExit, prepare_run
+from shared.utils.svg_files import open_image
 
 
 @dataclass(frozen=True)
@@ -307,10 +309,17 @@ class ProcessRunner:
     def _move_image_output(self, generated_path: str, target_path: str) -> str:
         generated = Path(generated_path)
         target = Path(target_path)
+        if generated.suffix.lower() != target.suffix.lower():  # a processor's own format (an SVG drawing) keeps its extension
+            target = target.with_suffix(generated.suffix)
         target.parent.mkdir(parents=True, exist_ok=True)
         if generated.resolve() == target.resolve():
             return str(target)
         shutil.copy2(str(generated), str(target))
+        companions = saved_side_files(generated)  # the files a processor saved beside its output (an SVG beside its picture) follow it
+        for suffix, companion in companions.items():
+            shutil.copy2(str(companion), str(target.with_name(target.stem + suffix)))
+        if companions:
+            target.with_name(target.name + ".wangp-files.json").write_text(generated.with_name(generated.name + ".wangp-files.json").read_text(encoding="utf-8"), encoding="utf-8")
         return str(target)
 
     def _start_image_process(self, request: RunRequest, process_definition: dict, system_handler, *, process_display_name: str, active_process_strength: float, use_lora_strength_override: bool, active_target_ratio: str, system_target_control: str, batch_internal: bool, batch_name: str, batch_source_path: str):
@@ -429,7 +438,7 @@ class ProcessRunner:
                 image_preview = self._image_preview_from_result(result)
                 try:
                     if image_preview is None:
-                        with Image.open(final_output_path) as preview:
+                        with open_image(final_output_path) as preview:
                             image_preview = preview.copy()
                     if image_preview is not None:
                         try:

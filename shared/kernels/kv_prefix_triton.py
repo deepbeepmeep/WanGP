@@ -62,6 +62,33 @@ def _bits(x):
     return x.dtype == torch.bfloat16 and not device_supported(x.device, torch.bfloat16)
 
 
+@triton.jit(do_not_specialize=["tokens", "xb", "xt", "xh", "db", "dt", "dh", "sb", "st", "sh"])
+def _quantize_q8_kernel(X, DATA, SCALES, tokens, xb, xt, xh, db, dt, dh, sb, st, sh,
+                        HEADS: tl.constexpr, DIM: tl.constexpr, BITS: tl.constexpr, GROUPS: tl.constexpr):
+    batch = tl.program_id(1).to(tl.int64)
+    group = tl.program_id(0).to(tl.int64) * GROUPS + tl.arange(0, GROUPS)
+    token, head = group // (HEADS * (DIM // 32)), group // (DIM // 32) % HEADS
+    sub = group % (DIM // 32)
+    channel = sub[:, None] * 32 + tl.arange(0, 32)[None, :]
+    values = tl.load(X + batch * xb + (token * xt + head * xh)[:, None] + channel, token[:, None] < tokens, 0)
+    values = bf16_bits_to_fp32(values) if BITS else values.to(tl.float32)
+    # PyTorch divides by a scalar via its FP32 reciprocal. Direct division flips some exact half-integer quants.
+    scale = tl.maximum(tl.max(tl.abs(values), 1) * (1. / 127.), 1.e-8)
+    quant = libdevice.rint(tl.div_rn(values, scale[:, None]))
+    tl.store(DATA + batch * db + (token * dt + head * dh)[:, None] + channel, tl.maximum(-127., tl.minimum(127., quant)).to(tl.int8), token[:, None] < tokens)
+    tl.store(SCALES + batch * sb + token * st + head * sh + sub, scale, token < tokens)
+
+
+def quantize_q8_into(x, data, scales):
+    """Write the cache's groups of 32 channels with round-to-nearest-even from the unrounded FP32 scale."""
+    batch, tokens, heads, dim = x.shape
+    bits = _bits(x)
+    _quantize_q8_kernel[(triton.cdiv(tokens * heads * (dim // 32), 32), batch)](
+        x.view(torch.int16) if bits else x, data, scales, tokens, *x.stride()[:3], *data.stride()[:3], *scales.stride()[:3],
+        heads, dim, bits, 32, num_warps=4)
+    torch.autograd.graph.increment_version((data, scales))
+
+
 def dequantize_q8_into(out, data, scales):
     """out (batch, tokens, heads, head_dim) 16-bit = data (batch or 1, tokens, heads, head_dim) int8 times scales (..., head_dim // 32)
     FP16, through their strides (last dimensions contiguous)."""

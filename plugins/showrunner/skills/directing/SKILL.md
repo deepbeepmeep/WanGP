@@ -23,7 +23,10 @@ merges, this document and its actions replace them:
   pictures, the outline, the shots, `template_advice` and `warnings`. Read it first, and again after any long step: the user edits,
   approves, rejects and locks shots while you work. In a long production add `"sequence": "<name>"` to read one sequence's shots in full.
 - Locked shots and cast members are the user's: never change them. A take the user judged keeps the user's verdict. Shots marked
-  `changed_by_user` hold the user's changes: shoot them as they are and keep those changes when you revise them. A write based on a
+  `changed_by_user` hold the user's changes: shoot them as they are and keep those changes when you revise them. A shot marked
+  `prompt_stale` had what happens, its camera or its cast changed by the user after its prompt was written: write its prompt again from
+  the shot as it is now before you render it (render refuses it until then). A take the user approved stays the one in use: a new take
+  you render of that shot lands beside it, and you choose it only when the user asked you to change that shot. A write based on a
   revision the user changed since is refused with the current value: read it again and adapt.
 - Media paths come as you can use them in settings (@aliases or media ids). Use them as given.
 - You direct this production only. When the user's request concerns their other productions ("make it like my other film", "the
@@ -88,8 +91,25 @@ advice's automatic picks.
   picture) as `image_refs` when the shot's settings give none: list the cast ids in `cast` and leave `image_refs` out unless the shot
   needs other pictures too. Never pass a cast picture as `image_start`: a start image becomes the first frame of the shot, so its
   framing, aspect and setting leak into it (a square portrait gives a square take; an indoor photo opens a beach shot indoors).
+- A shot starts on its prompt and references, on a picture (`image_start` in its settings), on a frame of another shot's take
+  (`start_from` {shot, at: start|end}), or goes on from the shot before it in the edit (`continues: true`: their shared overlap frames are
+  left out of its take, so the join is seamless). It ends on its own, on a picture (`image_end`) or on a frame (`end_on`). Use them when the
+  user asks for continuity, a start or end image, or one long take across shots; the tools name a model that can when the shot's cannot.
+- An end picture closes one model window: continued shots, each with its end picture, make a long take that passes through several.
+  A shot that ends on a picture after more than one window is refused at render: `split_shot` cuts it so the second part continues the first.
+- A shot made from another (continued, or a frame of it) goes stale when that shot gets another take or cut: its `stale` says so, and so do
+  the warnings and render's `now_stale`. Render it again after the shot it comes from, or tell the user.
+- A dialogue line with `own: true` holds the user's own recording: it drives the shot whatever its speaker's voice, and `speak` keeps it.
+  It drives its shot even with `voices_from_model` (when its speaker is in the shot's cast): render sends only the user's recordings as the
+  soundtrack and writes no line into that shot's prompt.
+- A shot whose settings hold an `audio_guide` and no `audio_slice` follows that audio (the user's Use my audio, or one you gave): it is
+  the shot's soundtrack, kept as its sound, in place of recordings and of the lines the video model would say. Never replace or remove
+  the user's audio; keep its dialogue lines written for the subtitles. `split_shot` gives each part its `audio_part` ([start_s, end_s]
+  of that audio); a continued part hears the end of the part before it first.
+  A music video carries no lyrics subtitles unless the user asks for them (`edit(song_subtitles=true)`).
 - A lip-synced shot also takes its exact slice of the song as driving audio, with the template of `cast_shots_lip_synced`: set its
-  `audio_slice`. On a cut that plays the song, a shot's `dialogue` holds the lyric sung under it, for the subtitles: `render` never speaks it. Give a shot that shows the singer singing its slice. `render` takes the brief's song, cuts the slice and makes the
+  `audio_slice`. If a shot names the full production song as its guide and leaves out the slice, Shoot takes the excerpt at the shot's position in the song edit and keeps its planned duration.
+  On a cut that plays the song, a shot's `dialogue` holds the lyric sung under it, for the subtitles: `render` never speaks it. Give a shot that shows the singer singing its slice. `render` takes the brief's song, cuts the slice and makes the
   shot's model keep it as its soundtrack, whatever audio choice its template or settings hold; do not cut it yourself.
 - A change of what someone wears or looks like (a user's note "no raincoat in the last two shots") is a look, in a production of any
   length (see Long productions): rewriting the prompts is not enough, the reference picture brings the old outfit back.

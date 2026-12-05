@@ -43,7 +43,7 @@ class OpenCodeBackendTests(unittest.TestCase):
             def close(self):
                 pass
 
-            def iter_lines(self, *, decode_unicode=False):
+            def iter_lines(self, *, decode_unicode=False, delimiter=None):
                 yield "data: " + json.dumps({"type": "session.status", "properties": {"sessionID": "session-1", "status": {"type": "retry", "attempt": 1, "message": "Free usage exceeded", "next": (time.time() + 3600) * 1000}}})
 
         backend._request = request
@@ -51,6 +51,41 @@ class OpenCodeBackendTests(unittest.TestCase):
             backend.run_turn("continue", system_prompt="system", tools=[], images=[], on_event=lambda event: retries.append(event.text) if event.kind == "provider_retry" else None, call_tool=lambda *_args: {}, should_stop=lambda: False)
         self.assertTrue(aborted.is_set())
         self.assertEqual(retries, ["Free usage exceeded"])
+
+    def test_a_turn_without_tools_cannot_reach_wangp_tools(self):
+        # the server shares WanGP's tools between sessions: a nested inspection calling one would wait on the turn that started it
+        requests_made = []
+
+        def request(method, path, **kwargs):
+            requests_made.append((method, path, kwargs.get("json")))
+            return {"id": "ses_1", "data": {"id": "ses_2"}}
+
+        class Events:
+            encoding = ""
+
+            def raise_for_status(self):
+                pass
+
+            def close(self):
+                pass
+
+            def iter_lines(self, *, decode_unicode=False, delimiter=None):
+                return iter(())
+
+        for tools, allowed in (([], False), ([{"type": "function", "function": {"name": "wangp_generate", "description": "", "parameters": {}}}], True)):
+            backend = OpenCodeBackend({"model_catalog": [{"provider": "opencode", "model": "free"}]})
+            backend._session_id, backend._ensure_session, backend._request = "ses_1", lambda *_args: None, request
+            requests_made.clear()
+            with patch("shared.remote_llm.opencode_backend.requests.get", return_value=Events()):
+                backend.run_turn("look", system_prompt="system", tools=tools, images=[], on_event=lambda _event: None, call_tool=lambda *_args: {}, should_stop=lambda: False)
+            body = next(body for _method, path, body in requests_made if path.endswith("/message"))
+            self.assertEqual(body["tools"], {"*": False, "wangp_*": allowed})
+        for toolbox, tools, effects in ((None, [], ["deny"]), (object(), [{"type": "function", "function": {"name": "wangp_generate", "description": "", "parameters": {}}}], ["deny", "allow"])):
+            backend = OpenCodeBackend({}, toolbox=toolbox)
+            backend._api, backend._request, backend._start_bridge = 2, request, lambda _tools: "http://127.0.0.1:1/mcp"
+            requests_made.clear()
+            backend._ensure_session_v2(tools)
+            self.assertEqual([rule["effect"] for rule in requests_made[0][2]["permissions"]], effects)
 
     def test_opencode_2_turn_follows_the_session_events(self):
         backend = OpenCodeBackend({"provider": "fake", "model": "scripted", "model_catalog": [{"provider": "fake", "model": "scripted", "context_window": 32000}]})
@@ -83,7 +118,7 @@ class OpenCodeBackendTests(unittest.TestCase):
             def raise_for_status(self):
                 pass
 
-            def iter_lines(self, *, chunk_size=512, decode_unicode=False):
+            def iter_lines(self, *, chunk_size=512, decode_unicode=False, delimiter=None):
                 yield from stream
 
         backend._request = request
@@ -102,13 +137,34 @@ class OpenCodeBackendTests(unittest.TestCase):
         class Response:
             encoding = "ISO-8859-1"
 
-            def iter_lines(self, *, decode_unicode=False):
-                payload = "data: I’ll generate café images.".encode("utf-8")
-                yield payload.decode(self.encoding) if decode_unicode else payload
+            def iter_lines(self, *, decode_unicode=False, delimiter=None):  # as requests: str.splitlines without a delimiter
+                text = "data: I’ll generate café images.\n".encode("utf-8").decode(self.encoding)
+                yield from text.split(delimiter) if delimiter is not None else text.splitlines()
 
         response = Response()
-        self.assertEqual(list(OpenCodeBackend._utf8_sse_lines(response)), ["data: I’ll generate café images."])
+        self.assertEqual([line for line in OpenCodeBackend._utf8_sse_lines(response) if line], ["data: I’ll generate café images."])  # U+2028 inside an event does not split it
         self.assertEqual(response.encoding, "utf-8")
+
+    def test_a_failed_opencode_1_turn_raises_its_error(self):
+        # OpenCode 1 answers a failed turn's message with the error in its info, not as an HTTP error
+        backend = OpenCodeBackend({"model_catalog": [{"provider": "opencode", "model": "free"}]})
+        backend._session_id, backend._ensure_session = "ses_1", lambda *_args: None
+        backend._request = lambda method, path, **kwargs: {"info": {"error": {"name": "ProviderAuthError", "data": {"message": "Invalid API key"}}}, "parts": []}
+
+        class Events:
+            encoding = ""
+
+            def raise_for_status(self):
+                pass
+
+            def close(self):
+                pass
+
+            def iter_lines(self, *, decode_unicode=False, delimiter=None):
+                return iter(())
+
+        with patch("shared.remote_llm.opencode_backend.requests.get", return_value=Events()), self.assertRaisesRegex(RuntimeError, "Invalid API key"):
+            backend.run_turn("go", system_prompt="system", tools=[], images=[], on_event=lambda _event: None, call_tool=lambda *_args: {}, should_stop=lambda: False)
 
     def test_stop_aborts_without_reverting_session_history(self):
         backend = OpenCodeBackend({"model_catalog": [{"provider": "openai", "model": "gpt"}]})

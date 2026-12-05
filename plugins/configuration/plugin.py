@@ -1,8 +1,10 @@
 from postprocessing import memory as processor_memory
-from shared.kernels import fp8_backend, int8_backend, kernel_policy
+from shared.kernels import fp8_backend, int8_backend, kernel_policy, triton_cache
 from shared import attention_kit, model_dropdowns
+from shared.attention import sagegp_ready, sparsegp_backend
 from shared.cuda_memory import COMPUTE_CACHE_KEY, COMPUTE_CACHE_PATH_DEFAULT, COMPUTE_CACHE_PATH_KEY, RAM_ALLOCATOR_DEFAULT, RAM_ALLOCATOR_KEY, compute_cache_folder, compute_cache_useful
 import gradio as gr
+from mmgp import runtime as mmgp_runtime, read_ahead as mmgp_read_ahead
 from shared.utils.plugins import WAN2GPPlugin
 import copy
 import html
@@ -21,12 +23,12 @@ from shared.deepy.config import DEEPY_VOICE_LANGUAGE_KEY, deepy_voice_language_c
 from shared.deepy.assets import WHISPER_MODEL_CHOICES, WHISPER_MODEL_KEY
 from shared.deepy.voice import VOICE_MODE_KEY, VOICE_MODE_CHOICES, voice_mode
 from shared.deepy.engine import get_or_create_assistant_session
-from shared.gradio import assistant_chat, gradio_queue_focus_patch, model_output_filter, ui_studio
+from shared.gradio import assistant_chat, gradio_queue_focus_patch, media_cache, model_output_filter, ui_studio
 from shared.gradio.hierarchy_selector import HierarchySelector
 from shared import notifications
 from shared.utils import prompt_parser
 from shared.gradio.model_selector_toolbar import unload_models_from_ram
-from shared.utils.video_codecs import RGBA_VIDEO_OUTPUT_CHOICES, SDR_VIDEO_CODEC_CHOICES, VIDEO_CONTAINER_CHOICES, validate_video_output_settings
+from shared.utils.video_codecs import HARDWARE_VIDEO_ENCODING_CHOICES, RGBA_VIDEO_OUTPUT_CHOICES, SDR_VIDEO_CODEC_CHOICES, VIDEO_CONTAINER_CHOICES, set_hardware_video_encoding, validate_video_output_settings
 from shared.deepy.config import (
     DEEPY_ALLOW_READ_FILE_SYSTEM_DEFAULT,
     DEEPY_ALLOW_READ_FILE_SYSTEM_KEY,
@@ -126,6 +128,7 @@ from shared.deepy.config import (
 from shared.prompt_enhancer.config import (
     PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT,
     PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY,
+    speculative_decoding_info,
     speculative_decoding_ui_state,
     speculative_decoding_config,
     validate_prompt_enhancer_speculative_decoding,
@@ -163,23 +166,40 @@ QWEN35_PROMPT_ENHANCER_IDS = (3, 4)
 QWEN38_PROMPT_ENHANCER_ID = 5
 QWEN38_9B_PROMPT_ENHANCER_ID = 6
 QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID = 7
-QWEN_PROMPT_ENHANCER_IDS = (3, 4, 5, 6, 7)
+INKLING2_MINI_PROMPT_ENHANCER_ID = 8
+QWEN_PROMPT_ENHANCER_IDS = (3, 4, 5, 6, 7, 8)  # the local models of the LM engine
 QWEN35_QUANTIZATION_CHOICES = [("Quanto Int8 (recommended, better quality)", "quanto_int8"), ("GGUF Q4 (less VRAM/RAM & faster if kernels are installed, but worse quality)", "gguf")]
 QWEN38_9B_QUANTIZATION_CHOICES = [("GGUF Uncensored Q4_K_M (default, fits 8 GB of VRAM)", "gguf"), ("GGUF Uncensored Q8_0 (closest to full precision, needs about 12 GB of VRAM)", "gguf_q8")]
-QWEN38_QUANTIZATION_CHOICES = [("GGUF Uncensored Q4 (highest quality and VRAM/RAM use, for 24 GB of VRAM or more)", "gguf"), ("GGUF Uncensored IQ3_S (Q3, middle quality and VRAM/RAM use, for 16 GB of VRAM or more)", "gguf_q3"), ("GGUF Uncensored Q2 (lower quality and VRAM/RAM use)", "gguf_q2"), ("Bonsai 2 Abliterated PTQ1_0 (Q1, ternary, lowest VRAM/RAM use, for less than 16 GB of VRAM, requires kernels 1.0.22+)", "gguf_ptq1")]
+QWEN38_QUANTIZATION_CHOICES = [("GGUF Uncensored Q4 (highest quality and VRAM/RAM use, for 24 GB of VRAM or more)", "gguf"), ("GGUF Uncensored IQ3_S (Q3, middle quality and VRAM/RAM use, for 16 GB of VRAM or more)", "gguf_q3"), ("GGUF Uncensored Q2 (lower quality and VRAM/RAM use)", "gguf_q2"), ("Bonsai 2.5 Uncensored PTQ1_0 (Q1, ternary, lowest VRAM/RAM use, recommended for less than 16 GB of VRAM, requires kernels 1.0.22+)", "gguf_ptq1_25"), ("Bonsai 2.0 Abliterated PTQ1_0 (Q1, ternary, the earlier release, as light as 2.5, requires kernels 1.0.22+)", "gguf_ptq1")]
+QWEN38_QUANTIZATIONS = tuple(value for _, value in QWEN38_QUANTIZATION_CHOICES)
+
+
+def background_nvenc_warning(hardware_encoding, background_save):
+    """The VRAM NVENC takes during a generation when videos are encoded on it in the background (measured: 490 to 570 MB from 720p to 1080p, 800 to
+    960 MB at 4K)."""
+    if hardware_encoding == "off" or not background_save:
+        return ""
+    return "**With both options on, NVENC may take about 550 MB of VRAM (up to 1 GB at 4K) while the next window or sample is generated. If a generation runs out of VRAM, turn one of them off.**"
 
 
 def prompt_enhancer_quantization_ui_state(enhancer_enabled, quantization):
     enhancer_enabled = int(enhancer_enabled)
     if enhancer_enabled == QWEN38_PROMPT_ENHANCER_ID:
-        value = quantization if quantization in ("gguf", "gguf_q3", "gguf_q2", "gguf_ptq1") else qwen38_recommended_quantization() or "gguf"
+        value = quantization if quantization in QWEN38_QUANTIZATIONS else qwen38_recommended_quantization() or "gguf"
         return QWEN38_QUANTIZATION_CHOICES, value, True
     if enhancer_enabled == QWEN38_9B_PROMPT_ENHANCER_ID:
         return QWEN38_9B_QUANTIZATION_CHOICES, quantization if quantization in ("gguf", "gguf_q8") else "gguf", True
     if enhancer_enabled == QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID:
         return [("GGUF IQ3_S", "gguf_q3")], "gguf_q3", True
-    value = "gguf" if quantization in ("gguf", "gguf_q3", "gguf_q2", "gguf_ptq1") else "quanto_int8"
+    if enhancer_enabled == INKLING2_MINI_PROMPT_ENHANCER_ID:
+        choices = [("NVFP4 (original precision, 20GB VRAM)", "safetensors"), ("GSQ-RCO Q2_K_XL (12 GB VRAM)", "gguf_q2_xl")]
+        return choices, quantization if quantization in ("safetensors", "gguf_q2_xl") else "safetensors", True
+    value = "gguf" if quantization in QWEN38_QUANTIZATIONS else "quanto_int8"
     return QWEN35_QUANTIZATION_CHOICES, value, enhancer_enabled in QWEN35_PROMPT_ENHANCER_IDS
+
+
+def prompt_enhancer_quantization_label(enhancer_enabled):
+    return "LLM Version" if int(enhancer_enabled) == INKLING2_MINI_PROMPT_ENHANCER_ID else "Qwen LLM Quantization"
 
 
 def quantization_after_engine_switch(enhancer_before, enhancer_id, quantization):
@@ -216,6 +236,11 @@ Change the settings below only if needed:
 - **Your PC runs short of RAM:** lower *Reserved RAM for Pinning* and keep *Smart Memory Pinning* On.
 - **Out of VRAM errors:** lower the preloads, or choose a higher *VAE Tiling* preset or Profile 4+.
 - **Plenty of RAM and VRAM for your models:** Profile 1 is a bit faster."""
+
+SHARED_MEMORY_ADVICE = """**Your GPU shares its memory with the system (RTX Spark, DGX Spark): WanGP manages it for you.** Each model goes to VRAM first, as far as it fits; the parts that do not fit stay in *Reserved RAM*, where the GPU reads them in place, and the models you switch away from stay ready there instead of being unloaded, so switching back is fast. Memory Profiles, VRAM Preloads, Smart Memory Pinning, Lora pinning and keeping models in VRAM do not apply to this PC and are hidden.
+
+- **Your PC runs short of RAM:** lower *Reserved RAM for Pinning*.
+- **Out of VRAM errors:** choose a higher *VAE Tiling* preset."""
 
 class ConfigTabPlugin(WAN2GPPlugin):
     def __init__(self):
@@ -307,8 +332,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
                     with gr.Group():
                         model_selection_label = "Selectable Generative Models: whole families, models with all their finetunes, or single finetunes (leave empty for all)"
                         gr.HTML(
-                            f'<div class="ckpt-selection-heading"><span>{model_selection_label}</span>'
-                            f'<button type="button" class="wangp-model-manager-link" data-app-route="plugin_model_manager" title="Open the Models Manager [Alt+M]">'
+                            f'<div class="configuration-action-row ckpt-selection-heading"><span>{model_selection_label}</span>'
+                            f'<button type="button" class="wangp-action-pill" data-app-route="plugin_model_manager" title="Open the Models Manager [Alt+M]">'
                             f'{app_icon("models_manager")} <span>Manage Models &amp; Disk Space</span> <kbd>Alt+M</kbd></button></div>'
                         )
                         self.transformer_types_choices = HierarchySelector(
@@ -363,7 +388,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         value=self.server_config.get("display_stats", 0), label="Display real-time RAM/VRAM stats (requires restart)"
                     )
                     self.max_frames_multiplier_choice = gr.Dropdown(
-                        choices=[("Default", 1), ("x2", 2), ("x3", 3), ("x4", 4), ("x5", 5), ("x6", 6), ("x7", 7)],
+                        choices=[("Default", 1), *[(f"x{multiplier}", multiplier) for multiplier in range(2, 21)]],
                         value=self.server_config.get("max_frames_multiplier", 1), label="Max Frames / Duration Multiplier (requires restart)"
                     )
                     with gr.Row():
@@ -428,6 +453,12 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         choices=self.attention_modes_choices,
                         value=self.attention_mode, label="Attention Type", interactive=not self.args.lock_config
                     )
+                    self.sage2_first_step_precise_choice = gr.Checkbox(
+                        value=self.server_config.get("sage2_first_step_precise", kernel_policy.SAGE2_FIRST_STEP_PRECISE_DEFAULT),
+                        label="Use Precise Attention for the First Denoising Step and First Block", interactive=not self.args.lock_config,
+                        info="Sol3, SageGP Adaptive and SageGP Fast use the default dense attention for the full first step and for the first transformer block in each later step.",
+                        visible=sagegp_ready or sparsegp_backend is not None,
+                    )
                     self.quantization_choice = gr.Dropdown(choices=self.transformer_quantization_choices, value=self.transformer_quantization, label="Transformer Model Quantization (if available otherwise get the closest available)")
                     self.transformer_dtype_policy_choice = gr.Dropdown(choices=[("Auto (Best for Hardware)", ""), ("FP16", "fp16"), ("BF16", "bf16")], value=self.transformer_dtype_policy, label="Transformer Data Type (if available)")
                     self.mixed_precision_choice = gr.Dropdown(choices=[("16-bit only (less VRAM)", "0"), ("Mixed 16/32-bit (better quality)", "1")], value=self.server_config.get("mixed_precision", "0"), label="Transformer Engine Precision")
@@ -462,6 +493,13 @@ class ConfigTabPlugin(WAN2GPPlugin):
                             info="Relative to the WanGP folder, or a full path.", visible=compute_cache, interactive=not self.args.lock_config,
                         )
                     self.compute_cache_choice.change(fn=lambda enabled: gr.update(visible=enabled), inputs=[self.compute_cache_choice], outputs=[self.compute_cache_path_choice], show_progress="hidden")
+                    with gr.Row(elem_classes="configuration-action-row"):
+                        purge_triton = gr.Button("Purge Triton Cache on Next Start", elem_id="triton-cache-purge", elem_classes="wangp-action-pill",
+                                                 size="sm", min_width=0, interactive=not self.args.lock_config)
+                        gr.Markdown("Try this if generation is slower than expected. On restart, WanGP clears cached Triton kernels and performance probe results. The first generation may take longer as kernels recompile and probes run again.")
+                    if triton_cache.last_purge:
+                        gr.Markdown(triton_cache.last_purge)
+                    purge_triton.click(self._request_triton_purge, show_progress="hidden", api_name=False)
 
                 with gr.Tab("RAM/VRAM Management"):
                     self.ram_allocator_choice = gr.Dropdown(
@@ -479,12 +517,13 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         label="VRAM Allocator (requires restart)",
                         info="The MMGP Optimized VRAM Allocator recycles more efficiently the VRAM that is no longer used: lower peak VRAM with long videos, large images and Deepy. Same as --vram-allocator, which takes precedence.",
                     )
-                    gr.Markdown(MEMORY_ADVICE)
+                    shared_memory = mmgp_runtime.shared_memory()  # VRAM first whatever the profile: profiles, preloads and pinning do not apply
+                    gr.Markdown(SHARED_MEMORY_ADVICE if shared_memory else MEMORY_ADVICE)
                     preload_info = "This part of each model stays in VRAM (shared by models that work side by side, the main one first): less to transfer at each step, faster for short steps such as images, at the cost of VRAM."
                     profiles, modes, preloads = {}, {}, {}
                     for output_type, title, profile in (("video", "Video", self.default_profile_video), ("image", "Image", self.default_profile_image), ("audio", "Audio", self.default_profile_audio)):
                         streamed, mode = profile not in IMPLICIT_DYNAMIC_PROFILES, self.server_config[f"{output_type}_preload_mode"]
-                        with gr.Group():
+                        with gr.Group(visible=not shared_memory):
                             with gr.Row():
                                 profiles[output_type] = gr.Dropdown(choices=self.memory_profile_choices, value=profile, label=f"{title} - Default Memory Profile", scale=6)
                                 modes[output_type] = gr.Dropdown(choices=PRELOAD_MODES, value=mode, label="VRAM Preload", scale=1, min_width=140, visible=streamed)
@@ -498,6 +537,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
                             value=self.server_config.get("smart_memory_pinning", True),
                             label="Smart Memory Pinning",
                             info="Helps most with Profile 5 and image models. Allocate a 1-2GB Reserved RAM buffer to accelerate transfers.",
+                            visible=not shared_memory,
                         )
                         self.perc_reserved_mem_max_choice = gr.Slider(
                             0, 80, value=self.server_config.get("perc_reserved_mem_max", 0), step=5,
@@ -523,8 +563,22 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         10000,
                         value=self.server_config.get("max_reserved_loras", -1),
                         step=1,
-                        label="Max Amount of Loras (in MB) to be Pinned To Reserved Memory (set it to 0-500MB if Out of Memory when starting Gen, -1= No limit)"
+                        label="Max Amount of Loras (in MB) to be Pinned To Reserved Memory (set it to 0-500MB if Out of Memory when starting Gen, -1= No limit)",
+                        visible=not shared_memory,
                     )
+                    self.keep_loras_loaded_choice = gr.Dropdown(
+                        choices=[("Auto: kept while at least 10% of the RAM is free", "auto"), ("On: always kept", "on"), ("Off: loaded again for each task", "off")],
+                        value=self.server_config.get("keep_loras_loaded", "auto"), label="Keep Loras Loaded Between Tasks",
+                        info="When the next task uses the same model with the same Loras (only their multipliers may change), they are not read again from disk, which saves one to a few seconds per task. Kept Loras stay in RAM until the model or the Loras change.",
+                    )
+                    self.direct_checkpoint_reads_choice = gr.Dropdown(
+                        choices=[("Auto: on the drives where it is faster (measured once per drive)", "auto"), ("On: every drive", "on"), ("Off: always through the Windows file cache", "off")],
+                        value=self.server_config.get("direct_checkpoint_reads", "off"), label="Direct Checkpoint Reads (Windows, Experimental)",
+                        info="Model weights that stay in Reserved RAM or in VRAM are read by the drive straight into place instead of through the Windows file cache, which then holds no second copy of them. With Memory Profiles 2 and 4 the model is no longer pinned while it loads: each part is read as the first denoising step reaches it, the next parts read while the current one is processed, so a model starts sooner. A model loaded again reads its drive again rather than the file cache: Auto keeps the file cache on drives where reading directly is not clearly faster. No effect on Linux.",
+                        visible=not shared_memory,
+                    )
+                    self.keep_models_loaded_choice = gr.Checkbox(value=bool(self.server_config.get("keep_models_loaded", False)), label="Keep Models in VRAM Between Samples and Tasks (Experimental)",
+                        info="A model stays in VRAM after each sample and for the next queued task of the same model instead of being unloaded, so its next run starts without transferring its weights again; other models and processors take that VRAM back as they need it. Needs a VRAM Preload (Automatic, Memory Profiles 1 and 3, or a manual preload) and helps most models that run their transformer alone, such as pi-H3 once its prompt is encoded: a model that loads its VAE or text encoder after its transformer keeps little.", visible=not shared_memory)
                     self.vae_config_choice = gr.Dropdown(
                         choices=[("Auto - All the VRAM that other programs leave free", 0), ("Up to 3/4 of the VRAM - Fastest, Best Quality", 1),
                                  ("Up to 1/2 of the VRAM - Medium", 2), ("Up to 1/3 of the VRAM - Slowest, Lowest Quality", 3)],
@@ -595,7 +649,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
                     self.enhancer_quantization_choice = gr.Dropdown(
                         choices=enhancer_quantization_choices,
                         value=enhancer_quantization_value,
-                        label="Qwen LLM Quantization",
+                        label=prompt_enhancer_quantization_label(enhancer_enabled_value),
                         info="Lower precision saves VRAM/RAM at some cost to quality. Use the highest precision that fits comfortably.",
                         visible=enhancer_quantization_visible and not deepy_remote_default,
                     )
@@ -643,7 +697,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
                     with gr.Row(visible=not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS) as self.enhancer_speculative_row:
                         self.enhancer_speculative_decoding_choice = gr.Dropdown(
                             choices=speculative_choices, value=speculative_method, label="Speculative Decoding",
-                            info="Speculative decoding uses extra VRAM. Auto keeps MTP off at 8 GB or less and, from 13 to 16 GB, enables it only when the whole model fits in VRAM with it. On Qwen3.8 27B it uses 4 draft tokens from 24 GB (12 GB with Bonsai), 2 below.",
+                            info=speculative_decoding_info(enhancer_enabled_value),
                             interactive=not self.args.lock_config,
                         )
                         self.enhancer_speculative_tokens_choice = gr.Dropdown(
@@ -705,7 +759,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         info="Deepy Zero uses local Qwen models for focused tasks such as generation, editing and transcription. Deepy Prime plans multi-step projects, manages workspace files and can use external tools; it requires a local Qwen3.8 VL model or an external LLM.",
                         elem_id="deepy_type_choice",
                     )
-                    with gr.Row(visible=deepy_type_default != DEEPY_TYPE_DISABLED and not deepy_remote_default) as self.deepy_vram_row:
+                    # a shared-memory PC keeps Deepy loaded (in VRAM or parked in reserved RAM): no loading mode to choose
+                    with gr.Row(visible=deepy_type_default != DEEPY_TYPE_DISABLED and not deepy_remote_default and not mmgp_runtime.shared_memory()) as self.deepy_vram_row:
                         self.deepy_vram_mode_choice = gr.Dropdown(
                             choices=[
                                 ("Unload from VRAM as soon as possible", DEEPY_VRAM_MODE_UNLOAD),
@@ -882,6 +937,13 @@ class ConfigTabPlugin(WAN2GPPlugin):
                 with gr.Tab("Outputs"):
                     self.video_container_choice = gr.Dropdown(choices=VIDEO_CONTAINER_CHOICES, value=self.server_config.get("video_container", "mp4"), label="Video Container")
                     self.video_output_codec_choice = gr.Dropdown(choices=SDR_VIDEO_CODEC_CHOICES, value=self.server_config.get("video_output_codec", "libx264_8"), label="SDR Video Codec")
+                    self.video_hardware_encoding_choice = gr.Dropdown(choices=HARDWARE_VIDEO_ENCODING_CHOICES, value=self.server_config.get("video_hardware_encoding", "auto"), label="Hardware Video Encoding",
+                        info="Encodes the x264 and x265 choices on the NVIDIA GPU's video encoder (NVENC): about 3 times faster than the CPU at the same quality. The lossless 4:4:4, ProRes, DNxHR and HDR codecs stay on the CPU.")
+                    self.background_video_save_choice = gr.Checkbox(value=bool(self.server_config.get("background_video_save", False)), label="Save Videos in the Background",
+                        info="The next item (sliding window, sample or queued task) is generated while a video is encoded and saved with its sound, metadata and side files. It may use up to about 0.8 GB more RAM per 5 seconds of 1080p video (3 GB at 4K, four times more with models that return float frames).")
+                    self.background_nvenc_warning_md = gr.Markdown(value=background_nvenc_warning(self.video_hardware_encoding_choice.value, self.background_video_save_choice.value))
+                    for control in (self.video_hardware_encoding_choice, self.background_video_save_choice):
+                        control.input(fn=background_nvenc_warning, inputs=[self.video_hardware_encoding_choice, self.background_video_save_choice], outputs=[self.background_nvenc_warning_md], queue=False, show_progress="hidden")
                     self.rgba_video_output_choice = gr.Dropdown(choices=RGBA_VIDEO_OUTPUT_CHOICES, value=self.server_config.get("rgba_video_output", "png_zip"), label="RGBA Video Output", info="Alpha models save transparency beside the gallery video as lossless PNG frames in a ZIP, or as a ProRes 4444 MOV for video editors. This choice is independent of the gallery codec and container.")
                     self.hdr_video_crf_choice = gr.Dropdown(
                         choices=[
@@ -943,6 +1005,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
                     self.image_save_path_choice = gr.Textbox(label="Shared Image Output Folder (requires restart)", value=self.image_save_path)
                     self.audio_save_path_choice = gr.Textbox(label="Shared Audio Output Folder (requires restart)", value=self.audio_save_path)
                     self.mesh_save_path_choice = gr.Textbox(label="Shared 3D Output Folder (requires restart)", value=self.mesh_save_path)
+                    self.gradio_cache_cleanup_choice = media_cache.create_controls(self.server_config, self.state.value, locked=self.args.lock_config)
 
                 with gr.Tab("Notifications"):
                     self.notification_sound_enabled_choice = gr.Dropdown(choices=[("On", 1), ("Off", 0)], value=self.server_config.get("notification_sound_enabled", 0), label="Notification Sound")
@@ -1015,11 +1078,11 @@ class ConfigTabPlugin(WAN2GPPlugin):
         def update_speculative_decoding_choice(enhancer_enabled_choice, enhancer_quantization_choice, method, tokens):
             _, quantization, _ = prompt_enhancer_quantization_ui_state(enhancer_enabled_choice, enhancer_quantization_choice)
             choices, method, counts, tokens = speculative_decoding_ui_state(enhancer_enabled_choice, quantization, method, tokens)
-            return gr.update(choices=choices, value=method, interactive=not self.args.lock_config), gr.update(choices=counts, value=tokens, interactive=bool(counts) and not self.args.lock_config)
+            return gr.update(choices=choices, value=method, info=speculative_decoding_info(enhancer_enabled_choice), interactive=not self.args.lock_config), gr.update(choices=counts, value=tokens, interactive=bool(counts) and not self.args.lock_config)
 
         def update_enhancer_quantization_choice(enhancer_enabled_choice, enhancer_quantization_choice):
             choices, value, visible = prompt_enhancer_quantization_ui_state(enhancer_enabled_choice, enhancer_quantization_choice)
-            return gr.update(choices=choices, value=value, visible=visible)
+            return gr.update(choices=choices, value=value, label=prompt_enhancer_quantization_label(enhancer_enabled_choice), visible=visible)
 
         self.enhancer_enabled_choice.input(fn=update_enhancer_quantization_choice, inputs=[self.enhancer_enabled_choice, self.enhancer_quantization_choice], outputs=[self.enhancer_quantization_choice], show_progress="hidden")
         speculative_inputs = [self.enhancer_enabled_choice, self.enhancer_quantization_choice, self.enhancer_speculative_decoding_choice, self.enhancer_speculative_tokens_choice]
@@ -1042,8 +1105,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
                 privacy_warning(runtime_config),
                 gr.update(visible=deepy_remote),
                 gr.update(visible=ENGINE_CODEX in active), gr.update(visible=ENGINE_CLAUDE in active), gr.update(visible=ENGINE_OPENCODE in active),
-                gr.update(value=enhancer_id, visible=False), gr.update(choices=quantization_choices, value=quantization_value, visible=quantization_visible and not deepy_remote),
-                gr.update(visible=qwen_local), gr.update(visible=qwen_local), gr.update(visible=not deepy_remote), gr.update(visible=deepy_enabled and not deepy_remote),
+                gr.update(value=enhancer_id, visible=False), gr.update(choices=quantization_choices, value=quantization_value, label=prompt_enhancer_quantization_label(enhancer_id), visible=quantization_visible and not deepy_remote),
+                gr.update(visible=qwen_local), gr.update(visible=qwen_local), gr.update(visible=not deepy_remote), gr.update(visible=deepy_enabled and not deepy_remote and not mmgp_runtime.shared_memory()),
                 gr.update(visible=deepy_enabled and qwen_local), gr.update(visible=deepy_enabled and qwen_local), gr.update(visible=deepy_enabled), gr.update(visible=qwen_local),
                 gr.update(visible=not deepy_remote and enhancer_id == QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID),
                 gr.update(visible=qwen_local),
@@ -1090,7 +1153,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
         inputs = [
             self.state,
             self.transformer_types_choices, self.show_all_model_filter_choice, self.fit_canvas_choice,
-            self.attention_choice, self.generation_preview_choice, self.preload_model_policy_choice, self.clear_file_list_choice, self.multi_prompts_gen_type_choice, self.keep_intermediate_sliding_windows_choice,
+            self.attention_choice, self.sage2_first_step_precise_choice, self.generation_preview_choice, self.preload_model_policy_choice, self.clear_file_list_choice, self.multi_prompts_gen_type_choice, self.keep_intermediate_sliding_windows_choice,
             self.display_stats_choice, self.max_frames_multiplier_choice, self.keep_resolution_on_model_switch_choice, self.enable_4k_resolutions_choice, self.checkpoints_paths_choice, self.loras_root_choice, self.save_queue_if_crash_choice,
             self.UI_theme_choice, self.floating_generate_button_choice, self.queue_color_scheme_choice, self.process_queues_when_browser_unfocused_choice, self.prevent_power_throttling_choice, self.compute_cache_choice, self.compute_cache_path_choice,
             self.quantization_choice, self.transformer_dtype_policy_choice, self.mixed_precision_choice,
@@ -1100,7 +1163,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             self.video_profile_choice, self.image_profile_choice, self.audio_profile_choice, self.video_preload_choice, self.image_preload_choice, self.audio_preload_choice,
             self.video_preload_mode_choice, self.image_preload_mode_choice, self.audio_preload_mode_choice,
             self.postprocessor_preload_mode_choice, self.postprocessor_preload_choice,
-            self.smart_memory_pinning_choice, self.perc_reserved_mem_max_choice, self.vram_allocator_choice, self.ram_allocator_choice, self.max_reserved_loras_choice,
+            self.smart_memory_pinning_choice, self.perc_reserved_mem_max_choice, self.vram_allocator_choice, self.ram_allocator_choice, self.max_reserved_loras_choice, self.keep_loras_loaded_choice, self.direct_checkpoint_reads_choice, self.keep_models_loaded_choice,
             self.llm_cpu_compute_choice, self.deepy_llm_engine_choice,
             *self.codex_config_ui.save_components,
             *self.claude_config_ui.save_components,
@@ -1110,9 +1173,10 @@ class ConfigTabPlugin(WAN2GPPlugin):
             self.matanyone_version_choice, self.whisper_model_choice, self.background_removal_model_choice,
             self.deepy_type_choice, self.deepy_vram_mode_choice, self.deepy_voice_language_choice, self.voice_mode_choice, self.deepy_allow_read_file_system_choice, self.deepy_file_system_paths_choice, self.deepy_read_everywhere_choice,
             self.deepy_context_tokens_choice, self.deepy_kv_cache_quantization_choice, self.deepy_kv_cache_exact_choice, self.deepy_compaction_type_choice, self.deepy_repetition_penalty_choice, self.deepy_kept_kv_caches_choice, self.deepy_route_tail_skip_choice, self.deepy_fast_context_reading_choice, self.deepy_zero_custom_system_prompt_choice, self.deepy_prime_custom_system_prompt_choice, self.deepy_prime_mcp_servers_choice, self.deepy_mcp_auto_discover_paths_choice, self.deepy_python_sandbox_choice, self.python_apps_choice, self.deepy_web_search_choice, self.deepy_advanced_transcription_choice, self.deepy_transcription_terms_choice, self.civitai_api_key_choice, self.civitai_api_key_secure_choice, self.huggingface_token_choice, self.huggingface_token_secure_choice,
-            self.video_container_choice, self.video_output_codec_choice, self.rgba_video_output_choice, self.hdr_video_crf_choice, self.image_output_codec_choice, self.audio_output_codec_choice, self.audio_stand_alone_output_codec_choice,
+            self.video_container_choice, self.video_output_codec_choice, self.video_hardware_encoding_choice, self.background_video_save_choice, self.rgba_video_output_choice, self.hdr_video_crf_choice, self.image_output_codec_choice, self.audio_output_codec_choice, self.audio_stand_alone_output_codec_choice,
             self.metadata_choice, self.embed_source_images_choice,
             self.video_save_path_choice, self.image_save_path_choice, self.audio_save_path_choice, self.mesh_save_path_choice,
+            self.gradio_cache_cleanup_choice,
             self.workspace_storage_choice, self.workspaces_root_choice, self.mcp_workspace_mode_choice, self.mcp_port_choice, self.mcp_webui_choice, self.mcp_workspace_visibility_choice, self.mcp_visual_inspection_choice,
             self.notification_sound_enabled_choice, self.notification_sound_volume_choice, self.notification_apprise_urls_choice, self.notification_secure_storage_choice, self.notification_on_generation_choice, self.notification_on_queue_complete_choice, self.notification_on_queue_interrupted_choice,
             *self.audio_processor_config_components,
@@ -1182,6 +1246,15 @@ class ConfigTabPlugin(WAN2GPPlugin):
         self.release_RAM_btn.click(fn=release_ram_and_notify, inputs=[self.state])
         return [self.release_RAM_btn]
 
+    def _request_triton_purge(self):
+        if self.args.lock_config:
+            raise gr.Error("Configuration is locked by command-line arguments.")
+        try:
+            triton_cache.request_purge(os.path.dirname(self.server_config_filename))
+        except OSError as exc:
+            raise gr.Error(f"Unable to schedule the Triton cache purge: {exc}") from exc
+        gr.Info("Triton cache purge scheduled. Restart WanGP when you are ready.")
+
     def _save_changes(self, state, *args, overrides=""):
         gen_in_progress = self.is_generation_in_progress()
         # return "<div style='color:red; text-align:center;'>Unable to change config when a generation is in progress.</div>", *[gr.update()]*5
@@ -1208,7 +1281,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
 
         (
             transformer_types_choices, show_all_model_filter_choice, fit_canvas_choice,
-            attention_choice, generation_preview_choice, preload_model_policy_choice, clear_file_list_choice, multi_prompts_gen_type_choice, keep_intermediate_sliding_windows_choice,
+            attention_choice, sage2_first_step_precise_choice, generation_preview_choice, preload_model_policy_choice, clear_file_list_choice, multi_prompts_gen_type_choice, keep_intermediate_sliding_windows_choice,
             display_stats_choice, max_frames_multiplier_choice, keep_resolution_on_model_switch_choice, enable_4k_resolutions_choice, checkpoints_paths_choice, loras_root_choice, save_queue_if_crash_choice,
             UI_theme_choice, floating_generate_button_choice, queue_color_scheme_choice, process_queues_when_browser_unfocused_choice, prevent_power_throttling_choice, compute_cache_choice, compute_cache_path_choice,
             quantization_choice, transformer_dtype_policy_choice, mixed_precision_choice,
@@ -1218,7 +1291,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             video_profile_choice, image_profile_choice, audio_profile_choice, video_preload_choice, image_preload_choice, audio_preload_choice,
             video_preload_mode_choice, image_preload_mode_choice, audio_preload_mode_choice,
             postprocessor_preload_mode_choice, postprocessor_preload_choice,
-            smart_memory_pinning_choice, perc_reserved_mem_max_choice, vram_allocator_choice, ram_allocator_choice, max_reserved_loras_choice,
+            smart_memory_pinning_choice, perc_reserved_mem_max_choice, vram_allocator_choice, ram_allocator_choice, max_reserved_loras_choice, keep_loras_loaded_choice, direct_checkpoint_reads_choice, keep_models_loaded_choice,
             llm_cpu_compute_choice, deepy_llm_engine_choice,
             codex_executable_choice, codex_model_choice, codex_reasoning_effort_choice,
             claude_executable_choice, claude_model_choice, claude_reasoning_effort_choice,
@@ -1228,9 +1301,10 @@ class ConfigTabPlugin(WAN2GPPlugin):
             matanyone_version_choice, whisper_model_choice, background_removal_model_choice,
             deepy_type_choice, deepy_vram_mode_choice, deepy_voice_language_choice, voice_mode_choice, deepy_allow_read_file_system_choice, deepy_file_system_paths_choice, deepy_read_everywhere_choice,
             deepy_context_tokens_choice, deepy_kv_cache_quantization_choice, deepy_kv_cache_exact_choice, deepy_compaction_type_choice, deepy_repetition_penalty_choice, deepy_kept_kv_caches_choice, deepy_route_tail_skip_choice, deepy_fast_context_reading_choice, deepy_zero_custom_system_prompt_choice, deepy_prime_custom_system_prompt_choice, deepy_prime_mcp_servers_choice, deepy_mcp_auto_discover_paths_choice, deepy_python_sandbox_choice, python_apps_choice, deepy_web_search_choice, deepy_advanced_transcription_choice, deepy_transcription_terms_choice, civitai_api_key_choice, civitai_api_key_secure_choice, huggingface_token_choice, huggingface_token_secure_choice,
-            video_container_choice, video_output_codec_choice, rgba_video_output_choice, hdr_video_crf_choice, image_output_codec_choice, audio_output_codec_choice, audio_stand_alone_output_codec_choice,
+            video_container_choice, video_output_codec_choice, video_hardware_encoding_choice, background_video_save_choice, rgba_video_output_choice, hdr_video_crf_choice, image_output_codec_choice, audio_output_codec_choice, audio_stand_alone_output_codec_choice,
             metadata_choice, embed_source_images_choice,
             save_path_choice, image_save_path_choice, audio_save_path_choice, mesh_save_path_choice,
+            gradio_cache_cleanup_choice,
             workspace_storage_choice, workspaces_root_choice, mcp_workspace_mode_choice, mcp_port_choice, mcp_webui_choice, mcp_workspace_visibility_choice, mcp_visual_inspection_choice,
             notification_sound_enabled_choice, notification_sound_volume_choice, notification_apprise_urls_choice, notification_secure_storage_choice, notification_on_generation_choice, notification_on_queue_complete_choice, notification_on_queue_interrupted_choice,
             last_resolution_choice
@@ -1259,14 +1333,16 @@ class ConfigTabPlugin(WAN2GPPlugin):
             enhancer_enabled_choice = local_enhancer_id(deepy_llm_engine_choice, enhancer_enabled_choice)
         qwen_local = not deepy_remote and enhancer_enabled_choice in QWEN_PROMPT_ENHANCER_IDS
 
-        if not deepy_remote and int(enhancer_enabled_choice) == QWEN38_PROMPT_ENHANCER_ID and enhancer_quantization_choice not in ("gguf", "gguf_q3", "gguf_q2", "gguf_ptq1"):
-            error = "Qwen3.8-27B is available only as GGUF. Select GGUF Q2, Q3, Q4, or Bonsai PTQ1_0 as the Qwen LLM quantization."
+        if not deepy_remote and int(enhancer_enabled_choice) == QWEN38_PROMPT_ENHANCER_ID and enhancer_quantization_choice not in QWEN38_QUANTIZATIONS:
+            error = "Qwen3.8-27B is available only as GGUF. Select GGUF Q2, Q3, Q4, or a Bonsai PTQ1_0 as the Qwen LLM quantization."
             gr.Info(f"Configuration was not saved: {error}")
             return f"<div style='color:red; text-align:center;'>Configuration was not saved: {error}</div>", *[gr.update()]*9
         if not deepy_remote and int(enhancer_enabled_choice) == QWEN38_9B_PROMPT_ENHANCER_ID and enhancer_quantization_choice not in ("gguf", "gguf_q8"):
             enhancer_quantization_choice = "gguf"
         if not deepy_remote and int(enhancer_enabled_choice) == QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID:
             enhancer_quantization_choice = "gguf_q3"
+        if not deepy_remote and int(enhancer_enabled_choice) == INKLING2_MINI_PROMPT_ENHANCER_ID:
+            _, enhancer_quantization_choice, _ = prompt_enhancer_quantization_ui_state(enhancer_enabled_choice, enhancer_quantization_choice)
         if not deepy_remote and int(enhancer_enabled_choice) in QWEN35_PROMPT_ENHANCER_IDS and enhancer_quantization_choice not in ("quanto_int8", "gguf"):
             error = "Qwen3.5 is available as Quanto Int8 or GGUF Q4."
             gr.Info(f"Configuration was not saved: {error}")
@@ -1282,13 +1358,15 @@ class ConfigTabPlugin(WAN2GPPlugin):
 
         try:
             mcp_port_choice = server_port(mcp_port_choice)
+            if gradio_cache_cleanup_choice not in media_cache.POLICIES:
+                raise ValueError("Choose a valid automatic Gradio cache cleanup policy.")
             if mcp_workspace_mode_choice not in ('shared', 'per_agent'):
                 raise ValueError('Choose an MCP Agent Workspace option.')
             if deepy_enabled_choice:
                 if not deepy_remote and not qwen_local:
                     raise ValueError("Florence 2 is not compatible with Deepy. Select a Qwen model or disable Deepy before saving.")
-                if not deepy_remote and deepy_type_choice == DEEPY_TYPE_PRIME and enhancer_enabled_choice not in (QWEN38_PROMPT_ENHANCER_ID, QWEN38_9B_PROMPT_ENHANCER_ID, QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID):
-                    raise ValueError("Deepy Prime requires a Qwen3.8 VL model.")
+                if not deepy_remote and deepy_type_choice == DEEPY_TYPE_PRIME and enhancer_enabled_choice not in (QWEN38_PROMPT_ENHANCER_ID, QWEN38_9B_PROMPT_ENHANCER_ID, QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID, INKLING2_MINI_PROMPT_ENHANCER_ID):
+                    raise ValueError("Deepy Prime requires a Qwen3.8 VL or Inkling 2 model.")
                 if qwen_local:
                     deepy_compaction_thinking_choice = deepy_compaction_type_choice == DEEPY_COMPACTION_CHOICE_THINKING
                     deepy_compaction_type_choice = normalize_deepy_compaction_type(deepy_compaction_type_choice)
@@ -1342,11 +1420,13 @@ class ConfigTabPlugin(WAN2GPPlugin):
 
         new_server_config = copy.deepcopy(old_server_config)
         new_server_config.update({
-            "attention_mode": attention_choice, "transformer_types": transformer_types_choices,
+            "attention_mode": attention_choice, "sage2_first_step_precise": sage2_first_step_precise_choice,
+            "transformer_types": transformer_types_choices,
             model_dropdowns.SHOW_ALL_MODEL_FILTER_CONFIG_KEY: show_all_model_filter_choice,
             "generation_preview": generation_preview_choice,
             "text_encoder_quantization": text_encoder_quantization_choice, "save_path": save_path_choice,
             "image_save_path": image_save_path_choice, "audio_save_path": audio_save_path_choice, "mesh_save_path": mesh_save_path_choice,
+            media_cache.CONFIG_KEY: gradio_cache_cleanup_choice,
             'workspace_storage_mode': workspace_storage_choice, 'workspaces_dir': workspaces_root_choice.strip() or 'workspaces', 'mcp_workspace_mode': mcp_workspace_mode_choice, 'mcp_port': mcp_port_choice, 'mcp_webui': mcp_webui_choice, 'mcp_workspace_visibility': mcp_workspace_visibility_choice, 'mcp_visual_inspection': mcp_visual_inspection_choice,
             "compile": compile_choice, "profile": video_profile_choice,
             "video_profile": video_profile_choice, "image_profile": image_profile_choice, "audio_profile": audio_profile_choice,
@@ -1380,8 +1460,9 @@ class ConfigTabPlugin(WAN2GPPlugin):
             "max_frames_multiplier": max_frames_multiplier_choice, "display_stats": display_stats_choice,
             "keep_resolution_on_model_switch": keep_resolution_on_model_switch_choice,
             "enable_4k_resolutions": enable_4k_resolutions_choice,
-            "max_reserved_loras": max_reserved_loras_choice,
+            "max_reserved_loras": max_reserved_loras_choice, "keep_loras_loaded": keep_loras_loaded_choice, "direct_checkpoint_reads": direct_checkpoint_reads_choice, "keep_models_loaded": bool(keep_models_loaded_choice),
             "video_output_codec": video_output_codec_choice, "hdr_video_crf": hdr_video_crf_choice,
+            "video_hardware_encoding": video_hardware_encoding_choice, "background_video_save": bool(background_video_save_choice),
             "rgba_video_output": rgba_video_output_choice,
             "image_output_codec": image_output_codec_choice,
             "audio_output_codec": audio_output_codec_choice,
@@ -1493,21 +1574,22 @@ class ConfigTabPlugin(WAN2GPPlugin):
             'workspace_storage_mode', 'workspaces_dir', 'mcp_workspace_mode', 'mcp_port', 'mcp_webui', 'mcp_workspace_visibility', 'mcp_visual_inspection',
             VOICE_MODE_KEY,
             DEEPY_VOICE_LANGUAGE_KEY,
-            "attention_mode", "vae_config", "boost", "int8_kernels", "fp8_kernels", "kernel_precision", "inputs_chunker", "save_path", "image_save_path", "audio_save_path", "mesh_save_path",
+            "attention_mode", "sage2_first_step_precise", "vae_config", "boost", "int8_kernels", "fp8_kernels", "kernel_precision", "inputs_chunker", "save_path", "image_save_path", "audio_save_path", "mesh_save_path",
             "metadata_type", "clear_file_list", "multi_prompts_gen_type", "keep_intermediate_sliding_windows", "fit_canvas", "depth_anything_v2_variant",
             "notification_sound_enabled", "notification_sound_volume", *notifications.CONFIG_KEYS, "audio_processors", "temporal_upsamplers", "spatial_upsamplers", "matanyone_version", REMBG_MODEL_KEY,
             "prompt_enhancer_temperature", "prompt_enhancer_top_p", "prompt_enhancer_randomize_seed", "prompt_enhancer_quantization", PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, "enhancer_mode",
             DEEPY_ENABLED_KEY, DEEPY_TYPE_KEY, DEEPY_VRAM_MODE_KEY, DEEPY_ALLOW_READ_FILE_SYSTEM_KEY, DEEPY_FILE_SYSTEM_PATHS_KEY, DEEPY_READ_EVERYWHERE_KEY, DEEPY_CONTEXT_TOKENS_KEY, DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_ROUTE_TAIL_SKIP_KEY, DEEPY_FAST_CONTEXT_READING_KEY, DEEPY_COMPACTION_TYPE_KEY, DEEPY_COMPACTION_THINKING_KEY, DEEPY_REPETITION_PENALTY_KEY, DEEPY_KEPT_KV_CACHES_KEY, DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_MCP_SERVERS_KEY, DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY, PYTHON_APPS_KEY, DEEPY_ADVANCED_TRANSCRIPTION_KEY, DEEPY_TRANSCRIPTION_TERMS_KEY,
             LLM_CONFIG_KEY,
-            "max_frames_multiplier", "display_stats", "keep_resolution_on_model_switch", "enable_4k_resolutions", "max_reserved_loras", "video_output_codec", "hdr_video_crf", "video_container",
+            "max_frames_multiplier", "display_stats", "keep_resolution_on_model_switch", "enable_4k_resolutions", "max_reserved_loras", "keep_loras_loaded", "direct_checkpoint_reads", "video_output_codec", "video_hardware_encoding", "background_video_save", "hdr_video_crf", "video_container",
             "embed_source_images", "image_output_codec", "audio_output_codec", "audio_stand_alone_output_codec", "checkpoints_paths", "loras_root", "save_queue_if_crash",
             "UI_theme", "floating_generate_button", "queue_color_scheme", gradio_queue_focus_patch.FOCUS_QUEUE_SERVER_CONFIG_KEY, "prevent_power_throttling",
-            COMPUTE_CACHE_KEY, COMPUTE_CACHE_PATH_KEY,
+            COMPUTE_CACHE_KEY, COMPUTE_CACHE_PATH_KEY, media_cache.CONFIG_KEY,
         ]
 
         needs_reload = not all(change in no_reload_keys for change in changes)
 
         self.set_global("attention_mode", new_server_config["attention_mode"])
+        set_hardware_video_encoding(new_server_config["video_hardware_encoding"])
         self.set_global("default_profile", new_server_config["profile"])
         self.set_global("default_profile_video", new_server_config["video_profile"])
         self.set_global("default_profile_image", new_server_config["image_profile"])
@@ -1560,12 +1642,17 @@ class ConfigTabPlugin(WAN2GPPlugin):
         upsampler_api.release_changed_config_upsamplers(old_server_config, new_server_config, changes)
         if "kernel_precision" in changes:
             kernel_policy.configure(new_server_config["kernel_precision"])
+        if "sage2_first_step_precise" in changes:
+            kernel_policy.configure_sage2_first_step_precise(new_server_config["sage2_first_step_precise"])
+            attention_kit.reset_chunking_measurements()
         if "inputs_chunker" in changes:
             attention_kit.configure(new_server_config["inputs_chunker"])
         if int8_resolution is not None:
             self.apply_int8_kernel_setting(new_server_config["int8_kernels"], True, resolved=int8_resolution)
         if "fp8_kernels" in changes:
             self.apply_fp8_kernel_setting(new_server_config["fp8_kernels"], resolved=fp8_resolution)
+        if "direct_checkpoint_reads" in changes:
+            mmgp_read_ahead.set_direct_mode("auto" if mmgp_runtime.shared_memory() else new_server_config["direct_checkpoint_reads"])
 
         model_type = state["model_type"]
         model_dropdowns.reconcile_model_output_filter_for_model_type(self._get_dropdown_deps(), state, model_type)

@@ -10,6 +10,7 @@ texturer)."""
 
 from __future__ import annotations
 
+from html import escape
 from typing import Any
 
 SPATIAL, TEMPORAL = "spatial", "temporal"
@@ -142,7 +143,12 @@ def _properties(parameter, kind: str, values, late_postprocessing: bool) -> dict
     label = parameter.get("label", str(parameter["name"]).replace("_", " ").title())
     properties = {"label": label if late_postprocessing else parameter.get("label_long", label)}
     if kind != "images":
-        properties.update(value=values[parameter["name"]], info=str(parameter.get("description", "") or "") or None)
+        info = str(parameter.get("description") or "")
+        if info and parameter.get("tooltip_label"):
+            summary = escape(parameter["tooltip_label"])
+            text = escape(info)
+            info = f'<details><summary title="{text}">{summary}</summary>{text}</details>'
+        properties.update(value=values[parameter["name"]], info=info or None)
     if kind == "slider":
         properties.update(minimum=parameter["minimum"], maximum=parameter["maximum"], step=parameter.get("step", 1))
     elif kind == "dropdown":

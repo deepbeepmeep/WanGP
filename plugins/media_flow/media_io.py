@@ -267,7 +267,7 @@ def start_video_mux_process(ffmpeg_path: str, output_path: str, width: int, heig
     if metadata_input_index is not None:
         command += ["-map_metadata", str(metadata_input_index)]
     command += ["-map", "0:v:0"]
-    command += get_video_encode_args(video_codec, video_container)
+    command += get_video_encode_args(video_codec, video_container, size=(width, height))
     command += _get_live_mux_output_args(video_container)
     command += [output_path]
     return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0)
@@ -309,7 +309,7 @@ def start_av_mux_process(ffmpeg_path: str, output_path: str, width: int, height:
         command += ["-map", "1:a?"]
     else:
         command += ["-map", f"1:a:{max(0, int(audio_track_no) - 1)}?"]
-    command += get_video_encode_args(video_codec, video_container) + ["-c:a", "copy", "-shortest"]
+    command += get_video_encode_args(video_codec, video_container, size=(width, height)) + ["-c:a", "copy", "-shortest"]
     if normalize_container_name(video_container) == "mp4":
         command += ["-strict", "-2"]
     command += _get_live_mux_output_args(video_container)

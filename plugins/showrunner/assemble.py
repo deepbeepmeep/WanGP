@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import media, production as model
 
@@ -62,7 +62,7 @@ def plan(doc: dict[str, Any], resolve) -> dict[str, Any]:
     return {"clips": clips, "copy": copyable, "sound_untouched": layout_sound_untouched}
 
 
-def render(doc: dict[str, Any], resolve, out: str | Path, *, video_args: list[str] | None = None, audio_args: list[str] | None = None, progress=None) -> dict[str, Any]:
+def render(doc: dict[str, Any], resolve, out: str | Path, *, video_args: list[str] | Callable[[tuple[int, int]], list[str]] | None = None, audio_args: list[str] | None = None, progress=None) -> dict[str, Any]:
     """Render the edit to `out`. resolve maps document paths to files. Returns the output facts and how it was made."""
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -71,6 +71,9 @@ def render(doc: dict[str, Any], resolve, out: str | Path, *, video_args: list[st
     if not clips:
         raise ValueError("The edit has no shot with a take yet.")
     started = time.time()
+    if layout["copy"]:  # pictures are copied only from takes encoded alike: an x264 take and an NVENC one share a codec name, not their parameter sets
+        from shared.utils.audio_video import video_stream_facts
+        layout["copy"] = len({video_stream_facts(clip["path"])["encoding"] for clip in clips}) == 1
     if layout["copy"]:
         with tempfile.TemporaryDirectory() as folder:
             listing = Path(folder) / "clips.txt"
@@ -277,7 +280,8 @@ def _encode_command(doc, clips, resolve, out, video_args, audio_args, gain_db: f
                 moved = out.with_name(f"{out.stem}-{index}.srt")
                 moved.write_text(_srt(recut_cues(_srt_cues(resolve(item["path"]).read_text(encoding="utf-8")), item["cut"], places)), encoding="utf-8")
                 subtitles[index] = {**item, "path": str(moved)}
-    if not subtitles and any(clip["dialogue"] for clip in clips):  # the shots' lines, timed on this cut (an SRT of the edit's own replaces them)
+    lyrics_off = model.on_the_song(doc) and not doc["edit"].get("song_subtitles")  # on a song, the shots' lines are its lyrics: a track of them only when the user asks
+    if not subtitles and not lyrics_off and any(clip["dialogue"] for clip in clips):  # the shots' lines, timed on this cut (an SRT of the edit's own replaces them)
         srt = out.with_suffix(".srt")
         sung = model.checked_lyrics(doc) if model.on_the_song(doc) else None
         srt.write_text(dialogue_srt(clips, offsets, resolve) if sung is None else sung_srt(sung, float(doc["edit"].get("song_start_s") or 0.0), total), encoding="utf-8")
@@ -288,7 +292,7 @@ def _encode_command(doc, clips, resolve, out, video_args, audio_args, gain_db: f
         command += ["-map", f"{first_subtitle + offset}:s", f"-metadata:s:s:{offset}", f"language={item.get('language', 'eng')}", f"-disposition:s:{offset}", "0"]  # the viewer turns them on
     if subtitles:
         command += ["-c:s", "mov_text" if out.suffix.lower() in (".mp4", ".mov", ".m4v") else "srt"]
-    return [*command, *video_args, "-r", f"{fps:.6f}".rstrip("0").rstrip("."), "-t", f"{total:.3f}", "-movflags", "+faststart", str(out)]
+    return [*command, *(video_args((width, height)) if callable(video_args) else video_args), "-r", f"{fps:.6f}".rstrip("0").rstrip("."), "-t", f"{total:.3f}", "-movflags", "+faststart", str(out)]
 
 
 LANGUAGES = {"en": "eng", "fr": "fra", "de": "deu", "es": "spa", "it": "ita", "pt": "por", "nl": "nld", "ja": "jpn", "zh": "zho", "ko": "kor", "ru": "rus", "ar": "ara", "hi": "hin"}
