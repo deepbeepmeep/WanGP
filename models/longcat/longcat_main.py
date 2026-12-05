@@ -1166,8 +1166,6 @@ class LongCatModel:
 
         self._clear_runtime_caches()
         video = self.vae.decode_to_cpu_uint8([latents[0]], VAE_tile_size)[0]  # bytes in RAM, frame chunk by frame chunk
-        self._clear_runtime_caches()
-        video = self.vae.decode_to_cpu_uint8([latents[0]], VAE_tile_size)[0]  # bytes in RAM, frame chunk by frame chunk
 
         decoded_prefix = None
         if prefix_kept_windows is not None and int(prefix_kept_frames or 0) > 0:
