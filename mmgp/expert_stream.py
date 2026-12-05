@@ -66,7 +66,7 @@ def _copy_batch(staged, batch, pool=None):
     memory = staged.numpy()
     jobs = []
     for name, (offset, size) in zip(batch.bank.expert_tensor_names, batch.sections):
-        source = getattr(batch.bank, name).numpy()
+        source = getattr(batch.bank, name).view(torch.uint8).numpy()  # bytes, whatever the dtype of the checkpoint tensor
         for start in range(0, len(batch.experts), TAKE_EXPERTS):
             part = batch.experts[start:start + TAKE_EXPERTS]
             jobs.append((source, part, memory[offset + start * size:offset + (start + len(part)) * size].reshape(len(part), *source.shape[1:])))
@@ -116,7 +116,8 @@ class _Lanes:
     def take(self, bank, routed, routing=None):
         self.note(bank, routed, routing)
         with self.first.cond:
-            first = self.first.plan.pop(bank, [])
+            uses = self.first.plan.get(bank)
+            first = uses.popleft() if uses else []
             for batch in first:
                 if not batch.started and not routed[batch.experts].any():  # none of it is read
                     batch.layout(batch.experts[:0])
@@ -129,8 +130,8 @@ class _Lanes:
         self.on_cpu = self.second.on_cpu
         return batches
 
-    def addresses(self, bank, batches):
-        return self.second.addresses(bank, batches)
+    def addresses(self, bank, batches, wanted=None):
+        return self.second.addresses(bank, batches, wanted)
 
     def wait(self, batch):
         batch.stream.wait(batch)
@@ -163,22 +164,23 @@ class ExpertStream:
         self.planned_count = self.issued_count = self.released_count = 0
         self.stop = False
         self.error = None
-        self.plan, self.batches = {}, []
+        self.plan, self.batches = {}, []  # bank -> its batches for each of its uses, in order
         self.ahead = tokens >= AHEAD_TOKENS
         if self.ahead:
             for bank in banks:
-                self.plan[bank] = self._batches(bank, np.nonzero(bank._flags == 0)[0])
-                self.pending.extend(self.plan[bank])
+                batches = self._batches(bank, np.nonzero(bank._flags == 0)[0])
+                self.plan.setdefault(bank, collections.deque()).append(batches)
+                self.pending.extend(batches)
             self._allocate()
         elif sent is not None:  # locked batches sent before their routing is known: the lane of a short pass that runs ahead (_Lanes)
             for bank, parts in sent.items():
-                self.plan[bank] = [_Batch(bank, members, self.planned_count + number, pinned, self) for number, (members, pinned) in enumerate(parts)]
+                batches = [_Batch(bank, members, self.planned_count + number, pinned, self) for number, (members, pinned) in enumerate(parts)]
+                self.plan[bank] = collections.deque([batches])
                 self.planned_count += len(parts)
-                self.batches.extend(self.plan[bank])
-                self.pending.extend(self.plan[bank])
+                self.batches.extend(batches)
+                self.pending.extend(batches)
             self.ring = torch.empty(min(self.regions, self.planned_count) * self.region_bytes, dtype=torch.uint8, device=self.device)
-            self.base = self.ring.data_ptr()
-            self.regions = self.ring.numel() // self.region_bytes
+            self._own_ring()
         self.threads = [threading.Thread(target=self._stage, name="mmgp_expert_stage", daemon=True)] + [threading.Thread(target=self._transfer, args=(stream,), name="mmgp_expert_transfer", daemon=True) for stream in self.copy_streams]
         for thread in self.threads:
             thread.start()
@@ -186,8 +188,16 @@ class ExpertStream:
     def _allocate(self):
         if self.ring is None and self.planned_count:
             self.ring = torch.empty(min(self.regions, self.planned_count) * self.region_bytes if self.ahead else self.regions * self.region_bytes, dtype=torch.uint8, device=self.device)
-            self.base = self.ring.data_ptr()
-            self.regions = self.ring.numel() // self.region_bytes
+            self._own_ring()
+
+    def _own_ring(self):
+        """The ring is allocated on the current stream, whose queued kernels may still use its memory (the allocator reuses blocks in that
+        stream's order): the copy streams, which write into it, wait for them first. Without this, a pass's first batches could be
+        overwritten by the work queued before it (garbage experts, NaN outputs, from the fourth pass of a MAGI-2 preview)."""
+        self.base = self.ring.data_ptr()
+        self.regions = self.ring.numel() // self.region_bytes
+        for copies in self.copy_streams:
+            copies.wait_stream(torch.cuda.current_stream())
 
     def _batches(self, bank, experts, routing=None):
         count = batch_experts(bank)
@@ -275,7 +285,8 @@ class ExpertStream:
     def take(self, bank, routed, routing=None):
         """The batches of bank in their order: planned ahead, or now from its routing (bool [experts]; routing: its tokens per expert). on_cpu then gives the experts left to the CPU."""
         self.on_cpu = None
-        batches = self.plan.pop(bank, None)
+        uses = self.plan.get(bank)
+        batches = uses.popleft() if uses else None
         if batches is not None:
             with self.cond:
                 for batch in batches:
@@ -291,12 +302,14 @@ class ExpertStream:
                 self.cond.notify_all()
         return batches
 
-    def addresses(self, bank, batches):
-        """int64 [experts, tensors] on the GPU: where the experts of the batches of a bank land, zero for the others."""
+    def addresses(self, bank, batches, wanted=None):
+        """int64 [experts, tensors] on the GPU: where the experts of the batches of a bank land, zero for the others (and for those wanted, bool [experts], leaves out)."""
         table = np.zeros((bank.num_experts, len(bank.expert_tensor_names)), dtype=np.int64)
         for batch in batches:
             table[batch.experts] = batch.addresses(batch.stream.base + batch.index % batch.stream.regions * batch.stream.region_bytes)
-        return torch.from_numpy(table).to(self.device)
+        if wanted is not None:
+            table[~wanted] = 0
+        return torch.from_numpy(table).pin_memory().to(self.device, non_blocking=True)  # from locked RAM: a copy from pageable RAM would wait for the GPU's queued work
 
     def wait(self, batch):
         """What is queued next on the current stream runs after the batch's transfer."""

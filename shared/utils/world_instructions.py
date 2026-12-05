@@ -21,7 +21,7 @@ camera through the world, as the Worlds gallery's explorer makes them with the k
 
 The commands a world model understands are those of the explorer controls its handler names (query_world_explorer "controls"), from
 the shared catalogue CONTROLS: "walk" and "look" give the moves above, "event" the text events, and game models add their player's actions
-([Jump], [Sprint], [Crouch], [Interact], [Attack]). [Wait] is always understood. Generators map the moves to their own inputs through the
+([Jump], [Sprint], [Crouch], [Interact], [Attack], [Aim], [Roll]). [Wait] is always understood. Generators map the moves to their own inputs through the
 explorer's key names: w / s walk, a / d step sideways, the arrows turn, then the actions' own names.
 """
 from __future__ import annotations
@@ -42,6 +42,8 @@ CONTROLS = {
     "crouch": {"commands": {"crouch": "crouch"}, "keys": {"KeyC": "crouch"}, "help": "{crouch}: Crouch"},
     "interact": {"commands": {"interact": "interact"}, "keys": {"KeyE": "interact"}, "help": "{interact}: Interact"},
     "attack": {"commands": {"attack": "attack"}, "keys": {"KeyF": "attack"}, "help": "{attack}: Attack"},
+    "aim": {"commands": {"aim": "aim"}, "keys": {"KeyQ": "aim"}, "help": "{aim}: Aim"},
+    "roll": {"commands": {"roll": "roll"}, "keys": {"KeyR": "roll"}, "help": "{roll}: Roll"},
     "event": {"commands": {"event": None}, "help": "Enter: Event", "hint": "or type an event"},  # the rest of the line happens during the move
 }
 CAMERA_CONTROLS = ("walk", "look", "event")  # a walking camera with text events

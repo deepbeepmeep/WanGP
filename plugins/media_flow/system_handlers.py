@@ -27,7 +27,15 @@ def get_system_handler(name: str | None) -> Any:
     if name == "ltx2_refiner":
         from postprocessing.ltx2_upsampler.process_handler import REFINER_HANDLER
         return REFINER_HANDLER
-    if name in ("rife", "dlssg", "dlss5"):
-        from postprocessing.system_upsampler_handler import DLSS5_HANDLER, DLSSG_HANDLER, RIFE_HANDLER
-        return {"rife": RIFE_HANDLER, "dlssg": DLSSG_HANDLER, "dlss5": DLSS5_HANDLER}[name]
+    if name == "unlimited_svg":
+        from postprocessing.system_upsampler_handler import UNLIMITED_SVG_HANDLER
+        return UNLIMITED_SVG_HANDLER
+    if name in ("rife", "dlssg", "dlss5", "kandinsky_imagesr"):
+        from postprocessing.system_upsampler_handler import DLSS5_HANDLER, DLSSG_HANDLER, KANDINSKY_IMAGESR_HANDLER, RIFE_HANDLER
+        return {
+            "rife": RIFE_HANDLER,
+            "dlssg": DLSSG_HANDLER,
+            "dlss5": DLSS5_HANDLER,
+            "kandinsky_imagesr": KANDINSKY_IMAGESR_HANDLER,
+        }[name]
     return None

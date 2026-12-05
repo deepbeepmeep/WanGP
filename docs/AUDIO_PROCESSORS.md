@@ -120,6 +120,8 @@ control video audio track. Do not register a Plugin method with that id.
 
 ## Dispatch Contract
 
+Audio handlers can also implement the shared [queue-time request validation hook](SPATIAL_UPSAMPLERS.md#queue-time-request-validation) for soundtrack, voice replacement and standalone audio edits.
+
 WanGP dispatches audio processors by declared stage:
 
 - `generate_soundtrack(...)` returns a path to an audio file to mux into the video.

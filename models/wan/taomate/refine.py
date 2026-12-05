@@ -180,7 +180,6 @@ def refine_track(pipeline, frame_count, load_frames, reference, pcm, *, first_fr
     decoder = vae.decode_stream(frame_size, tile_size)
     output = torch.empty((3, frame_count, size, size), dtype=torch.uint8, device="cpu")
     previous_trace = last_frame = None
-    offload.shared_state["_chipmunk"] = offload.shared_state["_radial"] = False
     window_total = len(plans) if window_total is None else window_total
 
     for number, plan in enumerate(plans):
