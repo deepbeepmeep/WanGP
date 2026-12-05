@@ -39,11 +39,11 @@ class family_handler:
 
     @staticmethod
     def query_model_family():
-        return "magi_human"
+        return "magi"
 
     @staticmethod
     def query_family_infos():
-        return {"magi_human": (62, "Magi Human")}
+        return {"magi": (62, "MAGI")}  # Magi Human and MAGI-2 (models/magi2) in one family
 
     @staticmethod
     def get_lora_dir(base_model_type):
@@ -73,7 +73,7 @@ class family_handler:
             "lock_inference_steps": is_distill,
             "no_negative_prompt": is_distill,
             "profiles_dir": [base_model_type],
-            "group": "magi_human",
+            "group": "magi",
             "fps": 25,
             "frames_minimum": 26,
             "latent_size": 4,

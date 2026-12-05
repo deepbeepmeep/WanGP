@@ -44,7 +44,7 @@ def has_video_file_extension(filename):
 def has_image_file_extension(filename):
     filename = strip_virtual_media_suffix(filename)
     extension = os.path.splitext(filename)[-1].lower()
-    return extension in [".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".pjpeg"]
+    return extension in [".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".pjpeg", ".svg"]
 
 def has_audio_file_extension(filename):
     filename = strip_virtual_media_suffix(filename)
@@ -212,7 +212,8 @@ def get_resampled_video_transparent(video_in, start_frame, max_frames, target_fp
     if virtual_image is not None:
         video_in = virtual_image
     elif isinstance(base_video_in, str) and has_image_file_extension(base_video_in):
-        video_in = Image.open(base_video_in)
+        from shared.utils.svg_files import open_image
+        video_in = open_image(base_video_in)
     if isinstance(video_in, Image.Image):
         frame = torch.from_numpy(np.array(video_in).astype(np.uint8)).unsqueeze(0)
         return frame if bridge == "torch" else frame.numpy()

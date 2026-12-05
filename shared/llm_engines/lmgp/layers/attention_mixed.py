@@ -365,6 +365,20 @@ def _overlay_context(context, layout, device):
     return False, dummy, dummy
 
 
+import os  # below the kernels: their cache keys follow their line numbers
+# A verification pass's rows sum the same key ranges as plain decoding: the split count is the decode's, whatever the number of rows (its
+# query tiles fill the GPU instead). Splits that follow the row count combine the partial sums in another order: row j of a 5- or 8-row
+# window then differs from decoding it alone (up to 5e-4), and greedy decoding with drafts forks from decoding without. The tile height
+# does not matter (bit-identical at 16 and 32 rows). WGP_LMGP_DISABLE=decode_splits: splits by query rows, as before.
+_DECODE_SPLITS = "decode_splits" not in os.environ.get("WGP_LMGP_DISABLE", "").split(",")
+
+
+def decode_splits(device, sequences: int, kv_heads: int, query_rows: int) -> int:
+    """Context splits of a decoding / verification attention, from its sequences x KV heads programs."""
+    blocks = sequences * kv_heads * (1 if _DECODE_SPLITS else triton.cdiv(query_rows, 16))
+    return min(128, triton.next_power_of_2(triton.cdiv(4 * torch.cuda.get_device_properties(device).multi_processor_count, blocks)))
+
+
 def grouped_attention(q: torch.Tensor, module, context, softmax_scale: float, block_m: int | None = None, num_warps: int = 4, num_stages: int = 1) -> torch.Tensor:
     """Decoding and speculative verification over a mixed cache; q [queries, H_Q, D], context_lens from the context."""
     from .attention import q8_grouped_reduce_kernel
@@ -379,8 +393,7 @@ def grouped_attention(q: torch.Tensor, module, context, softmax_scale: float, bl
     if block_m is None:  # Turing's FP32 operands of 32 rows exceed its 64 KiB of shared memory: 16 rows there
         block_m = 32 if query_rows > 16 and not bits else 16
     query_blocks = triton.cdiv(query_rows, block_m)
-    blocks = context_lens.numel() * kv_heads * triton.cdiv(query_rows, 16)
-    splits = min(128, triton.next_power_of_2(triton.cdiv(4 * torch.cuda.get_device_properties(q.device).multi_processor_count, blocks)))
+    splits = decode_splits(q.device, context_lens.numel(), kv_heads, query_rows)
     partial = torch.empty((*q.shape[:2], splits, head_dim), device=q.device, dtype=torch.float32)
     maximum = torch.empty((*q.shape[:2], splits), device=q.device, dtype=torch.float32)
     denominator = torch.empty_like(maximum)

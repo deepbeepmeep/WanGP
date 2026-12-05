@@ -58,10 +58,17 @@ class MmapTracker:
         self.mmm_key = key
         # print(f"MMAP Add: {file_path}: {mmm.keys()}")
 
-    def register(self, mmap_obj, map_id, start, size, read_only=False):
+    def register(self, mmap_obj, map_id, start, size, read_only=False, path=None):
 
         self.count += 1
+        address = torch.frombuffer(mmap_obj, dtype=torch.uint8, count=1).data_ptr()
+        if read_only and path is not None: # its weights not in RAM may be read by the drive straight into the staging buffers
+            from . import read_ahead
+            read_ahead.register_view(address, size, path, start)
         def finalizer(ref):
+            if read_only and path is not None:
+                from . import read_ahead
+                read_ahead.unregister_view(address)
             self._already_released += 1
             if verboseLevel is not None and verboseLevel >=2:
                 if self.count == self._already_released:
@@ -82,7 +89,7 @@ class MmapTracker:
         wr = weakref.ref(mmap_obj, finalizer)
         self._maps[map_id] = {
             'mmap' : wr,
-            'address': torch.frombuffer(mmap_obj, dtype=torch.uint8, count=1).data_ptr(),
+            'address': address,
             'read_only': read_only,
             'start': start,
             'size': size,
@@ -383,7 +390,7 @@ class SafeTensorFile:
             for map_start, map_size in maps_info:
                 mm = mmap.mmap(f.fileno(), map_size, offset=map_start, access=  mmap.ACCESS_COPY  if writable_tensors else mmap.ACCESS_READ) 
                 maps.append((mm, map_start, map_size))
-                self.mtracker.register(mm, i, map_start, map_size, read_only=not writable_tensors)
+                self.mtracker.register(mm, i, map_start, map_size, read_only=not writable_tensors, path=self._file_path)
                 i = i+ 1
 
             iter_tensor_no = iter(tensor_map_indexes)
@@ -623,9 +630,9 @@ _old_safe_open = safetensors.safe_open
 safetensors.safe_open = safe_open
 accelerate.utils.modeling.safe_open = safe_open
 accelerate.utils.modeling.safe_load_file = torch_load_file
-try:
-    import transformers
-    transformers.modeling_utils.safe_open = safe_open
-    transformers.modeling_utils.safe_load_file = torch_load_file
-except:
-    pass
+def _patch_transformers_loading(modeling_utils):
+    modeling_utils.safe_open = safe_open
+    modeling_utils.safe_load_file = torch_load_file
+
+from .import_hooks import after_import
+after_import("transformers.modeling_utils", _patch_transformers_loading)  # when transformers loads it: importing it here would load most of transformers

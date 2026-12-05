@@ -72,7 +72,7 @@ def install_gdn_decode(model):
     if capability[0] < 8:
         return _install_turing_recurrence(model, capability)
     from shared.kernels import gdn_fused
-    validated_launches = capability == (12, 0)
+    validated_launches = capability[0] == 12  # GeForce Blackwell: RTX 50 (12.0) and RTX Spark (12.1) run the same Triton kernels
     count = 0
     for block in model.blk:
         # The 27B hidden-width reduction benefits from more threads for a

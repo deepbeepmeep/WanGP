@@ -1,4 +1,5 @@
 // Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+import { execFileSync } from "child_process";
 import { readdirSync, readFileSync } from "fs";
 import { createRequire } from "module";
 import { resolve } from "path";
@@ -9,7 +10,8 @@ import { defineConfig } from "vite";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const require = createRequire(import.meta.url);
-const gradioFrontendRoot = "C:/Users/Marc/anaconda3/envs/py311/Lib/site-packages/gradio/_frontend_code";
+// Gradio's frontend sources ship inside the gradio package of the Python environment that builds (PYTHON selects another interpreter).
+const gradioFrontendRoot = process.env.GRADIO_FRONTEND_ROOT || execFileSync(process.env.PYTHON || "python", ["-c", "import gradio, os; print(os.path.join(os.path.dirname(gradio.__file__), '_frontend_code'))"], { encoding: "utf8" }).trim();
 const localNodeModules = resolve(__dirname, "node_modules");
 const svelteImportPattern = /import\s+([\w*{},\s]+)\s+from\s+['"](svelte|svelte\/internal)['"]/g;
 const localRuntimePackages = new Set([

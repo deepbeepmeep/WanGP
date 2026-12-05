@@ -98,6 +98,8 @@ def _stress(argv, option):
 
 
 def apply_startup_settings(argv, config_filename):
+    from shared.kernels.triton_cache import purge_if_requested
+    purge_if_requested(_argv_value(argv, "--config") or ".")
     ram_stress_value, max_ram = _stress(argv, "--ram-stress"), _argv_value(argv, "--max-ram")
     max_vram, vram_stress_value = _argv_value(argv, "--max-vram"), _stress(argv, "--vram-stress")
     if max_vram is not None and vram_stress_value is not None:
@@ -132,6 +134,9 @@ def apply_startup_settings(argv, config_filename):
         _apply_compute_cache(argv, config_filename)
     if torch.version.hip is None and torch.cuda.is_available():
         _apply_cuda_settings(argv, config_filename, torch)
+    if torch.cuda.is_available():  # after the allocator and any emulated card: they apply to the probes' allocations
+        from shared.kernels import startup_probes
+        startup_probes.start()
     if (max_vram is not None or vram_stress_value is not None) and torch.cuda.is_available() and VRAM_ALLOCATOR not in ("vmm", "vmm_spill"):
         from mmgp import virtual_gpu
         virtual_gpu.limit_torch_allocator()
@@ -170,6 +175,10 @@ def _apply_cuda_settings(argv, config_filename, torch):
         global _vram_debug
         _vram_debug = True
         print(f"[VRAM] Debug mode: allocations of {debug_mb:g} MB and more recorded, a report is written after each generation in <outputs>/vram_debug")
+    from mmgp import diagnostics
+    if debug_mb > 0 or diagnostics.enabled:  # (MMGP_DIAGNOSTICS=1 alone: the diagnostics without the recording of the allocations)
+        diagnostics.enable()
+        print("[VRAM] Offload diagnostics: wasted loads, CUDA graph captures and what stays in VRAM, reported after each generation in <outputs>/offload_diagnostics")
     stack_bytes = int(os.environ.get("WANGP_CUDA_STACK_BYTES", CUDA_STACK_BYTES))
     if stack_bytes > 0:
         torch.zeros(1, device="cuda")  # creates the context, made current in this thread
@@ -180,14 +189,26 @@ def _apply_cuda_settings(argv, config_filename, torch):
 
 
 def write_vram_debug_report(output_dir, label):
-    """With --vram-debug: the report of the generation that just ended, in output_dir/vram_debug; then new peaks for the next one."""
-    if not _vram_debug:
-        return
-    from mmgp.allocator import debug
-    path = os.path.join(output_dir, "vram_debug", f"{time.strftime('%Y-%m-%d-%Hh%Mm%Ss')}_{label or 'generation'}.json")
-    debug.report(path)
-    debug.reset()
-    print(f"[VRAM debug] Report: {path} (summary: {os.path.splitext(path)[0]}.md)")
+    """With --vram-debug: the report of the generation that just ended (or the model release), in output_dir/vram_debug; then new peaks for
+    the next one. With the offload diagnostics (--vram-debug or MMGP_DIAGNOSTICS=1): their report in output_dir/offload_diagnostics, and
+    what they flag in the console."""
+    from mmgp import diagnostics
+    stamp = time.strftime('%Y-%m-%d-%Hh%Mm%Ss')
+    if _vram_debug:
+        from mmgp.allocator import debug
+        path = os.path.join(output_dir, "vram_debug", f"{stamp}_{label or 'generation'}.json")
+        debug.report(path)
+        debug.reset()
+        print(f"[VRAM debug] Report: {path} (summary: {os.path.splitext(path)[0]}.md)")
+    if diagnostics.enabled:
+        lines, flags = diagnostics.report(label)
+        path = os.path.join(output_dir, "offload_diagnostics", f"{stamp}_{label or 'generation'}.md")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as file:
+            file.write("\n".join(lines) + "\n")
+        print(f"[Offload diagnostics] {' '.join(lines[2:4])} Report: {path}")
+        for flag in flags:
+            print(f"[Offload diagnostics] {flag}")
 
 
 def release_ram_cache():

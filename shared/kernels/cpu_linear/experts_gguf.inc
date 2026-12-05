@@ -36,6 +36,7 @@ struct MoeJob {  // ctypes structure of shared/qtypes/gguf.py, read when a CUDA 
     int32_t gate_type, up_type, down_type, tokens, h, i, experts, topk, threads, tail_rank, status;  // tail_rank: see gguf_moe_forward
     MoeShare * share;          // or null: no GPU share, no copies in locked RAM
     int64_t * share_rows;      // with share, mapped RAM the GPU reads once the job has answered: the count, then (expert, gate, up, down addresses) per expert it computes
+    float gate_cap, up_cap;
 };
 
 struct MoePair { int32_t token; float probability; };
@@ -55,6 +56,7 @@ struct MoeCall {
     std::vector<float> gate_up, down_out;           // [pairs, 2 * i], [pairs, h]
     std::vector<block_q8_0> mid_q8;                 // [pairs, i / 32]
     std::vector<uint8_t> token_used;
+    float gate_cap, up_cap;
     int threads;
     int64_t gate_items, down_items, pair_count;
     alignas(64) std::atomic<int64_t> next_gate{0};
@@ -99,7 +101,11 @@ static void run_moe(void * context, int worker) {
     for (int64_t p = c.pair_count * worker / threads; p < c.pair_count * (worker + 1) / threads; ++p) {
         float * gate = c.gate_up.data() + p * 2 * c.i;
         const float * up = gate + c.i;
-        for (int64_t j = 0; j < c.i; ++j) gate[j] = gate[j] / (1.f + std::exp(-gate[j])) * up[j];
+        if (c.gate_cap > 0) {
+            for (int64_t j = 0; j < c.i; ++j) gate[j] = c.gate_cap * std::tanh(gate[j] / c.gate_cap) / (1.f + std::exp(-gate[j])) * (c.up_cap * std::tanh(up[j] / c.up_cap));
+        } else {
+            for (int64_t j = 0; j < c.i; ++j) gate[j] = gate[j] / (1.f + std::exp(-gate[j])) * up[j];
+        }
         quantize_row_q8_0(gate, c.mid_q8.data() + p * c.nb_mid, c.i);
     }
     moe_wait(c, 3 * threads);
@@ -129,7 +135,7 @@ static void run_moe(void * context, int worker) {
 // sources, offsets: or null, see MoeShare. accumulate: out holds a result already, the pairs are added to it.
 static int64_t moe_forward(const void * gate, const void * up, const void * down, int gate_type, int up_type, int down_type, const float * x, const float * probabilities, const int32_t * ids,
                            const uint8_t * resident, float * out, int64_t tokens, int64_t h, int64_t i, int64_t experts, int64_t topk, int threads, int tail_rank, const uint64_t * sources, const uint64_t * offsets,
-                           bool accumulate = false) {
+                           float gate_cap, float up_cap, bool accumulate = false) {
     if (!cpu_ok()) return -1;
     const GgufType * gate_t = gguf_type(gate_type), * up_t = gguf_type(up_type), * down_t = gguf_type(down_type);
     if (gate_t == nullptr || up_t == nullptr || down_t == nullptr || gate_t->q8_0 != up_t->q8_0 || !down_t->q8_0 || gate_t->dot == nullptr || up_t->dot == nullptr || down_t->dot == nullptr)
@@ -183,6 +189,7 @@ static int64_t moe_forward(const void * gate, const void * up, const void * down
     c.offsets = offsets;
     c.x = x;
     c.out = out;
+    c.gate_cap = gate_cap; c.up_cap = up_cap;
     c.gate_t = gate_t;
     c.up_t = up_t;
     c.down_t = down_t;
@@ -215,8 +222,8 @@ static int64_t moe_forward(const void * gate, const void * up, const void * down
 }
 
 CPU_LINEAR_API int64_t gguf_moe_forward(const void * gate, const void * up, const void * down, int gate_type, int up_type, int down_type, const float * x, const float * probabilities, const int32_t * ids,
-                                        const uint8_t * resident, float * out, int64_t tokens, int64_t h, int64_t i, int64_t experts, int64_t topk, int threads, int tail_rank) {
-    return moe_forward(gate, up, down, gate_type, up_type, down_type, x, probabilities, ids, resident, out, tokens, h, i, experts, topk, threads, tail_rank, nullptr, nullptr);
+                                        const uint8_t * resident, float * out, int64_t tokens, int64_t h, int64_t i, int64_t experts, int64_t topk, int threads, int tail_rank, float gate_cap, float up_cap) {
+    return moe_forward(gate, up, down, gate_type, up_type, down_type, x, probabilities, ids, resident, out, tokens, h, i, experts, topk, threads, tail_rank, nullptr, nullptr, gate_cap, up_cap);
 }
 
 // The CUDA driver calls of the copies, loaded once.
@@ -1042,7 +1049,7 @@ static int64_t moe_share_job(MoeJob & job, const float * payload, const int32_t 
         ((volatile int64_t *)job.share_rows)[0] = (int64_t)chosen.size();
     }
     int64_t count = moe_forward(job.gate, job.up, job.down, job.gate_type, job.up_type, job.down_type, payload, payload + tokens * h, ids, flags.data(), job.out, tokens, h, job.i, experts, topk,
-                                job.threads, job.tail_rank, s.sources, offsets);
+                                job.threads, job.tail_rank, s.sources, offsets, job.gate_cap, job.up_cap);
     if (count < 0) return count;
     if (part_started) {
         ++r.parts;
@@ -1075,7 +1082,7 @@ static int64_t moe_share_job(MoeJob & job, const float * payload, const int32_t 
         for (size_t n = 0; n < chosen.size(); ++n) flags[chosen[n]] = flags[chosen[n]] ? 1 : 2;
         for (int64_t e = 0; e < experts; ++e) flags[e] = flags[e] == 2 ? 0 : 1;
         const int64_t more = moe_forward(job.gate, job.up, job.down, job.gate_type, job.up_type, job.down_type, payload, payload + tokens * h, ids, flags.data(), job.out, tokens, h, job.i, experts, topk,
-                                         job.threads, job.tail_rank, s.sources, offsets, count > 0);
+                                         job.threads, job.tail_rank, s.sources, offsets, job.gate_cap, job.up_cap, count > 0);
         if (more < 0) return more;
         count += more;
     }
@@ -1131,7 +1138,7 @@ static int64_t moe_mapped_job(MoeJob & job, const float * payload, const int32_t
     std::atomic_thread_fence(std::memory_order_release);
     rows[0] = wanted;
     const int64_t count = moe_forward(job.gate, job.up, job.down, job.gate_type, job.up_type, job.down_type, payload, payload + tokens * h, ids, flags.data(), job.out, tokens, h, job.i, experts, topk,
-                                      job.threads, job.tail_rank, s.sources, s.offsets);
+                                      job.threads, job.tail_rank, s.sources, s.offsets, job.gate_cap, job.up_cap);
     if (count < 0) return count;
     if (wanted > 0) {
         const bool ahead = rows[MOE_SHARE_DONE] != 0;  // the GPU ended its share before the CPU its part: it can take more
@@ -1166,7 +1173,7 @@ static int64_t moe_job(MoeJob & job) {
     const int32_t * ids = (const int32_t *)(payload + tokens * (h + topk));
     const int64_t count = job.share != nullptr ? (job.share->ring == nullptr ? moe_mapped_job(job, payload, ids) : moe_share_job(job, payload, ids))
                                                : moe_forward(job.gate, job.up, job.down, job.gate_type, job.up_type, job.down_type, payload, payload + tokens * h, ids, job.resident, job.out, tokens, h, job.i,
-                                                             job.experts, topk, job.threads, job.tail_rank, nullptr, nullptr);
+                                                             job.experts, topk, job.threads, job.tail_rank, nullptr, nullptr, job.gate_cap, job.up_cap);
     if (count < 0) job.status = (int32_t)count;
     moe_jobs.fetch_add(1);
     moe_pairs.fetch_add((uint64_t)std::max<int64_t>(count, 0));

@@ -19,10 +19,6 @@ UNI3C_FOCAL = 0.866  # focal length / longest side (60 degrees field of view) as
 UNI3C_SUPERSAMPLING = 2  # points lifted per pixel side, so that 1-pixel splats leave no cracks when the camera moves closer
 
 
-class Uni3CSelfAttention(WanSelfAttention):
-    pass  # same layers and attention path, without the main blocks' radial / chipmunk attentions
-
-
 class Uni3CBlock(nn.Module):
     """Uni3C SingleAttentionBlock: CogVideoX-style LayerNormZero modulated by the main model time embedding."""
 
@@ -30,7 +26,7 @@ class Uni3CBlock(nn.Module):
         super().__init__()
         self.norm1 = nn.LayerNorm(dim, eps=1e-5)
         self.norm1_modulation = nn.Linear(time_embed_dim, 3 * dim)
-        self.self_attn = Uni3CSelfAttention(dim, num_heads, qk_norm=True, eps=eps)
+        self.self_attn = WanSelfAttention(dim, num_heads, qk_norm=True, eps=eps)
         self.norm2 = nn.LayerNorm(dim, eps=1e-5)
         self.norm2_modulation = nn.Linear(time_embed_dim, 3 * dim)
         self.ffn = nn.Sequential(nn.Linear(dim, ffn_dim), nn.GELU(approximate="tanh"), nn.Linear(ffn_dim, dim))

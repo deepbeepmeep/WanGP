@@ -1,6 +1,6 @@
+import math
 import torch
 import copy
-from diffusers.utils.torch_utils import randn_tensor
 
 def is_int_string(s: str) -> bool:
     try:
@@ -19,9 +19,10 @@ def _normalize_single_self_refiner_plan_from_str(plan_str):
         if not chunk:
             continue
         if ":" not in chunk:
-            return [], f"Invalid format in '{chunk}'. Entries must be in 'start-end:steps' format."
-        
+            return [], f"Invalid format in '{chunk}'. Entries must be in 'start-end:steps' or 'start-end:steps@strength' format."
+
         range_part, steps_part = chunk.split(":", 1)
+        steps_part, _, strength_part = steps_part.partition("@")
         range_part = range_part.strip()
         steps_part = steps_part.strip()
         
@@ -40,12 +41,19 @@ def _normalize_single_self_refiner_plan_from_str(plan_str):
             return [], f"Range '{range_part}' must contain integers."
         if not is_int_string(steps_part):
             return [], f"Steps '{steps_part}' must be an integer."
-        
-        entries.append({
-            "start": int(start_s),
-            "end": int(end_s),
-            "steps": int(steps_part),
-        })
+        strength = 1.0
+        if strength_part.strip():
+            try:
+                strength = float(strength_part)
+            except ValueError:
+                return [], f"Strength '{strength_part.strip()}' must be a number."
+            if not 0.0 < strength <= 1.0:
+                return [], f"Strength '{strength_part.strip()}' must be greater than 0 and at most 1."
+
+        entry = {"start": int(start_s), "end": int(end_s), "steps": int(steps_part)}
+        if strength < 1.0:
+            entry["strength"] = strength
+        entries.append(entry)
 
     entries.sort(key=lambda x: x["start"])
     return entries, ""
@@ -57,10 +65,12 @@ def convert_refiner_list_to_string(rules_list):
             start = r.get("start")
             end = r.get("end")
             steps = r.get("steps")
+            strength = float(r.get("strength", 1.0))
+            suffix = f"@{strength:g}" if strength < 1.0 else ""
             if start == end:
-                parts.append(f"{start}:{steps}")
+                parts.append(f"{start}:{steps}{suffix}")
             else:
-                parts.append(f"{start}-{end}:{steps}")
+                parts.append(f"{start}-{end}:{steps}{suffix}")
     return ",".join(parts)
 
 def normalize_self_refiner_plan(plan_input, max_plans: int = 1):
@@ -108,7 +118,7 @@ def ensure_refiner_list(plan_data):
             
     return []
 
-def add_refiner_rule(current_rules, range_val, steps_val):
+def add_refiner_rule(current_rules, range_val, steps_val, strength_val=1.0):
     current_rules = ensure_refiner_list(current_rules)
     if isinstance(range_val, str):
         raw_range = range_val.strip().replace(",", "-").replace(":", "-")
@@ -134,6 +144,8 @@ def add_refiner_rule(current_rules, range_val, steps_val):
         "end": new_end,
         "steps": int(steps_val)
     }
+    if float(strength_val) < 1.0:
+        new_rule["strength"] = float(strength_val)
     updated_list = current_rules + [new_rule]
     return sorted(updated_list, key=lambda x: x['start'])
 
@@ -163,8 +175,10 @@ class PnPHandler:
                 start = entry.get("start", entry.get("begin"))
                 end = entry.get("end", entry.get("stop"))
                 steps = entry.get("steps", entry.get("anneal", entry.get("num_anneal_steps", 1)))
+                strength = entry.get("strength", 1.0)
             elif isinstance(entry, (list, tuple)):
                 start, end, steps = entry[0], entry[1], entry[2]
+                strength = entry[3] if len(entry) > 3 else 1.0
             else:
                 continue
             
@@ -174,11 +188,14 @@ class PnPHandler:
             
             if steps_i > 0:
                 for idx in range(start_i, end_i + 1):
-                    step_map[idx] = steps_i
+                    step_map[idx] = (steps_i, float(strength))
         return step_map
 
     def get_anneal_steps(self, step_index):
-        return self.stochastic_step_map.get(step_index, 0)
+        return self.stochastic_step_map.get(step_index, (0, 1.0))[0]
+
+    def get_strength(self, step_index):
+        return self.stochastic_step_map.get(step_index, (0, 1.0))[1]
 
     def reset_buffer(self):
         self.buffer = [None]
@@ -210,23 +227,26 @@ class PnPHandler:
 
             latents_next = certain_mask_float * self.buffer[-1][2] + (1.0 - certain_mask_float) * latents_next
             pred_original_sample = certain_mask_float * self.buffer[-1][1] + (1.0 - certain_mask_float) * pred_original_sample
+            latents = certain_mask_float * self.buffer[-1][3] + (1.0 - certain_mask_float) * latents
             
             certain_mask_stored = certain_mask 
         else:
             certain_mask_stored = None
-        self.buffer.append([certain_mask_stored, pred_original_sample, latents_next])
+        self.buffer = [[certain_mask_stored, pred_original_sample, latents_next, latents]]  # only the latest pass is read
         return latents_next
 
-    def perturb_latents(self, latents, buffer_latent, sigma, generator=None, device=None, noise_mask=None):
+    def perturb_latents(self, latents, buffer_latent, sigma, generator=None, device=None, noise_mask=None, strength=1.0):
+        """Re-noises the latest clean prediction at sigma. Strength 1 draws new noise (paper); below 1 the noise of the
+        previous pass input keeps a weight sqrt(1 - strength^2) beside new noise of weight strength (variance preserving)."""
+        from diffusers.utils.torch_utils import randn_tensor  # here: importing diffusers with this module would load it at WanGP's startup
         noise = randn_tensor(latents.shape, generator=generator, device=device, dtype=latents.dtype)
-
-        if noise_mask is None:
-            return (1.0 - sigma) * buffer_latent + sigma * noise
-
-        sigma_t = (noise_mask.to(latents.dtype) * sigma)
+        sigma_t = sigma if noise_mask is None else (noise_mask.to(latents.dtype) * sigma)
+        if strength < 1.0:
+            denom = sigma_t.clamp_min(1e-6) if torch.is_tensor(sigma_t) else sigma_t
+            noise = math.sqrt(1.0 - strength * strength) * (latents - (1.0 - sigma_t) * buffer_latent) / denom + strength * noise
         return (1.0 - sigma_t) * buffer_latent + sigma_t * noise
 
-    def run_refinement_loop(self, latents, noise_pred, current_sigma, next_sigma, m_steps, denoise_func, step_func, clone_func=None, restore_func=None, generator=None, device=None, noise_mask=None):
+    def run_refinement_loop(self, latents, noise_pred, current_sigma, next_sigma, m_steps, denoise_func, step_func, clone_func=None, restore_func=None, generator=None, device=None, noise_mask=None, strength=1.0):
         if noise_pred is None:
             return None
         
@@ -251,12 +271,13 @@ class PnPHandler:
                 restore_func(scheduler_state)
 
             latents_perturbed = self.perturb_latents(
-                latents,
+                self.buffer[-1][3],
                 self.buffer[-1][1],
                 current_sigma,
                 generator=generator,
                 device=device,
                 noise_mask=noise_mask,
+                strength=strength,
             )
 
             n_pred = denoise_func(latents_perturbed)
@@ -334,7 +355,8 @@ class PnPHandler:
                 clone_func=clone_func,
                 restore_func=restore_func,
                 generator=seed_g,
-                device=latents.device
+                device=latents.device,
+                strength=self.get_strength(step_index),
             )
             if latents is None:
                 return None, sample_scheduler
@@ -357,12 +379,6 @@ def create_self_refiner_handler(pnp_plan, pnp_f_uncertainty, pnp_p_norm, pnp_cer
     if plans and len(plans) > 0:
         stochastic_plan = plans[0]
 
-    if not stochastic_plan:
-        stochastic_plan = [
-            {"start": 1, "end": 5, "steps": 3},
-            {"start": 6, "end": 13, "steps": 1},
-        ]
-
     return PnPHandler(
         stochastic_plan,
         ths_uncertainty=pnp_f_uncertainty,
@@ -370,6 +386,47 @@ def create_self_refiner_handler(pnp_plan, pnp_f_uncertainty, pnp_p_norm, pnp_cer
         certain_percentage=pnp_certain_percentage,
         channel_dim=channel_dim,
     )
+
+# Automatic plan: predictions per step by the noise level a step starts from, whatever the step count or shift. The paper refines from
+# sigma 0.99 to 0.93 (steps 2-13 of 50 at shift 5); above 0.995 a re-noised prediction is nearly pure noise and refines nothing.
+AUTOMATIC_PLAN_BANDS = ((0.97, 0.995, 3), (0.92, 0.97, 2))
+
+
+def suggest_refiner_plan(sigmas):
+    """Plan string for a schedule given as the sigma each step starts from (a trailing 0 is ignored): '' when no step falls in the bands."""
+    rules = []
+    for step, sigma in enumerate(float(value) for value in sigmas):
+        passes = next((passes for low, high, passes in AUTOMATIC_PLAN_BANDS if low <= sigma < high), 0)
+        if not passes:
+            continue
+        if rules and rules[-1]["steps"] == passes and rules[-1]["end"] == step - 1:
+            rules[-1]["end"] = step
+        else:
+            rules.append({"start": step, "end": step, "steps": passes})
+    return convert_refiner_list_to_string(rules)
+
+
+def shifted_grid_sigmas(steps, shift):
+    """The sigma each step starts from in the usual flow-matching schedule: an even grid from 1 to 0 in `steps` steps, shifted by `shift`."""
+    shift = float(shift)
+    return [shift * t / (1.0 + (shift - 1.0) * t) for t in (1.0 - step / int(steps) for step in range(int(steps)))]
+
+
+def suggest_refiner_plan_for_shift(steps, shift):
+    return suggest_refiner_plan(shifted_grid_sigmas(steps, shift))
+
+
+def fill_automatic_plan(inputs, sigmas, max_plans=1):
+    """Settings check of a model: an enabled Self Refiner without rules gets the plan suggested for the generation's first-phase schedule,
+    which the generation then uses and records with its settings (the form keeps no rules). Returns an error message when no step fits."""
+    if not inputs["self_refiner_setting"] or any(normalize_self_refiner_plan(inputs["self_refiner_plan"], max_plans=max_plans)[0]):
+        return None
+    plan = suggest_refiner_plan(sigmas)
+    if not plan:
+        low, high = AUTOMATIC_PLAN_BANDS[-1][0], AUTOMATIC_PLAN_BANDS[0][1]
+        return f"The Self Refiner's automatic plan finds no step starting between noise {low} and {high} in this schedule: add rules or disable the Self Refiner"
+    inputs["self_refiner_plan"] = plan
+    return None
 
 def run_refinement_loop_multi(
     handlers,
@@ -384,6 +441,7 @@ def run_refinement_loop_multi(
     devices=None,
     noise_masks=None,
     stop_when: str = "all",
+    strength: float = 1.0,
 ):
     if m_steps <= 1:
         return latents_list
@@ -429,12 +487,13 @@ def run_refinement_loop_multi(
             noise_mask = noise_masks[idx] if noise_masks is not None else None
             perturbed_list.append(
                 handler.perturb_latents(
-                    latents,
+                    handler.buffer[-1][3],
                     handler.buffer[-1][1],
                     current_sigma,
                     generator=generator,
                     device=device,
                     noise_mask=noise_mask,
+                    strength=strength,
                 )
             )
 

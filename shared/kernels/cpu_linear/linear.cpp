@@ -31,7 +31,7 @@
 #endif
 
 enum Format { FORMAT_GGUF = 0, FORMAT_INT8_ROWS = 1, FORMAT_FP8_ROWS = 2, FORMAT_NVFP4 = 3 };
-enum { GGML_Q8_0 = 8, GGML_Q4_K = 12, GGML_Q5_K = 13, GGML_Q6_K = 14, GGML_IQ3_XXS = 18, GGML_IQ4_NL = 20, GGML_IQ3_S = 21, GGML_IQ2_S = 22, GGML_IQ4_XS = 23, GGML_Q2_0 = 42, PRISM_PTQ1_0 = 143 };
+enum { GGML_IQ2_XXS = 16, GGML_IQ2_XS = 17, GGML_IQ1_S = 19, GGML_IQ1_M = 29, GGML_Q8_0 = 8, GGML_Q4_K = 12, GGML_Q5_K = 13, GGML_Q6_K = 14, GGML_IQ3_XXS = 18, GGML_IQ4_NL = 20, GGML_IQ3_S = 21, GGML_IQ2_S = 22, GGML_IQ4_XS = 23, GGML_Q2_0 = 42, PRISM_PTQ1_0 = 143 };
 enum { FP8_E4M3 = 0, FP8_E5M2 = 1 };
 enum { NVFP4_LEGACY = 0, NVFP4_TENSORCORE = 1 };
 enum { ROWS_E5M2 = 12 };  // internal: FP8 e5m2 rows (FORMAT_FP8_ROWS rows are e4m3)
@@ -264,6 +264,10 @@ static const GgufType gguf_types[] = {
     {GGML_Q5_K, 256, 176, false, ggml_vec_dot_q5_K_q8_K},
     {GGML_Q6_K, 256, 210, false, ggml_vec_dot_q6_K_q8_K},
     {GGML_IQ3_S, 256, 110, false, ggml_vec_dot_iq3_s_q8_K},
+    {GGML_IQ2_XXS, 256, sizeof(block_iq2_xxs), false, ggml_vec_dot_iq2_xxs_q8_K},
+    {GGML_IQ2_XS, 256, sizeof(block_iq2_xs), false, ggml_vec_dot_iq2_xs_q8_K},
+    {GGML_IQ1_S, 256, sizeof(block_iq1_s), false, ggml_vec_dot_iq1_s_q8_K},
+    {GGML_IQ1_M, 256, sizeof(block_iq1_m), false, ggml_vec_dot_iq1_m_q8_K},
     {GGML_IQ2_S, 256, 82, false, ggml_vec_dot_iq2_s_q8_K},
     {GGML_IQ3_XXS, 256, 98, false, ggml_vec_dot_iq3_xxs_q8_K},
     {GGML_IQ4_XS, 256, 136, false, ggml_vec_dot_iq4_xs_q8_K},

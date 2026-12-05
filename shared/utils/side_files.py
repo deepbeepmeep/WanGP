@@ -9,6 +9,11 @@ from shared.utils.utils import has_world_file_extension
 SIDE_FILE_SUFFIX = re.compile(r"(?:_[\w.-]+)?\.[A-Za-z0-9]+")
 
 
+# key of side_files whose files replace the saved images: {frame index: (extension, bytes)}, an SVG drawing saved instead of its raster for instance
+# (a processor of a single image gives (extension, bytes))
+MAIN_MEDIA = "<media>"
+
+
 def process_side_files(media_path, side_files, *, return_files=False):
     path = Path(media_path)
     named = {}

@@ -16,6 +16,7 @@ from shared.utils.utils import convert_tensor_to_image, get_outpainting_frame_lo
 from .prompt import QwenImage21Pipeline
 from .transformer import QwenImage21KVCache
 from .schedulers import QwenImage21TurboScheduler
+from .dwd import head_to_bytes as dwd_head_to_bytes
 from shared.utils.text_encoder_cache import TextEncoderCache
 
 
@@ -390,10 +391,14 @@ class Qwen21Pipeline(QwenImage21Pipeline):
                 if dynamic_loras:
                     for cache in caches:
                         cache.clear(keep_ring=True)
+                # DWD: the last step's prediction is the pixel head's tiles (the stock blocks before the tail on the whole sequence, no KV cache)
+                dwd = self.transformer.dwd_tail is not None and i == len(timesteps) - 1
                 def denoise(value, guidance):
                     model_input = torch.cat([condition, value], dim=1) if condition is not None else value
                     inputs = [{**branch, "hidden_states": model_input, "timestep": timestep.expand(batch_size).to(dtype) / 1000, "kv_cache_mode": None if branch["kv_cache"] is None else ("extract" if branch["kv_cache"].layer_caches[0].empty() else "cached"), "return_dict": False} for branch in branches]
-                    predictions = self.transformer(branches=inputs, nag_parameters=nag_parameters) if nag_parameters or (joint_pass and runtime.joint_pass_useful(self.transformer, model_input.shape[1], self.transformer.inner_dim, len(inputs))) else [self.transformer(**item)[0] for item in inputs]
+                    if dwd:
+                        inputs = [{**item, "kv_cache": None, "kv_cache_mode": None} for item in inputs]
+                    predictions = self.transformer(branches=inputs, nag_parameters=nag_parameters, dwd=dwd) if nag_parameters or (joint_pass and runtime.joint_pass_useful(self.transformer, model_input.shape[1], self.transformer.inner_dim, len(inputs))) else [self.transformer(**item, dwd=dwd)[0] for item in inputs]
                     return predictions[0][:, -value.shape[1]:], predictions[1][:, -value.shape[1]:] if len(predictions) > 1 else None
                 def combine(positive, negative, guidance, time):
                     return positive if negative is None else negative + guidance * (positive - negative)
@@ -409,6 +414,10 @@ class Qwen21Pipeline(QwenImage21Pipeline):
                     latents = unpack(lanpaint(packed_denoise, combine, guide_scale, 1.0, pack(latents), pack(original), pack(noise_source), timestep / 1000, pack(latent_mask.expand(batch_size, -1, 64)), height=height, width=width, vae_scale_factor=16))
                 positive, negative = denoise(latents, guide_scale)
                 noise = combine(positive, negative, guide_scale, timestep)
+                if dwd:  # the head is linear: its tiles combine as the predictions would
+                    if callback:
+                        callback(i, latents.transpose(1, 2).reshape(batch_size, 64, height // 16, width // 16).transpose(0, 1), False)
+                    break
                 latents = scheduler.step(noise, timestep, latents, return_dict=False)[0]
                 absolute_step = step_offset + i
                 step_mask = latent_mask
@@ -440,6 +449,10 @@ class Qwen21Pipeline(QwenImage21Pipeline):
                 cache.clear()
             caches.clear()
             branches.clear()
+            if dwd:
+                tiles = noise
+                del latents, condition, positive, negative, noise, original, latent_mask, noise_source, reference_anchor_mask, user_mask
+                return dwd_head_to_bytes(tiles, height // 16, width // 16).cpu().transpose(0, 1)
             set_phase_status("VAE Decoding")
             latents = latents.transpose(1, 2).reshape(batch_size, 64, 1, height // 16, width // 16).to(self.vae.dtype)
             mean, std = self._vae_stats(latents)

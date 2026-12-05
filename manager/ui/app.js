@@ -81,6 +81,7 @@ const button = (action,label,style="",off=false,attributes="") => html('<button 
 const iconButton = (action,icon,label,off=false,attributes="") => button(action,svg(icon),"icon-button",off,'title="'+esc(label)+'" aria-label="'+esc(label)+'" '+attributes);
 const heading = (label,title,description,extra="") => html('<div class="page-head"><div><div class="eyebrow">{label}</div><h1>{title}</h1><p>{description}</p></div>{extra}</div>',{label,title,description,extra});
 const notice = (message,type="") => '<div class="notice '+type+'">'+message+'</div>';
+const hardwareNotices = () => (state.hardware?.notices||[]).map(message=>notice(esc(message))).join("");  // e.g. a paging file too small for an integrated GPU
 const field = (group,key,label,placeholder="",kind=null) => html('<div class="field"><label for="{id}">{label}</label><div class="input-action"><input id="{id}" data-group="{group}" data-key="{key}" value="{value}" placeholder="{placeholder}" autocomplete="off">{browse}</div></div>',{
   id:group+"-"+key,group,key,label,value:esc(state[group][key]),placeholder:esc(placeholder),
   browse:kind?button("browse","Browse…","",false,'data-group="'+group+'" data-key="'+key+'" data-kind="'+kind+'"'):""
@@ -203,6 +204,7 @@ function installForm(maintaining){
     '<div class="grid2">'+selectField('device','GPU',[["",state.catalog?.profiles.Demo?'Sample installation — no GPU needed':state.hardware?'Choose a detected GPU':'Detecting GPUs…'],...devices.map(x=>[x.id,x.name+(x.memory_bytes?' · '+Math.round(x.memory_bytes/1024**3)+' GB':'' )])],form.device)+
     '<div class="field"><label>Installation profile · Automatic</label><div class="inferred-profile"><strong>'+esc(profile?profileName(form.profile,profile.label):(state.catalog?'No compatible profile':'Waiting for version configuration'))+'</strong></div></div></div>'+
     '<p class="profile-stack">'+esc(profile?'Python '+profile.python+' · '+profile.torch:'Select a version to find the right packages for your GPU.')+'</p>'+
+    hardwareNotices()+
     (state.catalog&&!form.profile?notice(devices.length?'This version has no supported profile for the selected GPU. Choose another detected GPU or version.':'No supported GPU was detected. Check the GPU driver, then refresh hardware.','error'):'')+
     button('refresh-hardware','Refresh hardware','small',busyJob())+
     '</section><section class="install-step" aria-labelledby="destination-step"><div class="form-title"><span class="step">3</span><div><h3 id="destination-step">'+(maintaining?'Update options':'Choose where to install')+'</h3><p class="hint">'+(maintaining?'Keep the current environment when compatible, or create a separate one.':'Python and packages will be installed automatically in this folder.')+'</p></div></div>'+
@@ -253,10 +255,10 @@ function savedVersionRow(version){
 function diagnostics(){
   const hardware=state.hardware,info=state.inspection,packages=info?.inspection?.packages||{};
   return heading("DIAGNOSTICS","Know what is ready.","Inspect this computer and the selected installation.",button("refresh-diagnostics","Refresh checks"))+
-    html('<div class="grid2"><section class="card"><div class="row"><h2>Manager runtime</h2><span class="pill {runtimeClass}">{runtime}</span></div><p class="hint">Bundled Python and uv are checked before the worker starts.</p><div class="path-block path">{data}</div></section><section class="card"><h2>This computer</h2><div class="metric-value">{ram}</div><p class="hint">{platform}</p></section></div><div class="spacer"></div><section class="card"><h2>Detected GPUs</h2><ul class="list">{gpus}</ul><p class="footer-note">Hardware detection does not establish GPU execution or generation quality.</p></section><section class="card"><div class="row"><h2>Selected environment</h2><span class="pill">{status}</span></div><p class="path">{python}</p><p class="metric-detail">{environment}</p>{error}{packages}<p class="footer-note">These are interpreter and package metadata checks. Server readiness and generation validation are separate.</p></section><div class="actions">{export}<span class="hint">Includes local paths and operation logs. Saved locally; never uploaded.</span></div>',{
+    html('<div class="grid2"><section class="card"><div class="row"><h2>Manager runtime</h2><span class="pill {runtimeClass}">{runtime}</span></div><p class="hint">Bundled Python and uv are checked before the worker starts.</p><div class="path-block path">{data}</div></section><section class="card"><h2>This computer</h2><div class="metric-value">{ram}</div><p class="hint">{platform}</p></section></div><div class="spacer"></div><section class="card"><h2>Detected GPUs</h2><ul class="list">{gpus}</ul>{gpuNotices}<p class="footer-note">Hardware detection does not establish GPU execution or generation quality.</p></section><section class="card"><div class="row"><h2>Selected environment</h2><span class="pill">{status}</span></div><p class="path">{python}</p><p class="metric-detail">{environment}</p>{error}{packages}<p class="footer-note">These are interpreter and package metadata checks. Server readiness and generation validation are separate.</p></section><div class="actions">{export}<span class="hint">Includes local paths and operation logs. Saved locally; never uploaded.</span></div>',{
       runtimeClass:state.runtime_error?"amber":"green",runtime:state.runtime_error?"Needs attention":"Verified",data:esc(state.data_directory),
       ram:hardware?.ram_bytes?Math.round(hardware.ram_bytes/1024**3)+" GB RAM":"Waiting for hardware check",platform:esc(hardware?[hardware.platform,hardware.machine].join(" · "):""),
-      gpus:(hardware?.devices||[]).map(x=>'<li><div><strong>'+esc(x.name)+'</strong><p>'+esc(x.id)+'</p></div><span class="pill">'+(x.memory_bytes?Math.round(x.memory_bytes/1024**3)+" GB":esc(x.vendor))+'</span></li>').join("")||'<li><p class="hint">No device inventory yet. Run Refresh checks.</p></li>',
+      gpus:(hardware?.devices||[]).map(x=>'<li><div><strong>'+esc(x.name)+'</strong><p>'+esc(x.id)+'</p></div><span class="pill">'+(x.memory_bytes?Math.round(x.memory_bytes/1024**3)+" GB":esc(x.vendor))+'</span></li>').join("")||'<li><p class="hint">No device inventory yet. Run Refresh checks.</p></li>',gpuNotices:hardwareNotices(),
       environment:esc(environmentDetails(info?.inspection)),status:esc(info?.inspection?.status||"Not checked"),python:esc(info?.python||selected()?.python||"Add an installation to inspect its environment."),error:info?.inspection?.error?notice(esc(info.inspection.error),"error"):"",
       packages:Object.keys(packages).length?'<table><thead><tr><th>Package</th><th>Installed version</th></tr></thead><tbody>'+Object.entries(packages).filter(([,v])=>v).map(([k,v])=>'<tr><td>'+esc(k)+'</td><td>'+esc(v)+'</td></tr>').join("")+'</tbody></table>':"",export:button("export","Export diagnostic report…")
     });
@@ -266,7 +268,31 @@ function environmentDetails(info){
   if(info.status!=="inspected")return info.error||"Environment unavailable";
   return ["Python "+info.python,"PyTorch "+(info.packages.torch||"not installed"),"CUDA "+(info.cuda||(info.packages.torch?"not included in this PyTorch build":"not installed")),...(info.conda_environment?["Conda: "+info.conda_environment]:[])].join("\n");
 }
-function jobLog(job){return job.events.map(e=>e.text||([e.title,e.message].filter(Boolean).join(" — ")||(e.type==="finished"?"Operation "+(e.result?.status||"completed")+(e.result?.error?": "+e.result.error.message:""):e.type==="server_ready"?"Server ready: "+e.url:""))+"\n").join("").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g,"").slice(-180000);}
+// Console text as a terminal shows it: output chunks joined as they came (they carry their own line ends), a carriage return or a
+// cursor move rewriting the line it points at (progress bars), other escape sequences (colours) dropped.
+function terminalText(text){
+  const lines=[""];let row=0,col=0;
+  for(const m of text.matchAll(/\x1b\[([0-9;?]*)[ -\/]*([@-~])|\x1b[@-_]?|\r?\n|\r|[^\x1b\r\n]+/g)){
+    const s=m[0],n=parseInt(m[1])||1;
+    if(s.endsWith("\n")){row++;col=0;if(row===lines.length)lines.push("");}
+    else if(s==="\r")col=0;
+    else if(m[2]==="A"||m[2]==="F"){row=Math.max(0,row-n);if(m[2]==="F")col=0;}
+    else if(m[2]==="B"||m[2]==="E"){row+=n;while(lines.length<=row)lines.push("");if(m[2]==="E")col=0;}
+    else if(m[2]==="G")col=n-1;
+    else if(m[2]==="K")lines[row]=m[1]==="2"?"":m[1]==="1"?" ".repeat(col)+lines[row].slice(col):lines[row].slice(0,col);
+    else if(!m[2]&&s[0]!=="\x1b"){const line=lines[row];lines[row]=line.slice(0,col).padEnd(col)+s+line.slice(col+s.length);col+=s.length;}
+  }
+  return lines.join("\n");
+}
+function jobLog(job){
+  let text="";
+  for(const e of job.events){
+    if(e.type==="log"){text+=e.text;continue;}
+    const line=[e.title,e.message].filter(Boolean).join(" — ")||(e.type==="finished"?"Operation "+(e.result?.status||"completed")+(e.result?.error?": "+e.result.error.message:""):e.type==="server_ready"?"Server ready: "+e.url:"");
+    if(line)text+=(text&&!text.endsWith("\n")?"\n":"")+line+"\n";
+  }
+  return terminalText(text).slice(-180000);
+}
 function consoleMarkup(job,id,placeholder){
   const attributes='data-id="'+(job?.id||"")+'"';
   const actions=[
@@ -295,7 +321,14 @@ function activity(){
     (active?.result?'<details><summary>Result details</summary><pre>'+pretty(active.result)+'</pre></details>':"")+'</section><p class="footer-note">The live view keeps recent events. Durable installation journals remain with each managed installation.</p>';
 }
 function savedLaunchOptions(){return {listen:false,verbose:false,authentication:false,password_mode:"generated",debug_deepy:false,telemetry:false,...state.preferences.launch_options,debug_directory:state.preferences.launch_options?.debug_directory||state.data_directory+"/logs/deepy",telemetry_file:state.preferences.launch_options?.telemetry_file||state.data_directory+"/logs/telemetry.log"};}
-function preferencesDirty(){return !!state.authenticationDraft.password||String(state.preferencesDraft?.port??state.preferences.port)!==String(state.preferences.port)||(state.preferencesDraft?.app_without_gpu??!!state.preferences.app_without_gpu)!==!!state.preferences.app_without_gpu||!!state.launchDraft&&Object.entries(savedLaunchOptions()).some(([key,value])=>state.launchDraft[key]!==value);}
+function savedAppPreferences(){
+  return {port:String(state.preferences.port),app_without_gpu:!!state.preferences.app_without_gpu,app_window_mode:state.preferences.app_window_mode??"windowed"};
+}
+function preferencesDirty(){
+  return !!state.authenticationDraft.password
+    || !!state.preferencesDraft&&Object.entries(savedAppPreferences()).some(([key,value])=>state.preferencesDraft[key]!==value)
+    || !!state.launchDraft&&Object.entries(savedLaunchOptions()).some(([key,value])=>state.launchDraft[key]!==value);
+}
 function updatePreferenceStatus(){
   const dirty=preferencesDirty(),save=document.querySelector('[data-action="save-launch-options"]'),discard=document.querySelector('[data-action="discard-preferences"]'),status=document.getElementById('preferences-status');
   if(save)save.disabled=!dirty||state.savingPreferences;
@@ -304,13 +337,16 @@ function updatePreferenceStatus(){
 }
 function preferences(){
   state.launchDraft??=savedLaunchOptions();
-  state.preferencesDraft??={port:state.preferences.port,app_without_gpu:!!state.preferences.app_without_gpu};
+  state.preferencesDraft??=savedAppPreferences();
   const draft=state.launchDraft;
   const launchOption=(key,label,help)=>'<div class="field"><label class="check" for="launch-'+key+'"><input id="launch-'+key+'" type="checkbox" data-group="launchDraft" data-key="'+key+'" '+(draft[key]?'checked':'')+'>'+label+'</label><p class="hint">'+help+'</p></div>';
-  return heading("PREFERENCES","Make yourself at home.","Changes apply the next time you start WanGP.")+
+  return heading("PREFERENCES","Make yourself at home.","Choose how Manager launches WanGP and opens its app window.")+
     '<fieldset class="preferences-fields" '+disabled(state.savingPreferences)+'><section class="card"><h2>Launching</h2><p class="hint">Open in App and Open in Browser connect to the same running server.</p><div class="spacer"></div><div class="field"><label for="port">Server port</label><input id="port" type="number" min="1024" max="65535" data-group="preferencesDraft" data-key="port" value="'+esc(state.preferencesDraft.port)+'"></div>'+
     launchOption('listen','Accessible on the local network','Connect from another device on your network. Adds --listen.')+'</section>'+
-    '<section class="card"><h2>App window</h2><div class="field"><label class="check" for="app-without-gpu"><input id="app-without-gpu" type="checkbox" data-group="preferencesDraft" data-key="app_without_gpu" '+(state.preferencesDraft.app_without_gpu?'checked':'')+'>Run the App window without the graphics card</label>'+
+    '<section class="card"><h2>App window</h2><div class="field"><label for="app-window-mode">Window mode</label><select id="app-window-mode" data-group="preferencesDraft" data-key="app_window_mode">'+
+    option('windowed','Windowed',state.preferencesDraft.app_window_mode)+option('maximized','Maximized',state.preferencesDraft.app_window_mode)+option('fullscreen','Full screen',state.preferencesDraft.app_window_mode)+'</select>'+
+    '<p class="hint">Applies when Open in App creates a window. In full screen, press Alt+F4 to close the window and keep the server running.</p></div>'+
+    '<div class="field"><label class="check" for="app-without-gpu"><input id="app-without-gpu" type="checkbox" data-group="preferencesDraft" data-key="app_without_gpu" '+(state.preferencesDraft.app_without_gpu?'checked':'')+'>Run the App window without the graphics card</label>'+
     '<p class="hint">Leaves the graphics memory the App window would use to WanGP. Pages and video previews are then drawn by the processor, so scrolling and playback can be less smooth. Open in Browser is not affected: your browser has its own setting.</p>'+
     (!!state.preferences.app_without_gpu!==!!state.app_without_gpu_active?'<p class="hint" role="status"><strong>Restart Manager to apply this change.</strong></p>':'<p class="hint">Applies when Manager starts.</p>')+'</div></section>'+
     '<section class="card"><h2>Authentication</h2>'+launchOption('authentication','Require a password','Optional password protection for the WanGP web interface.')+
@@ -524,9 +560,9 @@ document.addEventListener("click",async event=>{
       if(!Number.isInteger(port)||port<1024||port>65535)throw new Error("Choose a port between 1024 and 65535.");
       state.savingPreferences=true;render();
       try{
-        state.preferences=await invoke("set_launch_options",{options:{...state.launchDraft},password:state.authenticationDraft.password||null,port,appWithoutGpu:!!state.preferencesDraft.app_without_gpu});
-        state.authenticationDraft.password="";state.launchDraft=savedLaunchOptions();state.preferencesDraft={port:state.preferences.port,app_without_gpu:!!state.preferences.app_without_gpu};
-        notify("Preferences saved. They will apply the next time you start WanGP.");
+        state.preferences=await invoke("set_launch_options",{options:{...state.launchDraft},password:state.authenticationDraft.password||null,port,appWithoutGpu:!!state.preferencesDraft.app_without_gpu,appWindowMode:state.preferencesDraft.app_window_mode});
+        state.authenticationDraft.password="";state.launchDraft=savedLaunchOptions();state.preferencesDraft=savedAppPreferences();
+        notify("Preferences saved.");
       }finally{state.savingPreferences=false;render();}
     }
     else if(action==="export"){const path=await invoke("export_diagnostics");if(path)notify("Diagnostic report saved: "+path);}

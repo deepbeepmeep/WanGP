@@ -48,7 +48,7 @@ _TRANSPORT_ALIASES = {
     "streamable-http": "streamable-http",
     "streamable_http": "streamable-http",
 }
-_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".svg"}
 _AUDIO_EXTENSIONS = {".wav", ".mp3", ".aac", ".m4a", ".flac", ".ogg", ".opus"}
 _VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
 _MESH_EXTENSIONS = set(MESH_EXTENSIONS)  # every mesh format the loader reads; the 3D gallery itself stores GLB and splat PLY
@@ -963,9 +963,9 @@ def _register_gallery_media(session, path: str) -> dict[str, Any]:
         if not media_type:
             raise ValueError(f"Unsupported media file extension: {Path(resolved_path).suffix}")
         if media_type == "image":
-            from PIL import Image
+            from shared.utils.svg_files import open_image
 
-            with Image.open(resolved_path) as image:
+            with open_image(str(resolved_path)) as image:
                 image.verify()
         elif media_type == "video":
             from shared.utils.video_decode import probe_video_stream_metadata
@@ -2066,7 +2066,8 @@ def build_server_for_session(session, settings: dict[str, Any] | None = None, to
         if len(matches) != 1:
             raise ValueError(f"Post-processing process '{process_id}' is {'not available' if not matches else 'ambiguous'} for {media_type}.")
         process_def = matches[0]
-        normalized_parameters, error = postprocessing_catalog.normalize_parameters(process_def, parameters)
+        mcp_parameter_defs = [{**parameter, "name": _POSTPROCESS_PATH_PARAMETERS.get(parameter["name"], parameter["name"])} for parameter in process_def.get("parameters", ())]  # the names discovery shows
+        normalized_parameters, error = postprocessing_catalog.normalize_parameters({**process_def, "parameters": mcp_parameter_defs}, parameters)
         if error:
             raise ValueError(error)
         for parameter_name in set(_POSTPROCESS_PATH_PARAMETERS.values()) & normalized_parameters.keys():

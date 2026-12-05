@@ -60,9 +60,10 @@
                 }
             },
             "v38": {
-                "label": "Triton 3.7.x (Torch 2.13, AMD ROCm)",
+                "label": "Triton 3.7 Windows / TheRock 3.8 Linux (Torch 2.13, AMD ROCm)",
                 "cmd": {
-                    "win": "-U \"triton-windows>=3.7.0.post26,<=3.7.1.post27\""
+                    "win": "-U \"triton-windows>=3.7.0.post26,<=3.7.1.post27\"",
+                    "linux": "triton==3.8.0+git4cff872c.rocm10.0.0 --index-url https://stable.repo.amd.com/rocm/whl-next/"
                 }
             }
         },
@@ -72,31 +73,21 @@
                 "label": "Sage Attention 2.2.0 (Torch 2.7.1, RTX 30XX+ / Ampere+)",
                 "cmd": {
                     "win": "https://github.com/woct0rdho/SageAttention/releases/download/v2.2.0-windows/sageattention-2.2.0+cu128torch2.7.1-{py}-{py}-win_amd64.whl",
-                    "linux": "https://github.com/deepbeepmeep/SageAttention/releases/download/v2.2.0-linux.cg1/sageattention-2.2.0+cu128torch2.7.1.cg1-{py}-{py}-linux_x86_64.whl"
+                    "linux": "https://github.com/deepbeepmeep/SageGP/releases/download/v2.2.0-linux.cg1/sageattention-2.2.0+cu128torch2.7.1.cg1-{py}-{py}-linux_x86_64.whl"
                 }
             },
             "v220_cu13": {
-                "label": "Sage Attention 2.2.0 (Torch 2.10 / CUDA 13, RTX 30XX+ / Ampere+, Recommended)",
+                "label": "SageGP 1.0.3: Sage Attention 2.2 + RTX 50XX Precise / Adaptive / Fast (Torch 2.10 / CUDA 13, RTX 30XX+ / Ampere+, Recommended)",
                 "cmd": {
-                    "win": "https://github.com/woct0rdho/SageAttention/releases/download/v2.2.0-windows.post6/sageattention-2.2.0+cu130torch2.10.0andhigher.post6-cp310-abi3-win_amd64.whl",
-                    "linux": "https://github.com/deepbeepmeep/SageAttention/releases/download/v2.2.0-linux.cg1/sageattention-2.2.0+cu130torch2.10.0.cg1-{py}-{py}-linux_x86_64.whl"
+                    "win": "https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.3/sagegp-1.0.3+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl",
+                    "linux": "https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.3/sagegp-1.0.3+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl"
                 }
             }
         },
         "sparge": {
-            "v010_cu128": {
-                "label": "Sparge Attention 0.1.0 (CUDA 12.8 / Torch 2.7.1)",
-                "cmd": {
-                    "win": "https://github.com/woct0rdho/SpargeAttn/releases/download/v0.1.0-windows.post3/spas_sage_attn-0.1.0%2Bcu128torch2.7.1.post3-cp39-abi3-win_amd64.whl",
-                    "linux": "{pip} ninja wheel packaging && {pip} --no-build-isolation git+https://github.com/woct0rdho/SpargeAttn.git"
-                }
-            },
-            "v010_cu13": {
-                "label": "Sparge Attention 0.1.0 (CUDA 13 / Torch 2.9+ ABI)",
-                "cmd": {
-                    "win": "https://github.com/woct0rdho/SpargeAttn/releases/download/v0.1.0-windows.post4/spas_sage_attn-0.1.0%2Bcu130torch2.9.0andhigher.post4-cp39-abi3-win_amd64.whl",
-                    "linux": "https://github.com/deepbeepmeep/kernels/releases/download/SpargeAttn/spas_sage_attn-0.1.0%2Bcu130torch2.10-cp311-cp311-linux_x86_64.whl"
-                }
+            "sparsegp": {
+                "label": "SparseGP 1.2.2 (Sol3 and Sparge, CUDA / ROCm, Windows and Linux)",
+                "cmd": "https://github.com/deepbeepmeep/SparseGP/releases/download/v1.2.2/sparsegp-1.2.2-py3-none-any.whl"
             }
         },
         "flash": {
@@ -117,24 +108,24 @@
         },
         "kernels": {
             "wgpkernels": {
-                "label": "WGPKernels 1.5.0 (CUDA 13, RTX 20XX+)",
+                "label": "WGPKernels 1.5.1 (CUDA 13, RTX 20XX+)",
                 "cmd": {
-                    "win": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.0/wgpkernels-1.5.0%2Bcu130-py3-none-win_amd64.whl",
-                    "linux": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.0/wgpkernels-1.5.0%2Bcu130-py3-none-linux_x86_64.whl"
+                    "win": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.1/wgpkernels-1.5.1%2Bcu130-py3-none-win_amd64.whl",
+                    "linux": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.1/wgpkernels-1.5.1%2Bcu130-py3-none-linux_x86_64.whl"
                 }
             },
             "wgpkernels_cu128": {
-                "label": "WGPKernels 1.5.0 (CUDA 12.8, RTX 20XX+)",
+                "label": "WGPKernels 1.5.1 (CUDA 12.8, RTX 20XX+)",
                 "cmd": {
-                    "win": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.0/wgpkernels-1.5.0%2Bcu128-py3-none-win_amd64.whl",
-                    "linux": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.0/wgpkernels-1.5.0%2Bcu128-py3-none-linux_x86_64.whl"
+                    "win": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.1/wgpkernels-1.5.1%2Bcu128-py3-none-win_amd64.whl",
+                    "linux": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.1/wgpkernels-1.5.1%2Bcu128-py3-none-linux_x86_64.whl"
                 }
             },
             "wgpkernels_rocm10": {
-                "label": "WGPKernels 1.5.0 (ROCm 10, RDNA4, experimental)",
+                "label": "WGPKernels 1.5.1 (ROCm 10, RDNA4, experimental)",
                 "cmd": {
-                    "win": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.0/wgpkernels-1.5.0%2Brocm100-py3-none-win_amd64.whl",
-                    "linux": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.0/wgpkernels-1.5.0%2Brocm100-py3-none-linux_x86_64.whl"
+                    "win": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.1/wgpkernels-1.5.1%2Brocm100-py3-none-win_amd64.whl",
+                    "linux": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.1/wgpkernels-1.5.1%2Brocm100-py3-none-linux_x86_64.whl"
                 }
             },
             "nunchaku": { 
@@ -154,40 +145,48 @@
             "light2xv": { 
                 "label": "Light2xv NVFP4 (RTX 50xx)", 
                 "cmd": {
-                    "win": "https://github.com/deepbeepmeep/kernels/releases/download/Light2xv/lightx2v_kernel-0.0.2+torch2.10.0-cp311-abi3-win_amd64.whl",
-                    "linux": "https://github.com/deepbeepmeep/kernels/releases/download/Light2xv/lightx2v_kernel-0.0.2+torch2.10.0-cp311-abi3-linux_x86_64.whl"
+                    "win": "https://github.com/deepbeepmeep/kernels/releases/download/Light2xv/lightx2v_kernel-0.0.3+torch2.10.0-cp311-abi3-win_amd64.whl",
+                    "linux": "https://github.com/deepbeepmeep/kernels/releases/download/Light2xv/lightx2v_kernel-0.0.3+torch2.10.0-cp311-abi3-linux_x86_64.whl"
                 }
+            },
+            "ptxas_cu129": {
+                "label": "CUDA 12.9 ptxas for Triton (RTX Spark / sm_121, Windows)",
+                "cmd": "\"nvidia-cuda-nvcc-cu12==12.9.86; sys_platform == 'win32'\""
+            },
+            "cublas_sm121": {
+                "label": "cuBLAS 13.10 for PyTorch (RTX Spark / sm_121, Windows)",
+                "cmd": "\"nvidia-cublas==13.10.0.20; sys_platform == 'win32'\""
             },
             "gguf": {
                 "label": "GGUF llama.cpp CUDA Kernels (PyTorch 2.10 / CUDA 13)",
                 "cmd": {
-                    "win": "--no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.30/llamacpp_gguf_cuda-1.0.30%2Btorch210cu130py311-cp311-cp311-win_amd64.whl",
-                    "linux": "--no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.30/llamacpp_gguf_cuda-1.0.30%2Btorch210cu130py311-cp311-cp311-linux_x86_64.whl"
+                    "win": "--no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.32/llamacpp_gguf_cuda-1.0.32%2Btorch210cu130py311-cp311-cp311-win_amd64.whl",
+                    "linux": "--no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.32/llamacpp_gguf_cuda-1.0.32%2Btorch210cu130py311-cp311-cp311-linux_x86_64.whl"
                 }
             },
             "gguf_cu128": {
                 "label": "GGUF llama.cpp CUDA Kernels (PyTorch 2.7.1 / CUDA 12.8)",
                 "cmd": {
-                    "win": "--no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.30/llamacpp_gguf_cuda-1.0.30%2Btorch271cu128py310-cp310-cp310-win_amd64.whl",
-                    "linux": "--no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.30/llamacpp_gguf_cuda-1.0.30%2Btorch271cu128py310-cp310-cp310-linux_x86_64.whl"
+                    "win": "--no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.32/llamacpp_gguf_cuda-1.0.32%2Btorch271cu128py310-cp310-cp310-win_amd64.whl",
+                    "linux": "--no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.32/llamacpp_gguf_cuda-1.0.32%2Btorch271cu128py310-cp310-cp310-linux_x86_64.whl"
                 }
             },
             "gguf_rocm10": {
-                "label": "GGUF llama.cpp HIP Kernels (PyTorch 2.13 / ROCm 10, RDNA4, experimental)",
+                "label": "GGUF llama.cpp HIP Kernels (PyTorch 2.13 / ROCm 10, RDNA3 and RDNA4, experimental)",
                 "cmd": {
-                    "win": "--no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.30/llamacpp_gguf_cuda-1.0.30%2Btorch213rocm100py312-cp312-cp312-win_amd64.whl",
-                    "linux": "--no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.30/llamacpp_gguf_cuda-1.0.30%2Btorch213rocm100py312-cp312-cp312-linux_x86_64.whl"
+                    "win": "--no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.32/llamacpp_gguf_cuda-1.0.32%2Btorch213rocm100py312-cp312-cp312-win_amd64.whl",
+                    "linux": "--no-deps https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.32/llamacpp_gguf_cuda-1.0.32%2Btorch213rocm100py312-cp312-cp312-linux_x86_64.whl"
                 }
             }
         }
     },
     "gpu_profiles": {
         "GTX_10":      { "platforms": ["win", "linux"], "python": "3.10", "torch": "cu126", "triton": null,     "sage": null,       "sparge": null, "flash": null, "kernels": [] },
-        "RTX_20":      { "platforms": ["win", "linux"], "python": "3.11", "torch": "cu130", "triton": "v33", "sage": "v1", "sparge": null, "flash": null, "kernels": ["wgpkernels", "nunchaku_cu13", "gguf"] },
-        "RTX_30":      { "platforms": ["win", "linux"], "python": "3.11", "torch": "cu130", "triton": "v37", "sage": "v220_cu13", "sparge": "v010_cu13", "flash": "v210", "kernels": ["wgpkernels", "nunchaku_cu13", "gguf"] },
-        "RTX_40":      { "platforms": ["win", "linux"], "python": "3.11", "torch": "cu130", "triton": "v37", "sage": "v220_cu13", "sparge": "v010_cu13", "flash": "v210", "kernels": ["wgpkernels", "nunchaku_cu13", "gguf"] },
-        "RTX_50":      { "platforms": ["win", "linux"], "python": "3.11", "torch": "cu130", "triton": "v37", "sage": "v220_cu13", "sparge": "v010_cu13", "flash": "v210", "kernels": ["wgpkernels", "nunchaku_cu13","light2xv", "gguf"] },
-        "AMD":         { "platforms": ["win", "linux"], "python": "3.12", "torch": "rocm10", "triton": "v38", "sage": "v1", "sparge": null, "flash": "v284_rocm", "kernels": ["wgpkernels", "gguf"], "attention": "sdpa" },
+        "RTX_20":      { "platforms": ["win", "linux"], "python": "3.11", "torch": "cu130", "triton": "v33", "sage": "v1", "sparge": "sparsegp", "flash": null, "kernels": ["wgpkernels", "nunchaku_cu13", "gguf"] },
+        "RTX_30":      { "platforms": ["win", "linux"], "python": "3.11", "torch": "cu130", "triton": "v37", "sage": "v220_cu13", "sparge": "sparsegp", "flash": "v210", "kernels": ["wgpkernels", "nunchaku_cu13", "gguf"] },
+        "RTX_40":      { "platforms": ["win", "linux"], "python": "3.11", "torch": "cu130", "triton": "v37", "sage": "v220_cu13", "sparge": "sparsegp", "flash": "v210", "kernels": ["wgpkernels", "nunchaku_cu13", "gguf"] },
+        "RTX_50":      { "platforms": ["win", "linux"], "python": "3.11", "torch": "cu130", "triton": "v37", "sage": "v220_cu13", "sparge": "sparsegp", "flash": "v210", "kernels": ["wgpkernels", "nunchaku_cu13","light2xv", "gguf", "ptxas_cu129", "cublas_sm121"] },
+        "AMD":         { "platforms": ["win", "linux"], "python": "3.12", "torch": "rocm10", "triton": "v38", "sage": "v1", "sparge": "sparsegp", "flash": "v284_rocm", "kernels": ["wgpkernels", "gguf"], "attention": "sdpa" },
         "MPS":         { "platforms": ["macos"], "python": "3.11", "torch": "mps", "triton": null, "sage": null, "sparge": null, "flash": null, "kernels": [], "attention": "sdpa" }
     }
 }
