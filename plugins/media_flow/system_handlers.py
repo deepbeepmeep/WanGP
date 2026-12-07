@@ -38,4 +38,7 @@ def get_system_handler(name: str | None) -> Any:
             "dlss5": DLSS5_HANDLER,
             "kandinsky_imagesr": KANDINSKY_IMAGESR_HANDLER,
         }[name]
+    if name == "latent_decode":
+        from .latent_process_handler import LATENT_DECODE_HANDLER
+        return LATENT_DECODE_HANDLER
     return None

@@ -110,7 +110,7 @@ from shared.utils.video_codecs import nvenc_in_use, set_hardware_video_encoding
 from shared.utils.frame_scheduler import resolve_window_geometry, SLASH_BLOCK_RE, build_default_window_plan, build_extension_window, build_frame_scheduler, fit_video_length, floor_frame_count, has_slash_commands, normalize_frame_count, set_video_length_rounding, prepare_loras_mult_windows
 from shared.match_archi import match_nvidia_architecture
 from shared.attention import ATTENTION_MODE_AVAILABILITY, sparsegp_backend, sagegp_ready, sage_gp_redirect, get_attention_modes, get_supported_attention_modes, get_default_attention_mode, get_override_attention_modes, get_supported_override_attention_modes
-from shared.utils.utils import truncate_for_filesystem, sanitize_file_name, process_images_multithread, get_default_workers, resize_lanczos_frames, expand_or_shrink_mask, prepare_binary_mask_frame
+from shared.utils.utils import truncate_for_filesystem, sanitize_file_name, process_images_multithread, get_default_workers, resize_lanczos_frames, expand_or_shrink_mask, prepare_binary_mask_frame, filter_letters, add_to_sequence, del_in_sequence
 from shared.utils.process_locks import (
     acquire_GPU_ressources,
     acquire_main_GPU_ressources,
@@ -128,7 +128,11 @@ from shared.remote_llm.config import LLM_CONFIG_KEY, LM_ENGINE_ENHANCER_IDS, is_
 from shared.loras_migration import migrate_loras_layout
 from shared.lora_paths import resolve_lora_dir
 from shared.utils.wgp_config_migration import migrate_extension_defaults
-from shared.utils import files_locator as fl 
+from shared.utils import files_locator as fl
+from shared.utils import latent_io
+from shared.utils import latent_jobs
+from shared.utils import latent_ui
+from shared.utils.latent_jobs import BRANCH_FIT_LATENT_LABEL, BRANCH_FRAMES_VIDEO_SOURCE_LABEL, BRANCH_LATENT_FILE_LABEL, BRANCH_LATENT_TOOLTIP, COMPANION_VIDEO_LABEL, DETECTED_COMPANION_VIDEO_LABEL, DETECTED_LATENT_FILE_LABEL, KEEP_FRAMES_VIDEO_SOURCE_LABEL, SAVE_LATENT_CHOICES, VIDEO_SOURCE_LABEL
 from shared.gradio.strip_gallery import StripGallery, STRIP_GALLERY_CLASSES
 from shared.utils.gallery_sources import GALLERY_SOURCES, STRIP_SOURCES, VIDEO, MESH, WORLD, APP, gallery_source, source_index, source_for_path, gallery_state_defaults
 from shared.utils.self_refiner import normalize_self_refiner_plan, ensure_refiner_list, add_refiner_rule, remove_refiner_rule
@@ -239,7 +243,7 @@ theme_radius_size = Size("0.9px", "1.8px", "3.6px", "5.4px", "7.2px", "10.8px", 
 app = None
 # All media attachment keys for queue save/load
 ATTACHMENT_KEYS = ["image_start", "image_end", "image_refs", "image_guide", "image_mask",
-                   "video_guide", "video_guide2", "video_guide3", "video_mask", "video_source", "audio_guide", "audio_guide2", "audio_guide3", "audio_source", "replace_voice_sample", "replace_voice_sample2", "custom_guide"]
+                   "video_guide", "video_guide2", "video_guide3", "video_mask", "video_source", "branch_latent_file", "audio_guide", "audio_guide2", "audio_guide3", "audio_source", "replace_voice_sample", "replace_voice_sample2", "custom_guide"]
 PRESERVE_MEDIA_ON_SETTINGS_IMPORT = True
 # The objects alive once a model is loaded (its modules, parameters, hooks: a very large number) leave Python's cyclic garbage collection
 # until the model is released (gc.freeze / gc.unfreeze): each gc.collect() then walks only what was made since, about 0.2 s less per
@@ -3048,6 +3052,7 @@ resolution_preferences = resolution_utils.migrate_resolution_preferences(server_
 if resolution_preferences:
     update_config(server_config, server_config_filename, resolution_preferences)
 server_config.setdefault(gradio_queue_focus_patch.FOCUS_QUEUE_SERVER_CONFIG_KEY, 1)
+server_config.setdefault("save_latents", False)
 gradio_queue_focus_patch.BACKGROUND_SCHEDULER_DEFAULT_ENABLED = bool(server_config.get(gradio_queue_focus_patch.FOCUS_QUEUE_SERVER_CONFIG_KEY, 1))
 gradio_queue_focus_patch.install()
 gradio_model_switch_patch.install(verbose=ui_perf_debug)
@@ -7706,6 +7711,10 @@ def record_file_metadata(video_path, configs, is_image, audio_only, gen, embedde
         notifications.record_generation(server_config, gen, video_path, configs, replace_last=replaced_file is not None, notify=notify_generation)
 
 
+
+
+
+
 @workspace_storage.workspace_generation(headless=lambda state: workspace_storage.HeadlessWorkspaceHost(state, args.workspaces_dir or server_config.get('workspaces_dir') or os.path.join(wgp_root, 'workspaces'), lambda path: get_settings_from_file(state, path, False, False, False)[0], output_override=bool(args.output_dir)))
 @generation_downloads(get_gen_info, lambda: offloadobj)
 def generate_media(
@@ -7755,6 +7764,8 @@ def generate_media(
     model_mode,
     video_source,
     keep_frames_video_source,
+    branch_from_latent,
+    branch_fit_latent,
     input_video_strength,
     video_prompt_type,
     image_refs,
@@ -7835,6 +7846,10 @@ def generate_media(
     temporal_postprocessing_parameters=None,
     postprocessing_reference_images=None,
     sol3_tau=None,
+    # VAE upsampler runtime parameters (the latent branch's head window).
+    spatial_upsampler_parameters=None,
+    branch_latent_file=None,
+    save_latents_choice=None,
 ):
     filename_formatter = None
     if output_filename:
@@ -7872,6 +7887,9 @@ def generate_media(
     torch.set_grad_enabled(False) 
     if mode == "edit_audio":
         edit_audio(send_cmd, state, audio_source, postprocess_audio, replace_voice_sample, replace_voice_sample2, client_id=client_id, plugin_data=plugin_data)
+        return True
+    if mode == "edit_latent":
+        latent_jobs.edit_latent_job(latent_ctx, send_cmd, state, video_source, client_id=client_id, plugin_data=plugin_data)
         return True
     if mode.startswith("edit_"):
         edit_media(send_cmd, state, mode, video_source, seed, temporal_upsampling, spatial_upsampling, film_grain_intensity, film_grain_saturation, postprocess_audio, postprocess_audio_prompt, postprocess_audio_neg_prompt, repeat_generation, audio_source, replace_voice_method, replace_voice_sample, replace_voice_sample2, prompt=prompt, image_refs=image_refs, image_refs_relative_size=image_refs_relative_size, spatial_postprocessing_parameters=spatial_postprocessing_parameters, temporal_postprocessing_parameters=temporal_postprocessing_parameters, postprocessing_reference_images=postprocessing_reference_images, client_id=client_id, plugin_data=plugin_data)
@@ -7945,6 +7963,73 @@ def generate_media(
     width, height = resolution.split("x")
     width, height = int(width) // block_size * block_size, int(height) // block_size * block_size
 
+    # The job's effective *Save Latents* decision: the *Misc.* tab
+    # choice for this generation when it is set to *On* or *Off*,
+    # otherwise the *Configuration* option's *Save Latents* — which is
+    # also the rule for Deepy and API jobs (they pass no choice).
+    save_latents_enabled = latent_jobs.effective_save_latents(save_latents_choice, server_config.get("save_latents", False))
+
+    # Latent Branch: fail fast, before the model load. The branch's latent
+    # file is resolved from the selected video's name (the mangled upload
+    # temp name included) and its path reported in the job log; the
+    # kept-latents bookkeeping further down reuses this result. Outside
+    # the Continue locations the checkbox may still be on (hidden) — a job
+    # started there is not a branch job and skips this re-resolution. The
+    # same dormancy applies to models whose family does not write latent
+    # files: a hidden-but-on mode is treated as off (never a refusal).
+    branch_latent_info = None
+    if bool(branch_from_latent) and not is_image and len(filter_letters(str(image_prompt_type or ""), "VL")) > 0 and latent_jobs._is_all_latent_family(latent_ctx, str(base_model_type or ""), model_def):
+        _pre_info, _pre_error = latent_jobs.resolve_latent_branch(latent_ctx, image_prompt_type, video_source, state, model_type, keep_frames=keep_frames_video_source, fit=bool(branch_fit_latent), base_model_type=base_model_type, model_def=model_def, latent_file=branch_latent_file)
+        if _pre_error:
+            raise gr.Error(f"From latent: {_pre_error}")
+        branch_latent_info = _pre_info
+        _pre_branch = _pre_info["branch"]
+        for _pre_warning in _pre_info["warnings"]:
+            print(f"From latent: {_pre_warning}", flush=True)
+        # The video the branch was resolved from is reported with the file
+        # (in *Continue Last Video* it is the auto-resolved last video, not
+        # necessarily the picker's value), so the pair is traceable in the
+        # job log whatever direction the match was determined from.
+        _pre_video = str(_pre_info.get("video") or "").strip()
+        _pre_video_part = f" for {_pre_video}" if len(_pre_video) > 0 else ""
+        if _pre_branch.get("mid_latent"):
+            print(f"From latent: using saved latent file {_pre_info['path']}{_pre_video_part} ({_pre_branch['total_frames']} frames recorded; you asked for frame {_pre_info['branch_frame']}, the cut lands at frame {_pre_branch['kept_frames']}).", flush=True)
+        else:
+            print(f"From latent: using saved latent file {_pre_info['path']}{_pre_video_part} ({_pre_branch['total_frames']} frames recorded; cut at frame {_pre_branch['kept_frames']}).", flush=True)
+    # LTX2 / Wan / LongCat / MiniMax H3 + Save Latents: the sidecar is the
+    # sole content source, so a continuation job that would record latents
+    # must also source its kept region from the source video's sidecar
+    # (copied latents, never re-extracted pixels) — a continuation left
+    # unconverted would write a sidecar whose committed length cannot match
+    # the written video (the kept prefix is not in it), so the job ends up
+    # without a companion file. The explicit *From latent* checkbox above
+    # covers the same flow when the user opts in directly; without it the
+    # keep-frames field's value is the cut. A latent-only continuation
+    # (an explicit latent file, no companion video) converts as well — the
+    # branch resolves from the file's records alone. The trigger is the
+    # job's location (a continuation), not the pickers' contents: a job
+    # started in any other location runs as a plain job whatever a
+    # previous job left in the pickers. Fail fast here, before the model
+    # load, when the sidecar chain is missing or unusable: the alternative
+    # would be to write a sidecar the current version cannot decode. The
+    # check uses the job's effective *Save Latents* decision (above).
+    if (branch_latent_info is None and not is_image and latent_jobs._is_all_latent_family(latent_ctx, str(base_model_type or ""), model_def)
+            and save_latents_enabled
+            and len(filter_letters(str(image_prompt_type or ""), "VL")) > 0):
+        _pre_info, _pre_error = latent_jobs.resolve_latent_branch(latent_ctx, image_prompt_type, video_source, state, model_type, keep_frames=keep_frames_video_source, fit=False, base_model_type=base_model_type, model_def=model_def, latent_file=branch_latent_file)
+        if _pre_error:
+            raise gr.Error(f"Save Latents: {_pre_error} (disable 'Save Latents' for this job to run it from the source video pixels instead)")
+        branch_latent_info = _pre_info
+        branch_from_latent = True
+        _pre_branch = _pre_info["branch"]
+        for _pre_warning in _pre_info["warnings"]:
+            print(f"From latent: {_pre_warning}", flush=True)
+        _pre_video = str(_pre_info.get("video") or "").strip()
+        _pre_video_part = f" for {_pre_video}" if len(_pre_video) > 0 else ""
+        if _pre_branch.get("mid_latent"):
+            print(f"Save Latents: the source latent file {_pre_info['path']}{_pre_video_part} is the branch source ({_pre_branch['total_frames']} frames recorded; you asked for frame {_pre_info['branch_frame']}, the cut lands at frame {_pre_branch['kept_frames']}).", flush=True)
+        else:
+            print(f"Save Latents: the source latent file {_pre_info['path']}{_pre_video_part} is the branch source ({_pre_branch['total_frames']} frames recorded; cut at frame {_pre_branch['kept_frames']}).", flush=True)
     from preprocessing.processors import prepare_generation_assets
     prepare_generation_assets(model_def, base_model_type, locals(), server_config, process_map_video_guide, process_map_outside_mask)
     download_requested_postprocessing_assets(
@@ -8201,6 +8286,187 @@ def generate_media(
         speakers_bboxes = None        
     if "L" in image_prompt_type:
         video_source = prompt_enhancer_images.resolve_continue_video(video_source, image_prompt_type, get_processed_queue(gen)[VIDEO.id][0], save_path)
+    # Computed here (before the branch prefix is prepared below) because the
+    # *From latent* prefix path reads fit_canvas; defining it later in the
+    # function would leave it unbound at that point.
+    fit_canvas, fit_crop = latent_jobs.compute_fit_canvas(model_def, server_config, outpainting_dims)
+    # Latent Branch (Phase 0 wiring): with the *From latent* checkbox this
+    # continuation job branches from the source video's saved *_latent.pt
+    # sidecar: the branch point (the keep-frames field) resolves to a latent
+    # boundary of the sidecar (the boundary before the latent containing the
+    # frame by default, the boundary after it when *Round branch frame* is
+    # checked), the source video is truncated at that cut so the new
+    # generation starts exactly on the boundary, and the kept latents carry
+    # over into this job's sidecar (model-side prefix substitution is added
+    # per model family in later phases).
+    branch_carried = None
+    branch_prefix = None
+    branch_decode = None
+    _branch_decode_reason = None
+    _all_latent_job = False
+    if branch_latent_info is not None and not is_image:
+        # The latent file was resolved and reported before the model load
+        # above (the branch only exists for the Continue locations); reuse
+        # that result for the kept-latents bookkeeping.
+        branch = branch_latent_info["branch"]
+        # The source video is truncated at the resolved latent boundary, not
+        # at the typed frame, so the new generation starts exactly there.
+        parsed_keep_frames_video_source = min(int(branch["kept_frames"]), max_source_video_frames)
+        overrun_note = f"; {branch['overrun']} frames past the video end come from the carried latents" if branch["overrun"] > 0 else ""
+        if branch.get("mid_latent"):
+            where = (f"you asked for frame {branch_latent_info['branch_frame']}, which falls inside the next latent block, so the cut lands "
+                     f"{int(branch_latent_info['branch_frame']) - int(branch['kept_frames'])} frames earlier, at frame {branch['kept_frames']} (window {branch['window_no']})")
+        elif branch.get("fit"):
+            if int(branch_latent_info["branch_frame"]) != int(branch["kept_frames"]):
+                where = f"the requested frame {branch_latent_info['branch_frame']} rounds up to frame {branch['kept_frames']} (window {branch['window_no']})"
+            else:
+                where = f"on a latent block boundary (window {branch['window_no']})"
+        else:
+            where = f"on a latent block boundary (window {branch['window_no']})"
+        print(f"From latent: branching from {os.path.basename(branch_latent_info['path'])}: cut at frame {branch['kept_frames']} of {branch['total_frames']} ({where}{overrun_note}).")
+        # An all-latent-family job (LTX2 / Wan / LongCat / MiniMax H3)
+        # that writes latents produces an all-latent sidecar: the kept
+        # latents must be carried into it (a carried-window failure is
+        # fatal — without them the file could not be self-contained),
+        # and where the branch prefix itself is rejected the head window
+        # falls back to a fresh encode over the kept region's fresh
+        # decode (Step 2) instead of the source video — the job is
+        # refused only when that decode is impossible (Gate 1).
+        _all_latent_job = latent_jobs._is_all_latent_family(latent_ctx, str(base_model_type or ""), model_def) and save_latents_enabled
+        # The kept windows/latents carry over into this job's sidecar
+        # (Phase 0) whatever the fit below decides; Phase 1 goes further
+        # and hands the kept latents to the model as a frozen prefix.
+        try:
+            branch_carried = latent_io.carry_over_latent_windows(branch_latent_info["sidecar_obj"], branch)
+        except Exception as exc:
+            if _all_latent_job:
+                raise gr.Error(f"From latent: the kept latents could not be carried into the job's latent file ({exc})")
+            print(f"From latent: the kept windows could not be carried into the job's latent file ({exc}); the new latent file holds the job's windows only.")
+        if branch_carried is not None:
+            _branch_vae_file = _branch_vae_sha = ""
+            # The identity is the VAE this job actually loads: the runtime
+            # model definition (the config-group selection merged in, the
+            # *Auto* Video VAE resolved from the transformer quantization —
+            # the same resolution the model load applies) and, for MiniMax
+            # H3, the X2 decoder when the upscaling replaces the Video VAE.
+            # The raw definition would compare the sidecar against the
+            # family default and refuse the branch on a VAE both runs use.
+            _job_model_def = latent_jobs._runtime_model_def(latent_ctx, model_type, model_def, config)
+            if str(base_model_type or "").startswith("ltx2"):
+                _branch_vae_file, _branch_vae_sha = latent_jobs._ltx2_video_vae_identity(_job_model_def, base_model_type)
+            elif latent_jobs._is_ovi_family(base_model_type, model_def):
+                _branch_vae_file, _branch_vae_sha = latent_jobs._ovi_video_vae_identity(_job_model_def, base_model_type)
+            elif latent_jobs._is_wan_family(latent_ctx, base_model_type, model_def):
+                _branch_vae_file, _branch_vae_sha = latent_jobs._wan_video_vae_identity(_job_model_def, base_model_type)
+            elif latent_jobs._is_longcat_family(latent_ctx, base_model_type, model_def):
+                _branch_vae_file, _branch_vae_sha = latent_jobs._longcat_video_vae_identity(_job_model_def, base_model_type)
+            elif latent_jobs._is_h3_family(base_model_type, model_def):
+                _branch_vae_file, _branch_vae_sha = latent_jobs._h3_video_vae_identity(_job_model_def, base_model_type, vae_upsampling=new_model_vae_upsampling)
+            elif latent_jobs._is_magi_human_family(base_model_type, model_def):
+                _branch_vae_file, _branch_vae_sha = latent_jobs._magi_video_vae_identity(_job_model_def, base_model_type)
+            # Step 2: the kept region is a fresh decode of the source
+            # sidecar's kept windows, whenever the job's VAE can decode
+            # them on the job's canvas (the fit check's VAE-identity and
+            # latent-size tests): the output video's prefix, in place of a
+            # re-extraction of the source segment, for every latent-writing
+            # family.
+            # The decision is independent of the branch prefix's own
+            # acceptance (a rejected prefix still owns its kept region).
+            # The reason on the incompatible path names the setting at
+            # fault (the Gate 1 refusal message, below, is built from it).
+            branch_decode = None
+            _branch_decode_reason = None
+            try:
+                _kept_specs, _kept_frames, _kept_is_i2v = latent_jobs._branch_kept_window_specs(
+                    branch_latent_info["entry"], branch)
+                if _kept_specs is None:
+                    _branch_decode_reason = "the source latent file has no readable window for the branch point"
+                else:
+                    _decode_ok, _branch_decode_reason = latent_jobs._branch_kept_decode_compatible(
+                        branch_latent_info["entry"], _kept_specs, base_model_type, model_def,
+                        height=height, width=width, fit_canvas=fit_canvas,
+                        vae_file=_branch_vae_file, vae_sha256=_branch_vae_sha)
+                    if _decode_ok:
+                        branch_decode = (_kept_specs, _kept_frames, _kept_is_i2v)
+                        print(f"From latent: the pre-cut part of the output video is rebuilt from the kept windows of the source latent file; the source video is not used for this run.")
+                    else:
+                        print(f"From latent: the source latent file could not be decoded for this job ({_branch_decode_reason}); the run falls back to the classic continuation: the pre-cut part of the output video is copied from the source video, and the new branch is generated from the cut frame of the source video.")
+            except Exception as exc:
+                _branch_decode_reason = str(exc)
+                print(f"From latent: the source latent file could not be decoded for this job ({exc}); the run falls back to the classic continuation: the pre-cut part of the output video is copied from the source video, and the new branch is generated from the cut frame of the source video.")
+            try:
+                branch_prefix, prefix_error = latent_jobs._prepare_branch_prefix(
+                    branch_latent_info["entry"], branch, branch_carried,
+                    base_model_type=base_model_type,
+                    video_length=int(video_length or 0),
+                    height=height, width=width,
+                    fit_canvas=fit_canvas,
+                    audio_entry=latent_io.audio_latent_payload(branch_latent_info["sidecar_obj"]),
+                    vae_file=_branch_vae_file,
+                    vae_sha256=_branch_vae_sha,
+                    model_def=model_def,
+                )
+            except Exception as exc:
+                if _all_latent_job and branch_decode is None:
+                    # The prefix preparation failed on a structural error
+                    # (not a clean fit rejection) and the kept region
+                    # cannot be decoded either: there is no self-contained
+                    # fallback left, so the job fails (Gate 1). With a
+                    # decodable kept region the head window simply uses a
+                    # fresh encode instead (Step 2) and the job proceeds.
+                    # Without a companion video the "run the job without
+                    # the latent file" option is not one (the pixel
+                    # fallback needs a video to re-encode from), so it is
+                    # dropped from the message.
+                    _option = ", or run the job without the latent file" if (branch_latent_info or {}).get("video_present", True) else ""
+                    raise gr.Error(f"From latent: the branch prefix could not be prepared ({exc}) and the kept region cannot be decoded either; the branch is refused; change the setting{_option}.")
+                branch_prefix, prefix_error = None, str(exc)
+            if branch_prefix is not None and latent_jobs._is_h3_family(base_model_type, model_def):
+                # The MiniMax H3 branch prefix freezes the tensor's head, so
+                # the job modes that overwrite it (or that change its latent
+                # grid) reject it here, before the head window is reshaped
+                # around it (the H3 branch job has no pixel prefix to fall
+                # back to, unlike the other families).
+                _h3_branch_blockers = []
+                if int(guidance_phases or 1) > 1:
+                    # LTX2-style: the plain two-phase job carries the branch
+                    # prefix (the phase-1 stage runs on a bilinear
+                    # half-resolution form of the kept latents, the phase-2
+                    # stage on them as-is); only the tiled phase-2 variant,
+                    # whose per-tile loop cannot re-freeze the head yet,
+                    # still falls back to a fresh encode.
+                    from models.minimax_h3.pipeline import H3_PHASE_2_TILING_FLAG
+                    if H3_PHASE_2_TILING_FLAG in (video_prompt_type or ""):
+                        _h3_branch_blockers.append("two-phase with tiling")
+                if model_def.get("pdd", False):
+                    _h3_branch_blockers.append("PDD")
+                _h3_ref2va = base_model_type in ("minimax_h3_ref2va", "minimax_h3_ref2va_pruned", "minimax_h3_tts_ref2va_pruned", "viggle_animate")
+                if "2" in (audio_prompt_type or "") and not _h3_ref2va:
+                    _h3_branch_blockers.append("the control-video audio mode")
+                if "G" in (video_prompt_type or "") and float(denoising_strength or 1.0) < 1.0:
+                    _h3_branch_blockers.append("the control-video refinement mode")
+                if outpainting_dims is not None:
+                    _h3_branch_blockers.append("outpainting")
+                if _h3_branch_blockers:
+                    branch_prefix = None
+                    print("From latent: this model keeps the pre-cut section by re-compression, not bit-identically (the branch prefix is not supported with " + " and ".join(_h3_branch_blockers) + "); the new branch is generated after the cut.")
+            if branch_prefix is not None:
+                _branch_audio_latents = branch_prefix.get("prefix_audio_latents")
+                if _branch_audio_latents is None:
+                    _branch_audio_note = ""
+                elif isinstance(_branch_audio_latents, dict):
+                    # Phase 3 (MiniMax H3): the splice carries the batched
+                    # frozen prefix and the flat condition rows.
+                    _branch_audio_note = f" (+ its audio prefix, {int(_branch_audio_latents['batched'].shape[3])} latent frames)"
+                else:
+                    _branch_audio_note = f" (+ its audio prefix, {int(_branch_audio_latents.shape[2])} latent frames)"
+                print(f"From latent: the pre-cut latents ({int(branch_prefix['prefix_latents'].shape[1])} latents, {branch_prefix['assembly_overlap']} decoded frames){_branch_audio_note} are copied unchanged from the source latent file; the new branch is generated after the cut.")
+            else:
+                # prefix_error is empty when the rejection above already
+                # announced itself (e.g. the two-phase tiling blocker); only
+                # print the fallback line when it carries a reason of its own.
+                if prefix_error:
+                    print(f"From latent: this model keeps the pre-cut section by re-compression, not bit-identically ({prefix_error}); the new branch is generated after the cut.")
     fps = 1 if is_image else get_computed_fps(force_fps, base_model_type , video_guide, video_source )
     # A virtual control video keeps its own length, in frames at the output rate, whatever lengths the model renders: the render pads it up to the next one, and the output is trimmed back.
     # Asked for more than that rounding, it is a shorter control video like any other: temporal outpainting
@@ -8212,7 +8478,7 @@ def generate_media(
     current_video_length = video_length
     gen_state = {}
     frame_scheduler = None
-    first_window_available_overlap = estimate_first_window_overlap_frames(None if fake_start_image else image_start, video_source, keep_frames_video_source, fps)
+    first_window_available_overlap = estimate_first_window_overlap_frames(None if fake_start_image else image_start, video_source, parsed_keep_frames_video_source, fps)
     scheduler_supported = frame_scheduler_supported(model_type, model_def, image_mode)
     if not scheduler_supported and has_slash_commands(prompts):
         raise gr.Error("Prompt slash window commands require a video model with Sliding Window support.")
@@ -8307,11 +8573,8 @@ def generate_media(
     custom_frames_injection = model_def.get("custom_frames_injection", False) and "F" in video_prompt_type and image_refs is not None and len(image_refs) > 0
     if "K" in video_prompt_type: 
         any_background_ref = 2 if model_def.get("all_image_refs_are_background_ref", False) or custom_frames_injection else 1
-    fit_canvas = 2 if model_def.get("lock_resolutions", False) else server_config.get("fit_canvas", 0)  # a locked resolution is the output size: inputs are cropped to it
-    fit_crop = fit_canvas == 2
-    if fit_crop and outpainting_dims is not None:
-        fit_crop = False
-        fit_canvas = 0
+    # fit_canvas and fit_crop were resolved before the latent-branch prefix
+    # preparation above; the crop rule is the same one applied there.
 
     joint_pass = boost ==1 #and profile != 1 and profile != 3  
     
@@ -8450,6 +8713,46 @@ def generate_media(
     default_windows = [dict(window) for window in default_windows_template]
     if not scheduler_active:
         sliding_window = len(default_windows) > 1 or default_windows[0]["overlap_frames"] > 0 or default_windows[0]["trim_last_frames"] > 0  # that path trims a window to its length
+    # Latent Branch (Phase 1): determinism + head-window plan (moved to
+    # latent_jobs.plan_branch_head_window, the latent refactor phase 4):
+    # the seed/prompt prefill from the sidecar, the Case A/B head-window
+    # reshaping, the Gate-1 refusal and the one-line plan receipt.
+    _plan = latent_jobs.plan_branch_head_window(latent_ctx,
+        branch_latent_info=branch_latent_info,
+        branch_prefix=branch_prefix,
+        branch_decode=branch_decode,
+        branch_carried=branch_carried,
+        prefix_error=prefix_error if branch_carried is not None else None,
+        decode_reason=_branch_decode_reason,
+        all_latent_job=_all_latent_job,
+        base_model_type=base_model_type,
+        scheduler_active=scheduler_active,
+        seed=seed,
+        prompt=prompt,
+        prompts=prompts,
+        video_length=video_length,
+        current_video_length=current_video_length,
+        video_source=video_source,
+        video_continuation_frames=int(estimate_first_window_overlap_frames(None, video_source, parsed_keep_frames_video_source, fps)) if video_source is not None else 0,
+        sliding_window_discard_last_frames=sliding_window_discard_last_frames,
+        sliding_window=sliding_window,
+        frame_scheduler=frame_scheduler,
+        scheduled_windows_template=scheduled_windows_template,
+        default_windows_template=default_windows_template,
+        window_plan=latent_jobs.WindowPlan(
+            sliding_window_size=sliding_window_size,
+            default_reuse_frames=default_reuse_frames,
+            frames_minimum=frames_minimum,
+            frames_steps=frames_steps,
+            frames_offset=frames_offset,
+            sliding_window_defaults=sliding_window_defaults,
+            any_sliding_window=any_sliding_window,
+            model_def=model_def))
+    seed, prompt = _plan["seed"], _plan["prompt"]
+    prompts, scheduled_windows_template = _plan["prompts"], _plan["scheduled_windows_template"]
+    default_windows_template, branch_prefix, sliding_window = _plan["default_windows_template"], _plan["branch_prefix"], _plan["sliding_window"]
+    if _plan["refusal"]:
+        raise gr.Error(_plan["refusal"])
     seed = set_seed(seed)
 
     torch.set_grad_enabled(False) 
@@ -8516,6 +8819,121 @@ def generate_media(
         audio_window_alignment = model_def.get("audio_window_alignment", False) and not (audio_only or is_image or audio_source is not None or control_audio_tracks or audio_processor_api.AUDIO_PROCESSOR_TYPE_SOUNDTRACK in postprocess_audio_meta["types"])
         external_audio_trim_ranges = []
         overlapped_latents = None
+        # Companion file accumulation for this repeat: each window appends its
+        # saved pre-decode latent so the all-latent sidecar always holds every
+        # window so far (rebuilt after every window).
+        # The branch job's sidecar starts from the source sidecar's kept
+        # windows (they are part of the final video, verbatim); the job's
+        # own windows follow (the branch window is the sidecar's window K,
+        # not a new window 1). With a rejected prefix (Step 2, case 2) the
+        # containing window's kept portion is not part of any generated
+        # window, so the cut window block — the window's full latents with
+        # the committed range trimmed to end at the cut — carries it into
+        # the sidecar as a stand-alone window (the file stays
+        # self-contained: its decode is the kept region's fresh decode).
+        latent_windows = [dict(_block) for _block in (branch_carried["video_windows"] if branch_carried is not None else [])]
+        # Phase 3 (MiniMax H3): when the branch prefix is accepted, the
+        # containing window's cut block (the kept latents with the decoded
+        # run capped at the cut - the full window itself for a window-end
+        # cut) rides into the sidecar as its own stand-alone block, which
+        # the sidecar writer inserts ahead of the head window: the kept
+        # region commits from its own fresh decode, and the head window's
+        # recorded bookkeeping describes the seam the written video actually
+        # carries (a frozen head drops the kept latents' decoded length from
+        # its own decoded output; a head window the pipeline rejected at its
+        # grid check is replaced by the containing window, its fresh
+        # decoded region not being part of the written video).
+        _h3_cut_video_block = _h3_cut_audio_block = None
+        if (latent_jobs._is_h3_family(str(base_model_type or ""), model_def)
+                and branch_prefix is not None and branch_carried is not None and branch_latent_info is not None):
+            try:
+                _h3_cut_video_block = latent_io.branch_cut_window_block(branch_latent_info["sidecar_obj"], branch_latent_info["branch"])
+            except Exception:
+                _h3_cut_video_block = None
+            try:
+                _h3_cut_audio_block = latent_io.branch_cut_audio_window_block(branch_latent_info["sidecar_obj"], branch_latent_info["branch"])
+            except Exception:
+                _h3_cut_audio_block = None
+        _cut_audio_block = None
+        if branch_carried is not None and branch_prefix is None and branch_decode is not None:
+            try:
+                _cut_block = latent_io.branch_cut_window_block(branch_latent_info["sidecar_obj"], branch_latent_info["branch"])
+            except Exception as exc:
+                raise gr.Error(f"From latent: the kept region's window could not be carried into the job's latent file ({exc})")
+            if _cut_block is not None:
+                latent_windows.append(dict(_cut_block))
+                # The rejected prefix never freezes the containing
+                # window's audio either (the fresh head window generates
+                # its own), so the cut block carries it into the sidecar
+                # the same way it carries the video: the window's own
+                # pre-decode audio latents sliced at the cut. Without it
+                # the sidecar's audio entry skips the kept region, whose
+                # decode is silence (or a track shifted by one window).
+                try:
+                    _cut_audio_block = latent_io.branch_cut_audio_window_block(branch_latent_info["sidecar_obj"], branch_latent_info["branch"])
+                except Exception as exc:
+                    print(f"Latent save: the kept region's audio could not be carried into the job's latent file ({exc}); the audio of the latent file starts at the branch window.")
+        latent_audio_windows = []
+        if branch_carried is not None and branch_latent_info is not None:
+            _src_audio = latent_io.audio_latent_payload(branch_latent_info["sidecar_obj"])
+            if _src_audio is not None:
+                # The carried windows' audio (1..K-1) and, for a rejected
+                # prefix, the cut block's audio (the containing window's
+                # own audio sliced at the cut) go into one payload: one
+                # window per sidecar position, in order. For an accepted
+                # MiniMax H3 branch the cut block's audio rides here as
+                # well: the kept region commits its own audio ahead of the
+                # head window, the way its video does.
+                _carried_audio = branch_carried.get("audio_windows") or []
+                _audio_latents = [_block["latents"] for _block in _carried_audio]
+                _audio_metas = [{key: _block.get(key) for key in ("window_no", "start_sample", "samples") if key in _block} for _block in _carried_audio]
+                _cut_audio = _cut_audio_block if _cut_audio_block is not None else _h3_cut_audio_block
+                if _cut_audio is not None:
+                    _audio_latents.append(_cut_audio["latents"])
+                    _audio_metas.append({key: _cut_audio[key] for key in ("start_sample", "samples")})
+                if _audio_latents:
+                    try:
+                        latent_audio_windows.append(latent_io.build_audio_latent_payload(
+                            _audio_latents,
+                            _audio_metas,
+                            app_version=WanGP_version,
+                            model_type=str(_src_audio.get("model_type") or ""),
+                            base_model_type=str(_src_audio.get("base_model_type") or ""),
+                            model_filename=str(_src_audio.get("model_filename") or ""),
+                            loras=list(_src_audio.get("loras") or []),
+                            audio_vae_file=str(_src_audio.get("audio_vae_file") or ""),
+                            audio_vae_sha256=str(_src_audio.get("audio_vae_sha256") or ""),
+                            audio_vae_dtype=str(_src_audio.get("audio_vae_dtype") or ""),
+                            sample_rate=int(_src_audio.get("sample_rate") or 0),
+                            channels=int(_src_audio.get("channels") or 0),
+                            samples=int(_src_audio.get("samples") or 0),
+                            seed=int(_src_audio.get("seed") or 0),
+                            prompt=str(_src_audio.get("prompt") or ""),
+                            denoising_strength=float(_src_audio.get("denoising_strength") or 1.0),
+                            steps=int(_src_audio.get("steps") or 0),
+                            # The vocoder name and the mel-bins count are part of
+                            # the audio identity (the decode job reshapes the
+                            # stored latent with mel_bins); the source sidecar
+                            # records them, so the carried entry must keep them.
+                            vocoder_file=str(_src_audio.get("vocoder_file") or ""),
+                            mel_bins=int(_src_audio.get("mel_bins") or 0),
+                        )[latent_io.LATENT_FORMAT_ID_AUDIO])
+                    except Exception as exc:
+                        print(f"Latent save: the carried audio windows could not be re-stacked ({exc}); the audio of the latent file starts at the branch window.")
+        # The per-window latent sidecar writer (the latent refactor
+        # phase 4): the branch state and the model identity are fixed
+        # here, the per-window values ride in with each window.
+        latent_recorder = latent_jobs.LatentWindowRecorder(latent_ctx,
+            branch_prefix=branch_prefix,
+            branch_decode=branch_decode,
+            branch_carried=branch_carried,
+            model_def=model_def,
+            model_type=model_type,
+            base_model_type=base_model_type,
+            fake_start_image=fake_start_image,
+            branch_cut_video_block=_h3_cut_video_block,
+            branch_cut_audio_block=_h3_cut_audio_block)
+        latent_prefix_meta = {}
         pre_video_guide_is_hdr = False
         context_scale = None
         previous_window_path = None  # the file saved for the previous window of this sample
@@ -8673,6 +9091,11 @@ def generate_media(
             enable_RIFLEx = model_def.get("riflex", False) and image_mode == 0 and (RIFLEx_setting == 0 and current_video_length > (6 * fps + 1) or RIFLEx_setting == 1)
             return_latent_slice = None 
             frames_relative_positions_list = []
+            window_prefix_frames = 0 # source prefix frames prepended to this window's decoded pixels (window 1 only)
+            window_prefix_is_image = False # the prefix came from the start image, not a source video
+            window_prefix_fit_canvas = None # fit_canvas value used to preprocess that prefix (the loop variable is later reset)
+            window_prefix_input_is_hdr = False # HDR state of the source video the prefix was read from
+            trim_first_frames = 0 # head trim applied to this window's decoded sample when no frames are overlapped
             tail_trim_frames = discard_last_frames + automatic_trim_last_frames
             if next_overlap_frames > 0:
                 tail_trim_latents = tail_trim_frames // latent_size
@@ -8684,7 +9107,56 @@ def generate_media(
             if hasattr(model_handler, "custom_prompt_preprocess"):
                 prompt = model_handler.custom_prompt_preprocess(**locals())
             image_start_tensor = image_end_tensor = None
-            if window_no == 1 and (video_source is not None or (image_start is not None and not new_shot)):
+            _h3_branch_src_indep = (window_no == 1 and branch_prefix is not None
+                                    and latent_jobs._is_h3_family(str(base_model_type or ""), model_def))
+            if _h3_branch_src_indep:
+                # H3 branch (D3): the kept region is a fresh decode of the
+                # source sidecar's kept windows (the pipeline returns it as
+                # decoded_prefix for this window), so the source video is not
+                # re-extracted (the input video is optional for an H3 branch).
+                # The assembly bookkeeping comes from the plan; prefix_video is
+                # set once the pipeline returns the decoded prefix (below), and
+                # the model's own conditioning comes from the sidecar latents,
+                # not from any guide pixels.
+                source_video_overlap_frames_count = max(1, int(branch_prefix["assembly_overlap"]))
+                source_video_frames_count = int(branch_prefix["kept_frames"])
+                window_prefix_is_image = False
+                window_prefix_fit_canvas = sample_fit_canvas
+                window_prefix_frames = int(branch_prefix["kept_frames"])
+                window_prefix_input_is_hdr = False
+                guide_start_frame = int(branch_prefix["kept_frames"])
+                if sample_fit_canvas is not None:
+                    _kept_entry = (branch_latent_info or {}).get("entry") or {}
+                    if int(_kept_entry.get("height") or 0) > 0 and int(_kept_entry.get("width") or 0) > 0:
+                        image_size = (int(_kept_entry.get("height")), int(_kept_entry.get("width")))
+                    sample_fit_canvas = None
+            elif (window_no == 1 and image_start is None
+                    and len(str(video_source or "").strip()) == 0
+                    and (branch_prefix is not None or branch_decode is not None)):
+                # A branch without a companion video (any latent-writing
+                # family): the same source-independent bookkeeping as the
+                # H3 block - the prefix is the decoded kept region (the
+                # pipeline returns it as decoded_prefix for this window,
+                # below) and there is no video whose pixels the assembly
+                # could re-extract, so the window's leading overlap is the
+                # decoded prefix's length: the accepted prefix's frozen
+                # latents, or the classic one-frame conditioning overlap
+                # for a rejected prefix's fresh-encode head (the
+                # with-video case does the same through the pixel path).
+                _nov_kept = int(branch_latent_info["branch"]["kept_frames"])
+                source_video_overlap_frames_count = (max(1, int(branch_prefix["assembly_overlap"]))
+                                                     if branch_prefix is not None else 1)
+                source_video_frames_count = _nov_kept
+                window_prefix_is_image = False
+                window_prefix_fit_canvas = sample_fit_canvas
+                window_prefix_input_is_hdr = False
+                guide_start_frame = _nov_kept
+                if sample_fit_canvas is not None:
+                    _kept_entry = (branch_latent_info or {}).get("entry") or {}
+                    if int(_kept_entry.get("height") or 0) > 0 and int(_kept_entry.get("width") or 0) > 0:
+                        image_size = (int(_kept_entry.get("height")), int(_kept_entry.get("width")))
+                    sample_fit_canvas = None
+            elif window_no == 1 and (video_source is not None or (image_start is not None and not new_shot)):
                 if image_start is not None:
                     image_start_tensor, new_height, new_width = calculate_dimensions_and_resize_image(image_start, height, width, sample_fit_canvas, fit_crop, block_size = block_size)
                     if fit_crop: refresh_preview["image_start"] = image_start_tensor 
@@ -8722,6 +9194,27 @@ def generate_media(
                 pre_video_frame = convert_tensor_to_image(prefix_video[:, -1])
                 source_video_overlap_frames_count = source_overlap if video_source is not None else pre_video_guide.shape[1]
                 if not source_stays_in_file: source_video_frames_count = prefix_video.shape[1]
+                if branch_prefix is not None and window_no == 1 and video_source is not None and prefix_video is not None:
+                    # The sample's leading frames decode the kept latents here, so the assembly
+                    # trims that decoded length and the guide spans it like a standard i2v head.
+                    # The value stays on the file's own grid and passes through un-normalized.
+                    source_video_overlap_frames_count = max(1, int(branch_prefix["assembly_overlap"]))
+                    _branch_guide_len = max(source_video_overlap_frames_count, int(branch_prefix["guide_frames"]))
+                    if prefix_video.shape[1] >= _branch_guide_len:
+                        pre_video_guide = prefix_video[:, -_branch_guide_len:].float()
+                        if prefix_video_is_hdr:
+                            pre_video_guide_is_hdr = True
+                        else:
+                            pre_video_guide = pre_video_guide.div_(127.5).sub_(1.)
+                # Remember how the prefix was built so the latent companion file
+                # can re-extract it at decode time: the prefix frames are
+                # prepended to window 1's decoded sample in the output video
+                # (the start image for i2v jobs, the source video frames for
+                # continuation jobs), so they must be part of the sidecar.
+                window_prefix_is_image = video_source is None
+                window_prefix_fit_canvas = sample_fit_canvas
+                window_prefix_frames = int(prefix_video.shape[1])
+                window_prefix_input_is_hdr = bool(locals().get("prefix_video_is_hdr", False))
 
                 if sample_fit_canvas != None: 
                     image_size = (pre_video_guide if pre_video_guide is not None else prefix_video).shape[-2:]
@@ -9082,6 +9575,12 @@ def generate_media(
                 input_video_for_model = None if new_shot else pre_video_guide
                 input_video_is_hdr = pre_video_guide_is_hdr
                 prefix_frames_count = 0 if new_shot else source_video_overlap_frames_count if window_no <= 1 else reuse_frames
+                if branch_prefix is not None and window_no == 1:
+                    # The frozen prefix may span more (case B: the whole
+                    # contained window) or fewer frames than the sample's
+                    # head trim; the model's conditioning region follows the
+                    # prefix's own decoded length.
+                    prefix_frames_count = int(branch_prefix["guide_frames"])
                 prefix_video_for_model = None if model_def.get("joyai_echo", False) or str(base_model_type).startswith("ltx2") else prefix_video
                 if new_shot:
                     prefix_video_for_model = None
@@ -9103,6 +9602,48 @@ def generate_media(
                 overridden_inputs = None
                 if vae_upsampler_handler is not None and vae_upsampler_session is None:
                     vae_upsampler_session = upsampler_api.prepare_vae_upsampler(vae_upsampler_handler, spatial_upsampling, send_cmd=send_cmd, process_files=process_files_def, init_pipe=partial(init_pipe, output_type=upsampler_api.profile_type_for_handler(vae_upsampler_handler), extension=upsampler_api), profile=compute_profile(override_profile, upsampler_api.profile_type_for_handler(vae_upsampler_handler)), attention_mode=attention_mode, parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images))
+                latent_gen_kwargs = {}
+                if image_mode == 0:
+                    latent_gen_kwargs["app_version"] = WanGP_version
+                    latent_gen_kwargs["latent_model_type"] = model_type
+                    if save_latents_enabled:
+                        latent_gen_kwargs["save_latents"] = True
+                if branch_prefix is not None and window_no == 1:
+                    # Phase 1: the head window takes the sidecar's kept
+                    # latents verbatim as its frozen prefix (the model
+                    # re-freezes them at every denoise step); the tail is
+                    # the only part that gets re-denoised.
+                    latent_gen_kwargs["prefix_latents"] = branch_prefix["prefix_latents"]
+                    if branch_prefix.get("prefix_audio_latents") is not None:
+                        # Phase 2 (LTX2): the head window's audio prefix is
+                        # the sidecar's kept audio latents (sliced by time
+                        # ratio), so the model skips the waveform re-encode.
+                        latent_gen_kwargs["prefix_audio_latents"] = branch_prefix["prefix_audio_latents"]
+                if branch_decode is not None and window_no == 1:
+                    # Step 2: the kept region is a fresh decode of the
+                    # source sidecar's kept windows (the pipeline returns
+                    # it as decoded_prefix; the job uses it as the output
+                    # video's prefix). Independent of the branch prefix
+                    # acceptance above: a rejected prefix still decodes.
+                    _kept_specs, _kept_frames, _kept_is_i2v = branch_decode
+                    latent_gen_kwargs["prefix_kept_windows"] = _kept_specs
+                    latent_gen_kwargs["prefix_kept_frames"] = _kept_frames
+                    latent_gen_kwargs["prefix_is_i2v"] = _kept_is_i2v
+                    if latent_jobs._is_ltx2_family(str(base_model_type or ""), model_def) and _kept_is_i2v:
+                        # The LTX2 all-latent i2v sidecar splices its
+                        # embedded start image into frame 0 of the decode
+                        # (content, not a pointer): hand it over in the
+                        # decoded frames' pixel space (the same conversion
+                        # the Latent Decode job applies).
+                        _src_entry = (branch_latent_info or {}).get("entry") or {}
+                        _i2v_image = latent_io.entry_i2v_image(_src_entry)
+                        if _i2v_image is not None:
+                            _img_frames = latent_jobs._ltx2_i2v_prefix_to_frames_space(
+                                _src_entry, _i2v_image, bool(_src_entry.get("is_hdr")),
+                                "cuda" if torch.cuda.is_available() else "cpu")
+                            if _img_frames is not None:
+                                latent_gen_kwargs["prefix_i2v_image_frames"] = _img_frames
+
                 samples = call_with_default_device(model_def, model_type, wan_model.generate,
                     input_prompt = prompt,
                     alt_prompt = current_alt_prompt,
@@ -9229,6 +9770,7 @@ def generate_media(
                     gen_cache=gen_cache,
                     vae_upsampler=vae_upsampler_session,
                     save_masks=args.save_masks,
+                    **latent_gen_kwargs,
                 )
                 if tiny_preview is not None:
                     tiny_preview.close()
@@ -9297,13 +9839,16 @@ def generate_media(
             side_files = {}
             meshes = splats = video_file = image_suffixes = None
             post_decode_pre_trim = 0
+            branch_decoded_prefix = None
             output_audio_sampling_rate= audio_sampling_rate
             sample_is_hdr = False
+            latent_file_obj = None
             if samples != None:
                 if isinstance(samples, dict):
                     sample_is_hdr = samples.get("hdr", False)
                     overlapped_latents = samples.get("latent_slice", None)
                     side_files = samples.get("side_files", {})
+                    latent_file_obj = samples.get("latent_file_obj", None)
                     generated_audio = samples.get("audio", generated_audio)
                     overridden_inputs = samples.get("overridden_inputs", None)
                     output_audio_sampling_rate = samples.get("audio_sampling_rate", audio_sampling_rate)
@@ -9314,6 +9859,12 @@ def generate_media(
                         elif input_fills_window:
                             output_new_audio_filepath = None
                     post_decode_pre_trim = samples.get("post_decode_pre_trim", 0) 
+                    # Step 2: the branch job's kept region (a fresh decode of
+                    # the source sidecar's kept windows — the same
+                    # reconstruction the Latent Decode job performs) is
+                    # returned by the pipeline so the job uses it as the
+                    # output video's prefix (source independence).
+                    branch_decoded_prefix = samples.get("decoded_prefix", None)
                     image_suffixes = samples.get("image_suffixes", None)  # an image model's filename suffix per output image (e.g. "_fixed")
                     meshes = samples.get("meshes", None)
                     splats = samples.get("splats", None)
@@ -9339,6 +9890,14 @@ def generate_media(
             else:
                 sample = samples
                 samples = None
+                # Step 2: use the decoded prefix (a fresh decode of the
+                # source sidecar's kept windows — the same reconstruction
+                # the Latent Decode job performs) as the output video's
+                # prefix (source independence) instead of the re-extracted
+                # source segment, for every latent-writing family (a blocked
+                # prefix included: its kept region is its own decode).
+                if window_no == 1 and branch_decoded_prefix is not None:
+                    prefix_video = branch_decoded_prefix
                 stop_current_sample = stop_sample_scheduled or (not (is_image or audio_only) and sample.shape[1] < current_video_length)
                 # if True: # for testing
                 #     torch.save(sample, "output.pt")
@@ -9421,6 +9980,22 @@ def generate_media(
                             prefix_video = resize_lanczos_spatial(prefix_video, None, size=sample.shape[-2:])
                         # remove sliding window overlapped frames at the beginning of the generation
                         sample = torch.cat([ prefix_video, sample[: , source_video_overlap_frames_count:]], dim = 1)
+                    else:
+                        # remove source video overlapped frames at the beginning of the generation if there is only a start frame
+                        if (window_prefix_is_image and not fake_start_image
+                                and not sample_is_hdr
+                                and int(source_video_overlap_frames_count) == 1
+                                and latent_jobs._is_ltx2_family(str(base_model_type or ""), model_def)):
+                            # LTX2 i2v: the original output's frame 0 is the
+                            # preprocessed start image, not the decoded VAE
+                            # round-trip of it: splice the exact image in and
+                            # drop the decoded first frame (the all-latent
+                            # sidecar records the same splice -- head trim
+                            # +1 plus the embedded image -- so the latent
+                            # decode reproduces the written video).
+                            sample = torch.cat([prefix_video[:, :1], sample[:, 1:]], dim = 1)
+                        else:
+                            sample = torch.cat([ prefix_video[:, :-source_video_overlap_frames_count], sample], dim = 1)
                     prefix_video = None
                     guide_start_frame -= source_video_overlap_frames_count 
                     if generated_audio is not None:
@@ -9703,7 +10278,11 @@ def generate_media(
 
                     mux_output = partial(combine_and_concatenate_video_with_audio_tracks, video_path, source_audio_tracks=list(source_audio_tracks), new_audio_tracks=list(new_audio_tracks), source_audio_duration=source_audio_duration,
                                          audio_sampling_rate=mux_audio_sampling_rate, new_audio_from_start=new_audio_added_from_audio_start, source_audio_metadata=source_audio_metadata, audio_codec_key=server_config.get("audio_output_codec", "aac_128"),
-                                         pad_audio_to_video=audio_window_alignment and full_generated_audio is not None, verbose=verbose_level >= 2, audio_tail_seconds=saved_audio_tail_seconds)
+                                         # A branch job's generated audio can end a frame or two short of its video (the window-boundary audio
+                                         # accounting rounds down); padding it instead lets -shortest end on the video, so no written frame is dropped.
+                                         pad_audio_to_video=(audio_window_alignment and full_generated_audio is not None) or branch_prefix is not None,
+                                         pad_new_audio=branch_prefix is not None,
+                                         verbose=verbose_level >= 2, audio_tail_seconds=saved_audio_tail_seconds)
                     temp_audio_files = [output_new_audio_temp_filepath] if output_new_audio_temp_filepath is not None else []
                     write_output = partial(mux_video_output, None if not background_save else encode_output, save_path_tmp, continued_video is not None, mux_output, temp_audio_files, trimmed_mux_audio_tracks + replace_voice_temp_audio_tracks)
                     if not background_save:
@@ -9761,10 +10340,27 @@ def generate_media(
                 if sliding_window: previous_window_path = video_path  # removed once the next window's file is written, unless every window is kept
                 def record_output(write_output=write_output, video_path=video_path, configs=configs, record_kwargs=record_kwargs, side_files=side_files, output_video_frames=output_video_frames, sample=sample, output_new_audio_data=output_new_audio_data, flashvsr_continue_cache=flashvsr_continue_cache):
                     if write_output is not None: write_output()
+                    media_path = video_path[0] if isinstance(video_path, list) else video_path
+                    # The latent companion file (the latent refactor phase 4): the all-latent sidecar is rebuilt
+                    # from the accumulated window blocks after every window and written next to the media.
+                    latent_recorder.on_window(latent_file_obj, side_files, media_path, window_no,
+                        sliding_window=sliding_window,
+                        latent_windows=latent_windows,
+                        latent_audio_windows=latent_audio_windows,
+                        reuse_frames=reuse_frames,
+                        post_decode_pre_trim=post_decode_pre_trim,
+                        trim_first_frames=trim_first_frames,
+                        source_video_overlap_frames_count=source_video_overlap_frames_count,
+                        discard_last_frames=discard_last_frames,
+                        automatic_trim_last_frames=automatic_trim_last_frames,
+                        window_prefix_is_image=window_prefix_is_image,
+                        sample_is_hdr=sample_is_hdr,
+                        image_start_tensor=image_start_tensor,
+                        written_frame_count=frames_already_processed_count)
                     record_file_metadata(video_path, configs, is_image, audio_only and video_file is None, gen, **record_kwargs)
-                    output_side_files = process_side_files(video_path[0] if isinstance(video_path, list) else video_path, side_files, return_files=api_return_side_files)
+                    output_side_files = process_side_files(media_path, side_files, return_files=api_return_side_files)
                     for side_name in output_side_files:  # a saved world file joins the Worlds gallery
-                        side_path = os.path.join(os.path.dirname(video_path[0] if isinstance(video_path, list) else video_path), side_name)
+                        side_path = os.path.join(os.path.dirname(media_path), side_name)
                         if has_world_file_extension(side_name) and os.path.isfile(side_path):
                             record_file_metadata(side_path, configs, False, False, gen, notify_generation=False, record_notification=False)
                     if api_return_video_uint8 or api_return_audio or return_flashvsr_continue_cache or (api_return_side_files and output_side_files):
@@ -10157,6 +10753,8 @@ def validate_task(task, state, skip_validate_settings=False):
                 from postprocessing.film_grain import is_film_grain_enabled
                 if len(temporal_upsampling) == 0 and len(spatial_upsampling) == 0 and not is_film_grain_enabled(inputs.get("film_grain_intensity", 0)):
                     validation_error = "You must choose at least one Post Processing Method"
+        elif mode == "edit_latent":
+            validation_error = latent_jobs.validate_latent_decode(inputs)
         elif mode == "edit_remux":
             video_source = inputs.get("video_source")
             postprocess_audio = audio_processor_api.normalize_method(inputs.get("postprocess_audio", "") or "")
@@ -10209,6 +10807,9 @@ def validate_task(task, state, skip_validate_settings=False):
     if override_inputs is None:
         return None, validation_error or "Task failed validation."
     inputs.update(override_inputs)
+    branch_error = latent_jobs.validate_latent_branch_task(latent_ctx, state, model_type, inputs)
+    if branch_error:
+        return None, branch_error
     return inputs, ""
 
 
@@ -11903,6 +12504,9 @@ def save_inputs(
             model_mode,
             video_source,
             keep_frames_video_source,
+            branch_from_latent,
+            branch_fit_latent,
+            branch_latent_file,
               input_video_strength,
               video_guide_outpainting,
               video_guide_outpainting_ratio,
@@ -11992,6 +12596,7 @@ def save_inputs(
             self_refiner_f_uncertainty,
             self_refiner_certain_percentage,
             output_filename,
+            save_latents_choice,
             config,
             mode,
             state,
@@ -12227,29 +12832,6 @@ def any_letters(source_str, letters):
 def force_control_video_trim_visible(model_def, image_mode, video_prompt_type, audio_prompt_type):
     return image_mode == 0 and not model_def.get("control_video_trim", False) and not model_def.get("control_video_trim_disabled", False) and ("V" in video_prompt_type or any_letters(audio_prompt_type, "ABX"))
 
-def filter_letters(source_str, letters, default= ""):
-    ret = ""
-    for letter in letters:
-        if letter in source_str:
-            ret += letter
-    if len(ret) == 0:
-        return default
-    return ret    
-
-def add_to_sequence(source_str, letters):
-    ret = source_str
-    for letter in letters:
-        if not letter in source_str:
-            ret += letter
-    return ret    
-
-def del_in_sequence(source_str, letters):
-    ret = source_str
-    for letter in letters:
-        if letter in source_str:
-            ret = ret.replace(letter, "")
-    return ret    
-
 def set_audio_sources(audio_prompt_type, sources, letters_filter):
     audio_prompt_type = add_to_sequence(del_in_sequence(audio_prompt_type, letters_filter), sources)
     return audio_prompt_type if all_letters(audio_prompt_type, "AB") else del_in_sequence(audio_prompt_type, "N")
@@ -12373,15 +12955,6 @@ def refresh_audio_inputs(state, audio_prompt_type, video_prompt_type, image_mode
     return [updates[name] for name in AUDIO_INPUTS]
 
 AUDIO_INPUTS = ("audio_guide", "audio_guide2", "audio_guide3", "speakers_locations_row", "remove_background_sound", "normalize_audio_volumes", "audio_prompt_type_custom_option", "audio_options_row", "audio_guide_row", "force_control_video_trim")
-
-def refresh_image_prompt_type_radio(state, image_prompt_type, image_prompt_type_radio, video_prompt_type):
-    image_prompt_type = del_in_sequence(image_prompt_type, "VLTS")
-    image_prompt_type = add_to_sequence(image_prompt_type, image_prompt_type_radio)
-    any_video_source = len(filter_letters(image_prompt_type, "VL"))>0
-    model_def = get_model_def(get_state_model_type(state))
-    end_visible = end_frames_option_visible(model_def, image_prompt_type)
-    input_strength_visible = input_video_strength_visible(model_def, image_prompt_type, video_prompt_type)
-    return image_prompt_type, gr.update(visible = "S" in image_prompt_type ), gr.update(visible = end_visible and ("E" in image_prompt_type) ), gr.update(visible = "V" in image_prompt_type) , gr.update(visible = input_strength_visible), gr.update(visible = any_video_source), gr.update(visible = end_visible)
 
 def refresh_image_prompt_type_endcheckbox(state, image_prompt_type, image_prompt_type_radio, end_checkbox, video_prompt_type):
     image_prompt_type = del_in_sequence(image_prompt_type, "E")
@@ -13254,8 +13827,26 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                             any_end_image = True
                         else:
                             image_prompt_type_endcheckbox = gr.Checkbox( value =False, show_label= False, visible= False , scale= 1)
+                # The *From latent* checkbox is the mode switch of the media
+                # selection: directly below the Location radio, above the
+                # pickers. The latent file is the primary input (it names
+                # the branch source on its own); the video picker below is
+                # its companion (selected automatically when found) when
+                # the mode is on, the continuation source when it is off.
+                # With the checkbox off the layout is the exact legacy one
+                # (both components are hidden).
+                branch_from_latent_value = bool(ui_get("branch_from_latent", False))
+                # The *From latent* mode applies to the latent-writing
+                # families only (LTX2 / Wan / LongCat / MiniMax H3): for
+                # every other model the mode is dormant — hidden (the
+                # stored value is preserved), the classic labels stay,
+                # and a job started with it on runs as a normal job
+                # (never a refusal).
+                branch_family_ok = latent_jobs._is_all_latent_family(latent_ctx, str(base_model_type or ""), model_def)
+                branch_from_latent = gr.Checkbox(value= branch_from_latent_value , visible= len(filter_letters(image_prompt_type_value, "VL"))>0 and branch_family_ok , scale = 2, label= "From WanGP latent file", info= BRANCH_LATENT_TOOLTIP )
+                branch_latent_file = gr.File(file_types=[".pt"], type="filepath", value=ui_get("branch_latent_file", None), visible= len(filter_letters(image_prompt_type_value, "VL"))>0 and branch_from_latent_value and branch_family_ok , scale = 2, label= BRANCH_LATENT_FILE_LABEL, elem_id="branch_latent_file_input")
                 image_start_row, image_start, image_start_extra = get_image_gallery(label= "Images as starting points for new Videos in the Generation Queue" + (" (None for Black Frames)" if model_def.get("black_frame", False) else ''), value = ui_defaults.get("image_start", None), visible= "S" in image_prompt_type_value )
-                video_source_label = "Video to Continue"
+                video_source_label = COMPANION_VIDEO_LABEL if (branch_from_latent_value and branch_family_ok) else VIDEO_SOURCE_LABEL
                 video_source_value = ui_defaults.get("video_source", None)
                 video_source = gr.Video(label= video_input_label_with_info(video_source_label, video_source_value), height = gallery_height, visible= "V" in image_prompt_type_value, value= video_source_value, elem_id="video_input")
                 image_end_row, image_end, image_end_extra = get_image_gallery(label=get_image_end_label(multi_prompts_gen_type_value), value = ui_defaults.get("image_end", None), visible=end_option_visible and "E" in image_prompt_type_value)
@@ -13265,7 +13856,8 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 else:
                     model_mode_value = ui_defaults["model_mode"] = get_default_value(model_mode_choices["choices"], ui_get("model_mode", None), model_mode_choices["default"] )
                     model_mode = gr.Dropdown(choices=model_mode_choices["choices"], value=model_mode_value, label=model_mode_choices["label"],  visible=image_mode_value in model_modes_visibility)                        
-                keep_frames_video_source = gr.Text(value=ui_get("keep_frames_video_source") , visible= len(filter_letters(image_prompt_type_value, "VL"))>0 , scale = 2, label= "Truncate Video beyond this number of resampled Frames (empty=Keep All, negative truncates from End)" ) 
+                keep_frames_video_source = gr.Text(value=ui_get("keep_frames_video_source") , visible= len(filter_letters(image_prompt_type_value, "VL"))>0 , scale = 2, label= BRANCH_FRAMES_VIDEO_SOURCE_LABEL if (branch_from_latent_value and branch_family_ok) else KEEP_FRAMES_VIDEO_SOURCE_LABEL )
+                branch_fit_latent = gr.Checkbox(value= bool(ui_get("branch_fit_latent", False)) , visible= len(filter_letters(image_prompt_type_value, "VL"))>0 and branch_from_latent_value and branch_family_ok , scale = 2, label= BRANCH_FIT_LATENT_LABEL )
 
             any_control_video = any_control_image = False
             if image_mode_value ==2:
@@ -13517,7 +14109,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 with gr.Column(elem_classes=["wangp-magic-mask-anchor"]):
                     video_mask_label = model_def.get("video_mask_label", "Video Mask Area (for Inpainting, white = Control Area, black = Unchanged)")
                     video_mask_value = ui_defaults.get("video_mask", None)
-                    video_mask = gr.Video(label=video_input_label_with_info(video_mask_label, video_mask_value), visible=(not image_outputs) and magic_mask_visible, height=gallery_height, value=video_mask_value)
+                    video_mask = gr.Video(label=video_input_label_with_info(video_mask_label, video_mask_value), visible=(not image_outputs) and magic_mask_visible, height=gallery_height, value=video_mask_value, elem_id="video_input_mask")
                     if not image_outputs:
                         magic_mask_ui = MagicMaskUI().render(visible=magic_mask_visible)
                         magic_mask_uis.append(magic_mask_ui)
@@ -14296,6 +14888,13 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     with gr.Column():
                         gr.Markdown('<B>Customize the Output Filename using Settings Values (<I>date, seed, resolution, num_inference_steps, prompt, flow_shift, video_length, guidance_scale</I>). For Instance:<BR>"<I>{date(YYYY-MM-DD_HH-mm-ss)}_{seed}_{prompt(50)}, {num_inference_steps}</I>"</B>')
                         output_filename = gr.Text( label= " Output Filename (Leave Blank for Auto Naming)", value= ui_get("output_filename"))
+                    with gr.Column(visible=latent_jobs._is_all_latent_family(latent_ctx, base_model_type, model_def)) as save_latents_col:
+                        gr.Markdown("<B>For this Generation only, choose whether the companion Latent File is written. *Configuration* follows the *Save Latents* option of the *Configuration* tab</B>")
+                        save_latents_choice = gr.Dropdown(
+                            choices=SAVE_LATENT_CHOICES,
+                            value=ui_get("save_latents_choice", 0),
+                            label="Save Latents"
+                        )
 
                 with gr.Tab("Configs"):
                     override_values = generation_overrides.parse_overrides(ui_get("overrides"))
@@ -14635,7 +15234,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 for strip_source, strip_gallery in zip(STRIP_SOURCES, strip_galleries.values()):
                     bind_page_media(strip_gallery.state_selected.change, strip_gallery.state_selected, gr.State(strip_source.id))
             gr.on(triggers=[video_length.release, force_fps.change, video_guide.change, video_source.change], fn=refresh_video_length_label, inputs=[state, video_length, force_fps, video_guide, video_source] , outputs = video_length, trigger_mode="always_last", show_progress="hidden"  )
-            video_source.change(fn=refresh_video_input_label, inputs=[video_source, gr.State(video_source_label)], outputs=video_source, show_progress="hidden")
+            video_source.change(fn=branch_ui.refresh_video_source_label, inputs=[video_source, branch_from_latent, image_prompt_type], outputs=video_source, show_progress="hidden")
             video_guide.change(fn=refresh_video_input_label, inputs=[video_guide, gr.State(video_guide_label)], outputs=video_guide, show_progress="hidden")
             video_guide2.change(fn=refresh_video_input_label, inputs=[video_guide2, gr.State(video_guide2_label)], outputs=video_guide2, show_progress="hidden")
             video_guide3.change(fn=refresh_video_input_label, inputs=[video_guide3, gr.State(video_guide3_label)], outputs=video_guide3, show_progress="hidden")
@@ -14648,7 +15247,18 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             audio_inputs_refresh.change(fn=refresh_audio_inputs, inputs=[state, audio_prompt_type, video_prompt_type, image_mode], outputs=[audio_guide, audio_guide2, audio_guide3, speakers_locations_row, remove_background_sound, normalize_audio_volumes, audio_prompt_type_custom_option, audio_options_row, audio_guide_row, force_control_video_trim], show_progress="hidden", queue=False)
             prompt_enhancer_mode_dropdown.input(fn=build_prompt_enhancer_value, inputs=[prompt_enhancer_mode_dropdown, prompt_enhancer_think], outputs=[prompt_enhancer], show_progress="hidden")
             prompt_enhancer_think.input(fn=build_prompt_enhancer_value, inputs=[prompt_enhancer_mode_dropdown, prompt_enhancer_think], outputs=[prompt_enhancer], show_progress="hidden")
-            image_prompt_type_radio.change(fn=refresh_image_prompt_type_radio, inputs=[state, image_prompt_type, image_prompt_type_radio, video_prompt_type], outputs=[image_prompt_type, image_start_row, image_end_row, video_source, input_video_strength, keep_frames_video_source, image_prompt_type_endcheckbox], show_progress="hidden").then(fn=None, inputs=None, outputs=None, js="() => window.wangpRefreshInputModes()")
+            image_prompt_type_radio.change(fn=branch_ui.refresh_image_prompt_type_radio, inputs=[state, image_prompt_type, image_prompt_type_radio, video_prompt_type, video_source, branch_from_latent, branch_fit_latent, branch_latent_file], outputs=[image_prompt_type, image_start_row, image_end_row, video_source, input_video_strength, keep_frames_video_source, branch_from_latent, branch_fit_latent, branch_latent_file, image_prompt_type_endcheckbox], show_progress="hidden").then(fn=None, inputs=None, outputs=None, js="() => window.wangpRefreshInputModes()")
+            branch_from_latent.change(fn=branch_ui.refresh_branch_from_latent, inputs=[state, image_prompt_type, image_prompt_type_radio, video_source, branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file], outputs=[branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file, video_source], show_progress="hidden")
+            # The branch is validated as soon as the source video is picked,
+            # long before the job (and its model load) runs: the latent file
+            # is resolved from the uploaded name and its path reported here.
+            video_source.change(fn=branch_ui.refresh_branch_from_latent, inputs=[state, image_prompt_type, image_prompt_type_radio, video_source, branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file], outputs=[branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file, video_source], show_progress="hidden")
+            keep_frames_video_source.input(fn=branch_ui.refresh_branch_frame_fit, inputs=[state, image_prompt_type, video_source, branch_from_latent, branch_fit_latent, keep_frames_video_source, branch_latent_file], outputs=[keep_frames_video_source], show_progress="hidden")
+            video_source.change(fn=branch_ui.refresh_branch_frame_fit, inputs=[state, image_prompt_type, video_source, branch_from_latent, branch_fit_latent, keep_frames_video_source, branch_latent_file], outputs=[keep_frames_video_source], show_progress="hidden")
+            # The latent file is the primary input: picking it (or dropping
+            # it on the zone) validates the branch from the file alone and
+            # auto-selects the companion video when exactly one is found.
+            branch_latent_file.change(fn=branch_ui.refresh_branch_from_latent_file, inputs=[state, image_prompt_type, branch_latent_file, video_source, branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed], outputs=[video_source, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file], show_progress="hidden")
             image_prompt_type_endcheckbox.change(fn=refresh_image_prompt_type_endcheckbox, inputs=[state, image_prompt_type, image_prompt_type_radio, image_prompt_type_endcheckbox, video_prompt_type], outputs=[image_prompt_type, image_end_row, input_video_strength] ) 
             video_prompt_type_image_refs.input(fn=refresh_video_prompt_type_image_refs, inputs = [state, video_prompt_type, video_prompt_type_image_refs,image_mode, image_prompt_type], outputs = [video_prompt_type, image_refs_row, remove_background_images_ref,  image_refs_relative_size, frames_positions,video_guide_outpainting_col, input_video_strength], show_progress="hidden")
             enhancer_label_inputs = [image_mode, video_prompt_type, image_prompt_type, image_start, image_end, image_refs, image_guide, image_mask_guide, video_source]
@@ -15635,6 +16245,53 @@ def run_mcp_server():
         print(str(exc))
         return 1
     return run_server(server, mcp_args)
+
+# The latent engine's injected context (shared.utils.latent_jobs must not
+# import wgp): the module state and functions the engine reads, built once
+# everything above (the settings, the model registry, the job functions)
+# is defined.
+def _resolve_last_video(state):
+    """The *Continue Last Video* fallback for the latent branch engine,
+    when the picker is empty: the gallery's last video (the same list the
+    form's picker fills from), then the newest file in the save path."""
+    file_list, _ = get_processed_queue(get_gen_info(state) if state is not None else {})[VIDEO.id]
+    if len(file_list) > 0:
+        return str(file_list[-1])
+    video_files = glob.glob(os.path.join(save_path, "*.mp4")) + glob.glob(os.path.join(save_path, "*.mov")) + glob.glob(os.path.join(save_path, "*.mkv"))
+    return max(video_files, key=os.path.getmtime) if video_files else ""
+
+
+latent_ctx = latent_jobs.JobContext(
+    server_config=server_config,
+    save_path=save_path,
+    WanGP_version=WanGP_version,
+    verbose_level=verbose_level,
+    lock=lock,
+    primary_settings=primary_settings,
+    model_types_handlers=model_types_handlers,
+    transformer_quantization=transformer_quantization,
+    text_encoder_quantization=text_encoder_quantization,
+    get_model_def=get_model_def,
+    get_model_record=get_model_record,
+    get_model_config_groups=get_model_config_groups,
+    get_base_model_type=get_base_model_type,
+    get_available_filename=get_available_filename,
+    clear_status=clear_status,
+    get_gen_info=get_gen_info,
+    resolve_last_video=_resolve_last_video,
+)
+
+
+ui_ctx = latent_ui.UiContext(
+    get_model_def=get_model_def,
+    get_state_model_type=get_state_model_type,
+    get_base_model_type=get_base_model_type,
+    end_frames_option_visible=end_frames_option_visible,
+    input_video_strength_visible=input_video_strength_visible,
+    video_input_label_with_info=video_input_label_with_info,
+)
+branch_ui = latent_ui.BranchUi(ui_ctx, latent_ctx)
+
 
 if __name__ == "__main__":
     if args.merge_catalog:
