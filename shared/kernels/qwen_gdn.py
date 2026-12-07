@@ -80,7 +80,7 @@ def install_gdn_decode(model):
         for norm in (block.attn_norm, block.post_attention_norm) if hasattr(block, "attn_norm") else ():  # models with hyper-connections have no layer norms
             if validated_launches and norm.weight.numel() == 5120:
                 norm._small_batch_num_warps = 16
-        if block.layer_type != "linear_attention":
+        if block.layer_type != "linear_attention" or block.ssm_conv1d is None:  # (no convolution of its own: its layer runs on the LM decoding parts' kernels)
             continue
         if (block._fast_recurrent_gated_delta_rule is not None
                 and block._use_short_convolution

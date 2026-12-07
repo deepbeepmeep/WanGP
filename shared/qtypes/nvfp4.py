@@ -1578,6 +1578,56 @@ class Nvfp4RowExperts(RowScaledExpertFormat):
         values = torch.stack((table[codes & 15], table[codes >> 4]), -1).view(weight.shape[0], -1, 16)
         return (values * scale.float()[:, :, None] * factor.float()).view(weight.shape[0], -1)
 
+    # With experts out of VRAM, the experts the GPU keeps leave the tensor cores (whose sums a CPU cannot reproduce) for the float32 chains of the GGUF kernels'
+    # precise kernels (forward_precise_nvfp4_stage), which the CPU computes bit for bit for the others (cpu_linear, experts_exact.inc): a token's result then
+    # does not depend on where its experts are. With every expert in VRAM (RoutedExperts._resident_pass) the tensor-core kernels keep the pass, 20 to 40 % faster
+    # (RTX 5090: 947 / 596 / 1333 tokens/s against 768 / 499 / 959 for these sums): on a card that holds every expert only part of the time (24 GB), the
+    # tokens can change when the last experts enter or leave VRAM. Keeping this format's float32 CPU kernels there instead was slower (525 / 316 / 890
+    # tokens/s against 899 / 529 / 1170) and no more stable.
+    pair_column = 1  # an expert the CPU computes: no address for its w2 rows
+    PRECISE_PLAN = (4, 1)  # rows per block of the gate / up launch and of the down launch (the results do not depend on it; RTX 5090, 1 / 4 / 8 rows: 26 / 41 / 84 us a pass, (8, 1) 26 / 52 / 81, (16, 1) 24 / 44 / 89)
+
+    def exact_pairs(self, bank, device):
+        if not bank.gated or bank.caps or bank.rotation or bank.hidden % 256 or bank.intermediate % 256 or tuple(bank.blocks) != (16, 16):
+            return False
+        try:
+            from llamacpp_gguf_cuda import routed_iq
+        except ImportError:
+            return False
+        from shared.kernels import cpu_linear
+        return getattr(routed_iq, "supports_precise_nvfp4", lambda: False)() and cpu_linear.rows_exact_supported()
+
+    def gpu_stage(self, bank, stage, x, ids, probabilities, pointers, out, mid, pairs=None):
+        from llamacpp_gguf_cuda import routed_iq
+        return routed_iq.forward_precise_nvfp4_stage(stage, x, ids, probabilities, pointers, bank.intermediate, out, mid, self.PRECISE_PLAN, pairs)
+
+    def cpu_job(self, bank, payload, resident, out, tokens, topk, threads, share=None, share_rows=0, exact=False):
+        if not exact:
+            return super().cpu_job(bank, payload, resident, out, tokens, topk, threads, share, share_rows)
+        import ctypes
+        from mmgp import expert_compute
+        from shared.kernels import cpu_linear
+        w13, w2, s13, s2, f13, f2 = self._addresses(bank)
+        threads = expert_compute.cpu_threads()  # (cpu_threads() below doubles the workers of this format's own library)
+        kind = cpu_linear.NVFP4_ROWS
+        job = cpu_linear.MoeJob(gate=w13, up=0, down=w2, payload=payload, resident=resident, usage=bank.usage.data_ptr(), out=out, gate_type=kind, up_type=kind, down_type=kind, tokens=tokens, h=bank.hidden,
+                                i=bank.intermediate, experts=bank.num_experts, topk=topk, threads=threads, tail_rank=0, status=0, share=None, share_rows=0, gate_cap=0., up_cap=0., exact=1,
+                                rows=(ctypes.c_void_p * 4)(s13, s2, f13, f2))
+        return job, cpu_linear.moe_host_function()
+
+    def exact_doorbell(self, device):
+        from shared.kernels import cpu_linear, host_doorbell
+        return (host_doorbell, cpu_linear.moe_server_function()) if host_doorbell.supported(device) else None
+
+    def pass_shares(self):
+        # not where decoding passes are exact (exact_pairs): the share of a prompt pass is computed by the float32 kernels of the CPU, whose sums are not the GPU's
+        from mmgp import expert_compute
+        try:
+            from llamacpp_gguf_cuda import routed_iq
+        except ImportError:
+            routed_iq = None
+        return not (expert_compute.EXACT_PAIRS and getattr(routed_iq, "supports_precise_nvfp4", lambda: False)())
+
 
 from mmgp.expert_compute import ExpertFormat
 
@@ -1594,7 +1644,7 @@ class Nvfp4ColumnExperts(ExpertFormat):
 
     def tensors(self, experts, hidden, intermediate, gated=True, blocks=None):
         if not gated:
-            raise ValueError("NVFP4 column experts hold gate, up and down matrices")
+            return None
         shapes = dict(zip(self.MATRICES, ((hidden, intermediate), (hidden, intermediate), (intermediate, hidden))))
         declared = {name: ((experts, k, n // 2), torch.uint8) for name, (k, n) in shapes.items()}
         declared.update({name + "_bscale": ((experts, k // 16, n), torch.uint8) for name, (k, n) in shapes.items()})

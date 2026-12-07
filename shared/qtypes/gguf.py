@@ -1916,13 +1916,90 @@ class GGUFCandidateRowsLinear(GGUFFirstRowsLinear):
 
 
 @torch.library.custom_op("wangp_gguf::linear_fused", mutates_args=())
-def linear_fused(x: torch.Tensor, raw: torch.Tensor, qtype: str, shape: List[int], bias: Optional[torch.Tensor], dtype: torch.dtype, silu_mul: bool) -> torch.Tensor:
-    return _gguf_cuda_module().linear(raw, qtype, shape, x, bias, dtype, fused_output=True, silu_mul=silu_mul)
+def linear_fused(x: torch.Tensor, raw: torch.Tensor, qtype: str, shape: List[int], bias: Optional[torch.Tensor], dtype: torch.dtype, silu_mul: bool, prequantized: Optional[torch.Tensor] = None) -> torch.Tensor:
+    if prequantized is None:
+        return _gguf_cuda_module().linear(raw, qtype, shape, x, bias, dtype, fused_output=True, silu_mul=silu_mul)
+    return _gguf_cuda_module().linear(raw, qtype, shape, x, bias, dtype, fused_output=True, silu_mul=silu_mul, prequantized=prequantized)
 
 
 @linear_fused.register_fake
-def _linear_fake(x, raw, qtype, shape, bias, dtype, silu_mul):
+def _linear_fake(x, raw, qtype, shape, bias, dtype, silu_mul, prequantized=None):
     return x.new_empty((*x.shape[:-1], shape[0]), dtype=dtype)
+
+
+def _fused_dtype(module, input):
+    """The output dtype of the fused GGUF CUDA linear of a GGUF linear module (QLinearGGUF, or the MMGP router running its forward) for this input, None where the
+    established kernels serve it. Decode and short speculative batches (up to 8 rows): typed outputs and fused SiLU-multiply avoid separate conversion and activation
+    kernels (bit-identical results); prefill keeps the established kernels."""
+    qweight = module.qweight
+    if not (getattr(module, "_use_optimized_kernels", False) and input.numel() <= 8 * input.shape[-1] and input.is_cuda and torch.version.hip is None
+            and isinstance(qweight, GGUFWeightTensor) and qweight._data.is_cuda):
+        return None
+    supports = getattr(_gguf_cuda_module(), "supports_linear_fusions", None)
+    if not (callable(supports) and qweight.shape[1] % _quantization_sizes(qweight._tensor_type)[0] == 0
+            and supports(qweight._tensor_type.name, input.numel() // input.shape[-1], input.device.index)):
+        return None
+    return _resolve_default_dtype(qweight._gguf_default_dtype, fallback=input.dtype)
+
+
+def decode_window_rows(rows):
+    """The passes of a language model with up to `rows` rows (1-8: a decoding step, a verification window) keep the fused MMVQ kernels for every GGUF format, each
+    row summed as when it is decoded alone: a window of any size then gives each row the bits of a one-row pass (greedy decoding with drafts = without, whatever
+    the windows' sizes), and its kernels are stateless (concurrent branches, no stream-k fixup or second quantization launch). 0: llama.cpp's own tables, which
+    send K-quants to MMQ from 5-7 rows and halve the warps of 5-8 rows (tuned on large matrices). The setting is the process': set when a model loads, before its
+    graphs are recorded (they keep their kernels). Whether the installed GGUF kernels took it."""
+    native = _gguf_cuda_module()
+    if not (native is not None and getattr(native, "has_mmvq_max_rows", lambda: False)() and getattr(native, "has_mmvq_row_invariance", lambda: False)()):
+        return False
+    native.set_mmvq_max_rows(int(rows))
+    native.set_mmvq_row_invariant(rows > 0)
+    return True
+
+
+def window_rows_exact(rows):
+    """Whether a pass of `rows` rows gives each row the bits of a one-row pass: decode_window_rows took at least as many (GGUF kernels with the row limit)."""
+    native = _gguf_cuda_module()
+    return bool(native is not None and getattr(native, "has_mmvq_max_rows", lambda: False)() and native.mmvq_max_rows() >= rows and native.mmvq_row_invariant())
+
+
+def branch_safe(modules, input):
+    """Whether these linears may run on a concurrent branch of a CUDA graph (lmgp layers.branches) for this input: GGUF linears on the fused MMVQ path
+    (stateless kernels). llama.cpp's MMQ, which serves the larger row counts of some formats, keeps one Stream-K scratch arena per device: two MMQ products
+    replayed side by side would share it."""
+    from shared.kernels import fp8_rows
+    return all(isinstance(module, QModuleMixin) and (fp8_rows.serves(module.qweight, input) if getattr(module, "_decode_rows", False)  # row-scaled FP8 on the rows kernel: stateless too
+                                                     else isinstance(module.qweight, GGUFWeightTensor) and _fused_dtype(module, input) is not None) for module in modules)
+
+
+def linear_group(modules, input):
+    """The outputs of linears sharing one input, each bit for bit the module's own: where all are GGUF linears that the fused CUDA path serves (decoding and short
+    verification passes) and the GGUF kernels quantize an input once for several linears (1.0.33), its Q8_1 activations are computed once; otherwise each module is
+    called as usual (MMGP's hooks then load what a module needs)."""
+    if all(isinstance(module, QModuleMixin) and isinstance(module.qweight, GGUFWeightTensor) for module in modules) and len({module.in_features for module in modules}) == 1:
+        native = _gguf_cuda_module()
+        dtypes = [_fused_dtype(module, input) for module in modules]
+        if None not in dtypes and getattr(native, "has_quantize_mmvq", lambda: False)():
+            shared = native.quantize_mmvq(input, modules[0].in_features)
+            return [linear_fused(input, module.qweight._data, module.qweight._tensor_type.name, list(module.qweight._tensor_shape), module.bias, dtype, False, shared)
+                    for module, dtype in zip(modules, dtypes)]
+    return [module(input) for module in modules]
+
+
+
+def swiglu_group(gate, up, input):
+    """silu(gate(input)) * up(input) in one launch where both are GGUF linears of one format and shape that the fused CUDA path serves and the GGUF kernels fuse
+    them (1 to 4 rows, 1.0.33: float32 products, one rounding, each row computed as alone), else None: the caller computes them its own way."""
+    if not all(isinstance(module, QModuleMixin) and isinstance(module.qweight, GGUFWeightTensor) for module in (gate, up)):
+        return None
+    gate_weight, up_weight = gate.qweight, up.qweight
+    if gate_weight._tensor_type != up_weight._tensor_type or tuple(gate_weight._tensor_shape) != tuple(up_weight._tensor_shape):
+        return None
+    dtype = _fused_dtype(gate, input)
+    native = _gguf_cuda_module()
+    supported = getattr(native, "linear_swiglu_supported", None)
+    if dtype is None or _fused_dtype(up, input) != dtype or supported is None or not supported(gate_weight._tensor_type.name, input.numel() // input.shape[-1], input.device.index):
+        return None
+    return native.linear_swiglu(up_weight._data, gate_weight._data, gate_weight._tensor_type.name, list(gate_weight._tensor_shape), input, dtype)
 
 
 class QLinearGGUF(QModuleMixin, torch.nn.Linear):
@@ -1990,16 +2067,9 @@ class QLinearGGUF(QModuleMixin, torch.nn.Linear):
             handoff.clear()
         qweight = self.qweight
         optimized = getattr(self, "_use_optimized_kernels", False)
-        # Decode and short speculative batches (up to 8 rows): typed outputs and
-        # fused SiLU-multiply avoid separate conversion and activation kernels
-        # (bit-identical results). Prefill keeps the established kernels.
-        if optimized and input.numel() <= 8 * input.shape[-1] and input.is_cuda and torch.version.hip is None and isinstance(qweight, GGUFWeightTensor) and qweight._data.is_cuda:
-            native = _gguf_cuda_module()
-            supports = getattr(native, "supports_linear_fusions", None)
-            if (callable(supports) and qweight.shape[1] % _quantization_sizes(qweight._tensor_type)[0] == 0
-                    and supports(qweight._tensor_type.name, input.numel() // input.shape[-1], input.device.index)):
-                dtype = _resolve_default_dtype(qweight._gguf_default_dtype, fallback=input.dtype)
-                return linear_fused(input, qweight._data, qweight._tensor_type.name, list(qweight._tensor_shape), self.bias, dtype, silu_mul)
+        dtype = _fused_dtype(self, input)
+        if dtype is not None:
+            return linear_fused(input, qweight._data, qweight._tensor_type.name, list(qweight._tensor_shape), self.bias, dtype, silu_mul)
         if silu_mul:
             from shared.llm_engines.lmgp.layers.activation import silu_mul as apply_silu_mul
             input = apply_silu_mul(input, use_triton=optimized)
@@ -2429,7 +2499,8 @@ class GgufExperts(ExpertFormat):
     read these rows in place. Inkling's soft-capped experts use the native GGUF GPU package."""
     name = "gguf"
     reports_usage = True
-    _TYPES = tuple(int(gguf.GGMLQuantizationType[name]) for name in ("IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL", "IQ1_S", "IQ1_M", "IQ2_XS", "IQ2_XXS")) + (int(GgmlExtraQuantizationType.Q2_0),) if gguf is not None else ()
+    # inferred from a row's width in this order when a tensor does not carry its type (Q4_K rows have the width of IQ4_NL ones)
+    _TYPES = tuple(int(gguf.GGMLQuantizationType[name]) for name in ("IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL", "IQ1_S", "IQ1_M", "IQ2_XS", "IQ2_XXS")) + (int(GgmlExtraQuantizationType.Q2_0),) + tuple(int(gguf.GGMLQuantizationType[name]) for name in ("Q4_K", "Q5_K", "Q6_K", "Q8_0")) if gguf is not None else ()
 
     @staticmethod
     def _width(type, columns):
@@ -2446,6 +2517,8 @@ class GgufExperts(ExpertFormat):
 
     def blocks(self, hidden, intermediate, tensors):
         def type_of(tensor, columns):
+            if (declared := getattr(tensor, "ggml_type", None)) is not None:  # the checkpoint's own type (expert_tensor)
+                return int(declared)
             for type in self._TYPES:
                 if columns % _quantization_sizes(_quantization_type(type))[0] == 0 and self._width(type, columns) == tensor.shape[-1]:
                     return type
@@ -2455,12 +2528,29 @@ class GgufExperts(ExpertFormat):
     def _addresses(self, bank):
         return [getattr(bank, name).data_ptr() for name in bank.expert_tensor_names]
 
-    def cpu_job(self, bank, payload, resident, out, tokens, topk, threads, share=None, share_rows=0):
+    pair_column = 2  # an expert the CPU computes: no address for its down rows
+
+    def exact_pairs(self, bank, device):
+        if bank.caps or not self._precise_rows(tuple(bank.blocks)):
+            return False
+        from llamacpp_gguf_cuda import routed_iq
+        from shared.kernels import cpu_linear
+        return getattr(routed_iq, "supports_precise_stages", lambda: False)() and cpu_linear.moe_exact_supported(bank.blocks, bank.hidden, bank.intermediate)
+
+    def gpu_stage(self, bank, stage, x, ids, probabilities, pointers, out, mid, pairs=None):
+        from llamacpp_gguf_cuda import routed_iq
+        from shared.kernels import routed_precise
+        types = tuple(bank.blocks)
+        warps = routed_precise.warps(types, bank.hidden, bank.intermediate, ids.shape[-1], x.device)
+        return routed_iq.forward_precise_stage(stage, x, ids, probabilities, pointers, bank.intermediate, types, out, mid, warps, pairs)
+
+    def cpu_job(self, bank, payload, resident, out, tokens, topk, threads, share=None, share_rows=0, exact=False):
         from shared.kernels import cpu_linear
         gate, up, down = self._addresses(bank)
         job = cpu_linear.MoeJob(gate=gate, up=up, down=down, payload=payload, resident=resident, usage=bank.usage.data_ptr(), out=out, gate_type=bank.blocks[0], up_type=bank.blocks[1], down_type=bank.blocks[2],
                                 tokens=tokens, h=bank.hidden, i=bank.intermediate, experts=bank.num_experts, topk=topk, threads=threads, tail_rank=bank.tail_rank if tokens <= bank.TAIL_WINDOW else 0, status=0,
-                                share=None if share is None else ctypes.pointer(share), share_rows=share_rows, gate_cap=bank.caps[0] if bank.caps else 0., up_cap=bank.caps[1] if bank.caps else 0.)
+                                share=None if share is None else ctypes.pointer(share), share_rows=share_rows, gate_cap=bank.caps[0] if bank.caps else 0., up_cap=bank.caps[1] if bank.caps else 0.,
+                                exact=int(exact))
         return job, cpu_linear.moe_host_function()
 
     def cpu_share(self, fields):
@@ -2491,10 +2581,30 @@ class GgufExperts(ExpertFormat):
         from shared.kernels import cpu_linear, host_doorbell
         return (host_doorbell, cpu_linear.moe_server_function()) if host_doorbell.supported(device) else None
 
+    @staticmethod
+    def _precise_rows(types):
+        """Whether the GGUF kernels' routed library computes experts of these formats with float32 activations (its precise kernels, from GGUF kernels 1.0.33: the
+        K-quant and IQ4_XS formats of Qwen4 and its drafter): each weight decoded to float32 by ggml's dequantization, float32 products and sums, a row's result
+        independent of the other rows of a pass. The formats of the WGPKernels window kernels (Flash-Next) keep them; installs without it keep the Triton kernels."""
+        supported = _PRECISE_ROWS.get(types)
+        if supported is None:
+            try:
+                from llamacpp_gguf_cuda import routed_iq
+            except ImportError:
+                routed_iq = None
+            supported = _PRECISE_ROWS[types] = routed_iq is not None and hasattr(routed_iq, "supported_precise") and routed_iq.supported_precise(types)
+        return supported
+
     def gpu_forward(self, bank, x, ids, probabilities, pointers, out=None, mid=None):
         if bank.caps:
             from llamacpp_gguf_cuda import routed_iq
             return routed_iq.forward(x, ids, probabilities, pointers, bank.intermediate, bank.blocks, bank.caps, out=out, mid=mid)
+        types = tuple(bank.blocks)
+        if self._precise_rows(types):
+            from llamacpp_gguf_cuda import routed_iq
+            from shared.kernels import routed_precise
+            warps = routed_precise.warps(types, bank.hidden, bank.intermediate, ids.shape[-1], x.device)
+            return routed_iq.forward_precise(x, ids, probabilities, pointers, bank.intermediate, types, out=out, mid=mid, warps=warps)
         from shared.kernels import expert_gguf_triton
         return expert_gguf_triton.forward(x, ids, probabilities, pointers, bank.intermediate, bank.blocks, out=out, mid=mid)
 
@@ -2503,14 +2613,24 @@ class GgufExperts(ExpertFormat):
         return expert_gguf_groups.supported(device)
 
     def pass_shares(self):
+        # not where decoding passes are exact (exact_pairs): the CPU's kernels of a prompt's share quantize activations to 8 bits, so the prompt would be read
+        # differently with the placement, and the text after it would differ
+        from mmgp import expert_compute
         from shared.kernels import kernel_policy
-        return kernel_policy.allow_approximate()
+        try:
+            from llamacpp_gguf_cuda import routed_iq
+        except ImportError:
+            routed_iq = None
+        return kernel_policy.allow_approximate() and not (expert_compute.EXACT_PAIRS and getattr(routed_iq, "supports_precise_stages", lambda: False)())
 
     def gpu_pass(self, bank, x, host_ids, probabilities, order, zero=False):
         if bank.caps:
             from llamacpp_gguf_cuda import routed_iq
             return routed_iq.GroupedPass(x, host_ids, probabilities, bank.intermediate, bank.blocks, bank.caps, order, zero=zero)
         from shared.kernels import expert_gguf_groups
+        types = tuple(bank.blocks)
+        if not expert_gguf_groups.decodes(types) and self._precise_rows(types):  # unsloth's UD-IQ2_XS: IQ2_XS gate and up rows, which only the precise kernels read
+            return PrecisePass(bank, x, host_ids, probabilities, order)
         return expert_gguf_groups.prompt_pass(x, host_ids, probabilities, bank.intermediate, bank.blocks, order, zero)
 
     @staticmethod
@@ -2523,4 +2643,47 @@ class GgufExperts(ExpertFormat):
         return torch.cat((gate, up)), self._matrix(tensors["down_exps"], bank.blocks[2], bank.hidden, bank.intermediate)
 
 
+_PRECISE_ROWS = {}  # expert formats -> whether the routed library's precise kernels read them (GgufExperts._precise_rows)
+
+
+class PrecisePass:
+    """A pass of many tokens (prompt processing) on the GGUF kernels' precise per-token kernels, for expert formats the grouped kernels do not decode: run() computes
+    the pairs of a range of experts (the others have no address in its table and add nothing), finish() gives the float32 [tokens, hidden] sum. Each slot of the
+    routing is computed apart into a row per pair, and finish() adds a token's slots in their order from zero, as the precise down kernel does: the result has the
+    bits of a pass whose experts are all on the GPU, whatever their placement and the batches they arrive in."""
+    def __init__(self, bank, x, host_ids, probabilities, order):
+        from shared.kernels import routed_precise
+        self.bank, self.types, self.x, self.order = bank, tuple(bank.blocks), x.contiguous(), torch.from_numpy(order.astype(np.int64)).to(x.device)
+        self.ids, self.probabilities = host_ids.to(x.device, torch.int32), probabilities.to(x.device, torch.float32)
+        self.topk = self.ids.shape[-1]
+        self.rows = 65535  # tokens per launch: a launch takes at most 65535 pairs (one slot at a time)
+        self.warps = routed_precise.warps(self.types, bank.hidden, bank.intermediate, 1, x.device)
+        self.parts = torch.zeros(self.topk, x.shape[0], bank.hidden, dtype=torch.float32, device=x.device)  # [slot, token, hidden]: each pair's weighted down row
+
+    def run(self, pointers, start=0, stop=None):
+        from llamacpp_gguf_cuda import routed_iq
+        experts = self.order[start:stop]
+        if not len(experts):
+            return
+        table = torch.zeros_like(pointers)
+        table[experts] = pointers[experts]
+        for slot in range(self.topk):
+            ids, probabilities = self.ids[:, slot:slot + 1].contiguous(), self.probabilities[:, slot:slot + 1].contiguous()
+            for first in range(0, self.x.shape[0], self.rows):
+                rows = slice(first, first + self.rows)
+                self.parts[slot, rows] += routed_iq.forward_precise(self.x[rows], ids[rows], probabilities[rows], table, self.bank.intermediate, self.types, warps=self.warps)
+
+    def finish(self):
+        out = torch.zeros_like(self.parts[0])
+        for slot in range(self.topk):  # the down kernel's order: from zero, slot after slot
+            out = out + self.parts[slot]
+        self.parts = None
+        return out
 EXPERT_FORMATS = (GgufExperts(),) if gguf is not None else ()
+
+
+def expert_tensor(tensor):
+    """A GGUF tensor of routed experts as the plain uint8 rows a bank loads (the same storage), carrying its ggml type: formats whose rows have the same width stay apart."""
+    rows = tensor.as_subclass(torch.Tensor)
+    rows.ggml_type = int(tensor.tensor_type)
+    return rows

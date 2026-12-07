@@ -255,12 +255,14 @@ class DTT2V:
         if self._interrupt:
             return None
         text_len = self.text_len
-        prompt_embeds = self.text_encoder([input_prompt], self.device)[0]
+        prompts = [input_prompt, n_prompt] if self.do_classifier_free_guidance else [input_prompt]
+        encoded = self.text_encoder(prompts, self.device)
+        prompt_embeds = encoded[0]
         prompt_embeds  = prompt_embeds.to(self.dtype).to(self.device)
         prompt_embeds = torch.cat([prompt_embeds, prompt_embeds.new_zeros(text_len -prompt_embeds.size(0), prompt_embeds.size(1)) ]).unsqueeze(0) 
 
         if self.do_classifier_free_guidance:
-            negative_prompt_embeds = self.text_encoder([n_prompt], self.device)[0]
+            negative_prompt_embeds = encoded[1]
             negative_prompt_embeds  = negative_prompt_embeds.to(self.dtype).to(self.device)
             negative_prompt_embeds = torch.cat([negative_prompt_embeds, negative_prompt_embeds.new_zeros(text_len -negative_prompt_embeds.size(0), negative_prompt_embeds.size(1)) ]).unsqueeze(0) 
 

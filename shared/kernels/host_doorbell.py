@@ -2,7 +2,7 @@
 # With an idea of Strata (MIT License, https://github.com/Niko1221/Strata).
 """Host jobs inside a CUDA graph, or eagerly, without stopping the GPU: a small kernel writes the inputs of a job to mapped RAM and then its number to a word that a thread of the library spins on (cpu_linear,
 host_server.inc); the GPU goes on with its own work, and a later kernel waits for the job's answer in mapped RAM and reads the result. Unlike a host function, whose successors wait for it, the CPU's
-work overlaps the GPU's; no copy engine and no driver call are involved. A job is any function of the library or another: this module knows nothing of what it computes. CUDA only: the volatile accesses and
+work overlaps the GPU's; no copy engine and no driver call are involved. Jobs may be asked for on several streams at once (the branches of a graph): each has its own request, answer and state words, the server takes every request it finds, one after the other, and the word it spins on only wakes it; one job is asked for by one stream at a time. A job is any function of the library or another: this module knows nothing of what it computes. CUDA only: the volatile accesses and
 the system memory fence are PTX, and callers keep their host functions elsewhere."""
 import atexit
 import ctypes
@@ -40,32 +40,32 @@ if triton is not None:
         return tl.inline_asm_elementwise("membar.sys; mov.u32 $0, $1;", "=r,r", [value], dtype=tl.int32, is_pure=False, pack=1)
 
 
-    @triton.jit(do_not_specialize=("count", "ticket"), do_not_specialize_on_alignment=("source", "target", "answer", "mailbox"))
-    def _ask(source, target, answer, mailbox, count, ticket):
-        """Clears the job's answer, writes its inputs, then rings. A scalar tl.store is one store, not one per thread: a word written twice would run the job twice."""
+    @triton.jit(do_not_specialize=("count", "ticket"), do_not_specialize_on_alignment=("source", "target", "answer", "request", "mailbox"))
+    def _ask(source, target, answer, request, mailbox, count, ticket):
+        """Clears the job's answer, writes its inputs, sets its request, then rings (in this order in system memory). A scalar tl.store is one store, not one per thread: a word written twice would run the job twice."""
         tl.store(answer, ticket * 0)
         for start in range(0, count, WORDS):
             offsets = start + tl.arange(0, WORDS)
             mask = offsets < count
             tl.store(target + offsets, tl.load(source + offsets, mask=mask), mask=mask)
-        tl.store(mailbox, _fence(ticket))
+        tl.store(request, _fence(ticket)); tl.store(mailbox, _fence(ticket))
         _fence(ticket)
 
 
-    @triton.jit(do_not_specialize=("count", "ticket"), do_not_specialize_on_alignment=("source", "target", "answer", "mailbox"))
-    def _ask_floats(source, target, answer, mailbox, count, ticket):
+    @triton.jit(do_not_specialize=("count", "ticket"), do_not_specialize_on_alignment=("source", "target", "answer", "request", "mailbox"))
+    def _ask_floats(source, target, answer, request, mailbox, count, ticket):
         """As _ask, the inputs of any float type written as float32."""
         tl.store(answer, ticket * 0)
         for start in range(0, count, WORDS):
             offsets = start + tl.arange(0, WORDS)
             mask = offsets < count
             tl.store(target + offsets, tl.load(source + offsets, mask=mask, other=0.0).to(tl.float32), mask=mask)
-        tl.store(mailbox, _fence(ticket))
+        tl.store(request, _fence(ticket)); tl.store(mailbox, _fence(ticket))
         _fence(ticket)
 
 
-    @triton.jit(do_not_specialize=("first_count", "count", "ticket"), do_not_specialize_on_alignment=("first", "second", "third", "target", "answer", "mailbox"))
-    def _ask_parts(first, second, third, target, answer, mailbox, first_count, count, ticket):
+    @triton.jit(do_not_specialize=("first_count", "count", "ticket"), do_not_specialize_on_alignment=("first", "second", "third", "target", "answer", "request", "mailbox"))
+    def _ask_parts(first, second, third, target, answer, request, mailbox, first_count, count, ticket):
         """As _ask, the inputs in three parts, each converted on the way: float32, float32 and int32, without kernels to make them one tensor first."""
         tl.store(answer, ticket * 0)
         floats = target.to(tl.pointer_type(tl.float32))
@@ -78,13 +78,13 @@ if triton is not None:
             mask = offsets < count
             tl.store(floats + first_count + offsets, tl.load(second + offsets, mask=mask, other=0.0).to(tl.float32), mask=mask)
             tl.store(target + first_count + count + offsets, tl.load(third + offsets, mask=mask, other=0).to(tl.int32), mask=mask)
-        tl.store(mailbox, _fence(ticket))
+        tl.store(request, _fence(ticket)); tl.store(mailbox, _fence(ticket))
         _fence(ticket)
 
 
     @triton.jit(do_not_specialize_on_alignment=("answer", "state"))
     def _wait(answer, state):
-        """Spins until the job answers, leaving the answer in VRAM for _read."""
+        """Spins until the job answers, leaving the answer in the job's state word (VRAM) for _read."""
         value = _load_word(answer.to(tl.int64))
         while value == 0:
             value = _load_word(answer.to(tl.int64))
@@ -162,32 +162,54 @@ if triton is not None:
         tl.store(words + index, index * 0 + 1)
 
 
+    @triton.jit(do_not_specialize=("width", "stride", "column"), do_not_specialize_on_alignment=("state", "source", "target", "ids", "pointers"))
+    def _read_pairs(state, source, target, ids, pointers, width, stride, column):
+        """A result laid out per pair: the rows of the pairs whose expert has an id and a zero address in a column of the pointer table (those the job computed)
+        are copied into target. Only they cross the bus."""
+        pair = tl.program_id(0)
+        expert = tl.load(ids + pair)
+        if tl.load(state) == 2:
+            if expert >= 0:
+                if tl.load(pointers + expert.to(tl.int64) * stride + column) == 0:
+                    offsets = tl.program_id(1) * _READ_WORDS + tl.arange(0, _READ_WORDS)
+                    mask = offsets < width
+                    start = pair.to(tl.int64) * width
+                    tl.store(target + start + offsets, tl.load(source + start + offsets, mask=mask, other=0.0), mask=mask)
+
+
 class _Mailbox:
-    """The words of the server, one set per process."""
+    """The words of the server, one set per process: the word that wakes it, then an answer word and a request word per job (mapped RAM), and a state word per job in VRAM."""
     def __init__(self, device):
         self.library = cpu_linear.library()
         self.capacity = self.library.host_server_capacity()
-        self.host, self.gpu = mapped.empty(64 + self.capacity * 4, device, "host jobs")
+        if self.library.host_server_protocol() != PROTOCOL:
+            raise RuntimeError("The CPU linear library serves another host job protocol: rebuild it (python -m shared.kernels.cpu_linear.build)")
+        self.host, self.gpu = mapped.empty(64 + self.capacity * 8, device, "host jobs")
         self.host.zero_()
-        self.library.host_server_open.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.library.host_server_open.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         self.library.host_server_open.restype = None
         self.library.host_server_close.restype = None
         self.library.host_server_set_call.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         self.library.host_server_set_call.restype = None
-        self.library.host_server_open(self.host.data_ptr(), self.host.data_ptr() + 64)
+        self.library.host_server_open(self.host.data_ptr(), self.host.data_ptr() + 64, self.host.data_ptr() + 64 + self.capacity * 4)
+        if os.name == "nt":  # the server polls every millisecond once idle (host_server.inc): at Windows' default 15.6 ms tick, the first job after a pause (a prompt pass) waited 10-11 ms
+            ctypes.windll.winmm.timeBeginPeriod(1)
         self.free = list(range(self.capacity - 1, -1, -1))
-        self.views = {}  # the answer word of each job, as a kernel argument: nothing is computed from these tensors during a graph capture
+        self.views = {}  # the answer, request and state words of each job, as kernel arguments: nothing is computed from these tensors during a graph capture
         words = self.gpu.view(torch.int32)
-        self.mailbox, self.answers = words[0], words[16:]
+        self.mailbox, self.answers, self.requests = words[0], words[16:16 + self.capacity], words[16 + self.capacity:]
         with allocator.normal_allocations():  # read by graphs, not graph scratch
-            self.state = torch.zeros(1, dtype=torch.int32, device=device)
+            self.states = torch.zeros(self.capacity, dtype=torch.int32, device=device)  # a word per job: two jobs waited for on two streams keep their answers apart
 
     def close(self):
         self.library.host_server_close()
-        pinned.retire((self.host, self.gpu, self.mailbox, self.answers))  # unlocked at the next quiet point
-        self.host = self.gpu = self.mailbox = self.answers = self.state = None
+        if os.name == "nt":
+            ctypes.windll.winmm.timeEndPeriod(1)
+        pinned.retire((self.host, self.gpu, self.mailbox, self.answers, self.requests))  # unlocked at the next quiet point
+        self.host = self.gpu = self.mailbox = self.answers = self.requests = self.states = None
 
 
+PROTOCOL = 2  # host_server.inc HOST_PROTOCOL
 _mailbox = None
 _preemption = {}
 _COMPUTE_PREEMPTION = 90  # CU_DEVICE_ATTRIBUTE_COMPUTE_PREEMPTION_SUPPORTED
@@ -224,7 +246,7 @@ def register(device, function, void_function, job):
         _mailbox = _Mailbox(device)
     ticket = _mailbox.free.pop()
     _mailbox.library.host_server_set_call(ticket, function, void_function, ctypes.addressof(job))
-    _mailbox.views[ticket] = _mailbox.answers[ticket]
+    _mailbox.views[ticket] = _mailbox.answers[ticket], _mailbox.requests[ticket], _mailbox.states[ticket]
     return ticket
 
 
@@ -244,19 +266,19 @@ def release(ticket):
 def ask(inputs, target, ticket):
     """Graph-safe, on the current stream: int32 inputs [count] to the job's mapped input buffer (target, a CUDA view), then its number to the server."""
     assert inputs.is_cuda and target.is_cuda and inputs.dtype == target.dtype == torch.int32 and inputs.is_contiguous()
-    _ask[(1,)](inputs, target, _mailbox.views[ticket], _mailbox.mailbox, inputs.numel(), ticket + 1, num_warps=1)
+    _ask[(1,)](inputs, target, *_mailbox.views[ticket][:2], _mailbox.mailbox, inputs.numel(), ticket + 1, num_warps=1)
 
 
 def ask_floats(inputs, target, ticket):
     """As ask() for inputs of any float type (parts_supported) as float32."""
     assert inputs.is_cuda and target.is_cuda and target.dtype == torch.float32 and inputs.is_contiguous()
-    _ask_floats[(1,)](inputs, target, _mailbox.views[ticket], _mailbox.mailbox, inputs.numel(), ticket + 1, num_warps=1)
+    _ask_floats[(1,)](inputs, target, *_mailbox.views[ticket][:2], _mailbox.mailbox, inputs.numel(), ticket + 1, num_warps=1)
 
 
 def ask_parts(first, second, third, target, ticket):
     """As ask() for inputs in three contiguous parts: first (any float type) as float32, second as float32, third as int32, one after the other in target. second and third have the same size."""
     assert first.is_cuda and second.is_cuda and third.is_cuda and target.is_cuda and target.dtype == torch.int32 and second.numel() == third.numel() and first.is_contiguous() and second.is_contiguous() and third.is_contiguous()
-    _ask_parts[(1,)](first, second, third, target, _mailbox.views[ticket], _mailbox.mailbox, first.numel(), third.numel(), ticket + 1, num_warps=1)
+    _ask_parts[(1,)](first, second, third, target, *_mailbox.views[ticket][:2], _mailbox.mailbox, first.numel(), third.numel(), ticket + 1, num_warps=1)
 
 
 def parts_supported(tensor):
@@ -268,9 +290,22 @@ def wait(ticket, result, output, add):
     """Graph-safe, on the current stream: waits for the job, then adds or copies its float32 result (a CUDA view of mapped RAM) into output if it wrote one."""
     assert result.is_cuda and output.is_cuda and result.dtype == output.dtype == torch.float32 and result.is_contiguous() and output.is_contiguous()
     count = output.numel()
-    _wait[(1,)](_mailbox.views[ticket], _mailbox.state, num_warps=1)
-    _read[((count + READ_WORDS - 1) // READ_WORDS,)](_mailbox.state, result, output, count, ADD=bool(add), num_warps=4)
+    answer, _, state = _mailbox.views[ticket]
+    _wait[(1,)](answer, state, num_warps=1)
+    _read[((count + READ_WORDS - 1) // READ_WORDS,)](state, result, output, count, ADD=bool(add), num_warps=4)
     torch.autograd.graph.increment_version(output)
+
+
+def wait_pairs(ticket, result, pairs, ids, pointers, column):
+    """Graph-safe, on the current stream: waits for the job, then copies into pairs (float32 [pairs, width]) the rows of its result (a CUDA view of mapped RAM, the
+    same layout) for the pairs it computed: those of ids (int32, one per pair, -1: none) whose expert has a zero address in column `column` of pointers (int64
+    [experts, columns])."""
+    assert result.is_cuda and pairs.is_cuda and result.dtype == pairs.dtype == torch.float32 and pairs.is_contiguous() and ids.is_contiguous() and ids.dtype == torch.int32 and pointers.dtype == torch.int64
+    width = pairs.shape[1]
+    answer, _, state = _mailbox.views[ticket]
+    _wait[(1,)](answer, state, num_warps=1)
+    _read_pairs[(pairs.shape[0], (width + READ_WORDS - 1) // READ_WORDS)](state, result, pairs, ids, pointers, width, pointers.shape[1], column, num_warps=4)
+    torch.autograd.graph.increment_version(pairs)
 
 
 ROWS_TIMEOUT = 2_000_000_000  # ns a row of read_rows(early=True) is waited for: a copy that never lands (its helper gone) leaves the row out instead of stopping the GPU

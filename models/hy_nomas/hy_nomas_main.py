@@ -9,6 +9,7 @@ A world is returned with its .wgpworld file (world_file.py) and stays open as a 
 world with the prompt's segments, or serves its interactive exploration (exploration.py): one move (held keys and / or a text event) at
 a time, from the world's end, until the viewer leaves. A world that is not the open session is rebuilt from its file by replaying the
 history writes of its segments."""
+from functools import partial
 import copy
 import io
 import queue
@@ -137,10 +138,11 @@ class model_factory:
         return tokens["input_ids"][0, crop:][tokens["attention_mask"][0, crop:].bool()].tolist()
 
     def _encode(self, texts):
-        tokens = self.text_encoder.text2tokens(texts[0], data_type="video", max_length=TEXT_LENGTH)
-        output = self.text_encoder.encode(tokens, data_type="video", device=self.device)
-        valid = int(output.attention_mask[0].sum())
-        return [output.hidden_state[0, :valid].to(torch.bfloat16)]
+        def encode(text):
+            tokens = self.text_encoder.text2tokens(text, data_type="video", max_length=TEXT_LENGTH)
+            return self.text_encoder.encode(tokens, data_type="video", device=self.device)
+        outputs = self.text_encoder.encode_all([partial(encode, text) for text in texts])
+        return [output.hidden_state[0, :int(output.attention_mask[0].sum())].to(torch.bfloat16) for output in outputs]
 
     def _segment_layout(self, text, frames):
         """(text offsets of the actions, video windows of the actions) of a segment prompt, both None without per-action masking."""
@@ -271,7 +273,7 @@ class model_factory:
         if camera is not None:
             camera = camera.to(device)
 
-        text_states = self.text_cache.encode(self._encode, texts, device=device)
+        text_states = self.text_cache.encode(self._encode, texts, device=device, parallel=True)
         layouts = [self._segment_layout(text, boundaries[index + 1] - boundaries[index]) for index, text in enumerate(texts)]
         check_abort()
 

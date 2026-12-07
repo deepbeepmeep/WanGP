@@ -210,6 +210,9 @@ class Attention(nn.Module):
         return self.out_proj(output)
 
     def forward(self, x_list, rope=None, transformer_options=None, residual=None, gate=None, segments=None, input_again=None):
+        solar = self.__dict__.get("solar")  # SolarWM's passes (solarwm.SolarHistory): its camera, window and history
+        if solar is not None:
+            return solar(self, x_list, residual, gate, segments)
         x = _take(x_list)
         seq_len = x.rows() if isinstance(x, offload.RowSource) else x.shape[0]  # a RowSource (1, rows, dim): attention_kit.EXTREME_LOW_VRAM
         packed_rope = None
@@ -868,11 +871,11 @@ class MiniMaxH3Model(nn.Module):
 
     def _prepare_graph_input(self, video_x, audio_x, context, payload, layout, dtype):
         with cuda_graphs.scope():
-            if not cuda_graphs.is_enabled(self):
-                return None
             stage = self.__dict__.get("_input_preparation")
             if stage is None:
                 stage = self.__dict__["_input_preparation"] = InputPreparation(self)
+            if not cuda_graphs.is_enabled(self, stage):
+                return None
             text_embeds = context[0]
             if text_embeds.shape[-1] != self.hidden_size:
                 text_embeds = self.preprocess_text_embeds(context)[0]
@@ -886,6 +889,9 @@ class MiniMaxH3Model(nn.Module):
             return cuda_graphs.run(stage, video_x, audio_x, text_embeds, *indices[1:], *optional, layout.sequence_length, dtype, owner=self)
 
     def forward(self, video_x, audio_x, sigma_video, sigma_audio, context, payload, spectrum=None, first_block_cache=None):
+        output_lora_steps = payload.get("output_lora_steps")
+        if output_lora_steps is not None:
+            offload.set_step_no_for_lora(self, output_lora_steps[0])
         device, dtype = video_x.device, self.dtype or next(self.blocks.parameters()).dtype
         video_dtype, audio_dtype = video_x.dtype, audio_x.dtype
         batch, _, latent_t, latent_h, latent_w = video_x.shape
@@ -1133,6 +1139,8 @@ class MiniMaxH3Model(nn.Module):
         h_list = [hidden]
         hidden = None
         final_input, length = temb if final_temb is None else final_temb, layout.sequence_length
+        if output_lora_steps is not None:
+            offload.set_step_no_for_lora(self, output_lora_steps[1])
         if batch == 1:
             video, audio = self.final_layer(h_list, final_input, (video_start, length, video_head_row), (audio_start, video_start, audio_row))
             audios = [audio]

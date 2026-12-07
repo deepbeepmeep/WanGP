@@ -1,4 +1,6 @@
-from shared.utils.phase_progress import text_encoding_progress, generation_progress, set_phase_status
+from functools import partial
+from shared.utils.layerwise_encoding import encode_together
+from shared.utils.phase_progress import generation_progress, set_phase_status
 import math
 import os
 import sys
@@ -175,10 +177,9 @@ class MagiHumanTextEncoder:
     def encode(self, prompts):
         if isinstance(prompts, str):
             prompts = [prompts]
-        inputs = self.tokenizer(prompts, return_tensors="pt", padding=True).to(self.device)
-        with text_encoding_progress(self.model.encoder.layers, prompt_count=len(prompts)):
-            outputs = self.model(**inputs)
-        return outputs.last_hidden_state.to(self.dtype)
+        inputs = [self.tokenizer([prompt], return_tensors="pt", padding=True).to(self.device) for prompt in prompts]
+        outputs = encode_together([partial(self.model, **values) for values in inputs], self.model.encoder.layers)
+        return [output.last_hidden_state[0].to(self.dtype) for output in outputs]
 
 
 class MagiHumanModel:
@@ -340,8 +341,7 @@ class MagiHumanModel:
 
     def _encode_prompt(self, prompt, batch_size: int):
         prompts = self._normalize_prompt_batch(prompt, batch_size)
-        encode_fn = lambda prompt_batch: list(self.text_encoder.encode(prompt_batch))
-        encoded_prompts = self.text_encoder_cache.encode(encode_fn, prompts, device=self.device, parallel=True)
+        encoded_prompts = self.text_encoder_cache.encode(self.text_encoder.encode, prompts, device=self.device, parallel=True)
         embeddings = []
         prompt_lens = []
         for encoded_prompt in encoded_prompts:
@@ -660,15 +660,17 @@ class MagiHumanModel:
         generator.manual_seed(seed)
 
         prompt = alt_prompt or input_prompt
+        if self.base_model_type == "magi_human_distill":
+            guide_scale = 1.0
+            audio_cfg_scale = 1.0
+        need_cfg = float(guide_scale) != 1.0 or float(audio_cfg_scale) != 1.0 or (self.transformer2 is not None and self.sr_cfg_number == 2)
+        if need_cfg and (n_prompt or self._default_negative_prompt_embeds is None):  # both in one pass, the calls below read the cache
+            self.text_encoder_cache.encode(self.text_encoder.encode, [prompt, n_prompt or DEFAULT_NEGATIVE_PROMPT], parallel=True)
         prompt_embeds, prompt_len = self._encode_prompt(prompt, batch_size)
         if isinstance(prompt_len, int):
             prompt_lens = [prompt_len] * batch_size
         else:
             prompt_lens = [int(prompt_len)] * batch_size
-        if self.base_model_type == "magi_human_distill":
-            guide_scale = 1.0
-            audio_cfg_scale = 1.0
-        need_cfg = float(guide_scale) != 1.0 or float(audio_cfg_scale) != 1.0 or (self.transformer2 is not None and self.sr_cfg_number == 2)
         if need_cfg:
             uncond_prompt_embeds, uncond_prompt_lens = self._get_uncond_prompt(n_prompt)
         else:

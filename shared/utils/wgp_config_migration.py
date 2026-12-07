@@ -7,30 +7,32 @@ from postprocessing.mmaudio import MMAUDIO_DEFAULT_MODE
 from postprocessing.mmaudio.audio_processor import MMAudioProcessor
 from postprocessing.seedvc_processor.audio_processor import SeedVCProcessor
 from shared.deepy.config import DEEPY_CONTEXT_TOKENS_KEY, DEEPY_CONTEXT_TOKENS_MIN, DEEPY_ENABLED_KEY, DEEPY_TEMPLATE_CONFIG_MIGRATIONS
-from shared.remote_llm.config import INKLING2_MINI_VISIBLE, QWEN38_FLASH_NEXT_VISIBLE
+from shared.remote_llm.config import (ENHANCER_FLORENCE_LLAMA32, ENHANCER_FLORENCE_LLAMAJOY, ENHANCER_INKLING2_MINI, ENHANCER_QWEN35_4B, ENHANCER_QWEN35_9B, ENHANCER_QWEN38_27B, ENHANCER_QWEN38_FLASH_NEXT,
+                                      ENHANCER_QWEN4_35B_A3B, INKLING2_MINI_VISIBLE, QWEN38_FLASH_NEXT_VISIBLE, QWEN4_35B_A3B_VISIBLE)
 from shared.utils.generation_overrides import ATTENTION_MODE_ALIASES
 
 
 LEGACY_EXTENSIONS_DEFAULTS_MIGRATED_KEY = "_extensions_defaults_migrated"
 EXTENSIONS_DEFAULTS_VERSION_KEY = "extensions_defaults_version"
-EXTENSIONS_DEFAULTS_TARGET_VERSION = Decimal("1.35")
+EXTENSIONS_DEFAULTS_TARGET_VERSION = Decimal("1.37")
 EXTENSIONS_DEFAULTS_TARGET_VERSION_TEXT = str(EXTENSIONS_DEFAULTS_TARGET_VERSION)
 INSTALLED_REMOTE_PLUGINS_KEY = "installed_remote_plugins"
 
 SEEDVC_MODE_CHOICES = [("v1.0 Singing", 2), ("v1.0 Speech", 1), ("v2 Speech", 3)]
 PROMPT_ENHANCER_CHOICES = [
-    ("Florence 2 (image captioning) + LLama 3.2 3B (text generation)", 1),
-    ("Florence 2 (image captioning) + Llama Joy 8B (uncensored, richer)", 2),
-    ("Qwen3.5VL Abliterated 4B (recommended, captioning + uncensored text enhancement, vllm accelerated if available)", 3),
-    ("Qwen3.5VL Abliterated 9B (captioning + uncensored high end text enhancement, vllm accelerated if available)", 4),
-    ("Qwen3.8VL Uncensored 27B by Jonathan Coletti (highest quality, choose GGUF Q2, Q3 or Q4 below)", 5),
-    *([("Qwen3.8VL Flash-Next 125B (80 GB download, 64 GB of RAM)", 7)] if QWEN38_FLASH_NEXT_VISIBLE else []),
-    *([("Inkling 2 Mini VL Uncensored (fast captioning + uncensored text enhancement, 20 GB download, for 24 GB of VRAM)", 8)] if INKLING2_MINI_VISIBLE else []),
+    ("Florence 2 (image captioning) + LLama 3.2 3B (text generation)", ENHANCER_FLORENCE_LLAMA32),
+    ("Florence 2 (image captioning) + Llama Joy 8B (uncensored, richer)", ENHANCER_FLORENCE_LLAMAJOY),
+    ("Qwen3.5VL Abliterated 4B (recommended, captioning + uncensored text enhancement, vllm accelerated if available)", ENHANCER_QWEN35_4B),
+    ("Qwen3.5VL Abliterated 9B (captioning + uncensored high end text enhancement, vllm accelerated if available)", ENHANCER_QWEN35_9B),
+    ("Qwen3.8VL Uncensored 27B by Jonathan Coletti (highest quality, choose GGUF Q2, Q3 or Q4 below)", ENHANCER_QWEN38_27B),
+    *([("Qwen3.8VL Flash-Next 125B (80 GB download, 64 GB of RAM)", ENHANCER_QWEN38_FLASH_NEXT)] if QWEN38_FLASH_NEXT_VISIBLE else []),
+    *([("Inkling 2 Mini VL Uncensored (fast captioning + uncensored text enhancement, 20 GB download, for 24 GB of VRAM)", ENHANCER_INKLING2_MINI)] if INKLING2_MINI_VISIBLE else []),
+    *([("Qwen4 35B-A3B VL (fast captioning + text enhancement, 25 to 33 GB download, for 8 GB of VRAM or more)", ENHANCER_QWEN4_35B_A3B)] if QWEN4_35B_A3B_VISIBLE else []),
 ]
 
 SEEDVC_DEFAULT_MODE = 2
 PROMPT_ENHANCER_LOW_VRAM_DEFAULT_MODE = PROMPT_ENHANCER_CHOICES[0][1]
-PROMPT_ENHANCER_HIGH_VRAM_DEFAULT_MODE = 3
+PROMPT_ENHANCER_HIGH_VRAM_DEFAULT_MODE = ENHANCER_QWEN35_4B
 PROMPT_ENHANCER_QWEN_MIN_VRAM_GB = 10
 DEEPY_DEFAULT_ENABLED = 1
 MEDIAFLOW_PLUGIN_ID = "media_flow"
@@ -332,6 +334,10 @@ def migrate_extension_defaults(server_config, server_config_filename="", *, work
 
     if version < Decimal("1.35") and server_config.get("attention_mode") in ATTENTION_MODE_ALIASES:  # attention modes that were removed
         server_config["attention_mode"] = ATTENTION_MODE_ALIASES[server_config["attention_mode"]]
+        changed = True
+
+    if version < Decimal("1.37") and server_config.get("direct_checkpoint_reads") != "auto_cache":  # Direct Checkpoint Reads: Auto - Cache First for every installation
+        server_config["direct_checkpoint_reads"] = "auto_cache"
         changed = True
 
     if workspace_root is not None and version < Decimal('1.28'):

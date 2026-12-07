@@ -1,10 +1,13 @@
 // Copyright (c) 2026 DeepBeepMeep - WanGP Community License 2.0 (see LICENSE.txt)
 // Host jobs that GPU kernels ask for by writing a word to mapped RAM, an idea of Strata (MIT License, https://github.com/Niko1221/Strata), included by linear.cpp: a thread of this
 // library spins on the word, runs the job and answers in another word that a GPU kernel reads (shared/kernels/host_doorbell.py). The GPU goes on with its own work meanwhile; no copy engine,
-// no driver call, and the CUDA graphs around it stay one stream of compute kernels. A kernel waits for the answer of its job before asking for the next one.
+// no driver call, and the CUDA graphs around it stay one stream of compute kernels.
+// Several kernels may ask at once (the streams of a graph's branches): each job has a request word, set by its kernel once its inputs are written and before it rings. The word
+// the thread spins on only wakes it: a ring written over another, or erased while the thread takes one, loses nothing, as the thread then runs every job whose request is set.
 // Long idle, the thread polls every millisecond: a GPU kernel waiting for it always gets its answer, a little later.
 static const std::chrono::milliseconds HOST_SPIN(200);
 static const int HOST_CALLS = 16384;
+static const int HOST_PROTOCOL = 2;  // 2: a request word per call (host_doorbell.py PROTOCOL)
 
 struct HostCall {
     int (*function)(void *);  // nonzero: a result to read; null: the job is a void function reporting nothing, whose result is always read
@@ -13,15 +16,27 @@ struct HostCall {
 };
 
 struct HostServer {
-    volatile uint32_t * mailbox = nullptr;   // the number of the call + 1, written by the GPU
+    volatile uint32_t * mailbox = nullptr;   // nonzero: a call was asked for since the thread last looked (the number of one + 1), written by the GPU
     volatile uint32_t * answers = nullptr;   // per call: 0 until it is done, 1 nothing to read, 2 a result to read
+    volatile uint32_t * requests = nullptr;  // per call: set by the GPU once the inputs are written, before the ring; cleared by the thread as it takes the call
     HostCall calls[HOST_CALLS];
+    std::atomic<int> highest{0};             // calls [0, highest) may be asked for
     std::atomic<bool> stop{false};
     std::thread thread;
     std::atomic<uint64_t> served{0};
 };
 
 static HostServer * host_server = nullptr;
+
+static inline void host_server_run(HostServer * s, uint32_t index) {
+    s->requests[index] = 0;
+    const HostCall & call = s->calls[index];
+    int read = 1;
+    if (call.function != nullptr) read = call.function(call.job);
+    else call.void_function(call.job);
+    s->answers[index] = read ? 2u : 1u;
+    s->served.fetch_add(1, std::memory_order_relaxed);
+}
 
 static void host_server_main(HostServer * s) {
     auto last = std::chrono::steady_clock::now();
@@ -37,22 +52,25 @@ static void host_server_main(HostServer * s) {
             continue;
         }
         *s->mailbox = 0;
-        const HostCall & call = s->calls[ticket - 1];
-        int read = 1;
-        if (call.function != nullptr) read = call.function(call.job);
-        else call.void_function(call.job);
-        s->answers[ticket - 1] = read ? 2u : 1u;
-        s->served.fetch_add(1, std::memory_order_relaxed);
+        // every call that rang before this line has its request set (set, then ring): the one that rang last first, then any other, whose ring was written over or erased above.
+        // A call that rings from here on sets the word again.
+        if (s->requests[ticket - 1]) host_server_run(s, ticket - 1);
+        const int highest = s->highest.load(std::memory_order_acquire);
+        for (int index = 0; index < highest; ++index)
+            if (s->requests[index]) host_server_run(s, (uint32_t)index);
         last = std::chrono::steady_clock::now();
         spins = 0;
     }
 }
 
-// mailbox: a word of mapped RAM, answers: HOST_CALLS words of mapped RAM, kept until host_server_close.
-CPU_LINEAR_API void host_server_open(void * mailbox, void * answers) {
+CPU_LINEAR_API int host_server_protocol() { return HOST_PROTOCOL; }
+
+// mailbox: a word of mapped RAM, answers and requests: HOST_CALLS words of mapped RAM each, zeroed, kept until host_server_close.
+CPU_LINEAR_API void host_server_open(void * mailbox, void * answers, void * requests) {
     host_server = new HostServer();
     host_server->mailbox = (volatile uint32_t *)mailbox;
     host_server->answers = (volatile uint32_t *)answers;
+    host_server->requests = (volatile uint32_t *)requests;
     *host_server->mailbox = 0;
     host_server->thread = std::thread(host_server_main, host_server);
 }
@@ -71,6 +89,7 @@ CPU_LINEAR_API uint64_t host_server_served() { return host_server == nullptr ? 0
 // Call number index runs function(job) (returning whether there is a result to read), or void_function(job) (a result is always read).
 CPU_LINEAR_API void host_server_set_call(int index, void * function, void * void_function, void * job) {
     host_server->calls[index] = {(int (*)(void *))function, (void (*)(void *))void_function, job};
+    if (index >= host_server->highest.load(std::memory_order_relaxed)) host_server->highest.store(index + 1, std::memory_order_release);
 }
 
 CPU_LINEAR_API int host_server_capacity() { return HOST_CALLS; }

@@ -6,8 +6,15 @@ import torch
 from mmgp import cuda_graphs
 
 from .draft_sources import CompactDrafts
+from shared.kernels import lm_parts
 
 _COMPACT = "compact_accept" in os.environ.get("WGP_FN_ENABLE", "").split(",")  # the acceptance on the target's top-k support (compact_acceptance), until validated
+try:
+    from . import greedy_acceptance
+except ImportError:  # no Triton: the PyTorch acceptance
+    greedy_acceptance = None
+_ALL_MODELS = "accept_all" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the acceptance kernels (greedy: Triton; sampled: the LM decoding parts') for every model, not only those on the parts' layers
+_GREEDY = greedy_acceptance is not None and "accept" in lm_parts.PARTS  # (of a model on the LM decoding parts) greedy blocks accepted by greedy_acceptance's two kernels, with the LM decoding parts until validated
 
 
 def bounded_support(seq):
@@ -81,8 +88,19 @@ def sample_verified_block(runner, seq, logits, draft_tokens, draft_distributions
     if _COMPACT:  # Triton kernels
         from . import compact_acceptance
     support = _COMPACT and seq.top_k != 1 and compact_acceptance.supported(seq, logits)
+    greedy = _GREEDY and (getattr(self.model, "_lm_engine_parts", False) or _ALL_MODELS) and seq.top_k == 1 and penalty == 1 and greedy_acceptance.supported(logits, draft_tokens)  # the rules and the acceptance in two kernels
+    from . import device_acceptance
+    # greedy with a repetition penalty (a compaction, a vision answer), float32 rows: the penalty by the rules kernel (the PyTorch arithmetic bit for bit), then the greedy kernels
+    penalized = (_GREEDY and _ALL_MODELS and seq.top_k == 1 and penalty != 1 and logits.dtype == torch.float32 and n <= device_acceptance.MAX_DRAFTS
+                 and greedy_acceptance.supported(logits, draft_tokens))
+    device = isinstance(draft_distributions, device_acceptance.DeviceDrafts)  # drafts drawn by the drafter's own pass: the acceptance of the LM decoding parts
+    if device and logits.dtype != torch.float32:
+        raise RuntimeError("Drafts drawn on the LM decoding parts need float32 verification logits")
+    # any other model's sampled block on the same acceptance, its drafter's dense distributions packed on the device (a block of fixed drafts: the PyTorch acceptance)
+    dense = _ALL_MODELS and not device and seq.top_k != 1 and draft_distributions is not None and n <= device_acceptance.MAX_DRAFTS and device_acceptance.kernels_supported(seq, logits)
     key = (n, vocab, logits.dtype, seq.top_k, seq.top_p, seq.min_p, seq.temperature, penalty, exempt,
-           tuple(rules["suppressed"]), tuple(rules["thinking_stops"]), tuple(sorted(stop_ids)), compact, support)
+           tuple(rules["suppressed"]), tuple(rules["thinking_stops"]), tuple(sorted(stop_ids)), compact, support, greedy, draft_tokens.dtype,
+           draft_distributions.distributions.data_ptr() if device else None, dense, penalized)
     graphs = getattr(self, "_speculative_acceptance_graphs", None)
     if graphs is None:
         graphs = self._speculative_acceptance_graphs = {}
@@ -102,14 +120,28 @@ def sample_verified_block(runner, seq, logits, draft_tokens, draft_distributions
         from mmgp import allocator
         with allocator.pool_allocations(self._state_pool):  # its fixed inputs with the sequence state: out of VRAM while the runtime is suspended
             state = dict(logits=logits.clone(), drafts=draft_tokens.clone(),
-                         q=draft_distributions.chain.q[:n] if compact else torch.zeros((n, vocab), dtype=torch.float32, device=logits.device),
+                         q=draft_distributions.chain.q[:n] if compact else None if device else torch.zeros((n, vocab), dtype=torch.float32, device=logits.device),
                          length=torch.full((), n, dtype=torch.int64, device=logits.device),
                          history=mask(()), bias=torch.zeros_like(logits[0]),
                          suppressed=mask(rules["suppressed"]), thinking_stops=mask(rules["thinking_stops"]),
                          thinking=torch.tensor(rules["thinking"], dtype=torch.int64, device=logits.device),
                          stops=mask(stop_ids), uniforms=torch.ones(n, device=logits.device),
                          noise=torch.ones(vocab, device=logits.device), exempt=None if exempt is None else mask(exempt))
+            if penalized:
+                state.update(zero_bias=torch.zeros(vocab, dtype=torch.float32, device=logits.device), no_tokens=mask(()), no_thinking=torch.tensor((-1, 0, 0), dtype=torch.int64, device=logits.device),
+                             drafts32=torch.zeros(n, dtype=torch.int32, device=logits.device))
+            if device or dense:
+                state.update(device_acceptance.buffers(state["logits"], draft_tokens, dense))
+                device_acceptance.prepare(self, seq, state, draft_distributions if device else None)
         def compute():
+            if device:
+                return device_acceptance.accept(state, draft_distributions, penalty, state["exempt"])
+            if dense:
+                return device_acceptance.accept_dense(state, penalty, state["exempt"])
+            if penalized:
+                device_acceptance.penalize(state, penalty, state["exempt"])
+            if greedy or penalized:
+                return greedy_acceptance.accept(state["logits"], state["drafts"], state["bias"], state["suppressed"], state["thinking_stops"], state["thinking"], state["length"], state["stops"])
             if support:
                 ids, probabilities, unsafe = compact_acceptance.target_probabilities(state["logits"], state["drafts"], state["history"], state["bias"], state["suppressed"], state["thinking_stops"],
                                                                                      state["thinking"], penalty, state["exempt"], min(seq.top_k, vocab), seq.top_p, seq.min_p, seq.temperature)
@@ -130,7 +162,11 @@ def sample_verified_block(runner, seq, logits, draft_tokens, draft_distributions
     state["logits"].copy_(logits)
     state["drafts"].copy_(draft_tokens)
     state["length"].fill_(n) if valid_length is None else state["length"].copy_(valid_length)
-    if compact:
+    if dense:
+        device_acceptance.prepare(self, seq, state, None)
+    if device:
+        device_acceptance.prepare(self, seq, state, draft_distributions)
+    elif compact:
         draft_distributions.load()
     elif draft_distributions is not None:
         if all(q.numel() == vocab for q in draft_distributions):
@@ -151,13 +187,15 @@ def sample_verified_block(runner, seq, logits, draft_tokens, draft_distributions
     state["bias"].zero_() if bias is None else state["bias"].copy_(bias.reshape(-1))
     for i, value in enumerate(rules["thinking"]):
         state["thinking"][i].fill_(value)
-    if seq.top_k != 1:
+    if seq.top_k != 1 and not device and not dense:  # (the parts' draws are counter-based: keyed by the sequence's seed and the position)
         state["uniforms"].uniform_(generator=self._sampling_generator)
         state["noise"].exponential_(1, generator=self._sampling_generator).clamp_min_(1e-10)
     state["graph"].replay()
     # The sole D2H boundary: scheduling/streaming and GDN commit need the
     # completed block, never an intermediate draft or acceptance decision.
-    count, accepted, visited, fallback, valid_length, *tokens = state["packed"].tolist()
+    ahead = getattr(self, "_launch_ahead", None)  # a block drafter's passes that only need the device's count: launched while the host reads the result
+    values = None if ahead is None else ahead(seq, state["packed"])
+    count, accepted, visited, fallback, valid_length, *tokens = state["packed"].tolist() if values is None else values
     if fallback:
         counter = f"_{method}_acceptance_fallbacks"
         setattr(self, counter, getattr(self, counter, 0) + 1)

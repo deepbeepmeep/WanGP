@@ -4,12 +4,14 @@ from __future__ import annotations
 import sys
 from typing import Any
 
+from shared.remote_llm.config import ENHANCER_INKLING2_MINI, ENHANCER_QWEN35_4B, ENHANCER_QWEN35_9B, ENHANCER_QWEN38_27B, ENHANCER_QWEN38_9B, ENHANCER_QWEN38_FLASH_NEXT, ENHANCER_QWEN4_35B_A3B
+
 
 PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY = "prompt_enhancer_speculative_decoding"
 PROMPT_ENHANCER_SPECULATIVE_DECODING_AUTO = 2
 PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT = PROMPT_ENHANCER_SPECULATIVE_DECODING_AUTO
-PROMPT_ENHANCER_SPECULATIVE_DECODING_IDS = frozenset((4, 5, 6, 7, 8))
-PROMPT_ENHANCER_SPECULATIVE_DECODING_VRAM_GB = {4: 12, 5: 24, 6: 8, 7: 12, 8: 12}  # Auto when the model's fit in VRAM is unknown (resolve_..., fit)
+PROMPT_ENHANCER_SPECULATIVE_DECODING_IDS = frozenset((ENHANCER_QWEN35_9B, ENHANCER_QWEN38_27B, ENHANCER_QWEN38_9B, ENHANCER_QWEN38_FLASH_NEXT, ENHANCER_INKLING2_MINI, ENHANCER_QWEN4_35B_A3B))
+PROMPT_ENHANCER_SPECULATIVE_DECODING_VRAM_GB = {ENHANCER_QWEN35_9B: 12, ENHANCER_QWEN38_27B: 24, ENHANCER_QWEN38_9B: 8, ENHANCER_QWEN38_FLASH_NEXT: 12, ENHANCER_INKLING2_MINI: 12, ENHANCER_QWEN4_35B_A3B: 16}  # Auto when the model's fit in VRAM is unknown (resolve_..., fit)
 MTP_AUTO_SLACK = 512 << 20  # Auto: MTP still pays when it leaves this much of the model out of VRAM (with the model in VRAM it decodes about twice as fast)
 MTP_AUTO_FOUR_DRAFTS_VRAM_GB = 24  # Auto on Qwen3.8 27B: 4 draft tokens from this size, from MTP_AUTO_FOUR_DRAFTS_BONSAI_VRAM_GB with Bonsai, 2 otherwise
 MTP_AUTO_FOUR_DRAFTS_BONSAI_VRAM_GB = 12
@@ -25,6 +27,13 @@ BLOCK_DRAFT_METHODS = ("dspark", "dflash2", "dspine")
 SPECULATIVE_METHOD_LABELS = {"auto": "Auto", "disabled": "Disabled", "mtp": "MTP", "dspark": "DSpark", "dflash2": "DFlash2", "dspine": "DSpine"}
 SPECULATIVE_MAX_TOKENS = {"mtp": 8, "dspark": 7, "dflash2": 7, "dspine": 7}
 SPECULATIVE_DEFAULT_TOKENS = {"dspark": 7, "dflash2": 5, "dspine": 7}  # the block drafters' automatic draft count (MTP's follows the model and the GPU: mtp_auto_drafts)
+QWEN4_DFLASH2_AUTO_DRAFTS = 3  # DFlash2's automatic count on Qwen4-35B-A3B (block_draft_auto_drafts)
+QWEN4_DFLASH2_LONG_DRAFTS = 7  # with that count: this many while the recent drafts are accepted (block_draft_auto_long_drafts)
+# Auto on Qwen4-35B-A3B: DFlash2 above this VRAM, nothing at or below it. Simulated RTX 50xx cards, UD-IQ4_XS experts, decoding, tok/s on code / chat / reasoning
+# prompts (greedy; sampled runs rank the same): 24 GB DFlash2 786 / 495 / 929 (the speeds of 32 GB), MTP 588 / 500 / 601, none 331 / 331 / 330; 16 GB 385 / 299 / 443,
+# 314 / 303 / 336, 237 / 238 / 252; 12 GB 191 / 191 / 256, 169 / 143 / 191, 159 / 172 / 179; 8 GB 116 / 91 / 127, 98 / 94 / 108, 107 / 119 / 123.
+# Again with the CPU's 8-bit experts (Faster CPU Experts, uncensored): 8 GB DFlash2 112 / 97 / 133 with 830 experts in VRAM, none 106 / 119 / 127 with 1,857.
+QWEN4_AUTO_NO_DRAFTS_VRAM_GB = 8
 SPECULATIVE_AUTO_TOKENS = 0  # the automatic draft count in the settings form; saved as tokens None
 PROMPT_ENHANCER_SPECULATIVE_DECODING_CHOICES = [
     ("Auto (MTP)", PROMPT_ENHANCER_SPECULATIVE_DECODING_AUTO),
@@ -82,19 +91,21 @@ def split_speculative_decoding(value):
 
 def mtp_auto_drafts(enhancer_enabled, qwen_backend, total_vram_gb) -> int:
     """MTP's automatic draft count: 4 on Qwen3.8 Flash-Next and, from MTP_AUTO_FOUR_DRAFTS_VRAM_GB (MTP_AUTO_FOUR_DRAFTS_BONSAI_VRAM_GB with Bonsai), on Qwen3.8 27B; 2 otherwise.
+    Qwen4: each verification row adds about a quarter of a pass (its routed experts and hyper-connections are read again per row) while its third draft is accepted
+    about half the time: 2 drafts are the fastest count measured, and keep verification passes in the GGUF kernels' rows that sum as one row does (exact greedy decoding).
     Inkling 2's drafter gives its 7 drafts in one pass whatever the count: 3 are verified, 7 while they are accepted (mtp_auto_long_drafts)."""
     enhancer_no, vram_gb = int(enhancer_enabled or 0), max(0, int(float(total_vram_gb) + 0.5))
-    if enhancer_no == 8:
+    if enhancer_no == ENHANCER_INKLING2_MINI:
         return INKLING2_AUTO_DRAFTS
-    return 4 if enhancer_no == 7 or enhancer_no == 5 and vram_gb >= (MTP_AUTO_FOUR_DRAFTS_BONSAI_VRAM_GB if qwen_backend in BONSAI_QUANTIZATIONS else MTP_AUTO_FOUR_DRAFTS_VRAM_GB) else 2
+    return 4 if enhancer_no == ENHANCER_QWEN38_FLASH_NEXT or enhancer_no == ENHANCER_QWEN38_27B and vram_gb >= (MTP_AUTO_FOUR_DRAFTS_BONSAI_VRAM_GB if qwen_backend in BONSAI_QUANTIZATIONS else MTP_AUTO_FOUR_DRAFTS_VRAM_GB) else 2
 
 
 def mtp_auto_long_drafts(enhancer_enabled, qwen_backend, drafts) -> int:
     """The draft tokens of the long chain of an automatic draft count, 0 without one: where it was measured on Deepy's own passes
     (Qwen3.8 27B, RTX 5090: Q4_K_M 7% faster, tool calls 12% and summaries 17%; Q3 2.5%; Bonsai PTQ1 1.6%; prose unchanged)."""
-    if int(enhancer_enabled or 0) == 8:  # RTX 5090: a chat answer's prose 68-75 -> 85-91 tokens/s with 3 drafts verified unless the recent ones were accepted, code unchanged
+    if int(enhancer_enabled or 0) == ENHANCER_INKLING2_MINI:  # RTX 5090: a chat answer's prose 68-75 -> 85-91 tokens/s with 3 drafts verified unless the recent ones were accepted, code unchanged
         return INKLING2_DRAFTS if int(drafts or 0) == INKLING2_AUTO_DRAFTS else 0
-    return MTP_AUTO_LONG_DRAFTS if int(enhancer_enabled or 0) == 5 and qwen_backend in MTP_AUTO_LONG_BACKENDS and int(drafts or 0) == 4 else 0
+    return MTP_AUTO_LONG_DRAFTS if int(enhancer_enabled or 0) == ENHANCER_QWEN38_27B and qwen_backend in MTP_AUTO_LONG_BACKENDS and int(drafts or 0) == 4 else 0
 
 
 def speculative_decoding_runtime(value):
@@ -109,16 +120,49 @@ def block_drafters_supported() -> bool:
     return features.triton and features.flash
 
 
+def block_draft_variant(enhancer_enabled) -> str | None:
+    """The model's key in block_draft.BLOCK_DRAFT_VARIANTS: Qwen3.8 27B (and its Bonsai checkpoints), Qwen4-35B-A3B; None for the others."""
+    return {ENHANCER_QWEN38_27B: "27b", ENHANCER_QWEN4_35B_A3B: "qwen4_35b_a3b"}.get(int(enhancer_enabled or 0))
+
+
+def block_draft_methods(enhancer_enabled, quantization=None) -> tuple:
+    """The parallel drafters a model offers: DSpark, DFlash2 and DSpine on Qwen3.8 27B (not DSpine on Bonsai), DFlash2 on Qwen4-35B-A3B.
+    quantization None: those of any of its checkpoints."""
+    from .block_draft import BLOCK_DRAFT_VARIANTS
+    variant = block_draft_variant(enhancer_enabled)
+    if variant == "27b" and quantization is not None and quantization not in QWEN38_27B_QUANTIZATIONS:
+        return ()
+    return tuple(method for method in BLOCK_DRAFT_VARIANTS.get(variant, ()) if method != "dspine" or quantization not in BONSAI_QUANTIZATIONS)
+
+
+def block_draft_auto_drafts(enhancer_enabled, method) -> int:
+    """A block drafter's automatic draft count. Qwen4 DFlash2: 3 (RTX 5090, greedy, warm, tok/s, code / chat / reasoning: 3 drafts 467 / 330 / 497 with the fused drafter
+    kernels; before them 3 drafts 440 / 311 / 477, 4: ~420 / 257 / 506, the count chosen per window from measured passes 416 / 235 / 455; MTP Auto 383 / 313 / 389): each
+    verified row costs about a sixth of a one-token pass on this sparse MoE (its rows read other experts), and chat's later drafts are rarely accepted."""
+    return QWEN4_DFLASH2_AUTO_DRAFTS if int(enhancer_enabled or 0) == ENHANCER_QWEN4_35B_A3B and method == "dflash2" else SPECULATIVE_DEFAULT_TOKENS[method]
+
+
+def block_draft_auto_long_drafts(enhancer_enabled, method, drafts) -> int:
+    """The draft tokens of the long chain of a block drafter's automatic draft count, 0 without one. Qwen4 DFlash2: its whole block while the recent drafts are accepted
+    (code, reasoning, tool calls), its 3 drafts on the rest (RTX 5090, greedy, tok/s with the prompt pass, code / chat / reasoning: 487 / 362 / 549, against 470 / 362 /
+    510 with 3 drafts always, 502 / 300 / 555 with 7 always, and 485 / 327 / 538 with each window's count chosen from its drafts' probabilities, whose readback delays the
+    verification). Windows of any size give the tokens of plain decoding (shared.qtypes.gguf.decode_window_rows)."""
+    return QWEN4_DFLASH2_LONG_DRAFTS if int(enhancer_enabled or 0) == ENHANCER_QWEN4_35B_A3B and method == "dflash2" and int(drafts or 0) == QWEN4_DFLASH2_AUTO_DRAFTS else 0
+
+
 def own_drafter_label(enhancer_enabled) -> str:
     """The name of a model's own drafter, the setting's "mtp" method: Inkling 2's is its DSpark block drafter, the Qwen models' their MTP layer."""
-    return "DSpark" if int(enhancer_enabled or 0) == 8 else "MTP"
+    return "DSpark" if int(enhancer_enabled or 0) == ENHANCER_INKLING2_MINI else "MTP"
 
 
 def speculative_decoding_info(enhancer_enabled) -> str:
     """The help line of the Speculative Decoding dropdown for this model."""
-    if int(enhancer_enabled or 0) == 8:
+    if int(enhancer_enabled or 0) == ENHANCER_INKLING2_MINI:
         return ("Inkling 2 Mini predicts with its own DSpark drafter (about 1 GiB of VRAM with its context cache). Auto loads it unless the GPU has 8 GB or less or the drafter would push too much "
                 "of the model out of VRAM. With Number of Tokens on Auto, each prediction takes 0 to 7 draft tokens, from what they bring on your GPU: many on code and tool calls, few or none on long prose.")
+    if int(enhancer_enabled or 0) == ENHANCER_QWEN4_35B_A3B:
+        return ("Speculative decoding uses extra VRAM. On Qwen4-35B-A3B, Auto uses its DFlash2 drafter (about 1 GiB of VRAM), which is faster than MTP at every VRAM size: 3 draft tokens per "
+                "prediction, 7 on predictable text such as code and tool calls. Auto turns speculative decoding off at 8 GB of VRAM or less, where drafts bring no speed.")
     return ("Speculative decoding uses extra VRAM. Auto keeps MTP off at 8 GB or less and, from 13 to 16 GB, enables it only when the whole model fits in VRAM with it. "
             "On Qwen3.8 27B it uses 4 draft tokens from 24 GB (12 GB with Bonsai), 2 below.")
 
@@ -127,8 +171,8 @@ def speculative_decoding_ui_state(enhancer_enabled, quantization, value, tokens=
     methods = ["auto", "disabled"]
     if prompt_enhancer_supports_speculative_decoding(enhancer_enabled):
         methods.append("mtp")
-    if int(enhancer_enabled or 0) == 5 and quantization in QWEN38_27B_QUANTIZATIONS and block_drafters_supported():
-        methods.extend(method for method in BLOCK_DRAFT_METHODS if method != "dspine" or quantization not in BONSAI_QUANTIZATIONS)
+    if block_draft_methods(enhancer_enabled, quantization) and block_drafters_supported():
+        methods.extend(block_draft_methods(enhancer_enabled, quantization))
     if isinstance(value, str) and value in SPECULATIVE_METHOD_LABELS:
         method, count = value, tokens
     else:
@@ -136,11 +180,11 @@ def speculative_decoding_ui_state(enhancer_enabled, quantization, value, tokens=
     if method not in methods:
         method = "auto"
     maximum = SPECULATIVE_MAX_TOKENS.get(method, 0)
-    if method == "mtp" and int(enhancer_enabled or 0) == 8:
+    if method == "mtp" and int(enhancer_enabled or 0) == ENHANCER_INKLING2_MINI:
         maximum = INKLING2_DRAFTS
     if method in BLOCK_DRAFT_METHODS:
         from .block_draft import block_draft_spec
-        maximum = min(maximum, block_draft_spec(method, bonsai=quantization in BONSAI_QUANTIZATIONS)["drafts"])
+        maximum = min(maximum, block_draft_spec(method, bonsai=quantization in BONSAI_QUANTIZATIONS, variant=block_draft_variant(enhancer_enabled))["drafts"])
     count = (min(maximum, int(count)) if count else SPECULATIVE_AUTO_TOKENS) if maximum else None  # a method just selected starts on the automatic count
     counts = [("Auto", SPECULATIVE_AUTO_TOKENS), *[(str(item), item) for item in range(1, maximum + 1)]] if maximum else []
     # Additional residency near 32K context, including draft weights/cache/state.
@@ -148,9 +192,9 @@ def speculative_decoding_ui_state(enhancer_enabled, quantization, value, tokens=
     costs = {
         "auto": "0 to ~1 GiB" if "mtp" in methods else "0 GiB",
         "disabled": "0 GiB",
-        "mtp": "~1 GiB" if int(enhancer_enabled or 0) == 8 else "~0.5–1 GiB",
+        "mtp": "~1 GiB" if int(enhancer_enabled or 0) == ENHANCER_INKLING2_MINI else "~0.5–1 GiB",
         "dspark": "~3–4 GiB",
-        "dflash2": "~2.5 GiB",
+        "dflash2": "~1 GiB" if int(enhancer_enabled or 0) == ENHANCER_QWEN4_35B_A3B else "~2.5 GiB",  # Qwen4's drafter: 0.5 GB of INT8 weights, a 2,048-token window cache
         "dspine": "~3 GiB",
     }
     labels = {**SPECULATIVE_METHOD_LABELS, "mtp": own_drafter_label(enhancer_enabled)}
@@ -167,12 +211,12 @@ def prompt_enhancer_supports_speculative_decoding(enhancer_enabled: Any) -> bool
 def validate_prompt_enhancer_speculative_decoding(enhancer_enabled: Any, value: Any) -> int | str | dict:
     enabled = normalize_prompt_enhancer_speculative_decoding(value)
     runtime_mode, _ = speculative_decoding_runtime(enabled)
-    if runtime_mode in BLOCK_DRAFT_METHODS and int(enhancer_enabled or 0) != 5:
-        raise ValueError("DSpark, DFlash2 and DSpine require Qwen3.8-27B (DSpark and DFlash2 also Bonsai 27B).")
+    if runtime_mode in BLOCK_DRAFT_METHODS and runtime_mode not in block_draft_methods(enhancer_enabled):
+        raise ValueError("DSpark, DFlash2 and DSpine require Qwen3.8-27B (DSpark and DFlash2 also Bonsai 27B); Qwen4-35B-A3B offers DFlash2.")
     if runtime_mode not in (0, PROMPT_ENHANCER_SPECULATIVE_DECODING_AUTO) and not prompt_enhancer_supports_speculative_decoding(enhancer_enabled):
-        if int(enhancer_enabled or 0) == 3:
+        if int(enhancer_enabled or 0) == ENHANCER_QWEN35_4B:
             raise ValueError("Speculative decoding is not available with Qwen3.5-4B.")
-        raise ValueError("Speculative decoding requires the Qwen3.5-9B, Qwen3.8-9B, Qwen3.8-27B or Qwen3.8 Flash-Next prompt enhancer.")
+        raise ValueError("Speculative decoding requires the Qwen3.5-9B, Qwen3.8-9B, Qwen3.8-27B, Qwen3.8 Flash-Next, Qwen4-35B-A3B or Inkling 2 Mini prompt enhancer.")
     return enabled
 
 
@@ -186,7 +230,7 @@ def resolve_prompt_enhancer_speculative_decoding(enhancer_enabled: Any, value: A
     mode = validate_prompt_enhancer_speculative_decoding(enhancer_enabled, value)
     method, tokens = split_speculative_decoding(mode)
     if method in BLOCK_DRAFT_METHODS and tokens is None:
-        return speculative_decoding_config(method, SPECULATIVE_DEFAULT_TOKENS[method]), ""
+        return speculative_decoding_config(method, block_draft_auto_drafts(enhancer_enabled, method)), ""
     if method not in ("auto", "mtp") or tokens is not None:
         return mode, ""
     try:
@@ -203,14 +247,22 @@ def resolve_prompt_enhancer_speculative_decoding(enhancer_enabled: Any, value: A
             total_vram_gb = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024 ** 3)
         except Exception:
             total_vram_gb = 0
-    bonsai = enhancer_no == 5 and qwen_backend in BONSAI_QUANTIZATIONS
+    bonsai = enhancer_no == ENHANCER_QWEN38_27B and qwen_backend in BONSAI_QUANTIZATIONS
     detected_vram_gb = max(0, int(float(total_vram_gb) + 0.5))
-    model_label = ("Bonsai 2.5 PTQ1" if qwen_backend == "gguf_ptq1_25" else "Bonsai 2.0 PTQ1") if bonsai else {4: "Qwen3.5-9B", 6: "Qwen3.8-9B", 7: "Qwen3.8 Flash-Next", 8: "Inkling 2 Mini"}.get(enhancer_no, "Qwen3.8-27B")
+    if method == "auto" and enhancer_no == ENHANCER_QWEN4_35B_A3B and "dflash2" in block_draft_methods(enhancer_no) and block_drafters_supported():
+        # its block drafter, not MTP: faster at every VRAM size measured (QWEN4_AUTO_NO_DRAFTS_VRAM_GB)
+        if detected_vram_gb <= QWEN4_AUTO_NO_DRAFTS_VRAM_GB:
+            return 0, f"Speculative Decoding disabled automatically for Qwen4-35B-A3B: {detected_vram_gb} GB VRAM detected ({QWEN4_AUTO_NO_DRAFTS_VRAM_GB} GB or less: drafts bring no speed there)."
+        drafts = block_draft_auto_drafts(enhancer_no, "dflash2")
+        long_drafts = block_draft_auto_long_drafts(enhancer_no, "dflash2", drafts)
+        return speculative_decoding_config("dflash2", drafts), (f"Speculative Decoding enabled automatically for Qwen4-35B-A3B (DFlash2, {drafts} draft tokens"
+                                                                 f"{f', {long_drafts} on predictable text' if long_drafts else ''}): {detected_vram_gb} GB VRAM detected.")
+    model_label = ("Bonsai 2.5 PTQ1" if qwen_backend == "gguf_ptq1_25" else "Bonsai 2.0 PTQ1") if bonsai else {ENHANCER_QWEN35_9B: "Qwen3.5-9B", ENHANCER_QWEN38_9B: "Qwen3.8-9B", ENHANCER_QWEN38_FLASH_NEXT: "Qwen3.8 Flash-Next", ENHANCER_INKLING2_MINI: "Inkling 2 Mini", ENHANCER_QWEN4_35B_A3B: "Qwen4-35B-A3B"}.get(enhancer_no, "Qwen3.8-27B")
     drafts = mtp_auto_drafts(enhancer_no, qwen_backend, total_vram_gb)
     long_drafts = mtp_auto_long_drafts(enhancer_no, qwen_backend, drafts)
     drafter = own_drafter_label(enhancer_no)
     enabled = speculative_decoding_config("mtp", drafts)
-    if enhancer_no == 8:  # the runner's measured count (MeasuredDrafts): long_drafts is the block's size
+    if enhancer_no == ENHANCER_INKLING2_MINI:  # the runner's measured count (MeasuredDrafts): long_drafts is the block's size
         draft_tokens = f"0 to {long_drafts} draft tokens per prediction, from the speed measured while it runs"
     else:
         draft_tokens = f"{drafts} draft tokens{f', {long_drafts} on predictable text' if long_drafts else ''}"

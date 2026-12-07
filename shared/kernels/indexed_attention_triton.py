@@ -28,18 +28,18 @@ SPLIT_BF16 = "bf16x2"  # prompts, approximate kernels allowed: queries and softm
 
 
 @triton.jit
-def _project_pair_kernel(X, W_A, W_B, OUT_A, OUT_B, ROWS_A: tl.constexpr, ROWS_B: tl.constexpr, WIDTH: tl.constexpr, M: tl.constexpr, N: tl.constexpr):
+def _project_pair_kernel(X, W_A, W_B, OUT_A, OUT_B, ROWS_A: tl.constexpr, ROWS_B: tl.constexpr, WIDTH: tl.constexpr, M: tl.constexpr, N: tl.constexpr, PDL: tl.constexpr = False):
     """M output rows of one of two projections of a token, the rows of the second after those of the first: float32 activation and accumulation."""
-    group, token = tl.program_id(0), tl.program_id(1)
+    group, token = tl.program_id(0), tl.program_id(1); pdl.start(PDL)
     first = group * M < ROWS_A
     rows = tl.where(first, group * M, group * M - ROWS_A) + tl.arange(0, M)
     valid = tl.where(first, rows < ROWS_A, rows < ROWS_B)
     weight = tl.where(first, W_A, W_B)
-    total = tl.zeros((M,), tl.float32)
+    total = tl.zeros((M,), tl.float32); tile = tl.load(weight + rows[:, None] * WIDTH + tl.arange(0, N)[None, :], mask=valid[:, None], other=0.0).to(tl.float32); pdl.wait(PDL)
     for start in range(0, WIDTH, N):
         columns = start + tl.arange(0, N)
         x = tl.load(X + token * WIDTH + columns).to(tl.float32)
-        total += tl.sum(tl.load(weight + rows[:, None] * WIDTH + columns[None, :], mask=valid[:, None], other=0.0).to(tl.float32) * x[None, :], 1)
+        total += tl.sum((tile if start == 0 else tl.load(weight + rows[:, None] * WIDTH + columns[None, :], mask=valid[:, None], other=0.0).to(tl.float32)) * x[None, :], 1)
     tl.store(tl.where(first, OUT_A + token * ROWS_A + rows, OUT_B + token * ROWS_B + rows), total, mask=valid)
 
 
@@ -50,14 +50,15 @@ def project_pair(x, weight_a, weight_b):
     assert x.is_cuda and weight_a.is_cuda and weight_b.is_cuda and rows_a % PROJECT_ROWS == 0 and width % PROJECT_COLUMNS == 0
     out_a = torch.empty(tokens, rows_a, dtype=torch.float32, device=x.device)
     out_b = torch.empty(tokens, rows_b, dtype=torch.float32, device=x.device)
-    _project_pair_kernel[(triton.cdiv(rows_a + rows_b, PROJECT_ROWS), tokens)](x, weight_a, weight_b, out_a, out_b, rows_a, rows_b, width, PROJECT_ROWS, PROJECT_COLUMNS, num_warps=PROJECT_WARPS)
+    _project_pair_kernel[(triton.cdiv(rows_a + rows_b, PROJECT_ROWS), tokens)](x, weight_a, weight_b, out_a, out_b, rows_a, rows_b, width, PROJECT_ROWS, PROJECT_COLUMNS, PDL=pdl.enabled(x.device), num_warps=PROJECT_WARPS,
+                                                                               launch_pdl=pdl.enabled(x.device))
     return out_a, out_b
 
 
 @triton.jit(do_not_specialize=("IN_ROW", "IN_HEAD", "OUT_ROW", "OUT_HEAD", "ROT_ROW"), do_not_specialize_on_alignment=("IN_ROW", "IN_HEAD", "OUT_ROW", "OUT_HEAD", "ROT_ROW"))
-def _norm_rope_kernel(X, OUT, WEIGHT, COS, SIN, IN_ROW, IN_HEAD, OUT_ROW, OUT_HEAD, ROT_ROW, EPS: tl.constexpr, D: tl.constexpr, ROTARY: tl.constexpr):
+def _norm_rope_kernel(X, OUT, WEIGHT, COS, SIN, IN_ROW, IN_HEAD, OUT_ROW, OUT_HEAD, ROT_ROW, EPS: tl.constexpr, D: tl.constexpr, ROTARY: tl.constexpr, PDL: tl.constexpr = False):
     """x [rows, heads, >= D] into float32 out [rows, heads, D]: per row and head the RMS norm over D values, the weights, the rotation of the first ROTARY values."""
-    row, head = tl.program_id(0), tl.program_id(1)
+    row, head = tl.program_id(0), tl.program_id(1); pdl.start(PDL); pdl.wait(PDL)
     dims = tl.arange(0, D)
     source = X + row * IN_ROW + head * IN_HEAD
     x = tl.load(source + dims).to(tl.float32)
@@ -79,16 +80,17 @@ def norm_rope(x, weight, cos, sin, eps, heads, dim, stride_dim=None):
     rows, stride_dim = x.shape[0], stride_dim or dim
     assert x.is_cuda and weight.is_cuda and cos.is_cuda and sin.is_cuda
     out = torch.empty(rows, heads, dim, dtype=torch.float32, device=x.device)
-    _norm_rope_kernel[(rows, heads)](x, out, weight, cos, sin, heads * stride_dim, stride_dim, heads * dim, dim, cos.shape[1], eps, dim, cos.shape[1], num_warps=2, num_stages=1)
+    _norm_rope_kernel[(rows, heads)](x, out, weight, cos, sin, heads * stride_dim, stride_dim, heads * dim, dim, cos.shape[1], eps, dim, cos.shape[1], PDL=pdl.enabled(x.device), num_warps=2, num_stages=1,
+                                     launch_pdl=pdl.enabled(x.device))
     return out
 
 
 @triton.jit(do_not_specialize=("TABLE_WIDTH",), do_not_specialize_on_alignment=("TABLE_WIDTH",))
 def _append_kernel(RAW, COS, SIN, SEQUENCE, TABLE, RAW_RING, COS_RING, SIN_RING, POOL, WEIGHT, TABLE_WIDTH, EPS: tl.constexpr, D: tl.constexpr, ROTARY: tl.constexpr, RATIO: tl.constexpr, PER_PAGE: tl.constexpr,
-                   RING: tl.constexpr, WRITE_RINGS: tl.constexpr):
+                   RING: tl.constexpr, WRITE_RINGS: tl.constexpr, PDL: tl.constexpr = False):
     """One program per token of the pass: the pooled key of the block it completes into the paged cache, its rows into the rings. A member before the pass is read from the rings, which
     the programs of this launch do not overwrite: the tokens of the pass and the RATIO - 1 before them fit in the rings, or WRITE_RINGS is off."""
-    row = tl.program_id(0)
+    row = tl.program_id(0); pdl.start(PDL); pdl.wait(PDL)
     position = tl.load(SEQUENCE + row).to(tl.int32)
     dims = tl.arange(0, D)
     block = position // RATIO
@@ -138,7 +140,8 @@ def append_index(raw, cos, sin, sequence, table, raw_ring, cos_ring, sin_ring, p
     assert raw.is_cuda and cos.is_cuda and sin.is_cuda and sequence.is_cuda and table.is_cuda and raw_ring.is_cuda and pool.is_cuda and weight.is_cuda
     rotary, ring = cos.shape[1], raw_ring.shape[0]
     fits = tokens + ratio - 1 <= ring
-    _append_kernel[(tokens,)](raw, cos, sin, sequence, table, raw_ring, cos_ring, sin_ring, pool, weight, table.shape[0], eps, dim, rotary, ratio, pool.shape[1], ring, fits, num_warps=2, num_stages=1)
+    _append_kernel[(tokens,)](raw, cos, sin, sequence, table, raw_ring, cos_ring, sin_ring, pool, weight, table.shape[0], eps, dim, rotary, ratio, pool.shape[1], ring, fits, PDL=pdl.enabled(raw.device), num_warps=2,
+                              num_stages=1, launch_pdl=pdl.enabled(raw.device))
     if not fits:  # a long pass: the end of it, after the programs that read the rings
         rows = sequence[-ring:] % ring
         raw_ring[rows] = raw[-ring:].float()
@@ -147,11 +150,11 @@ def append_index(raw, cos, sin, sequence, table, raw_ring, cos_ring, sin_ring, p
     torch.autograd.graph.increment_version((raw_ring, cos_ring, sin_ring, pool))
 
 
-@triton.jit(do_not_specialize=("STRIDE",), do_not_specialize_on_alignment=("STRIDE",))
-def _scores_kernel(Q, POOL, TABLE, SEQUENCE, SCORES, STRIDE, H: tl.constexpr, D: tl.constexpr, PER_PAGE: tl.constexpr, RATIO: tl.constexpr, PRECISION: tl.constexpr):
-    """The scores of the blocks of a page for a query, written by block: the relus of the head products, summed (the indexer's scale changes no order)."""
-    query, index = tl.program_id(0), tl.program_id(1)
-    if index * PER_PAGE < (tl.load(SEQUENCE + query).to(tl.int32) + 1) // RATIO:
+@triton.jit(do_not_specialize=("STRIDE", "BUDGET"), do_not_specialize_on_alignment=("STRIDE", "BUDGET"))
+def _scores_kernel(Q, POOL, TABLE, SEQUENCE, SCORES, STRIDE, BUDGET, H: tl.constexpr, D: tl.constexpr, PER_PAGE: tl.constexpr, RATIO: tl.constexpr, PRECISION: tl.constexpr, PDL: tl.constexpr = False):
+    """The scores of the blocks of a page for a query, written by block: the relus of the head products, summed (the indexer's scale changes no order). Nothing for a query with no more blocks than BUDGET: all are taken, unread."""
+    query, index = tl.program_id(0), tl.program_id(1); pdl.start(PDL); pdl.wait(PDL)
+    if (index * PER_PAGE < (tl.load(SEQUENCE + query).to(tl.int32) + 1) // RATIO) & ((tl.load(SEQUENCE + query).to(tl.int32) + 1) // RATIO > BUDGET):
         page = tl.load(TABLE + index)
         blocks = tl.arange(0, PER_PAGE)
         if page >= 0:
@@ -186,12 +189,12 @@ def _radix_digit(source, stride, count, threshold, above, BUDGET, SHIFT: tl.cons
 
 
 @triton.jit(do_not_specialize=("STRIDE", "BUDGET", "ENTRIES", "SINK", "CAP"), do_not_specialize_on_alignment=("STRIDE", "BUDGET", "ENTRIES", "SINK", "CAP"))
-def _select_kernel(SCORES, SEQUENCE, RING_START, IDS, COUNTS, LIST_KEYS, LIST_IDS, STRIDE, BUDGET, ENTRIES, SINK, CAP, RATIO: tl.constexpr, C: tl.constexpr, SAMPLE: tl.constexpr):
+def _select_kernel(SCORES, SEQUENCE, RING_START, IDS, COUNTS, LIST_KEYS, LIST_IDS, STRIDE, BUDGET, ENTRIES, SINK, CAP, RATIO: tl.constexpr, C: tl.constexpr, SAMPLE: tl.constexpr, PDL: tl.constexpr = False):
     """Per query, the list of its best BUDGET complete blocks in ascending order and its incomplete block, and three counts: the entries of the list, those in the sink, and those before the
     ring. SCORES as int32: their bits order them, being sums of relus (a negative zero is a zero). Radix selection of the threshold: the exponent, then the mantissa. Beyond a few chunks of
     scores, every SAMPLE-th score bounds the threshold from below, and only the scores above the bound (about 3 BUDGET, whatever the context) are read again; the rare query whose bound was
     wrong reads all of them. As Strata's one-read selection."""
-    query = tl.program_id(0)
+    query = tl.program_id(0); pdl.start(PDL); pdl.wait(PDL)
     position = tl.load(SEQUENCE + query).to(tl.int32)
     visible = (position + 1) // RATIO
     scores = SCORES + query * STRIDE
@@ -269,13 +272,15 @@ def select_blocks(q, pool, table, sequence, budget, ratio, ring_start=None, sink
     device, per_page = q.device, pool.shape[1]
     stride = table.shape[0] * per_page
     scores = torch.empty(queries, stride, dtype=torch.float32, device=device)
-    _scores_kernel[(queries, table.shape[0])](q, pool, table, sequence, scores, stride, heads, dim, per_page, ratio, precision, num_warps=4, num_stages=1)
+    _scores_kernel[(queries, table.shape[0])](q, pool, table, sequence, scores, stride, budget, heads, dim, per_page, ratio, precision, PDL=pdl.enabled(q.device), num_warps=4, num_stages=1,
+                                                launch_pdl=pdl.enabled(q.device))
     ids = torch.empty(queries, budget + 1, dtype=torch.int32, device=device)
     counts = torch.empty(queries, 3, dtype=torch.int32, device=device)
     ring = torch.full((1,), 1 << 30, dtype=torch.int32, device=device) if ring_start is None else ring_start
     capacity = max(LIST_FACTOR * budget, SELECT_CHUNK)
     listed_keys, listed_ids = torch.empty(2, queries, capacity, dtype=torch.int32, device=device) if stride > 2 * SELECT_CHUNK else (ids, ids)  # a table this short reads the scores only
-    _select_kernel[(queries,)](scores.view(torch.int32), sequence, ring, ids, counts, listed_keys, listed_ids, stride, budget, budget + 1, sink, capacity, ratio, SELECT_CHUNK, SELECT_SAMPLE, num_warps=SELECT_WARPS, num_stages=1)
+    _select_kernel[(queries,)](scores.view(torch.int32), sequence, ring, ids, counts, listed_keys, listed_ids, stride, budget, budget + 1, sink, capacity, ratio, SELECT_CHUNK, SELECT_SAMPLE, PDL=pdl.enabled(q.device), num_warps=SELECT_WARPS,
+                               num_stages=1, launch_pdl=pdl.enabled(q.device))
     return ids, counts
 
 
@@ -359,9 +364,9 @@ def _tile(q_a, q_b, q_a_rest, q_b_rest, q_sum, k_ptr, v_ptr, ks_ptr, vs_ptr, km_
 @triton.jit(do_not_specialize=("ENTRIES", "TABLE_WIDTH", "STEP"), do_not_specialize_on_alignment=("ENTRIES", "TABLE_WIDTH", "STEP"))
 def _attend_kernel(Q, K, V, KS, VS, KM, VM, KO, VO, KOS, VOS, IDS, COUNTS, SEQUENCE, TABLE, BASE, RING_START, PARTIAL, MAXIMUM, SUM, ENTRIES, TABLE_WIDTH, STEP, H_Q: tl.constexpr, H_KV: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
                    RATIO: tl.constexpr, CHUNKS: tl.constexpr, M: tl.constexpr, N: tl.constexpr, SCALE: tl.constexpr, K_BITS: tl.constexpr, K_ASYM: tl.constexpr, V_BITS: tl.constexpr, V_ASYM: tl.constexpr,
-                   OVERLAY: tl.constexpr, SINK: tl.constexpr, RING: tl.constexpr, PRECISION: tl.constexpr, SPLIT: tl.constexpr):
+                   OVERLAY: tl.constexpr, SINK: tl.constexpr, RING: tl.constexpr, PRECISION: tl.constexpr, SPLIT: tl.constexpr, PDL: tl.constexpr = False):
     """The partial softmaxes of one query's heads sharing a KV head over one chunk of its list: STEP entries, the last chunk taking what is left (the incomplete block)."""
-    query, kv_head, chunk = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    query, kv_head, chunk = tl.program_id(0), tl.program_id(1), tl.program_id(2); pdl.start(PDL); pdl.wait(PDL)
     group: tl.constexpr = H_Q // H_KV
     QB: tl.constexpr = D // 32
     K_WIDTH: tl.constexpr = D if K_BITS == 16 else QB * 4 * K_BITS
@@ -433,9 +438,9 @@ def _attend_kernel(Q, K, V, KS, VS, KM, VM, KO, VO, KOS, VOS, IDS, COUNTS, SEQUE
 
 
 @triton.jit
-def _reduce_gate_kernel(PARTIAL, MAXIMUM, SUM, GATE, OUT, CHUNKS: tl.constexpr, D: tl.constexpr):
+def _reduce_gate_kernel(PARTIAL, MAXIMUM, SUM, GATE, OUT, CHUNKS: tl.constexpr, D: tl.constexpr, PDL: tl.constexpr = False):
     """A head's chunks merged, its gate applied: the output in the dtype of OUT."""
-    row = tl.program_id(0)
+    row = tl.program_id(0); pdl.start(PDL); pdl.wait(PDL)
     chunks = tl.arange(0, CHUNKS)
     dims = tl.arange(0, D)
     maximum = tl.load(MAXIMUM + row * CHUNKS + chunks)
@@ -449,9 +454,9 @@ def _reduce_gate_kernel(PARTIAL, MAXIMUM, SUM, GATE, OUT, CHUNKS: tl.constexpr, 
 
 
 @triton.jit
-def _gate_kernel(ATTENDED, GATE, OUT, D: tl.constexpr):
+def _gate_kernel(ATTENDED, GATE, OUT, D: tl.constexpr, PDL: tl.constexpr = False):
     """A head's attention behind its gate: the second half of its row of the query's projection."""
-    row = tl.program_id(0)
+    row = tl.program_id(0); pdl.start(PDL); pdl.wait(PDL)
     dims = tl.arange(0, D)
     gate = tl.load(GATE + row * 2 * D + D + dims).to(tl.float32)
     output = tl.load(ATTENDED + row * D + dims).to(tl.float32) * tl.div_rn(1.0, 1.0 + libdevice.exp(-gate))
@@ -461,7 +466,7 @@ def _gate_kernel(ATTENDED, GATE, OUT, D: tl.constexpr):
 def gate_rows(attended, q_full, rows, dim, dtype):
     """[rows, dim] in dtype, the rows of heads: attended [rows, dim] by the sigmoid of the gates in q_full [rows, 2 * dim]."""
     output = torch.empty(rows, dim, dtype=dtype, device=attended.device)
-    _gate_kernel[(rows,)](attended, q_full, output, dim, num_warps=4, num_stages=1)
+    _gate_kernel[(rows,)](attended, q_full, output, dim, PDL=pdl.enabled(attended.device), num_warps=4, num_stages=1, launch_pdl=pdl.enabled(attended.device))
     return output.view(attended.shape[0], -1)
 
 
@@ -491,9 +496,10 @@ def attend_selected(q, q_full, ids, counts, sequence, table, module, base, ring_
     groups = heads // module.num_kv_heads
     _attend_kernel[(queries, module.num_kv_heads, chunks)](q, k_cache, v_cache, k_scale, v_scale, k_min, v_min, *overlay, ids, counts, sequence, table, base if has_overlay else dummy, ring_start if has_overlay else dummy, partial, maximum, denominator,
                                                            ids.shape[1], table.shape[0], triton.cdiv(module.top_blocks, chunks), heads, module.num_kv_heads, dim, page, module.ratio, chunks, triton.next_power_of_2(groups), TILE_TOKENS, module.scale, k_bits, k_asym, v_bits, v_asym,
-                                                           has_overlay, layout.sink_tokens(page) if has_overlay else 0, max(layout.recent_tokens, TILE_TOKENS) if has_overlay else TILE_TOKENS, PRECISION if precision == SPLIT_BF16 else precision, precision == SPLIT_BF16, num_warps=4, num_stages=1)
+                                                           has_overlay, layout.sink_tokens(page) if has_overlay else 0, max(layout.recent_tokens, TILE_TOKENS) if has_overlay else TILE_TOKENS, PRECISION if precision == SPLIT_BF16 else precision, precision == SPLIT_BF16, PDL=pdl.enabled(device), num_warps=4, num_stages=1,
+                                                           launch_pdl=pdl.enabled(device))
     output = torch.empty(queries, heads * dim, dtype=dtype, device=device) if output is None else output
-    _reduce_gate_kernel[(queries * heads,)](partial, maximum, denominator, q_full, output, chunks, dim, num_warps=4, num_stages=1)
+    _reduce_gate_kernel[(queries * heads,)](partial, maximum, denominator, q_full, output, chunks, dim, PDL=pdl.enabled(device), num_warps=4, num_stages=1, launch_pdl=pdl.enabled(device))
     return output
 
 
@@ -507,3 +513,6 @@ def available(x, module):
 from shared.kernels.triton_compilation_log import install_triton_compilation_logger  # noqa: E402
 
 install_triton_compilation_logger()
+
+
+from shared.kernels import pdl  # noqa: E402  (after the kernels: their source lines stay where Triton's cache keys saw them)

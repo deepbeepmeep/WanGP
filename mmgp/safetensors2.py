@@ -24,7 +24,10 @@ warnings.filterwarnings("ignore", ".*The given buffer is not writable, and PyTor
 _old_torch_load_file = None
 _old_safe_open = None
 
-all_tensors_are_read_only = False 
+all_tensors_are_read_only = False # True: read-only mappings even where writable tensors are asked for
+# writable_tensors is False by default: a writable mapping is copy-on-write, and Windows charges such a view to the commit of the process for its whole
+# size, written or not (a 20 GB checkpoint: 20 GB of commit, refused where RAM + page file cannot take it). A tensor of a read-only mapping must not
+# be modified in place (the process would stop on an access violation): pass writable_tensors=True for tensors that are
 
 mmm = {}
 verboseLevel = 1
@@ -311,7 +314,7 @@ def torch_write_file(sd, file_path, quantization_map = None, config = None, extr
 class SafeTensorFile:
     """Main class for accessing safetensors files that provides memory-efficient access"""
     
-    def __init__(self, file_path, metadata, catalog, skip_bytes, lazy_loading = True, writable_tensors = True, device = "cpu", streaming = False):
+    def __init__(self, file_path, metadata, catalog, skip_bytes, lazy_loading = True, writable_tensors = False, device = "cpu", streaming = False):
         self._file_path = file_path
         self._metadata = metadata
         self._catalog = catalog
@@ -327,13 +330,13 @@ class SafeTensorFile:
         self._streaming_position = None
 
     @classmethod
-    def load_metadata(cls, file_path, lazy_loading = True, writable_tensors = True, device = "cpu", streaming = False):
+    def load_metadata(cls, file_path, lazy_loading = True, writable_tensors = False, device = "cpu", streaming = False):
         with open(file_path, 'rb') as f:
             catalog, metadata, skip_bytes = _read_safetensors_header(file_path, f)
 
         return cls(file_path, metadata, catalog, skip_bytes, lazy_loading, writable_tensors, device=device, streaming=streaming)
 
-    def init_tensors(self, lazyTensors = True, writable_tensors = True):
+    def init_tensors(self, lazyTensors = True, writable_tensors = False):
         if self._streaming:
             return None
         if self.sd is None:
@@ -349,7 +352,7 @@ class SafeTensorFile:
         return self.sd
     
             
-    def create_tensors_with_mmap(self, writable_tensors = True):
+    def create_tensors_with_mmap(self, writable_tensors = False):
  
         self.mtracker = MmapTracker(self._file_path)
         import mmap
@@ -561,7 +564,7 @@ class SafeTensorFile:
 class _SafeTensorLoader:
     """Context manager for loading SafeTensorFile"""
     
-    def __init__(self, filename: str, writable_tensors = True, device = "cpu", streaming = False ):
+    def __init__(self, filename: str, writable_tensors = False, device = "cpu", streaming = False ):
         self.filename = Path(filename)
         self.writable_tensors = writable_tensors
         self.device = device
@@ -610,14 +613,14 @@ class _SafeTensorLoader:
         pass
 
 
-def safe_open(filename: str, framework: str = "pt",device = "cpu", writable_tensors = True, streaming = False) -> _SafeTensorLoader:
+def safe_open(filename: str, framework: str = "pt",device = "cpu", writable_tensors = False, streaming = False) -> _SafeTensorLoader:
     if framework != "pt":
         return _old_safe_open(filename =filename, framework=framework, device=device)
     if device != "cpu" and not streaming:
         return _old_safe_open(filename =filename, framework=framework, device=device)
     return _SafeTensorLoader(filename, writable_tensors=writable_tensors, device=device, streaming=streaming)
 
-def torch_load_file( filename, device = 'cpu', writable_tensors = True) -> Dict[str, torch.Tensor]:
+def torch_load_file( filename, device = 'cpu', writable_tensors = False) -> Dict[str, torch.Tensor]:
     sd = {}
     with safe_open(filename, framework="pt", device = device, writable_tensors =writable_tensors  ) as f:
         for k in f.keys():

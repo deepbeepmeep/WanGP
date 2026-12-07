@@ -10,6 +10,7 @@ import torch
 from mmgp import allocator, offload
 from safetensors import safe_open
 from tqdm import tqdm
+from shared.remote_llm.config import LM_ENGINE_ENHANCER_IDS
 from shared.utils import files_locator as fl
 from shared.utils.cancellation import check_cancelled
 
@@ -25,7 +26,7 @@ from .assets import (
     LLAMAJOY_FOLDER,
 )
 from shared.deepy.config import gguf_kernels_warning, resolve_deepy_kv_cache_quantization
-from .config import mtp_auto_long_drafts, other_programs_vram_advice, resolve_prompt_enhancer_speculative_decoding, speculative_decoding_runtime, split_speculative_decoding
+from .config import block_draft_auto_long_drafts, mtp_auto_long_drafts, other_programs_vram_advice, resolve_prompt_enhancer_speculative_decoding, speculative_decoding_runtime, split_speculative_decoding
 
 
 @dataclass(slots=True)
@@ -44,7 +45,7 @@ def ensure_prompt_enhancer_assets(process_files_def, enhancer_enabled: int, qwen
     if enhancer_enabled in (1, 2):
         process_files_def(**florence_llama_download_def(enhancer_enabled))
         return
-    if enhancer_enabled in (3, 4, 5, 6, 7, 8):
+    if enhancer_enabled in LM_ENGINE_ENHANCER_IDS:
         from .qwen35_vl import ensure_qwen35_prompt_enhancer_assets, get_qwen35_prompt_enhancer_variant
 
         # Auto: the drafter's files whenever it may run (the choice is made at load, from the model's fit in VRAM)
@@ -140,7 +141,7 @@ def load_prompt_enhancer_runtime(process_files_def, enhancer_enabled: int, qwen_
 
     ensure_prompt_enhancer_assets(process_files_def, enhancer_enabled=enhancer_enabled, qwen_backend=qwen_backend, speculative_decoding=speculative_decoding)
 
-    if enhancer_enabled in (3, 4, 5, 6, 7, 8):
+    if enhancer_enabled in LM_ENGINE_ENHANCER_IDS:
         kernels_warning = gguf_kernels_warning() if torch.cuda.is_available() else ""  # the kernels exist for NVIDIA and AMD GPUs only
         if kernels_warning:
             tqdm.write(f"\033[91m[Deepy / Prompt Enhancer] {kernels_warning}\033[0m")
@@ -202,8 +203,13 @@ def load_prompt_enhancer_runtime(process_files_def, enhancer_enabled: int, qwen_
                 speculative_tokens = min(speculative_tokens, 7)
             runtime.llm_model._prompt_enhancer_speculative_tokens = speculative_tokens
             runtime.llm_model._prompt_enhancer_speculative_sampling_tokens = speculative_tokens
-            if auto_draft_count and speculative_decoding == 1:
-                long_tokens = mtp_auto_long_drafts(enhancer_enabled, qwen_backend, speculative_tokens)
+            if auto_draft_count and (speculative_decoding == 1 or getattr(runtime.llm_model, "_block_draft", False)):
+                if speculative_decoding == 1:
+                    long_tokens = mtp_auto_long_drafts(enhancer_enabled, qwen_backend, speculative_tokens)
+                else:  # a block drafter's long windows only where they keep the tokens of plain decoding (GGUF kernels with the row limit)
+                    from shared.qtypes.gguf import window_rows_exact
+                    long_tokens = block_draft_auto_long_drafts(enhancer_enabled, speculative_decoding, speculative_tokens)
+                    long_tokens = long_tokens if backend != enhancer_quantization_GGUF or window_rows_exact(long_tokens + 1) else 0
                 if long_tokens and torch.cuda.is_available():  # what this GPU measured in an earlier session: a long pass that cannot pay is left out, with its graphs
                     from shared.llm_engines.lmgp.engine import chain_verdicts
                     verdict_key = runtime.llm_model._prompt_enhancer_long_chain_key = chain_verdicts.key(torch.device("cuda"), text_model_path or qwen35_variant, deepy_kv_cache_quantization, speculative_tokens, long_tokens)

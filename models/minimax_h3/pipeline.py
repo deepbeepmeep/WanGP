@@ -33,6 +33,7 @@ from .h3_image import (H3_IMAGE_MAX_IMAGES, H3_IMAGE_MODEL, H3_IMAGE_PICTURE_LAB
 from .p_h3_image import p_h3_image_sigmas, reference_size, size_at_area
 from .hyperflow import HYPERFLOW_STEPS, HYPERFLOW_VIDEO_SHIFT, checkpoint_lora_offsets, grid_tail_sigmas, video_sigmas as hyperflow_video_sigmas
 from .pdd import pdd_sampling_plans, pdd_sampling_plans_for_sigmas
+from shared.utils.anyflow2 import anyflow2_body_steps, raw_schedule
 from .dwd import pi_h3_sigmas
 from .pika import PIKA_SOLVER, PIKA_STEPS, PIKA_VIDEO_SHIFT, noise as pika_noise, renoise_ as pika_renoise_, sigma_schedule as pika_sigma_schedule
 from .dmad import DMAD_AUDIO_SHIFT, DMAD_SOLVER, LCM_SOLVER, renoise_ as dmad_renoise_
@@ -424,6 +425,7 @@ class MiniMaxH3Pipeline:
     refinement_api = "masked_video_sigma_v1"
 
     def __init__(self, transformer, text_encoder, video_vae, audio_vae, latent_upscaler=None, reference_mode=False, audio_only=False, dtype=torch.bfloat16, fixed_prompt=None, image_model=None, remake_mode=None):
+        self.dwd_lora = None  # pi-H3 DWD: the URL of its built-in LoRA (handler)
         self.image_model = image_model  # None, "p_h3_image" (Pruna's P-H3-Image) or H3_IMAGE_MODEL (MiniMax-H3-Image)
         self.h3_image = image_model == H3_IMAGE_MODEL
         self.transformer = transformer
@@ -495,6 +497,8 @@ class MiniMaxH3Pipeline:
     def get_loras_transformer(self, _get_model_recursive_prop, model_type, model_def, guidance_phases, activated_loras,
                               loras_multipliers="", transformer_loras_filenames=(), num_inference_steps=1, prompts=(), **_kwargs):
         self._phase_2_loras = None
+        if self.dwd_lora is not None:  # pi-H3 DWD: the LoRA of the loaded release (the model definition here has no config applied)
+            return [self.dwd_lora], ["1"]
         if int(guidance_phases) > 1 and not model_def.get("pdd", False) and not model_def.get("hyperflow", False):  # no automatic LoRA Accelerator on HyperFlow Flash
             accelerator_loras, _ = extract_loras_side(activated_loras, loras_multipliers)
             self._phase_2_loras = (len(transformer_loras_filenames), len(accelerator_loras))
@@ -917,9 +921,15 @@ class MiniMaxH3Pipeline:
         self._use_shared_components()
         hyperflow = self.transformer.endpoint_gate is not None  # HyperFlow H3 Flash
         two_phases = int(guide_phases) > 1
+        anyflow = anyflow2_body_steps(loras_selected, loras_slists, "h3_ref2va" if self.reference_mode else "h3_t2va", sampling_steps)
         # LoRAs with their own process are recognized by their file name: HyperFlow 8-step (pruned AdaLN offsets) and Regenerate 2K IC
         hyperflow_lora_path, hyperflow_lora_1 = _selected_lora(loras_selected, loras_slists, H3_HYPERFLOW_LORA, 1)
         hyperflow_lora_2 = _selected_lora(loras_selected, loras_slists, H3_HYPERFLOW_LORA, 2)[1] if two_phases else 0.0
+        if anyflow and (two_phases or sample_solver != "euler" or float(shift) != 12 or starting_sigma is not None
+                        or any(grid is not None for grid in custom_sigmas or ()) or self.transformer.cache is not None
+                        or hyperflow or hyperflow_lora_1 or self.transformer.pdd_num_steps is not None or self.transformer.dwd_head is not None
+                        or self.image_model or self.source_edit or self.audio_only or self.transformer.control_layers):
+            raise ValueError("AnyFlow 2.0 requires the matching H3 base model, one Euler phase, shift 12, No Skipping and empty Custom Sigmas.")
         hyperflow_lora = self._hyperflow_lora_offsets(hyperflow_lora_path) if hyperflow_lora_1 or hyperflow_lora_2 else None
         hyperflow_phase_1, hyperflow_phase_2 = hyperflow or bool(hyperflow_lora_1), two_phases and (hyperflow or bool(hyperflow_lora_2))
         regenerate_ic = two_phases and bool(_selected_lora(loras_selected, loras_slists, H3_REGENERATE_IC_LORA, 2)[1])
@@ -941,7 +951,7 @@ class MiniMaxH3Pipeline:
                 raise ValueError(f"This pi-H3 DWD model generates videos in one phase of exactly {self.transformer.dwd_steps} Euler steps on its own schedule, "
                                  "without custom sigmas, step skipping or VAE upsampling")
             shift = 12.0
-            custom_sigmas = [pi_h3_sigmas(sampling_steps, shift)]
+            custom_sigmas = [pi_h3_sigmas(sampling_steps, self.transformer.dwd_release, shift)]
         phase_1_sigmas = (h3_image_sigmas(int(sampling_steps)) if self.h3_image else  # 6 steps: the grid of the output heads; others: the pDMD grid
                           custom_sigmas[0] if custom_sigmas and custom_sigmas[0] is not None else p_h3_image_sigmas(int(sampling_steps)) if self.image_model else VIGGLE_REMAKE_SIGMAS[self.remake_mode] if self.remake_mode
                           else hyperflow_video_sigmas(sampling_steps) if hyperflow_phase_1 else None)
@@ -1415,7 +1425,9 @@ class MiniMaxH3Pipeline:
             if not pdd or int(sampling_steps) != len(fasth3["pdd_step_indices"]) - 1 or sample_solver != "euler":
                 raise ValueError(f"MiniMax H3 FastH3 requires exactly {len(fasth3['pdd_step_indices']) - 1} PDD inference steps with the Euler sampler")
             shift, grid_max_t = float(fasth3["video_scheduler_shift"]), float(fasth3.get("grid_max_t", 1.0))
-        if starting_sigma is None:
+        if anyflow:
+            base_sigmas = raw_schedule(0.6, self.device)
+        elif starting_sigma is None:
             base_sigmas = torch.linspace(1.0, 0.0, int(sampling_steps) + 1, dtype=torch.float32, device=self.device)
         else:
             starting_sigma = float(starting_sigma)
@@ -1568,7 +1580,10 @@ class MiniMaxH3Pipeline:
                     self._set_interrupt_state()
                     self._check_abort()
                     payload["attention_sparsity"] = tau_start + (SOL_ATTN_TAU_END - tau_start) * step / tau_denominator
-                    offload.set_step_no_for_lora(self.transformer, step)
+                    if anyflow:
+                        payload["output_lora_steps"] = (anyflow[step], step)
+                    else:
+                        offload.set_step_no_for_lora(self.transformer, step)
                     if pdd:
                         self.transformer.final_layer.video_out.set_plan(stage_pdd_video_plans[step:step + 1])
                         self.transformer.final_layer.audio_out.set_plan(stage_pdd_audio_plans[step:step + 1])

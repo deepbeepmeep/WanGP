@@ -142,7 +142,7 @@ class WorkspaceSupport:
                 captured = capture_gallery(self._state['gen'])
                 changed = self.workspaces.save(self.workspace_id, captured)
                 record = self.workspaces.get(self.workspace_id)
-                if record['gallery'] != captured:
+                if changed and record['gallery'] != captured:  # a selection leaves the manifest's files as they are
                     gallery = load_gallery(record, self._workspace_settings)
                     # Retained missing files change the manifest, not the live view.
                     # Keep its lists and metadata stable while generations record outputs.

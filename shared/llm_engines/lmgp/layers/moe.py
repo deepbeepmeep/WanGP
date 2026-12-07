@@ -65,11 +65,11 @@ class SoftmaxRouter(nn.Module):
         return ids, weights if self.scaling == 1 else weights * self.scaling
 
 
-def routed_experts(experts, x, ids, weights, packed=None, meanwhile=None):
+def routed_experts(experts, x, ids, weights, packed=None, meanwhile=None, fused=None):
     """[rows, hidden] sum of the selected experts in x's dtype (float32 accumulation). meanwhile: work of the caller that does not read the result, queued while the CPU computes its
-    experts (a decoding pass), else run first."""
+    experts (a decoding pass), else run first. fused: for a pass experts.fused_pass() accepts, what its kernels do in the caller's place (ExpertBank.queue_forward)."""
     if x.is_cuda and x.shape[0] <= QUEUED_ROWS:
-        return experts.queue_forward(x, ids, weights, packed, meanwhile)
+        return experts.queue_forward(x, ids, weights, packed, meanwhile, fused)
     if meanwhile is not None:
         meanwhile()
     return experts(x, ids, weights, packed)

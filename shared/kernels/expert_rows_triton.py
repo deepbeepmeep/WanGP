@@ -632,6 +632,87 @@ def count_pairs(ids, counts):
     torch.autograd.graph.increment_version(counts)
 
 
+MOE_PARTS = int(os.environ.get("WGP_FN_MOE_PARTS", 1 if "parts" in os.environ.get("WGP_FN_ENABLE", "").split(",") and "experts1" in os.environ.get("WGP_FN_PARTS", "").split(",") else 2))  # (1 with the LM decoding parts, whose mix is BF16: the reference engine's rounding) decoding windows of NVFP4 experts on the GGUF kernels' tensor-core kernels (routed_iq.nvfp4_moe, qwengine's design): float32 activations as two exact BF16 parts (4.4e-6 against float64; BF16 activations 3e-3)
+MOE_ROWS = 16  # rows of a decoding or verification pass at most; every pass up to it takes these kernels, so that a row's result does not depend on the window size
+MOE_SHAPES = ((2048, 512, 8),)  # (hidden, intermediate, top k) the kernels are compiled for: Qwen4-35B-A3B
+
+
+WGP_MOE = "wgp_moe" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # WGPKernels' moe library before the GGUF kernels' routed library (the same kernels, the same bits), until the switches are removed
+
+
+@cache
+def _moe_library(device, shape=MOE_SHAPES[0]):
+    """The library of the NVFP4 window kernels for experts of shape (hidden, intermediate, top k) where they were measured faster, RTX 50 desktop GPUs (compute capability
+    12.0): WGPKernels' moe library when it is installed and holds the shape, else the GGUF kernels' routed library (Qwen4's shape)."""
+    if "nvfp4_moe" in _DISABLED or torch.version.hip is not None or torch.cuda.get_device_capability(device) != (12, 0):
+        return None
+    try:
+        from wgpkernels import moe
+    except ImportError:
+        moe = None
+    if WGP_MOE and moe is not None and moe.supported(*shape):
+        return moe
+    try:
+        from llamacpp_gguf_cuda import routed_iq
+    except ImportError:
+        return None
+    return routed_iq if hasattr(routed_iq, "supports_nvfp4_moe") and routed_iq.supports_nvfp4_moe() else None
+
+
+def window_moe(device, hidden, intermediate, topk, tokens):
+    """Whether a pass of tokens rows of gated NVFP4 experts without soft caps runs through window_experts on device."""
+    return tokens <= MOE_ROWS and (hidden, intermediate, topk) in MOE_SHAPES and _moe_library(device, (hidden, intermediate, topk)) is not None
+
+
+def window_experts(x, ids, probabilities, pointers, intermediate, out=None, counts=None, fused=None):
+    """float32 [tokens, hidden] sum of the selected experts having GPU copies (zero for the others, and for ids of -1), as forward(): each distinct expert of the pass read once, on the tensor cores,
+    a row's result independent of the other rows. No host read: graph-safe. A pass staged() accepts also takes fused (a Fused: x BF16 or float32 as it is, ids int32 and
+    probabilities float32 contiguous) and counts (int32 [experts]: counts[expert] += the pairs routed to it, as count_pairs)."""
+    library = _moe_library(x.device, (x.shape[1], intermediate, ids.shape[-1]))
+    if fused is not None:
+        act = torch.empty(8 * ids.shape[-1], MOE_PARTS, intermediate, dtype=torch.bfloat16, device=x.device)
+        library.nvfp4_moe_stage(1, x, ids, probabilities, pointers, intermediate, act, parts=MOE_PARTS, bf16_rows=bool(_BF16_ROWS), counts=counts)
+        if counts is not None:
+            torch.autograd.graph.increment_version(counts)
+        shared = fused.join()  # queued by the caller beside the first launch: the second reads it
+        library.nvfp4_moe_stage(2, x, ids, probabilities, pointers, intermediate, act, parts=MOE_PARTS, state=fused.state, weights=fused.weights, shared=shared)
+        torch.autograd.graph.increment_version(fused.state)
+        return out
+    if _BF16_ROWS and MOE_PARTS > 1 and getattr(library, "supports_nvfp4_moe_bf16_rows", lambda: False)():
+        return library.nvfp4_moe(x, ids, probabilities, pointers, intermediate, out=out, parts=MOE_PARTS, bf16_rows=True)
+    return library.nvfp4_moe(x, ids, probabilities, pointers, intermediate, out=out, parts=MOE_PARTS)
+
+
+_BF16_ROWS = False
+
+
+def staged(device, tokens):
+    """Whether window_experts takes counts and fused for a pass of tokens rows on device (the kernel library's two launches apart)."""
+    library = _moe_library(device)
+    return tokens <= 8 and library is not None and getattr(library, "supports_nvfp4_moe_stages", lambda: False)()
+
+
+class Fused:
+    """What the caller of a pass of at most 8 rows with every expert in VRAM leaves to the experts' two kernels (window_experts): the rows are read as they are (BF16, or
+    float32); join() is called between the two launches and returns the shared expert's output, float32 [tokens, hidden], complete on the current stream (the caller
+    queues it beside the first launch); the second kernel then adds the experts' sum into the residual streams with it, state float32 [tokens, streams * hidden] +=
+    (sum + shared) * weights [tokens, streams], as hyper_connection_triton.combine_ with a gate of ones (bit for bit), and writes nothing else."""
+    def __init__(self, state, weights, join):
+        self.state, self.weights, self.join = state, weights, join
+
+
+class bf16_rows:
+    """Inside this block the rows given to window_experts hold BF16 values (a float32 copy of BF16 rows): the kernels read them as one part instead of the parts of a
+    float32 value, for the same results and less tensor-core work."""
+    def __enter__(self):
+        global _BF16_ROWS
+        _BF16_ROWS = True
+
+    def __exit__(self, *exception):
+        global _BF16_ROWS
+        _BF16_ROWS = False
+
+
 from shared.kernels.triton_compilation_log import install_triton_compilation_logger  # noqa: E402
 
 install_triton_compilation_logger()

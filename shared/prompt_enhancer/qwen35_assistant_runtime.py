@@ -1,6 +1,7 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -12,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 import torch
+from mmgp import pinned, transfer
 from tqdm import tqdm
 
 from shared.llm_engines.lmgp import SamplingParams
@@ -979,16 +981,25 @@ class Qwen35AssistantRuntime:
         sources = [tensor.detach().as_subclass(torch.Tensor) for module in self._get_linear_state_modules() for tensor in (module.conv_state_buffer, module.recurrent_state_buffer)]
         if not sources:
             return []
-        stream = torch.cuda.current_stream(sources[0].device) if sources[0].is_cuda else None
-        saved = [torch.empty_like(source, device="cpu", pin_memory=stream is not None) for source in sources]
-        try:
+        # in ordinary RAM: a snapshot may be kept for long (rewind points, conversations kept in RAM), and freed locked blocks of pin_memory would stay
+        # locked outside MMGP's budget; the GPU copies go through the model's reusable locked staging (MMGP's "lm" budget), pageable RAM if refused
+        saved = [torch.empty(source.shape, dtype=source.dtype, device="cpu") for source in sources]
+        staging = None
+        if sources[0].is_cuda:
+            if getattr(self.model, "_linear_state_staging", None) is None:
+                self.model._linear_state_staging = pinned.Buffer("lm")
+            starts = list(itertools.accumulate((-(-source.numel() * source.element_size() // 256) * 256 for source in sources), initial=0))
+            staging = self.model._linear_state_staging.get(starts[-1])
+        if staging is None:
             for target, source in zip(saved, sources):
-                target.copy_(source, non_blocking=stream is not None)
-        finally:
-            # Pinned destinations plus same-stream ordering: finish every transfer before
-            # a caller can read the snapshot, mutate the source, or release the runtime.
-            if stream is not None:
-                stream.synchronize()
+                target.copy_(source)
+        else:
+            views = [staging[start:start + source.numel() * source.element_size()].view(source.dtype).view(source.shape) for start, source in zip(starts, sources)]
+            for view, source in zip(views, sources):
+                view.copy_(source, non_blocking=True)
+            torch.cuda.current_stream(sources[0].device).synchronize()  # every transfer done before the snapshot is read or the source changes
+            for target, view in zip(saved, views):
+                transfer.ram_copy_(target, view)
         return [{"conv": saved[index], "recurrent": saved[index + 1]} for index in range(0, len(saved), 2)]
 
     def _get_live_llm(self):

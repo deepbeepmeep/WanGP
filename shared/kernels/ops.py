@@ -1136,3 +1136,17 @@ def matrix_rms_rope(x_list, weight, freqs, eps=1e-6):
     x = x * x.square().mean(-1, keepdim=True).add(eps).rsqrt() * weight.float()
     pairs = x.unflatten(-1, (-1, 2)).unsqueeze(-2)
     return (freqs[..., 0] * pairs[..., 0] + freqs[..., 1] * pairs[..., 1]).flatten(-2).to(dtype)
+
+
+def token_conv(x, base, delta, group, residual=None):
+    """The grouped convolution along the tokens of DFlash2 drafters: out[b, t, c] = sum over taps k of (base[k, c] + delta[b, t, k, c // group]) * x[b, t - k, c],
+    x (B, T, C) 16-bit with unit channel stride, base (taps, C), delta (B, T, taps, C // group) with unit group stride; added in place to residual when given. One Triton
+    pass in FP32 rounded once (token_conv_triton); None where it cannot run (the caller keeps its own path)."""
+    if (not cuda_inference(x, dtypes=(torch.bfloat16, torch.float16)) or x.stride(-1) != 1 or delta.stride(-1) != 1 or base.device != x.device
+            or not choose("Token Convolution", owned_triton=True)):
+        return None
+    try:
+        from . import token_conv_triton
+    except ImportError:  # no Triton
+        return None
+    return token_conv_triton.token_conv(x, base.contiguous(), delta, group, residual)

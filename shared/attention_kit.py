@@ -30,7 +30,7 @@ from collections import namedtuple
 
 import torch
 from tqdm import tqdm
-from mmgp import allocator, cuda_graphs, offload, runtime
+from mmgp import allocator, auto_preload, cuda_graphs, offload, runtime
 
 from shared import sparge_core
 from shared.attention import get_default_attention_mode, pay_attention, sage_staged, sage_attention_mask, launch_waves, fp4_geometry, dense_staged, kv_first_staged, owned_query_staged, prefix_staged, cudnn_pays
@@ -43,7 +43,7 @@ except ImportError:  # Triton not installed: the PyTorch paths
     _kv_triton = None
 
 CHUNKER_CONFIG_KEY = "inputs_chunker"  # Smart Inputs Chunker (Performance tab): "off", "auto", "on", "extreme"
-CHUNKER_CHOICES = [("Off", "off"), ("Auto: only when the allocated VRAM would run short (Extreme if it must)", "auto"), ("Standard: always, at the best speed for the VRAM saved", "on"),
+CHUNKER_CHOICES = [("Off", "off"), ("Auto: only when the VRAM would run short with the model's weights streamed from RAM (Extreme if it must)", "auto"), ("Standard: always, at the best speed for the VRAM saved", "on"),
                    ("Extreme: the lowest VRAM, a few heads at a time (slower)", "extreme")]
 CHUNKER_DEFAULT = "auto"
 _TARGET_GROUPS = (1, 4, 8, 16)
@@ -120,22 +120,28 @@ AUTO_MARGIN = (512 << 20, 0.10)  # Auto leaves at least this much of the card fr
 _needed = {}  # Auto: kind of call -> whether it is chunked (decided at its first call, kept: a CUDA graph records that decision)
 
 
-def _auto_room(device):
+def _auto_room(device, owner=None):
     """Auto: the bytes new allocations may take: the card (the GPU's VRAM, or the --max-vram card) less AUTO_MARGIN and the VRAM allocated
     now (weights included), and with the MMGP VRAM allocator never more than what it may still take (its room: the VRAM other programs
     leave, the --max-vram limit) less AUTO_MARGIN's bytes. Its reserved VRAM not allocated does not count: chunks of earlier phases (the
-    text encoders, the VAE) that a large allocation cannot use (H3 1080p, 0.85 GiB of them: the 1.47 GiB of out_proj's kept input failed)."""
+    text encoders, the VAE) that a large allocation cannot use (H3 1080p, 0.85 GiB of them: the 1.47 GiB of out_proj's kept input failed).
+    The weights that leave VRAM for an allocation count as free, so that the room is that of the model with its blocks streamed (mmgp
+    runtime.pass_weight_bytes; owner: a module of the model, by default the one running): the blocks its preload keeps there, less the
+    slots of the streamed ones still to allocate, and the VRAM of the models parked or kept loaded that do not run. Whatever was loaded
+    when a call is first met, an input is chunked only once keeping blocks in VRAM no longer competes with it: inputs that large make each
+    block run long enough to hide its transfer."""
     card, allocated = torch.cuda.get_device_properties(device).total_memory, torch.cuda.memory_allocated(device)
-    room = card - max(AUTO_MARGIN[0], AUTO_MARGIN[1] * card) - allocated
+    given = runtime.reclaimable_vram() - runtime.pass_weight_bytes(owner)
+    room = card - max(AUTO_MARGIN[0], AUTO_MARGIN[1] * card) - allocated + given
     if allocator.active == "vmm":
-        room = min(room, allocator.room(device) - AUTO_MARGIN[0])
+        room = min(room, allocator.room(device) + given - AUTO_MARGIN[0])
     return room
 
 
 def chunking_needed(device, extra_bytes, kind):
     """Whether a call chunks its inputs (splits its heads, cuts its rows): always with "on", never with "off". With "auto", only where
-    the whole input would not fit: extra_bytes, what the unchunked path adds, above _auto_room. Decided once per kind of call (shape,
-    tokens), at its first call."""
+    the whole input would not fit even with the blocks of the model streamed: extra_bytes, what the unchunked path adds, above
+    _auto_room (the blocks kept in VRAM give way first). Decided once per kind of call (shape, tokens), at its first call."""
     if chunker != "auto":
         return chunker in ("on", "extreme")
     needed = _needed.get(kind)
@@ -163,8 +169,7 @@ def plan_extreme(owner, device, dtype, rows, hidden, heads, kv_heads, head_dim, 
     in the extreme mode where the chunked attention ("on") would not fit, for the blocks run inside this context: groups of 2 key / value
     heads where they fit, else of 1 (the lowest VRAM). Decided at the first extreme_low_vram() inside it (the graph gate at the first
     graphed block call, or the model's block), once MMGP has loaded that block's weights: their format says what the attention keeps.
-    The estimates follow the shapes: the VRAM allocated then and what a pass over the blocks adds for its weights (mmgp
-    runtime.pass_weight_bytes: streamed blocks' slots, less the preloaded blocks the VRAM pressure releases), plus the attention's peak
+    The estimates follow the shapes: the room of the model with its blocks streamed (_auto_room), and the attention's peak
     of each mode: chunked, its normalized input whole (rows x hidden, 16-bit), prepared in place, beside out_proj's kept input (INT8
     where its format keeps it so: column_input) and the q / k / v of its largest group (MOST_GROUPS groups); extreme, out_proj's kept
     input, a group's q / k / v, half a range of rows (EXTREME_RANGE_BYTES), the LoRA products of every row (q / k / v, and out_proj's
@@ -206,7 +211,7 @@ def extreme_low_vram():
     key = (rows, hidden, heads, kv_heads, head_dim, rank_qkv, rank_out, dtype)
     level = _extreme_levels.get(key)
     if level is None:
-        budget = _auto_room(device) - runtime.pass_weight_bytes(owner)
+        budget = _auto_room(device, owner)
         inner = rows * heads * head_dim  # out_proj's input: kept in INT8 by its weight format where it can (column_input), else in 16 bits
         kept = inner + inner // 128 * 4 if out_proj is not None and ops.column_input(out_proj, rows, dtype, device) is not None else inner * 2
         group = lambda h: rows * h * head_dim * 2 * (heads // kv_heads + 2)
@@ -1933,3 +1938,4 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
 
 
 cuda_graphs.register_key(_graph_key)
+auto_preload.register_setting(lambda: chunker)  # the dynamic preload measures the activations of each mode apart

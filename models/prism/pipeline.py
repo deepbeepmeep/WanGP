@@ -12,7 +12,9 @@ from tqdm import tqdm
 from transformers import T5TokenizerFast, UMT5EncoderModel
 
 from models.wan.modules.vae import WanVAE
-from shared.utils.phase_progress import check_abort, generation_progress, set_phase_status, text_encoding_progress
+from functools import partial
+from shared.utils.layerwise_encoding import encode_together
+from shared.utils.phase_progress import check_abort, generation_progress, set_phase_status
 from shared.utils.text_encoder_cache import TextEncoderCache
 from shared.utils.loras_mutipliers import get_model_switch_steps, update_loras_slists
 from .audio_vae import AudioVAE
@@ -61,8 +63,9 @@ class PrismPipeline:
     def _encode_text(self, prompts):
         cleaned = [re.sub(r'\s+', ' ', html.unescape(html.unescape(ftfy.fix_text(text))).strip()).strip() for text in prompts]
         tokens = self.tokenizer(cleaned, padding='max_length', max_length=512, truncation=True, return_attention_mask=True, return_tensors='pt').to(self.device)
-        with text_encoding_progress(self.text_encoder.encoder.block, prompt_count=len(prompts)):
-            encoded = self.text_encoder(input_ids=tokens.input_ids, attention_mask=tokens.attention_mask).last_hidden_state
+        def encode(row):
+            return self.text_encoder(input_ids=tokens.input_ids[row:row + 1], attention_mask=tokens.attention_mask[row:row + 1]).last_hidden_state
+        encoded = torch.cat(encode_together([partial(encode, row) for row in range(len(prompts))], self.text_encoder.encoder.block))
         for i, length in enumerate(tokens.attention_mask.sum(-1).tolist()):
             encoded[i, length:] = 0
         check_abort()
@@ -96,7 +99,7 @@ class PrismPipeline:
         prompts = [input_prompt, alt_prompt or input_prompt]
         if use_negative:
             prompts.append(n_prompt)
-        embeddings = self.text_cache.encode(self._encode_text, prompts, device=device)
+        embeddings = self.text_cache.encode(self._encode_text, prompts, device=device, parallel=True)
         contexts = [(embeddings[0][None], embeddings[1][None])]
         if use_negative:
             contexts.append((embeddings[2][None], embeddings[2][None]))

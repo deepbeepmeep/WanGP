@@ -1,11 +1,16 @@
 # Copyright (c) 2024-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
-"""Read ahead of mapped weights that a drive must read, before copies that split them across threads (Windows): cold_ranges finds them,
-prefetch_ranges reads them with large requests, read_later on a thread of its own while other blocks are copied (ahead_bytes: how far)."""
+"""Read ahead of mapped weights that a drive must read, before copies that split them across threads: cold_ranges finds them,
+prefetch_ranges reads them with large requests, read_later on a thread of its own while other blocks are copied (ahead_bytes: how far).
+Then the reads of the weights from their checkpoint files themselves, by the drive (direct) or through the file cache (buffered), and the
+modes that choose between them. Windows and Linux each have their system calls behind the same functions."""
 import ctypes
 import itertools
 import json
 import mmap
+import os
+import platform
 import random
+import re
 import string
 import sys
 import threading
@@ -16,11 +21,13 @@ from pathlib import Path
 from tqdm import tqdm
 
 _random = random.Random()  # its own: draws from the global generator would change the seeds a program draws after them
+_LINUX = sys.platform.startswith("linux")
 
 
 MAX_RANGES = 128  # ranges per prefetch call, and per pinning batch
 COLD_SEGMENT = 16 * 2**20  # cold_ranges checks one page of each segment of this size
 SEGMENT_SAMPLES = 8  # pages drawn per segment by disk_runs, one per eighth: a segment is in RAM only if they all are
+VERIFY_SEGMENTS = 8  # disk_runs: once the drive read a page, a page is touched again every this many segments (128 MiB): what follows may be in the file cache
 COLD_TOUCH_NS = 40_000  # a first touch slower than this was read from a drive (soft faults: a few microseconds)
 COLD_PIECE = 64 * 2**20  # cold copies read ahead one piece of this size at a time
 READ_LATER_PIECE = 256 * 2**20  # read_later's requests: on a 5 GB/s NVMe drive, one 512 MB prefetch read at 6.6 GB/s, 64 MB ones in sequence at 4.6 GB/s
@@ -81,19 +88,40 @@ def _windows_cold_hints():
     return resident, prefetch, on_disk
 
 
+def _linux_cold_hints():
+    # resident: in the page cache (mincore on the mapped file), whatever process read it: Linux counts those pages as available, and a
+    # page outside it is on a drive (on_disk: always). For a file that this user neither owns nor may write, the kernel answers "in RAM"
+    # for every page (register_view leaves such files out). No prefetch: the copies from a mapping keep the kernel's own read-around
+    # (asking for the ranges with madvise first read a real drive at 3.6 GB/s against 5.6 GB/s for the faults alone, 8 MiB of read-ahead)
+    libc = ctypes.CDLL(None, use_errno=True)
+    mincore = libc.mincore
+    mincore.argtypes, mincore.restype = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_ubyte)], ctypes.c_int
+    page = mmap.PAGESIZE
+    def resident(addresses):
+        flag, found = ctypes.c_ubyte(), []
+        for address in addresses:
+            if mincore(address // page * page, page, ctypes.byref(flag)):
+                raise OSError(ctypes.get_errno(), f"mincore: {os.strerror(ctypes.get_errno())}")
+            found.append(flag.value & 1)
+        return found
+    return resident, lambda ranges: None, lambda addresses: True
+
+
 _cold_hints = None  # (resident, prefetch, on_disk) of this system, False when it has none or after an error
 
 # Windows: threads faulting in the same mapped file read it 64 KiB at a time, ten times slower than one sequential reader on a hard disk and
 # twice on an NVMe drive, which made the weights that RAM cannot keep (a model larger than the RAM left to it) slow to stage at each step.
 # Copies split across threads first read what a drive must read with prefetch_ranges (large requests), then the threads copy from RAM. Where
 # RAM is short, the copy follows the prefetch closely (pieces of COLD_PIECE): data read too far ahead would lose its pages before being copied.
-# Linux reads around each fault (several hundred KiB per request with the same three threads) and keeps its own behavior.
+# Linux reads around each fault (several hundred KiB per request with the same three threads) and keeps its own behavior for the copies from a
+# mapping: cold_ranges finds nothing there, prefetch_ranges and read_later do nothing. Its hints only tell what is in the page cache (disk_runs),
+# for the weights read from their file itself (direct and buffered reads, below).
 
 
 def _hints():
     global _cold_hints
     if _cold_hints is None:
-        _cold_hints = (_windows_cold_hints() if sys.platform == 'win32' else None) or False
+        _cold_hints = (_windows_cold_hints() if sys.platform == 'win32' else _linux_cold_hints() if _LINUX and not _direct_off else None) or False
     return _cold_hints
 
 
@@ -107,7 +135,7 @@ def cold_ranges(ranges):
     """The parts of ranges ((address, byte count), in copy order) that a drive must read, as page-aligned [start, end] lists: empty when all
     of them are in RAM or the system offers no hints. Costs a query of one page per COLD_SEGMENT, and one first touch when some are not
     in the working set (Windows)."""
-    hints = _hints()
+    hints = not _LINUX and _hints()
     if not hints:
         return []
     page = mmap.PAGESIZE
@@ -135,6 +163,23 @@ def cold_ranges(ranges):
         return []
 
 
+def resident_bytes(ranges):
+    """About how many bytes of ranges ([start, end] address pairs of mapped weights) are in this process' working set: RAM counted as used,
+    not as available, that the system takes back like the file cache. One page queried per COLD_SEGMENT; 0 without the system's hints, and
+    elsewhere than on Windows: the available RAM already counts the pages of mapped files."""
+    if sys.platform != "win32":
+        return 0
+    hints = _hints()
+    segments = [(start, min(end, start + COLD_SEGMENT)) for first, end in ranges for start in range(first, end, COLD_SEGMENT)]
+    if not hints or not segments:
+        return 0
+    try:
+        return sum(end - start for (start, end), present in zip(segments, hints[0]([start for start, _ in segments])) if present)
+    except OSError as error:
+        _disable(error)
+        return 0
+
+
 def ram_short():
     """Whether the pages of mapped weights should leave the working set: the available RAM is under the floor of the pinned pool. Elsewhere than on Windows the available RAM already counts them."""
     if sys.platform != "win32":
@@ -156,7 +201,7 @@ def drop_behind(ranges):
 
 def prefetch_ranges(ranges):
     """Reads ranges ([start, end] address pairs) into RAM with large requests."""
-    hints = _hints()
+    hints = not _LINUX and _hints()
     if not hints or not ranges:
         return
     page = mmap.PAGESIZE
@@ -175,7 +220,7 @@ def prefetch_ranges(ranges):
 # READ_AHEAD_SECONDS, measured once per volume of this PC and kept in ~/.triton/autotune/mmgp_drive_speed.json
 
 _SPEED_PATH = Path.home() / ".triton" / "autotune" / "mmgp_drive_speed.json"
-_SPEED_VERSION = 1
+_SPEED_VERSION = 3  # 3: the direct reads probe no longer runs beside a load's reads ahead, on weights they had brought to RAM (_probe_gain)
 _speeds = None  # volume name -> {"drive": letter, "bytes_per_second": speed, and the direct reads probe's "direct" (bool), "direct_bytes_per_second",
 # "mapped_bytes_per_second"}, False when its measure failed in this session; None until loaded
 _devices = {}  # NT device name (\Device\HarddiskVolume3) -> drive letter (C:)
@@ -193,8 +238,38 @@ def _windows_volumes():
     return mapped_name, dos_device, volume_name
 
 
+_linux_drives = {}  # checkpoint path -> (name of its drive, mount point, path)
+
+
+def _linux_drive(path):
+    # (name of its drive, mount point, path) of a checkpoint file: the mount that holds it (the longest mount point of the mount table that
+    # is a parent of it, the last one mounted there) names the drive in the messages, and with its device in the measures kept from a
+    # session to the next
+    found = _linux_drives.get(path)
+    if found is None:
+        mount, device = "/", ""
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as table:
+                for line in table:
+                    fields = [re.sub(r"\\([0-7]{3})", lambda code: chr(int(code.group(1), 8)), field) for field in line.split()]  # a space is written \040
+                    if (path == fields[4] or path.startswith(fields[4].rstrip("/") + "/")) and len(fields[4]) >= len(mount):
+                        mount, device = fields[4], fields[fields.index("-") + 2]
+        except (OSError, ValueError, IndexError):
+            return None
+        found = _linux_drives[path] = (f"linux:{device}:{mount}", mount, path)
+    return found
+
+
+def _linux_drive_of(address):
+    view = _view_of(address, 1)  # of a registered view
+    return None if view is None else _linux_drive(view[2])
+
+
 def _drive_of(address):
-    """(volume name, drive letter, file path) of the checkpoint file mapped at address, None when it is not a mapped file of a lettered drive."""
+    """(volume name, drive letter, file path) of the checkpoint file mapped at address, None when it is not a mapped file of a lettered drive.
+    Linux: (a name of its mount point, the mount point, file path) of a registered view."""
+    if _LINUX:
+        return _linux_drive_of(address)
     mapped_name, dos_device, volume_name = _windows_volumes()
     buffer = ctypes.create_unicode_buffer(1024)
     if not mapped_name(ctypes.c_void_p(-1), ctypes.c_void_p(address), buffer, 1024):
@@ -213,8 +288,48 @@ def _drive_of(address):
     return None
 
 
+def _linux_measure(path):
+    size = Path(path).stat().st_size // PROBE_REQUEST * PROBE_REQUEST
+    if size < PROBE_REQUEST * PROBE_DEPTH:
+        return None
+    offsets, read, errors, lock, deadline = iter(range(0, min(size, PROBE_BYTES), PROBE_REQUEST)), [0], [], threading.Lock(), time.perf_counter() + PROBE_SECONDS
+
+    def reads():
+        try:
+            file = os.open(path, os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+        except OSError as error:
+            errors.append(error)
+            return
+        buffer = mmap.mmap(-1, PROBE_REQUEST)  # aligned on a page, as unbuffered reads need
+        try:
+            while time.perf_counter() < deadline:
+                with lock:
+                    offset = next(offsets, None)
+                if offset is None:
+                    return
+                done = os.preadv(file, [buffer], offset)
+                with lock:
+                    read[0] += done
+        except OSError as error:
+            errors.append(error)
+        finally:
+            os.close(file)
+            buffer.close()
+    threads = [threading.Thread(target=reads) for _ in range(PROBE_DEPTH)]
+    started = time.perf_counter()
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if errors:
+        raise errors[0]
+    return read[0] / (time.perf_counter() - started)
+
+
 def _measure(path):
     # sequential reads of the drive itself (unbuffered: whatever the file cache holds), PROBE_DEPTH at a time on threads with handles of their own
+    if _LINUX:
+        return _linux_measure(path)
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.CreateFileW.restype, kernel.CreateFileW.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
     kernel.VirtualAlloc.restype, kernel.VirtualAlloc.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
@@ -299,7 +414,7 @@ def ahead_bytes(address):
     """How much of the weights mapped from the checkpoint at address to read ahead of their copies (read_later): what its drive reads in
     READ_AHEAD_SECONDS. 0 without the system's hints, where RAM is short (pages read too early would leave RAM before their copies) or
     when its drive is unknown."""
-    if not _hints() or ram_short():
+    if _LINUX or not _hints() or ram_short():
         return 0
     speed = drive_speed(address)
     return 0 if speed is None else int(speed * READ_AHEAD_SECONDS)
@@ -317,7 +432,7 @@ def read_later(ranges, owner=None):
     """Reads ranges ([start, end] address pairs of mapped weights) on read_ahead's thread, after the reads asked before, in large requests:
     the parts in RAM already are skipped. owner: who cancels them (cancel_reads)."""
     global _reader
-    if not _hints() or not ranges:
+    if _LINUX or not _hints() or not ranges:
         return
     with _reads_lock:
         if _reader is None:
@@ -371,11 +486,15 @@ class Ahead:
             self._send(group)
 
 
-# Direct reads (Windows): weights mapped from a checkpoint and not in RAM are read by the drive straight into the locked staging slots,
-# unbuffered: no page of the file cache, no CPU copy and no fault per 4 KB page. 5.1-5.3 GB/s from a 5 GB/s NVMe drive with 64 MB slots
-# (4.2 GB/s with 16 MB ones), against 2.5-2.8 GB/s for the mapped copy (3.5 GB/s with read_later). The views of the checkpoints mapped
-# read-only are registered (register_view): their file and offset. An unbuffered read covers whole sectors: the data lands at an address
-# whose sector-aligned start is the read's, the bytes before and after it in its sectors written too
+# Direct reads: weights mapped from a checkpoint and not in RAM are read by the drive straight into the locked staging slots,
+# unbuffered: no page of the file cache, no CPU copy and no fault per 4 KB page. On Windows, 5.1-5.3 GB/s from a 5 GB/s NVMe drive with
+# 64 MB slots (4.2 GB/s with 16 MB ones), against 2.5-2.8 GB/s for the mapped copy (3.5 GB/s with read_later). The views of the
+# checkpoints mapped read-only are registered (register_view): their file and offset. An unbuffered read covers whole sectors: the data
+# lands at an address whose sector-aligned start is the read's, the bytes before and after it in its sectors written too.
+# Linux: the same reads with O_DIRECT, where the file system of the checkpoint takes them (_takes_direct: not a network or virtual one, in
+# which case its weights go through the page cache as before). What differs from Windows is the memory accounting, not the reads: the
+# pages of a mapped file are reclaimed by the kernel like the rest of the page cache and already count as available (no working set to
+# keep them out of: resident_bytes is 0, drop_behind does nothing, a weight in RAM is copied from its mapping whatever the mode).
 
 DIRECT_MIN = 4 * 2**20  # tensors read directly: this size or more
 DIRECT_CHUNK = 64 * 2**20 - 2 * 4096  # data per slot read directly (the slot: 64 MB with a sector before and after)
@@ -387,37 +506,219 @@ _views = []  # (address, end, path, file offset) of the registered views, by add
 _views_lock = threading.Lock()
 _handles = {}  # (thread id, path) -> an unbuffered handle of a direct read thread
 _direct_pool = None
-_direct_off = sys.platform != "win32"
+_env_mode = os.environ.get("MMGP_DIRECT_READS", "").strip().lower()
+# Linux: on x86-64, where it was validated; elsewhere (ARM: the GPUs sharing the system's memory, DGX Spark, Jetson) only when MMGP_DIRECT_READS asks for a mode
+_direct_off = not (sys.platform == "win32" or _LINUX and hasattr(os, "O_DIRECT") and hasattr(os, "preadv")
+                   and (platform.machine().lower() in ("x86_64", "amd64") or _env_mode in ("auto_cache", "auto_direct", "always")))
+_no_direct = {}  # Linux: mount point -> whether its file system refused an unbuffered read
+_untold = set()  # Linux: the folders of checkpoints whose pages in RAM the kernel does not tell and the mounts without a file cache that a message named
+_cacheless = {}  # Linux: mount point -> whether its file system keeps nothing of a file read in the page cache
 
 # Where direct reads are used. On a GPU sharing the system's memory, everywhere: a weight in VRAM is already in RAM, a file cache copy would
-# hold it twice. Elsewhere only where the destination keeps the weights (pinned buffers, blocks kept in VRAM; the callers decide): the file
-# cache keeps what was read for the next pass of a streamed block or the next load, which direct reads would send to the drive again, so a
-# drive is used directly only when it reads clearly faster so than through the mapping (DIRECT_GAIN, probed once per drive: direct_gain).
-# "on": every drive, "off": none. The environment variable MMGP_DIRECT_READS (auto / on / off) takes precedence over set_direct_mode.
-DIRECT_MODES = ("auto", "on", "off")
-DIRECT_GAIN = 1.1  # auto: a drive is read directly when that is this much faster than the mapped copy of data not in RAM
+# hold it twice. Elsewhere the callers decide, weight by weight (offload._reads_drive):
+# The two automatic modes share this: of the weights with no reserved RAM behind them, those the file cache can keep until their next read
+#   (the next pass of a streamed block, the next load of what stays in VRAM) are read through it, which leaves them there; the others are
+#   read by the drive at each use and never enter the cache, which then keeps the first ones (offload._plan_cached). A drive is used directly
+#   only when it reads clearly faster so than through the file cache (DIRECT_GAIN, probed once per drive: direct_gain).
+# "auto_direct" (direct first): what reserved RAM keeps (pinned buffers, pinned pool entries) is read by the drive straight into it: the
+#   fastest first load, and no second copy in the file cache; loaded again after a release (another model took its reserved RAM, the
+#   program started again), it is read by the drive again.
+# "auto_cache" (cache first, the default): what reserved RAM keeps is read through the file cache as well while the
+#   RAM can keep it there beside its locked copy (set_cache_kept), so that a later load finds it in RAM as with direct reads off; by the
+#   drive itself only where the RAM cannot.
+# "always": every weight not in RAM is read by its drive, every drive; "off": none.
+# The environment variable MMGP_DIRECT_READS (one of these names) takes precedence over set_direct_mode.
+#
+# Buffered reads (read_cached): where direct reads are in use, the weights read through the file cache are read by ordinary file reads
+# rather than copied from their mapping. What the cache holds is copied from it, what it does not hold is read by the drive into it, where
+# it stays, and nothing enters this process' working set: a copy from the mapping costs a soft fault per page, then pages that count as
+# used until the system trims them (with the older pages of every program, private ones included, which go to the page file). Measured on
+# a 6.4 GiB checkpoint: in the cache, 13-17 GB/s on 3 threads against 8 GB/s for its first copy from the mapping; not in it, 2.7 GB/s
+# against 1.3-1.6 GB/s for the mapping read ahead. The mapping stays the fastest source of pages already in the working set (24 GB/s): the
+# callers keep it for the blocks read again at every pass (offload._mapped).
+DIRECT_MODES = ("auto_cache", "auto_direct", "always", "off")
+_MODES = {"auto_cache": ("auto", True), "auto_direct": ("auto", False), "always": ("always", False), "off": ("off", False)}  # name -> (mode, cache first)
+CACHED_MIN = 2**16  # buffered reads: this size or more (smaller weights stay memory copies from the mapping)
+_mapped_copies = os.environ.get("MMGP_NO_MMAP_READS", "0").strip() in ("", "0")
+_cached_off = False
+DIRECT_GAIN = 1.1  # auto: weights without a plan for the file cache are read directly from a drive that reads this much faster so than through it (none today)
+DIRECT_TIE = float(os.environ.get("MMGP_DIRECT_TIE", "0.75"))  # (the variable: a comparison switch, 99 = through the file cache as before) auto: what the plan does not keep in the file cache (offload._plan_cached: the weights going to VRAM that it cannot keep until their next
+# read, those reserved RAM keeps and it cannot keep as well) is read directly unless its drive reads less than this share of its buffered speed that way:
+# through the cache it would only push out what the plan keeps there, whatever the speeds
 DIRECT_PROBE_BYTES = 2 * 2**30  # the probe of a drive: up to this much read, half each way,
 DIRECT_PROBE_SECONDS = 0.5  # or for about twice this long on a slow drive
 DIRECT_PROBE_CALL = 128 * 2**20  # the pieces the two ways take in turn
-_env_mode = __import__("os").environ.get("MMGP_DIRECT_READS", "").strip().lower()
-_direct_mode = _env_mode if _env_mode in DIRECT_MODES else "auto"
+_direct_mode, _cache_first = _MODES.get(_env_mode, ("auto", True))  # auto, always or off; of auto: cache first or direct first
+_cache_kept, _kept_spans = {}, []  # cache first: owner -> the (start, end) spans of weights that reserved RAM keeps and the file cache can keep too; all of them, by address
 _gains = {}  # volume name -> whether its drive is read directly (auto), this session; (volume, path) -> False: no part of path out of RAM to probe
 _probe_lock = threading.Lock()
 
 
 def set_direct_mode(mode):
-    """auto (the default): direct reads on a drive where they are clearly faster than the mapped copy (probed once per drive and kept),
-    on: every drive, off: none. MMGP_DIRECT_READS, when set, takes precedence."""
-    global _direct_mode
+    """One of DIRECT_MODES (see above): the names "auto" and "on" of earlier versions meant other things and are refused. MMGP_DIRECT_READS,
+    when set to one of them, takes precedence."""
+    global _direct_mode, _cache_first
     mode = str(mode).strip().lower()
-    if mode not in DIRECT_MODES:
+    if mode not in _MODES:
         raise ValueError(f"direct reads mode must be one of {DIRECT_MODES}, not {mode!r}")
-    if _env_mode not in DIRECT_MODES:
-        _direct_mode = mode
+    if _env_mode not in _MODES:
+        _direct_mode, _cache_first = _MODES[mode]
 
 
 def direct_mode():
+    """auto (either automatic mode), always or off."""
     return "off" if _direct_off else _direct_mode
+
+
+def cache_first():
+    """Whether the automatic mode in use keeps in the file cache what reserved RAM keeps too (auto_cache) rather than read it by the drive (auto_direct)."""
+    return _cache_first and direct_mode() == "auto"
+
+
+def set_cache_kept(owner, spans):
+    """Cache first: the (start, end) spans of owner's weights that reserved RAM keeps and that the file cache can keep beside it (the
+    plan of offload._plan_cached): direct_source answers None for them, so that every read of theirs goes through the file cache."""
+    with _views_lock:
+        if spans:
+            _cache_kept[owner] = sorted(spans)
+        else:
+            _cache_kept.pop(owner, None)
+        _merge_kept()
+
+
+def _merge_kept():
+    # all the owners' spans as one sorted list of spans apart from each other, which _cache_keeps searches: a block's range of pages may
+    # hold a small tensor of another block (the small modules kept with the base), whose own span would hide the rest of the range
+    global _kept_spans
+    merged = []
+    for start, end in sorted(span for kept in _cache_kept.values() for span in kept):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    _kept_spans = merged
+
+
+def _cache_keeps(address):
+    import bisect
+    spans = _kept_spans
+    index = bisect.bisect_right(spans, (address, float("inf"))) - 1
+    return index >= 0 and address < spans[index][1]
+
+
+def set_mapped_copies(allowed):
+    """False (a test switch, as MMGP_NO_MMAP_READS=1): no weight of a registered view is copied from its mapping any more, whatever the
+    direct reads mode: all are read through the file cache (buffered reads) or by their drive, so that the working set holds none."""
+    global _mapped_copies
+    _mapped_copies = bool(allowed)
+
+
+def mapped_copies():
+    return _mapped_copies
+
+
+def warm_mapped():
+    """Linux: what is in RAM of a mapped checkpoint is copied from its mapping whatever the mode (it sits in the page cache, which the
+    mapping reads, and no working set grows with it); only what a drive must read is read from the file. Not with the test switch."""
+    return _LINUX and _mapped_copies
+
+
+def cached_reads():
+    """Whether the weights read through the file cache are read by buffered reads rather than copied from their mapping: where direct reads
+    are in use (not off; a GPU sharing the system's memory keeps its copies, whose pages it drops at once), or everywhere with the test
+    switch (set_mapped_copies)."""
+    if _direct_off or _cached_off:
+        return False
+    if not _mapped_copies:
+        return True
+    from . import runtime
+    return _direct_mode != "off" and not runtime.shared_memory()
+
+
+def _view_of(address, nbytes):
+    import bisect
+    with _views_lock:
+        index = bisect.bisect_right(_views, (address, float("inf"))) - 1
+        return _views[index] if index >= 0 and address + nbytes <= _views[index][1] else None
+
+
+def file_source(address, nbytes):
+    """(path, file offset) of nbytes at address when they lie in a registered view and are worth a buffered read (CACHED_MIN; any size with
+    the test switch that forbids mapped copies), else None."""
+    if _direct_off or nbytes < (CACHED_MIN if _mapped_copies else 1):
+        return None
+    view = _view_of(address, nbytes)
+    return None if view is None else (view[2], view[3] + address - view[0])
+
+
+def _linux_tells(path):
+    # the kernel tells which pages of a mapped file are in RAM only to the file's owner and to who may write it (to the others it answers
+    # "all of them": no weight would ever be found to read from the drive): the views of the other files are not registered, and their
+    # weights are copied from the mapping as with direct reads off
+    try:
+        user = os.geteuid()
+        if user == 0 or os.stat(path).st_uid == user or os.access(path, os.W_OK):
+            return True
+    except OSError:
+        return False
+    folder = os.path.dirname(path)
+    if folder not in _untold and _direct_mode != "off":
+        _untold.add(folder)
+        tqdm.write(f"[MMGP] Direct reads are not used for the checkpoints of {folder}: Linux tells which of their weights are in RAM only for files that this user owns or may write")
+    return False
+
+
+def _linux_caches(address, path, file_offset):
+    # whether the file system of a view's file keeps what is read of it in the page cache, tried once per mount: its first page read through
+    # the cache must then be in RAM. Some keep nothing (9p as WSL mounts the drives of Windows, network and virtual ones mounted without a
+    # cache): every weight would look out of RAM for ever and be read from the file at each pass, where a mapping keeps the pages it has
+    # read. Their views are not registered: their weights are copied from the mapping as with direct reads off
+    hints, drive = _hints(), _linux_drive(path)
+    if not hints or drive is None:
+        return False
+    mount = drive[1]
+    cacheless = _cacheless.get(mount)
+    if cacheless is None:
+        try:
+            file = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                os.pread(file, mmap.PAGESIZE, file_offset)
+            finally:
+                os.close(file)
+            cacheless = _cacheless[mount] = not hints[0]([address])[0]
+        except OSError:
+            return False
+    if cacheless and mount not in _untold and _direct_mode != "off":
+        _untold.add(mount)
+        tqdm.write(f"[MMGP] The file system of {mount} keeps nothing of the files read in the file cache: the weights of its checkpoints are copied from their mapping, as with direct reads off")
+    return not cacheless
+
+
+def _takes_direct(view):
+    # Linux: whether the file system of a view's file takes unbuffered reads (some network and virtual ones refuse them, tmpfs on older
+    # kernels): one sector read once per mount; the weights of one that refuses are read through the file cache
+    drive = _linux_drive(view[2])
+    if drive is None:
+        return False
+    mount = drive[1]
+    refused = _no_direct.get(mount)
+    if refused is None:
+        with _probe_lock:
+            refused = _no_direct.get(mount)
+            if refused is None:
+                try:
+                    file = os.open(view[2], os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+                    try:
+                        with mmap.mmap(-1, SECTOR) as sector:
+                            os.preadv(file, [sector], 0)
+                    finally:
+                        os.close(file)
+                    refused = False
+                except OSError as error:
+                    refused = True
+                    tqdm.write(f"[MMGP] The file system of {mount} does not take direct reads, its weights are read through the file cache: {error}")
+                _no_direct[mount] = refused
+    return not refused
 
 
 def register_view(address, size, path, file_offset):
@@ -425,17 +726,27 @@ def register_view(address, size, path, file_offset):
     which uses: see DIRECT_MODES)."""
     if _direct_off:
         return
+    path = str(Path(path).resolve())
+    if _LINUX and not (_linux_tells(path) and _linux_caches(address, path, file_offset)):
+        return
     import bisect
     with _views_lock:
         _views[:] = [view for view in _views if view[1] <= address or view[0] >= address + size]  # a view whose address was reused
-        bisect.insort(_views, (address, address + size, str(Path(path).resolve()), file_offset))
+        bisect.insort(_views, (address, address + size, path, file_offset))
 
 
 def unregister_view(address):
     """A registered view closed: the handles of its file go with its last view."""
     with _views_lock:
-        paths = {view[2] for view in _views if view[0] == address}
+        closed = [view for view in _views if view[0] == address]
+        paths = {view[2] for view in closed}
+        _cold.clear()  # (its addresses may be another file's next)
         _views[:] = [view for view in _views if view[0] != address]
+        if closed and _kept_spans:  # the spans kept for the file cache that lay in it
+            inside = lambda span: any(view[0] <= span[0] < view[1] for view in closed)
+            for owner in list(_cache_kept):
+                _cache_kept[owner] = [span for span in _cache_kept[owner] if not inside(span)]
+            _merge_kept()
     for path in paths:
         close_direct(path)
 
@@ -450,25 +761,23 @@ def in_view(address):
         return index >= 0 and address < _views[index][1]
 
 
-def direct_source(address, nbytes):
-    """(path, file offset) of nbytes at address when they lie in a registered view and direct reads are on for its drive, else None."""
+def direct_source(address, nbytes, uncached=False):
+    """(path, file offset) of nbytes at address when they lie in a registered view and direct reads are on for its drive, else None.
+    uncached: weights that the plan does not keep in the file cache (auto: read directly unless the drive is clearly slower so; cache first:
+    those of reserved RAM that it keeps there too were left out before, _cache_keeps)."""
     if _direct_off or nbytes < DIRECT_MIN or _direct_mode == "off":
         return None
-    import bisect
-    with _views_lock:
-        index = bisect.bisect_right(_views, (address, float("inf"))) - 1
-        if index < 0 or address + nbytes > _views[index][1]:
-            return None
-        view = _views[index]
-    if _direct_mode == "auto" and not direct_gain(view):
+    view = _view_of(address, nbytes)
+    if view is None or _LINUX and not _takes_direct(view) or _direct_mode == "auto" and (_cache_first and _cache_keeps(address) or not direct_gain(view, uncached)):
         return None
     return view[2], view[3] + address - view[0]
 
 
-def direct_gain(view):
-    """auto mode: whether the drive of view (a registered view) reads data not in RAM clearly faster directly than through the mapping. Always
-    on a GPU sharing the system's memory. Elsewhere probed once per drive of this PC (on the first thread asking: at most twice
-    DIRECT_PROBE_SECONDS), kept in ~/.triton/autotune/mmgp_drive_speed.json with the drive's speed."""
+def direct_gain(view, uncached=False):
+    """auto mode: whether the drive of view (a registered view) reads data not in RAM clearly faster directly than through the file cache
+    (DIRECT_GAIN), or, for weights that the file cache cannot keep (uncached), not clearly slower (DIRECT_TIE). Always on a GPU sharing the
+    system's memory. Elsewhere probed once per drive of this PC (on the first thread asking: at most twice DIRECT_PROBE_SECONDS), kept in
+    ~/.triton/autotune/mmgp_drive_speed.json with the drive's speeds: its ratio of the two decides."""
     from . import runtime
     if runtime.shared_memory():
         return True
@@ -484,12 +793,12 @@ def direct_gain(view):
             if found is None and _gains.get((volume, path)) is None:
                 found = _gains[volume] = _known_gain(volume)
                 if found is None:
-                    found = _probe_gain(view, volume, letter)
+                    found = _quiet(_probe_gain, view, volume, letter)
                     if found is None:
                         _gains[(volume, path)] = False  # all of this file in RAM: another file of the drive probes it
                     else:
                         _gains[volume] = found
-    return bool(found)
+    return found is not None and found is not False and found >= (DIRECT_TIE if uncached else DIRECT_GAIN)
 
 
 def _load_speeds():
@@ -512,86 +821,112 @@ def _save_speeds(letter):
 
 
 def _known_gain(volume):
+    # the drive's speed read directly over its speed through the file cache, None if not probed yet
     entry = _load_speeds().get(volume)
-    return entry.get("direct") if entry else None
+    return entry["direct_bytes_per_second"] / entry["cached_bytes_per_second"] if entry and entry.get("cached_bytes_per_second") and "direct_bytes_per_second" in entry else None
 
 
-def _cold_run(view):
-    """The largest run of view not in RAM (disk_runs), at most DIRECT_PROBE_BYTES from its start; None if none is at least 4 * COLD_SEGMENT."""
+def _cold_pieces(view):
+    """Pieces of DIRECT_PROBE_CALL bytes of view that a drive must read, as addresses, from the end of its largest run not in RAM (disk_runs)
+    backwards: what a load reads last, far from its own reads ahead, and where the file cache's read-ahead of one buffered piece never
+    reaches the next ones. Each is checked as it is asked, four of its pages touched (most of them read by the drive: a fast drive may
+    answer one under COLD_TOUCH_NS): a run outside this process' working set may be in the file cache (read ahead a moment ago), where a
+    buffered read would time the RAM."""
     address, end, _, _ = view
-    runs = disk_runs(address, end - address)
+    hints, runs = _hints(), disk_runs(address, end - address)
     start, stop = max(runs, key=lambda run: run[1] - run[0], default=(0, 0))
-    if stop - start < 4 * COLD_SEGMENT:
-        return None
-    start = -(-start // SECTOR) * SECTOR
-    return start, min(stop, start + DIRECT_PROBE_BYTES)
+    start, page = -(-start // SECTOR) * SECTOR, mmap.PAGESIZE
+    stop = start + (stop - start) // DIRECT_PROBE_CALL * DIRECT_PROBE_CALL
+    for position in range(stop - DIRECT_PROBE_CALL, start - 1, -DIRECT_PROBE_CALL):
+        samples = [(position + DIRECT_PROBE_CALL * part // 8) // page * page for part in (1, 3, 5, 7)]
+        if not any(hints[0](samples)) and sum(hints[2]([sample]) for sample in samples) >= 3:
+            yield position
+
+
+def _quiet(function, *args):
+    """function(*args) on read_ahead's thread, once the read it has in progress ended: none of the reads asked with read_later (a load's
+    reads ahead) runs meanwhile."""
+    global _reader
+    if _LINUX:  # (read_later reads nothing there)
+        return function(*args)
+    with _reads_lock:
+        if _reader is None:
+            _reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mmgp_read_ahead")
+        future = _reader.submit(function, *args)
+    return future.result()
 
 
 def _probe_gain(view, volume, letter):
-    """Times, on parts of view not in RAM, a direct read (read_into, into RAM of its own) and the mapped copy (read ahead in large requests
-    while threads copy, as the copies of the pinned blocks do); True if the first is DIRECT_GAIN faster. None when no part of view is out of
-    RAM (nothing to time). The pages the mapped copy read leave the working set."""
-    from . import offload
+    """Times, on parts of view not in RAM, a direct read (read_into, into RAM of its own) and a buffered read through the file cache
+    (read_cached), the two ways such weights are read: the speed of the first over that of the second. None when no part of view is out
+    of RAM (nothing to time), 0 after an error. A load asks for it in its middle: run through _quiet, on pieces its own reads did not bring to RAM (_cold_pieces).
+    Beside its reads ahead, on the weights they were reading, a 4 GB/s drive timed 15 GB/s 'through the file cache' (the RAM), or both
+    ways slowed with the cache ahead: its direct reads were then turned off for good."""
     started = time.time()
-    first = _cold_run(view)
+    pieces = _cold_pieces(view)
+    first = next(pieces, None)
     if first is None:
         return None
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel.VirtualAlloc.restype, kernel.VirtualAlloc.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
-    kernel.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
-    scratch = kernel.VirtualAlloc(None, DIRECT_PROBE_CALL, 0x3000, 4)
+    if _LINUX:
+        block = mmap.mmap(-1, DIRECT_PROBE_CALL)
+        anchor = ctypes.c_char.from_buffer(block)
+        scratch = ctypes.addressof(anchor)
+    else:
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.VirtualAlloc.restype, kernel.VirtualAlloc.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
+        kernel.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+        scratch = kernel.VirtualAlloc(None, DIRECT_PROBE_CALL, 0x3000, 4)
     if not scratch:
         return None
     # pieces of one run taken in turn by each way: the parts of a drive do not all read at the same speed (old data, a full drive), and
-    # two runs apart would time them as much as the ways. The mapped copy as offload._copy_runs makes it: the piece read ahead in large
-    # requests while threads copy it
-    helpers = ThreadPoolExecutor(max_workers=offload.RING_COPY_THREADS, thread_name_prefix="mmgp_probe_copy")
+    # two runs apart would time them as much as the ways
     try:
+        ctypes.memset(scratch, 0, DIRECT_PROBE_CALL)  # its pages made now: their first touch would be timed with the first piece, a direct read
         times, sizes, deadline = [0.0, 0.0], [0, 0], time.perf_counter() + 2 * DIRECT_PROBE_SECONDS
-        for index, position in enumerate(range(first[0], first[1], DIRECT_PROBE_CALL)):
-            size = min(DIRECT_PROBE_CALL, first[1] - position)
+        for index, position in enumerate(itertools.chain([first], pieces)):
+            size = DIRECT_PROBE_CALL
             began = time.perf_counter()
-            if index % 2 == 0:
-                if not read_into(scratch, (view[2], view[3] + position - view[0]), size):
-                    return False
-            else:
-                prefetch_ranges([(position, position + size)])
-                part = -(-size // offload.RING_COPY_THREADS)
-                for future in [helpers.submit(ctypes.memmove, scratch + start, position + start, min(part, size - start)) for start in range(0, size, part)]:
-                    future.result()
+            if not (read_into, read_cached_into)[index % 2](scratch, (view[2], view[3] + position - view[0]), size):
+                return 0.0
             times[index % 2] += time.perf_counter() - began
             sizes[index % 2] += size
-            if time.perf_counter() > deadline and index % 2:
+            if (time.perf_counter() > deadline or sizes[0] + sizes[1] >= DIRECT_PROBE_BYTES) and index % 2:
                 break
         if not sizes[1]:
             return None
-        direct, copied = sizes[0] / times[0], sizes[1] / times[1]
-        offload._drop_mapped_pages(offload._mapped_pages([(first[0], first[1] - first[0])]))
+        direct, cached = sizes[0] / times[0], sizes[1] / times[1]
     except OSError as error:
-        tqdm.write(f"[MMGP] Direct reads of drive {letter} could not be probed, its weights are copied through the mapping: {error}")
-        return False
+        tqdm.write(f"[MMGP] Direct reads of drive {letter} could not be probed, its weights are read through the file cache: {error}")
+        return 0.0
     finally:
-        helpers.shutdown()
-        kernel.VirtualFree(scratch, 0, 0x8000)
-    gain = direct >= DIRECT_GAIN * copied
+        if _LINUX:
+            del anchor
+            block.close()
+        else:
+            kernel.VirtualFree(scratch, 0, 0x8000)
+    gain = direct / cached
     entry = _speeds.get(volume) or {"drive": letter}
-    entry.update(drive=letter, direct=gain, direct_bytes_per_second=direct, mapped_bytes_per_second=copied)
+    entry.update(drive=letter, direct=gain >= DIRECT_GAIN, direct_bytes_per_second=direct, cached_bytes_per_second=cached)
     _speeds[volume] = entry
     _save_speeds(letter)
-    tqdm.write(f"[MMGP] Drive {letter} reads weights not in RAM at {direct / 1e9:.1f} GB/s directly, {copied / 1e9:.1f} GB/s through the mapping "
-               f"(probed once in {time.time() - started:.1f} s): " + ("direct reads used where the weights are kept" if gain else "the file cache is kept (direct reads off)"))
+    tqdm.write(f"[MMGP] Drive {letter} reads weights not in RAM at {direct / 1e9:.1f} GB/s directly, {cached / 1e9:.1f} GB/s through the file cache "
+               f"(probed once in {time.time() - started:.1f} s): " + ("direct reads used where the weights are kept" if gain >= DIRECT_GAIN else
+               "direct reads used for the weights that RAM cannot keep cached" if gain >= DIRECT_TIE else "the file cache is used (direct reads off)"))
     return gain
 
 
-def _direct_handle(path):
-    key = (threading.get_ident(), path)
+def _direct_handle(path, buffered=False):
+    key = (threading.get_ident(), path, buffered)
     handle = _handles.get(key)
     if handle is None:
-        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-        kernel.CreateFileW.restype, kernel.CreateFileW.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
-        handle = kernel.CreateFileW(path, 0x80000000, 7, None, 3, 0x20000000, None)  # read, shared, existing, no buffering
-        if handle in (None, ctypes.c_void_p(-1).value):
-            raise ctypes.WinError(ctypes.get_last_error())
+        if _LINUX:
+            handle = os.open(path, os.O_RDONLY | os.O_CLOEXEC | (0 if buffered else os.O_DIRECT))  # through the page cache, or unbuffered
+        else:
+            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel.CreateFileW.restype, kernel.CreateFileW.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+            handle = kernel.CreateFileW(path, 0x80000000, 7, None, 3, 0x08000000 if buffered else 0x20000000, None)  # read, shared, existing; through the file cache (sequential scan) or no buffering
+            if handle in (None, ctypes.c_void_p(-1).value):
+                raise ctypes.WinError(ctypes.get_last_error())
         with _views_lock:
             _handles[key] = handle
     return handle
@@ -604,13 +939,15 @@ class _Overlapped(ctypes.Structure):  # its offsets give a synchronous read's po
 _read_file = None
 
 
-def _read_part(path, dst, position, size):
+def _read_part(path, dst, position, size, buffered=False):
     global _read_file
+    if _LINUX:  # the bytes read: fewer than asked at the end of the file only (an unbuffered read), or as the page cache gives them
+        return os.preadv(_direct_handle(path, buffered), [(ctypes.c_char * size).from_address(dst)], position)
     if _read_file is None:
         _read_file = ctypes.WinDLL('kernel32', use_last_error=True).ReadFile
         _read_file.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p]
     done = ctypes.c_ulong()
-    if not _read_file(_direct_handle(path), dst, size, ctypes.byref(done), ctypes.byref(_Overlapped(0, 0, position & 0xFFFFFFFF, position >> 32, None))):
+    if not _read_file(_direct_handle(path, buffered), dst, size, ctypes.byref(done), ctypes.byref(_Overlapped(0, 0, position & 0xFFFFFFFF, position >> 32, None))):
         raise ctypes.WinError(ctypes.get_last_error())
     return done.value
 
@@ -633,16 +970,25 @@ def disk_runs(address, nbytes):
                            ((start // page + (stop - start) // page * part // SEGMENT_SAMPLES, start // page + (stop - start) // page * (part + 1) // SEGMENT_SAMPLES)
                             for part in range(SEGMENT_SAMPLES))}) for start, stop in segments]
         flags = iter(resident([sample for drawn in samples for sample in drawn]))
-        runs, cold = [], False
+        runs, cold, since = [], False, 0
         for (start, stop), drawn in zip(segments, samples):
             outside = [sample for sample, here in zip(drawn, flags) if not here]
             if not outside:
                 continue
             # a touch of a cold page waits behind the drive's other reads (2 ms during a placement): once one was read by the drive, the
-            # next pages out of the working set are taken as on the drive too (the file cache keeps or drops a file's pages by long runs)
-            cold = cold or any(on_disk([sample]) for sample in outside)  # stops at the first one read by the drive
+            # next pages out of the working set are taken as on the drive too (the file cache keeps or drops a file's pages by long runs),
+            # for VERIFY_SEGMENTS segments: then one is touched again, so that no long part the file cache holds is read by the drive
+            if not cold or since >= VERIFY_SEGMENTS:
+                # two pages read by the drive (a single slow touch may be this thread losing its turn: 128 MiB of the file cache went to the drive)
+                slow = 0
+                for sample in outside:
+                    slow += on_disk([sample])
+                    if slow == min(2, len(outside)):
+                        break
+                cold, since = slow == min(2, len(outside)), 0
             if not cold:
                 continue
+            since += 1
             if runs and runs[-1][1] == start:
                 runs[-1][1] = stop
             else:
@@ -684,6 +1030,10 @@ _bounce = threading.local()
 
 def _bounce_buffer():
     buffer = getattr(_bounce, "address", None)
+    if buffer is None and _LINUX:
+        _bounce.block = mmap.mmap(-1, DIRECT_PART)  # aligned on a page: kept for the thread's later reads
+        _bounce.anchor = ctypes.c_char.from_buffer(_bounce.block)
+        buffer = _bounce.address = ctypes.addressof(_bounce.anchor)
     if buffer is None:
         kernel = ctypes.WinDLL('kernel32', use_last_error=True)
         kernel.VirtualAlloc.restype, kernel.VirtualAlloc.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
@@ -730,33 +1080,110 @@ def read_many(reads):
     return True
 
 
-def split_reads(copies):
-    """copies: [(dst, src, nbytes)] of mapped weights. The parts a drive must read of those lying in a registered view with direct reads on
-    for its drive, read by it all at once (read_many); returns the parts left to copy from the mapping, as (dst, src, nbytes), and the
-    bytes read by the drive."""
-    reads, rest = [], []
+def _read_cached(path, dst, position, size):
+    while size:  # a buffered read returns less than asked only at the end of the file
+        done = _read_part(path, dst, position, size, True)
+        if not done:
+            raise OSError(f"short read of {path} at {position}")
+        dst, position, size = dst + done, position + done, size - done
+
+
+def read_cached(reads):
+    """Buffered reads of several (dst, source, nbytes), source as file_source gives it: through the file cache, to any destination, their
+    parts of DIRECT_PART in flight together on the DIRECT_DEPTH threads. False when buffered reads were turned off by an error of the system
+    (the caller copies them from the mapping)."""
+    global _direct_pool, _cached_off
+    if _direct_pool is None:
+        _direct_pool = ThreadPoolExecutor(max_workers=DIRECT_DEPTH, thread_name_prefix="mmgp_direct_read")
+    jobs = [(path, dst + start, file_offset + start, min(DIRECT_PART, nbytes - start)) for dst, (path, file_offset), nbytes in reads for start in range(0, nbytes, DIRECT_PART)]
+    try:
+        if len(jobs) == 1:  # a small weight: on the calling thread, a handoff would cost more than its read
+            _read_cached(*jobs[0])
+        for future in [_direct_pool.submit(_read_cached, *job) for job in jobs] if len(jobs) > 1 else ():
+            future.result()
+    except OSError as error:
+        _cached_off = True
+        tqdm.write(f"[MMGP] Buffered reads of the weights turned off after an error of the system, their mapped copies are used: {error}")
+        return False
+    return True
+
+
+def read_cached_into(dst, source, nbytes):
+    return read_cached([(dst, source, nbytes)])
+
+
+_cold = {}  # (address, bytes) of weights that the plan leaves out of the file cache -> True once a copy found them all on the drive (uncached_runs)
+
+
+def uncached_runs(src, nbytes):
+    """disk_runs for weights that the plan leaves out of the file cache and the drive reads directly: checked at their first copy. Once all of
+    them came from the drive they never entered the file cache (a copy through it forgets them: forget_cold), and their next copies are
+    not checked: two pages touched per tensor at every pass cost a tenth of a pass read from the drive (36 blocks of a 6.5 GB model)."""
+    if _cold.get((src, nbytes)):
+        return [[src, src + nbytes]]
+    runs = disk_runs(src, nbytes)
+    if len(runs) == 1 and runs[0][0] == src and runs[0][1] == src + nbytes:
+        _cold[(src, nbytes)] = True
+    return runs
+
+
+def forget_cold(src, nbytes):
+    _cold.pop((src, nbytes), None)
+
+
+def split_reads(copies, direct=True, mapped=True, uncached=False):
+    """copies: [(dst, src, nbytes)] of weights. Those lying in a registered view are read from their file, all at once: the parts a drive
+    must read by the drive itself (direct, where direct reads are on for its drive: read_many) or else through the file cache
+    (read_cached, where buffered reads are in use: they stay in the cache); the parts in RAM through the file cache too, unless mapped: the
+    caller wants their pages in the working set (a block read again at every pass) and copies them from the mapping. Returns what is left
+    to copy from memory, as (dst, src, nbytes), and the bytes read by the drive directly."""
+    drive, cache, rest, buffered = [], [], [], cached_reads()
+    mapped = mapped or warm_mapped()
     for dst, src, nbytes in copies:
-        source = direct_source(src, nbytes)
-        runs = [] if source is None else disk_runs(src, nbytes)
+        source = direct_source(src, nbytes, uncached) if direct else None
+        file = file_source(src, nbytes) if buffered else None
+        if source is None:
+            _cold.pop((src, nbytes), None)
+        if source is None and (file is None or not mapped):  # nothing to tell apart: all from memory, or all through the file cache
+            if file is None:
+                rest.append((dst, src, nbytes))
+            else:
+                cache.append(((dst, file, nbytes), (dst, src, nbytes)))
+            continue
         position = src
-        for start, end in [*runs, (src + nbytes, src + nbytes)]:
-            if start > position:
-                rest.append((dst + position - src, position, start - position))
-            if end > start:
-                reads.append(((dst + start - src, (source[0], source[1] + start - src), end - start), (dst + start - src, start, end - start)))
+        for start, end in [*(uncached_runs(src, nbytes) if uncached and source is not None else disk_runs(src, nbytes)), (src + nbytes, src + nbytes)]:
+            if start > position:  # in RAM
+                copy = (dst + position - src, position, start - position)
+                if mapped or file is None:
+                    rest.append(copy)
+                else:
+                    cache.append(((copy[0], (file[0], file[1] + position - src), copy[2]), copy))
+            if end > start:  # a drive must read it
+                way, origin = (drive, source) if source is not None else (cache, file)
+                way.append(((dst + start - src, (origin[0], origin[1] + start - src), end - start), (dst + start - src, start, end - start)))
             position = end
-    if reads and not read_many([read for read, _ in reads]):
-        return rest + [copy for _, copy in reads], 0  # turned off by an error of the system: all copied
-    return rest, sum(read[2] for read, _ in reads)
+    read = 0
+    if drive:
+        if read_many([read for read, _ in drive]):
+            read = sum(read[2] for read, _ in drive)
+        else:
+            rest += [copy for _, copy in drive]  # turned off by an error of the system: copied
+    if cache and not read_cached([read for read, _ in cache]):
+        rest += [copy for _, copy in cache]
+    return rest, read
 
 
 
 def close_direct(path=None):
-    """The unbuffered handles of path (all without it), once its last view is closed."""
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    """The handles of path that direct and buffered reads opened (all without it), once its last view is closed."""
+    if _LINUX:
+        close = os.close
+    else:
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        close = kernel.CloseHandle
     with _views_lock:
         if path is not None and any(view[2] == path for view in _views):
             return
         for key in [key for key in _handles if path is None or key[1] == path]:
-            kernel.CloseHandle(_handles.pop(key))
+            close(_handles.pop(key))

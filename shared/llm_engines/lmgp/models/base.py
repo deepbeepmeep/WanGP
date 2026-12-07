@@ -15,6 +15,7 @@ Attributes (class or instance):
 - _lm_engine_adaptive_experts: its GPU experts follow the routing (mmgp elastic residency: the engine folds the routing counts).
 - _lm_engine_measured_drafts: block drafters choose their draft count per window (MeasuredDrafts / ConfidentDrafts) in Auto.
 - _lm_engine_output_size: what forward returns per token, when it is not hidden_size (Flash-Next: its residual streams).
+- _lm_engine_output_dtype: the dtype of what forward returns, when it is not the model's (Flash-Next: float32 streams): the engine's output buffers keep it.
 - lm_engine_prompt_graph_rows: padded sizes of short prompt passes replayed as MMGP graphs (with lm_engine_prompt_graph_ready() and
   lm_engine_prompt_forward(input_ids, positions, outputs, real, draft_features)).
 
@@ -55,7 +56,13 @@ class LMEngineModel(nn.Module):
     _lm_engine_adaptive_experts = False
     _lm_engine_measured_drafts = False
     _lm_engine_output_size = None
+    _lm_engine_output_dtype = None
     lm_engine_prompt_graph_rows = ()
+
+    @property
+    def draft_output(self):
+        """The head a block drafter's hidden states go through (the target's output stage: a model whose output reads more than one hidden state per token gives its head)."""
+        return self.output
 
     def _sequence_positions(self, tokens, device):
         """The positions in the sequence (and the cache) of the tokens of this pass, on the device."""

@@ -305,11 +305,19 @@ class T5Encoder(nn.Module):
         self.apply(init_weights)
 
     def forward(self, ids, mask=None):
+        from shared.utils.layerwise_encoding import run_together
+        if isinstance(ids, list):  # prompts of different lengths
+            return run_together(self._encode(prompt, prompt_mask) for prompt, prompt_mask in zip(ids, mask))
+        # one prompt per row: the blocks run for each of them in turn
+        return torch.cat(run_together(self._encode(ids[row:row + 1], None if mask is None else mask[row:row + 1]) for row in range(ids.size(0))))
+
+    def _encode(self, ids, mask):
         x = self.token_embedding(ids)
         x = self.dropout(x)
         e = self.pos_embedding(x.size(1),
                                x.size(1)) if self.shared_pos else None
         for block in self.blocks:
+            yield
             x = block(x, mask, pos_bias=e)
         x = self.norm(x)
         x = self.dropout(x)
@@ -715,6 +723,6 @@ class T5EncoderModel:
         mask = mask.to(device)
         seq_lens = mask.gt(0).sum(dim=1).long()
         from shared.utils.phase_progress import text_encoding_progress
-        with text_encoding_progress(self.model.blocks, prompt_count=len(texts)):
+        with text_encoding_progress(self.model.blocks, prompt_count=len(texts), calls=len(texts)):
             context = self.model(ids, mask)
         return [u[:v] for u, v in zip(context, seq_lens)]

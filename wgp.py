@@ -9,7 +9,7 @@ _restart_launch = supervise() if __name__ == "__main__" else False
 for _stream in (sys.stdout, sys.stderr): _stream.reconfigure(encoding="utf-8", errors="replace")
 from tqdm import tqdm
 
-WanGP_version = "20.41"
+WanGP_version = "21.00"
 _welcome_message = f" WanGP v{WanGP_version} - Copyright (c) 2024-2026 DeepBeepMeep "
 tqdm.write(f"\033[1m\033[93m{_welcome_message:*^100}\033[0m")
 
@@ -96,9 +96,9 @@ from shared.utils.utils import convert_tensor_to_image, convert_video_tensor_to_
 from shared.utils.utils import calculate_new_dimensions, get_outpainting_dims, get_outpainting_frame_location, get_outpainting_full_area_dimensions, resolve_outpainting_dims
 from shared.utils.utils import has_video_file_extension, has_image_file_extension, has_audio_file_extension, has_mesh_file_extension, has_world_file_extension, has_app_file_extension, MESH_IMPORT_EXTENSIONS, guide_to_float, guide_mask_to_float
 from shared.utils.audio_video import extract_audio_tracks, subtitle_stream_count, combine_video_with_audio_tracks, combine_and_concatenate_video_with_audio_tracks, cleanup_temp_audio_files, normalize_audio_volumes_to_temp_files, save_video, save_hdr_video, save_image, get_image_format, get_media_duration_and_audio_layouts
-from shared.utils.audio_video import append_sliding_window_audio, audio_overlap_repair_seconds, source_audio_repair_ms, read_image_metadata, extract_audio_track_to_wav, write_wav_file, save_audio_file, get_audio_codec_extension, create_silent_wav_file
+from shared.utils.audio_video import append_sliding_window_audio, audio_overlap_repair_seconds, source_audio_repair_ms, extract_audio_track_to_wav, write_wav_file, save_audio_file, get_audio_codec_extension, create_silent_wav_file
 from shared.utils.audio_video import truncate_audio, shift_audio_trim_ranges, trim_audio_ranges, trim_audio_file_ranges, slice_audio_window, resolve_mux_audio_sampling_rate
-from shared.utils.audio_metadata import read_audio_metadata, extract_creation_datetime_from_metadata, resolve_audio_creation_datetime
+from shared.utils.audio_metadata import extract_creation_datetime_from_metadata, resolve_audio_creation_datetime
 from shared.utils.media_recording import record_file_metadata as shared_record_file_metadata
 from shared.utils.settings_bundle import is_wangp_settings_filename
 from shared.utils.video_decode import decode_video_frames_ffmpeg, probe_video_stream_metadata, read_frame_count, virtual_own_frames
@@ -124,7 +124,7 @@ from shared.utils.process_locks import (
 from shared.utils.model_unload import model_unload_guard, wait_for_model_unload
 from shared.deepy.config import DEEPY_KV_CACHE_QUANTIZATION_DEFAULT, DEEPY_KV_CACHE_QUANTIZATION_KEY, get_deepy_default_runtime_config, set_deepy_runtime_config, python_apps_level
 from shared.deepy.onboarding import apply_first_launch_deepy_prime_defaults
-from shared.remote_llm.config import LLM_CONFIG_KEY, is_remote_engine, normalize_llm_config, resolve_role_engine
+from shared.remote_llm.config import LLM_CONFIG_KEY, LM_ENGINE_ENHANCER_IDS, is_remote_engine, normalize_llm_config, resolve_role_engine
 from shared.loras_migration import migrate_loras_layout
 from shared.lora_paths import resolve_lora_dir
 from shared.utils.wgp_config_migration import migrate_extension_defaults
@@ -135,7 +135,7 @@ from shared.utils.self_refiner import normalize_self_refiner_plan, ensure_refine
 from shared.deepy import controller as deepy_controller
 from shared.deepy.hybrid import HybridService, SharedState, service_for
 from shared.utils.generation_state import set_generation_state
-from shared.utils.gallery_view import gallery_window
+from shared.utils.gallery_view import gallery_window, retain_entries
 from shared.gradio.gradio_media_response_patch import allow_listed_media
 from shared.gradio.import_files import ImportFiles
 from shared.deepy import filesystem as deepy_filesystem
@@ -177,7 +177,7 @@ except ImportError:
     RangeSlider = None
 import re
 import requests
-from shared.gradio.gallery import AdvancedMediaGallery, get_gradio_file_path
+from shared.gradio.gallery import AdvancedMediaGallery, gallery_click_index, get_gradio_file_path
 from shared.gradio.hierarchy_selector import HierarchySelector, build_choices_hierarchy
 from shared.ffmpeg_setup import download_ffmpeg
 from shared.api import apply_video_length_duration, get_api_output_options, store_api_output_artifact
@@ -603,7 +603,8 @@ def process_prompt_and_add_tasks(state, current_gallery_tab, model_choice):
     inputs = inputs.copy()
     inputs["state"] =  state
     inputs["model_type"] = model_type
-    inputs.pop("lset_name", None)
+    for key in ["lset_name", "lset_filter", "lset_picks"]:
+        inputs.pop(key, None)
     if inputs == None:
         gr.Warning("Internal state error: Could not retrieve inputs for the model.")
         queue = gen.get("queue", [])
@@ -2992,7 +2993,7 @@ if not Path(config_load_filename).is_file():
         "enable_4k_resolutions": 0,
         "max_reserved_loras": -1,
         "keep_loras_loaded": "auto",
-        "direct_checkpoint_reads": "off",
+        "direct_checkpoint_reads": "auto_cache",
         "keep_models_loaded": False,
         "video_preload_mode": "default",
         "image_preload_mode": "default",
@@ -3835,7 +3836,8 @@ int8_kernels = server_config.get("int8_kernels", "auto")
 apply_int8_kernel_setting(int8_kernels)
 fp8_kernels = server_config.get("fp8_kernels", "auto")
 apply_fp8_kernel_setting(fp8_kernels)
-mmgp_read_ahead.set_direct_mode("auto" if mmgp_runtime.shared_memory() else server_config.get("direct_checkpoint_reads", "off"))  # a shared-memory PC always reads directly
+mmgp_read_ahead.set_direct_mode("auto_cache" if mmgp_runtime.shared_memory() else server_config.get("direct_checkpoint_reads", "auto_cache"))  # a shared-memory PC always reads directly
+if args.no_mmap_reads: mmgp_read_ahead.set_mapped_copies(False)
 attention_kit.configure(server_config.get(attention_kit.CHUNKER_CONFIG_KEY, attention_kit.CHUNKER_DEFAULT))
 # the global states that change what the blocks of a CUDA graph compute are part of the keys of their graphs
 cuda_graphs.register_key(lambda: (offload.shared_state.get("_attention"), attention_kit.chunker, kernel_policy.precision, int8_backend.revision, fp8_backend.revision))
@@ -4530,7 +4532,7 @@ def ensure_prompt_enhancer_loaded(override_profile=-1, progress=None, send_cmd=N
                         mmgp_engine = getattr(llm_model, "_lm_engine_mmgp", False)
                         # an LLM on MMGP's engine runs with profile 0 whatever the model's profile: as many of its blocks in VRAM as fit beside
                         # its KV cache and activations (dynamic preload), the blocks it streams pinned while it runs, in reserved RAM shared with
-                        # the other models (the profile's); with CPU compute, the CPU processes the blocks out of VRAM while decoding when faster
+                        # the other models (the profile's); with CPU compute, the CPU processes the blocks out of VRAM while decoding when faster.
                         mmgp_profile = init_pipe(pipe, kwargs, 0 if mmgp_engine else compute_profile(override_profile, "video"))
                         kwargs["pinnedMemory"] = False
                         if mmgp_engine:
@@ -4993,6 +4995,8 @@ def build_callback(state, pipe, send_cmd, status, num_inference_steps, preview_m
                     phase = "Denoising Third Phase"
                 else:
                     phase = f"Denoising {pass_no}th Phase"
+                if step_idx == 0 and offloadobj is not None and offloadobj.pins_pending() > 0.1:  # the first step also pins the model: each part is copied to Reserved RAM as the step reaches it
+                    phase = ("Denoising First Step" if pass_no <= 0 else phase) + " - Pinning Model to Reserved RAM"
 
                 if len(denoising_extra) > 0: phase += " | " + denoising_extra
 
@@ -6021,10 +6025,9 @@ def select_media(state, current_gallery_tab, input_file_list, file_selected, str
     if source == VIDEO.id:
         files, settings_list = get_file_list(state, input_file_list)
         data = event_data._data if event_data is not None else None
-        if not shared_gallery and data!=None and isinstance(data, dict):
-            choice = data.get("index",0)
-        else:
-            choice = gen.get("selected", file_selected)
+        choice = gen.get("selected", file_selected)
+        if not shared_gallery:
+            choice = gallery_click_index(files, input_file_list, data, choice, server_config['clear_file_list'])
     else:
         files, settings_list = get_file_list(state, None, source)
         choice = strip_selected if not shared_gallery and strip_selected >= 0 else gen.get(gallery_source(source).selected_key, -1)
@@ -7972,7 +7975,7 @@ def generate_media(
         send_cmd("status", "Loading...")
         def loading_progress(phase, completed, total, model_id):
             component = " ".join(word.upper() if word.lower() in ("vae", "clip", "llm", "t5") else word.capitalize() for word in model_id.replace("_", " ").split())
-            subtask = f"Pinning Model{' ' + component if component else ''} to Reserved RAM" if phase == "Pinning" else phase + (f" {component} Model" if component else "")
+            subtask = f"Pinning Model{' ' + component if component else ''} to Reserved RAM" if phase == "Pinning" else phase + (f" {'for ' if phase == 'Planning Reserved RAM' else ''}{component} Model" if component else "")
             title = f"Loading - {subtask}"
             send_cmd("progress", [(completed, total), title, total, "blocks" if phase == "Pinning" else "phases"])
 
@@ -10112,6 +10115,13 @@ def _process_tasks(state):
     release_gen()
 
 
+def _is_world_exploration(model_type, inputs):
+    """An exploration of a world of the Worlds gallery (shared.utils.world_exploration): its world file sets everything, so the
+    settings of a new generation (start image, references, lengths) are not checked."""
+    from shared.utils.world_exploration import EXPLORE_PROMPT
+    return (get_model_def(model_type) or {}).get("world_outputs", False) and bool(inputs.get("custom_guide")) and str(inputs.get("prompt", "")).strip() == EXPLORE_PROMPT
+
+
 def validate_task(task, state, skip_validate_settings=False):
     """Validate a task's settings. Returns (updated params dict or None, validation error)."""
     params = task.get('params', {})
@@ -10188,7 +10198,7 @@ def validate_task(task, state, skip_validate_settings=False):
     clean_settings(model_type, inputs)
 
     inputs.setdefault('mode', "")
-    if skip_validate_settings:
+    if skip_validate_settings or _is_world_exploration(model_type, inputs):
         return inputs, ""
     if "api" in task.get("plugin_data", {}) or str(inputs.get("client_id", "")).startswith("ai_"):
         try:
@@ -10455,8 +10465,15 @@ def one_more_window(state):
 
     return state 
 
-def get_new_preset_msg(advanced = True):
-    if advanced:
+LSET_USER_FILTER = "user_settings"
+LSET_FILTERS = {LSET_USER_FILTER: "User Settings", "accelerator_profiles": "Accelerators", "preset_settings": "Presets"}
+
+def get_new_preset_msg(advanced = True, lset_filter = LSET_USER_FILTER):
+    if lset_filter == "accelerator_profiles":
+        return "Choose an Accelerator Profile in this List"
+    elif lset_filter == "preset_settings":
+        return "Choose a Preset in this List"
+    elif advanced:
         return "Enter here a Name for a Lora Preset or a Settings or Choose one"
     else:
         return "Choose a Lora Preset or a Settings file in this List"
@@ -10520,7 +10537,32 @@ def _get_builtin_lset_type(model_type, lset_name):
     return None
 
 
-def compute_lset_choices(model_type, loras_presets):
+def get_state_lset_filter(state):
+    return state.get("lset_filter", {}).get(state.get("active_form", "add"), LSET_USER_FILTER)
+
+
+def resolve_lset(model_type, loras_presets, lset_name, lset_filter):
+    """Filter and name to show: a selected file opens its own list; when it no longer exists, the wanted list is shown with nothing selected."""
+    builtin_lset_type = _get_builtin_lset_type(model_type, lset_name)
+    if builtin_lset_type is not None:
+        return builtin_lset_type, lset_name
+    if lset_name in loras_presets or lset_name and not (is_wangp_settings_filename(lset_name) or lset_name.endswith(".lset")):
+        return LSET_USER_FILTER, lset_name
+    return lset_filter if any(group_id == lset_filter for group_id, _, _ in _get_builtin_lset_groups(model_type)) else LSET_USER_FILTER, ""
+
+
+def get_lset_dropdown_props(state, model_type, lset_filter, lset_name):
+    loras_presets = state["loras_presets"]
+    message = get_new_preset_msg(state["advanced"], lset_filter)
+    found_filter, lset_name = resolve_lset(model_type, loras_presets, lset_name, lset_filter)
+    user_list = lset_filter == LSET_USER_FILTER  # the only list where a new name can be typed
+    value = lset_name if found_filter == lset_filter else ""
+    return {"choices": compute_lset_choices(model_type, loras_presets, lset_filter) + [(message, "")], "value": value or (message if user_list else ""), "allow_custom_value": user_list}
+
+
+def compute_lset_choices(model_type, loras_presets, lset_filter=LSET_USER_FILTER):
+    if lset_filter != LSET_USER_FILTER:
+        return [(os.path.splitext(os.path.basename(path))[0], path) for group_id, _, paths in _get_builtin_lset_groups(model_type) if group_id == lset_filter for path in paths]
     lset_list = []
     settings_list = []
     for item in loras_presets:
@@ -10529,23 +10571,10 @@ def compute_lset_choices(model_type, loras_presets):
         else:
             settings_list.append(item)
 
-    sep = '\u2500' 
-    indent = chr(160) * 4
-    lset_choices = []
-    for group_id, title, paths in _get_builtin_lset_groups(model_type):
-        header_value = f">{group_id}"
-        left_sep = 12 if group_id == "accelerator_profiles" else 17
-        right_sep = 13 if group_id == "accelerator_profiles" else 17
-        lset_choices += [((sep * left_sep) + title + (sep * right_sep), header_value)]
-        lset_choices += [(indent + os.path.splitext(os.path.basename(preset))[0], preset) for preset in paths]
-    if len(settings_list) > 0:
-        settings_list.sort()
-        lset_choices += [( (sep*16) +"Settings" + (sep*17), ">settings")]
-        lset_choices += [ ( indent   + os.path.splitext(preset)[0], preset) for preset in settings_list ]
-    if len(lset_list) > 0:
-        lset_list.sort()
-        lset_choices += [( (sep*18) + "Lsets" + (sep*18), ">lset")]
-        lset_choices += [ ( indent   + os.path.splitext(preset)[0], preset) for preset in lset_list ]
+    lset_choices = [(os.path.splitext(preset)[0], preset) for preset in sorted(settings_list)]
+    if len(settings_list) > 0 and len(lset_list) > 0:
+        lset_choices += [(("\u2500" * 18) + "Lsets" + ("\u2500" * 18), ">lset")]
+    lset_choices += [(os.path.splitext(preset)[0], preset) for preset in sorted(lset_list)]
     return lset_choices
 
 def get_lset_name(state, lset_name):
@@ -10553,7 +10582,7 @@ def get_lset_name(state, lset_name):
     if len(lset_name) == 0 or lset_name.startswith(">") or lset_name== get_new_preset_msg(True) or lset_name== get_new_preset_msg(False): return ""
     if lset_name in presets: return lset_name
     model_type = get_state_model_type(state)
-    choices = compute_lset_choices(model_type, presets)
+    choices = compute_lset_choices(model_type, presets, get_state_lset_filter(state))
     for label, value in choices:
         if label == lset_name: return value
     return lset_name
@@ -10702,6 +10731,7 @@ def get_updated_loras_dropdown(loras, loras_choices):
     return new_loras, build_choices_hierarchy(new_loras)
 
 def refresh_lora_list(state, lset_name, loras_choices):
+    lset_name = get_lset_name(state, lset_name)
     model_type= get_state_model_type(state)
     lora_dir = get_lora_dir(model_type)
     loras, loras_presets, _, _, _, _  = setup_loras(model_type, None, lora_dir, lora_preselected_preset, None)
@@ -10711,12 +10741,8 @@ def refresh_lora_list(state, lset_name, loras_choices):
     loras_choices = [] if loras_choices is None else loras_choices
     loras, new_loras_hierarchy = get_updated_loras_dropdown(loras, loras_choices)
     state["loras"] = loras
-    model_type = get_state_model_type(state)    
-    lset_choices = compute_lset_choices(model_type, loras_presets)
-    lset_choices.append((get_new_preset_msg( state["advanced"]), "")) 
-    if not lset_name in loras_presets:
-        lset_name = ""
-    
+    model_type = get_state_model_type(state)
+
     if wan_model != None:
         trans_err = get_transformer_model(wan_model)
         if hasattr(wan_model, "get_trans_lora"):
@@ -10729,7 +10755,20 @@ def refresh_lora_list(state, lset_name, loras_choices):
             gr.Info("LoRAs List and Settings List have been refreshed")
 
 
-    return gr.Dropdown(choices=lset_choices, value= lset_name), gr.update(hierarchy=new_loras_hierarchy, value=loras_choices) 
+    return gr.Dropdown(**get_lset_dropdown_props(state, model_type, get_state_lset_filter(state), lset_name)), gr.update(hierarchy=new_loras_hierarchy, value=loras_choices)
+
+def get_lset_filter_buttons(model_type, lset_filter):
+    available = {LSET_USER_FILTER, *(group_id for group_id, _, _ in _get_builtin_lset_groups(model_type))}
+    return [{"variant": "primary" if filter_id == lset_filter else "secondary", "visible": filter_id in available} for filter_id in LSET_FILTERS]
+
+def switch_lset_filter(state, lset_filter, lset_name):
+    model_type = get_state_model_type(state)
+    picks = state.setdefault("lset_picks", {}).setdefault(model_type, {})
+    picks[get_state_lset_filter(state)] = get_lset_name(state, lset_name)
+    state.setdefault("lset_filter", {})[state.get("active_form", "add")] = lset_filter
+    props = get_lset_dropdown_props(state, model_type, lset_filter, picks.get(lset_filter, ""))
+    save_row_visible = lset_filter == LSET_USER_FILTER and (state["advanced"] or not only_allow_edit_in_advanced)
+    return [gr.Dropdown(**props), *[gr.Button(**button) for button in get_lset_filter_buttons(model_type, lset_filter)], gr.Row(visible=save_row_visible), *cancel_lset()[:-1], gr.Dropdown(value=update_lset_type(state, props["value"]), visible=False)]
 
 def update_lset_type(state, lset_name):
     if lset_name.endswith(".lset"):
@@ -10931,19 +10970,16 @@ def switch_prompt_type(state, wizard_prompt_activated_var, wizard_variables_name
 visible= False
 def switch_advanced(state, new_advanced, lset_name):
     state["advanced"] = new_advanced
-    loras_presets = state["loras_presets"]
-    model_type = get_state_model_type(state)    
-    lset_choices = compute_lset_choices(model_type, loras_presets)
-    lset_choices.append((get_new_preset_msg(new_advanced), ""))
+    model_type = get_state_model_type(state)
+    lset_filter = get_state_lset_filter(state)
+    lset_dropdown = gr.Dropdown(**get_lset_dropdown_props(state, model_type, lset_filter, get_lset_name(state, lset_name)))
     update_config(server_config, server_config_filename, {"last_advanced_choice": new_advanced})
 
-    if lset_name== get_new_preset_msg(True) or lset_name== get_new_preset_msg(False) or lset_name=="":
-        lset_name =  get_new_preset_msg(new_advanced)
-
+    user_list = lset_filter == LSET_USER_FILTER
     if only_allow_edit_in_advanced:
-        return  gr.Row(visible=new_advanced), gr.Row(visible=new_advanced), gr.Button(visible=new_advanced), gr.Row(visible= not new_advanced), gr.Dropdown(choices=lset_choices, value= lset_name)
+        return  gr.Row(visible=new_advanced), gr.Row(visible=new_advanced and user_list), gr.Button(visible=new_advanced), gr.Row(visible= not new_advanced), lset_dropdown
     else:
-        return  gr.Row(visible=new_advanced), gr.Row(visible=True), gr.Button(visible=True), gr.Row(visible= False), gr.Dropdown(choices=lset_choices, value= lset_name)
+        return  gr.Row(visible=new_advanced), gr.Row(visible=user_list), gr.Button(visible=True), gr.Row(visible= False), lset_dropdown
 
 
 def prepare_inputs_dict(target, inputs, model_type = None, model_filename = None ):
@@ -10969,7 +11005,13 @@ def prepare_inputs_dict(target, inputs, model_type = None, model_filename = None
     inputs["guidance_phases"], inputs["video_prompt_type"] = normalize_phase_2_tiling_selection(model_def, inputs["guidance_phases"], inputs["video_prompt_type"])
     inputs.pop("pace", None)
     inputs.pop("exaggeration", None)
-    
+    for key in ["lset_filter", "lset_picks"]:
+        inputs.pop(key, None)
+    if target in ["state", "settings"]:
+        inputs["lset_filter"] = get_state_lset_filter(state)  # the list shown in the form, and below the last file chosen in each list
+    if target == "state":
+        inputs["lset_picks"] = state.get("lset_picks", {}).get(model_type, {})
+
     if target in ["state", "edit_state"]:
         inputs["settings_version"] = settings_version
         return inputs
@@ -11261,25 +11303,16 @@ def clear_deleted_files(state, source_id):
     gen = get_gen_info(state)
     source = gallery_source(source_id)
     with lock:
-        file_list = gen.get(source.files_key, [])
-        file_settings_list = gen.get(source.settings_key, [])
-        selected_key = source.selected_key
-        choice = gen.get(selected_key, -1)
-        selected_path = file_list[choice] if 0 <= choice < len(file_list) else None
-        new_file_list = []
-        new_file_settings_list = []
-        for file_path, file_settings in zip(file_list, file_settings_list):
-            if os.path.isfile(file_path):
-                new_file_list.append(file_path)
-                new_file_settings_list.append(file_settings)
-        changed = len(file_list) != len(new_file_list)
-        file_list[:]=new_file_list 
-        file_settings_list[:]=new_file_settings_list 
-        if changed:
-            gen[selected_key] = new_file_list.index(selected_path) if selected_path in new_file_list else min(choice, len(new_file_list) - 1)
-            gen[source.last_selected_key] = gen[selected_key] + 1 >= len(new_file_list)
+        if source.files_key not in gen:
+            return
+        file_list = gen[source.files_key]
+        retained = [i for i, path in enumerate(file_list) if os.path.isfile(path)]
+        if len(retained) == len(file_list) == len(gen.get(source.settings_key, [])):
+            return
+        gen.setdefault(source.settings_key, [])
+        retain_entries(gen, source.prefix, retained, inplace=True)
     service = service_for(state)
-    if changed and service is not None:
+    if service is not None:
         service.host_changed()
 
 def eject_video_from_gallery(state, input_file_list, choice):
@@ -11424,11 +11457,13 @@ def set_model_settings(state, model_type, settings):
     if all_settings == None:
         all_settings = {}
         state["all_settings"] = all_settings
+    if "lset_filter" in all_settings.get(model_type, {}):
+        settings.setdefault("lset_filter", all_settings[model_type]["lset_filter"])  # loading settings keeps the filter chosen in the form
     all_settings[model_type] = settings
     
 def collect_current_model_settings(state):
     model_type = get_state_model_type(state)
-    settings = get_model_settings(state, model_type)
+    settings = get_model_settings(state, model_type).copy()
     settings["state"] = state
     settings = prepare_inputs_dict("metadata", settings)
     settings.pop("client_id", None)  # one run's id (kept in output metadata): a saved settings file must not hand it to later tasks
@@ -11440,7 +11475,8 @@ def collect_current_model_settings(state):
 def collect_current_model_settings_with_media(state):
     model_type = get_state_model_type(state)
     settings = (get_model_settings(state, model_type) or {}).copy()
-    settings.pop("client_id", None)
+    for key in ["client_id", "lset_filter", "lset_picks"]:
+        settings.pop(key, None)
     settings["model_filename"] = get_model_filename(model_type, transformer_quantization, transformer_dtype_policy)
     settings["model_type"] = model_type
     return settings
@@ -11460,16 +11496,25 @@ def extract_and_apply_source_images(file_path, current_settings):
     from shared.utils.mesh_outputs import extract_mesh_source_images
     from shared.utils.video_metadata import extract_source_images
     if not os.path.isfile(file_path): return 0
-    extracted_files = extract_mesh_source_images(file_path) if has_mesh_file_extension(file_path) else extract_source_images(file_path)
-    if not extracted_files: return 0
-    applied_count = 0
-    for name in image_names_list:
-        if name in extracted_files:
-            img = extracted_files[name]
-            img = img if isinstance(img,list) else [img]
-            applied_count += len(img)
-            current_settings[name] = img        
-    return applied_count
+    extract = extract_mesh_source_images if has_mesh_file_extension(file_path) else extract_source_images
+    cache_dir = gr.utils.get_upload_folder()
+    restored = {}
+    with tempfile.TemporaryDirectory() as temp_dir:
+        extraction_dir = Path(temp_dir).resolve()
+        extracted = extract(file_path, temp_dir)
+        for name in image_names_list:
+            paths = extracted.get(name, [])
+            if not isinstance(paths, list):
+                paths = [paths]
+            # Only publish images from this extraction, through Gradio's normal media cache.
+            images = [
+                gr.processing_utils.save_file_to_cache(path, cache_dir) for path in paths
+                if Path(path).resolve().parent == extraction_dir and has_image_file_extension(path)
+            ]
+            if images:
+                restored[name] = images
+    current_settings.update(restored)
+    return sum(len(images) for images in restored.values())
 
 
 def use_video_settings(state, input_file_list, choice, source):
@@ -11562,11 +11607,14 @@ def update_loras_url_cache(lora_dir, loras_selected, return_URLs = False):
 
 
 def get_settings_from_file(state, file_path, allow_json, merge_with_defaults, switch_type_if_compatible, min_settings_version = 0, merge_loras = None, skip_validate_settings=False, merge_factory_defaults=False):
+    from shared.utils.media_settings import has_wangp_settings, read_media_settings
+    from shared.utils.utils import get_media_kind
+
     configs = None
     any_image_or_video = False
     any_audio = False
     state["_last_settings_file_error"] = None
-    file_path = getattr(file_path, "name", file_path)
+    file_path = os.fspath(file_path) if isinstance(file_path, os.PathLike) else getattr(file_path, "name", file_path)
     file_path = str(file_path or "")
     file_path_lower = file_path.lower()
     if file_path_lower.endswith(".json") and allow_json:
@@ -11582,50 +11630,19 @@ def get_settings_from_file(state, file_path, allow_json, merge_with_defaults, sw
             configs = (loaded_queue[0].get("params", {}) or {}).copy()
             if source_task_count > 1:
                 configs["_settings_bundle_task_count"] = source_task_count
-    elif file_path_lower.endswith((".mp4", ".mkv", ".mov")):
-        from shared.utils.video_metadata import read_metadata_from_video
-        try:
-            configs = read_metadata_from_video(file_path)
-            if configs:
-                any_image_or_video = True
-        except:
-            pass
-    elif has_image_file_extension(file_path):
-        try:
-            configs = read_image_metadata(file_path)
-            any_image_or_video = True
-        except:
-            pass
-    elif has_audio_file_extension(file_path):
-        try:
-            configs = read_audio_metadata(file_path)
-            any_audio = True
-        except:
-            pass
-    elif has_mesh_file_extension(file_path):
-        from shared.utils.mesh_outputs import read_mesh_metadata
-        try:
-            configs = read_mesh_metadata(file_path)
-        except:
-            pass
-    elif has_world_file_extension(file_path):
-        from shared.utils.world_outputs import read_world_metadata
-        try:
-            configs = read_world_metadata(file_path)
-        except:
-            pass
-    if configs is None: return None, False, False
-    try:
-        if isinstance(configs, dict):
-            if (not merge_with_defaults) and not "WanGP" in configs.get("type", ""): configs = None 
-        else:
-            configs = None
-    except:
-        configs = None
-    if configs is None: return None, False, False
+    elif media_kind := get_media_kind(file_path):
+        configs = read_media_settings(file_path, media_kind)
+        if media_kind == "app" and not has_wangp_settings(configs):
+            return None, False, False
+        any_image_or_video = media_kind in ("image", "video")
+        any_audio = media_kind == "audio"
+    if not isinstance(configs, dict) or (not merge_with_defaults and not has_wangp_settings(configs)):
+        return None, False, False
     if is_deepy_display_metadata(configs):
         return configs, any_image_or_video, any_audio
 
+    for key in ["lset_filter", "lset_picks"]:
+        configs.pop(key, None)
     profile_merge_loras = configs.pop("merge_loras", None)
     if profile_merge_loras is not None:
         if profile_merge_loras not in ("merge before", "merge after"):
@@ -13087,7 +13104,10 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
 
     if len(launch_preset) == 0:
         launch_preset = ui_defaults.get("lset_name","")
-    launch_preset = get_lset_name(state_dict, launch_preset)
+    lset_filter_value, launch_preset = resolve_lset(model_type, loras_presets, launch_preset, ui_defaults.get("lset_filter", ""))
+    state_dict.setdefault("lset_filter", {})["edit" if edit_mode else "add"] = lset_filter_value
+    if "lset_picks" in ui_defaults:
+        state_dict.setdefault("lset_picks", {}).setdefault(model_type, ui_defaults["lset_picks"])
     if len(launch_prompt) == 0:
         launch_prompt = ui_defaults.get("prompt","")
     if len(launch_loras) == 0:
@@ -13103,9 +13123,12 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 modal_action_trigger = gr.Button(elem_id="modal_action_trigger", visible=False)
                 close_modal_trigger_btn = gr.Button(elem_id="modal_close_trigger_btn", visible=False)
             with gr.Row(visible= True): #len(loras)>0) as presets_column:
-                lset_choices = compute_lset_choices(model_type, loras_presets) + [(get_new_preset_msg(advanced_ui), "")]
                 with gr.Column(scale=6):
-                    lset_name = gr.Dropdown(show_label=False, allow_custom_value= True, scale=6, filterable=True, choices= lset_choices, value=launch_preset)
+                    with gr.Row(elem_classes=["wangp-lset-picker"]):
+                        lset_filter_buttons_props = get_lset_filter_buttons(model_type, lset_filter_value)
+                        with gr.Row(visible=sum(button["visible"] for button in lset_filter_buttons_props) > 1, elem_classes=["wangp-lset-filters"]) as lset_filters_row:
+                            lset_filter_buttons = [gr.Button(title, size="sm", scale=0, min_width=0, elem_classes=["wangp-lset-filter", f"is-{filter_id}"], **button) for (filter_id, title), button in zip(LSET_FILTERS.items(), lset_filter_buttons_props)]
+                        lset_name = gr.Dropdown(show_label=False, scale=6, filterable=True, elem_classes=["wangp-lset-name"], **get_lset_dropdown_props(state_dict, model_type, lset_filter_value, launch_preset))
                 with gr.Column(scale=1):
                     with gr.Row(height=17): 
                         apply_lset_btn = gr.Button("Apply", size="sm", min_width= 1)
@@ -13125,7 +13148,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     with gr.Row(height=17, visible=False) as refresh2_row:
                         refresh_lora_btn2 = gr.Button("Refresh", size="sm", min_width= 1)
 
-                    with gr.Row(height=17, visible=advanced_ui or not only_allow_edit_in_advanced) as preset_buttons_rows:
+                    with gr.Row(height=17, visible=lset_filter_value == LSET_USER_FILTER and (advanced_ui or not only_allow_edit_in_advanced)) as preset_buttons_rows:
                         confirm_save_lset_btn = gr.Button("Go Ahead Save it !", size="sm", min_width= 1, visible=False) 
                         confirm_delete_lset_btn = gr.Button("Go Ahead Delete it !", size="sm", min_width= 1, visible=False) 
                         save_lset_btn = gr.Button("Save", size="sm", min_width= 1, visible = True)
@@ -13654,7 +13677,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 prompt_enhancer_values = [value for _, value in prompt_enhancer_choices]
                 prompt_enhancer_mode_value = prompt_enhancer_chaining.normalize_choice(prompt_enhancer_value, prompt_enhancer_values, prompt_enhancer_default, require_choice=on_demand_prompt_enhancer)
 
-                prompt_enhancer_think_visible = server_config.get("enhancer_enabled", 0) in (3, 4, 5, 6, 7, 8)
+                prompt_enhancer_think_visible = server_config.get("enhancer_enabled", 0) in LM_ENGINE_ENHANCER_IDS
                 prompt_enhancer_think_value = prompt_enhancer_think_visible and "K" in prompt_enhancer_value and len(prompt_enhancer_mode_value) > 0
                 prompt_enhancer_value = build_prompt_enhancer_value(prompt_enhancer_mode_value, prompt_enhancer_think_value)
                 prompt_enhancer_think_classes = "cbx_centered" if on_demand_prompt_enhancer else "cbx_bottom"
@@ -14557,7 +14580,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                         single_hidden_trigger_btn = gr.Button("trigger_countdown", visible=False, elem_id="trigger_info_single_btn")
 
         extra_inputs = prompt_vars + [wizard_prompt, wizard_variables_var, wizard_prompt_activated_var, prompt_info_label, wizard_prompt_info_label, video_prompt_column, image_prompt_column, image_prompt_type_group, image_prompt_type_radio, image_prompt_type_endcheckbox,
-                                      prompt_column_advanced, prompt_column_wizard_vars, prompt_column_wizard, alt_prompt_row, lset_name, save_lset_prompt_drop, advanced_row, speed_tab, audio_tab, postprocess_audio_prompt_col, quality_tab,
+                                      prompt_column_advanced, prompt_column_wizard_vars, prompt_column_wizard, alt_prompt_row, lset_name, lset_filters_row, *lset_filter_buttons, preset_buttons_rows, save_lset_prompt_drop, advanced_row, speed_tab, audio_tab, postprocess_audio_prompt_col, quality_tab,
                                       sliding_window_tab, sub_parallel_window_row, misc_tab, prompt_enhancer_row, inference_steps_row, perturbation_row, audio_guide_row, custom_guide_row, RIFLEx_setting_col,
                                       video_prompt_type_video_guide, video_prompt_type_video_guide_alt, video_prompt_type_video_mask, video_prompt_type_image_refs, video_prompt_type_video_custom_dropbox, video_prompt_type_video_custom_checkbox,
                                       apg_col, audio_prompt_type_sources, postprocess_audio_control_col, postprocess_audio_source_col, replace_voice_col, replace_voice_method, replace_voice_sample_row, replace_voice_sample2_row, force_fps_col,
@@ -14882,6 +14905,8 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             refresh_lora_btn2.click(refresh_lora_list, inputs=[state, lset_name,loras_choices], outputs=[lset_name, loras_choices])
 
             lset_name.select(fn=update_lset_type, inputs=[state, lset_name], outputs=save_lset_prompt_drop)
+            for filter_id, filter_button in zip(LSET_FILTERS, lset_filter_buttons):
+                filter_button.click(fn=switch_lset_filter, inputs=[state, gr.State(filter_id), lset_name], outputs=[lset_name, *lset_filter_buttons, preset_buttons_rows, apply_lset_btn, refresh_lora_btn, delete_lset_btn, save_lset_btn, confirm_delete_lset_btn, confirm_save_lset_btn, cancel_lset_btn, save_lset_prompt_drop], show_progress="hidden", queue=False)
             export_settings_from_file_btn.click(fn=validate_wizard_prompt,
                 inputs= [state, wizard_prompt_activated_var, wizard_variables_var,  prompt, wizard_prompt, *prompt_vars] ,
                 outputs= [prompt],
@@ -15427,14 +15452,13 @@ def create_ui():
             with gr.Tab("Media Generator", id="media_gen") as media_generator_tab:
                 model_toolbar = None
                 model_filter = None
-                with gr.Row():
-                    if args.lock_model:    
-                        gr.Markdown("<div class='title-with-lines'><div class=line></div><h2>" + get_model_name(transformer_type) + "</h2><div class=line></div>")
-                        model_family = gr.Dropdown(visible=False, value= "")
-                        model_choice = gr.Dropdown(visible=False, value= transformer_type, choices= [transformer_type])
-                    else:
+                if args.lock_model:
+                    gr.Markdown("<div class='title-with-lines'><div class=line></div><h2>" + get_model_name(transformer_type) + "</h2><div class=line></div>")
+                with gr.Row(visible=not args.lock_model):
+                    if not args.lock_model:
                         model_filter = model_output_filter.create_filter(model_dropdowns.get_model_output_filter(_get_dropdown_deps()), model_dropdowns.available_output_filters(_get_dropdown_deps()))
-                        model_family, model_base_type_choice, model_choice = generate_dropdown_model_list(transformer_type)
+                    model_family, model_base_type_choice, model_choice = generate_dropdown_model_list(transformer_type)
+                    if not args.lock_model:
                         model_toolbar = model_selector_toolbar.create_toolbar(is_finetune_editor=finetune_editor.is_finetune_model(_get_finetune_editor_deps(), transformer_type))
                 if model_toolbar is not None:
                     model_selector_toolbar.create_search_panel(model_toolbar)

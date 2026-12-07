@@ -24,7 +24,7 @@ from . import production as model, titles
 WEB = Path(__file__).with_name("web")
 GUIDE = Path(__file__).resolve().parents[2] / "docs" / "SHOWRUNNER.md"
 GALLERY = Path(__file__).resolve().parents[2] / "shared" / "gradio"
-GALLERY_ZOOM = ("image_zoom.js", "image_zoom.css")  # the zoom of WanGP's image gallery, for the page's own image previews
+GALLERY_ZOOM = ("image_zoom.js", "image_zoom.css", "page_gpu.js")  # the zoom of WanGP's image gallery, for the page's own image previews; its mark of a page drawn with a GPU
 ASSET = re.compile(r"(?:js|css)/[\w.-]+\.(?:js|css)|icons/[\w.-]+\.svg|[\w.-]+\.(?:svg|png|webmanifest)")
 
 

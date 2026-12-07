@@ -420,7 +420,7 @@ class StateRing:
             self.staging_count = self.count
             self.held, self.ready, self.slot_saving = [None] * self.count, [None] * self.count, [None] * self.count
         budget = getattr(self.manager, "max_reservable_memory", 0)
-        room = budget - pinned.total_bytes - offload._pool.reserved() if budget > 0 else 0
+        room = pinned.room(budget) - offload._pool.reserved() if budget > 0 else 0
         # with MMGP's staging ring, the pageable records cross it with their blocks' weights while MMGP streams them (fetch decides per block),
         # if a record fits in it with the largest block of the ring; the others cross the lane
         mmgp_ring = getattr(self.manager, "ring", None) if self.entries is not None and MMGP_STAGES_RECORDS and not self.minimal else None
@@ -712,7 +712,7 @@ class StateRing:
                 for block in [group[position] for position in auto_preload.even_order(len(group))]:
                     if block not in waiting:
                         continue
-                    if budget - pinned.total_bytes - offload._pool.reserved() < self.stride or not pinned.fits(self.stride, budget):
+                    if pinned.room(budget) - offload._pool.reserved() < self.stride or not pinned.fits(self.stride, budget):
                         break
                     ram = self.full[block][0]
                     registration = pinned.lock(self.owner, ram.data_ptr(), self.stride, "state")
@@ -730,7 +730,7 @@ class StateRing:
                         if not records:
                             self.manager.state_records.pop(self.entries[block], None)
         own_staging = self.model_id in self.manager.pinned_models
-        if (own_staging and self.copier is None and budget > 0 and budget - pinned.total_bytes - offload._pool.reserved() >= self.staging_count * self.record
+        if (own_staging and self.copier is None and budget > 0 and pinned.room(budget) - offload._pool.reserved() >= self.staging_count * self.record
                 and any(not self.full[block][1] and block not in self.mmgp_staged for block in self.written)):
             self._make_staging()
 

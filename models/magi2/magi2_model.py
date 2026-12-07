@@ -146,7 +146,7 @@ class Magi2Model:
         self._interrupt = self.text_encoder._interrupt = True
 
     def _encode(self, prompts):
-        return self.text_encoder_cache.encode(lambda items: [te.encode(self.text_encoder, self.tokenizer, p) for p in items], prompts, device=self.device)
+        return self.text_encoder_cache.encode(lambda items: te.encode(self.text_encoder, self.tokenizer, items), prompts, device=self.device, parallel=True)
 
     def _encode_reference(self, image, height, width):
         """The image letterboxed at its own aspect with its long edge at the clip's, VAE-encoded: one clean latent frame [48, 1, h, w]."""

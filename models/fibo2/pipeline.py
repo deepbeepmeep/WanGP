@@ -79,20 +79,21 @@ class FiboPipeline:
     def abort(self):
         self._interrupt = True
 
-    def encode(self, prompt, images, device):
-        keys = tuple((image.size, hashlib.sha256(image.tobytes()).digest()) for image in images)
+    def encode(self, prompts, device):
+        """The conditioning of each (text, images) of prompts, in one pass over the encoder."""
         def compute(items):
-            values = []
-            for text in items:
-                with torch.device("cpu"):
-                    inputs = self.processor(text=[PROMPT_TEMPLATE.format(text)], images=images or None, padding="longest",
-                                            max_length=4096, truncation=True, return_tensors="pt")
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    values.append(self.text_encoder(inputs))
-                if self._interrupt:
-                    raise GenerationAborted
+            inputs = []
+            with torch.device("cpu"):
+                for text, images in items:
+                    inputs.append(self.processor(text=[PROMPT_TEMPLATE.format(text)], images=images or None, padding="longest",
+                                                 max_length=4096, truncation=True, return_tensors="pt"))
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                values = self.text_encoder(inputs)
+            if self._interrupt:
+                raise GenerationAborted
             return values
-        return self.text_encoder_cache.encode(compute, [prompt], device=device, cache_keys=(prompt, keys))[0]
+        keys = [(text, tuple((image.size, hashlib.sha256(image.tobytes()).digest()) for image in images)) for text, images in prompts]
+        return self.text_encoder_cache.encode(compute, prompts, device=device, cache_keys=keys, parallel=True)
 
     def preview(self, latents):
         value = pack(latents)
@@ -143,9 +144,16 @@ class FiboPipeline:
             else:
                 prompt = caption or ""
         set_phase_status("Preparing Text Conditioning")
-        positive = self.encode(prompt, vision_images + text_images, device)
-        base = self.encode(base_prompt, [], device) if base_prompt is not None else positive
-        negative = self.encode(n_prompt or (NEGATIVE_EDIT if references else NEGATIVE_T2I), [], device) if guide_scale > 1 else None
+        prompts = [(prompt, vision_images + text_images)]
+        if base_prompt is not None:
+            prompts.append((base_prompt, []))
+        if guide_scale > 1:
+            prompts.append((n_prompt or (NEGATIVE_EDIT if references else NEGATIVE_T2I), []))
+        encoded = self.encode(prompts, device)
+        positive = encoded[0]
+        base = encoded[1] if base_prompt is not None else positive
+        negative = encoded[-1] if guide_scale > 1 else None
+        del encoded
         set_phase_status("Preparing Image Conditioning")
         tiled, tile_size = VAE_tile_size if VAE_tile_size is not None else (True, 1024)
         contexts = []

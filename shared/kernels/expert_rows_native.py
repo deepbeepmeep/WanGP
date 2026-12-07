@@ -2,9 +2,11 @@
 """Prompt passes of the row-scaled expert formats (NVFP4 / MXFP8 rows, shared/kernels/expert_rows_triton.py) on Blackwell's block-scaled
 tensor cores, with the activation quantization the Inkling 2 checkpoint specifies (hf_quant_config.json "required_activation_quantization":
 NVFP4 "fouroversix_mae" per token / per (token, expert) row, MXFP8 per 32 values; gate / up, the activation and each expert's output
-rounded to BF16, the top-k outputs summed in float32): LightX2V's moe_ops operators (torch.ops.lightx2v_moe, lightx2v_kernel.moe_ops).
-Binning, quantizers, both grouped GEMMs and the slot sum stay on the device; a token's result does not depend on the other rows of the
-pass. Opt-in (WGP_INKLING2_ENABLE=fp4_prefill): the arithmetic differs from the float-activation path of the other kernels.
+rounded to BF16, the top-k outputs summed in float32): LightX2V's moe_ops operators (torch.ops.lightx2v_moe, lightx2v_kernel.moe_ops), for
+SwiGLU experts of any widths with routed_prefill (multiples of 64 for NVFP4, of 128 for MXFP8; soft caps optional), Inkling 2's alone with
+the operator of earlier builds. Binning, quantizers, both grouped GEMMs and the slot sum stay on the device; a token's result does not
+depend on the other rows of the pass. The arithmetic differs from the float-activation path: on for the banks of a model that sets their
+native_prefill_rows (Qwen4-35B-A3B NVFP4: ModelOpt W4A4 experts), opt-in elsewhere (WGP_INKLING2_ENABLE=fp4_prefill).
 Nemotron Image single-token passes use native FP4 unpacking with floating-point activations and squared ReLU."""
 import importlib
 import os
@@ -16,8 +18,9 @@ from shared.kernels import kernel_policy
 
 NVFP4, MXFP8 = 0, 1
 ENABLED = "fp4_prefill" in os.environ.get("WGP_INKLING2_ENABLE", "").split(",")
-MIN_ROWS = 704  # prompt passes of more tokens than this (measured on the model, RTX 5090: slower than the Triton grouped pass at 640 rows, faster from 768; decoding and draft verification never reach it)
-HIDDEN, INTERMEDIATE = 2304, 1152  # the widths the operators are built for (Inkling 2)
+MIN_ROWS = 704  # prompt passes of more tokens than this (measured on Inkling 2, RTX 5090: slower than the Triton grouped pass at 640 rows, faster from 768; decoding and draft verification never reach it)
+INKLING_WIDTHS = (2304, 1152)  # the only widths of the operator of earlier builds (inkling2_prefill)
+MAX_WIDTH = 16384
 
 
 @cache
@@ -40,11 +43,20 @@ def supported(device):
     return torch.cuda.get_device_capability(index) in ((12, 0), (12, 1)) and bool(_library().supported(index))
 
 
+def _widths(kind, hidden, intermediate):
+    """Widths the installed operators compute: any multiple of 64 (NVFP4) / 128 (MXFP8) with routed_prefill, Inkling 2's alone before it."""
+    if not hasattr(_library(), "routed_prefill"):
+        return (hidden, intermediate) == INKLING_WIDTHS
+    unit = 64 if kind == NVFP4 else 128
+    return all(0 < w <= MAX_WIDTH and w % unit == 0 for w in (hidden, intermediate))
+
+
 def eligible(bank, x):
-    """A prompt pass of a bank these operators compute: switch on, approximate kernels allowed (FP4 / FP8 activations: Preserve Precision keeps the float path), BF16 rows beyond
-    MIN_ROWS outside graph capture, Inkling 2's widths and soft caps."""
-    return (ENABLED and kernel_policy.allow_approximate() and x.is_cuda and x.dtype == torch.bfloat16 and x.shape[0] > MIN_ROWS and bank.hidden == HIDDEN and bank.intermediate == INTERMEDIATE and bank.caps is not None
-            and bank.format.name in ("nvfp4_rows", "mxfp8_rows") and not torch.cuda.is_current_stream_capturing() and supported(x.device))
+    """A prompt pass of a bank these operators compute: its model's row threshold (native_prefill_rows) or the switch, approximate kernels allowed (FP4 / FP8 activations:
+    Preserve Precision keeps the float path), BF16 rows beyond the threshold outside graph capture, SwiGLU experts (soft caps or none) of widths the operators take."""
+    rows = bank.native_prefill_rows if bank.native_prefill_rows is not None else MIN_ROWS if ENABLED else None
+    return (rows is not None and kernel_policy.allow_approximate() and x.is_cuda and x.dtype == torch.bfloat16 and x.shape[0] > rows and bank.gated
+            and bank.format.name in ("nvfp4_rows", "mxfp8_rows") and not torch.cuda.is_current_stream_capturing() and supported(x.device) and _widths(bank.format.kind, bank.hidden, bank.intermediate))
 
 
 @cache
@@ -66,8 +78,14 @@ def relu2_decode(x, ids, probabilities, pointers, intermediate, out, mid):
     return True
 
 
-def forward(kind, x, ids, weights, pointers, caps):
-    """float32 [tokens, 2304]: the sum over the routed experts having an address in pointers (int64 [experts, 6 (NVFP4) or 4 or more], MMGP's slots: 16-byte aligned)."""
-    out = torch.empty(x.shape[0], HIDDEN, dtype=torch.float32, device=x.device)
-    _library().inkling2_prefill(out, x.contiguous(), (ids if ids.dtype in (torch.int32, torch.int64) else ids.int()).contiguous(), weights.float().contiguous(), pointers, kind, caps[0], caps[1], 0, False)
+def forward(kind, x, ids, weights, pointers, caps, intermediate):
+    """float32 [tokens, hidden]: the sum over the routed experts having an address in pointers (int64 [experts, 6 (NVFP4) or 4 or more], MMGP's slots: 16-byte aligned). caps: the soft caps
+    of gate and up, None for plain SwiGLU."""
+    out = torch.empty(x.shape[0], x.shape[1], dtype=torch.float32, device=x.device)
+    args = (x.contiguous(), (ids if ids.dtype in (torch.int32, torch.int64) else ids.int()).contiguous(), weights.float().contiguous(), pointers, kind)
+    cap_gate, cap_up = caps or (0.0, 0.0)
+    if hasattr(_library(), "routed_prefill"):
+        _library().routed_prefill(out, *args, intermediate, cap_gate, cap_up, 0, False)
+    else:
+        _library().inkling2_prefill(out, *args, cap_gate, cap_up, 0, False)
     return out

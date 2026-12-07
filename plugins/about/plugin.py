@@ -105,6 +105,7 @@ Already have WanGP? In Manager, choose **Install / Add → Use existing installa
         gr.Markdown("- <B>InsightFace</B>\\*: face detection, landmarks, and identity embeddings used by the face refiners and Lynx (https://github.com/deepinsight/insightface); its buffalo_l models are for non-commercial research only")
         gr.Markdown("- <B>facexlib</B>: ArcFace identity embedding used by Lynx (https://github.com/xinntao/facexlib)")
         gr.Markdown("- <B>Merserk</B> and <B>DLSS5-Feeder</B>: foundations for the DLSS 5 video-processing integration (https://github.com/Merserk/dlss5-visual-enhancer, https://github.com/jlrouzies-fr/DLSS5-Feeder)")
+        gr.Markdown("- <B>satellitedown</B>: qwengine, the Qwen4-35B-A3B inference engine whose kernels give Deepy its fastest Qwen4 path on RTX 50 and RTX 40 GPUs, derived in part from fngine, ingine, Cinference and <B>Neroued</B>'s NInfer (Apache 2.0) (https://github.com/satellitedown/qwengine, https://github.com/Neroued/ninfer)")
 
         gr.Markdown("<BR>Special thanks to the following people for their Contributions & Support:")
         gr.Markdown("- <B>Tophness</B> : Designed & developped the Queuing Framework, Edit Mode, Windows Installation scripts and WanGP PlugIns System")

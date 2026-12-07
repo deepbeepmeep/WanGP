@@ -54,6 +54,8 @@ from shared.deepy.config import (
     DEEPY_KEPT_KV_CACHES_KEY,
     DEEPY_FAST_CONTEXT_READING_KEY,
     DEEPY_ROUTE_TAIL_SKIP_KEY,
+    DEEPY_FAST_CPU_EXPERTS_KEY,
+    DEEPY_QWEN4_UNCENSORED_KEY,
     DEEPY_CONTEXT_TOKENS_MIN,
     DEEPY_CONTEXT_TOKENS_DEFAULT,
     DEEPY_CONTEXT_TOKENS_KEY,
@@ -133,7 +135,7 @@ from shared.prompt_enhancer.config import (
     speculative_decoding_config,
     validate_prompt_enhancer_speculative_decoding,
 )
-from shared.deepy.onboarding import deepy_onboarding_notice, qwen38_recommended_quantization
+from shared.deepy.onboarding import deepy_onboarding_notice, qwen38_recommended_quantization, qwen4_recommended_quantization
 from shared.remote_llm.config import (
     DEEPY_ENGINE_CHOICES,
     ENGINE_CLAUDE,
@@ -162,12 +164,10 @@ from shared.utils.wgp_config_migration import (
 )
 
 
-QWEN35_PROMPT_ENHANCER_IDS = (3, 4)
-QWEN38_PROMPT_ENHANCER_ID = 5
-QWEN38_9B_PROMPT_ENHANCER_ID = 6
-QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID = 7
-INKLING2_MINI_PROMPT_ENHANCER_ID = 8
-QWEN_PROMPT_ENHANCER_IDS = (3, 4, 5, 6, 7, 8)  # the local models of the LM engine
+from shared.remote_llm.config import (ENHANCER_INKLING2_MINI as INKLING2_MINI_PROMPT_ENHANCER_ID, ENHANCER_QWEN38_27B as QWEN38_PROMPT_ENHANCER_ID, ENHANCER_QWEN38_9B as QWEN38_9B_PROMPT_ENHANCER_ID,  # noqa: E402
+                                      ENHANCER_QWEN38_FLASH_NEXT as QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID, ENHANCER_QWEN4_35B_A3B as QWEN4_35B_A3B_PROMPT_ENHANCER_ID,
+                                      EXPERT_STREAMING_ENHANCER_IDS as EXPERT_STREAMING_PROMPT_ENHANCER_IDS, LM_ENGINE_ENHANCER_IDS as QWEN_PROMPT_ENHANCER_IDS, PRIME_ENHANCER_IDS,
+                                      QWEN35_ENHANCER_IDS as QWEN35_PROMPT_ENHANCER_IDS)
 QWEN35_QUANTIZATION_CHOICES = [("Quanto Int8 (recommended, better quality)", "quanto_int8"), ("GGUF Q4 (less VRAM/RAM & faster if kernels are installed, but worse quality)", "gguf")]
 QWEN38_9B_QUANTIZATION_CHOICES = [("GGUF Uncensored Q4_K_M (default, fits 8 GB of VRAM)", "gguf"), ("GGUF Uncensored Q8_0 (closest to full precision, needs about 12 GB of VRAM)", "gguf_q8")]
 QWEN38_QUANTIZATION_CHOICES = [("GGUF Uncensored Q4 (highest quality and VRAM/RAM use, for 24 GB of VRAM or more)", "gguf"), ("GGUF Uncensored IQ3_S (Q3, middle quality and VRAM/RAM use, for 16 GB of VRAM or more)", "gguf_q3"), ("GGUF Uncensored Q2 (lower quality and VRAM/RAM use)", "gguf_q2"), ("Bonsai 2.5 Uncensored PTQ1_0 (Q1, ternary, lowest VRAM/RAM use, recommended for less than 16 GB of VRAM, requires kernels 1.0.22+)", "gguf_ptq1_25"), ("Bonsai 2.0 Abliterated PTQ1_0 (Q1, ternary, the earlier release, as light as 2.5, requires kernels 1.0.22+)", "gguf_ptq1")]
@@ -191,6 +191,13 @@ def prompt_enhancer_quantization_ui_state(enhancer_enabled, quantization):
         return QWEN38_9B_QUANTIZATION_CHOICES, quantization if quantization in ("gguf", "gguf_q8") else "gguf", True
     if enhancer_enabled == QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID:
         return [("GGUF IQ3_S", "gguf_q3")], "gguf_q3", True
+    if enhancer_enabled == QWEN4_35B_A3B_PROMPT_ENHANCER_ID:
+        # one set of dense layers for both (FP8 where the LM decoding kernels run: RTX 40xx and 50xx, else K-quants); the experts differ: FP4 conversions exist on RTX 50xx only,
+        # and NVFP4 is the faster one only with every expert in VRAM (onboarding.qwen4_recommended_quantization)
+        # the figure: the weights a choice keeps in VRAM when they all fit (its experts, dense layers and head; experts beyond the VRAM stay in RAM, computed by the CPU)
+        choices = [("GGUF UD, NVFP4 experts (RTX 50xx with 24 GB of VRAM) - up to 20.5 GB of VRAM", "gguf_nvfp4"), ("GGUF UD-IQ4_XS experts (every GPU) - up to 19.8 GB of VRAM", "gguf_iq4_xs"),
+                   ("GGUF UD, IQ2_XS experts (16 GB of VRAM or less) - up to 12.5 GB of VRAM", "gguf_iq2_xs")]
+        return choices, quantization if quantization in ("gguf_iq4_xs", "gguf_nvfp4", "gguf_iq2_xs") else qwen4_recommended_quantization(), True
     if enhancer_enabled == INKLING2_MINI_PROMPT_ENHANCER_ID:
         choices = [("NVFP4 (original precision, 20GB VRAM)", "safetensors"), ("GSQ-RCO Q2_K_XL (12 GB VRAM)", "gguf_q2_xl")]
         return choices, quantization if quantization in ("safetensors", "gguf_q2_xl") else "safetensors", True
@@ -572,9 +579,11 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         info="When the next task uses the same model with the same Loras (only their multipliers may change), they are not read again from disk, which saves one to a few seconds per task. Kept Loras stay in RAM until the model or the Loras change.",
                     )
                     self.direct_checkpoint_reads_choice = gr.Dropdown(
-                        choices=[("Auto: on the drives where it is faster (measured once per drive)", "auto"), ("On: every drive", "on"), ("Off: always through the Windows file cache", "off")],
-                        value=self.server_config.get("direct_checkpoint_reads", "off"), label="Direct Checkpoint Reads (Windows, Experimental)",
-                        info="Model weights that stay in Reserved RAM or in VRAM are read by the drive straight into place instead of through the Windows file cache, which then holds no second copy of them. With Memory Profiles 2 and 4 the model is no longer pinned while it loads: each part is read as the first denoising step reaches it, the next parts read while the current one is processed, so a model starts sooner. A model loaded again reads its drive again rather than the file cache: Auto keeps the file cache on drives where reading directly is not clearly faster. No effect on Linux.",
+                        choices=[("Auto - Cache First: direct only for what RAM cannot keep (fastest later loads)", "auto_cache"),
+                                 ("Auto - Direct First: also direct for what Reserved RAM keeps (fastest first load)", "auto_direct"),
+                                 ("Always: every weight, on every drive (lowest RAM use)", "always"), ("Off: always through the system's file cache", "off")],
+                        value=self.server_config.get("direct_checkpoint_reads", "auto_cache"), label="Direct Checkpoint Reads",
+                        info="Reads weights directly from disk to reduce RAM use. Auto tests each drive and uses direct reads when helpful. Cache First favors faster reloads; Direct First favors initial loading and lower RAM use. Always bypasses the file cache; Off uses it. On Linux, weights already cached in RAM are reused in every mode.",
                         visible=not shared_memory,
                     )
                     self.keep_models_loaded_choice = gr.Checkbox(value=bool(self.server_config.get("keep_models_loaded", False)), label="Keep Models in VRAM Between Samples and Tasks (Experimental)",
@@ -646,13 +655,22 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         visible=False,
                     )
                     enhancer_quantization_choices, enhancer_quantization_value, enhancer_quantization_visible = prompt_enhancer_quantization_ui_state(enhancer_enabled_value, self.server_config.get("prompt_enhancer_quantization", "quanto_int8"))
-                    self.enhancer_quantization_choice = gr.Dropdown(
-                        choices=enhancer_quantization_choices,
-                        value=enhancer_quantization_value,
-                        label=prompt_enhancer_quantization_label(enhancer_enabled_value),
-                        info="Lower precision saves VRAM/RAM at some cost to quality. Use the highest precision that fits comfortably.",
-                        visible=enhancer_quantization_visible and not deepy_remote_default,
-                    )
+                    with gr.Row(equal_height=True):
+                        self.enhancer_quantization_choice = gr.Dropdown(
+                            choices=enhancer_quantization_choices,
+                            value=enhancer_quantization_value,
+                            label=prompt_enhancer_quantization_label(enhancer_enabled_value),
+                            info="Lower precision saves VRAM/RAM at some cost to quality. Use the highest precision that fits comfortably.",
+                            visible=enhancer_quantization_visible and not deepy_remote_default,
+                            scale=4,
+                        )
+                        self.deepy_qwen4_uncensored_choice = gr.Checkbox(
+                            value=bool(self.server_config.get(DEEPY_QWEN4_UNCENSORED_KEY, True)),
+                            label="Uncensored",
+                            info="Answers requests the original model refuses. About 3% slower and slightly less precise.",
+                            visible=not deepy_remote_default and enhancer_enabled_value == QWEN4_35B_A3B_PROMPT_ENHANCER_ID,
+                            scale=1,
+                        )
                     deepy_context_tokens_default = normalize_deepy_context_tokens(self.server_config.get(DEEPY_CONTEXT_TOKENS_KEY, DEEPY_CONTEXT_TOKENS_DEFAULT))
                     if deepy_type_default == DEEPY_TYPE_PRIME:
                         deepy_context_tokens_default = max(deepy_compaction_min_tokens(self.server_config.get(DEEPY_COMPACTION_TYPE_KEY), self.server_config.get(DEEPY_COMPACTION_THINKING_KEY, DEEPY_COMPACTION_THINKING_DEFAULT)), deepy_context_tokens_default)
@@ -705,58 +723,60 @@ class ConfigTabPlugin(WAN2GPPlugin):
                             info="Maximum draft tokens per prediction. Auto picks the count for your model and GPU. More tokens can increase memory use and may be slower",
                             interactive=bool(token_choices) and not self.args.lock_config,
                         )
-                    with gr.Row(visible=not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS) as self.enhancer_decoding_row:
-                        self.deepy_kv_cache_quantization_choice = gr.Dropdown(
-                            choices=[
-                                ("Auto", DEEPY_KV_CACHE_QUANTIZATION_AUTO), ("Disabled (BF16)", ""), ("INT8 (about half the KV-cache VRAM)", "int8"),
-                                ("INT8 keys, Q4 values (-24% vs INT8)", "int8_q4"), ("Q6 keys and values (-24% vs INT8)", "q6"), ("Q6 keys, Q4 values (-35% vs INT8)", "q6_q4"),
-                                ("Q4.1 keys and values (-41% vs INT8)", "q4_1"), ("Q4 keys and values (-47% vs INT8)", "q4"),
-                            ],
-                            value=deepy_kv_cache_body_default,
-                            label="KV Cache Quantization",
-                            info="INT8 halves KV-cache VRAM use. Below INT8, the oldest and most recent tokens stay in INT8 and the rest of the cache is smaller still; "
-                                 "Q6 and INT8/Q4 are nearly indistinguishable from INT8, Q4.1 and Q4 cost a little precision.",
-                        )
-                        self.deepy_kv_cache_exact_choice = gr.Dropdown(
-                            choices=[
-                                ("First page + last 1024 tokens in INT8 (recommended)", "s1r1024"), ("First page + last 256 tokens in INT8", "s1r256"),
-                                ("Last 1024 tokens in INT8, no first page", "s0r1024"), ("None (uniform quantization)", "s0r0"),
-                            ],
-                            value=deepy_kv_cache_exact_default,
-                            label="Exact Sink and Recent Tokens",
-                            info="With a KV cache below INT8, which tokens keep the INT8 precision: the first page holds the system prompt, the recent tokens matter most.",
-                            visible=deepy_kv_cache_quantization_is_mixed(deepy_kv_cache_body_default),
-                        )
-                        self.deepy_repetition_penalty_choice = gr.Dropdown(
-                            choices=[("Disabled", False), ("Enabled", True)],
-                            value=normalize_deepy_repetition_penalty(self.server_config.get(DEEPY_REPETITION_PENALTY_KEY, DEEPY_REPETITION_PENALTY_DEFAULT)),
-                            label="Repetition Penalty",
-                            info="Reduces repeated phrases in Prompt Enhancer and Deepy; about 10% slower.",
-                            visible=not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS,
-                        )
-                        self.deepy_kept_kv_caches_choice = gr.Dropdown(
-                            choices=[("Disabled", 0), ("1", 1), ("2 (recommended)", 2), ("3", 3), ("4", 4)],
-                            value=normalize_deepy_kept_kv_caches(self.server_config.get(DEEPY_KEPT_KV_CACHES_KEY, DEEPY_KEPT_KV_CACHES_DEFAULT)),
-                            label="KV Caches Kept in RAM",
-                            info="How many conversations (your chat, a Showrunner production) answer without rebuilding their context when you come back to them. 64K tokens take about 1.2 GB of RAM in Q4, 2.1 GB in INT8, 4 GB in BF16.",
-                        )
-                        self.deepy_route_tail_skip_choice = gr.Checkbox(
-                            value=bool(self.server_config.get(DEEPY_ROUTE_TAIL_SKIP_KEY, False)),
-                            label="Skip Low-Ranked Experts",
-                            info="Qwen3.8 Flash-Next: faster answers, slightly less precise. Leaves out the least important work when it is not already in VRAM.",
-                            visible=not deepy_remote_default and enhancer_enabled_value == QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID,
-                        )
-                    self.deepy_fast_context_reading_choice = gr.Checkbox(
-                        value=bool(self.server_config.get(DEEPY_FAST_CONTEXT_READING_KEY, False)),
-                        label="Faster Context Reading",
-                        info="With a KV cache in INT8 or below: tool results, documents and restored conversations are read up to twice as fast. Takes up to about 140 MB of VRAM while reading; the wording of answers can differ.",
-                        visible=not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS,
-                    )
+                    with gr.Group(visible=not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS) as self.enhancer_decoding_row:
+                        with gr.Row():
+                            self.deepy_kv_cache_quantization_choice = gr.Dropdown(
+                                choices=[
+                                    ("Auto", DEEPY_KV_CACHE_QUANTIZATION_AUTO), ("Disabled (BF16)", ""), ("INT8 (about half the KV-cache VRAM)", "int8"),
+                                    ("INT8 keys, Q4 values (-24% vs INT8)", "int8_q4"), ("Q6 keys and values (-24% vs INT8)", "q6"), ("Q6 keys, Q4 values (-35% vs INT8)", "q6_q4"),
+                                    ("Q4.1 keys and values (-41% vs INT8)", "q4_1"), ("Q4 keys and values (-47% vs INT8)", "q4"),
+                                ],
+                                value=deepy_kv_cache_body_default,
+                                label="KV Cache Quantization",
+                                info="INT8 halves KV-cache VRAM use. Below INT8, the oldest and most recent tokens stay in INT8 and the rest of the cache is smaller still; "
+                                     "Q6 and INT8/Q4 are nearly indistinguishable from INT8, Q4.1 and Q4 cost a little precision.",
+                            )
+                            self.deepy_kv_cache_exact_choice = gr.Dropdown(
+                                choices=[
+                                    ("First page + last 1024 tokens in INT8 (recommended)", "s1r1024"), ("First page + last 256 tokens in INT8", "s1r256"),
+                                    ("Last 1024 tokens in INT8, no first page", "s0r1024"), ("None (uniform quantization)", "s0r0"),
+                                ],
+                                value=deepy_kv_cache_exact_default,
+                                label="Exact Sink and Recent Tokens",
+                                info="With a KV cache below INT8, which tokens keep the INT8 precision: the first page holds the system prompt, the recent tokens matter most.",
+                                visible=deepy_kv_cache_quantization_is_mixed(deepy_kv_cache_body_default),
+                            )
+                            self.deepy_repetition_penalty_choice = gr.Dropdown(
+                                choices=[("Disabled", False), ("Enabled", True)],
+                                value=normalize_deepy_repetition_penalty(self.server_config.get(DEEPY_REPETITION_PENALTY_KEY, DEEPY_REPETITION_PENALTY_DEFAULT)),
+                                label="Repetition Penalty",
+                                info="Reduces repeated phrases in Prompt Enhancer and Deepy; about 10% slower.",
+                                visible=not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS,
+                            )
+                        with gr.Row():
+                            self.deepy_kept_kv_caches_choice = gr.Dropdown(
+                                choices=[("Disabled", 0), ("1", 1), ("2 (recommended)", 2), ("3", 3), ("4", 4)],
+                                value=normalize_deepy_kept_kv_caches(self.server_config.get(DEEPY_KEPT_KV_CACHES_KEY, DEEPY_KEPT_KV_CACHES_DEFAULT)),
+                                label="KV Caches Kept in RAM",
+                                info="How many conversations (your chat, a Showrunner production) answer without rebuilding their context when you come back to them. 64K tokens take about 1.2 GB of RAM in Q4, 2.1 GB in INT8, 4 GB in BF16.",
+                            )
+                            self.deepy_route_tail_skip_choice = gr.Checkbox(
+                                value=bool(self.server_config.get(DEEPY_ROUTE_TAIL_SKIP_KEY, False)),
+                                label="Skip Low-Ranked Experts",
+                                info="Qwen3.8 Flash-Next and Qwen4: faster answers, slightly less precise. Leaves out the least important work when it is not already in VRAM.",
+                                visible=not deepy_remote_default and enhancer_enabled_value in EXPERT_STREAMING_PROMPT_ENHANCER_IDS,
+                            )
+                            self.deepy_fast_cpu_experts_choice = gr.Checkbox(
+                                value=bool(self.server_config.get(DEEPY_FAST_CPU_EXPERTS_KEY, False)),
+                                label="Faster CPU Experts",
+                                info="Qwen3.8 Flash-Next and Qwen4 on cards of 12 GB or less: the work that does not fit in VRAM runs faster on the processor (up to 1.5x on 8 GB), slightly less precise. The same question can then get different wording from one run to the next.",
+                                visible=not deepy_remote_default and enhancer_enabled_value in EXPERT_STREAMING_PROMPT_ENHANCER_IDS,
+                            )
                     self.deepy_type_choice = gr.Dropdown(
                         choices=[("Disabled", DEEPY_TYPE_DISABLED), ("Deepy Zero", DEEPY_TYPE_ZERO), ("Deepy Prime", DEEPY_TYPE_PRIME)],
                         value=deepy_type_default,
                         label="Deepy",
-                        info="Deepy Zero uses local Qwen models for focused tasks such as generation, editing and transcription. Deepy Prime plans multi-step projects, manages workspace files and can use external tools; it requires a local Qwen3.8 VL model or an external LLM.",
+                        info="Deepy Zero uses local Qwen models for focused tasks such as generation, editing and transcription. Deepy Prime plans multi-step projects, manages workspace files and can use external tools; it requires a local Qwen4 or Qwen3.8 model (Qwen4 recommended) or an external LLM.",
                         elem_id="deepy_type_choice",
                     )
                     # a shared-memory PC keeps Deepy loaded (in VRAM or parked in reserved RAM): no loading mode to choose
@@ -768,26 +788,35 @@ class ConfigTabPlugin(WAN2GPPlugin):
                                 ("Always loaded in VRAM", DEEPY_VRAM_MODE_ALWAYS_LOADED),
                             ],
                             value=normalize_deepy_vram_mode(self.server_config.get(DEEPY_VRAM_MODE_KEY, DEEPY_VRAM_MODE_UNLOAD)),
-                            label="Deepy VRAM Loading Mode (the longer Deepy stays in VRAM, the faster Deepy is)",
+                            label="Deepy VRAM Loading Mode (the longer Deepy stays in VRAM, the less time it takes Deepy to resume thinking after a gen or a user turn)",
                         )
-                    with gr.Row(visible=deepy_type_default != DEEPY_TYPE_DISABLED and not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS) as self.deepy_context_row:
-                        with gr.Column(scale=2):
-                            self.deepy_context_tokens_choice = gr.Slider(
-                                minimum=DEEPY_CONTEXT_TOKENS_MIN,
-                                maximum=256000,
-                                value=deepy_context_tokens_default,
-                                step=512,
-                                show_reset_button=False,
-                                label=format_deepy_context_tokens_label(self.server_config.get("enhancer_enabled", 0), deepy_context_tokens_default, deepy_kv_cache_quantization_default),
-                                info="More tokens retain more conversation and tool history, but use more VRAM.",
-                            )
-                        with gr.Column(scale=1, visible=deepy_type_default != DEEPY_TYPE_DISABLED and not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS) as self.deepy_compaction_column:
-                            self.deepy_compaction_type_choice = gr.Dropdown(
-                                choices=[("Discard Oldest Entries", DEEPY_COMPACTION_TYPE_DISCARD), (f"Summarize (recommended, {DEEPY_COMPACTION_SUMMARIZE_MIN_TOKENS:,}+ tokens)", DEEPY_COMPACTION_TYPE_SUMMARIZE), (f"Summarize with Thinking ({DEEPY_COMPACTION_THINKING_MIN_TOKENS:,}+ tokens)", DEEPY_COMPACTION_CHOICE_THINKING)],
-                                value=current_compaction_choice,
-                                label="Compaction Type When Context is Full",
-                                info="Choose how to make room when the conversation fills the context window.",
-                            )
+                    with gr.Group(visible=deepy_type_default != DEEPY_TYPE_DISABLED and not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS) as self.deepy_context_row:
+                        with gr.Row():
+                            with gr.Column():
+                                self.deepy_context_tokens_choice = gr.Slider(
+                                    minimum=DEEPY_CONTEXT_TOKENS_MIN,
+                                    maximum=256000,
+                                    value=deepy_context_tokens_default,
+                                    step=512,
+                                    show_reset_button=False,
+                                    label=format_deepy_context_tokens_label(self.server_config.get("enhancer_enabled", 0), deepy_context_tokens_default, deepy_kv_cache_quantization_default),
+                                    info="More tokens retain more conversation and tool history, but use more VRAM.",
+                                )
+                        with gr.Row():
+                            with gr.Column(scale=1, visible=deepy_type_default != DEEPY_TYPE_DISABLED and not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS) as self.deepy_compaction_column:
+                                self.deepy_compaction_type_choice = gr.Dropdown(
+                                    choices=[("Discard Oldest Entries", DEEPY_COMPACTION_TYPE_DISCARD), (f"Summarize (recommended, {DEEPY_COMPACTION_SUMMARIZE_MIN_TOKENS:,}+ tokens)", DEEPY_COMPACTION_TYPE_SUMMARIZE), (f"Summarize with Thinking ({DEEPY_COMPACTION_THINKING_MIN_TOKENS:,}+ tokens)", DEEPY_COMPACTION_CHOICE_THINKING)],
+                                    value=current_compaction_choice,
+                                    label="Compaction Type When Context is Full",
+                                    info="Choose how to make room when the conversation fills the context window.",
+                                )
+                            with gr.Column(scale=1):
+                                self.deepy_fast_context_reading_choice = gr.Checkbox(
+                                    value=bool(self.server_config.get(DEEPY_FAST_CONTEXT_READING_KEY, False)),
+                                    label="Faster Context Reading",
+                                    info="With a KV cache in INT8 or below: tool results, documents and restored conversations are read up to twice as fast. Takes up to about 140 MB of VRAM while reading; the wording of answers can differ.",
+                                    visible=not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS,
+                                )
                     self.deepy_type_value = gr.HTML(value=deepy_type_default, elem_id="deepy_type_value")
                     with gr.Column(visible=deepy_type_default != DEEPY_TYPE_DISABLED) as self.deepy_options_group:
                         prime_guidance_value = normalize_deepy_prime_guidance(self.server_config.get(DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_GUIDANCE_DEFAULT))
@@ -1108,8 +1137,10 @@ class ConfigTabPlugin(WAN2GPPlugin):
                 gr.update(value=enhancer_id, visible=False), gr.update(choices=quantization_choices, value=quantization_value, label=prompt_enhancer_quantization_label(enhancer_id), visible=quantization_visible and not deepy_remote),
                 gr.update(visible=qwen_local), gr.update(visible=qwen_local), gr.update(visible=not deepy_remote), gr.update(visible=deepy_enabled and not deepy_remote and not mmgp_runtime.shared_memory()),
                 gr.update(visible=deepy_enabled and qwen_local), gr.update(visible=deepy_enabled and qwen_local), gr.update(visible=deepy_enabled), gr.update(visible=qwen_local),
-                gr.update(visible=not deepy_remote and enhancer_id == QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID),
+                gr.update(visible=not deepy_remote and enhancer_id in EXPERT_STREAMING_PROMPT_ENHANCER_IDS),
+                gr.update(visible=not deepy_remote and enhancer_id in EXPERT_STREAMING_PROMPT_ENHANCER_IDS),
                 gr.update(visible=qwen_local),
+                gr.update(visible=not deepy_remote and enhancer_id == QWEN4_35B_A3B_PROMPT_ENHANCER_ID),
             )
 
         remote_engine_state_inputs = [self.deepy_llm_engine_choice, self.enhancer_quantization_choice, self.deepy_type_choice, self.enhancer_enabled_choice]
@@ -1128,7 +1159,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             self.enhancer_enabled_choice, self.enhancer_quantization_choice,
             self.enhancer_speculative_row, self.enhancer_decoding_row, self.enhancer_sampling_row, self.deepy_vram_row,
             self.deepy_context_row, self.deepy_compaction_column, self.deepy_options_group, self.deepy_repetition_penalty_choice, self.deepy_route_tail_skip_choice,
-            self.deepy_fast_context_reading_choice,
+            self.deepy_fast_cpu_experts_choice, self.deepy_fast_context_reading_choice, self.deepy_qwen4_uncensored_choice,
         ]
         self.deepy_llm_engine_choice.input(fn=update_remote_engine_ui, inputs=remote_engine_state_inputs, outputs=remote_engine_outputs, show_progress="hidden")
         self.deepy_type_choice.change(fn=update_remote_engine_ui, inputs=remote_engine_state_inputs, outputs=remote_engine_outputs, show_progress="hidden")
@@ -1172,7 +1203,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             self.prompt_enhancer_temperature_choice, self.prompt_enhancer_top_p_choice, self.prompt_enhancer_randomize_seed_choice,
             self.matanyone_version_choice, self.whisper_model_choice, self.background_removal_model_choice,
             self.deepy_type_choice, self.deepy_vram_mode_choice, self.deepy_voice_language_choice, self.voice_mode_choice, self.deepy_allow_read_file_system_choice, self.deepy_file_system_paths_choice, self.deepy_read_everywhere_choice,
-            self.deepy_context_tokens_choice, self.deepy_kv_cache_quantization_choice, self.deepy_kv_cache_exact_choice, self.deepy_compaction_type_choice, self.deepy_repetition_penalty_choice, self.deepy_kept_kv_caches_choice, self.deepy_route_tail_skip_choice, self.deepy_fast_context_reading_choice, self.deepy_zero_custom_system_prompt_choice, self.deepy_prime_custom_system_prompt_choice, self.deepy_prime_mcp_servers_choice, self.deepy_mcp_auto_discover_paths_choice, self.deepy_python_sandbox_choice, self.python_apps_choice, self.deepy_web_search_choice, self.deepy_advanced_transcription_choice, self.deepy_transcription_terms_choice, self.civitai_api_key_choice, self.civitai_api_key_secure_choice, self.huggingface_token_choice, self.huggingface_token_secure_choice,
+            self.deepy_context_tokens_choice, self.deepy_kv_cache_quantization_choice, self.deepy_kv_cache_exact_choice, self.deepy_compaction_type_choice, self.deepy_repetition_penalty_choice, self.deepy_kept_kv_caches_choice, self.deepy_route_tail_skip_choice, self.deepy_fast_cpu_experts_choice, self.deepy_qwen4_uncensored_choice, self.deepy_fast_context_reading_choice, self.deepy_zero_custom_system_prompt_choice, self.deepy_prime_custom_system_prompt_choice, self.deepy_prime_mcp_servers_choice, self.deepy_mcp_auto_discover_paths_choice, self.deepy_python_sandbox_choice, self.python_apps_choice, self.deepy_web_search_choice, self.deepy_advanced_transcription_choice, self.deepy_transcription_terms_choice, self.civitai_api_key_choice, self.civitai_api_key_secure_choice, self.huggingface_token_choice, self.huggingface_token_secure_choice,
             self.video_container_choice, self.video_output_codec_choice, self.video_hardware_encoding_choice, self.background_video_save_choice, self.rgba_video_output_choice, self.hdr_video_crf_choice, self.image_output_codec_choice, self.audio_output_codec_choice, self.audio_stand_alone_output_codec_choice,
             self.metadata_choice, self.embed_source_images_choice,
             self.video_save_path_choice, self.image_save_path_choice, self.audio_save_path_choice, self.mesh_save_path_choice,
@@ -1300,7 +1331,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             prompt_enhancer_temperature_choice, prompt_enhancer_top_p_choice, prompt_enhancer_randomize_seed_choice,
             matanyone_version_choice, whisper_model_choice, background_removal_model_choice,
             deepy_type_choice, deepy_vram_mode_choice, deepy_voice_language_choice, voice_mode_choice, deepy_allow_read_file_system_choice, deepy_file_system_paths_choice, deepy_read_everywhere_choice,
-            deepy_context_tokens_choice, deepy_kv_cache_quantization_choice, deepy_kv_cache_exact_choice, deepy_compaction_type_choice, deepy_repetition_penalty_choice, deepy_kept_kv_caches_choice, deepy_route_tail_skip_choice, deepy_fast_context_reading_choice, deepy_zero_custom_system_prompt_choice, deepy_prime_custom_system_prompt_choice, deepy_prime_mcp_servers_choice, deepy_mcp_auto_discover_paths_choice, deepy_python_sandbox_choice, python_apps_choice, deepy_web_search_choice, deepy_advanced_transcription_choice, deepy_transcription_terms_choice, civitai_api_key_choice, civitai_api_key_secure_choice, huggingface_token_choice, huggingface_token_secure_choice,
+            deepy_context_tokens_choice, deepy_kv_cache_quantization_choice, deepy_kv_cache_exact_choice, deepy_compaction_type_choice, deepy_repetition_penalty_choice, deepy_kept_kv_caches_choice, deepy_route_tail_skip_choice, deepy_fast_cpu_experts_choice, deepy_qwen4_uncensored_choice, deepy_fast_context_reading_choice, deepy_zero_custom_system_prompt_choice, deepy_prime_custom_system_prompt_choice, deepy_prime_mcp_servers_choice, deepy_mcp_auto_discover_paths_choice, deepy_python_sandbox_choice, python_apps_choice, deepy_web_search_choice, deepy_advanced_transcription_choice, deepy_transcription_terms_choice, civitai_api_key_choice, civitai_api_key_secure_choice, huggingface_token_choice, huggingface_token_secure_choice,
             video_container_choice, video_output_codec_choice, video_hardware_encoding_choice, background_video_save_choice, rgba_video_output_choice, hdr_video_crf_choice, image_output_codec_choice, audio_output_codec_choice, audio_stand_alone_output_codec_choice,
             metadata_choice, embed_source_images_choice,
             save_path_choice, image_save_path_choice, audio_save_path_choice, mesh_save_path_choice,
@@ -1341,6 +1372,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
             enhancer_quantization_choice = "gguf"
         if not deepy_remote and int(enhancer_enabled_choice) == QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID:
             enhancer_quantization_choice = "gguf_q3"
+        if not deepy_remote and int(enhancer_enabled_choice) == QWEN4_35B_A3B_PROMPT_ENHANCER_ID:
+            _, enhancer_quantization_choice, _ = prompt_enhancer_quantization_ui_state(enhancer_enabled_choice, enhancer_quantization_choice)
         if not deepy_remote and int(enhancer_enabled_choice) == INKLING2_MINI_PROMPT_ENHANCER_ID:
             _, enhancer_quantization_choice, _ = prompt_enhancer_quantization_ui_state(enhancer_enabled_choice, enhancer_quantization_choice)
         if not deepy_remote and int(enhancer_enabled_choice) in QWEN35_PROMPT_ENHANCER_IDS and enhancer_quantization_choice not in ("quanto_int8", "gguf"):
@@ -1365,8 +1398,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
             if deepy_enabled_choice:
                 if not deepy_remote and not qwen_local:
                     raise ValueError("Florence 2 is not compatible with Deepy. Select a Qwen model or disable Deepy before saving.")
-                if not deepy_remote and deepy_type_choice == DEEPY_TYPE_PRIME and enhancer_enabled_choice not in (QWEN38_PROMPT_ENHANCER_ID, QWEN38_9B_PROMPT_ENHANCER_ID, QWEN38_FLASH_NEXT_PROMPT_ENHANCER_ID, INKLING2_MINI_PROMPT_ENHANCER_ID):
-                    raise ValueError("Deepy Prime requires a Qwen3.8 VL or Inkling 2 model.")
+                if not deepy_remote and deepy_type_choice == DEEPY_TYPE_PRIME and enhancer_enabled_choice not in PRIME_ENHANCER_IDS:
+                    raise ValueError("Deepy Prime requires a Qwen3.8 VL, Qwen4 or Inkling 2 model.")
                 if qwen_local:
                     deepy_compaction_thinking_choice = deepy_compaction_type_choice == DEEPY_COMPACTION_CHOICE_THINKING
                     deepy_compaction_type_choice = normalize_deepy_compaction_type(deepy_compaction_type_choice)
@@ -1493,6 +1526,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
                 DEEPY_REPETITION_PENALTY_KEY: normalize_deepy_repetition_penalty(deepy_repetition_penalty_choice),
                 DEEPY_KEPT_KV_CACHES_KEY: normalize_deepy_kept_kv_caches(deepy_kept_kv_caches_choice),
                 DEEPY_ROUTE_TAIL_SKIP_KEY: bool(deepy_route_tail_skip_choice),
+                DEEPY_FAST_CPU_EXPERTS_KEY: bool(deepy_fast_cpu_experts_choice),
+                DEEPY_QWEN4_UNCENSORED_KEY: bool(deepy_qwen4_uncensored_choice),
                 DEEPY_FAST_CONTEXT_READING_KEY: bool(deepy_fast_context_reading_choice),
             })
         if deepy_enabled_choice:
@@ -1578,7 +1613,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             "metadata_type", "clear_file_list", "multi_prompts_gen_type", "keep_intermediate_sliding_windows", "fit_canvas", "depth_anything_v2_variant",
             "notification_sound_enabled", "notification_sound_volume", *notifications.CONFIG_KEYS, "audio_processors", "temporal_upsamplers", "spatial_upsamplers", "matanyone_version", REMBG_MODEL_KEY,
             "prompt_enhancer_temperature", "prompt_enhancer_top_p", "prompt_enhancer_randomize_seed", "prompt_enhancer_quantization", PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, "enhancer_mode",
-            DEEPY_ENABLED_KEY, DEEPY_TYPE_KEY, DEEPY_VRAM_MODE_KEY, DEEPY_ALLOW_READ_FILE_SYSTEM_KEY, DEEPY_FILE_SYSTEM_PATHS_KEY, DEEPY_READ_EVERYWHERE_KEY, DEEPY_CONTEXT_TOKENS_KEY, DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_ROUTE_TAIL_SKIP_KEY, DEEPY_FAST_CONTEXT_READING_KEY, DEEPY_COMPACTION_TYPE_KEY, DEEPY_COMPACTION_THINKING_KEY, DEEPY_REPETITION_PENALTY_KEY, DEEPY_KEPT_KV_CACHES_KEY, DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_MCP_SERVERS_KEY, DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY, PYTHON_APPS_KEY, DEEPY_ADVANCED_TRANSCRIPTION_KEY, DEEPY_TRANSCRIPTION_TERMS_KEY,
+            DEEPY_ENABLED_KEY, DEEPY_TYPE_KEY, DEEPY_VRAM_MODE_KEY, DEEPY_ALLOW_READ_FILE_SYSTEM_KEY, DEEPY_FILE_SYSTEM_PATHS_KEY, DEEPY_READ_EVERYWHERE_KEY, DEEPY_CONTEXT_TOKENS_KEY, DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_ROUTE_TAIL_SKIP_KEY, DEEPY_FAST_CPU_EXPERTS_KEY, DEEPY_QWEN4_UNCENSORED_KEY, DEEPY_FAST_CONTEXT_READING_KEY, DEEPY_COMPACTION_TYPE_KEY, DEEPY_COMPACTION_THINKING_KEY, DEEPY_REPETITION_PENALTY_KEY, DEEPY_KEPT_KV_CACHES_KEY, DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_MCP_SERVERS_KEY, DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY, PYTHON_APPS_KEY, DEEPY_ADVANCED_TRANSCRIPTION_KEY, DEEPY_TRANSCRIPTION_TERMS_KEY,
             LLM_CONFIG_KEY,
             "max_frames_multiplier", "display_stats", "keep_resolution_on_model_switch", "enable_4k_resolutions", "max_reserved_loras", "keep_loras_loaded", "direct_checkpoint_reads", "video_output_codec", "video_hardware_encoding", "background_video_save", "hdr_video_crf", "video_container",
             "embed_source_images", "image_output_codec", "audio_output_codec", "audio_stand_alone_output_codec", "checkpoints_paths", "loras_root", "save_queue_if_crash",
@@ -1611,7 +1646,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
         set_deepy_runtime_config(self.server_config, self.server_config_filename)
         if needs_reload: self.set_global("reload_needed", True)
 
-        enhancer_runtime_changed = LLM_CONFIG_KEY in changes or "enhancer_enabled" in changes or "prompt_enhancer_quantization" in changes or DEEPY_KV_CACHE_QUANTIZATION_KEY in changes or DEEPY_ROUTE_TAIL_SKIP_KEY in changes or DEEPY_FAST_CONTEXT_READING_KEY in changes or DEEPY_ENABLED_KEY in changes or DEEPY_VRAM_MODE_KEY in changes
+        enhancer_runtime_changed = LLM_CONFIG_KEY in changes or "enhancer_enabled" in changes or "prompt_enhancer_quantization" in changes or DEEPY_KV_CACHE_QUANTIZATION_KEY in changes or DEEPY_ROUTE_TAIL_SKIP_KEY in changes or DEEPY_FAST_CPU_EXPERTS_KEY in changes or DEEPY_QWEN4_UNCENSORED_KEY in changes or DEEPY_FAST_CONTEXT_READING_KEY in changes or DEEPY_ENABLED_KEY in changes or DEEPY_VRAM_MODE_KEY in changes
         deepy_type_changed = DEEPY_TYPE_KEY in changes
         deepy_prime_mcp_servers_changed = DEEPY_PRIME_MCP_SERVERS_KEY in changes or DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY in changes or PYTHON_APPS_KEY in changes  # Prime's tools change: the app actions of wangp_python
         deepy_file_access_changed = any(key in changes for key in (DEEPY_ALLOW_READ_FILE_SYSTEM_KEY, DEEPY_FILE_SYSTEM_PATHS_KEY, DEEPY_READ_EVERYWHERE_KEY, "save_path", "image_save_path", "audio_save_path", "mesh_save_path"))
@@ -1652,7 +1687,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
         if "fp8_kernels" in changes:
             self.apply_fp8_kernel_setting(new_server_config["fp8_kernels"], resolved=fp8_resolution)
         if "direct_checkpoint_reads" in changes:
-            mmgp_read_ahead.set_direct_mode("auto" if mmgp_runtime.shared_memory() else new_server_config["direct_checkpoint_reads"])
+            mmgp_read_ahead.set_direct_mode("auto_cache" if mmgp_runtime.shared_memory() else new_server_config["direct_checkpoint_reads"])
 
         model_type = state["model_type"]
         model_dropdowns.reconcile_model_output_filter_for_model_type(self._get_dropdown_deps(), state, model_type)

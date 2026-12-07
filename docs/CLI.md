@@ -189,7 +189,7 @@ Each materialized session keeps its canonical decoder context in `context.json` 
 --quantize-transformer BOOL   # Enable/disable transformer quantization (default: True)
 --compile                     # Enable PyTorch compilation (requires Triton)
 --attention MODE              # Force attention mode: sdpa, flash, sage, sage2
---profile NUMBER              # Performance profile 0-5 (default: 4)
+--profile NUMBER              # Performance profile 0-5, or 3.5 for 3+, 4.5 for 4+ (default: 4)
 --preload NUMBER              # Preload N MB of diffusion model in VRAM (Manual VRAM Preload for every kind of output)
 --fp16                        # Force fp16 instead of bf16 models
 --save-quantized              # Save an INT8 Quanto checkpoint during model loading
@@ -220,10 +220,11 @@ For Flux dev at 1024x1024, a manual 6000 MB shortened the profile 4 steps by abo
 #### Dynamic VRAM Preload
 *Dynamic* helps most where transfers set the speed: images and low resolutions, with short steps. Video steps are usually long enough to hide the transfers, so *Default* is about as fast for videos. It needs the *MMGP Optimized VRAM Allocator* ([VRAM Allocator](#vram-allocator), the default); with PyTorch's allocator, or with Profile 4+, which sends one part at a time, the profile default applies.
 
-- The first step of a new resolution, frame count or denoising stage runs with the profile default (as with a preload of 0) and measures the VRAM that the generation itself needs. During the next step, the parts of the model that fit in the rest of the VRAM stay there as they are transferred, without extra transfers, and the following steps no longer transfer them. This shortens the steps that transfers slow down, such as images and low resolutions; when the whole model fits, the speed then matches Profile 1.
+- From the first step of a generation, the parts of the model stay in VRAM as they are transferred, without extra transfers, and the following steps no longer transfer them. The first parts show how much VRAM the generation itself needs, and the number of parts kept is adjusted at once. This shortens the steps that transfers slow down, such as images and low resolutions; when the whole model fits, the speed matches Profile 1 from the second step.
+- The other parts get their place at the same time: in Reserved RAM with Profile 0, as far as it goes, and in the file cache or read from the drive beyond it, spread so that the slowest to transfer are far from each other.
 - When the *Reserved RAM for Pinning* cannot hold the whole model, the parts that are not pinned, the slowest to transfer, are the first kept in VRAM.
 - Each denoising stage has its own preload: a low resolution first stage (LTX-2, two-pass H3) keeps more of the model in VRAM than the full resolution stage that follows, and each model of a two-model video generator (Wan 2.2) gets its own.
-- What is measured is kept for each model until WanGP closes or its definitions are refreshed (for instance after a finetune is edited), and is measured again with another quantization. Later generations with the same settings skip the measuring step: from their second step, the model fills the free VRAM.
+- What is measured is kept for each model until WanGP closes or its definitions are refreshed (for instance after a finetune is edited), and is measured again with another quantization. Later generations with the same settings bring back at once the parts that were in VRAM.
 - If VRAM runs short anyway (another program took VRAM, or a later step needs more than the first), parts of the model that are quick to transfer leave the VRAM instead of an out of memory error, and the following steps of that resolution keep that much less in VRAM so that it does not happen again. The generated images and videos are the same as with a manual preload.
 - The VRAM stays filled during denoising: other programs that need VRAM at the same time get less. Not used with compilation (*Compile Transformer Model*) or when `--preload` is set.
 
@@ -234,6 +235,8 @@ For Flux dev at 1024x1024, a manual 6000 MB shortened the profile 4 steps by abo
 Pinned ("reserved") RAM makes the transfers to the GPU fast, but nothing else can use it. *Configuration / RAM/VRAM Management / Reserved RAM for Pinning* sets the share of RAM that WanGP may pin, in percent (0 = automatic: 40% on Windows, 60% on Linux). `--perc-reserved-mem-max` takes precedence over this setting, which takes precedence over the `perc_reserved_mem_max` environment variable.
 
 When the models do not all fit in it, WanGP reserves first the parts used at every step; with [Smart Memory Pinning](#smart-memory-pinning), the rest still reaches the GPU almost as fast, so a smaller share mostly costs speed on short steps.
+
+A model is not pinned while it loads: each part is copied to Reserved RAM when the first step that uses it reaches it, and the next parts are copied while the current one is processed. Generation starts sooner, Reserved RAM is only taken by the models that really run, and the first step after a model was loaded takes longer than the following ones; its status reads *Pinning Model to Reserved RAM* meanwhile. The share planned for the main model is kept for it until it runs: Loras, a text encoder that runs before it or another model cannot take it, and if Reserved RAM turns out shorter than planned, the parts that matter least give way first, spread evenly across the model.
 
 ### Trying a Smaller GPU
 ```bash
@@ -301,13 +304,24 @@ If generation is slower than expected, try **Configuration → Performance → P
 - Changing this option reloads the model.
 
 ### Direct Checkpoint Reads
-*Configuration / RAM/VRAM Management / Direct Checkpoint Reads* (Windows, experimental, Off by default) reads model weights that stay in Reserved RAM or in VRAM from the drive straight into place, instead of through the Windows file cache, which then holds no second copy of them.
+*Configuration / RAM/VRAM Management / Direct Checkpoint Reads* (experimental, Auto - Cache First by default) can read model weights from the drive straight to where they go, instead of through the system's file cache. It is available on Windows and on Linux (x86-64).
 
-- With Memory Profiles 2 and 4, a model is no longer pinned to Reserved RAM while it loads: each part is read as the first denoising step reaches it, and the next parts are read while the current one is processed. Generation starts sooner, and the first step takes about as long as the drive needs to read the model.
-- Auto measures once per drive whether reading directly is clearly faster than through the file cache, and uses it only there. On a slow drive the file cache is kept, which makes loading the same model again faster.
-- On: every drive. Off (the default): always through the file cache, with models pinned while they load.
-- A model loaded again reads its drive again, rather than the file cache, for the weights read directly.
-- No effect on Linux, or on PCs whose GPU shares the system's memory, which always read directly.
+Both **Auto** choices measure each drive once, read directly and through the file cache: a drive that reads clearly slower directly is always read through the file cache. On a PC short of RAM, the parts of a model that the RAM left could not keep until they are needed again go straight to the GPU each time, and the RAM left keeps the other parts, instead of every part pushing the previous ones out at each step. What this spares is the file cache, whatever the speeds of the drive. A part that is already in the file cache is always taken from it. With enough RAM nothing changes for these weights: the file cache keeps them all.
+
+They differ for the weights kept in Reserved RAM:
+- **Auto - Cache First** (the default) reads them through the file cache too, as long as the RAM can keep them there. A model loaded again later, after another model took its place or after WanGP was restarted, is found in RAM instead of being read from its drive again. Only what the RAM cannot keep is read directly. Choose it when you switch between models or restart often and have RAM to spare.
+- **Auto - Direct First** reads them directly. The first load is the fastest and the file cache holds no second copy of the model, but a model loaded again reads its drive again. Choose it for a fast drive and a single model used for long sessions, or to leave more RAM to other programs.
+
+The other choices:
+- **Always**: every weight is read directly, on every drive. Nothing stays in the file cache: the lowest RAM use, and a model loaded again reads its drive again, unless Reserved RAM holds it.
+- **Off**: always through the file cache. On Linux this is how earlier versions read checkpoints.
+- No effect on Windows PCs whose GPU shares the system's memory, which always read directly.
+
+On Linux the same choices apply, with these differences:
+- Weights that are already in RAM (the file cache) are always taken from there, whatever the choice: only what must come from the drive is read directly. Nothing is lost by keeping a model in the file cache, which Linux gives back as soon as a program needs the RAM.
+- With every choice but Off, a model that is not in RAM yet is read with large requests instead of many small ones: a faster first load on fast drives.
+- Checkpoints keep the loading method of earlier versions where direct reads cannot work: on a Windows drive seen from WSL (`/mnt/c`, `/mnt/d`...), on a file system that keeps nothing in the file cache, and for files that your user neither owns nor may write. A console message says so the first time such a checkpoint is loaded.
+- Linux on ARM PCs (GPUs that share the system's memory) is not covered yet and keeps the loading method of earlier versions.
 
 ## Lora Configuration
 

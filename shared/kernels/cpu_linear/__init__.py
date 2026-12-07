@@ -242,7 +242,27 @@ class MoeJob(ctypes.Structure):
     """One routed call in GGUF storage, run by a CUDA host function (experts_gguf.inc MoeJob): the addresses stay fixed while graphs replay it."""
     _fields_ = [(name, ctypes.c_void_p) for name in ("gate", "up", "down", "payload", "resident", "usage", "out")] + \
                [(name, ctypes.c_int32) for name in ("gate_type", "up_type", "down_type", "tokens", "h", "i", "experts", "topk", "threads", "tail_rank", "status")] + \
-               [("share", ctypes.POINTER(MoeShare)), ("share_rows", ctypes.c_void_p), ("gate_cap", ctypes.c_float), ("up_cap", ctypes.c_float)]
+               [("share", ctypes.POINTER(MoeShare)), ("share_rows", ctypes.c_void_p), ("gate_cap", ctypes.c_float), ("up_cap", ctypes.c_float), ("exact", ctypes.c_int32), ("pad_exact", ctypes.c_int32),
+                ("rows", ctypes.c_void_p * 4)]  # exact jobs of NVFP4 row banks: w13 scales, w2 scales, w13 factors, w2 factors (gate: w13, down: w2, the three types NVFP4_ROWS)
+
+
+NVFP4_ROWS = 1000  # experts_exact.inc: the type of NVFP4 row banks in exact jobs (not a ggml type)
+
+
+def rows_exact_supported():
+    """Whether exact jobs take NVFP4 row banks: their pairs with the arithmetic of the GGUF kernels' forward_precise_nvfp4_stage (experts_exact.inc)."""
+    lib = library()
+    return lib is not None and hasattr(lib, "rows_moe_exact_pairs")
+
+
+def moe_exact_supported(types, hidden, intermediate):
+    """Whether the library computes experts of these (gate, up, down) ggml types and widths with the arithmetic of the GPU's precise kernels (experts_exact.inc):
+    a job with exact set then returns each pair's weighted down rows, bit for bit what the GPU computes for a pair."""
+    lib = library()
+    if lib is None or not hasattr(lib, "gguf_moe_exact_supported"):
+        return False
+    lib.gguf_moe_exact_supported.argtypes = [ctypes.c_int] * 3 + [ctypes.c_int64] * 2
+    return bool(lib.gguf_moe_exact_supported(*map(int, types), int(hidden), int(intermediate)))
 
 
 def moe_host_function():

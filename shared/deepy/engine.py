@@ -29,6 +29,7 @@ from shared.llm_io import known_token_ids, llm_io_enabled, log_llm_io, media_des
 from shared.utils.audio_video import extract_audio_tracks
 from shared.utils.gallery_sources import GALLERY_SOURCES, gallery_source, source_for_kind
 from shared.utils.utils import get_video_info
+from shared.utils.media_settings import read_media_settings
 from shared.utils.virtual_media import VIEW_FOLDER, parse_virtual_media_path, read_view, write_view
 from shared.deepy.config import (
     DEEPY_AUTO_CANCEL_QUEUE_TASKS_DEFAULT,
@@ -2466,33 +2467,7 @@ class DeepyZeroTools:
 
     @staticmethod
     def _read_media_settings(path: str, media_type: str) -> dict[str, Any]:
-        try:
-            if media_type == "image":
-                from shared.utils.audio_video import read_image_metadata
-
-                settings = read_image_metadata(path)
-            elif media_type == "video":
-                from shared.utils.video_metadata import read_metadata_from_video
-
-                settings = read_metadata_from_video(path)
-            elif media_type == "3d":
-                from shared.utils.mesh_outputs import read_mesh_metadata
-
-                settings = read_mesh_metadata(path)
-            elif media_type == "world":
-                from shared.utils.world_outputs import read_world_metadata
-
-                settings = read_world_metadata(path)
-            elif media_type == "app":
-                from shared.utils.app_outputs import read_app_metadata
-
-                settings = read_app_metadata(path)
-            else:
-                from shared.utils.audio_metadata import read_audio_metadata
-
-                settings = read_audio_metadata(path)
-        except (OSError, TypeError, ValueError):
-            settings = None
+        settings = read_media_settings(path, media_type)
         return dict(settings) if isinstance(settings, dict) else {}
 
     def _server_config(self) -> dict[str, Any]:

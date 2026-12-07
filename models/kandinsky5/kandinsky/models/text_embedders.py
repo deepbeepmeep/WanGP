@@ -1,3 +1,5 @@
+from functools import partial
+from shared.utils.layerwise_encoding import encode_together
 from shared.utils.phase_progress import text_encoding_progress
 import os
 import torch
@@ -234,6 +236,30 @@ class Kandinsky5TextEmbedder:
         self.conf = conf
         self.text_encoder_cache = TextEncoderCache()
 
+    def _encode_each(self, texts, images, type_of_content):
+        # (Qwen output, CLIP output) of each text: Qwen (its images first, once) for all the texts, then CLIP
+        model, clip = self.embedder.model.model, self.clip_embedder.model.text_model.encoder
+        with text_encoding_progress(list(model.language_model.layers) + list(clip.layers), prompt_count=len(texts), calls=len(texts)):
+            qwen = encode_together([partial(self.embedder, [text], images=images, type_of_content=type_of_content) for text in texts], model.language_model.layers, vision=model.visual)
+            pooled = encode_together([partial(self.clip_embedder, [text]) for text in texts], clip.layers)
+        return [(*(values[:2]), None if values[2] is None else values[2].to(torch.bool), pooled_embed) for values, pooled_embed in zip(qwen, pooled)]
+
+    def encode_each(self, texts, images=None, type_of_content="image"):
+        """encode([text]) for each text, in one pass over the encoders."""
+        if images is not None:
+            return [({"text_embeds": text_embeds, "pooled_embed": pooled_embed}, cu_seqlens, attention_mask)
+                    for text_embeds, cu_seqlens, attention_mask, pooled_embed in self._encode_each(texts, images, type_of_content)]
+        self._contexts(texts, type_of_content)  # the calls below read the cache
+        return [self.encode([text], type_of_content=type_of_content) for text in texts]
+
+    def _contexts(self, texts, type_of_content):
+        def encode_fn(prompts):
+            return [{"text_embeds": text_embeds, "pooled_embed": pooled_embed, "attention_mask": attention_mask}
+                    for text_embeds, _, attention_mask, pooled_embed in self._encode_each(prompts, None, type_of_content)]
+
+        cache_keys = [(type_of_content, text) for text in texts]
+        return self.text_encoder_cache.encode(encode_fn, texts, device=self.embedder.model.device, cache_keys=cache_keys, parallel=True)
+
     def encode(self, texts, images=None, type_of_content="image"):
         if isinstance(texts, str):
             texts = [texts]
@@ -245,25 +271,7 @@ class Kandinsky5TextEmbedder:
                 attention_mask = attention_mask.to(torch.bool)
             return {"text_embeds": text_embeds, "pooled_embed": pooled_embed}, cu_seqlens, attention_mask
 
-        def encode_fn(prompts):
-            with text_encoding_progress(list(self.embedder.model.model.language_model.layers) + list(self.clip_embedder.model.text_model.encoder.layers), prompt_count=len(prompts)):
-                text_embeds, cu_seqlens, attention_mask = self.embedder(prompts, images=None, type_of_content=type_of_content)
-                pooled_embed = self.clip_embedder(prompts)
-            if attention_mask is not None:
-                attention_mask = attention_mask.to(torch.bool)
-                return [
-                    {"text_embeds": text_embeds[i : i + 1], "pooled_embed": pooled_embed[i : i + 1], "attention_mask": attention_mask[i : i + 1]}
-                    for i in range(text_embeds.shape[0])
-                ]
-            lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
-            split_embeds = torch.split(text_embeds.squeeze(0), lengths, dim=0)
-            return [
-                {"text_embeds": emb.unsqueeze(0), "pooled_embed": pooled_embed[i : i + 1], "attention_mask": None}
-                for i, emb in enumerate(split_embeds)
-            ]
-
-        cache_keys = [(type_of_content, text) for text in texts]
-        contexts = self.text_encoder_cache.encode(encode_fn, texts, device=self.embedder.model.device, cache_keys=cache_keys)
+        contexts = self._contexts(texts, type_of_content)
         if contexts and contexts[0]["attention_mask"] is None:
             text_embeds = torch.cat([ctx["text_embeds"] for ctx in contexts], dim=1)
             pooled_embed = torch.cat([ctx["pooled_embed"] for ctx in contexts], dim=0)

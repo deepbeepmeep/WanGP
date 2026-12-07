@@ -100,8 +100,9 @@
     width: 35%;
     background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--color-accent) 65%, transparent), transparent);
     box-shadow: none;
-    animation: wangp-progress-pulse 6s linear infinite;
+    animation: wangp-progress-pulse 6s var(--wangp-progress-steps, steps(15)) infinite;  /* by steps: a bar that moves at every frame takes GPU time from the generation it reports */
 }
+:root.wangp-gpu-page { --wangp-progress-steps: steps(60); }  /* a page drawn with a GPU (page_gpu.js): a picture costs less */
 .wangp-progress.compact { --progress-scale: 1; height: 72px; grid-template-rows: minmax(0, 1fr) 20px minmax(0, 1fr); gap: 3px; padding: 6px 8px; }
 .wangp-progress.compact .progress-track { width: 100%; }
 @media (max-width: 550px) {

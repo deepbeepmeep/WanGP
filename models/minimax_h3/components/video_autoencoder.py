@@ -344,8 +344,10 @@ def group_qkv_rows(state_dict, num_attention_heads: int = 32, attention_head_dim
     return state_dict
 
 
-def get_linear_split_map(inner_dim: int = 2048):
-    return {"to_qkv": {"mapped_modules": ["to_q", "to_k", "to_v"], "split_sizes": [inner_dim, inner_dim, inner_dim]}}
+def get_linear_split_map(inner_dim: int = 2048, num_attention_heads: int = 32, interleaved: bool = False):
+    # interleaved: 16-bit rows stored (heads, q/k/v, head_dim), which MMGP keeps fused and reads where they are (row views)
+    return {"to_qkv": {"mapped_modules": ["to_q", "to_k", "to_v"], "split_sizes": [inner_dim, inner_dim, inner_dim], "num_attention_heads": num_attention_heads,
+                       "attention_head_dim": inner_dim // num_attention_heads, "interleaved": interleaved}}
 
 
 def _rotate_(x, rotary, first, last):

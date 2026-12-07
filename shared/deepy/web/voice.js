@@ -5,7 +5,7 @@
   if (document.body.hasAttribute('data-deepy-app') && smartphone) return;
   if (WAC.voiceInstalled) return;
   WAC.voiceInstalled = true;
-  let active = null, noticeTimer = null, mode = 'disabled', mountPending = false;
+  let active = null, noticeTimer = null, mode = 'disabled';
   const icon = '<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/></svg>';
   function status(button, text, recording = false) {
     button.title = text; button.setAttribute('aria-label', text); button.setAttribute('aria-pressed', String(recording));
@@ -180,51 +180,76 @@
       if (!persistent) noticeTimer = setTimeout(() => WAC.voiceNotice(''), 6000);
     }
   };
-  function mount() {
-    mountPending = false;
-    if (mode === 'disabled') {
-      document.querySelectorAll('#assistant_chat_microphone, .wangp-prompt-microphone').forEach(button => {button.hidden = true;});
-      return;
-    }
+  function mountChatMicrophone() {
     const ask = document.getElementById('assistant_chat_ask_button');
-    if (ask && !document.getElementById('assistant_chat_microphone')) {
-      const button = document.createElement('button'); button.type = 'button'; button.id = 'assistant_chat_microphone'; button.innerHTML = icon;
+    if (!ask) return;
+    let button = document.getElementById('assistant_chat_microphone');
+    if (!button) {
+      button = document.createElement('button'); button.type = 'button'; button.id = 'assistant_chat_microphone'; button.innerHTML = icon;
       status(button, 'Record a voice message'); button.onclick = () => toggle(button, WAC.requestInput(), true); ask.before(button);
     }
-    document.querySelectorAll('.wangp-voice-prompt').forEach(host => {
-      const input = host.querySelector('textarea'); if (!input) return;
-      const label = host.querySelector('[data-testid="block-info"]'); if (!label) return;
-      let button = host.querySelector('.wangp-prompt-microphone');
-      if (!button) {
-        button = document.createElement('button'); button.type = 'button'; button.className = 'wangp-prompt-microphone'; button.innerHTML = icon;
-        status(button, 'Dictate prompt'); button.onclick = () => toggle(button, input, false);
-      }
-      const help = label.querySelector('.wangp-context-tool-info, .wangp-field-help-inline');
-      if (help) { if (help.nextElementSibling !== button) help.after(button); }
-      else if (button.parentElement !== label) label.append(button);
-    });
-    document.querySelectorAll('#assistant_chat_microphone, .wangp-prompt-microphone').forEach(button => {button.hidden = false;});
+    button.hidden = false;
+  }
+  function mountPromptMicrophone(host) {
+    const label = host.querySelector('[data-testid="block-info"]');
+    if (!label || !host.querySelector('textarea')) return;
+    let button = host.querySelector('.wangp-prompt-microphone');
+    if (!button) {
+      button = document.createElement('button'); button.type = 'button'; button.className = 'wangp-prompt-microphone'; button.innerHTML = icon;
+      status(button, 'Dictate prompt'); button.onclick = () => toggle(button, host.querySelector('textarea'), false);
+    }
+    const help = label.querySelector('.wangp-context-tool-info, .wangp-field-help-inline');
+    if (help) { if (help.nextElementSibling !== button) help.after(button); }
+    else if (button.parentElement !== label) label.append(button);
+    button.hidden = false;
   }
   WAC.refreshVoiceConfig = async () => {
     const response = await fetch('deepy_api/voice');
     if (!response.ok) throw new Error('Unable to check microphone configuration.');
     const config = await response.json(); setMode(config.mode); return config;
   };
-  const mountSelector = '.wangp-voice-prompt, #assistant_chat_ask_button';
-  const observer = new MutationObserver(mutations => {
-    if (mountPending || !mutations.some(mutation => mutation.target.closest?.(mountSelector) ||
-        Array.from(mutation.addedNodes).some(node => node.nodeType === 1 && (node.matches(mountSelector) || node.querySelector(mountSelector))))) return;
-    mountPending = true;
-    requestAnimationFrame(mount);
+  const promptHosts = new Set();
+  let askParent = null;
+  const observer = new MutationObserver(records => {
+    const dirty = new Set();
+    for (const record of records) {
+      // Ignore our own insertion, and Gradio's text-only label changes. A
+      // removed microphone, replacement label or relocated help icon needs repair.
+      if (![...record.removedNodes, ...record.addedNodes].some(n => n.nodeType === 1)) continue;
+      if (!record.removedNodes.length && [...record.addedNodes].every(n => n.matches?.('.wangp-prompt-microphone, #assistant_chat_microphone'))) continue;
+      const host = record.target.closest('.wangp-voice-prompt');
+      if (host) dirty.add(host);
+      else if (record.target === askParent && !document.getElementById('assistant_chat_microphone')) mountChatMicrophone();
+    }
+    dirty.forEach(mountPromptMicrophone);
   });
+  WAC.refreshVoiceControls = () => {
+    if (mode === 'disabled') return;
+    const hosts = document.getElementsByClassName('wangp-voice-prompt');
+    const parent = document.getElementById('assistant_chat_ask_button')?.parentElement;
+    if (parent === askParent && hosts.length === promptHosts.size && [...hosts].every(host => promptHosts.has(host))) return;
+    observer.disconnect();
+    const previous = new Set(promptHosts);
+    promptHosts.clear();
+    for (const host of hosts) {
+      promptHosts.add(host);
+      observer.observe(host, {childList: true, subtree: true});
+      if (!previous.has(host)) mountPromptMicrophone(host);
+    }
+    askParent = parent;
+    if (parent) {
+      mountChatMicrophone();
+      if (!document.body.hasAttribute('data-deepy-app')) observer.observe(parent, {childList: true});
+    }
+  };
   function setMode(value) {
     if (value === mode) return;
     mode = value;
-    // The standalone Web composer is static. Gradio can remount prompt
-    // fields and their labels, but only enabled microphones need reattaching.
-    if (mode === 'disabled') observer.disconnect();
-    else if (!document.body.hasAttribute('data-deepy-app')) observer.observe(document.querySelector('gradio-app') || document.body, {childList: true, subtree: true});
-    mount();
+    if (mode === 'disabled') {
+      observer.disconnect();
+      promptHosts.clear(); askParent = null;
+      document.querySelectorAll('#assistant_chat_microphone, .wangp-prompt-microphone').forEach(button => {button.hidden = true;});
+    } else WAC.refreshVoiceControls();
   }
   WAC.setVoiceMode = value => {
     if (value === 'disabled' && active) cancel(active);

@@ -64,6 +64,9 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     # OTHERS GB of it used by the system and other programs (6 GB of RAM, 1.5 GB of VRAM on Windows by default)
     add("--ram-stress", type=str, default=None, metavar="GB[:OTHERS]", help=argparse.SUPPRESS)
     add("--vram-stress", type=str, default=None, metavar="GB[:OTHERS]", help=argparse.SUPPRESS)
+    # Development tool, not listed: no model weight is copied from its checkpoint mapping any more, whatever Direct Checkpoint Reads says:
+    # all are read through the file cache (buffered reads) or by the drive, so that the working set of the process holds none of them
+    add("--no-mmap-reads", action="store_true", help=argparse.SUPPRESS)
     add("--vram-allocator", choices=["default", "vmm", "vmm_spill"], default=None, help="VRAM allocator, applied at startup: vmm_spill (MMGP Optimized VRAM Allocator, the default, with RAM spilling: a generation slightly too large for the VRAM can finish, slowly), vmm (the same, an out of memory error when no VRAM is left) or default (PyTorch's). Overrides the Configuration setting")
     add("--prevent-power-throttling", action=argparse.BooleanOptionalAction, default=None, help="Windows: override Configuration / Performance to keep full CPU speed in the background (enabled by default; --no-prevent-power-throttling lets Windows save power instead)")
     add("--server-name", type=str, default="", help="Server name")

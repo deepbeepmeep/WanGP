@@ -13,11 +13,14 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
 import uuid
 import zipfile
 from pathlib import Path
 from typing import Any
+
+from filelock import FileLock
 
 PACKAGE = Path(__file__).resolve().parent
 LIB_DIR = PACKAGE / "lib"  # vendored libraries, served at /apps/lib/
@@ -244,8 +247,18 @@ def _unpack(package: Path) -> Path:
     folder = DATA_DIR / "cache" / digest.hexdigest()[:16]
     if (folder / MANIFEST).is_file():
         return folder
-    staging = folder.with_name(folder.name + ".part")
-    shutil.rmtree(staging, ignore_errors=True)
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(folder.with_suffix(".lock")):
+        if (folder / MANIFEST).is_file():  # another opener finished while we waited
+            return folder
+        with tempfile.TemporaryDirectory(dir=folder.parent, prefix=folder.name + ".", suffix=".part") as temp:
+            staging = Path(temp)
+            _extract(package, staging)
+            staging.replace(folder)
+    return folder
+
+
+def _extract(package: Path, staging: Path) -> None:
     with zipfile.ZipFile(package) as archive:
         members = archive.infolist()
         if sum(member.file_size for member in members) > MAX_BUNDLE_BYTES or len(members) > MAX_FILES + 2:
@@ -254,11 +267,8 @@ def _unpack(package: Path) -> Path:
             name = Path(member.filename)
             if member.filename.startswith(("/", "\\")) or name.is_absolute() or ".." in name.parts or ":" in member.filename:
                 raise ValueError(f"{package.name} contains an unsafe path: {member.filename}")
-        staging.mkdir(parents=True)
         archive.extractall(staging)
     read_manifest(staging)
-    staging.replace(folder)
-    return folder
 
 
 def package_manifest(package: Path) -> dict[str, Any]:

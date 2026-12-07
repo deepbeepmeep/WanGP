@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from shared.kernels import kernel_policy
+from shared.kernels import gguf_rows_triton as gguf_rows, kernel_policy
 from shared.kernels.expert_gguf_triton import _tables as expert_tables, IQ2_S, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_0, prepare
 
 ROW_BYTES = {IQ2_S: 82, IQ3_XXS: 98, IQ3_S: 110, IQ4_XS: 136}  # per 256 columns
@@ -278,16 +278,120 @@ def _decode_rows(RAW, GRID, VALUES, OUT, ROW_BYTES, COLUMN_COUNT: tl.constexpr, 
 
 def decode_rows_supported(device, type):
     """The formats of the kernels, their tables made: they cannot be during a graph capture."""
-    return type in COLUMNS and supported(device) and (not torch.cuda.is_current_stream_capturing() or device in expert_tables)
+    return (type in COLUMNS and (not torch.cuda.is_current_stream_capturing() or device in expert_tables) or int(type) in gguf_rows.QUANTIZED) and supported(device)
 
 
 def decode_rows(raw, type, rows, columns, dtype):
     """raw: the packed rows, one after the other, on the GPU. float32 or BF16 [rows, columns], the values of the PyTorch dequantization."""
+    if int(type) in gguf_rows.QUANTIZED:
+        out = torch.empty(rows, columns, dtype=dtype, device=raw.device)
+        _decode_rows_any[(rows, triton.cdiv(columns, 256))](raw, out, gguf_rows.row_bytes(int(type), columns), columns, int(type), num_warps=1)
+        return out
     tables = prepare(raw.device)
     unit = COLUMNS[type]
     out = torch.empty(rows, columns, dtype=dtype, device=raw.device)
     _decode_rows[(rows, columns // unit)](raw, tables.get(type, tables[IQ3_S]), tables[IQ4_NL], out, columns // 64 * 18 if type == Q2_0 else columns // 256 * ROW_BYTES[type], columns, unit, type, num_warps=1)
     return out
+
+
+# The K-quants and Q8_0 (gguf_rows reads their blocks in place): integer codes on tensor cores, the scale of a unit once and its offset (the minimums of Q4_K and Q5_K) times the
+# sum of its activations; the output projection also in the 256-column IQ formats.
+
+
+@triton.jit
+def _any_unit(row, unit, GRID, VALUES, TYPE: tl.constexpr, ROWS: tl.constexpr, UNIT: tl.constexpr):
+    """Unit of UNIT columns of ROWS rows (pointers to their blocks): float32 integer weights [ROWS, UNIT], scale and offset [ROWS] (value = scale * weight - offset)."""
+    if TYPE == 8 or TYPE == 12 or TYPE == 13 or TYPE == 14:
+        w = gguf_rows.codes(row[:, None], (unit * UNIT + tl.arange(0, UNIT))[None, :], TYPE).to(tl.float32)
+        scale, offset = gguf_rows.scales(row, unit * UNIT, TYPE)
+    else:
+        w, scale = _unit(row, unit, GRID, VALUES, TYPE, ROWS, False)
+        w, offset = w.to(tl.float32), scale * 0.0
+    return w, scale, offset
+
+
+@triton.jit(do_not_specialize=("FIRST",))
+def _gate_up_any(X, Pairs, Experts, PTR, Mid, MidScales, FIRST, H: tl.constexpr, I: tl.constexpr, K: tl.constexpr, UNIT: tl.constexpr, ROW_BYTES, TYPE: tl.constexpr, ROWS: tl.constexpr, GROUP: tl.constexpr, EXACT: tl.constexpr, MID: tl.constexpr):
+    # As _gate_up, for the formats of gguf_rows.
+    group = FIRST + tl.program_id(0)
+    rows = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
+    within = tl.arange(0, GROUP)
+    pair = tl.load(Pairs + group * GROUP + within)
+    expert = tl.load(Experts + group).to(tl.int64)
+    gate_rows = tl.load(PTR + expert * 3).to(tl.pointer_type(tl.uint8)) + rows * ROW_BYTES
+    up_rows = tl.load(PTR + expert * 3 + 1).to(tl.pointer_type(tl.uint8)) + rows * ROW_BYTES
+    activations = X + (tl.maximum(pair, 0) // K).to(tl.int64)[:, None] * H + tl.arange(0, UNIT)[None, :]  # what the places past the end compute is not read
+    columns = tl.arange(0, UNIT)[None, :]
+    gate = tl.zeros((ROWS, GROUP), tl.float32)
+    up = tl.zeros((ROWS, GROUP), tl.float32)
+    if EXACT:
+        gate_lost = tl.zeros((ROWS, GROUP), tl.float32)
+        up_lost = tl.zeros((ROWS, GROUP), tl.float32)
+    for unit in range(H // UNIT):
+        x = tl.trans(tl.load(activations + unit * UNIT))
+        total = tl.sum(x.to(tl.float32), 0)[None, :]
+        scale, offset = gguf_rows.scales(gate_rows, unit * UNIT, TYPE)
+        term = tl.dot(gguf_rows.codes(gate_rows[:, None], unit * UNIT + columns, TYPE).to(tl.float32).to(tl.bfloat16), x) * scale[:, None] - offset[:, None] * total
+        if EXACT:
+            gate, gate_lost = _add(gate, gate_lost, term)
+        else:
+            gate += term
+        scale, offset = gguf_rows.scales(up_rows, unit * UNIT, TYPE)
+        term = tl.dot(gguf_rows.codes(up_rows[:, None], unit * UNIT + columns, TYPE).to(tl.float32).to(tl.bfloat16), x) * scale[:, None] - offset[:, None] * total
+        if EXACT:
+            up, up_lost = _add(up, up_lost, term)
+        else:
+            up += term
+    if EXACT:
+        gate, up = gate + gate_lost, up + up_lost
+    _store_mid(gate, up, Mid, MidScales, group, within, tl.program_id(1), rows, I, ROWS, GROUP, MID)
+
+
+@triton.jit(do_not_specialize=("FIRST",))
+def _down_any(Mid, Pairs, Experts, PTR, GRID, VALUES, Probs, Parts, FIRST, H: tl.constexpr, I: tl.constexpr, ROW_BYTES, TYPE: tl.constexpr, UNIT: tl.constexpr, ROWS: tl.constexpr, GROUP: tl.constexpr, EXACT: tl.constexpr, MID: tl.constexpr):
+    # As _down, for the formats of gguf_rows and the 256-column IQ formats.
+    group = FIRST + tl.program_id(0)
+    rows = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
+    within = tl.arange(0, GROUP)
+    pair = tl.load(Pairs + group * GROUP + within)
+    expert = tl.load(Experts + group).to(tl.int64)
+    row = tl.load(PTR + expert * 3 + 2).to(tl.pointer_type(tl.uint8)) + rows * ROW_BYTES
+    inputs = Mid + (group.to(tl.int64) * GROUP + within)[:, None] * I + tl.arange(0, UNIT)[None, :]
+    value = tl.zeros((ROWS, GROUP), tl.float32)
+    lost = tl.zeros((ROWS, GROUP), tl.float32)
+    for unit in range(I // UNIT):
+        w, scale, offset = _any_unit(row, unit, GRID, VALUES, TYPE, ROWS, UNIT)
+        mid = tl.trans(tl.load(inputs + unit * UNIT))
+        correction = offset[:, None] * tl.sum(mid.to(tl.float32), 0)[None, :]
+        if EXACT:
+            value, lost = _add(value, lost, tl.dot(w, mid, input_precision="ieee") * scale[:, None] - correction)
+        elif MID == 1:
+            value += tl.dot(w.to(tl.bfloat16), mid) * scale[:, None] - correction
+        else:
+            hi = mid.to(tl.bfloat16)
+            w16 = w.to(tl.bfloat16)
+            value += (tl.dot(w16, hi) + tl.dot(w16, (mid - hi.to(tl.float32)).to(tl.bfloat16))) * scale[:, None] - correction
+    valid = pair >= 0
+    if EXACT:
+        value = value + lost
+    tl.store(Parts + pair.to(tl.int64)[:, None] * H + rows[None, :], tl.trans(value) * tl.load(Probs + pair, mask=valid, other=0.0).to(tl.float32)[:, None], mask=valid[:, None])
+
+
+ANY_TILE = (64, 4)  # rows per program and warps of _gate_up_any (not tuned yet)
+
+
+def _row_bytes(type, columns):
+    return columns // 64 * 18 if type == Q2_0 else gguf_rows.row_bytes(type, columns) if type in gguf_rows.BLOCKS else columns // 256 * ROW_BYTES[type]
+
+
+@triton.jit(do_not_specialize=("ROW_BYTES",))
+def _decode_rows_any(RAW, OUT, ROW_BYTES, COLUMN_COUNT: tl.constexpr, TYPE: tl.constexpr):
+    """As _decode_rows, for the formats of gguf_rows: 256 columns of a row per program."""
+    row = tl.program_id(0)
+    columns = tl.program_id(1) * 256 + tl.arange(0, 256)
+    inside = columns < COLUMN_COUNT  # a last block of 32 columns (Q8_0) in rows of any width
+    values = gguf_rows.values(RAW.to(tl.pointer_type(tl.uint8)) + row.to(tl.int64) * ROW_BYTES, tl.where(inside, columns, 0), TYPE)
+    tl.store(OUT + row.to(tl.int64) * COLUMN_COUNT + columns, values.to(OUT.dtype.element_ty), mask=inside)
 
 
 def groups(ids, group, order=None):
@@ -319,7 +423,7 @@ class GroupedPass:
         self.tokens, self.hidden = x.shape
         self.topk = ids.shape[-1]
         group = group or (64 if x.shape[0] >= LONG_GROUPS_TOKENS else 32)
-        rows, warps = (rows, warps) if rows else GATE_UP_TILES[types[0]]
+        rows, warps = (rows, warps) if rows else GATE_UP_TILES.get(types[0], ANY_TILE)
         self.rows, self.group, self.warps = rows, group, warps
         self.down_rows, self.down_warps = (down_rows, down_warps) if down_rows else DOWN_TILE
         self.exact = not kernel_policy.allow_approximate() if exact is None else exact
@@ -332,7 +436,10 @@ class GroupedPass:
         self.pairs = torch.from_numpy(pairs).to(device)
         self.experts = torch.from_numpy(experts).to(device)
         mid = (MID_FP32 if self.exact else MID_BF16) if mid is None else mid  # BF16 activations for the output projection: one dot instead of two, an error of the order of the rounding of its input and output rows (1.2e-3 against 2e-6 for pairs)
-        self.codes, self.mid_kind = codes and self.gate != IQ2_S, mid  # IQ2_S has a scale per 16 columns: integer dots take 32 at least
+        self.legacy_gate, self.legacy_down = self.gate in COLUMNS, self.down in (IQ4_NL, Q2_0)  # the formats of the first kernels, which keep them
+        self.codes, self.mid_kind = codes and self.gate != IQ2_S and self.legacy_gate and self.legacy_down, mid  # IQ2_S has a scale per 16 columns: integer dots take 32 at least
+        if self.mid_kind == MID_CODES and not self.codes:
+            raise ValueError("int8 SwiGLU codes go with the int8 kernels of the first formats")
         if self.codes:  # int8 activations with a scale per 32 of them, as the block path of INT8 linears: integer products on tensor cores, each dot exact
             hidden = self.hidden
             units = min(16, (hidden // 32) & -(hidden // 32))
@@ -343,9 +450,10 @@ class GroupedPass:
         self.mid_scales = torch.empty(self.count * group, intermediate // 32, dtype=torch.float32, device=device) if mid == MID_CODES else self.mid
         self.parts = (torch.zeros if zero else torch.empty)(self.tokens * self.topk, self.hidden, dtype=torch.float32, device=device)
         self.tables = prepare(device)
-        self.unit = COLUMNS[self.gate]
-        self.row_bytes = self.hidden // 64 * 18 if self.gate == Q2_0 else self.hidden // 256 * ROW_BYTES[self.gate]
-        self.down_bytes = intermediate // 32 * 18 if self.down == IQ4_NL else intermediate // 64 * 18
+        self.unit = COLUMNS[self.gate] if self.legacy_gate else gguf_rows.UNITS[self.gate]
+        self.row_bytes = _row_bytes(self.gate, self.hidden)
+        self.down_unit = COLUMNS.get(self.down) or gguf_rows.UNITS.get(self.down)
+        self.down_bytes = intermediate // 32 * 18 if self.down == IQ4_NL else _row_bytes(self.down, intermediate)
 
     def run(self, pointers, start=0, stop=None, parts="both"):
         """The experts [start, stop) of the order of processing, whose rows pointers gives."""
@@ -355,12 +463,16 @@ class GroupedPass:
             return
         tables = self.tables
         if parts != "down":
-            if self.codes:
+            if not self.legacy_gate:
+                _gate_up_any[(count, self.intermediate // self.rows)](self.x, self.pairs, self.experts, pointers, self.mid, self.mid, first, self.hidden, self.intermediate, self.topk, self.unit, self.row_bytes, self.gate, self.rows, self.group, self.exact, self.mid_kind, num_warps=self.warps, num_stages=1)
+            elif self.codes:
                 _gate_up_codes[(count, self.intermediate // self.rows)](self.x_codes, self.x_scales, self.pairs, self.experts, pointers, tables.get(self.gate, tables[IQ3_S]), tables["codes"], self.mid, self.mid_scales, first, self.hidden, self.intermediate, self.topk, 32 if self.gate == Q2_0 else self.unit, self.row_bytes, self.gate, self.rows, self.group, self.mid_kind, num_warps=self.warps, num_stages=1)
             else:
                 _gate_up[(count, self.intermediate // self.rows)](self.x, self.pairs, self.experts, pointers, tables.get(self.gate, tables[IQ3_S]), tables[IQ4_NL], self.mid, self.mid_scales if self.mid_kind == MID_CODES else self.mid, first, self.hidden, self.intermediate, self.topk, self.unit, self.row_bytes, self.gate, self.rows, self.group, self.exact, self.mid_kind, num_warps=self.warps, num_stages=1)
         if parts != "up":
-            if self.mid_kind == MID_CODES:
+            if not self.legacy_down:
+                _down_any[(count, self.hidden // self.down_rows)](self.mid, self.pairs, self.experts, pointers, tables.get(self.down, tables[IQ3_S]), tables[IQ4_NL], self.probabilities, self.parts, first, self.hidden, self.intermediate, self.down_bytes, self.down, self.down_unit, self.down_rows, self.group, self.exact, self.mid_kind, num_warps=self.down_warps, num_stages=1)
+            elif self.mid_kind == MID_CODES:
                 _down_codes[(count, self.hidden // self.down_rows)](self.mid, self.mid_scales, self.pairs, self.experts, pointers, tables["codes"], self.probabilities, self.parts, first, self.hidden, self.intermediate, self.down_bytes, self.down, self.down_rows, self.group, num_warps=self.down_warps, num_stages=1)
             else:
                 _down[(count, self.hidden // self.down_rows)](self.mid, self.pairs, self.experts, pointers, tables[IQ4_NL], self.probabilities, self.parts, first, self.hidden, self.intermediate, self.down_bytes, self.down, self.down_rows, self.group, self.exact, self.mid_kind, num_warps=self.down_warps, num_stages=1)
@@ -388,3 +500,9 @@ def prompt_pass(x, ids, probabilities, intermediate, types, order=None, zero=Fal
 from shared.kernels.triton_compilation_log import install_triton_compilation_logger  # noqa: E402
 
 install_triton_compilation_logger()
+
+
+def decodes(types):
+    """Whether GroupedPass decodes these (gate, up, down) formats: one format for gate and up, each of a kernel's formats."""
+    gate, up, down = types
+    return gate == up and (gate in COLUMNS or gate in gguf_rows.UNITS) and (down in COLUMNS or down in gguf_rows.UNITS or down == IQ4_NL)

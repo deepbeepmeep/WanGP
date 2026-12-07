@@ -7,7 +7,7 @@ from glob import iglob
 from mmgp import offload as offload
 import torch
 from shared.utils.utils import calculate_new_dimensions
-from .sampling import denoise, get_schedule, get_schedule_flux2, get_schedule_piflux2, prepare_kontext, prepare_prompt, prepare_multi_ip, unpack, resizeinput, patches_to_image, build_mask
+from .sampling import denoise, get_schedule, get_schedule_flux2, get_schedule_piflux2, prepare_kontext, prepare_prompts, prepare_multi_ip, unpack, resizeinput, patches_to_image, build_mask
 from .modules.layers import get_linear_split_map
 from transformers import SiglipVisionModel, SiglipImageProcessor
 import torchvision.transforms.functional as TVF
@@ -340,7 +340,7 @@ class model_factory:
                 img, img_ids = batched_prc_img(randn)                
                 encode_fn = lambda prompts: list(zip(*batched_prc_txt(self.mistral(prompts).to(torch.bfloat16))))
                 prompts_to_encode = [input_prompt, n_prompt] if NAG is not None or guide_scale != 1 else [input_prompt]
-                contexts = self.text_encoder_cache.encode(encode_fn, prompts_to_encode, device=self.device)
+                contexts = self.text_encoder_cache.encode(encode_fn, prompts_to_encode, device=self.device, parallel=True)
                 txt_embeds, txt_ids = contexts[0]
                 if NAG is not None:
                     neg_embeds, neg_ids = contexts[1]
@@ -462,11 +462,11 @@ class model_factory:
                         noise_channels=noise_channels,
                     )
 
-                encode_fn = lambda prompts: [prepare_prompt(self.t5, self.clip, 1, prompt, device=device) for prompt in prompts]
+                encode_fn = lambda prompts: prepare_prompts(self.t5, self.clip, prompts, device=device)
                 prompt_list = [input_prompt] if isinstance(input_prompt, str) else input_prompt
                 prompt_bs = len(prompt_list) if batch_size == 1 and not isinstance(input_prompt, str) else batch_size
                 negative_list = ([n_prompt] if isinstance(n_prompt, str) else n_prompt) if NAG is not None or guide_scale != 1 else []
-                contexts = self.text_encoder_cache.encode(encode_fn, prompt_list + negative_list, device=device)
+                contexts = self.text_encoder_cache.encode(encode_fn, prompt_list + negative_list, device=device, parallel=True)
                 prompt_contexts, negative_contexts = contexts[:len(prompt_list)], contexts[len(prompt_list):]
                 txt = torch.cat([ctx["txt"] for ctx in prompt_contexts], dim=0)
                 vec = torch.cat([ctx["vec"] for ctx in prompt_contexts], dim=0)

@@ -13,7 +13,7 @@ from shared.utils import files_locator as fl
 from shared.utils.phase_progress import generation_progress, set_phase_status, GenerationAborted
 from shared.utils.text_encoder_cache import TextEncoderCache
 from .transformer import MOSSImageTransformer, rope_embed
-from .text_encoder import TextEncoder, Qwen3_5TextConfig, encode_prompt
+from .text_encoder import TextEncoder, Qwen3_5TextConfig, encode_prompts
 from .vae import MOSSImageVAE
 
 
@@ -78,7 +78,7 @@ class MOSSImagePipeline:
         prompts = [n_prompt, input_prompt] if guide_scale != 1 else [input_prompt]
         prompts = ['\n'.join(line for line in p.splitlines() if not line.lstrip().startswith('#')) for p in prompts]
         set_phase_status('Preparing Text Conditioning')
-        texts = self.text_encoder_cache.encode(lambda items: [encode_prompt(self.text_encoder, self.tokenizer, p) for p in items], prompts, device=device)
+        texts = self.text_encoder_cache.encode(lambda items: encode_prompts(self.text_encoder, self.tokenizer, items), prompts, device=device, parallel=True)
         set_phase_status('Preparing Timesteps')
         schedule = sampling_schedule(sampling_steps, flow_shift, device)
         h, w = height // 16, width // 16

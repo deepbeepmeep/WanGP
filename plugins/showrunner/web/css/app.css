@@ -694,7 +694,8 @@ input[type=range].range::-webkit-slider-thumb { -webkit-appearance: none; width:
 .drop-veil { position: fixed; inset: 0; z-index: 80; pointer-events: none; display: grid; place-items: center; background: rgba(255, 61, 129, .08); border: 3px dashed var(--accent); opacity: 0; transition: opacity .15s; }
 .drop-veil.on { opacity: 1; }
 .drop-veil div { padding: 14px 20px; border-radius: 14px; background: var(--surface); box-shadow: var(--shadow-lg); font-weight: 650; }
-.spinner { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--line-strong); border-top-color: var(--accent); animation: spin .8s linear infinite; }
+.spinner { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--line-strong); border-top-color: var(--accent); animation: spin var(--spin-time, 2.4s) steps(8) infinite; }  /* by steps: a spinner that moves at every frame takes GPU time from the work it waits for */
+:root.wangp-gpu-page { --spin-time: .8s; }  /* the browser draws the page with a GPU (WanGP's page_gpu.js): a picture costs less */
 .shortcuts { position: fixed; right: 18px; bottom: 18px; z-index: 30; }
 
 @media (max-width: 1280px) {

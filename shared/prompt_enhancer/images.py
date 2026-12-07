@@ -4,6 +4,7 @@
 from dataclasses import dataclass
 
 from shared.remote_llm import is_remote_engine, resolve_role_engine
+from shared.remote_llm.config import LM_ENGINE_ENHANCER_IDS
 from shared.utils.frame_scheduler import SLASH_BLOCK_RE, build_default_window_plan, build_frame_scheduler, fit_video_length, floor_frame_count
 
 
@@ -21,7 +22,7 @@ class ImageContext:
 def enabled(server_config, mode):
     """Whether the enhancer receives every image of a prompt with its label: the local vision-language enhancers caption them, remote engines receive them."""
     enhancer = server_config.get("enhancer_enabled", 0)
-    return MULTI_IMAGE_PROMPT_ENHANCEMENT and "I" in mode and (enhancer in (3, 4, 5, 6, 7, 8) or enhancer > 0 and is_remote_engine(resolve_role_engine(server_config, "prompt_enhancer")))
+    return MULTI_IMAGE_PROMPT_ENHANCEMENT and "I" in mode and (enhancer in LM_ENGINE_ENHANCER_IDS or enhancer > 0 and is_remote_engine(resolve_role_engine(server_config, "prompt_enhancer")))
 
 
 VISION_MAX_PIXELS = 1024 * 1024  # the reading resolution of a model's vision stage, as Deepy's vision reads images

@@ -211,6 +211,32 @@ class IndexedAttention(Attention):
         """The fused kernels serve a pass reading x and these weights, all in VRAM (MMGP's CPU compute may keep a block in RAM)."""
         return FUSED and fused_kernels.available(x, self) and all(weight.is_cuda for weight in weights)
 
+    # forward_fused in three stages for a pass of at most ATTENTION_ROWS queries: the first two read nothing of each other and may be queued side by side
+    def store_keys(self, k, v):
+        """The keys (float32, normalized, rotated) and values of the pass into the cache."""
+        context = get_context()
+        if self.k_cache.dtype not in (torch.int8, torch.uint8):
+            k, v = k.to(self.k_cache.dtype), v.to(self.k_cache.dtype)
+        store_kvcache(k, v, self.k_cache, self.v_cache, context.slot_mapping, self.k_scale, self.v_scale, use_triton_kv_cache=self.use_triton_kv_cache,
+                      k_min=self.k_min, v_min=self.v_min, k_overlay=self.k_overlay, v_overlay=self.v_overlay, k_overlay_scale=self.k_overlay_scale,
+                      v_overlay_scale=self.v_overlay_scale, overlay_mapping=context.overlay_mapping, layout=self.kv_layout)
+
+    def select_fused(self, index_q, index_raw, cos, sin, sequence, k_norm):
+        """The indexer's keys of the pass appended, then the blocks each query reads: (ids, counts, table, base, ring) for attend_fused."""
+        context = get_context()
+        table = context.block_tables[0]
+        fused_kernels.append_index(index_raw, cos, sin, sequence, table, self.raw_ring, self.cos_ring, self.sin_ring, self.index_pool, k_norm, self.ratio, self.eps)
+        overlay = self.kv_layout is not None and self.kv_layout.overlay and self.k_overlay is not None and context.overlay_base is not None
+        base, ring = (context.overlay_base[:1], context.ring_start[:1]) if overlay else (None, None)
+        sink = self.kv_layout.sink_tokens(self.k_cache.shape[1]) if overlay else 0
+        ids, counts = fused_kernels.select_blocks(index_q, self.index_pool, table, sequence, self.top_blocks, self.ratio, ring, sink)
+        return ids, counts, table, base, ring
+
+    def attend_fused(self, q, q_full, selection, sequence):
+        """[queries, heads * dim] in BF16 from the cache store_keys filled and the blocks of select_fused."""
+        ids, counts, table, base, ring = selection
+        return fused_kernels.attend_selected(q, q_full, ids, counts, sequence, table, self, base, ring, precision=fused_kernels.SPLIT_BF16 if _DECODE_SPLIT and kernel_policy.allow_approximate() else fused_kernels.PRECISION)
+
     def forward_fused(self, q, q_full, k, v, index_q, index_raw, cos, sin, sequence, k_norm):
         """forward_indexed in the fused kernels: q, index_q float32 (normalized, rotated), k float32, v and index_raw in the dtype of the projections, the gate read from q_full [queries, heads, dim * 2].
         Returns [queries, heads * dim] in BF16."""

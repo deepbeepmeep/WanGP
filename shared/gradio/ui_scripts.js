@@ -287,9 +287,11 @@
     function scheduleActionAppearance() {
         if (!actionFrame) actionFrame = requestAnimationFrame(updateActionAppearance);
     }
-    function updateActionAppearance() {
-        actionFrame = 0;
-        const bars = document.querySelectorAll('.wangp-settings-actions, .wangp-media-actions');
+    let bars = [], gallery, generationBar, galleryMediaBars;
+    function registerActionBars() {
+        bars = [...document.getElementsByClassName('wangp-settings-actions'), ...document.getElementsByClassName('wangp-media-actions')];
+        const container = document.querySelector('.gradio-container');
+        container?.classList.toggle('wangp-floating-actions', !!container.getElementsByClassName('wangp-settings-actions').length);
         for (const [bar, slot] of mediaActionSlots) {
             if (!bar.isConnected) {
                 slot.remove();
@@ -297,19 +299,11 @@
             }
         }
         const nodes = new Set([...bars].flatMap(bar => [bar, bar.parentElement]));
-        const gallery = document.getElementById('wangp-gallery-tabs');
-        if (gallery) {
-            const column = gallery.closest('.wangp-actions-column');
-            const generationBar = column?.querySelector('.wangp-settings-actions');
-            if (generationBar) {
-                nodes.add(gallery);
-                const mediaHeight = [...column.querySelectorAll('.wangp-media-actions')].reduce((height, bar) => {
-                    const rect = bar.getBoundingClientRect();
-                    return height + (rect.height ? rect.height + 8 : 0);
-                }, 0);
-                generationBar.style.setProperty('--wangp-actions-gallery-top', gallery.getBoundingClientRect().bottom + mediaHeight + 8 + 'px');
-            }
-        }
+        gallery = document.getElementById('wangp-gallery-tabs');
+        const column = gallery?.closest('.wangp-actions-column');
+        generationBar = column?.querySelector('.wangp-settings-actions');
+        galleryMediaBars = column ? [...column.getElementsByClassName('wangp-media-actions')] : [];
+        if (generationBar) nodes.add(gallery);
         for (const node of observedActionNodes) {
             if (!nodes.has(node)) {
                 actionResize.unobserve(node);
@@ -321,6 +315,17 @@
                 actionResize.observe(node);
                 observedActionNodes.add(node);
             }
+        }
+        scheduleActionAppearance();
+    }
+    function updateActionAppearance() {
+        actionFrame = 0;
+        if (generationBar) {
+            const mediaHeight = galleryMediaBars.reduce((height, bar) => {
+                const rect = bar.getBoundingClientRect();
+                return height + (rect.height ? rect.height + 8 : 0);
+            }, 0);
+            generationBar.style.setProperty('--wangp-actions-gallery-top', gallery.getBoundingClientRect().bottom + mediaHeight + 8 + 'px');
         }
         for (const bar of bars) {
             if (bar.classList.contains('wangp-media-actions')) {
@@ -396,23 +401,24 @@
     window.visualViewport?.addEventListener('resize', scheduleActionAppearance);
     window.visualViewport?.addEventListener('scroll', scheduleActionAppearance);
     // Form rebuilds register their new bars; resize handles visibility and geometry.
-    window.wangpRefreshActionBars = scheduleActionAppearance;
+    window.wangpRefreshActionBars = registerActionBars;
     // Several Gradio continuations can finish in the same frame. Wait for
     // layout as before, then attach once to the settled form for that frame.
     let formToolsFrame = 0;
     window.wangpRefreshFormTools = function() {
         if (formToolsFrame) return;
         formToolsFrame = requestAnimationFrame(() => {
-            formToolsFrame = 0;
-            requestAnimationFrame(() => {
+            formToolsFrame = requestAnimationFrame(() => {
+                formToolsFrame = 0;
                 window.wangpPromptTools?.attach?.(document);
                 window.wangpRefreshInputModes(); // also lays out Settings tools
                 window.wangpRefreshActionBars();
-                window.__wangpMagicMaskNS.scheduleMount();
+                window.__wangpMagicMaskNS.refreshAnchors();
+                window.__wangpAssistantChatNS?.refreshVoiceControls?.();
             });
         });
     };
-    scheduleActionAppearance();
+    registerActionBars();
     document.addEventListener('click', (event) => {
         const closeButton = event.target.closest('button[aria-label="Close"]');
         if (!closeButton || !closeButton.closest('.amg-remove-selected')) return;
