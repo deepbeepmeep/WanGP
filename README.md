@@ -100,7 +100,7 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 
 ## 🔥 Latest Updates
 
-## 7th of December 2026: WanGP v21.00 - The Alpha and the Omega
+## 7th of December 2026: WanGP v21.01 - The Alpha and the Omega
 
 - **Qwen4 35B-A3B — More Brain, Less Waiting**: our fastest and smartest local brain yet powers **Deepy Prime and Showrunner on supported GPUs with at least 8 GB of VRAM**, reaching **600 tokens/s at peak on an RTX 5090** for faster planning, writing and tool calls. Smaller GPUs also use system RAM and the CPU.
 

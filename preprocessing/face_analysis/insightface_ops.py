@@ -28,8 +28,10 @@ def norm_crop(img, landmark, image_size=112):
 def transform(data, center, output_size, scale, rotation):
     """The crop of `data` around `center`, scaled by `scale` and rotated by `rotation` degrees, and its 2x3 matrix."""
     rot = float(rotation) * np.pi / 180.0
-    rotate = np.array([[np.cos(rot), -np.sin(rot)], [np.sin(rot), np.cos(rot)]]) * scale
-    M = np.hstack([rotate, (output_size / 2 - rotate @ np.asarray(center, dtype=np.float64))[:, None]])
+    rotate = np.array([[np.cos(rot), -np.sin(rot)], [np.sin(rot), np.cos(rot)]])
+    # InsightFace scales the detector's center in its original dtype before composing the affine matrix.
+    scaled_center = (center[0] * scale, center[1] * scale)
+    M = np.column_stack((rotate * scale, output_size / 2 - rotate @ scaled_center))
     return cv2.warpAffine(data, M, (output_size, output_size), borderValue=0.0), M
 
 
@@ -51,17 +53,8 @@ def letterbox(img, input_size):
     return det_img, float(new_height) / img.shape[0]
 
 
-def anchor_centers(height, width, stride, num_anchors=2):
-    centers = (np.stack(np.mgrid[:height, :width][::-1], axis=-1).astype(np.float32) * stride).reshape((-1, 2))
-    return np.stack([centers] * num_anchors, axis=1).reshape((-1, 2)) if num_anchors > 1 else centers
-
-
 def distance2bbox(points, distance):
     return np.stack([points[:, 0] - distance[:, 0], points[:, 1] - distance[:, 1], points[:, 0] + distance[:, 2], points[:, 1] + distance[:, 3]], axis=-1)
-
-
-def distance2kps(points, distance):
-    return np.stack([points[:, i % 2] + distance[:, i] for i in range(distance.shape[1])], axis=-1)
 
 
 def nms(dets, thresh):
@@ -83,12 +76,13 @@ def decode_detections(levels, strides, det_scale, threshold, nms_thresh):
     """SCRFD.detect after the network: boxes (n, 5: x0, y0, x1, y1, score) and 5-point keypoints (n, 5, 2) in image pixels.
     `levels` holds per stride the scores, box distances, keypoint distances and feature size (h, w) of the letterboxed input."""
     scores_list, bboxes_list, kpss_list = [], [], []
-    for (scores, bbox_preds, kps_preds, (height, width)), stride in zip(levels, strides):
-        centers = anchor_centers(height, width, stride)
+    for (scores, bbox_preds, kps_preds, (_, width)), stride in zip(levels, strides):
         pos_inds = np.where(scores >= threshold)[0]
+        cells = pos_inds // 2  # two anchors at each SCRFD feature-map position
+        centers = np.column_stack((cells % width, cells // width)).astype(np.float32) * stride
         scores_list.append(scores[pos_inds])
-        bboxes_list.append(distance2bbox(centers, bbox_preds * stride)[pos_inds])
-        kpss_list.append(distance2kps(centers, kps_preds * stride).reshape((-1, 5, 2))[pos_inds])
+        bboxes_list.append(distance2bbox(centers, bbox_preds[pos_inds] * stride))
+        kpss_list.append(centers[:, None, :] + kps_preds[pos_inds].reshape(-1, 5, 2) * stride)
     scores = np.vstack(scores_list)
     order = scores.ravel().argsort()[::-1]
     pre_det = np.hstack((np.vstack(bboxes_list) / det_scale, scores)).astype(np.float32, copy=False)[order, :]

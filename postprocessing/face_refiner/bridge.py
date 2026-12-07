@@ -117,6 +117,7 @@ class FaceRefineJob:
     abort_callback: Callable | None
     progress_callback: Callable | None
     parameters: dict[str, Any]  # the refiner's own declared parameters
+    frame_detections: dict | None = None  # SCRFD boxes and keypoints on the source frames
 
 
 @dataclass
@@ -264,7 +265,8 @@ class FaceRefinerBridge(SimpleScaleSuffixMixin):
         reference_images = wgp.clean_image_list(reference_images or []) or []
         detector_path = self.files_locator.locate_file(DETECTOR_PATH)
         fallback_detector_path = None if config["fallback_detector"] == "none" else self.files_locator.locate_file(FALLBACK_DETECTOR_PATH)
-        tracked_faces = track_faces(frames, detector_path, face_count=max(0, min(5, int(face_count))), reference_images=reference_images,
+        frame_detections = {}
+        tracked_faces = track_faces(frames, detector_path, face_count=max(0, min(5, int(face_count))), reference_images=reference_images, frame_detections=frame_detections,
                                     confidence=config["detector_confidence"], crop_factor=config["crop_factor"],
                                     canvas_width=config["canvas_width"], canvas_height=config["canvas_height"], canvas_mode=config["canvas_mode"], canvas_tiers=config["canvas_tiers"],
                                     smooth_window=config["smooth_window"], size_smooth_window=config["size_smooth_window"], smooth_method=config["smooth_method"],
@@ -283,10 +285,11 @@ class FaceRefinerBridge(SimpleScaleSuffixMixin):
         job = FaceRefineJob(wgp=wgp, detector_path=detector_path, config=config, frames=frames, prompt=prompt, seed=int(seed), fps=fps, frame_offset=frame_offset, strength=strength,
                             audio_waveform=audio_waveform, audio_sample_rate=audio_sample_rate, source_audio_path=source_audio_path, image_refs_relative_size=image_refs_relative_size,
                             vae_tile_size=vae_tile_size, vae_config=vae_config, loaded_model_context=loaded_model_context,
-                            abort_callback=abort_callback, progress_callback=progress_callback, parameters=kwargs)
+                            abort_callback=abort_callback, progress_callback=progress_callback, parameters=kwargs, frame_detections=frame_detections)
         engine = self.open_engine(job)
         try:
             tracks = engine.prepare(tracked_faces)
+            frame_detections.clear()
             if tracks is None:
                 return None, None
             source_frames = frames

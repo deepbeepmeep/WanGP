@@ -12,4 +12,5 @@ facexlib ArcFace IR-SE50 (recognition_arcface_ir_se50.pth), used by Lynx.
 https://github.com/xinntao/facexlib
 ir_se.py adapts facexlib/recognition/arcface_arch.py (MIT: LICENSE_FACEXLIB).
 
-Checkpoints: the released weights of these networks, repacked as BF16 safetensors (DeepBeepMeep/Wan2.1, face_analysis/).
+Checkpoints: the released weights of these networks, repacked as safetensors (DeepBeepMeep/Wan2.1, face_analysis/).
+SCRFD and the 106-landmark model use FP16 weights converted directly from the original FP32 ONNX files. Both ArcFace networks use BF16 weights.
