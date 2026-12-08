@@ -1,12 +1,14 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
-"""Pipeline parallelism for Wan 2.1 / 2.2 transformers on several CUDA GPUs.
+"""Pipeline parallelism for Wan 2.1 / 2.2 and Kandinsky 6 transformers on several CUDA GPUs.
 
 MMGP drives one CUDA device: it streams the blocks of a model to a single GPU and keeps its
-bookkeeping per model. To split a Wan transformer over several GPUs, the transformer is taken out
-of MMGP and pinned block by block: a contiguous range of ``WanAttentionBlock`` instances lives on
-each GPU, and the hidden state crosses the bus only where a range ends. Everything beside the
-blocks (patch embedding, time/text embeddings, head, VAE, text encoder) stays on the first GPU.
-The text encoder and the VAE keep being managed by MMGP on that first GPU.
+bookkeeping per model. To split a transformer over several GPUs, it is taken out of MMGP and
+pinned block by block: a contiguous range of the model's main decoder blocks lives on each GPU, and
+the hidden state crosses the bus only where a range ends. Everything beside the blocks (patch
+embeddings, time/text embeddings, output layers, VAE, text encoder) stays on the first GPU. The
+text encoder and the VAE keep being managed by MMGP on that first GPU. Wan uses its ``blocks``;
+Kandinsky 6 uses its fused video/audio ``visual_transformer_blocks`` (whose two hidden states, video
+and audio, both cross the boundary).
 
 This mode trades MMGP's memory profiles, LoRAs, CUDA graphs and torch.compile for a model spread
 over the VRAM of several cards: the split transformer is unpinned, and optimum-quanto INT8/FP8
@@ -28,6 +30,9 @@ import torch
 _ENV_FLAG = "WANGP_MULTI_GPU"
 _cache_var: contextvars.ContextVar = contextvars.ContextVar("wgp_multi_gpu_cache", default=None)
 _TRUE = ("1", "true", "yes", "on", "auto")
+# the main decoder block list of each supported architecture, and how many leading positional arguments of its blocks are hidden states
+# (new at every block, never cached): Wan 2.1/2.2 has x; Kandinsky 6 has the video and audio latents
+_BLOCK_SPECS = {"blocks": 1, "visual_transformer_blocks": 2}
 
 _enabled = False
 _devices: list[torch.device] = []
@@ -57,7 +62,7 @@ def configure(enabled=None):
         _enabled = False
         return _devices
     _devices = [torch.device("cuda", index) for index in range(count)]
-    print(f"[MultiGPU] {count} GPUs visible (" + ", ".join(str(device) for device in _devices) + "): Wan 2.1/2.2 transformers will be split over them.")
+    print(f"[MultiGPU] {count} GPUs visible (" + ", ".join(str(device) for device in _devices) + "): supported transformers (Wan 2.1/2.2, Kandinsky 6) will be split over them.")
     return list(_devices)
 
 
@@ -77,11 +82,24 @@ def _has_quantized_weights(model) -> bool:
     return False
 
 
+def _main_blocks(model):
+    """The largest supported block list of the model: (total bytes, attribute name, blocks, leading hidden-state arguments)."""
+    candidates = []
+    for name, leading_states in _BLOCK_SPECS.items():
+        blocks = getattr(model, name, None)
+        if isinstance(blocks, torch.nn.ModuleList) and len(blocks) > 0 and all(isinstance(block, torch.nn.Module) for block in blocks):
+            candidates.append((sum(_parameter_bytes(block) for block in blocks), name, blocks, leading_states))
+    if not candidates:
+        return 0, None, None, 0
+    return max(candidates, key=lambda candidate: candidate[0])
+
+
 def supports(model) -> bool:
-    """Whether this model is a Wan transformer that can be split by blocks. Quantized (quanto) checkpoints are supported: their modules
-    run without MMGP's hooks, and the blocks are still moved whole from one GPU to another."""
-    blocks = getattr(model, "blocks", None)
-    if not (isinstance(blocks, torch.nn.ModuleList) and len(blocks) > 0 and all(isinstance(block, torch.nn.Module) for block in blocks)):
+    """Whether this model has a main decoder block list this mode can split (Wan's ``blocks`` or Kandinsky 6's
+    ``visual_transformer_blocks``). Quantized checkpoints are supported: their modules run without MMGP's hooks, and the blocks are still
+    moved whole from one GPU to another."""
+    _total, _name, blocks, _leading = _main_blocks(model)
+    if blocks is None:
         return False
     first = next(model.parameters(), None)
     if first is not None and not first.is_floating_point() and not _has_quantized_weights(model):
@@ -89,10 +107,11 @@ def supports(model) -> bool:
     return any(parameter.numel() for block in blocks for parameter in block.parameters())
 
 
-def quantized_checkpoint_supported(filename) -> bool:
-    """A prequantized checkpoint this mode can run outside MMGP: optimum-quanto (INT8/FP8) modules are plain PyTorch modules. Other
-    formats (ConvRot, NVFP4, GGUF, Nunchaku) rely on MMGP's placement hooks and are loaded in 16 bits instead."""
-    return "quanto" in os.path.basename(str(filename)).lower()
+def quantized_checkpoint_supported(filename, formats=("quanto",)) -> bool:
+    """A prequantized checkpoint this mode can run outside MMGP: their modules are plain PyTorch modules. The caller lists the formats
+    tested for the architecture (optimum-quanto for Wan, optimum-quanto/INT8 ConvRot for Kandinsky 6); other formats are loaded in 16 bits."""
+    name = os.path.basename(str(filename)).lower()
+    return any(format_name in name for format_name in formats)
 
 
 def is_distributed(model) -> bool:
@@ -209,24 +228,25 @@ def _move_tree(value, device, cache=True):
     return value
 
 
-def _install_pipeline(module, device, next_device):
+def _install_pipeline(module, device, next_device, leading_states=1):
     """Wrap a block: its arguments come to its GPU, its result goes to the next block's GPU. The
-    wrapper also makes the block's device current for custom kernels that read the current stream."""
+    wrapper also makes the block's device current for custom kernels that read the current stream.
+    The first ``leading_states`` positional arguments are the hidden states the block produces anew
+    (never cached); the others (text context, modulation, RoPE) are shared by the blocks of a GPU."""
     state = getattr(module, "_wgp_pipeline_state", None)
     if state is not None:
         state["device"] = device
         state["next"] = next_device
+        state["leading_states"] = leading_states
         return
     previous = module.forward
-    state = {"device": device, "next": next_device}
+    state = {"device": device, "next": next_device, "leading_states": leading_states}
 
     def pipeline_forward(*args, **kwargs):
-        # the block input (a new hidden state at each block, positional or x=) is never cached; the
-        # other arguments (text context, modulation, RoPE, VACE hints) are shared by the blocks of a GPU
         if "x" in kwargs:
             kwargs = dict(kwargs)
             kwargs["x"] = _move_tree(kwargs["x"], state["device"], cache=False)
-        args = tuple(_move_tree(arg, state["device"], cache=index != 0) for index, arg in enumerate(args))
+        args = tuple(_move_tree(arg, state["device"], cache=index >= state["leading_states"]) for index, arg in enumerate(args))
         kwargs = _move_tree(kwargs, state["device"])
         with torch.cuda.device(state["device"]):
             output = previous(*args, **kwargs)
@@ -256,9 +276,9 @@ def _install_root(model):
     model._wgp_multi_gpu_root = True
 
 
-def _move_outside_blocks(model, device):
+def _move_outside_blocks(model, device, block_name):
     for name, child in model.named_children():
-        if name == "blocks":
+        if name == block_name:
             continue
         child.to(device)
     for parameter in model._parameters.values():
@@ -270,21 +290,22 @@ def _move_outside_blocks(model, device):
 
 
 def distribute(model, device_list=None) -> bool:
-    """Place a Wan transformer on several GPUs, one contiguous range of blocks per GPU. Returns
+    """Place a supported transformer on several GPUs, one contiguous range of its main blocks per GPU. Returns
     False (and leaves the model untouched) when it cannot be split."""
     if not supports(model):
         return False
     devices = list(device_list or _devices)
     if len(devices) < 2:
         return False
-    blocks = list(model.blocks)
+    _total, block_name, block_list, leading_states = _main_blocks(model)
+    blocks = list(block_list)
     block_bytes = [_parameter_bytes(block) for block in blocks]
     if not any(block_bytes):
         return False
     base_device = devices[0]
     base_bytes = sum(
         bytes_count
-        for name, child in model.named_children() if name != "blocks"
+        for name, child in model.named_children() if name != block_name
         for bytes_count in [_parameter_bytes(child)]
     )
     base_bytes += sum(_tensor_bytes(parameter) for parameter in model._parameters.values() if parameter is not None)
@@ -301,17 +322,17 @@ def distribute(model, device_list=None) -> bool:
         return False
 
     _install_root(model)
-    _move_outside_blocks(model, base_device)
+    _move_outside_blocks(model, base_device, block_name)
     for index, (block, device_index) in enumerate(zip(blocks, assignment)):
         device = devices[device_index]
         if any(parameter.device != device for parameter in block.parameters()):
             with torch.cuda.device(device):
                 block.to(device)
         next_device = devices[assignment[index + 1]] if index + 1 < len(blocks) else base_device
-        _install_pipeline(block, device, next_device)
+        _install_pipeline(block, device, next_device, leading_states)
 
     model._wgp_multi_gpu = True
     model._wgp_multi_gpu_devices = tuple(str(device) for device in devices)
     counts = [assignment.count(index) for index in range(len(devices))]
-    print("[MultiGPU] Transformer split over " + ", ".join(f"{device}: {count} blocks" for device, count in zip(devices, counts) if count))
+    print(f"[MultiGPU] {block_name} split over " + ", ".join(f"{device}: {count} blocks" for device, count in zip(devices, counts) if count))
     return True

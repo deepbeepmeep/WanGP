@@ -4585,26 +4585,28 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
     base_model_type = get_base_model_type(model_type)
     model_def = get_model_def(model_type)
     handler_module = getattr(model_types_handlers.get(base_model_type), "__module__", "")
-    multi_gpu_wan = multi_gpu.enabled() and handler_module.endswith("wan_handler")
+    multi_gpu_handler = handler_module.endswith("wan_handler") or handler_module.endswith("kandinsky6_handler")
+    multi_gpu_model = multi_gpu.enabled() and multi_gpu_handler
     requested_transformer_qtype = transformer_qtype
-    if multi_gpu_wan and args.save_quantized:
+    if multi_gpu_model and args.save_quantized:
         print("[MultiGPU] Saving a quantized checkpoint is not available with multi-GPU: using a single GPU.")
-        multi_gpu_wan = False
+        multi_gpu_model = False
     if config_id is not None and len(config_id):
         config_groups = get_model_config_groups(model_type, model_def)
         model_def = model_def.copy()
         for _, _, current_config in model_config_groups.selected_model_configs(config_groups, config_id):
             model_def.update(current_config)
-    if multi_gpu_wan and transformer_qtype not in ("", None):
-        # optimum-quanto checkpoints run outside MMGP; other quantized formats need its placement hooks, so they fall back to 16 bits
+    if multi_gpu_model and transformer_qtype not in ("", None):
+        # checkpoints whose modules run outside MMGP keep their quantization; other formats need its placement hooks, so they fall back
+        quantized_formats = ("quanto", "int8_convrot") if handler_module.endswith("kandinsky6_handler") else ("quanto",)
         candidates = [get_model_filename(model_type=model_type, quantization=transformer_qtype, dtype_policy=transformer_dtype_policy, model_def=model_def)]
         if "URLs2" in model_def:
             candidates.append(get_model_filename(model_type=model_type, quantization=transformer_qtype, dtype_policy=transformer_dtype_policy, submodel_no=2, model_def=model_def))
         candidates = [name for name in candidates if name]
-        if candidates and all(multi_gpu.quantized_checkpoint_supported(name) for name in candidates):
+        if candidates and all(multi_gpu.quantized_checkpoint_supported(name, formats=quantized_formats) for name in candidates):
             print(f"[MultiGPU] Using the prequantized {transformer_qtype} transformer checkpoint(s).")
         else:
-            print(f"[MultiGPU] No optimum-quanto {transformer_qtype} checkpoint for this model: using the BF16/FP16 checkpoint instead.")
+            print(f"[MultiGPU] No supported quantized {transformer_qtype} checkpoint for this model: using the BF16/FP16 checkpoint instead.")
             transformer_qtype = ""
     resolver = getattr(model_types_handlers[base_model_type], "resolve_runtime_model_def", None)
     if resolver is not None:
@@ -4735,7 +4737,7 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
             pipe["tiny_vae"] = preview_decoder
             kwargs["coTenantsMap"]["tiny_vae"] = "*"
         distributed_multi_gpu = False
-        if multi_gpu_wan:
+        if multi_gpu_model:
             if kwargs.get("loras"):
                 _load_models_info("[MultiGPU] This model declares LoRAs: using a single GPU.")
             else:
@@ -4744,7 +4746,7 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
                     expected = sum(multi_gpu.size_bytes(pipe[key]) for key in transformer_keys)
                     available = int(multi_gpu.vram_bytes() * 0.85)
                     if expected > available:
-                        print(f"[MultiGPU] Warning: the 16-bit transformers need {expected / 2**30:.0f} GB but only {available / 2**30:.0f} GB of the GPUs are planned for weights and activations. Use fewer/smaller models or a single GPU with a quantized checkpoint if the load runs out of VRAM.")
+                        print(f"[MultiGPU] Warning: the transformers need {expected / 2**30:.0f} GB of weights but only {available / 2**30:.0f} GB of the GPUs are planned for weights and activations. Use smaller/quantized checkpoints or a single GPU if the load runs out of VRAM.")
                     if all(multi_gpu.distribute(pipe[key]) for key in transformer_keys):
                         for key in transformer_keys:
                             pipe.pop(key, None)
@@ -4755,7 +4757,7 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
                     else:
                         _load_models_info("[MultiGPU] This transformer cannot be split: using a single GPU.")
                 else:
-                    _load_models_info("[MultiGPU] This Wan model has no block layout that can be split: using a single GPU.")
+                    _load_models_info("[MultiGPU] This model has no supported block layout that can be split: using a single GPU.")
         mmgp_profile = init_pipe(pipe, kwargs, profile, output_type, extension=extension)
         if distributed_multi_gpu:
             kwargs["minimumBudget"] = 0  # the split transformer already holds its share of the first GPU: no extra VRAM preload there
