@@ -30,6 +30,32 @@ requires_torch = unittest.skipUnless(torch is not None, "PyTorch is required")
 
 
 @requires_torch
+class ConfigureTests(unittest.TestCase):
+    def tearDown(self):
+        mg.configure(False)
+
+    def _configure(self, count, exclude):
+        with mock.patch.object(mg.torch.cuda, "is_available", return_value=True), \
+             mock.patch.object(mg.torch.cuda, "device_count", return_value=count):
+            return mg.configure(True, exclude=exclude)
+
+    def test_the_deepy_gpu_is_left_out_of_the_media_devices(self):
+        devices = self._configure(4, exclude=2)
+        self.assertEqual([device.index for device in devices], [0, 1, 3])
+        self.assertTrue(mg.enabled())
+
+    def test_cuda_0_stays_the_media_device(self):
+        devices = self._configure(4, exclude=0)
+        self.assertEqual([device.index for device in devices], [0, 1, 2, 3])
+        self.assertTrue(mg.enabled())
+
+    def test_reserving_a_gpu_can_disable_multi_gpu(self):
+        devices = self._configure(2, exclude=1)
+        self.assertEqual([device.index for device in devices], [0])
+        self.assertFalse(mg.enabled())
+
+
+@requires_torch
 class PlanTests(unittest.TestCase):
     def test_equal_cards_are_contiguous_and_balanced(self):
         assignment = mg.plan([10] * 40, [1000, 1000], base_bytes=0)

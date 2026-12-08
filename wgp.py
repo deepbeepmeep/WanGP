@@ -134,6 +134,7 @@ from shared.gradio.strip_gallery import StripGallery, STRIP_GALLERY_CLASSES
 from shared.utils.gallery_sources import GALLERY_SOURCES, STRIP_SOURCES, VIDEO, MESH, WORLD, APP, gallery_source, source_index, source_for_path, gallery_state_defaults
 from shared.utils.self_refiner import normalize_self_refiner_plan, ensure_refiner_list, add_refiner_rule, remove_refiner_rule
 from shared.deepy import controller as deepy_controller
+from shared.deepy import device as deepy_device
 from shared.deepy.hybrid import HybridService, SharedState, service_for
 from shared.utils.generation_state import set_generation_state
 from shared.utils.gallery_view import gallery_window, retain_entries
@@ -2900,7 +2901,12 @@ attention_modes_supported = get_supported_attention_modes()
 override_attention_modes_installed = get_override_attention_modes()
 override_attention_modes_supported = get_supported_override_attention_modes()
 args = parse_wgp_args(CONFIG_FILENAME)
-multi_gpu.configure(getattr(args, "multi_gpu", None))
+try:
+    deepy_device.configure(getattr(args, "deepy_gpu", ""))
+except ValueError as error:
+    print(f"[Deepy] {error}")
+    sys.exit(2)
+multi_gpu.configure(getattr(args, "multi_gpu", None), exclude=deepy_device.index())
 migrate_loras_layout()
 
 gpu_major, gpu_minor = torch.cuda.get_device_capability(args.gpu if len(args.gpu) > 0 else None)
@@ -4500,6 +4506,7 @@ def setup_prompt_enhancer(pipe, kwargs, gen=None):
         reset_prompt_enhancer()
 
 
+@deepy_device.on_device
 def ensure_prompt_enhancer_loaded(override_profile=-1, progress=None, send_cmd=None, gen=None, name="Prompt Enhancer"):
     global enhancer_offloadobj
 
@@ -7288,6 +7295,7 @@ class DynamicClass:
         """Alias for assign() - more dict-like"""
         return self.assign(**dict)
 
+@deepy_device.on_device
 def process_prompt_enhancer(model_type, model_def, prompt_enhancer, original_prompts,  image_start, original_image_refs, is_image, audio_only, seed, prompt_enhancer_instructions = None, text_encoder_max_tokens = 512, enhancer_kwargs = None, batch_images = False):
     global enhancer_offloadobj
     prompt_enhancer_mode = str(prompt_enhancer or "")

@@ -46,9 +46,9 @@ def _env_requested() -> bool:
     return os.environ.get(_ENV_FLAG, "").strip().lower() in _TRUE
 
 
-def configure(enabled=None):
-    """Set the multi-GPU mode: True/False (None: the WANGP_MULTI_GPU environment variable, set by
-    ``--gpu 0,1``). Returns the devices the Wan transformers will be split over (empty when off)."""
+def configure(enabled=None, exclude=None):
+    """Set the multi-GPU mode: True/False (None: the WANGP_MULTI_GPU environment variable, set by ``--gpu 0,1``). ``exclude`` is a
+    CUDA index kept out of the media devices, e.g. the Deepy GPU. Returns the devices the transformers will be split over."""
     global _enabled, _devices
     if enabled is None:
         enabled = _env_requested()
@@ -65,8 +65,22 @@ def configure(enabled=None):
         print("[MultiGPU] Only one CUDA GPU is visible: multi-GPU disabled.")
         _enabled = False
         return _devices
-    _devices = [torch.device("cuda", index) for index in range(count)]
-    print(f"[MultiGPU] {count} GPUs visible (" + ", ".join(str(device) for device in _devices) + "): supported transformers (Wan 2.1/2.2, Kandinsky 6, LTX-2) will be split over them.")
+    exclude_indices = {exclude} if isinstance(exclude, int) else set(exclude or ())
+    if 0 in exclude_indices:
+        # cuda:0 is the media base device (VAE, text encoder, streamed blocks): leaving it out would move them too
+        print("[MultiGPU] cuda:0 stays the media GPU; Deepy will share it.")
+        exclude_indices.discard(0)
+    all_devices = [torch.device("cuda", index) for index in range(count)]
+    _devices = [device for device in all_devices if device.index not in exclude_indices]
+    if not _devices:
+        _devices = all_devices
+    if len(_devices) < 2:
+        print(f"[MultiGPU] {len(_devices)} GPU(s) left for media after reserving the Deepy GPU: multi-GPU disabled.")
+        _enabled = False
+        return list(_devices)
+    _enabled = True
+    reserved = ", ".join(f"cuda:{index}" for index in sorted(exclude_indices)) or "none"
+    print(f"[MultiGPU] Media transformers on " + ", ".join(str(device) for device in _devices) + f" (reserved for Deepy: {reserved}).")
     return list(_devices)
 
 

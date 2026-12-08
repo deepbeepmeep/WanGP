@@ -71,6 +71,7 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--prevent-power-throttling", action=argparse.BooleanOptionalAction, default=None, help="Windows: override Configuration / Performance to keep full CPU speed in the background (enabled by default; --no-prevent-power-throttling lets Windows save power instead)")
     add("--server-name", type=str, default="", help="Server name")
     add("--gpu", type=str, default="", help="Default GPU Device, or several devices to split a supported transformer over, e.g. 0,1")
+    add("--deepy-gpu", type=str, default="", help="CUDA device (within the visible devices) for the local Deepy / Prompt Enhancer model; that card is left out of multi-GPU media work when another card remains")
     add("--multi-gpu", action=argparse.BooleanOptionalAction, default=None, help="Split a supported transformer (Wan 2.1/2.2, Kandinsky 6, LTX-2) over every visible CUDA GPU (pipeline parallelism, no CUDA graphs / compilation)")
     add("--open-browser", action="store_true", help="open browser")
     # Deprecated model-selection shortcuts: keep accepting existing launch scripts.

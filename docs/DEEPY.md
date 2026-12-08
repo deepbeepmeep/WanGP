@@ -32,6 +32,14 @@ Supported local choices are:
 
 For a remote Prime engine, see [Remote LLMs](REMOTE_LLMS.md). Once Deepy is enabled, **Ask Deepy** appears in the Gradio left dock. The CLI and standalone Web app use the same saved configuration.
 
+A local Deepy model normally runs on the media GPU. Give it another visible card with `--deepy-gpu`, for example:
+
+```bash
+python wgp.py --gpu 0,1,2 --deepy-gpu 2
+```
+
+Media generation uses CUDA devices 0 and 1; the local Deepy / Prompt Enhancer model loads on device 2 and is left out of multi-GPU media work. The index is a visible CUDA index (include the card in `--gpu`). CUDA device 0 remains the media base device; selecting it lets Deepy share that card. Remote engines ignore this option.
+
 ## Choose an interface
 
 | Interface | Launch | Best for |
