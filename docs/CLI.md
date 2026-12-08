@@ -211,12 +211,12 @@ python wgp.py --gpu 0,1 --profile 1
 The blocks of the transformer are assigned to contiguous ranges, in proportion to each card's VRAM; the hidden state crosses to the next card only where a range ends. Everything outside the blocks (patch embedding, time/text embeddings, head) stays on the first card, and the text encoder and VAE stay managed by MMGP on that card.
 
 Limitations of this mode:
-- The transformer uses its BF16/FP16 checkpoint: transformer quantization (INT8/FP8/quanto/GGUF) is ignored and CUDA graphs / `--compile` are disabled.
+- The transformer can use its BF16/FP16 checkpoint or an **optimum-quanto INT8/FP8** checkpoint. Other quantized formats (ConvRot, NVFP4, GGUF, Nunchaku) and on-the-fly auto-quantization are not used by the split transformer: it falls back to BF16/FP16. CUDA graphs / `--compile` are disabled.
 - MMGP's virtual-memory VRAM allocator cannot copy tensors between cards, so multi-GPU forces PyTorch's allocator (`--vram-allocator default`) and says so at startup.
 - LoRA adapters are not available for the split transformer.
 - MMGP's memory profiles apply to the text encoder and VAE only; the split transformer is kept whole on the cards.
 - Heterogeneous cards are supported (blocks are shared by VRAM size), and every card needs to hold its range plus the generation's activations.
-- Wan 2.2 A14B keeps both its high-noise and low-noise transformers: their combined 16-bit weights (about 56 GB) must fit in the GPUs' total VRAM. On smaller cards use a single GPU with a quantized checkpoint instead.
+- Wan 2.2 A14B keeps both its high-noise and low-noise transformers: their combined weights must fit in the GPUs' total VRAM — about 56 GB in 16 bits, or about 28 GB with the INT8 quanto checkpoints. On 2×24 GB select the INT8 transformer quantization (the default) instead of 16-bit.
 - The mode is opt-in per launch; this first version targets the Wan 2.1/2.2 family and leaves other model families on a single GPU.
 
 ### Performance Profiles

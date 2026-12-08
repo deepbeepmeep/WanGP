@@ -4590,15 +4590,22 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
     if multi_gpu_wan and args.save_quantized:
         print("[MultiGPU] Saving a quantized checkpoint is not available with multi-GPU: using a single GPU.")
         multi_gpu_wan = False
-    if multi_gpu_wan:
-        if transformer_qtype not in ("", None):
-            print("[MultiGPU] Quantized transformer checkpoints are not supported: using the BF16/FP16 checkpoint instead.")
-            transformer_qtype = ""
     if config_id is not None and len(config_id):
         config_groups = get_model_config_groups(model_type, model_def)
         model_def = model_def.copy()
         for _, _, current_config in model_config_groups.selected_model_configs(config_groups, config_id):
             model_def.update(current_config)
+    if multi_gpu_wan and transformer_qtype not in ("", None):
+        # optimum-quanto checkpoints run outside MMGP; other quantized formats need its placement hooks, so they fall back to 16 bits
+        candidates = [get_model_filename(model_type=model_type, quantization=transformer_qtype, dtype_policy=transformer_dtype_policy, model_def=model_def)]
+        if "URLs2" in model_def:
+            candidates.append(get_model_filename(model_type=model_type, quantization=transformer_qtype, dtype_policy=transformer_dtype_policy, submodel_no=2, model_def=model_def))
+        candidates = [name for name in candidates if name]
+        if candidates and all(multi_gpu.quantized_checkpoint_supported(name) for name in candidates):
+            print(f"[MultiGPU] Using the prequantized {transformer_qtype} transformer checkpoint(s).")
+        else:
+            print(f"[MultiGPU] No optimum-quanto {transformer_qtype} checkpoint for this model: using the BF16/FP16 checkpoint instead.")
+            transformer_qtype = ""
     resolver = getattr(model_types_handlers[base_model_type], "resolve_runtime_model_def", None)
     if resolver is not None:
         model_def = resolver(model_def, dict(server_config, transformer_quantization=transformer_qtype,

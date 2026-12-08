@@ -8,10 +8,11 @@ each GPU, and the hidden state crosses the bus only where a range ends. Everythi
 blocks (patch embedding, time/text embeddings, head, VAE, text encoder) stays on the first GPU.
 The text encoder and the VAE keep being managed by MMGP on that first GPU.
 
-This mode trades MMGP's memory profiles, quantization, LoRAs, CUDA graphs and torch.compile for a
-model spread over the VRAM of several cards: every block runs in 16 bits, unpinned. MMGP's VMM VRAM
-allocator cannot copy tensors between devices, so this mode uses PyTorch's allocator (the startup
-settings detect the multi-GPU request and switch to it).
+This mode trades MMGP's memory profiles, LoRAs, CUDA graphs and torch.compile for a model spread
+over the VRAM of several cards: the split transformer is unpinned, and optimum-quanto INT8/FP8
+checkpoints keep their quantization (other formats and on-the-fly quantization fall back to 16
+bits). MMGP's VMM VRAM allocator cannot copy tensors between devices, so this mode uses PyTorch's
+allocator (the startup settings detect the multi-GPU request and switch to it).
 
 The split is memory-based: the blocks are assigned by weight bytes, in proportion to each card's
 VRAM, after giving the first card the parameters outside the blocks.
@@ -68,27 +69,57 @@ def devices() -> list[torch.device]:
     return list(_devices)
 
 
+def _has_quantized_weights(model) -> bool:
+    for module in model.modules():
+        weight = getattr(module, "weight", None)
+        if getattr(module, "weight_qtype", None) is not None or getattr(weight, "_qtype", None) is not None:
+            return True
+    return False
+
+
 def supports(model) -> bool:
-    """Whether this model is a Wan transformer that can be split by blocks."""
+    """Whether this model is a Wan transformer that can be split by blocks. Quantized (quanto) checkpoints are supported: their modules
+    run without MMGP's hooks, and the blocks are still moved whole from one GPU to another."""
     blocks = getattr(model, "blocks", None)
     if not (isinstance(blocks, torch.nn.ModuleList) and len(blocks) > 0 and all(isinstance(block, torch.nn.Module) for block in blocks)):
         return False
     first = next(model.parameters(), None)
-    if first is not None and not first.is_floating_point():
+    if first is not None and not first.is_floating_point() and not _has_quantized_weights(model):
         return False
     return any(parameter.numel() for block in blocks for parameter in block.parameters())
+
+
+def quantized_checkpoint_supported(filename) -> bool:
+    """A prequantized checkpoint this mode can run outside MMGP: optimum-quanto (INT8/FP8) modules are plain PyTorch modules. Other
+    formats (ConvRot, NVFP4, GGUF, Nunchaku) rely on MMGP's placement hooks and are loaded in 16 bits instead."""
+    return "quanto" in os.path.basename(str(filename)).lower()
 
 
 def is_distributed(model) -> bool:
     return bool(getattr(model, "_wgp_multi_gpu", False))
 
 
+def _tensor_bytes(tensor) -> int:
+    data = getattr(tensor, "_data", None)
+    if isinstance(data, torch.Tensor) and getattr(tensor, "_qtype", None) is not None:
+        # a quantized weight: its int8/fp8 storage plus the scales, not its logical floating-point element size
+        total = data.numel() * data.element_size()
+        scale = getattr(tensor, "_scale", None)
+        if isinstance(scale, torch.Tensor):
+            total += scale.numel() * scale.element_size()
+        return total
+    try:
+        return tensor.numel() * tensor.element_size()
+    except (RuntimeError, AttributeError):
+        return tensor.untyped_storage().nbytes()
+
+
 def _parameter_bytes(module) -> int:
     total = 0
     for parameter in module.parameters():
-        total += parameter.numel() * parameter.element_size()
+        total += _tensor_bytes(parameter)
     for buffer in module.buffers():
-        total += buffer.numel() * buffer.element_size()
+        total += _tensor_bytes(buffer)
     return total
 
 
@@ -246,10 +277,6 @@ def distribute(model, device_list=None) -> bool:
     devices = list(device_list or _devices)
     if len(devices) < 2:
         return False
-    first = next(model.parameters(), None)
-    if first is not None and not first.is_floating_point():
-        print("[MultiGPU] The transformer is quantized: multi-GPU needs a BF16/FP16 checkpoint.")
-        return False
     blocks = list(model.blocks)
     block_bytes = [_parameter_bytes(block) for block in blocks]
     if not any(block_bytes):
@@ -260,8 +287,8 @@ def distribute(model, device_list=None) -> bool:
         for name, child in model.named_children() if name != "blocks"
         for bytes_count in [_parameter_bytes(child)]
     )
-    base_bytes += sum(parameter.numel() * parameter.element_size() for parameter in model._parameters.values() if parameter is not None)
-    base_bytes += sum(buffer.numel() * buffer.element_size() for buffer in model._buffers.values() if buffer is not None)
+    base_bytes += sum(_tensor_bytes(parameter) for parameter in model._parameters.values() if parameter is not None)
+    base_bytes += sum(_tensor_bytes(buffer) for buffer in model._buffers.values() if buffer is not None)
 
     capacities = []
     for device in devices:
