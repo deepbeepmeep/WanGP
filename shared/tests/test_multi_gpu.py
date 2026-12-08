@@ -4,7 +4,7 @@
 These tests stay on the CPU: they check the block planner, quantized storage accounting, argument moving, the block-list discovery of
 Wan/Kandinsky/LTX-2, the block wrappers, and LoRA adapter application. They are meant to run without a CUDA device:
 
-    python -m unittest discover -s shared/multi_gpu_tests -v
+    python -m unittest discover -s shared/tests -v
 """
 from __future__ import annotations
 
