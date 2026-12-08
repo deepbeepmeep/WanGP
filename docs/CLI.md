@@ -212,6 +212,7 @@ The blocks of the transformer are assigned to contiguous ranges, in proportion t
 
 Limitations of this mode:
 - The transformer uses its BF16/FP16 checkpoint: transformer quantization (INT8/FP8/quanto/GGUF) is ignored and CUDA graphs / `--compile` are disabled.
+- MMGP's virtual-memory VRAM allocator cannot copy tensors between cards, so multi-GPU forces PyTorch's allocator (`--vram-allocator default`) and says so at startup.
 - LoRA adapters are not available for the split transformer.
 - MMGP's memory profiles apply to the text encoder and VAE only; the split transformer is kept whole on the cards.
 - Heterogeneous cards are supported (blocks are shared by VRAM size), and every card needs to hold its range plus the generation's activations.

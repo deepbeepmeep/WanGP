@@ -9,7 +9,9 @@ blocks (patch embedding, time/text embeddings, head, VAE, text encoder) stays on
 The text encoder and the VAE keep being managed by MMGP on that first GPU.
 
 This mode trades MMGP's memory profiles, quantization, LoRAs, CUDA graphs and torch.compile for a
-model spread over the VRAM of several cards: every block runs in 16 bits, unpinned.
+model spread over the VRAM of several cards: every block runs in 16 bits, unpinned. MMGP's VMM VRAM
+allocator cannot copy tensors between devices, so this mode uses PyTorch's allocator (the startup
+settings detect the multi-GPU request and switch to it).
 
 The split is memory-based: the blocks are assigned by weight bytes, in proportion to each card's
 VRAM, after giving the first card the parameters outside the blocks.
