@@ -1,0 +1,288 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+"""Pipeline parallelism for Wan 2.1 / 2.2 transformers on several CUDA GPUs.
+
+MMGP drives one CUDA device: it streams the blocks of a model to a single GPU and keeps its
+bookkeeping per model. To split a Wan transformer over several GPUs, the transformer is taken out
+of MMGP and pinned block by block: a contiguous range of ``WanAttentionBlock`` instances lives on
+each GPU, and the hidden state crosses the bus only where a range ends. Everything beside the
+blocks (patch embedding, time/text embeddings, head, VAE, text encoder) stays on the first GPU.
+The text encoder and the VAE keep being managed by MMGP on that first GPU.
+
+This mode trades MMGP's memory profiles, quantization, LoRAs, CUDA graphs and torch.compile for a
+model spread over the VRAM of several cards: every block runs in 16 bits, unpinned.
+
+The split is memory-based: the blocks are assigned by weight bytes, in proportion to each card's
+VRAM, after giving the first card the parameters outside the blocks.
+"""
+from __future__ import annotations
+
+import contextvars
+import functools
+import os
+
+import torch
+
+_ENV_FLAG = "WANGP_MULTI_GPU"
+_cache_var: contextvars.ContextVar = contextvars.ContextVar("wgp_multi_gpu_cache", default=None)
+_TRUE = ("1", "true", "yes", "on", "auto")
+
+_enabled = False
+_devices: list[torch.device] = []
+
+
+def _env_requested() -> bool:
+    return os.environ.get(_ENV_FLAG, "").strip().lower() in _TRUE
+
+
+def configure(enabled=None):
+    """Set the multi-GPU mode: True/False (None: the WANGP_MULTI_GPU environment variable, set by
+    ``--gpu 0,1``). Returns the devices the Wan transformers will be split over (empty when off)."""
+    global _enabled, _devices
+    if enabled is None:
+        enabled = _env_requested()
+    _enabled = bool(enabled)
+    _devices = []
+    if not _enabled:
+        return _devices
+    if not torch.cuda.is_available():
+        print("[MultiGPU] CUDA is not available: multi-GPU disabled.")
+        _enabled = False
+        return _devices
+    count = torch.cuda.device_count()
+    if count < 2:
+        print("[MultiGPU] Only one CUDA GPU is visible: multi-GPU disabled.")
+        _enabled = False
+        return _devices
+    _devices = [torch.device("cuda", index) for index in range(count)]
+    print(f"[MultiGPU] {count} GPUs visible (" + ", ".join(str(device) for device in _devices) + "): Wan 2.1/2.2 transformers will be split over them.")
+    return list(_devices)
+
+
+def enabled() -> bool:
+    return _enabled and len(_devices) > 1
+
+
+def devices() -> list[torch.device]:
+    return list(_devices)
+
+
+def supports(model) -> bool:
+    """Whether this model is a Wan transformer that can be split by blocks."""
+    blocks = getattr(model, "blocks", None)
+    if not (isinstance(blocks, torch.nn.ModuleList) and len(blocks) > 0 and all(isinstance(block, torch.nn.Module) for block in blocks)):
+        return False
+    first = next(model.parameters(), None)
+    if first is not None and not first.is_floating_point():
+        return False
+    return any(parameter.numel() for block in blocks for parameter in block.parameters())
+
+
+def is_distributed(model) -> bool:
+    return bool(getattr(model, "_wgp_multi_gpu", False))
+
+
+def _parameter_bytes(module) -> int:
+    total = 0
+    for parameter in module.parameters():
+        total += parameter.numel() * parameter.element_size()
+    for buffer in module.buffers():
+        total += buffer.numel() * buffer.element_size()
+    return total
+
+
+def size_bytes(model) -> int:
+    """The 16-bit weights of a model, for a fit check before splitting it."""
+    return _parameter_bytes(model)
+
+
+def vram_bytes(device_list=None) -> int:
+    total = 0
+    for device in device_list or _devices:
+        try:
+            total += torch.cuda.get_device_properties(device).total_memory
+        except (AssertionError, RuntimeError):
+            pass
+    return total
+
+
+def plan(block_bytes, capacities, base_bytes=0):
+    """The contiguous device index of each block. ``capacities`` are the usable bytes of each GPU;
+    the first device already holds ``base_bytes`` (the parameters outside the blocks), so the blocks
+    are shared over the room each card has left. Every device gets at least one block when there
+    are enough."""
+    count = len(block_bytes)
+    device_count = min(len(capacities), count)
+    if device_count <= 0:
+        return []
+    capacities = [max(1, int(capacity)) for capacity in capacities[:device_count]]
+    room = [max(0, capacity - (int(base_bytes) if index == 0 else 0)) for index, capacity in enumerate(capacities)]
+    if not any(room):
+        room = [1] * device_count
+    total = sum(block_bytes)
+    room_total = sum(room)
+    targets = [total * space / room_total for space in room]
+    loads = [0] * device_count
+    assignment = [0] * count
+    start = 0
+    for device_index in range(device_count):
+        if device_index == device_count - 1:
+            end = count
+        else:
+            end = start
+            remaining_devices = device_count - 1 - device_index
+            while end < count and (end == start or loads[device_index] + block_bytes[end] <= targets[device_index]) and count - end > remaining_devices:
+                loads[device_index] += block_bytes[end]
+                end += 1
+        for index in range(start, end):
+            assignment[index] = device_index
+        start = end
+    return assignment
+
+
+def _to_device(tensor, device, cache):
+    if tensor.device == device:
+        return tensor
+    if not cache:
+        return tensor.to(device)
+    cached = _cache_var.get()
+    if cached is None:
+        return tensor.to(device)
+    key = (id(tensor), device)
+    entry = cached.get(key)
+    if entry is not None and entry[0] is tensor:
+        return entry[1]
+    moved = tensor.to(device)
+    cached[key] = (tensor, moved)
+    return moved
+
+
+def _move_tree(value, device, cache=True):
+    """Move every tensor of a (possibly nested) argument tree to ``device``. Unchanged subtrees keep
+    their identity, so lists the model mutates in place and named tuples are left alone. With
+    ``cache``, a tensor shared by all the blocks of a GPU (the text context, VACE hints) is copied
+    once per model pass instead of once per block."""
+    if isinstance(value, torch.Tensor):
+        return _to_device(value, device, cache)
+    kind = type(value)
+    if kind is list:
+        moved = [_move_tree(item, device, cache) for item in value]
+        return value if all(new is old for new, old in zip(moved, value)) else moved
+    if kind is tuple:
+        moved = tuple(_move_tree(item, device, cache) for item in value)
+        return value if all(new is old for new, old in zip(moved, value)) else moved
+    if kind is dict:
+        moved = {key: _move_tree(item, device, cache) for key, item in value.items()}
+        return value if all(moved[key] is value[key] for key in value) else moved
+    return value
+
+
+def _install_pipeline(module, device, next_device):
+    """Wrap a block: its arguments come to its GPU, its result goes to the next block's GPU. The
+    wrapper also makes the block's device current for custom kernels that read the current stream."""
+    state = getattr(module, "_wgp_pipeline_state", None)
+    if state is not None:
+        state["device"] = device
+        state["next"] = next_device
+        return
+    previous = module.forward
+    state = {"device": device, "next": next_device}
+
+    def pipeline_forward(*args, **kwargs):
+        # the block input (a new hidden state at each block, positional or x=) is never cached; the
+        # other arguments (text context, modulation, RoPE, VACE hints) are shared by the blocks of a GPU
+        if "x" in kwargs:
+            kwargs = dict(kwargs)
+            kwargs["x"] = _move_tree(kwargs["x"], state["device"], cache=False)
+        args = tuple(_move_tree(arg, state["device"], cache=index != 0) for index, arg in enumerate(args))
+        kwargs = _move_tree(kwargs, state["device"])
+        with torch.cuda.device(state["device"]):
+            output = previous(*args, **kwargs)
+        return _move_tree(output, state["next"])
+
+    module.forward = functools.update_wrapper(pipeline_forward, previous)
+    module._wgp_pipeline_state = state
+
+
+def _install_root(model):
+    """A model pass owns the device-copy cache of its shared block arguments (one copy per GPU and
+    per pass, released when the pass ends)."""
+    if getattr(model, "_wgp_multi_gpu_root", False):
+        return
+    previous = model.forward
+
+    def root_forward(*args, **kwargs):
+        cache = {}
+        token = _cache_var.set(cache)
+        try:
+            return previous(*args, **kwargs)
+        finally:
+            _cache_var.reset(token)
+            cache.clear()
+
+    model.forward = functools.update_wrapper(root_forward, previous)
+    model._wgp_multi_gpu_root = True
+
+
+def _move_outside_blocks(model, device):
+    for name, child in model.named_children():
+        if name == "blocks":
+            continue
+        child.to(device)
+    for parameter in model._parameters.values():
+        if parameter is not None and parameter.device != device:
+            parameter.data = parameter.data.to(device)
+    for name, buffer in model._buffers.items():
+        if buffer is not None and buffer.device != device:
+            model._buffers[name] = buffer.to(device)
+
+
+def distribute(model, device_list=None) -> bool:
+    """Place a Wan transformer on several GPUs, one contiguous range of blocks per GPU. Returns
+    False (and leaves the model untouched) when it cannot be split."""
+    if not supports(model):
+        return False
+    devices = list(device_list or _devices)
+    if len(devices) < 2:
+        return False
+    first = next(model.parameters(), None)
+    if first is not None and not first.is_floating_point():
+        print("[MultiGPU] The transformer is quantized: multi-GPU needs a BF16/FP16 checkpoint.")
+        return False
+    blocks = list(model.blocks)
+    block_bytes = [_parameter_bytes(block) for block in blocks]
+    if not any(block_bytes):
+        return False
+    base_device = devices[0]
+    base_bytes = sum(
+        bytes_count
+        for name, child in model.named_children() if name != "blocks"
+        for bytes_count in [_parameter_bytes(child)]
+    )
+    base_bytes += sum(parameter.numel() * parameter.element_size() for parameter in model._parameters.values() if parameter is not None)
+    base_bytes += sum(buffer.numel() * buffer.element_size() for buffer in model._buffers.values() if buffer is not None)
+
+    capacities = []
+    for device in devices:
+        try:
+            capacities.append(torch.cuda.get_device_properties(device).total_memory)
+        except (AssertionError, RuntimeError):
+            capacities.append(1)
+    assignment = plan(block_bytes, capacities, base_bytes)
+    if not assignment:
+        return False
+
+    _install_root(model)
+    _move_outside_blocks(model, base_device)
+    for index, (block, device_index) in enumerate(zip(blocks, assignment)):
+        device = devices[device_index]
+        if any(parameter.device != device for parameter in block.parameters()):
+            with torch.cuda.device(device):
+                block.to(device)
+        next_device = devices[assignment[index + 1]] if index + 1 < len(blocks) else base_device
+        _install_pipeline(block, device, next_device)
+
+    model._wgp_multi_gpu = True
+    model._wgp_multi_gpu_devices = tuple(str(device) for device in devices)
+    counts = [assignment.count(index) for index in range(len(devices))]
+    print("[MultiGPU] Transformer split over " + ", ".join(f"{device}: {count} blocks" for device, count in zip(devices, counts) if count))
+    return True

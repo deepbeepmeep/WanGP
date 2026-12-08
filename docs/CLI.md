@@ -194,8 +194,29 @@ Each materialized session keeps its canonical decoder context in `context.json` 
 --fp16                        # Force fp16 instead of bf16 models
 --save-quantized              # Save an INT8 Quanto checkpoint during model loading
 --convrot                     # With --save-quantized, save INT8 ConvRot instead of Quanto INT8
---gpu DEVICE                  # Run on specific GPU device (e.g., "cuda:1")
+--gpu DEVICE                  # Run on specific GPU device (e.g., "cuda:1"), or on several GPUs for a split Wan 2.1/2.2 transformer (e.g., "0,1")
+--multi-gpu                   # Split the Wan 2.1/2.2 transformer over every visible CUDA GPU
+--no-multi-gpu                # Keep a single GPU even when several are visible
 ```
+
+### Multi-GPU (Wan 2.1 / 2.2)
+WanGP can split a Wan 2.1 / 2.2 transformer over several CUDA cards with pipeline parallelism:
+
+```bash
+python wgp.py --gpu 0,1            # split over the cards 0 and 1
+python wgp.py --multi-gpu          # split over every visible card
+python wgp.py --gpu 0,1 --profile 1
+```
+
+The blocks of the transformer are assigned to contiguous ranges, in proportion to each card's VRAM; the hidden state crosses to the next card only where a range ends. Everything outside the blocks (patch embedding, time/text embeddings, head) stays on the first card, and the text encoder and VAE stay managed by MMGP on that card.
+
+Limitations of this mode:
+- The transformer uses its BF16/FP16 checkpoint: transformer quantization (INT8/FP8/quanto/GGUF) is ignored and CUDA graphs / `--compile` are disabled.
+- LoRA adapters are not available for the split transformer.
+- MMGP's memory profiles apply to the text encoder and VAE only; the split transformer is kept whole on the cards.
+- Heterogeneous cards are supported (blocks are shared by VRAM size), and every card needs to hold its range plus the generation's activations.
+- Wan 2.2 A14B keeps both its high-noise and low-noise transformers: their combined 16-bit weights (about 56 GB) must fit in the GPUs' total VRAM. On smaller cards use a single GPU with a quantized checkpoint instead.
+- The mode is opt-in per launch; this first version targets the Wan 2.1/2.2 family and leaves other model families on a single GPU.
 
 ### Performance Profiles
 - **Profile 0**: like Profile 4, models are sent to the GPU part by part, but no model keeps Reserved RAM for good: the parts of the model running are kept in Reserved RAM while it runs, then the RAM goes to the next model. Close to the speed of the profiles that keep models in Reserved RAM, with much less RAM. By default it also keeps in VRAM as much of each model as the generation leaves free, like Profile 3 (*VRAM Preload* below; choose *Manual* to set a fixed amount instead). The language models of Deepy and the prompt enhancer always run this way, with *Dynamic* preload, whatever the memory profile of your model, and get the CPU's help when they write (see *Language Models CPU Compute*)
@@ -514,6 +535,7 @@ python wgp.py --loras /shared/loras --lora-preset mystyle.lset
 
 While not command line options, these environment variables can affect behavior:
 - `CUDA_VISIBLE_DEVICES` - Limit visible GPUs
+- `WANGP_MULTI_GPU=1` - Same as `--multi-gpu` (also set automatically by `--gpu 0,1`)
 - `PYTORCH_CUDA_ALLOC_CONF` - CUDA memory allocation settings
 - `TRITON_CACHE_DIR` - Triton cache directory (for Sage attention) 
 - `WAN2GP_DEEPY_TELEMETRY=1` - Enable detailed Deepy decode, MTP, CUDA-memory, and GPU telemetry when verbose level 2 is active (disabled by default)

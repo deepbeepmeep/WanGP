@@ -70,7 +70,8 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--vram-allocator", choices=["default", "vmm", "vmm_spill"], default=None, help="VRAM allocator, applied at startup: vmm_spill (MMGP Optimized VRAM Allocator, the default, with RAM spilling: a generation slightly too large for the VRAM can finish, slowly), vmm (the same, an out of memory error when no VRAM is left) or default (PyTorch's). Overrides the Configuration setting")
     add("--prevent-power-throttling", action=argparse.BooleanOptionalAction, default=None, help="Windows: override Configuration / Performance to keep full CPU speed in the background (enabled by default; --no-prevent-power-throttling lets Windows save power instead)")
     add("--server-name", type=str, default="", help="Server name")
-    add("--gpu", type=str, default="", help="Default GPU Device")
+    add("--gpu", type=str, default="", help="Default GPU Device, or several devices to split the Wan 2.1/2.2 transformer over, e.g. 0,1")
+    add("--multi-gpu", action=argparse.BooleanOptionalAction, default=None, help="Split the Wan 2.1/2.2 transformer over every visible CUDA GPU (pipeline parallelism, 16-bit weights, no LoRAs, no CUDA graphs / compilation)")
     add("--open-browser", action="store_true", help="open browser")
     # Deprecated model-selection shortcuts: keep accepting existing launch scripts.
     add("--t2v", action="store_true", help=argparse.SUPPRESS)

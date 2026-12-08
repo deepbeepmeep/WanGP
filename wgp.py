@@ -61,6 +61,7 @@ from shared.utils.download_progress import DownloadCancelled, check_download_can
 from shared.utils.download import DownloadError, generation_downloads
 from shared.utils.media_control import MediaProcessingAborted, controlled_model_loading, media_abort_requested
 from shared.utils.default_device import call_with_default_device
+from shared import multi_gpu
 from shared.gradio import metadata_events
 from shared.utils.config_store import config_lock, read_config, write_config, write_config_deferred, update_config
 import warnings
@@ -2899,6 +2900,7 @@ attention_modes_supported = get_supported_attention_modes()
 override_attention_modes_installed = get_override_attention_modes()
 override_attention_modes_supported = get_supported_override_attention_modes()
 args = parse_wgp_args(CONFIG_FILENAME)
+multi_gpu.configure(getattr(args, "multi_gpu", None))
 migrate_loras_layout()
 
 gpu_major, gpu_minor = torch.cuda.get_device_capability(args.gpu if len(args.gpu) > 0 else None)
@@ -4300,6 +4302,9 @@ def setup_loras(model_type, transformer,  lora_dir, lora_preselected_preset, spl
         # loras_presets = [ Path(Path(file_path).parts[-1]).stem for file_path in dir_presets_settings + dir_presets]
         loras_presets = [ Path(file_path).parts[-1] for file_path in dir_presets_settings + dir_presets]
 
+    if transformer !=None and getattr(transformer, "_wgp_multi_gpu", False):
+        print("[MultiGPU] LoRAs are not available while the transformer is split over several GPUs.")
+        transformer = None
     if transformer !=None:
         loras = offload.load_loras_into_model(transformer, loras,  activate_all_loras=False, check_only= True, preprocess_sd=get_loras_preprocessor(transformer, base_model_type), split_linear_modules_map = split_linear_modules_map) #lora_multiplier,
 
@@ -4579,6 +4584,16 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
 
     base_model_type = get_base_model_type(model_type)
     model_def = get_model_def(model_type)
+    handler_module = getattr(model_types_handlers.get(base_model_type), "__module__", "")
+    multi_gpu_wan = multi_gpu.enabled() and handler_module.endswith("wan_handler")
+    requested_transformer_qtype = transformer_qtype
+    if multi_gpu_wan and args.save_quantized:
+        print("[MultiGPU] Saving a quantized checkpoint is not available with multi-GPU: using a single GPU.")
+        multi_gpu_wan = False
+    if multi_gpu_wan:
+        if transformer_qtype not in ("", None):
+            print("[MultiGPU] Quantized transformer checkpoints are not supported: using the BF16/FP16 checkpoint instead.")
+            transformer_qtype = ""
     if config_id is not None and len(config_id):
         config_groups = get_model_config_groups(model_type, model_def)
         model_def = model_def.copy()
@@ -4712,7 +4727,31 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         if preview_decoder is not None:
             pipe["tiny_vae"] = preview_decoder
             kwargs["coTenantsMap"]["tiny_vae"] = "*"
+        distributed_multi_gpu = False
+        if multi_gpu_wan:
+            if kwargs.get("loras"):
+                _load_models_info("[MultiGPU] This model declares LoRAs: using a single GPU.")
+            else:
+                transformer_keys = [key for key in ("transformer", "transformer2") if pipe.get(key) is not None]
+                if transformer_keys and all(multi_gpu.supports(pipe[key]) for key in transformer_keys):
+                    expected = sum(multi_gpu.size_bytes(pipe[key]) for key in transformer_keys)
+                    available = int(multi_gpu.vram_bytes() * 0.85)
+                    if expected > available:
+                        print(f"[MultiGPU] Warning: the 16-bit transformers need {expected / 2**30:.0f} GB but only {available / 2**30:.0f} GB of the GPUs are planned for weights and activations. Use fewer/smaller models or a single GPU with a quantized checkpoint if the load runs out of VRAM.")
+                    if all(multi_gpu.distribute(pipe[key]) for key in transformer_keys):
+                        for key in transformer_keys:
+                            pipe.pop(key, None)
+                        distributed_multi_gpu = True
+                        wan_model.multi_gpu_devices = multi_gpu.devices()
+                        kwargs.pop("cudaGraphs", None)
+                        _load_models_info(f"[MultiGPU] {', '.join(transformer_keys)} split over {len(multi_gpu.devices())} GPUs; the text encoder and the VAE stay on {multi_gpu.devices()[0]}.")
+                    else:
+                        _load_models_info("[MultiGPU] This transformer cannot be split: using a single GPU.")
+                else:
+                    _load_models_info("[MultiGPU] This Wan model has no block layout that can be split: using a single GPU.")
         mmgp_profile = init_pipe(pipe, kwargs, profile, output_type, extension=extension)
+        if distributed_multi_gpu:
+            kwargs["minimumBudget"] = 0  # the split transformer already holds its share of the first GPU: no extra VRAM preload there
         if extension is None and (lm_engine_preload or dynamic_preload(mmgp_profile, output_type)):
             kwargs["autoPreload"] = auto_preload_store(model_type)
         loras_transformer = kwargs.pop("loras", [])
@@ -4723,12 +4762,12 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         for name in ("transformer", "transformer2"):
             if pipe.get(name) is not None:
                 kernel_policy.install_first_block_policy(pipe[name])
-        compile_modules = model_def.get("compile", compilation) if compilation == "transformer" else False
-        custom_compile = compilation == "transformer" and hasattr(wan_model, "custom_compile")
+        compile_modules = model_def.get("compile", compilation) if compilation == "transformer" and not distributed_multi_gpu else False
+        custom_compile = compilation == "transformer" and not distributed_multi_gpu and hasattr(wan_model, "custom_compile")
         int8_backend.prepare_compile_cache(compile_modules or custom_compile)
         if custom_compile:
             wan_model.custom_compile(backend= "inductor", mode ="default")
-        if compilation == "cudagraph":
+        if compilation == "cudagraph" and not distributed_multi_gpu:
             model_graphs, handler_graphs = model_def.get("cuda_graphs", False), kwargs.get("cudaGraphs", False)  # the handler's: an LM's decoding steps
             if not model_graphs:
                 _load_models_info("CUDA Graphs are not supported for this Model")
@@ -4743,7 +4782,9 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         if kwargs.get("cudaGraphs"):
             check_cuda_graph_weights(offloadobj, model_def)
     offloadobj.tiny_vae = preview_decoder
-    if len(args.gpu) > 0:
+    if getattr(wan_model, "multi_gpu_devices", None):
+        torch.set_default_device("cuda")  # no index: a tensor made inside a block follows that block's GPU
+    elif len(args.gpu) > 0:
         torch.set_default_device(args.gpu)
     if track_as_main:
         transformer_type = model_type
@@ -4751,7 +4792,7 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         loaded_output_type = output_type
         loaded_config = config_id or ""
         loaded_compile = compilation
-        loaded_quantization = (transformer_qtype, text_encoder_qtype)
+        loaded_quantization = (requested_transformer_qtype, text_encoder_qtype)
     if GC_FREEZE_LOADED_MODELS:
         gc.collect()  # the loading's garbage first, then what stays alive is set aside
         gc.freeze()
@@ -8102,6 +8143,8 @@ def generate_media(
     else:
         trans_lora, trans2_lora = trans, trans2
 
+    if len(loras_selected) > 0 and getattr(wan_model, "multi_gpu_devices", None):
+        raise gr.Error("LoRAs are not supported while the transformer is split over several GPUs: disable Multi-GPU (--no-multi-gpu or --gpu <one device>) or remove the selected LoRAs.")
     if len(loras_selected) > 0:
         loras_selected = update_loras_url_cache(lora_dir, loras_selected)
         errors = check_loras_exist(model_type, loras_selected, True, send_cmd, gen=gen)

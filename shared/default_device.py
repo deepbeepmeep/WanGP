@@ -15,10 +15,20 @@ def _arg_name_to_option(arg_name: str) -> str:
 
 
 def _cuda_visible_device(device: str) -> str:
-    device = str(device or "").strip().lower()
-    if device.startswith("cuda:"):
-        device = device.split(":", 1)[1]
-    return device if device.isdigit() else ""
+    """A CUDA_VISIBLE_DEVICES value from --gpu: "1", "cuda:1", or a list such as "0,1" / "cuda:0,cuda:1"."""
+    text = str(device or "").strip().lower().replace(" ", "")
+    if not text:
+        return ""
+    indices = []
+    for part in text.split(","):
+        if not part:
+            continue
+        if part.startswith("cuda:"):
+            part = part.split(":", 1)[1]
+        if not part.isdigit():
+            return ""
+        indices.append(part)
+    return ",".join(indices)
 
 
 def _rewrite_arg_value(argv: MutableSequence[str], option: str, value: str) -> None:
@@ -49,5 +59,7 @@ def set_default_cuda_device_from_arg(arg_name: str, default_device: str = "cuda:
     if not visible_device:
         return False
     os.environ["CUDA_VISIBLE_DEVICES"] = visible_device
+    if "," in visible_device:  # several cards selected by --gpu: split the Wan transformers over them
+        os.environ["WANGP_MULTI_GPU"] = "1"
     _rewrite_arg_value(argv, option, default_device)
     return True
