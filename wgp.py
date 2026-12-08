@@ -4585,7 +4585,7 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
     base_model_type = get_base_model_type(model_type)
     model_def = get_model_def(model_type)
     handler_module = getattr(model_types_handlers.get(base_model_type), "__module__", "")
-    multi_gpu_handler = handler_module.endswith("wan_handler") or handler_module.endswith("kandinsky6_handler")
+    multi_gpu_handler = any(handler_module.endswith(name) for name in ("wan_handler", "kandinsky6_handler", "ltxv_handler", "ltx2_handler"))
     multi_gpu_model = multi_gpu.enabled() and multi_gpu_handler
     requested_transformer_qtype = transformer_qtype
     if multi_gpu_model and args.save_quantized:
@@ -4598,7 +4598,8 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
             model_def.update(current_config)
     if multi_gpu_model and transformer_qtype not in ("", None):
         # checkpoints whose modules run outside MMGP keep their quantization; other formats need its placement hooks, so they fall back
-        quantized_formats = ("quanto", "int8_convrot") if handler_module.endswith("kandinsky6_handler") else ("quanto",)
+        int8_convrot_supported = any(handler_module.endswith(name) for name in ("kandinsky6_handler", "ltxv_handler", "ltx2_handler"))
+        quantized_formats = ("quanto", "int8_convrot") if int8_convrot_supported else ("quanto",)
         candidates = [get_model_filename(model_type=model_type, quantization=transformer_qtype, dtype_policy=transformer_dtype_policy, model_def=model_def)]
         if "URLs2" in model_def:
             candidates.append(get_model_filename(model_type=model_type, quantization=transformer_qtype, dtype_policy=transformer_dtype_policy, submodel_no=2, model_def=model_def))
@@ -4738,8 +4739,8 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
             kwargs["coTenantsMap"]["tiny_vae"] = "*"
         distributed_multi_gpu = False
         if multi_gpu_model:
-            if kwargs.get("loras"):
-                _load_models_info("[MultiGPU] This model declares LoRAs: using a single GPU.")
+            if any(str(name).startswith("transformer") for name in (kwargs.get("loras") or [])):
+                _load_models_info("[MultiGPU] This model declares LoRAs on the transformer: using a single GPU.")
             else:
                 transformer_keys = [key for key in ("transformer", "transformer2") if pipe.get(key) is not None]
                 if transformer_keys and all(multi_gpu.supports(pipe[key]) for key in transformer_keys):
@@ -8153,7 +8154,8 @@ def generate_media(
         trans_lora, trans2_lora = trans, trans2
 
     if len(loras_selected) > 0 and getattr(wan_model, "multi_gpu_devices", None):
-        raise gr.Error("LoRAs are not supported while the transformer is split over several GPUs: disable Multi-GPU (--no-multi-gpu or --gpu <one device>) or remove the selected LoRAs.")
+        names = ", ".join(os.path.basename(str(lora)) for lora in loras_selected[:3])
+        raise gr.Error(f"Multi-GPU cannot apply LoRAs ({names}). For LTX-2 use a distilled checkpoint or settings without system LoRAs (the default dev settings add a distilled LoRA); otherwise disable Multi-GPU (--no-multi-gpu or --gpu <one device>).")
     if len(loras_selected) > 0:
         loras_selected = update_loras_url_cache(lora_dir, loras_selected)
         errors = check_loras_exist(model_type, loras_selected, True, send_cmd, gen=gen)

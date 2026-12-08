@@ -8,7 +8,8 @@ the hidden state crosses the bus only where a range ends. Everything beside the 
 embeddings, time/text embeddings, output layers, VAE, text encoder) stays on the first GPU. The
 text encoder and the VAE keep being managed by MMGP on that first GPU. Wan uses its ``blocks``;
 Kandinsky 6 uses its fused video/audio ``visual_transformer_blocks`` (whose two hidden states, video
-and audio, both cross the boundary).
+and audio, both cross the boundary); LTX Video/LTX-2 use ``transformer_blocks`` (LTX-2 wraps it in an
+X0Model and passes frozen TransformerArgs dataclasses whose video/audio x fields are the hidden states).
 
 This mode trades MMGP's memory profiles, LoRAs, CUDA graphs and torch.compile for a model spread
 over the VRAM of several cards: the split transformer is unpinned, and optimum-quanto INT8/FP8
@@ -22,6 +23,7 @@ VRAM, after giving the first card the parameters outside the blocks.
 from __future__ import annotations
 
 import contextvars
+import dataclasses
 import functools
 import os
 
@@ -32,7 +34,7 @@ _cache_var: contextvars.ContextVar = contextvars.ContextVar("wgp_multi_gpu_cache
 _TRUE = ("1", "true", "yes", "on", "auto")
 # the main decoder block list of each supported architecture, and how many leading positional arguments of its blocks are hidden states
 # (new at every block, never cached): Wan 2.1/2.2 has x; Kandinsky 6 has the video and audio latents
-_BLOCK_SPECS = {"blocks": 1, "visual_transformer_blocks": 2}
+_BLOCK_SPECS = {"blocks": 1, "visual_transformer_blocks": 2, "transformer_blocks": 1}
 
 _enabled = False
 _devices: list[torch.device] = []
@@ -62,7 +64,7 @@ def configure(enabled=None):
         _enabled = False
         return _devices
     _devices = [torch.device("cuda", index) for index in range(count)]
-    print(f"[MultiGPU] {count} GPUs visible (" + ", ".join(str(device) for device in _devices) + "): supported transformers (Wan 2.1/2.2, Kandinsky 6) will be split over them.")
+    print(f"[MultiGPU] {count} GPUs visible (" + ", ".join(str(device) for device in _devices) + "): supported transformers (Wan 2.1/2.2, Kandinsky 6, LTX-2) will be split over them.")
     return list(_devices)
 
 
@@ -83,14 +85,20 @@ def _has_quantized_weights(model) -> bool:
 
 
 def _main_blocks(model):
-    """The largest supported block list of the model: (total bytes, attribute name, blocks, leading hidden-state arguments)."""
+    """The largest supported block list of the model: (total bytes, attribute name, blocks, leading hidden-state arguments, host module).
+    LTX-2 wraps its LTXModel in an X0Model: the blocks belong to ``velocity_model``, the module whose forward runs them."""
+    hosts = [model]
+    velocity_model = getattr(model, "velocity_model", None)
+    if isinstance(velocity_model, torch.nn.Module) and velocity_model is not model:
+        hosts.append(velocity_model)
     candidates = []
-    for name, leading_states in _BLOCK_SPECS.items():
-        blocks = getattr(model, name, None)
-        if isinstance(blocks, torch.nn.ModuleList) and len(blocks) > 0 and all(isinstance(block, torch.nn.Module) for block in blocks):
-            candidates.append((sum(_parameter_bytes(block) for block in blocks), name, blocks, leading_states))
+    for host in hosts:
+        for name, leading_states in _BLOCK_SPECS.items():
+            blocks = getattr(host, name, None)
+            if isinstance(blocks, torch.nn.ModuleList) and len(blocks) > 0 and all(isinstance(block, torch.nn.Module) for block in blocks):
+                candidates.append((sum(_parameter_bytes(block) for block in blocks), name, blocks, leading_states, host))
     if not candidates:
-        return 0, None, None, 0
+        return 0, None, None, 0, model
     return max(candidates, key=lambda candidate: candidate[0])
 
 
@@ -98,7 +106,7 @@ def supports(model) -> bool:
     """Whether this model has a main decoder block list this mode can split (Wan's ``blocks`` or Kandinsky 6's
     ``visual_transformer_blocks``). Quantized checkpoints are supported: their modules run without MMGP's hooks, and the blocks are still
     moved whole from one GPU to another."""
-    _total, _name, blocks, _leading = _main_blocks(model)
+    _total, _name, blocks, _leading, _host = _main_blocks(model)
     if blocks is None:
         return False
     first = next(model.parameters(), None)
@@ -225,6 +233,16 @@ def _move_tree(value, device, cache=True):
     if kind is dict:
         moved = {key: _move_tree(item, device, cache) for key, item in value.items()}
         return value if all(moved[key] is value[key] for key in value) else moved
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        # LTX-2 passes frozen dataclasses (TransformerArgs, RopeCache...) between blocks. Their x field is the hidden state (new at every
+        # block); the other fields are shared by the blocks of a GPU and stay in the cache.
+        changes = {}
+        for field in dataclasses.fields(value):
+            old = getattr(value, field.name)
+            new = _move_tree(old, device, cache=False if field.name == "x" else cache)
+            if new is not old:
+                changes[field.name] = new
+        return dataclasses.replace(value, **changes) if changes else value
     return value
 
 
@@ -297,7 +315,7 @@ def distribute(model, device_list=None) -> bool:
     devices = list(device_list or _devices)
     if len(devices) < 2:
         return False
-    _total, block_name, block_list, leading_states = _main_blocks(model)
+    _total, block_name, block_list, leading_states, host = _main_blocks(model)
     blocks = list(block_list)
     block_bytes = [_parameter_bytes(block) for block in blocks]
     if not any(block_bytes):
@@ -305,11 +323,11 @@ def distribute(model, device_list=None) -> bool:
     base_device = devices[0]
     base_bytes = sum(
         bytes_count
-        for name, child in model.named_children() if name != block_name
+        for name, child in host.named_children() if name != block_name
         for bytes_count in [_parameter_bytes(child)]
     )
-    base_bytes += sum(_tensor_bytes(parameter) for parameter in model._parameters.values() if parameter is not None)
-    base_bytes += sum(_tensor_bytes(buffer) for buffer in model._buffers.values() if buffer is not None)
+    base_bytes += sum(_tensor_bytes(parameter) for parameter in host._parameters.values() if parameter is not None)
+    base_bytes += sum(_tensor_bytes(buffer) for buffer in host._buffers.values() if buffer is not None)
 
     capacities = []
     for device in devices:
@@ -321,8 +339,8 @@ def distribute(model, device_list=None) -> bool:
     if not assignment:
         return False
 
-    _install_root(model)
-    _move_outside_blocks(model, base_device, block_name)
+    _install_root(host)
+    _move_outside_blocks(host, base_device, block_name)
     for index, (block, device_index) in enumerate(zip(blocks, assignment)):
         device = devices[device_index]
         if any(parameter.device != device for parameter in block.parameters()):
@@ -332,6 +350,7 @@ def distribute(model, device_list=None) -> bool:
         _install_pipeline(block, device, next_device, leading_states)
 
     model._wgp_multi_gpu = True
+    host._wgp_multi_gpu = True
     model._wgp_multi_gpu_devices = tuple(str(device) for device in devices)
     counts = [assignment.count(index) for index in range(len(devices))]
     print(f"[MultiGPU] {block_name} split over " + ", ".join(f"{device}: {count} blocks" for device, count in zip(devices, counts) if count))

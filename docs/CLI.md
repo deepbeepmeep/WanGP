@@ -195,11 +195,11 @@ Each materialized session keeps its canonical decoder context in `context.json` 
 --save-quantized              # Save an INT8 Quanto checkpoint during model loading
 --convrot                     # With --save-quantized, save INT8 ConvRot instead of Quanto INT8
 --gpu DEVICE                  # Run on specific GPU device (e.g., "cuda:1"), or on several GPUs for a split supported transformer (e.g., "0,1")
---multi-gpu                   # Split a supported transformer (Wan 2.1/2.2, Kandinsky 6) over every visible CUDA GPU
+--multi-gpu                   # Split a supported transformer (Wan 2.1/2.2, Kandinsky 6, LTX-2) over every visible CUDA GPU
 --no-multi-gpu                # Keep a single GPU even when several are visible
 ```
 
-### Multi-GPU (Wan 2.1 / 2.2, Kandinsky 6)
+### Multi-GPU (Wan 2.1 / 2.2, Kandinsky 6, LTX-2)
 WanGP can split a supported transformer over several CUDA cards with pipeline parallelism:
 
 ```bash
@@ -208,17 +208,18 @@ python wgp.py --multi-gpu          # split over every visible card
 python wgp.py --gpu 0,1 --profile 1
 ```
 
-The blocks of the transformer are assigned to contiguous ranges, in proportion to each card's VRAM; the hidden state crosses to the next card only where a range ends. For Wan that is `blocks` (one hidden state); for Kandinsky 6 it is `visual_transformer_blocks` (the video and audio latents). Everything outside the blocks (patch embeddings, time/text embeddings, output layers) stays on the first card, and the text encoder and VAE stay managed by MMGP on that card.
+The blocks of the transformer are assigned to contiguous ranges, in proportion to each card's VRAM; the hidden state crosses to the next card only where a range ends. For Wan that is `blocks` (one hidden state); for Kandinsky 6 it is `visual_transformer_blocks` (the video and audio latents); for LTX Video/LTX-2 it is `transformer_blocks` (LTX-2 wraps it in an X0Model and passes `TransformerArgs` dataclasses whose video and audio `x` fields cross the boundary). Everything outside the blocks (patch embeddings, time/text embeddings, output layers) stays on the first card, and the text encoder and VAE stay managed by MMGP on that card.
 
 Limitations of this mode:
-- The transformer can use its BF16/FP16 checkpoint or a prequantized checkpoint whose modules run outside MMGP: **optimum-quanto INT8/FP8** for Wan and **optimum-quanto / INT8 ConvRot** for Kandinsky 6. Other quantized formats (NVFP4, GGUF, Nunchaku) and on-the-fly auto-quantization are not used by the split transformer: it falls back to BF16/FP16. CUDA graphs / `--compile` are disabled.
+- The transformer can use its BF16/FP16 checkpoint or a prequantized checkpoint whose modules run outside MMGP: **optimum-quanto INT8/FP8** for Wan and **optimum-quanto / INT8 ConvRot** for Kandinsky 6 and LTX-2. Other quantized formats (NVFP4, GGUF, Nunchaku) and on-the-fly auto-quantization are not used by the split transformer: it falls back to BF16/FP16. CUDA graphs / `--compile` are disabled.
 - MMGP's virtual-memory VRAM allocator cannot copy tensors between cards, so multi-GPU forces PyTorch's allocator (`--vram-allocator default`) and says so at startup.
-- LoRA adapters are not available for the split transformer.
+- LoRA adapters are not available for the split transformer, including the system LoRAs some LTX-2 dev settings add (e.g. the distilled LoRA). Use a distilled checkpoint or settings without system LoRAs (plain generation, `guidance_phases: 1`) for LTX-2 multi-GPU, or disable Multi-GPU to use those LoRAs.
+- `ltxv_handler` (LTX Video 13B) uses the same `transformer_blocks` path and is enabled experimentally; only LTX-2 has been validated on the rig so far.
 - MMGP's memory profiles apply to the text encoder and VAE only; the split transformer is kept whole on the cards.
 - Heterogeneous cards are supported (blocks are shared by VRAM size), and every card needs to hold its range plus the generation's activations.
 - Wan 2.2 A14B keeps both its high-noise and low-noise transformers: their combined weights must fit in the GPUs' total VRAM — about 56 GB in 16 bits, or about 28 GB with the INT8 quanto checkpoints. On 2×24 GB select the INT8 transformer quantization (the default) instead of 16-bit.
 - Kandinsky 6 Pro is a 30B transformer whose INT8 ConvRot checkpoint is about 31 GB; it was tested split over 2×32 GB V100s. On 2×24 GB the transformer weights fit, but the Qwen text encoder, the VAEs and the activations leave little headroom.
-- The mode is opt-in per launch; this version targets the Wan 2.1/2.2 and Kandinsky 6 families and leaves other model families on a single GPU.
+- The mode is opt-in per launch; this version targets the Wan 2.1/2.2, Kandinsky 6 and LTX-2 families and leaves other model families on a single GPU.
 
 ### Performance Profiles
 - **Profile 0**: like Profile 4, models are sent to the GPU part by part, but no model keeps Reserved RAM for good: the parts of the model running are kept in Reserved RAM while it runs, then the RAM goes to the next model. Close to the speed of the profiles that keep models in Reserved RAM, with much less RAM. By default it also keeps in VRAM as much of each model as the generation leaves free, like Profile 3 (*VRAM Preload* below; choose *Manual* to set a fixed amount instead). The language models of Deepy and the prompt enhancer always run this way, with *Dynamic* preload, whatever the memory profile of your model, and get the CPU's help when they write (see *Language Models CPU Compute*)
