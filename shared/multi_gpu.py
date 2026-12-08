@@ -11,11 +11,13 @@ Kandinsky 6 uses its fused video/audio ``visual_transformer_blocks`` (whose two 
 and audio, both cross the boundary); LTX Video/LTX-2 use ``transformer_blocks`` (LTX-2 wraps it in an
 X0Model and passes frozen TransformerArgs dataclasses whose video/audio x fields are the hidden states).
 
-This mode trades MMGP's memory profiles, LoRAs, CUDA graphs and torch.compile for a model spread
-over the VRAM of several cards: the split transformer is unpinned, and optimum-quanto INT8/FP8
-checkpoints keep their quantization (other formats and on-the-fly quantization fall back to 16
-bits). MMGP's VMM VRAM allocator cannot copy tensors between devices, so this mode uses PyTorch's
-allocator (the startup settings detect the multi-GPU request and switch to it).
+This mode trades MMGP's memory profiles, CUDA graphs and torch.compile for a model spread over the
+VRAM of several cards: the split transformer is unpinned, and optimum-quanto INT8/FP8 checkpoints
+keep their quantization (other formats and on-the-fly quantization fall back to 16 bits). LoRAs keep
+working: MMGP's loader still parses them, and this module copies the adapters to their modules' GPUs
+and wraps the forwards with MMGP's adapter math (no placement hooks). MMGP's VMM VRAM allocator
+cannot copy tensors between devices, so this mode uses PyTorch's allocator (the startup settings
+detect the multi-GPU request and switch to it).
 
 The split is memory-based: the blocks are assigned by weight bytes, in proportion to each card's
 VRAM, after giving the first card the parameters outside the blocks.
@@ -124,6 +126,111 @@ def quantized_checkpoint_supported(filename, formats=("quanto",)) -> bool:
 
 def is_distributed(model) -> bool:
     return bool(getattr(model, "_wgp_multi_gpu", False))
+
+
+_lora_applier = None
+
+
+def _get_lora_applier():
+    """A manager shim with MMGP's LoRA math, without its placement bookkeeping: the distributed transformer's modules are already on their
+    GPUs, so only the adapter forward and its scaling are needed."""
+    global _lora_applier
+    if _lora_applier is None:
+        from mmgp import offload as mmgp_offload
+
+        class _LoraApplier:
+            _get_lora_scaling = mmgp_offload.offload._get_lora_scaling
+            _lora_linear_forward = mmgp_offload.offload._lora_linear_forward
+            _lora_generic_forward = mmgp_offload.offload._lora_generic_forward
+            _dora_linear_forward = mmgp_offload.offload._dora_linear_forward
+            _lokr_chunk_forward = mmgp_offload.offload._lokr_chunk_forward
+
+        _lora_applier = _LoraApplier()
+    return _lora_applier
+
+
+def _module_device(module):
+    for parameter in module.parameters(recurse=False):
+        return parameter.device
+    for buffer in module.buffers(recurse=False):
+        return buffer.device
+    return torch.device("cpu")
+
+
+def prepare_loras(model) -> bool:
+    """Give a distributed transformer the LoRA slots MMGP's loader expects, without wrapping any forward yet: the wrappers are installed
+    by refresh_loras() only when an adapter is actually loaded."""
+    if getattr(model, "_wgp_lora_prepared", False):
+        return False
+    data_map, shortcuts = {}, {}
+    for name, submodule in model.named_modules():
+        if submodule is model or not hasattr(submodule, "weight"):
+            continue
+        data = {}
+        submodule._mm_lora_data = data
+        data_map[submodule] = data
+        shortcuts[name] = data
+    model._loras_model_data = data_map
+    model._loras_model_shortcuts = shortcuts
+    model._loras_adapters = {}
+    model._loras_active_adapters = []
+    model._loras_scaling = {}
+    model._loras_errors = []
+    model._subloras = {}
+    model._wgp_lora_prepared = True
+    return True
+
+
+def _attach_lora_wrapper(submodule, model):
+    if getattr(submodule, "_mm_lora_attached", False):
+        return
+    from mmgp import offload as mmgp_offload
+    old_forward = submodule.forward
+    submodule._mm_lora_model = model
+    submodule._mm_manager = _get_lora_applier()
+    submodule._mm_lora_old_forward = old_forward
+    if isinstance(submodule, torch.nn.Linear) or getattr(submodule, "is_nvfp4", False):
+        target = mmgp_offload._mm_lora_linear_forward
+    else:
+        target = mmgp_offload._mm_lora_generic_forward
+    submodule.forward = functools.update_wrapper(functools.partial(target, submodule), old_forward)
+    submodule._mm_lora_attached = True
+
+
+def refresh_loras(model):
+    """Copy the loaded adapters to each module's GPU and install the adapter forward. MMGP's loader keeps the adapters in CPU tensors;
+    normally its block transfers make these GPU copies, but a distributed transformer has no MMGP block load."""
+    data_map = getattr(model, "_loras_model_data", None)
+    adapters = list((getattr(model, "_loras_adapters", None) or {}).keys())
+    if not data_map or not adapters:
+        return
+    shortcuts = getattr(model, "_loras_model_shortcuts", None) or {}
+
+    def resolve(adapter, value):
+        for _ in range(32):
+            if not isinstance(value, str):
+                return value
+            target, slot = value.rsplit("#", 1)
+            value = shortcuts[target][adapter][int(slot)]
+        return value
+
+    for submodule, data in data_map.items():
+        device = _module_device(submodule)
+        attached = False
+        for adapter in adapters:
+            entry = data.get(adapter, None)
+            if entry is None:
+                continue
+            moved = list(entry)
+            for index in range(min(4, len(moved))):
+                value = resolve(adapter, moved[index])
+                if isinstance(value, torch.Tensor) and value.device != device:
+                    value = value.to(device)
+                moved[index] = value
+            data[adapter + "_GPU"] = moved
+            attached = True
+        if attached:
+            _attach_lora_wrapper(submodule, model)
 
 
 def _tensor_bytes(tensor) -> int:

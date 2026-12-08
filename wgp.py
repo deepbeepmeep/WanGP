@@ -4302,9 +4302,6 @@ def setup_loras(model_type, transformer,  lora_dir, lora_preselected_preset, spl
         # loras_presets = [ Path(Path(file_path).parts[-1]).stem for file_path in dir_presets_settings + dir_presets]
         loras_presets = [ Path(file_path).parts[-1] for file_path in dir_presets_settings + dir_presets]
 
-    if transformer !=None and getattr(transformer, "_wgp_multi_gpu", False):
-        print("[MultiGPU] LoRAs are not available while the transformer is split over several GPUs.")
-        transformer = None
     if transformer !=None:
         loras = offload.load_loras_into_model(transformer, loras,  activate_all_loras=False, check_only= True, preprocess_sd=get_loras_preprocessor(transformer, base_model_type), split_linear_modules_map = split_linear_modules_map) #lora_multiplier,
 
@@ -4750,6 +4747,7 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
                         print(f"[MultiGPU] Warning: the transformers need {expected / 2**30:.0f} GB of weights but only {available / 2**30:.0f} GB of the GPUs are planned for weights and activations. Use smaller/quantized checkpoints or a single GPU if the load runs out of VRAM.")
                     if all(multi_gpu.distribute(pipe[key]) for key in transformer_keys):
                         for key in transformer_keys:
+                            multi_gpu.prepare_loras(pipe[key])
                             pipe.pop(key, None)
                         distributed_multi_gpu = True
                         wan_model.multi_gpu_devices = multi_gpu.devices()
@@ -8153,9 +8151,6 @@ def generate_media(
     else:
         trans_lora, trans2_lora = trans, trans2
 
-    if len(loras_selected) > 0 and getattr(wan_model, "multi_gpu_devices", None):
-        names = ", ".join(os.path.basename(str(lora)) for lora in loras_selected[:3])
-        raise gr.Error(f"Multi-GPU cannot apply LoRAs ({names}). For LTX-2 use a distilled checkpoint or settings without system LoRAs (the default dev settings add a distilled LoRA); otherwise disable Multi-GPU (--no-multi-gpu or --gpu <one device>).")
     if len(loras_selected) > 0:
         loras_selected = update_loras_url_cache(lora_dir, loras_selected)
         errors = check_loras_exist(model_type, loras_selected, True, send_cmd, gen=gen)
@@ -8175,13 +8170,18 @@ def generate_media(
         unload_task_loras((trans_lora, trans2_lora))
     elif not reuse_loras and trans2_lora is not None:  # the second transformer holds the adapters of the first (sync_models_loras)
         offload.unload_loras_from_model(trans2_lora, keep=set(list(trans_lora._loras_adapters)[:keep_loras]))
+    multi_gpu_loaded = bool(getattr(wan_model, "multi_gpu_devices", None))
     if reuse_loras:
         offload.activate_loras(trans_lora, list(trans_lora._loras_adapters), loras_list_mult_choices_nums)
         if trans2_lora is not None:
             offload.sync_models_loras(trans_lora, trans2_lora)
+        if multi_gpu_loaded:
+            for lora_model in (trans_lora, trans2_lora):
+                if lora_model is not None:
+                    multi_gpu.refresh_loras(lora_model)
     elif len(loras_selected) > 0:
         kept_loras = None  # recorded again once the load completes: a load interrupted by an abort leaves partial adapters, unloaded at the end of the task
-        pinnedLora = not is_mps and loaded_profile !=5  # and transformer_loras_filenames == None False # # #
+        pinnedLora = not is_mps and loaded_profile !=5 and not multi_gpu_loaded  # and transformer_loras_filenames == None False # # #
         preprocess_target = trans_lora if trans_lora is not None else trans
         split_linear_modules_map = getattr(preprocess_target, "split_linear_modules_map", None)
         offload.load_loras_into_model(
@@ -8199,8 +8199,28 @@ def generate_media(
         if len(errors) > 0:
             error_files = [msg for _ ,  msg  in errors]
             raise gr.Error("Error while loading Loras: " + ", ".join(error_files))
-        if trans2_lora is not None: 
+        if trans2_lora is not None:
+            if multi_gpu_loaded and trans2_lora is not trans_lora:
+                # MMGP normally syncs the second transformer's adapters; the distributed copies have separate slot maps, so load them too
+                offload.load_loras_into_model(
+                    trans2_lora,
+                    loras_selected,
+                    loras_list_mult_choices_nums,
+                    activate_all_loras=True,
+                    preprocess_sd=get_loras_preprocessor(trans2_lora, base_model_type),
+                    pinnedLora=False,
+                    maxReservedLoras=server_config.get("max_reserved_loras", -1),
+                    split_linear_modules_map=getattr(trans2_lora, "split_linear_modules_map", None),
+                    keep_loras=keep_loras,
+                )
+                errors = trans2_lora._loras_errors or []
+                if len(errors) > 0:
+                    raise gr.Error("Error while loading Loras on the second transformer: " + ", ".join(msg for _, msg in errors))
             offload.sync_models_loras(trans_lora, trans2_lora)
+        if multi_gpu_loaded:
+            for lora_model in (trans_lora, trans2_lora):
+                if lora_model is not None:
+                    multi_gpu.refresh_loras(lora_model)
         if keeps_models_loaded(model_def):  # blocks kept in VRAM by the previous task: the GPU copies of the Loras loaded since
             for lora_model in (trans_lora, trans2_lora):
                 if lora_model is not None:

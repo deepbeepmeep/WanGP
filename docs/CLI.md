@@ -213,7 +213,7 @@ The blocks of the transformer are assigned to contiguous ranges, in proportion t
 Limitations of this mode:
 - The transformer can use its BF16/FP16 checkpoint or a prequantized checkpoint whose modules run outside MMGP: **optimum-quanto INT8/FP8** for Wan and **optimum-quanto / INT8 ConvRot** for Kandinsky 6 and LTX-2. Other quantized formats (NVFP4, GGUF, Nunchaku) and on-the-fly auto-quantization are not used by the split transformer: it falls back to BF16/FP16. CUDA graphs / `--compile` are disabled.
 - MMGP's virtual-memory VRAM allocator cannot copy tensors between cards, so multi-GPU forces PyTorch's allocator (`--vram-allocator default`) and says so at startup.
-- LoRA adapters are not available for the split transformer, including the system LoRAs some LTX-2 dev settings add (e.g. the distilled LoRA). Use a distilled checkpoint or settings without system LoRAs (plain generation, `guidance_phases: 1`) for LTX-2 multi-GPU, or disable Multi-GPU to use those LoRAs.
+- LoRA adapters keep working: MMGP parses them and the multi-GPU path copies each adapter to its module's GPU and applies it with MMGP's adapter math, including the per-phase multipliers and the system LoRAs that some LTX-2 dev settings add. The GPU copies stay loaded with the model; a very large set of LoRAs therefore uses VRAM on every card.
 - `ltxv_handler` (LTX Video 13B) uses the same `transformer_blocks` path and is enabled experimentally; only LTX-2 has been validated on the rig so far.
 - MMGP's memory profiles apply to the text encoder and VAE only; the split transformer is kept whole on the cards.
 - Heterogeneous cards are supported (blocks are shared by VRAM size), and every card needs to hold its range plus the generation's activations.
