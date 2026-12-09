@@ -53,6 +53,9 @@ deepy_sessions/
 /specs/
 /tests/
 
+# macOS AppleDouble metadata (created when copying files from a Mac)
+._*
+
 wgp_config.json
 plugins_local.json
 /plugins/wan2gp-*/

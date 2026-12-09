@@ -153,6 +153,8 @@ def _register_documentation_resources(mcp, file_access_policy=None, long_text_ac
         return read_document
 
     for path in sorted(_DOCS_DIR.glob("*.md")):
+        if path.name.startswith("._"):  # macOS AppleDouble metadata: not a document, and not UTF-8
+            continue
         resource_uri = f"wangp://docs/{path.stem.casefold()}"
         read_document = document_reader(path)
         read_document.__name__ = f"read_{path.stem.casefold()}_documentation"
