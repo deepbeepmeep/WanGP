@@ -51,6 +51,11 @@ def index() -> int | None:
     return _index
 
 
+def cuda_index(default: int | None = None) -> int | None:
+    """The selected Deepy card, or ``default`` when Deepy uses the process' current device."""
+    return default if _index is None else _index
+
+
 def set_current() -> None:
     """Make the selected device current for this thread (and its future work), e.g. the dedicated Deepy worker thread."""
     if _index is not None and torch.cuda.is_available():

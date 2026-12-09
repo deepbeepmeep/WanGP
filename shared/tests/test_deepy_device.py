@@ -83,6 +83,14 @@ class DeepyDeviceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 deepy_device.configure("2")
 
+    def test_cuda_index_falls_back_to_the_default_when_no_card_is_selected(self):
+        deepy_device.configure("")
+        self.assertEqual(deepy_device.cuda_index(0), 0)
+        with mock.patch.object(deepy_device.torch.cuda, "is_available", return_value=True), \
+             mock.patch.object(deepy_device.torch.cuda, "device_count", return_value=4):
+            deepy_device.configure("3")
+        self.assertEqual(deepy_device.cuda_index(0), 3)
+
     def test_context_sets_the_deepy_device_then_restores_the_caller_device(self):
         calls = []
         with mock.patch.object(deepy_device.torch.cuda, "is_available", return_value=True), \

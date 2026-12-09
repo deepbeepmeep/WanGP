@@ -471,6 +471,7 @@ class DeepyController:
             session.control_queue = None
             session.worker_idle_event.set()
 
+    @deepy_device.on_device
     def preload_cli_runtime(self, state, override_profile=-1) -> dict[str, Any]:
         self._sync_debug_enabled()
         self._deps.clear_gpu_resident(state)
@@ -852,6 +853,7 @@ class DeepyController:
             custom_system_prompt_key=custom_system_prompt_key,
         )
 
+    @deepy_device.on_device
     def run_assistant_prompt_turn(self, state, model_def, prompt_enhancer_modes, original_prompts, seed, override_profile=-1, send_cmd=None, tools=None, replay_action: dict[str, Any] | None = None) -> None:
         debug_enabled = self._sync_debug_enabled()
         server_config = self._server_config()
