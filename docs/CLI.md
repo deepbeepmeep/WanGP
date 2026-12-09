@@ -195,17 +195,17 @@ Each materialized session keeps its canonical decoder context in `context.json` 
 --save-quantized              # Save an INT8 Quanto checkpoint during model loading
 --convrot                     # With --save-quantized, save INT8 ConvRot instead of Quanto INT8
 --gpu DEVICE                  # Run on specific GPU device (e.g., "cuda:1"), or on several GPUs for a split supported transformer (e.g., "0,1")
---deepy-gpu DEVICE            # Run the local Deepy / Prompt Enhancer model on this visible CUDA device (e.g., "2"); it is left out of multi-GPU media work when another device remains
+--deepy-gpu DEVICE            # Run the local Deepy / Prompt Enhancer model on this global CUDA device (e.g., "0"); it is added to the visible devices when needed and left out of multi-GPU media work when another device remains
 --multi-gpu                   # Split a supported transformer (Wan 2.1/2.2, Kandinsky 6, LTX-2) over every visible CUDA GPU
 --no-multi-gpu                # Keep a single GPU even when several are visible
 ```
 
 ### Local Deepy on its own GPU
 ```bash
-python wgp.py --gpu 0,1,2 --deepy-gpu 2
+python wgp.py --gpu 4,5 --deepy-gpu 0
 ```
 
-This exposes CUDA devices 0, 1 and 2, splits a supported media transformer over 0 and 1, and runs the local Deepy / Prompt Enhancer model on 2. The index is a **visible CUDA index**, so include that card in the `--gpu` list first. CUDA device 0 stays the media base device (VAE and text encoder); choosing it leaves Deepy sharing that card. A remote Deepy engine (Codex, Claude Code, OpenCode) ignores `--deepy-gpu`.
+Media uses the cards in `--gpu` (4 and 5), while the local Deepy / Prompt Enhancer model runs on CUDA device 0. A Deepy card that `--gpu` does not list is added to the visible devices automatically: the process sees `4,5,0`, media keeps `4,5`, and `0` is left out of multi-GPU media work. Both options use **global CUDA indices** (the order `torch.cuda` uses; `nvidia-smi` may list the cards in another order). CUDA device 0 stays the media base device (VAE and text encoder); choosing it in `--gpu` leaves Deepy sharing that card. A remote Deepy engine (Codex, Claude Code, OpenCode) ignores `--deepy-gpu`.
 
 ### Multi-GPU (Wan 2.1 / 2.2, Kandinsky 6, LTX-2)
 WanGP can split a supported transformer over several CUDA cards with pipeline parallelism:

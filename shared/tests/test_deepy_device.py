@@ -2,8 +2,12 @@
 """Unit tests for --deepy-gpu (shared/deepy/device.py). They run on the CPU with mocked CUDA calls."""
 from __future__ import annotations
 
+import os
+import sys
 import unittest
 from unittest import mock
+
+from shared.default_device import set_default_cuda_device_from_arg
 
 try:
     import torch
@@ -13,6 +17,47 @@ except ImportError:  # a checkout used without the application's environment
     deepy_device = None
 
 requires_torch = unittest.skipUnless(torch is not None, "PyTorch is required")
+
+
+class VisibleDeviceTests(unittest.TestCase):
+    def _run(self, argv):
+        argv = list(argv)
+        with mock.patch.object(sys, "argv", argv), \
+             mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "", "WANGP_MULTI_GPU": ""}):
+            changed = set_default_cuda_device_from_arg("gpu")
+            return changed, argv, dict(os.environ)
+
+    def test_deepy_gpu_outside_gpu_is_added_to_the_visible_devices(self):
+        changed, argv, env = self._run(["wgp.py", "--gpu", "4,5", "--deepy-gpu", "0"])
+        self.assertTrue(changed)
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "4,5,0")
+        self.assertEqual(env["WANGP_MULTI_GPU"], "1")
+        self.assertEqual(argv[2], "cuda:0")
+        self.assertEqual(argv[4], "2")  # global 0 is visible index 2
+
+    def test_deepy_gpu_already_in_gpu_keeps_its_position(self):
+        changed, argv, env = self._run(["wgp.py", "--gpu", "4,5", "--deepy-gpu", "4"])
+        self.assertTrue(changed)
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "4,5")
+        self.assertEqual(argv[4], "0")
+
+    def test_cuda_prefixes_are_accepted(self):
+        changed, argv, env = self._run(["wgp.py", "--gpu=cuda:4,cuda:5", "--deepy-gpu=cuda:0"])
+        self.assertTrue(changed)
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "4,5,0")
+        self.assertEqual(argv[1], "--gpu=cuda:0")
+        self.assertEqual(argv[2], "--deepy-gpu=2")
+
+    def test_without_deepy_gpu_only_the_media_devices_are_visible(self):
+        changed, argv, env = self._run(["wgp.py", "--gpu", "4,5"])
+        self.assertTrue(changed)
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "4,5")
+        self.assertEqual(argv[2], "cuda:0")
+
+    def test_without_gpu_the_environment_is_left_alone(self):
+        changed, argv, env = self._run(["wgp.py", "--deepy-gpu", "0"])
+        self.assertFalse(changed)
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "")
 
 
 @requires_torch
