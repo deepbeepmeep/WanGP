@@ -52,6 +52,7 @@ from shared.deepy.config import (
     set_deepy_runtime_config,
 )
 from shared.deepy import PRIME_SYSTEM_PROMPT, ZERO_SYSTEM_PROMPT
+from shared.deepy import device as deepy_device
 from shared.deepy import ui_settings as deepy_ui_settings
 from shared.deepy import media_registry, session_store
 from shared.deepy.debug_bootstrap import deepy_log_scope
@@ -394,6 +395,7 @@ class DeepyController:
         if enhancer_offloadobj is not None:
             enhancer_offloadobj.suspend()  # the VRAM of unload_all(), the CUDA graphs kept for its next load
 
+    @deepy_device.on_device
     def answer_visual_query(self, state, media_record, question: str, frame_no: int | None = None, max_image_edge: int | None = None) -> dict[str, Any]:
         """The prompt enhancer's Qwen VL model answers an external agent's visual question directly from the images, as Deepy's inspection does.
         It borrows the GPU like any WanGP process: a running generation pauses at its next step; Deepy's VRAM mode decides whether the model stays loaded."""
@@ -469,6 +471,7 @@ class DeepyController:
             session.control_queue = None
             session.worker_idle_event.set()
 
+    @deepy_device.on_device
     def preload_cli_runtime(self, state, override_profile=-1) -> dict[str, Any]:
         self._sync_debug_enabled()
         self._deps.clear_gpu_resident(state)
@@ -608,6 +611,7 @@ class DeepyController:
             session_store.schedule_autosave(session)
 
         def queue_worker_func():
+            deepy_device.set_current()  # this dedicated assistant thread keeps the selected Deepy GPU for all its model work
             with deepy_log_scope(start_if_needed=True):
                 started_turn = False
                 active_request = ask_request if replay is None else str(replay["user_text"])
@@ -849,6 +853,7 @@ class DeepyController:
             custom_system_prompt_key=custom_system_prompt_key,
         )
 
+    @deepy_device.on_device
     def run_assistant_prompt_turn(self, state, model_def, prompt_enhancer_modes, original_prompts, seed, override_profile=-1, send_cmd=None, tools=None, replay_action: dict[str, Any] | None = None) -> None:
         debug_enabled = self._sync_debug_enabled()
         server_config = self._server_config()

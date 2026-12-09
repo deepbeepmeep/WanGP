@@ -3,8 +3,6 @@
 """Routed experts of a pass of many tokens (prompt reading) on tensor cores, the weights of the GPU copies staying in their GGUF storage: the (token, slot) pairs routed to an expert form groups, and each block of a weight row is
 an exact small integer in BF16 times its float32 scale, so that the dot product of a block with BF16 activations (exact in BF16) accumulates in float32 and takes its scale once. The output projection reads float32 activations: on FMA units under strict
 precision, as BF16 pairs on tensor cores otherwise. Against float64, on real weights: 1.2e-7 strict (the PyTorch path: 1.5-2.2e-7), 2e-6 otherwise, whatever the expert format. The block layouts are ggml's (MIT License)."""
-import importlib
-import importlib.util
 import os
 from functools import cache
 
@@ -15,7 +13,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from shared.kernels import gguf_rows_triton as gguf_rows, kernel_policy
-from shared.kernels.expert_gguf_triton import _tables as expert_tables, IQ2_S, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_0, prepare
+from shared.kernels.expert_gguf_triton import _tables as expert_tables, IQ2_S, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_0, native_experts_module, prepare
 
 ROW_BYTES = {IQ2_S: 82, IQ3_XXS: 98, IQ3_S: 110, IQ4_XS: 136}  # per 256 columns
 # Launch configurations of the best measured on a 5090, each kernel alone at 8K tokens: rows per program, warps. The gate/up kernel takes about 0.1 us per pair, IQ2_S 0.15 (its dots hold 16 columns), and the down kernel 0.085 on BF16 pairs, 0.16-0.2 on float32.
@@ -301,7 +299,7 @@ def decode_rows(raw, type, rows, columns, dtype):
 @triton.jit
 def _any_unit(row, unit, GRID, VALUES, TYPE: tl.constexpr, ROWS: tl.constexpr, UNIT: tl.constexpr):
     """Unit of UNIT columns of ROWS rows (pointers to their blocks): float32 integer weights [ROWS, UNIT], scale and offset [ROWS] (value = scale * weight - offset)."""
-    if TYPE == 8 or TYPE == 12 or TYPE == 13 or TYPE == 14:
+    if (TYPE == 8 or TYPE == 12) or (TYPE == 13 or TYPE == 14):
         w = gguf_rows.codes(row[:, None], (unit * UNIT + tl.arange(0, UNIT))[None, :], TYPE).to(tl.float32)
         scale, offset = gguf_rows.scales(row, unit * UNIT, TYPE)
     else:
@@ -487,7 +485,7 @@ class GroupedPass:
 @cache
 def _native_experts():
     # the int8 kernels of WGPKernels, when the installed version has them
-    return importlib.import_module("wgpkernels.experts") if importlib.util.find_spec("wgpkernels.experts") else None
+    return native_experts_module()
 
 
 def prompt_pass(x, ids, probabilities, intermediate, types, order=None, zero=False):

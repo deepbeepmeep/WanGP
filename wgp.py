@@ -61,6 +61,7 @@ from shared.utils.download_progress import DownloadCancelled, check_download_can
 from shared.utils.download import DownloadError, generation_downloads
 from shared.utils.media_control import MediaProcessingAborted, controlled_model_loading, media_abort_requested
 from shared.utils.default_device import call_with_default_device
+from shared import multi_gpu
 from shared.gradio import metadata_events
 from shared.utils.config_store import config_lock, read_config, write_config, write_config_deferred, update_config
 import warnings
@@ -133,6 +134,7 @@ from shared.gradio.strip_gallery import StripGallery, STRIP_GALLERY_CLASSES
 from shared.utils.gallery_sources import GALLERY_SOURCES, STRIP_SOURCES, VIDEO, MESH, WORLD, APP, gallery_source, source_index, source_for_path, gallery_state_defaults
 from shared.utils.self_refiner import normalize_self_refiner_plan, ensure_refiner_list, add_refiner_rule, remove_refiner_rule
 from shared.deepy import controller as deepy_controller
+from shared.deepy import device as deepy_device
 from shared.deepy.hybrid import HybridService, SharedState, service_for
 from shared.utils.generation_state import set_generation_state
 from shared.utils.gallery_view import gallery_window, retain_entries
@@ -2899,6 +2901,12 @@ attention_modes_supported = get_supported_attention_modes()
 override_attention_modes_installed = get_override_attention_modes()
 override_attention_modes_supported = get_supported_override_attention_modes()
 args = parse_wgp_args(CONFIG_FILENAME)
+try:
+    deepy_device.configure(getattr(args, "deepy_gpu", ""))
+except ValueError as error:
+    print(f"[Deepy] {error}")
+    sys.exit(2)
+multi_gpu.configure(getattr(args, "multi_gpu", None), exclude=deepy_device.index())
 migrate_loras_layout()
 
 gpu_major, gpu_minor = torch.cuda.get_device_capability(args.gpu if len(args.gpu) > 0 else None)
@@ -4498,6 +4506,7 @@ def setup_prompt_enhancer(pipe, kwargs, gen=None):
         reset_prompt_enhancer()
 
 
+@deepy_device.on_device
 def ensure_prompt_enhancer_loaded(override_profile=-1, progress=None, send_cmd=None, gen=None, name="Prompt Enhancer"):
     global enhancer_offloadobj
 
@@ -4579,11 +4588,31 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
 
     base_model_type = get_base_model_type(model_type)
     model_def = get_model_def(model_type)
+    handler_module = getattr(model_types_handlers.get(base_model_type), "__module__", "")
+    multi_gpu_handler = any(handler_module.endswith(name) for name in ("wan_handler", "kandinsky6_handler", "ltxv_handler", "ltx2_handler"))
+    multi_gpu_model = multi_gpu.enabled() and multi_gpu_handler
+    requested_transformer_qtype = transformer_qtype
+    if multi_gpu_model and args.save_quantized:
+        print("[MultiGPU] Saving a quantized checkpoint is not available with multi-GPU: using a single GPU.")
+        multi_gpu_model = False
     if config_id is not None and len(config_id):
         config_groups = get_model_config_groups(model_type, model_def)
         model_def = model_def.copy()
         for _, _, current_config in model_config_groups.selected_model_configs(config_groups, config_id):
             model_def.update(current_config)
+    if multi_gpu_model and transformer_qtype not in ("", None):
+        # checkpoints whose modules run outside MMGP keep their quantization; other formats need its placement hooks, so they fall back
+        int8_convrot_supported = any(handler_module.endswith(name) for name in ("kandinsky6_handler", "ltxv_handler", "ltx2_handler"))
+        quantized_formats = ("quanto", "int8_convrot") if int8_convrot_supported else ("quanto",)
+        candidates = [get_model_filename(model_type=model_type, quantization=transformer_qtype, dtype_policy=transformer_dtype_policy, model_def=model_def)]
+        if "URLs2" in model_def:
+            candidates.append(get_model_filename(model_type=model_type, quantization=transformer_qtype, dtype_policy=transformer_dtype_policy, submodel_no=2, model_def=model_def))
+        candidates = [name for name in candidates if name]
+        if candidates and all(multi_gpu.quantized_checkpoint_supported(name, formats=quantized_formats) for name in candidates):
+            print(f"[MultiGPU] Using the prequantized {transformer_qtype} transformer checkpoint(s).")
+        else:
+            print(f"[MultiGPU] No supported quantized {transformer_qtype} checkpoint for this model: using the BF16/FP16 checkpoint instead.")
+            transformer_qtype = ""
     resolver = getattr(model_types_handlers[base_model_type], "resolve_runtime_model_def", None)
     if resolver is not None:
         model_def = resolver(model_def, dict(server_config, transformer_quantization=transformer_qtype,
@@ -4712,7 +4741,32 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         if preview_decoder is not None:
             pipe["tiny_vae"] = preview_decoder
             kwargs["coTenantsMap"]["tiny_vae"] = "*"
+        distributed_multi_gpu = False
+        if multi_gpu_model:
+            if any(str(name).startswith("transformer") for name in (kwargs.get("loras") or [])):
+                _load_models_info("[MultiGPU] This model declares LoRAs on the transformer: using a single GPU.")
+            else:
+                transformer_keys = [key for key in ("transformer", "transformer2") if pipe.get(key) is not None]
+                if transformer_keys and all(multi_gpu.supports(pipe[key]) for key in transformer_keys):
+                    expected = sum(multi_gpu.size_bytes(pipe[key]) for key in transformer_keys)
+                    available = int(multi_gpu.vram_bytes() * 0.85)
+                    if expected > available:
+                        print(f"[MultiGPU] Warning: the transformers need {expected / 2**30:.0f} GB of weights but only {available / 2**30:.0f} GB of the GPUs are planned for weights and activations. Use smaller/quantized checkpoints or a single GPU if the load runs out of VRAM.")
+                    if all(multi_gpu.distribute(pipe[key]) for key in transformer_keys):
+                        for key in transformer_keys:
+                            multi_gpu.prepare_loras(pipe[key])
+                            pipe.pop(key, None)
+                        distributed_multi_gpu = True
+                        wan_model.multi_gpu_devices = multi_gpu.devices()
+                        kwargs.pop("cudaGraphs", None)
+                        _load_models_info(f"[MultiGPU] {', '.join(transformer_keys)} split over {len(multi_gpu.devices())} GPUs; the text encoder and the VAE stay on {multi_gpu.devices()[0]}.")
+                    else:
+                        _load_models_info("[MultiGPU] This transformer cannot be split: using a single GPU.")
+                else:
+                    _load_models_info("[MultiGPU] This model has no supported block layout that can be split: using a single GPU.")
         mmgp_profile = init_pipe(pipe, kwargs, profile, output_type, extension=extension)
+        if distributed_multi_gpu:
+            kwargs["minimumBudget"] = 0  # the split transformer already holds its share of the first GPU: no extra VRAM preload there
         if extension is None and (lm_engine_preload or dynamic_preload(mmgp_profile, output_type)):
             kwargs["autoPreload"] = auto_preload_store(model_type)
         loras_transformer = kwargs.pop("loras", [])
@@ -4723,12 +4777,12 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         for name in ("transformer", "transformer2"):
             if pipe.get(name) is not None:
                 kernel_policy.install_first_block_policy(pipe[name])
-        compile_modules = model_def.get("compile", compilation) if compilation == "transformer" else False
-        custom_compile = compilation == "transformer" and hasattr(wan_model, "custom_compile")
+        compile_modules = model_def.get("compile", compilation) if compilation == "transformer" and not distributed_multi_gpu else False
+        custom_compile = compilation == "transformer" and not distributed_multi_gpu and hasattr(wan_model, "custom_compile")
         int8_backend.prepare_compile_cache(compile_modules or custom_compile)
         if custom_compile:
             wan_model.custom_compile(backend= "inductor", mode ="default")
-        if compilation == "cudagraph":
+        if compilation == "cudagraph" and not distributed_multi_gpu:
             model_graphs, handler_graphs = model_def.get("cuda_graphs", False), kwargs.get("cudaGraphs", False)  # the handler's: an LM's decoding steps
             if not model_graphs:
                 _load_models_info("CUDA Graphs are not supported for this Model")
@@ -4743,7 +4797,9 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         if kwargs.get("cudaGraphs"):
             check_cuda_graph_weights(offloadobj, model_def)
     offloadobj.tiny_vae = preview_decoder
-    if len(args.gpu) > 0:
+    if getattr(wan_model, "multi_gpu_devices", None):
+        torch.set_default_device("cuda")  # no index: a tensor made inside a block follows that block's GPU
+    elif len(args.gpu) > 0:
         torch.set_default_device(args.gpu)
     if track_as_main:
         transformer_type = model_type
@@ -4751,7 +4807,7 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         loaded_output_type = output_type
         loaded_config = config_id or ""
         loaded_compile = compilation
-        loaded_quantization = (transformer_qtype, text_encoder_qtype)
+        loaded_quantization = (requested_transformer_qtype, text_encoder_qtype)
     if GC_FREEZE_LOADED_MODELS:
         gc.collect()  # the loading's garbage first, then what stays alive is set aside
         gc.freeze()
@@ -7239,6 +7295,7 @@ class DynamicClass:
         """Alias for assign() - more dict-like"""
         return self.assign(**dict)
 
+@deepy_device.on_device
 def process_prompt_enhancer(model_type, model_def, prompt_enhancer, original_prompts,  image_start, original_image_refs, is_image, audio_only, seed, prompt_enhancer_instructions = None, text_encoder_max_tokens = 512, enhancer_kwargs = None, batch_images = False):
     global enhancer_offloadobj
     prompt_enhancer_mode = str(prompt_enhancer or "")
@@ -8121,13 +8178,18 @@ def generate_media(
         unload_task_loras((trans_lora, trans2_lora))
     elif not reuse_loras and trans2_lora is not None:  # the second transformer holds the adapters of the first (sync_models_loras)
         offload.unload_loras_from_model(trans2_lora, keep=set(list(trans_lora._loras_adapters)[:keep_loras]))
+    multi_gpu_loaded = bool(getattr(wan_model, "multi_gpu_devices", None))
     if reuse_loras:
         offload.activate_loras(trans_lora, list(trans_lora._loras_adapters), loras_list_mult_choices_nums)
         if trans2_lora is not None:
             offload.sync_models_loras(trans_lora, trans2_lora)
+        if multi_gpu_loaded:
+            for lora_model in (trans_lora, trans2_lora):
+                if lora_model is not None:
+                    multi_gpu.refresh_loras(lora_model)
     elif len(loras_selected) > 0:
         kept_loras = None  # recorded again once the load completes: a load interrupted by an abort leaves partial adapters, unloaded at the end of the task
-        pinnedLora = not is_mps and loaded_profile !=5  # and transformer_loras_filenames == None False # # #
+        pinnedLora = not is_mps and loaded_profile !=5 and not multi_gpu_loaded  # and transformer_loras_filenames == None False # # #
         preprocess_target = trans_lora if trans_lora is not None else trans
         split_linear_modules_map = getattr(preprocess_target, "split_linear_modules_map", None)
         offload.load_loras_into_model(
@@ -8145,8 +8207,28 @@ def generate_media(
         if len(errors) > 0:
             error_files = [msg for _ ,  msg  in errors]
             raise gr.Error("Error while loading Loras: " + ", ".join(error_files))
-        if trans2_lora is not None: 
+        if trans2_lora is not None:
+            if multi_gpu_loaded and trans2_lora is not trans_lora:
+                # MMGP normally syncs the second transformer's adapters; the distributed copies have separate slot maps, so load them too
+                offload.load_loras_into_model(
+                    trans2_lora,
+                    loras_selected,
+                    loras_list_mult_choices_nums,
+                    activate_all_loras=True,
+                    preprocess_sd=get_loras_preprocessor(trans2_lora, base_model_type),
+                    pinnedLora=False,
+                    maxReservedLoras=server_config.get("max_reserved_loras", -1),
+                    split_linear_modules_map=getattr(trans2_lora, "split_linear_modules_map", None),
+                    keep_loras=keep_loras,
+                )
+                errors = trans2_lora._loras_errors or []
+                if len(errors) > 0:
+                    raise gr.Error("Error while loading Loras on the second transformer: " + ", ".join(msg for _, msg in errors))
             offload.sync_models_loras(trans_lora, trans2_lora)
+        if multi_gpu_loaded:
+            for lora_model in (trans_lora, trans2_lora):
+                if lora_model is not None:
+                    multi_gpu.refresh_loras(lora_model)
         if keeps_models_loaded(model_def):  # blocks kept in VRAM by the previous task: the GPU copies of the Loras loaded since
             for lora_model in (trans_lora, trans2_lora):
                 if lora_model is not None:

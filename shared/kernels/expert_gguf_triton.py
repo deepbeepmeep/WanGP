@@ -498,7 +498,7 @@ def _down_row_any(Mid, IDs, Probs, PTR, GRID, NIBBLES, Out, H: tl.constexpr, I: 
         if address != 0:
             start = address.to(tl.pointer_type(tl.uint8)) + row * ROW_BYTES
             mid = Mid + pair * I
-            if TYPE == 8 or TYPE == 12 or TYPE == 13 or TYPE == 14:
+            if (TYPE == 8 or TYPE == 12) or (TYPE == 13 or TYPE == 14):
                 value = _row_partial(start, mid, I, TYPE)
             else:
                 value = tl.zeros((32,), tl.float32)
@@ -620,10 +620,20 @@ def gate_up_groups(x, ids, pointers, mid, hidden, intermediate, gate, tables):
     _gate_up_group[(GROUP_STRIDE, intermediate)](x, ids, packed, pointers, tables.get(gate, tables[IQ3_S]), tables["nibbles"], mid, tokens * topk, GROUP_STRIDE, hidden, intermediate, topk, gate, *_STEPS[gate], num_warps=1)
 
 
+def native_experts_module():
+    """wgpkernels.experts when the optional WGPKernels package is installed, else None. find_spec raises ModuleNotFoundError
+    instead of returning None when the parent package itself is missing."""
+    try:
+        available = importlib.util.find_spec("wgpkernels.experts") is not None
+    except ModuleNotFoundError:
+        return None
+    return importlib.import_module("wgpkernels.experts") if available else None
+
+
 @cache
 def _window_kernels(device, gate, down):
     # the decoding kernels of WGPKernels, when the installed version has them for these formats
-    native = importlib.import_module("wgpkernels.experts") if importlib.util.find_spec("wgpkernels.experts") else None
+    native = native_experts_module()
     return native if native is not None and hasattr(native, "window_supported") and native.window_supported(device, gate, down) else None
 
 

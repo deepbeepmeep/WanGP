@@ -211,7 +211,8 @@ class ModelRunner:
         self.enforce_eager = config.enforce_eager
         self.world_size, self.rank = 1, 0  # one process on one GPU
         if torch.cuda.is_available():
-            torch.cuda.set_device(0)
+            from shared.deepy import device as deepy_device
+            torch.cuda.set_device(deepy_device.cuda_index(0))  # --deepy-gpu: the caller may have selected another visible card
         default_dtype = torch.get_default_dtype()
         # Use dtype instead of deprecated torch_dtype
         config_dtype = getattr(hf_config, 'dtype', getattr(hf_config, 'torch_dtype', None))

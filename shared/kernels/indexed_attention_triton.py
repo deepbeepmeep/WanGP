@@ -151,16 +151,16 @@ def append_index(raw, cos, sin, sequence, table, raw_ring, cos_ring, sin_ring, p
 
 
 @triton.jit(do_not_specialize=("STRIDE", "BUDGET"), do_not_specialize_on_alignment=("STRIDE", "BUDGET"))
-def _scores_kernel(Q, POOL, TABLE, SEQUENCE, SCORES, STRIDE, BUDGET, H: tl.constexpr, D: tl.constexpr, PER_PAGE: tl.constexpr, RATIO: tl.constexpr, PRECISION: tl.constexpr, PDL: tl.constexpr = False):
+def _scores_kernel(Q, POOL, TABLE, SEQUENCE, SCORES, STRIDE, BUDGET, H: tl.constexpr, ROWS: tl.constexpr, D: tl.constexpr, PER_PAGE: tl.constexpr, RATIO: tl.constexpr, PRECISION: tl.constexpr, PDL: tl.constexpr = False):
     """The scores of the blocks of a page for a query, written by block: the relus of the head products, summed (the indexer's scale changes no order). Nothing for a query with no more blocks than BUDGET: all are taken, unread."""
     query, index = tl.program_id(0), tl.program_id(1); pdl.start(PDL); pdl.wait(PDL)
     if (index * PER_PAGE < (tl.load(SEQUENCE + query).to(tl.int32) + 1) // RATIO) & ((tl.load(SEQUENCE + query).to(tl.int32) + 1) // RATIO > BUDGET):
         page = tl.load(TABLE + index)
         blocks = tl.arange(0, PER_PAGE)
         if page >= 0:
-            rows = tl.arange(0, H)
+            rows = tl.arange(0, ROWS)  # the tensor-core dot needs 16 rows: the heads beyond H are loaded as zeros
             dims = tl.arange(0, D)
-            q = tl.load(Q + (query * H + rows[:, None]) * D + dims[None, :])
+            q = tl.load(Q + (query * H + rows[:, None]) * D + dims[None, :], mask=rows[:, None] < H, other=0.0)
             keys = tl.load(POOL + (page * PER_PAGE + blocks[None, :]) * D + dims[:, None]).to(tl.float32)
             scores = tl.sum(tl.maximum(tl.dot(q, keys, input_precision=PRECISION), 0.0), 0)
         else:
@@ -272,7 +272,7 @@ def select_blocks(q, pool, table, sequence, budget, ratio, ring_start=None, sink
     device, per_page = q.device, pool.shape[1]
     stride = table.shape[0] * per_page
     scores = torch.empty(queries, stride, dtype=torch.float32, device=device)
-    _scores_kernel[(queries, table.shape[0])](q, pool, table, sequence, scores, stride, budget, heads, dim, per_page, ratio, precision, PDL=pdl.enabled(q.device), num_warps=4, num_stages=1,
+    _scores_kernel[(queries, table.shape[0])](q, pool, table, sequence, scores, stride, budget, heads, max(16, heads), dim, per_page, ratio, precision, PDL=pdl.enabled(q.device), num_warps=4, num_stages=1,
                                                 launch_pdl=pdl.enabled(q.device))
     ids = torch.empty(queries, budget + 1, dtype=torch.int32, device=device)
     counts = torch.empty(queries, 3, dtype=torch.int32, device=device)
@@ -495,7 +495,7 @@ def attend_selected(q, q_full, ids, counts, sequence, table, module, base, ring_
     denominator = torch.empty_like(maximum)
     groups = heads // module.num_kv_heads
     _attend_kernel[(queries, module.num_kv_heads, chunks)](q, k_cache, v_cache, k_scale, v_scale, k_min, v_min, *overlay, ids, counts, sequence, table, base if has_overlay else dummy, ring_start if has_overlay else dummy, partial, maximum, denominator,
-                                                           ids.shape[1], table.shape[0], triton.cdiv(module.top_blocks, chunks), heads, module.num_kv_heads, dim, page, module.ratio, chunks, triton.next_power_of_2(groups), TILE_TOKENS, module.scale, k_bits, k_asym, v_bits, v_asym,
+                                                           ids.shape[1], table.shape[0], triton.cdiv(module.top_blocks, chunks), heads, module.num_kv_heads, dim, page, module.ratio, chunks, max(16, triton.next_power_of_2(groups)), TILE_TOKENS, module.scale, k_bits, k_asym, v_bits, v_asym,
                                                            has_overlay, layout.sink_tokens(page) if has_overlay else 0, max(layout.recent_tokens, TILE_TOKENS) if has_overlay else TILE_TOKENS, PRECISION if precision == SPLIT_BF16 else precision, precision == SPLIT_BF16, PDL=pdl.enabled(device), num_warps=4, num_stages=1,
                                                            launch_pdl=pdl.enabled(device))
     output = torch.empty(queries, heads * dim, dtype=dtype, device=device) if output is None else output

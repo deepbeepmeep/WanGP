@@ -557,6 +557,8 @@ class DeepyCliSession(GenerationRuntime):
             completed = True
         except Exception as exc:
             self._print(f"[ERROR] {exc}")
+            if os.environ.get("WGP_DEEPY_TRACEBACK"):
+                traceback.print_exc()
         finally:
             self._stop_turn_shortcut_monitor()
             self._turn_active = False
@@ -830,6 +832,7 @@ class DeepyCliSession(GenerationRuntime):
                 preload_result = preload_runtime(self._state, override_profile=3.5)
             except Exception as exc:
                 self._print(f"[ERROR] Deepy preload failed: {exc}")
+                traceback.print_exc()
                 return 1
             warmed_vllm = bool((preload_result or {}).get("warmed_vllm", False)) if isinstance(preload_result, dict) else False
             self._print("[Deepy] Prompt enhancer and vLLM are ready." if warmed_vllm else "[Deepy] Prompt enhancer is ready.")
