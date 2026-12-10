@@ -558,6 +558,9 @@ class AssistantSessionState:
     gallery_media_mode: str = "link"
     gallery_workspace_id: str = ""
     plugin_instructions: str = ""  # a plugin job's instructions, added to Deepy Prime's system prompt for the job only
+    plugin_thinking: bool = True  # a plugin job's requests think first (its run(thinking=...)); the user's always do
+    assistant_name: str = ""  # the session's own name and personality (saved with it), instead of Deepy's: see controller._build_session_system_prompt
+    assistant_persona: str = ""
     session_environment: dict[str, Any] = field(default_factory=dict)
     active_skills: list[Any] = field(default_factory=list)
     session_lock_path: str = ""

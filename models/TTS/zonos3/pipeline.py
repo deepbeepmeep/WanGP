@@ -70,7 +70,7 @@ class Zonos3Pipeline:
     def release_caches(self):
         if torch.cuda.is_initialized():
             torch.cuda.current_stream().synchronize()
-        cuda_graphs.invalidate()
+        cuda_graphs.invalidate(self.transformer)  # its own model's graphs only (not those of the models loaded beside it)
         self.transformer.release_cache()
 
     # -- voices -------------------------------------------------------------------------------------------------------------------------
@@ -335,7 +335,10 @@ class Zonos3Pipeline:
                 if not torch.isfinite(audio).all():
                     raise FloatingPointError("ZONOS3 decoded non-finite audio")
                 return {"x": audio[None], "audio_sampling_rate": self.sample_rate}
-        except GenerationCancelled:
+        except GenerationCancelled as error:
+            import os, traceback  # TEMP-TRACE
+            if os.environ.get("WANGP_AVATAR_TRACE"):
+                tqdm.write(f"[TEMP ZONOS cancelled] interrupt={self._interrupt} early={self._early_stop} at " + " <- ".join(f"{frame.name}:{frame.lineno}" for frame in traceback.extract_tb(error.__traceback__)[::-1][:6]))
             return None
         finally:
             self.release_caches()

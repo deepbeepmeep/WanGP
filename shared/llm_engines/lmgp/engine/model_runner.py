@@ -2354,19 +2354,39 @@ class ModelRunner:
         ratio = self._draft_costs().pass_ratio(usual, long, _LONG_CHAIN_SAMPLES)
         return _LONG_CHAIN_RATE if ratio is None else long_chain_rate(usual, long, round(ratio, 2), getattr(self.model, "_lm_engine_long_chain_floor", 0.0))
 
-    def _record_long_chain(self, usual: int, long: int, context: int) -> None:
-        """Once both pass lengths are measured: whether the long chain can pay on this machine, for the next loads (chain_verdicts). A verdict
-        against it leaves it, and the graphs of its windows, out of them: it is taken from a short context only."""
+    def _verdict_key(self) -> str:
+        """The key of this machine's verdict on the long chain for the share of the model's experts in VRAM now ("" without a key)."""
+        base = self.model._prompt_enhancer_long_chain_key
+        if not base:
+            return ""
+        from mmgp import runtime
+        return chain_verdicts.with_residency(base, runtime.resident_experts(self.model))
+
+    def _long_chain_allowed(self, key: str) -> bool:
+        """Whether a pass may take the long chain: no verdict for the experts in VRAM now (key: it is measured), or one for it. A verdict
+        against it holds for its range of experts in VRAM only: the other ranges measure their own."""
+        verdict = chain_verdicts.verdict(key) if key else None
+        if verdict is None or verdict["pays"]:
+            return True
+        announced = self.__dict__.setdefault("_long_chain_refused", set())
+        if key not in announced:
+            announced.add(key)
+            print(f"[Deepy / Prompt Enhancer] Long draft chain left out ({key.rsplit('|', 1)[-1] if '|' in key else 'this model'}): a pass with its drafts was measured at {verdict['ratio']:.2f} times one with the usual drafts ({verdict['date']}).")
+        return False
+
+    def _record_long_chain(self, usual: int, long: int, context: int, key: str) -> None:
+        """Once both pass lengths are measured in the range of experts in VRAM of key: whether the long chain pays there on this machine,
+        for the passes and the loads that follow (chain_verdicts). A verdict against it is taken from a short context only."""
         costs = self._draft_costs()
-        if costs.verdict_recorded or not self.model._prompt_enhancer_long_chain_key:
+        if not key or key in costs.verdict_recorded:
             return
-        ratio = costs.pass_ratio(usual, long, _LONG_CHAIN_SAMPLES)
+        ratio = costs.pass_ratio(usual, long, _LONG_CHAIN_SAMPLES, key)
         if ratio is None:
             return
-        costs.verdict_recorded = True
+        costs.verdict_recorded.add(key)
         pays = ratio * (usual + 1) < long + 1
         if pays or context <= chain_verdicts.SHORT_CONTEXT:
-            chain_verdicts.record(self.model._prompt_enhancer_long_chain_key, ratio, pays, context)
+            chain_verdicts.record(key, ratio, pays, context)
 
     def _chain_drafts(self, seq: Sequence, draft_state: dict, draft_count: int, start_position: int, cache_length: int, rejection_sampling: bool, threshold: float):
         """The drafts of a window read from mapped RAM (layers/draft_chain.py): a proposal that ignores the sampler's rules, which the verification of the window applies. threshold: the confidence a draft must reach to go out."""
@@ -2641,14 +2661,14 @@ class ModelRunner:
             max_drafts = min(max_drafts, max(1, int(getattr(self.model, "_prompt_enhancer_speculative_sampling_tokens", max_drafts))))
         stats = self.speculative_stats
         long_drafts = min(self._max_speculative_draft_tokens, self._long_chain_tokens())
-        confident = None
+        confident = verdict_key = None  # verdict_key: the range of experts in VRAM whose long chain verdict this pass measures
         if long_drafts > max_drafts and getattr(self.model, "_lm_engine_measured_drafts", False) and getattr(self.model.mtp, "confident_drafts", False):
             confident = self._confident_drafts()
             max_drafts = confident.span(long_drafts, seq.top_k != 1)  # the chain the count is chosen from, once its drafts' probabilities are known
         elif long_drafts > max_drafts and getattr(self.model, "_lm_engine_measured_drafts", False):
             max_drafts = self._measured_drafts().choose(long_drafts)  # an automatic count of a drafter whose block comes in one pass: 0 to all its drafts, by what they bring here
-        elif long_drafts > max_drafts:
-            self._record_long_chain(max_drafts, long_drafts, len(seq))
+        elif long_drafts > max_drafts and self._long_chain_allowed(verdict_key := self._verdict_key()):
+            self._record_long_chain(max_drafts, long_drafts, len(seq), verdict_key)
             if stats["recent_accepted"] >= self._long_chain_rate(max_drafts, long_drafts) * stats["recent_verified"] > 0 or self._text_repeats(seq):
                 max_drafts = long_drafts  # predictable text (a tool call, code, a list, a text written again): the drafts beyond the usual chain are accepted too, often enough for what they cost here
         tree = self._speculative_tree()
@@ -2714,7 +2734,7 @@ class ModelRunner:
         if window_confidences is not None:
             confident.observe(window_confidences, len(draft_tokens), accepted_count, seq.top_k != 1)
         if not self._window_lookup:
-            self._draft_costs().observe_pass(len(draft_tokens), 1000.0 * (time.perf_counter() - pass_started))
+            self._draft_costs().observe_pass(len(draft_tokens), 1000.0 * (time.perf_counter() - pass_started), verdict_key)
             self._measured_drafts().observe_pass(len(draft_tokens), 1000.0 * (time.perf_counter() - pass_started))
         stage_started = time.perf_counter()
         self._commit_speculative_target_state(len(emitted), len(draft_tokens) + 1)

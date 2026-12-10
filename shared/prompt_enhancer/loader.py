@@ -210,13 +210,9 @@ def load_prompt_enhancer_runtime(process_files_def, enhancer_enabled: int, qwen_
                     from shared.qtypes.gguf import window_rows_exact
                     long_tokens = block_draft_auto_long_drafts(enhancer_enabled, speculative_decoding, speculative_tokens)
                     long_tokens = long_tokens if backend != enhancer_quantization_GGUF or window_rows_exact(long_tokens + 1) else 0
-                if long_tokens and torch.cuda.is_available():  # what this GPU measured in an earlier session: a long pass that cannot pay is left out, with its graphs
+                if long_tokens and torch.cuda.is_available():  # this GPU's verdicts on the long chain, one per range of experts in VRAM: read by the runner at each pass
                     from shared.llm_engines.lmgp.engine import chain_verdicts
-                    verdict_key = runtime.llm_model._prompt_enhancer_long_chain_key = chain_verdicts.key(torch.device("cuda"), text_model_path or qwen35_variant, deepy_kv_cache_quantization, speculative_tokens, long_tokens)
-                    verdict = chain_verdicts.verdict(verdict_key)
-                    if verdict is not None and not verdict["pays"]:
-                        print(f"[Deepy / Prompt Enhancer] Long draft chain left out: on this GPU a pass with {long_tokens} draft tokens was measured at {verdict['ratio']:.2f} times one with {speculative_tokens} ({verdict['date']}).")
-                        long_tokens = 0
+                    runtime.llm_model._prompt_enhancer_long_chain_key = chain_verdicts.key(torch.device("cuda"), text_model_path or qwen35_variant, deepy_kv_cache_quantization, speculative_tokens, long_tokens)
                 runtime.llm_model._prompt_enhancer_speculative_long_tokens = long_tokens
         runtime.llm_tokenizer = getattr(runtime.llm_model, "_prompt_enhancer_tokenizer", None)
         runtime.llm_model.eval()

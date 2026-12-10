@@ -430,7 +430,7 @@ def create_assistant_turn(session) -> str:
     record = {
         "id": _next_message_id(session, "assistant"),
         "role": "assistant",
-        "author": "Deepy",
+        "author": str(session.assistant_name or "").strip() or "Deepy",  # a session with its own name (session_identity)
         "created_at": _time_label(),
         "blocks": [],
         "attachments": [],
@@ -1840,7 +1840,7 @@ def _compose_message_payload(record: dict[str, Any], body_html: str, copy_text: 
     end_badge_html = "" if len(end_badge_text) == 0 else f"<div class='chat__message-end'><span class='chat__message-end-badge'>{html.escape(end_badge_text)}</span></div>"
     card_html = (
         f"<article class='chat__message chat__message--{html.escape(role)}' data-message-id='{html.escape(str(record.get('id', '')))}'>"
-        f"<div class='chat__avatar'>{html.escape('You' if role == 'user' else 'Deepy')}</div>"
+        f"<div class='chat__avatar'>{html.escape('You' if role == 'user' else str(record.get('author') or 'Deepy'))}</div>"
         f"<div class='chat__message-card'>"
         f"<div class='chat__meta'>"
         f"<div class='chat__meta-left'>{badge_html}</div>"

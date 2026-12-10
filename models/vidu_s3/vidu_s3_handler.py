@@ -179,6 +179,9 @@ class family_handler:
         # the backbone, refiner and VAE run one after the other for every chunk: they stay loaded together (the text encoder leaves VRAM);
         # their residency follows the memory profile (its budgets and VRAM preload)
         co_tenants = {"transformer": ["transformer2", "vae"], "transformer2": ["transformer", "vae"], "vae": ["transformer", "transformer2"]}
+        if base_model_type == AVATAR_MINI:  # a live audio source is encoded chunk by chunk, between them: its encoders (< 1 GB) stay beside them
+            chunk_models = ["transformer", "transformer2", "vae", "audio_encoder", "dac_encoder"]
+            co_tenants = {name: [other for other in chunk_models if other != name] for name in chunk_models}
         return model, {"pipe": pipe, "coTenantsMap": co_tenants}
 
     @staticmethod

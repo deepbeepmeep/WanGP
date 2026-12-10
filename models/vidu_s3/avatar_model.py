@@ -248,7 +248,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         max_chunks = max(1, ((frame_num or 13) - 1) // 12)
         microphone = live_stream.microphone_address(audio_guide)
         if microphone is not None:  # a live microphone: the avatar speaks as it is heard, until Early Stop or the video length
-            audio, chunks = live_stream.LiveMicrophone(microphone, AUDIO_RATE), max_chunks
+            audio, chunks = live_stream.open_microphone(microphone, AUDIO_RATE), max_chunks  # (or a program's audio feed: live_stream.create_feed)
         else:
             audio = load_audio(audio_guide)
             chunks = min(max_chunks, max(1, -(-audio.shape[-1] // (AUDIO_RATE // 2))))
@@ -303,6 +303,8 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         # the head frame is shown before the audio starts: the audio follows it by one frame (as released)
         stream = live_stream.LiveStream(FPS, audio_source=soundtrack, controls=self.model_def.get("live_controls"), references=ref_images,
                                         listen=(wav.name, 1 / FPS) if listen and not live else None)
+        if isinstance(audio, live_stream.LiveFeed):  # the program feeding the audio shows the frames itself
+            audio.attach(stream)
         keep, total = False, chunks + 1
         state = {"cache": [], "generator": torch.Generator(device="cpu").manual_seed(seed), "grid": (lr_height // 16, lr_width // 16),
                  "previous_lr": None, "dac_tail": None, "latent_start": 0, "seed": seed}
@@ -323,6 +325,14 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                 if self._early_stop or self._interrupt:
                     break
                 prompt_time = max(0, chunk - 1) * 0.5
+                start = 0 if chunk == 0 else HEAD_TOKENS + (chunk - 1) * CHUNK_TOKENS
+                count = HEAD_TOKENS if chunk == 0 else CHUNK_TOKENS
+                # live: the audio first (a feed may wait in its read for the next words), then the instructions given meanwhile, for this chunk
+                chunk_audio_features = chunk_features(chunk, start, count) if live else None
+                if live and chunk_audio_features is None:
+                    break
+                marks = []
+                _chunk_trace(chunk, marks, "read")
                 batches = stream.take_instructions()
                 if batches:  # live instructions: the newest batch replaces the plan from this chunk on
                     plan = self._instructed_plan(batches[-1], prompt_time, duration, (segments, segment_refs, captions), embeddings, latents, stream, preset)
@@ -346,11 +356,10 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                         if state["reference_rows"] is None:
                             break
                     segment = index
-                start = 0 if chunk == 0 else HEAD_TOKENS + (chunk - 1) * CHUNK_TOKENS
-                count = HEAD_TOKENS if chunk == 0 else CHUNK_TOKENS
-                chunk_audio_features = chunk_features(chunk, start, count)
-                if chunk_audio_features is None:
-                    break
+                if not live:
+                    chunk_audio_features = chunk_features(chunk, start, count)
+                    if chunk_audio_features is None:
+                        break
                 audio_features = chunk_audio_features.to(self.device)
                 if chunk == 0:  # the head: the portrait's keys and values at t = 0
                     rows, entry = self._prepare(0, state)
@@ -364,7 +373,9 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                 if not live and SINK_CHUNKS <= chunk < chunks and not stream.instructions_waiting:
                     if [index for index, (begin, _, _, _) in enumerate(segments) if begin <= chunk * 0.5][-1] == segment:
                         next_features = chunk_features(chunk + 1, HEAD_TOKENS + chunk * CHUNK_TOKENS, CHUNK_TOKENS).to(self.device)
+                _chunk_trace(chunk, marks, "plan")
                 video = self._denoise(chunk, audio_features, state, next_features)
+                _chunk_trace(chunk, marks, "denoise")
                 if video is None:
                     break
                 height, width = state["grid"]
@@ -372,12 +383,15 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                 if pending is not None:  # the first chunk is refined with the head
                     latent, pending = torch.cat((pending, latent), dim=2), None
                 refined = self._refine(latent, audio_features[:, :64], state)
+                _chunk_trace(chunk, marks, "refine")
                 if refined is None or self._interrupt:
                     break
                 frames = torch.cat([self.vae.stream_decode(refined[0, :, index:index + 1], decode_stream) for index in range(refined.shape[2])], dim=1)
                 state["reference"] = self._encode_image(frames[:, -1])
                 pixels = frames.float().add_(1).mul_(127.5).add_(0.5).clamp_(0, 255).to(torch.uint8).permute(1, 2, 3, 0).cpu().numpy()
                 stream.publish(pixels)
+                _chunk_trace(chunk, marks, "decode")
+                _chunk_trace(chunk, marks, "end")
                 frames = None
                 if callback is not None and (not previewed or time.perf_counter() - progressed >= PROGRESS_SECONDS):
                     preview = stream.preview() if not previewed and stream.first_image is not None else None
@@ -395,6 +409,54 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                 if os.path.exists(soundtrack_file):
                     os.remove(soundtrack_file)
         return None if path is None else {"x": torch.zeros((3, stream.frames_published, 1, 1)), "video_file": path}
+
+
+_PROFILE = {"last_end": None, "prof": None, "done": 2}  # TEMP: profiling off (its export stalled a turn 11 s)
+
+
+def _chunk_trace(chunk, marks, name):  # TEMPORARY (WANGP_AVATAR_TRACE): per-chunk phase times, GPU synchronized
+    if os.environ.get("WANGP_AVATAR_TRACE"):
+        torch.cuda.synchronize()
+        now = time.perf_counter()
+        if name == "read" and _PROFILE["done"] < 2 and _PROFILE["last_end"] is not None and (now - _PROFILE["last_end"] > 1.5 and chunk > 10 or _PROFILE["done"] == 1):
+            _PROFILE["prof"] = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA], with_stack=True, record_shapes=True)
+            _PROFILE["prof"].__enter__()
+        if name == "end":
+            _PROFILE["last_end"] = now
+            if _PROFILE["prof"] is not None:
+                prof, _PROFILE["prof"] = _PROFILE["prof"], None
+                prof.__exit__(None, None, None)
+                _PROFILE["done"] += 1
+                path = f"E:/ML/W10_artifacts/tests/avatar_plugin/profile_chunk{chunk}.txt"
+                prof.export_chrome_trace(path.replace(".txt", ".json"))
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(prof.key_averages().table(sort_by="cuda_time_total", row_limit=40))
+                    handle.write("\n\n")
+                    handle.write(prof.key_averages().table(sort_by="cpu_time_total", row_limit=40))
+                    handle.write("\n\n")
+                    stacks = [event for event in prof.key_averages(group_by_stack_n=12) if event.key == "aten::_to_copy"]
+                    for event in sorted(stacks, key=lambda event: -event.device_time_total)[:6]:
+                        handle.write(f"\n=== aten::_to_copy x{event.count} device {event.device_time_total / 1000:.1f} ms\n" + "\n".join(event.stack) + "\n")
+        marks.append((name, now))
+        if name == "end":  # TEMP-TRACE: what the chunk moved
+            from mmgp import allocator, offload, state_ring
+            from tqdm import tqdm
+            loads, ring, stats = dict(offload.shared_state.get("_trace_loads", {})), dict(state_ring.TRACE), allocator.stats()
+            last = _PROFILE.get("snapshot") or ({}, {}, stats)
+            moved = {}
+            for (owner, model, kind), count in loads.items():
+                if count - last[0].get((owner, model, kind), 0) and kind != "kept":
+                    moved[f"{model} {kind}"] = moved.get(f"{model} {kind}", 0) + count - last[0].get((owner, model, kind), 0)
+            ring_moved = {key: value - last[1].get(key, 0) for key, value in ring.items() if value - last[1].get(key, 0)}
+            graphs = {f"{model}@{id(offloader) % 997}": (manager.captures, manager.rebuilt) for offloader in list(offload._managers) for model, manager in getattr(offloader, "cuda_graphs", {}).items() if manager is not None}
+            graphs_last = _PROFILE.get("graphs", {})
+            graph_moved = {model: f"+{captures - graphs_last.get(model, (0, 0))[0]} captured +{rebuilt - graphs_last.get(model, (0, 0))[1]} rebuilt" for model, (captures, rebuilt) in graphs.items()
+                           if (captures, rebuilt) != graphs_last.get(model, (0, 0))}
+            _PROFILE["snapshot"], _PROFILE["graphs"] = (loads, ring, stats), graphs
+            tqdm.write(f"[TEMP chunk {chunk} moved] ring {ring_moved or '-'} | blocks {moved or '-'} | graphs {graph_moved or '-'} | free {torch.cuda.mem_get_info()[0] >> 20} MiB, spilled {stats['spilled'] >> 20} MiB, recoveries +{stats['recoveries'] - last[2]['recoveries']}")
+        if name == "end" and len(marks) > 1:
+            from tqdm import tqdm
+            tqdm.write(f"[Avatar chunk {chunk} @{now:.2f}] " + " ".join(f"{label} {1000 * (t - marks[index][1]):.0f}" for index, (label, t) in enumerate(marks[1:])) + f" | total {1000 * (now - marks[0][1]):.0f} ms")
 
 
 def _write_wav(path, audio):

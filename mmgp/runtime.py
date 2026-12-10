@@ -525,6 +525,16 @@ def streamed_experts(module):
     return 0 if residency is None else residency.streamed_bytes()
 
 
+def resident_experts(module):
+    """The share of the experts of a managed model that have a GPU copy now (0 to 1: the count "Experts on GPU" reports); None for a model
+    without experts. Cheap enough for each pass. (Not nbytes: an elastic placement counts there its slabs, which stay when experts leave them.)"""
+    owner = _owner(module)
+    residency = None if owner is None else owner[0].expert_residency.get(owner[1])
+    if residency is None:
+        return None
+    return len(residency.loaded) / len(residency.ranking) if residency.ranking else 1.0
+
+
 def stream_experts(module, banks, tokens, nbytes=0, ring_bytes=None):
     from . import expert_stream
     """A context for a pass of tokens over banks of experts (in their order of use) of a managed model: those out of VRAM stream ahead of their use through a ring instead of being uploaded by each bank (mmgp.expert_stream). nbytes: the VRAM the pass will allocate

@@ -100,6 +100,18 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 
 ## 🔥 Latest Updates
 
+## 10th of December 2026: WanGP v21.10 - It's Real Time, Baby!
+
+- **Vidu S3 Edit — Realtime Edits**: change your outfit or background **live**, at **30 fps at 480p on an RTX 5090**, or around **14 fps at 1376×768 with NVFP4** using *WanGP ultra optimized engine*. Guide the makeover with up to **two reference images**, or edit existing videos while preserving their motion and soundtrack.
+
+  Click the **live button under Control Video**, then **Generate**. For 30 fps, choose **Real Time, Unlock FPS**, **LightVAE** and **Memory Profile 1 or 3**, with enough VRAM to keep the model loaded. For better edits, use the **Prompt Enhancer** after starting the camera or loading your video.
+
+- **Ideogram v4.6**: generate and edit images in **12 steps**, about **3× faster than v4**, with **half the model memory**. Use **Magic Prompt** to build structured **JSON prompts**, or arrange elements visually with the **Prompt Helper**. No curly-brace wrestling required! **Snapback** preserves untouched areas of the main reference image; turn it off for a full restyle.
+
+- **H3 Reference Compression**: up to **2× faster Ref2VA generation** with control videos or reference images. Enable **Custom Settings > Compress Control Video and Reference Frames** to skip static and repeated content. Start with **On**; **Strong** can lose detail in busy scenes. Off by default; requires **Step Skipping > No Skipping**.
+
+- **Qwen4 — Reads Faster**: **Deepy and Showrunner** read long contexts **about 2× faster**, with short follow-up reads **up to nearly 3× faster** once warmed up, when the model fits in VRAM. Gains depend on prompt length and available memory.
+
 ## 7th of December 2026: WanGP v21.01 - The Alpha and the Omega
 
 - **Qwen4 35B-A3B — More Brain, Less Waiting**: our fastest and smartest local brain yet powers **Deepy Prime and Showrunner on supported GPUs with at least 8 GB of VRAM**, reaching **600 tokens/s at peak on an RTX 5090** for faster planning, writing and tool calls. Smaller GPUs also use system RAM and the CPU.

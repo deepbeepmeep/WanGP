@@ -14,6 +14,7 @@
   for that file's URL while the stream lives), and WanGP puts the recording in its place at the end (gallery_file()). With stats=True the
   streamed frames (not the recording) carry the stream's figures in their upper left corner (StreamStats).
 Models declare `streaming_output: True` in their model def and read their Control Video themselves (`skip_video_guide_preprocess`)."""
+import contextlib
 import functools
 import glob
 import hashlib
@@ -348,6 +349,201 @@ class LiveMicrophone:
     def close(self):
         self._stop.set()
         self._thread.join(timeout=3)
+
+
+# ------------------------------------------------------------------------------------------------------------------ audio feeds
+
+FEED_PREFIX = MICROPHONE_PREFIX + "feed:"  # microphone://feed:<id>: audio a program sends (create_feed), read as a microphone
+_feeds, _feeds_lock = {}, threading.Lock()
+
+
+def create_feed(rate=48000, channels=2, lead=0.25, turn=None, idle_reads=0, on_idle=None):
+    """A LiveFeed, and the placeholder audio file that stands for it in a generation's settings (an audio input, as a microphone's)."""
+    feed = LiveFeed(FEED_PREFIX + uuid.uuid4().hex, rate, channels, lead, turn, idle_reads, on_idle)
+    return feed, microphone_placeholder(feed.address)
+
+
+class GpuTurn:
+    """The GPU shared in turns between a model reading a LiveFeed and the program feeding it (a speech synthesizer, a transcriber): never
+    both at once (MMGP's graph scopes and captures are process-wide). The model holds the turn from its LiveFeed's attach() and gives it while
+    it waits in read() for its pace; the program takes it with hold() and, at its own step boundaries, pause() hands it back to a model that
+    waits for it until the model waits again."""
+
+    def __init__(self):
+        self._condition, self._owner, self._model_waiting, self._closed = threading.Condition(), None, False, False
+
+    def model_acquire(self):
+        with self._condition:
+            self._model_waiting = True
+            while self._owner not in (None, "model") and not self._closed:
+                self._condition.wait()
+            self._owner, self._model_waiting = "model", False
+            self._condition.notify_all()
+
+    def model_release(self):
+        with self._condition:
+            if self._owner == "model":
+                self._owner = None
+                self._condition.notify_all()
+
+    def _take(self, token):
+        while self._owner not in (None, token) and not self._closed:
+            self._condition.wait()
+        self._owner = token
+
+    @contextlib.contextmanager
+    def hold(self):
+        """The GPU for the program until the block ends: yields a handle whose pause() lets a waiting model run its step first."""
+        handle = _TurnHandle(self)
+        with self._condition:
+            self._take(handle)
+        try:
+            yield handle
+        finally:
+            with self._condition:
+                if self._owner is handle:
+                    self._owner = None
+                self._condition.notify_all()
+
+    def _pause(self, handle):
+        with self._condition:
+            if not self._model_waiting or self._closed or self._owner is not handle:
+                return
+            self._owner = None
+            self._condition.notify_all()
+            while self._owner != "model" and not self._closed:  # the model takes it,
+                self._condition.wait()
+            while self._owner == "model" and not self._closed:  # runs its step and waits for its pace again
+                self._condition.wait()
+            self._take(handle)
+
+    def close(self):
+        """The model has ended: the program keeps the GPU to itself."""
+        with self._condition:
+            self._closed, self._owner = True, None
+            self._condition.notify_all()
+
+
+class _TurnHandle:
+    def __init__(self, turn):
+        self.turn = turn
+
+    def pause(self):
+        """A model waiting for the GPU runs its step first (call between the program's own steps)."""
+        self.turn._pause(self)
+
+
+def open_microphone(address, rate=48000, channels=2):
+    """What a model reads for a microphone address: the LiveFeed of a feed address (create_feed), else the microphone itself."""
+    if address.startswith(FEED_PREFIX):
+        with _feeds_lock:
+            feed = _feeds.get(address)
+        if feed is None:
+            raise RuntimeError("This audio feed has ended: start the live session again")
+        if feed.turn is not None:  # the model's GPU work from now on (its captions, references, chunks) never runs beside the program's
+            feed.turn.model_acquire()
+        return feed
+    return LiveMicrophone(address, rate, channels)
+
+
+class LiveFeed(LiveMicrophone):
+    """Audio a program sends to a model that reads a microphone (a speech synthesizer driving an avatar): push() queues (channels, samples)
+    float32 at rate, read() gives them and silence when none are waiting, paced on the wall clock so that the model stays at most lead
+    seconds ahead of real time (its frames are shown live: running further ahead would only delay what it says next). After a stall (the
+    model suspended), the pace starts again from now instead of catching up. listener(index, audio, speech): each read, its index from 0 and
+    the samples of speech it holds (the rest is silence); attach(stream) gives the model's LiveStream to the program (feed.stream). turn: a
+    GpuTurn the model holds from open_microphone() on, given back while read() waits for the pace. idle_reads: after that many reads of
+    silence in a row with nothing pushed, read() waits for the next push instead of feeding silence (the model stops working: a player loops
+    its last frames meanwhile), answering the generation's pause requests and abort; on_idle(first, last) is called when it starts waiting,
+    with the indexes of the reads of silence."""
+
+    def __init__(self, address, rate=48000, channels=2, lead=0.25, turn=None, idle_reads=0, on_idle=None):
+        self.address, self.rate, self.channels, self.lead, self.turn = address, rate, channels, lead, turn
+        self._pending, self._kept, self._condition = [], [], threading.Condition()
+        self._closed, self._clock, self.reads, self.stream, self.listener = False, None, 0, None, None
+        self.idle_reads, self.on_idle, self._silent = idle_reads, on_idle, 0
+        with _feeds_lock:
+            _feeds[address] = self
+
+    def push(self, audio):
+        audio = np.asarray(audio, dtype=np.float32)
+        audio = np.repeat(audio[None], self.channels, 0) if audio.ndim == 1 else audio
+        with self._condition:
+            self._pending.append(audio)
+            self._condition.notify_all()
+
+    def clear(self):
+        """Drops the audio not read yet (the speaker interrupted): returns its length in seconds."""
+        with self._condition:
+            dropped, self._pending = sum(piece.shape[1] for piece in self._pending), []
+        return dropped / self.rate
+
+    @property
+    def pending_seconds(self):
+        with self._condition:
+            return sum(piece.shape[1] for piece in self._pending) / self.rate
+
+    def attach(self, stream):
+        self.stream = stream
+        with self._condition:
+            self._condition.notify_all()
+
+    def _wait_speech(self):
+        """Idle: waits for a push (True) or the end (False: closed, or the generation aborted), checking the generation's pauses meanwhile."""
+        if self.on_idle is not None:
+            self.on_idle(self.reads - self._silent, self.reads - 1)
+        from shared.utils.media_control import current_control
+        while True:
+            with self._condition:
+                if self._closed:
+                    return False
+                if self._pending:
+                    self._clock, self._silent = None, 0  # the pace starts again from now
+                    return True
+                self._condition.wait(0.1)
+            control = current_control()
+            if control is not None:
+                control.checkpoint()
+                if control.gen.get("abort"):
+                    return False
+
+    def read(self, samples, timeout=None):
+        if self.turn is not None:
+            self.turn.model_release()
+        if self.idle_reads and self._silent >= self.idle_reads and not self._pending and not self._wait_speech():
+            return None
+        now = time.perf_counter()
+        if self._clock is None or now - (self._clock + self.reads * samples / self.rate) > 0.5:
+            self._clock = now - self.reads * samples / self.rate
+        due = self._clock + self.reads * samples / self.rate - self.lead
+        with self._condition:
+            while not self._closed and (left := due - time.perf_counter()) > 0:
+                self._condition.wait(left)
+            if self._closed:
+                return None
+            audio = np.concatenate(self._pending, axis=1) if self._pending else np.zeros((self.channels, 0), np.float32)
+            taken, rest = audio[:, :samples], audio[:, samples:]
+            self._pending = [rest] if rest.shape[1] else []
+        speech = taken.shape[1]
+        self._silent = 0 if speech else self._silent + 1
+        if speech < samples:
+            taken = np.pad(taken, ((0, 0), (0, samples - speech)))
+        self._kept.append(taken)
+        index, self.reads = self.reads, self.reads + 1
+        if self.listener is not None:
+            self.listener(index, taken, speech)
+        if self.turn is not None:
+            self.turn.model_acquire()
+        return taken
+
+    def close(self):
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+        if self.turn is not None:
+            self.turn.close()
+        with _feeds_lock:
+            _feeds.pop(self.address, None)
 
 
 CAPTURE_MIN_HEIGHT, CAPTURE_MIN_FPS = 720, 24  # the model works at 688x384 at most: a 4K capture only costs CPU (MJPEG decoding, resizing)
@@ -1219,7 +1415,7 @@ def install_gradio_routes():
             if stream is None:  # ended: the page keeps the picture it has
                 await socket.close()
                 return
-            await send_frames(socket, _paced(stream, times=stream.listen is not None))
+            await send_frames(socket, _paced(stream, times=stream.listen is not None or socket.query_params.get("times") == "1"))  # times=1: a page that plays its own audio
 
         @app.get(f"{API_PREFIX}/wangp_live_controls/{{stream_id}}", dependencies=[Depends(login_check)])
         def controls_route(stream_id: str):

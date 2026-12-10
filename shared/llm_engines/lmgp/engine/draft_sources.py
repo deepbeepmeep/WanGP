@@ -108,7 +108,8 @@ class WindowCosts:
         self.held, self.offered = [0.0] * CONFIDENCE_BUCKETS, [0.0] * CONFIDENCE_BUCKETS  # by the drafter's confidence
         self.expected = self.chance = 1.0  # tokens and chance of the chain being built
         self.passes = {}  # drafts of a drafter's window -> [passes, milliseconds of a whole pass: its draft chain and its verification]
-        self.verdict_recorded = False  # the long chain's verdict of this machine went to chain_verdicts (once per runner)
+        self.ranges = {}  # the same, by range of experts in VRAM (chain_verdicts.with_residency): what the long chain's verdict of a range compares
+        self.verdict_recorded = set()  # the verdict keys (a range of experts in VRAM each) this runner recorded in chain_verdicts
 
     def cost_of(self, rows):
         if self.seen[rows]:
@@ -165,14 +166,17 @@ class WindowCosts:
             self.held[bucket] = CONFIDENCE_FADE * self.held[bucket] + (index < accepted)
             self.offered[bucket] = CONFIDENCE_FADE * self.offered[bucket] + 1.0
 
-    def observe_pass(self, drafts, milliseconds):
-        entry = self.passes.setdefault(drafts, [0, milliseconds])
-        entry[0] += 1
-        entry[1] = min(entry[1], milliseconds) if entry[0] <= PASS_START else entry[1] + PASS_WEIGHT * (min(milliseconds, PASS_SPIKE * entry[1]) - entry[1])
+    def observe_pass(self, drafts, milliseconds, verdict_key=None):
+        for passes in (self.passes,) if not verdict_key else (self.passes, self.ranges.setdefault(verdict_key, {})):
+            entry = passes.setdefault(drafts, [0, milliseconds])
+            entry[0] += 1
+            entry[1] = min(entry[1], milliseconds) if entry[0] <= PASS_START else entry[1] + PASS_WEIGHT * (min(milliseconds, PASS_SPIKE * entry[1]) - entry[1])
 
-    def pass_ratio(self, usual, long, samples):
-        """The time of a pass with `long` drafts against one with `usual`, None until both were measured `samples` times."""
-        short, longer = self.passes.get(usual), self.passes.get(long)
+    def pass_ratio(self, usual, long, samples, verdict_key=None):
+        """The time of a pass with `long` drafts against one with `usual`, None until both were measured `samples` times; with verdict_key,
+        in that range of experts in VRAM only: a long pass timed with experts streamed is never compared with a usual one timed with all in VRAM."""
+        passes = self.passes if verdict_key is None else self.ranges.get(verdict_key, {})
+        short, longer = passes.get(usual), passes.get(long)
         return None if short is None or longer is None or min(short[0], longer[0]) < samples else longer[1] / short[1]
 
     def observe_draft(self, milliseconds):

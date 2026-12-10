@@ -734,6 +734,13 @@ class AutoPreload:
             measured = "the budget's preload until measured" if peak is None else f"{activations / ONE_MB:0.0f} MB of activations measured" + \
                        (f", {penalty / ONE_MB:0.0f} MB more left free after VRAM shortages" if penalty else "")
             tqdm.write(f"Automatic VRAM preload of '{model_id}': {len(current) + len(plan.pending)} of its {len(plan.sizes)} blocks to keep in VRAM ({measured})")
+            if os.environ.get("WANGP_AVATAR_TRACE"):  # TEMP-TRACE: what the plan counted as held, by owner
+              try:
+                m = self.manager
+                others = {other: sum(self.plans[other].sizes.get(name, 0) for name in m.preloaded_blocks_per_model.get(other, ()) if m.block_in_vram(other, name)) >> 20 for other in self.plans if other != model_id}
+                tqdm.write(f"[TEMP plan {model_id}] work {work} held {plan.held >> 20} MiB (peak {(self.measures.get((*plan.structure, work)) or 0) >> 20}, penalty {penalty >> 20}) | other blocks in VRAM {others} | state {m.state_bytes(model_id) >> 20} MiB, allocated {torch.cuda.memory_allocated() >> 20} MiB")
+              except Exception as error:
+                tqdm.write(f"[TEMP plan {model_id}] trace failed: {error!r}")
         if len(current) + len(plan.pending) == len(plan.sizes):
             self._free_slots(plan)
         plan.expected = None

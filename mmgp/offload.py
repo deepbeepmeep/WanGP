@@ -7231,7 +7231,12 @@ class offload:
         self.used[model_id] = memory_pressure.stamp()
         if self.parked:
             self.unpark(model_id)
-        return (self.auto_preload is None or self.auto_preload.settled(model_id)) and (self.cpu_blocks.get(model_id) is None or _cuda_graphs().cpu_jobs_supported())
+        ready = (self.auto_preload is None or self.auto_preload.settled(model_id)) and (self.cpu_blocks.get(model_id) is None or _cuda_graphs().cpu_jobs_supported())
+        if os.environ.get("WANGP_AVATAR_TRACE") and getattr(self, "_trace_ready", {}).get(model_id) != ready:  # TEMP-TRACE
+            self._trace_ready = {**getattr(self, "_trace_ready", {}), model_id: ready}
+            plan = None if self.auto_preload is None else self.auto_preload.plans.get(model_id)
+            tqdm.write(f"[TEMP graph ready] {model_id}: {ready} (measuring={None if plan is None else plan.measuring})")
+        return ready
 
     def _graph_lora_inputs(self, model, module):
         """The LoRA copies that a block reads, as (list, index): its graphs read them from buffers filled before each replay, so that they come
@@ -8003,6 +8008,10 @@ class offload:
 
     def gpu_load_blocks(self, model_id, blocks_name, preload = False):
         # cl = clock.start()
+        if os.environ.get("WANGP_AVATAR_TRACE"):  # TEMP-TRACE: block loads per offload object and model, kept in VRAM or streamed
+            counts = shared_state.setdefault("_trace_loads", {})
+            key = (id(self), model_id, "preload" if preload else "kept" if blocks_name in self.preloaded_blocks_per_model.get(model_id, ()) else "streamed")
+            counts[key] = counts.get(key, 0) + 1
 
 
         if not preload and blocks_name is not None and blocks_name in self.deferred.get(model_id, ()):

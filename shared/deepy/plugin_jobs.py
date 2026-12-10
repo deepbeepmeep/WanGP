@@ -86,9 +86,10 @@ def _progress_update(event) -> ProgressUpdate:
 class DeepyJob:
     """A plugin's Deepy request. Iterate events(), read result(), then close() it (or use it as a context manager)."""
 
-    def __init__(self, service, owner, prompt, paths, *, media_mode, session_dir, workspace, title, instructions=""):
+    def __init__(self, service, owner, prompt, paths, *, media_mode, session_dir, workspace, title, instructions="", assistant=None, thinking=True, beside_generation=False):
         self.owner, self.prompt, self.media_mode, self.workspace, self.title = owner, prompt, media_mode, workspace, title
         self.instructions = instructions
+        self.assistant, self.thinking, self.beside_generation = assistant, thinking, beside_generation
         self.session_dir = session_dir
         self._service, self._paths = service, paths
         root = session_store.sessions_root() / ".plugin-jobs"
@@ -198,14 +199,14 @@ class DeepyJob:
                 with service._condition:
                     state = service._request_states[self._submission_id]
                     # Deepy answers some requests without running them (unavailable, resetting): nothing will start.
-                    if state["phase"] == "submitted" and service._plugin_idle():
+                    if state["phase"] == "submitted" and service._plugin_idle(self):
                         raise RuntimeError("Deepy did not run the request; its reply is in the Deepy chat.")
                 if state["phase"] == "started":
                     self._phase = "started"
                 self._scan(session, known)
                 if state["phase"] == "cancelled":
                     return True
-                if state["phase"] == "finished" and (not self._steers or service._plugin_idle()):
+                if state["phase"] == "finished" and (not self._steers or service._plugin_idle(self)):
                     # Steering interrupts the turn to continue with the new message: that is not a stop, and the job follows that work until Deepy is done.
                     return self._cancel.is_set() if self._steers else bool(state["interrupted"])
                 if self._cancel.is_set() and not stopping:
@@ -336,9 +337,12 @@ class PluginJobSupport:
                 self._request_states[submission_id] = {"phase": phase, **info}
                 self._condition.notify_all()
 
-    def _plugin_idle(self):
+    def _plugin_idle(self, job=None):
+        """Nothing for a job to wait for: no Deepy request or worker, no restoration, and no generation unless the job runs beside the
+        generation queue (run(beside_generation=True): Deepy then suspends a running generation when it needs the GPU, as for the user)."""
         session = self._session
-        return not (self._threads or session.worker_active or session.queued_job_count or self.generation_running or (self._restoration and self._restoration["pending"]))
+        generating = self.generation_running and not (job is not None and job.beside_generation)
+        return not (self._threads or session.worker_active or session.queued_job_count or generating or (self._restoration and self._restoration["pending"]))
 
     def _plugin_run(self, job):
         parked = self._plugin_acquire(job)
@@ -351,7 +355,7 @@ class PluginJobSupport:
             return job._follow(media)
         finally:
             with self._condition:
-                while not self._plugin_idle():
+                while not self._plugin_idle(job):
                     self._condition.wait(timeout=1)
             if job._phase == "started":  # a late steering message can start one more turn: its reply and media belong to the job
                 job._scan(self._session, job._known, final=True)
@@ -364,7 +368,7 @@ class PluginJobSupport:
             queued = False
             while True:
                 with self._condition:
-                    while not (self._plugin_waiters[0] is job and self._plugin_job is None and self._plugin_idle()):
+                    while not (self._plugin_waiters[0] is job and self._plugin_job is None and self._plugin_idle(job)):
                         if job._cancel.is_set():
                             raise JobCancelled()
                         if not queued:
@@ -373,7 +377,7 @@ class PluginJobSupport:
                         self._condition.wait(timeout=1)
                 # Requests and generations start under the mutation lock: idle checked here stays idle.
                 with self._mutation_lock:
-                    if self._plugin_job is None and self._plugin_idle():
+                    if self._plugin_job is None and self._plugin_idle(job):
                         self._plugin_job = job
                         try:
                             return self._plugin_takeover(job)
@@ -393,6 +397,9 @@ class PluginJobSupport:
             opened = controller.open_external_session(self._state, job._session_folder, job.title, job.title or session_store.automatic_title(job.prompt))
             session = self._session
             session.plugin_instructions = job.instructions  # Prime's system prompt carries them for this job only
+            session.plugin_thinking = job.thinking
+            if job.assistant is not None:  # the session's own name and personality, saved with it (a resumed session keeps its own otherwise)
+                session.assistant_name, session.assistant_persona = str(job.assistant.get("name", "") or "").strip(), str(job.assistant.get("persona", "") or "").strip()
             parked["lease"] = session.storage_session_id
             workspace_id, created = self._plugin_workspace(job, session, opened["resumed"])
             if created:
@@ -466,6 +473,7 @@ class PluginJobSupport:
 
     def _plugin_unpark(self, parked):
         self._session.plugin_instructions = ""  # never into the user's conversation
+        self._session.plugin_thinking = True
         if "lease" in parked and parked["lease"] in self.workspaces.session_workspaces:
             self.workspaces.end_lease(parked["lease"])
         restored = self._deps.controller.unpark_conversation(self._state, parked)
@@ -528,9 +536,11 @@ class DeepyClient:
         return self._service.plugin_selected()
 
     def run(self, prompt: str, media=(), *, media_mode: str = "copy", session_dir: str | os.PathLike | None = None, workspace: str | None = None, title: str | None = None,
-            instructions: str | None = None) -> DeepyJob:
+            instructions: str | None = None, assistant: dict | None = None, thinking: bool = True, beside_generation: bool = False) -> DeepyJob:
         """Send a request to Deepy in its own session and return the running job (see docs/PLUGINS.md). instructions: rules added to Deepy Prime's
-        system prompt for this job's session only (they survive context compaction, unlike the request); Deepy Zero ignores them."""
+        system prompt for this job's session only (they survive context compaction, unlike the request); Deepy Zero ignores them. assistant:
+        {"name", "persona"}, the session's own name and personality, saved with it. thinking: False answers without thinking first.
+        beside_generation: the job starts and ends while a generation runs (Deepy suspends it when it needs the GPU)."""
         prompt = str(prompt or "").strip()
         if not prompt:
             raise ValueError("The Deepy request is empty.")
@@ -548,20 +558,30 @@ class DeepyClient:
             raise RuntimeError(self.unavailable_reason)
         paths = self._service.plugin_resolve_media(list(media))
         return DeepyJob(self._service, self.owner, prompt, paths, media_mode=media_mode, session_dir=session_dir, workspace=workspace, title=title,
-                        instructions=str(instructions or "").strip())
+                        instructions=str(instructions or "").strip(), assistant=assistant, thinking=bool(thinking), beside_generation=bool(beside_generation))
 
-    def release_vram(self, timeout: float = 120.0) -> bool:
-        """Take Deepy's model out of VRAM (its conversation stays, and comes back at its next request) once Deepy is idle: no job, request
-        or generation running. Waits up to timeout seconds for that; returns whether it released."""
+    def import_media(self, path) -> dict[str, Any]:
+        """Adds a file to the gallery Deepy shows (a running job's workspace while it runs) and returns its entry: id (the Gallery media id a
+        request or a tool result names), path, kind and name. For media a user hands a running job, e.g. through a plugin tool's result."""
         service = self._service
+        with service._mutation_lock:
+            record = media_registry.mark_media_access(service.gallery.add_path(str(path))["record"], "read")
+        service.publish("gallery", service.gallery_snapshot())
+        return {"id": record["settings"]["gallery_media_ids"][0], "path": str(path), "kind": record["media_type"], "name": record["label"]}
+
+    def release_vram(self, timeout: float = 120.0, beside_generation: bool = False) -> bool:
+        """Take Deepy's model out of VRAM (its conversation stays, and comes back at its next request) once Deepy is idle: no job, request
+        or generation running (beside_generation: a running generation does not count, as for run(beside_generation=True): one release frees
+        the VRAM a paused generation takes back). Waits up to timeout seconds for that; returns whether it released."""
+        service, holder = self._service, SimpleNamespace(beside_generation=beside_generation)
         deadline = time.monotonic() + timeout
         with service._condition:
-            while not (service._plugin_job is None and service._plugin_idle()):
+            while not (service._plugin_job is None and service._plugin_idle(holder)):
                 if time.monotonic() > deadline:
                     return False
                 service._condition.wait(timeout=1)
         with service._mutation_lock:
-            if service._plugin_job is not None or not service._plugin_idle():
+            if service._plugin_job is not None or not service._plugin_idle(holder):
                 return False
             service._deps.controller.release_vram(service._state)
         return True

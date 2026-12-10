@@ -674,9 +674,12 @@ class _BlasUse(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-def invalidate():
-    """Drops every graph, e.g. after a change of the settings that the graphs depend on."""
-    for manager in _managers:
+def invalidate(*modules):
+    """Drops graphs, e.g. after a change of the settings that they depend on: those of the models of these managed modules (a pipeline
+    releasing its own caches, which its graphs read), every graph of the process without any. A pipeline must name its models: the global
+    form also drops the graphs of every other model loaded beside it (a live avatar's, an LM's), captured again at their next calls."""
+    managers = list(_managers) if not modules else [graphs for graphs in dict.fromkeys(_graphs(module) for module in modules) if graphs is not None]
+    for manager in managers:
         manager.clear()
 
 
@@ -1199,6 +1202,9 @@ class BlockGraphs:
 
     def clear(self):
         # entries: key -> graph; keys: block -> its keys, least recently used first; static: buffers shared by the graphs
+        if getattr(self, "entries", None) and os.environ.get("WANGP_AVATAR_TRACE"):  # TEMP-TRACE
+            import traceback
+            tqdm.write(f"[TEMP graphs clear] {self.name}: {len(self.entries)} graphs <- " + " <- ".join(f"{f.name}:{f.lineno}" for f in traceback.extract_stack(limit=7)[:-1][::-1]))
         self.entries, self.keys, self.static, self.pool = {}, {}, {}, None
         self.suspended = False  # the pool gave its VRAM back while the blocks are unloaded (suspend): mapped again before the next replay
         # the static buffers made outside the pool once graphs were captured in it (late inputs, pooled stage outputs) with graphs kept between
@@ -1242,18 +1248,24 @@ class BlockGraphs:
                 storage.resize_(ram.numel())
                 torch.empty(0, dtype=torch.uint8, device=storage.device).set_(storage, 0, (ram.numel(),), (1,)).copy_(ram)
             return False
-        for key in [key for key, entry in self.entries.items() if entry.pass_key not in kept or self.alive is not None and not self.alive(key[4])]:
+        stale = [key for key, entry in self.entries.items() if entry.pass_key not in kept]
+        dead = [key for key, entry in self.entries.items() if entry.pass_key in kept and self.alive is not None and not self.alive(key[4])]
+        for key in stale + dead:
             del self.keys[key[0]][key]
             del self.entries[key]
         self.settings, self.passes = settings, set()
         self.memo = {}
         self._prune()
         if not self.entries:
+            if diagnostics.enabled and (stale or dead):
+                diagnostics.note(self.name, "graphs dropped", f"none kept: {len(stale)} of a pass outside the generation settings kept, {len(dead)} whose state is gone (alive)")
             self.clear()
             return False
         torch.cuda.synchronize()
         mapped = allocator.stats()["graph_pools"]
         if not allocator.suspend_pool(self.pool):
+            if diagnostics.enabled:
+                diagnostics.note(self.name, "graphs dropped", "the allocator could not suspend their pool")
             self.clear()
             return False
         self.suspended = True
@@ -1697,6 +1709,10 @@ class BlockGraphs:
         VRAM) and gets the memory back. The blocks capture their graphs again at their next calls."""
         pointers = {tensor.untyped_storage().data_ptr() for tensor in tensors}
         keys = {key for key, buffer in self.static.items() if buffer.untyped_storage().data_ptr() in pointers}
+        if keys and os.environ.get("WANGP_AVATAR_TRACE"):  # TEMP-TRACE
+            import traceback
+            evicted = len([key for key, entry in self.entries.items() if not keys.isdisjoint(entry.static_key)])
+            tqdm.write(f"[TEMP forget_storage] {self.name}: {evicted} graphs evicted <- " + " <- ".join(f"{f.name}:{f.lineno}" for f in traceback.extract_stack(limit=7)[:-1][::-1]))
         if keys:
             for key in [key for key, entry in self.entries.items() if not keys.isdisjoint(entry.static_key)]:
                 self._evict(key)

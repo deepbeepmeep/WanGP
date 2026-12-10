@@ -180,19 +180,35 @@ def excluded_names(model):
     return {name for name, _ in model.named_modules() if any(name == prefix or name.startswith(prefix + ".") for prefix in prefixes)}
 
 
-_memcpy = None
+_memcpy = _memcpy_2d = None
+
+
+class _Copy2D(ctypes.Structure):  # CUDA_MEMCPY2D
+    _fields_ = [("srcXInBytes", ctypes.c_size_t), ("srcY", ctypes.c_size_t), ("srcMemoryType", ctypes.c_int), ("srcHost", ctypes.c_void_p), ("srcDevice", ctypes.c_uint64),
+                ("srcArray", ctypes.c_void_p), ("srcPitch", ctypes.c_size_t), ("dstXInBytes", ctypes.c_size_t), ("dstY", ctypes.c_size_t), ("dstMemoryType", ctypes.c_int),
+                ("dstHost", ctypes.c_void_p), ("dstDevice", ctypes.c_uint64), ("dstArray", ctypes.c_void_p), ("dstPitch", ctypes.c_size_t), ("WidthInBytes", ctypes.c_size_t), ("Height", ctypes.c_size_t)]
 
 
 def _stream_handle(stream):
     """The handle of a stream for direct copies from locked RAM (a round makes dozens, and PyTorch's copy_ costs the decoding thread its views and dispatch), None on HIP, where they go through PyTorch."""
-    global _memcpy
+    global _memcpy, _memcpy_2d
     if torch.version.hip is not None:
         return None
     if _memcpy is None:
-        _memcpy = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1").cuMemcpyHtoDAsync_v2
+        driver = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+        _memcpy = driver.cuMemcpyHtoDAsync_v2
         _memcpy.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
         _memcpy.restype = ctypes.c_int
+        _memcpy_2d = driver.cuMemcpy2DAsync_v2
+        _memcpy_2d.argtypes = [ctypes.POINTER(_Copy2D), ctypes.c_void_p]
+        _memcpy_2d.restype = ctypes.c_int
     return stream.cuda_stream
+
+
+def _copy_rows(destination, destination_pitch, source, source_pitch, width, rows, stream):
+    """rows of width bytes from locked RAM to the GPU in one driver call (a part of a run of experts to their slots): 0 on success."""
+    copy = _Copy2D(srcMemoryType=1, srcHost=source, srcPitch=source_pitch, dstMemoryType=2, dstDevice=destination, dstPitch=destination_pitch, WidthInBytes=width, Height=rows)
+    return _memcpy_2d(ctypes.byref(copy), stream)
 
 
 def _copy_moves(base, moves):
@@ -1640,7 +1656,7 @@ class Residency:
                 offset = 0
                 for klass, count in layout:
                     end = offset + count * self.slot_bytes[klass]
-                    self.free_slots[klass].extend((slab, pos) for pos in range(offset, end, self.slot_bytes[klass]))
+                    self.free_slots[klass].extend((slab, pos) for pos in reversed(range(offset, end, self.slot_bytes[klass])))  # taken from the end: by rising offsets
                     offset = end
         except torch.OutOfMemoryError:
             # Another allocation can take the measured room. Nothing has been uploaded yet.
@@ -1665,7 +1681,7 @@ class Residency:
             self.next_slab += 1
             self.slabs[slab.id] = slab
             self.nbytes += ELASTIC_SLAB
-            slots += [(slab, offset) for offset in range(0, slab.nbytes - size + 1, size)]
+            slots += [(slab, offset) for offset in reversed(range(0, slab.nbytes - size + 1, size))]  # taken from the end: neighbouring experts in rising slots (_upload_slots copies such runs at once)
         slab, offset = slots.pop()
         slab.members.add(index)
         self.slab_of[index] = slab.id
@@ -1986,6 +2002,34 @@ class Residency:
                     if armed[slot]:
                         transfers[slot].synchronize()  # the transfers that read this buffer last have completed
                     chosen = sorted(((self._take_slot(self.first[bank] + expert), bank, expert) for bank, expert in batch), key=lambda item: (item[0].slab.id, item[0].offset))
+                    if all(bank in self.locked or (bank, expert) in self.hot for _, bank, expert in chosen) and (stream := _stream_handle(torch.cuda.current_stream())) is not None:
+                        # all in locked RAM (pin_banks, pin_hot): the GPU reads each part in place at the bus' speed, without the CPU copy into the staging buffers
+                        # (about 11 GB/s). A run of a locked bank's neighbouring experts in neighbouring slots: one strided copy per part (a copy per part of each
+                        # expert held this thread 19 us a call, 0.6 s for 30,000 parts, and the bus at 31 GB/s instead of 34)
+                        first = 0
+                        for place in range(1, len(chosen) + 1):
+                            target, bank, expert = chosen[place - 1]
+                            if place < len(chosen) and (bank, expert) not in self.hot:
+                                following, next_bank, next_expert = chosen[place]
+                                if next_bank is bank and next_expert == expert + 1 and (bank, next_expert) not in self.hot and following.slab is target.slab and following.offset == target.offset + size:
+                                    continue
+                            head, head_bank, head_expert = chosen[first]
+                            if place - first == 1:
+                                for start, address, nbytes in self._expert_parts(head_bank, head_expert):
+                                    if _memcpy(head.slab.base + head.offset + start, address, nbytes, stream):
+                                        raise RuntimeError(f"Expert upload of {self.model_id}: cuMemcpyHtoDAsync failed")
+                            else:
+                                for start, address, nbytes in self.sources[head_bank]:
+                                    if _copy_rows(head.slab.base + head.offset + start, size, address + head_expert * nbytes, nbytes, nbytes, place - first, stream):
+                                        raise RuntimeError(f"Expert upload of {self.model_id}: cuMemcpy2DAsync failed")
+                            first = place
+                        for target, bank, expert in chosen:
+                            bank._place(expert, target)
+                            self.loaded[(bank, expert)] = None
+                        sent[0] += len(chosen)
+                        report_progress("Preloading Experts", sent[0], len(additions))
+                        progress.update(len(chosen))
+                        continue
                     base = staging[slot].data_ptr()
                     if direct:  # one job: read_direct spreads a run's reads over its own threads
                         futures = [pool.submit(_read_parts, base, staging[slot].numel(), [(address + expert * nbytes, nbytes) for _, bank, expert in chosen for _, address, nbytes in self.sources[bank]])]

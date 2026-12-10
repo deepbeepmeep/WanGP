@@ -100,7 +100,8 @@ class MediaControl:
             self.checkpoint()
 
     def checkpoint(self, *, unload=True):
-        if not (self.gen.get("process_status") or "").startswith("request:"):
+        from shared.utils.model_unload import guard_held
+        if not (self.gen.get("process_status") or "").startswith("request:") or guard_held():  # (loading models: it pauses at the first checkpoint after)
             return
         if pause_checkpoint(self.gen, self.publish, self.live_managers() if unload and not self.loading else ()):
             if not self.gen.get("abort") and self.progress is not None:

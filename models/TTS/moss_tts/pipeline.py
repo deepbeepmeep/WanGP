@@ -48,7 +48,7 @@ class MossTTSPipeline:
         self._early_stop = True
 
     def release_cache(self):
-        cuda_graphs.invalidate()
+        cuda_graphs.invalidate(self.transformer, self.vae)  # its own models' graphs only (not those of the models loaded beside it)
         self.transformer.release_cache()
         self.transformer.layer_completed = None
         self.vae._stop_streaming()

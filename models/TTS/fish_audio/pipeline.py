@@ -83,7 +83,7 @@ class FishAudioPipeline:
     def _release_decoder_caches(self):
         if torch.cuda.is_initialized():
             torch.cuda.current_stream().synchronize()  # a decoding step queued ahead may still run (and its CPU expert jobs)
-        cuda_graphs.invalidate()
+        cuda_graphs.invalidate(self.transformer, self.transformer2, self.vae)  # its own models' graphs only (not those of the models loaded beside it)
         self.transformer.release_cache()
         self.transformer2.release_cache()
 

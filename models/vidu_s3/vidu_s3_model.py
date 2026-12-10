@@ -61,6 +61,7 @@ class ViduS3TextEncoder:
                                                           modelPrefix="encoder" if "int8" in os.path.basename(checkpoint_path).lower() else "model.encoder",
                                                           configKwargs={"is_encoder_decoder": False}, default_dtype=dtype)
         self.model.eval().requires_grad_(False)
+        runtime.lookup_on_cpu(self.model.get_input_embeddings())  # the 1.8 GB token table stays in RAM: mmgp looks up the prompt's rows on the CPU
 
     @torch.inference_mode()
     def encode(self, prompts):
