@@ -38,8 +38,8 @@ DEFAULT_WANGP_URL = "http://127.0.0.1:7860"
 DEFAULT_TELEGRAM_API = "https://api.telegram.org"
 MAX_TELEGRAM_TEXT = 4000  # Telegram rejects more than 4096 UTF-16 code units
 MAX_CAPTION = 1000
-DEFAULT_REQUEST_TIMEOUT = 900.0
-DEFAULT_POLL_INTERVAL = 1.0
+DEFAULT_REQUEST_TIMEOUT = 4 * 60 * 60.0  # long video generations can run for hours
+DEFAULT_POLL_INTERVAL = 2.0
 MAX_TELEGRAM_DOWNLOAD = 20 * 1024 * 1024  # Bot API getFile limit
 MAX_TELEGRAM_UPLOAD = 50 * 1024 * 1024  # sendDocument/sendVideo limit
 
@@ -727,7 +727,7 @@ class DeepyTelegramBot:
             before_ids = {str(item.get("id")) for item in before.get("gallery", []) if isinstance(item, dict)}
             log_message("deepy request", chat_id, text, kind="text")
             self.deepy.submit(text, submission_id)
-            state, reply = self._wait_for_reply(submission_id)
+            state, reply = self._wait_for_reply(submission_id, chat_id)
             answer = html_to_text(str(reply.get("html", ""))) if reply else ""
             if not answer:
                 answer = "Deepy завершил запрос без текстового ответа."
@@ -735,22 +735,26 @@ class DeepyTelegramBot:
             self._reply(chat_id, answer)
             self._send_new_media(chat_id, state, before_ids)
 
-    def _wait_for_reply(self, submission_id: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        deadline = time.monotonic() + self.config.request_timeout
-        last_state: dict[str, Any] = {}
-        while time.monotonic() < deadline:
+    def _wait_for_reply(self, submission_id: str, chat_id: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        started = time.monotonic()
+        deadline = None if self.config.request_timeout <= 0 else started + self.config.request_timeout
+        last_report = 0.0
+        while deadline is None or time.monotonic() < deadline:
             state = self.deepy.state()
-            last_state = state
             messages = state_messages(state)
             if user_message_index(messages, submission_id) is not None:
                 reply = assistant_reply(messages, submission_id)
                 if reply is not None and turn_finished(state):
                     return state, reply
-            if turn_finished(state) and user_message_index(messages, submission_id) is None:
-                # The server may not have accepted the submission yet; keep waiting briefly.
-                pass
+            now = time.monotonic()
+            if now - last_report >= 60.0:
+                status = state_event(state).get("status") or {}
+                text = str(status.get("text") or "").strip() if isinstance(status, dict) else ""
+                elapsed = now - started
+                log_message("deepy wait", chat_id, f"{elapsed / 60:.0f} min; {text or ('busy' if state.get('busy') else 'waiting')}", kind="status")
+                last_report = now
             time.sleep(self.config.poll_interval)
-        raise DeepyTimeout(f"Deepy не ответил за {self.config.request_timeout:.0f} секунд.")
+        raise DeepyTimeout(f"Deepy не ответил за {self.config.request_timeout:.0f} секунд. Увеличь --timeout или поставь 0, чтобы ждать без ограничения.")
 
     def _send_new_media(self, chat_id: int, state: dict[str, Any], before_ids: set[str]) -> None:
         if self.config.send_media == "none":
@@ -827,7 +831,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allowed-users", help="Comma-separated Telegram user ids (TELEGRAM_ALLOWED_USER_IDS)")
     parser.add_argument("--allowed-chats", help="Comma-separated Telegram chat ids (TELEGRAM_ALLOWED_CHAT_IDS)")
     parser.add_argument("--allow-anyone", action="store_true", help="Allow any Telegram user (not recommended)")
-    parser.add_argument("--timeout", type=float, default=float(_env("WANGP_DEEPY_TIMEOUT", DEFAULT_REQUEST_TIMEOUT)), help="Seconds to wait for Deepy")
+    parser.add_argument("--timeout", type=float, default=float(_env("WANGP_DEEPY_TIMEOUT", DEFAULT_REQUEST_TIMEOUT)), help="Seconds to wait for Deepy; 0 waits without a limit")
     parser.add_argument("--poll-interval", type=float, default=float(_env("WANGP_DEEPY_POLL_INTERVAL", DEFAULT_POLL_INTERVAL)), help="Seconds between Deepy state polls")
     parser.add_argument("--send-media", choices=("images", "all", "none"), help="Send generated media back to Telegram")
     parser.add_argument("--telegram-api", help="Telegram Bot API base (TELEGRAM_API_BASE)")

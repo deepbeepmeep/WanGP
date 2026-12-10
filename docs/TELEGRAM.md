@@ -42,7 +42,7 @@ Useful options:
 | `--allowed-users` | `TELEGRAM_ALLOWED_USER_IDS` | Comma-separated Telegram user ids allowed to use Deepy |
 | `--allowed-chats` | `TELEGRAM_ALLOWED_CHAT_IDS` | Comma-separated chat ids allowed to use Deepy |
 | `--allow-anyone` | `TELEGRAM_ALLOW_ANYONE=1` | Allow every Telegram user (not recommended) |
-| `--timeout` | `WANGP_DEEPY_TIMEOUT` | Seconds to wait for a Deepy reply (default 900) |
+| `--timeout` | `WANGP_DEEPY_TIMEOUT` | Seconds to wait for a Deepy reply (default 14400 = 4 hours); `0` waits without a limit |
 | `--send-media` | `TELEGRAM_SEND_MEDIA` | `images` (default), `all`, or `none` |
 | `--telegram-api` | `TELEGRAM_API_BASE` | Telegram Bot API base, for a proxy |
 
@@ -59,6 +59,8 @@ The bot prints every message it receives, every request and reply exchanged with
 ```
 
 Long messages are shortened to 2000 characters in the log. The bot token and the WanGP password are never printed. The log does contain message and reply text, so keep the terminal or service journal restricted to trusted users.
+
+While Deepy works, the bot prints a `[deepy wait]` line every minute with the elapsed time and Deepy's current status. A long video can run for hours: the default wait is 4 hours, and `--timeout 0` (or `WANGP_DEEPY_TIMEOUT=0`) waits without a limit.
 
 ### Find your Telegram id
 

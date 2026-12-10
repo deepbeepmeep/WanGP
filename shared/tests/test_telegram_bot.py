@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import unittest
+from types import SimpleNamespace
 
 from shared.deepy import telegram_bot
 
@@ -83,6 +84,23 @@ class StateTests(unittest.TestCase):
         state["chat"] = json.dumps({"event": event})
         self.assertFalse(telegram_bot.turn_finished(state))
         self.assertTrue(telegram_bot.turn_finished(self._state([])))
+
+    def test_the_default_wait_covers_long_generations(self):
+        self.assertEqual(telegram_bot.DEFAULT_REQUEST_TIMEOUT, 4 * 60 * 60)
+
+    def test_a_zero_timeout_waits_without_a_deadline(self):
+        bot = telegram_bot.DeepyTelegramBot(telegram_bot.BotConfig(token="token", request_timeout=0))
+        state = self._state([
+            {"role": "user", "client_submission_id": "sub", "html": "<p>request</p>"},
+            {"role": "assistant", "html": "<p>answer</p>"},
+        ])
+        bot.deepy = SimpleNamespace(state=lambda: state)
+        try:
+            returned, reply = bot._wait_for_reply("sub", 1)
+        finally:
+            bot._executor.shutdown(wait=False)
+        self.assertIs(returned, state)
+        self.assertEqual(telegram_bot.html_to_text(reply["html"]), "answer")
 
 
 class ConfigTests(unittest.TestCase):
