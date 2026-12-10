@@ -229,7 +229,8 @@
 
     document.addEventListener("load", (event) => {
         const img = event.target;
-        if (!(img instanceof HTMLImageElement) || img.src.startsWith("blob:") || img.src.startsWith("data:")) return;  // stream frames, panel thumbnails
+        // stream frames (blob URLs); a camera preview starts from a blank data: picture (data-wangp-ws), the panel's data: thumbnails get no socket
+        if (!(img instanceof HTMLImageElement) || img.src.startsWith("blob:")) return;
         const state = sockets.get(img);
         if (state) {
             if (img.src === state.shown) return;  // one of its own frames
