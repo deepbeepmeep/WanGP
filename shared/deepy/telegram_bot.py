@@ -335,10 +335,16 @@ class DeepyClient:
         with self._auth_lock:
             if self._logged_in and not force:
                 return
-            state_path = "/deepy/deepy_api/state"
+            state_path = urllib.parse.urlsplit(f"{self.api}/state").path
             login_url = f"{self.root}/auth/login?" + urllib.parse.urlencode({"next": state_path})
-            with self._open(urllib.request.Request(login_url, headers={"Accept": "text/html"})) as response:
-                page = response.read().decode("utf-8", "replace")
+            try:
+                with self._open(urllib.request.Request(login_url, headers={"Accept": "text/html"})) as response:
+                    page = response.read().decode("utf-8", "replace")
+            except DeepyError as exc:
+                if "HTTP 404" in str(exc):
+                    self._logged_in = True  # the password was configured but the server has no --auth
+                    return
+                raise
             match = re.search(r'name="csrf"\s+value="([^"]+)"', page)
             if match is None:
                 raise DeepyError("WanGP did not return its login form (is the password required?)")
