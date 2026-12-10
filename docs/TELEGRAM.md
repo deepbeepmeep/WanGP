@@ -1,0 +1,99 @@
+# Telegram bot for Deepy
+
+`scripts/telegram_deepy_bot.py` forwards Telegram messages and images to the Deepy Web API of a running WanGP server. It is a standalone process: it uses only the Python standard library and does not load any model itself. It keeps one Deepy conversation, the same one the `/deepy/` Web app uses.
+
+## Before you start
+
+1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token.
+2. Start WanGP with the Deepy Web app and, for Deepy on the 3090, `--deepy-gpu 0`:
+
+   ```bash
+   cd /data/Wan2GP
+   .venv/bin/python wgp.py \
+     --server-name 0.0.0.0 \
+     --attention sdpa \
+     --gpu 4,5 \
+     --deepy-gpu 0 \
+     --auth --auth-password SP_PASS
+   ```
+
+   The `--auth` password protects both Gradio and `/deepy/`; the bot signs in with the same password. If your server has no `--auth`, omit `WANGP_PASSWORD` and `--password`.
+
+3. The bot only needs to reach the WanGP web port (7860 above). It does not need a public address for Telegram: it uses long polling.
+
+## Run it
+
+```bash
+cd /data/Wan2GP
+TELEGRAM_BOT_TOKEN='123456:ABC...' \
+TELEGRAM_ALLOWED_USER_IDS='123456789' \
+WANGP_URL='http://127.0.0.1:7860' \
+WANGP_PASSWORD='SP_PASS' \
+.venv/bin/python scripts/telegram_deepy_bot.py
+```
+
+Useful options:
+
+| Option | Environment | Meaning |
+| --- | --- | --- |
+| `--token` | `TELEGRAM_BOT_TOKEN` | Bot token from BotFather (required) |
+| `--wangp-url` | `WANGP_URL` | WanGP root, for example `http://127.0.0.1:7860` (a trailing `/deepy` is accepted) |
+| `--password` | `WANGP_PASSWORD` | WanGP `--auth` password; omit when auth is off |
+| `--allowed-users` | `TELEGRAM_ALLOWED_USER_IDS` | Comma-separated Telegram user ids allowed to use Deepy |
+| `--allowed-chats` | `TELEGRAM_ALLOWED_CHAT_IDS` | Comma-separated chat ids allowed to use Deepy |
+| `--allow-anyone` | `TELEGRAM_ALLOW_ANYONE=1` | Allow every Telegram user (not recommended) |
+| `--timeout` | `WANGP_DEEPY_TIMEOUT` | Seconds to wait for a Deepy reply (default 900) |
+| `--send-media` | `TELEGRAM_SEND_MEDIA` | `images` (default), `all`, or `none` |
+| `--telegram-api` | `TELEGRAM_API_BASE` | Telegram Bot API base, for a proxy |
+
+### Find your Telegram id
+
+Start the bot without an allowlist, send it any message, and read the denial reply: it prints both the `user_id` and the `chat_id`. Add the `user_id` to `TELEGRAM_ALLOWED_USER_IDS` and restart. Delete the denial message if you prefer.
+
+Alternatively, use [@userinfobot](https://t.me/userinfobot) to read your numeric id.
+
+## Security
+
+Deepy is an agent with WanGP's tools: it can generate media, read authorised folders, and run its configured actions. **Always set an allowlist.** A bot token alone is enough for anyone who finds the bot to spend your GPU time and use your WanGP instance. Keep the token and `WANGP_PASSWORD` out of git and shell history where possible; use a service unit or an environment file with restricted permissions.
+
+## Commands
+
+- `/start`, `/help` — usage.
+- `/new` — reset the Deepy conversation (this also resets it in the Web app).
+- `/stop` — stop the current Deepy reply or its running tools.
+- `/status` — show whether Deepy is busy, the active session, and the message count.
+- `/id` — show the Telegram user and chat ids.
+
+Any other text is sent to Deepy. A photo (or an image document) is uploaded to the current Deepy conversation first, then the caption is used as the request; without a caption the bot asks Deepy to describe the image. New images generated during the turn are sent back as Telegram photos; with `--send-media all`, videos and other files are sent as documents too when they fit Telegram's limits.
+
+## Keep it running
+
+A minimal `systemd` unit (adjust paths, user and secrets):
+
+```ini
+[Unit]
+Description=WanGP Deepy Telegram bot
+After=network-online.target
+
+[Service]
+WorkingDirectory=/data/Wan2GP
+Environment=TELEGRAM_BOT_TOKEN=123456:ABC...
+Environment=TELEGRAM_ALLOWED_USER_IDS=123456789
+Environment=WANGP_URL=http://127.0.0.1:7860
+Environment=WANGP_PASSWORD=SP_PASS
+ExecStart=/data/Wan2GP/.venv/bin/python /data/Wan2GP/scripts/telegram_deepy_bot.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Do not put the real token in a world-readable unit file.
+
+## Limitations
+
+- The bot shares the one active Deepy conversation with the `/deepy/` Web app. `/new` affects both. Multi-session mode and per-Telegram-user conversations are not implemented.
+- Text and image input are supported. Voice, video and arbitrary files are not uploaded yet.
+- The bot polls Deepy once per second. Very long Deepy turns keep the Telegram typing indicator alive but may hit `--timeout`; raise it for long generations.
+- If Deepy runs on a different GPU, start WanGP with the intended `--deepy-gpu`; the bot does not choose GPUs.

@@ -1,0 +1,91 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+"""Unit tests for the Telegram-to-Deepy bridge. They use no network."""
+from __future__ import annotations
+
+import json
+import unittest
+
+from shared.deepy import telegram_bot
+
+
+class TextTests(unittest.TestCase):
+    def test_markdown_blocks_are_extracted_without_tools_or_reasoning(self):
+        markup = (
+            "<article class='chat__message'>"
+            "<div class='chat__content-block' data-block-type='reasoning'>thinking about it</div>"
+            "<div class='chat__content-block' data-block-type='markdown'><p>Hello <strong>world</strong>.</p>"
+            "<pre><code>print('ok')</code></pre></div>"
+            "<div class='chat__content-block' data-block-type='tool'>generate_image</div>"
+            "</article>"
+        )
+        text = telegram_bot.html_to_text(markup)
+        self.assertIn("Hello world.", text)
+        self.assertIn("print('ok')", text)
+        self.assertNotIn("thinking about it", text)
+        self.assertNotIn("generate_image", text)
+
+    def test_a_message_without_markdown_blocks_falls_back_to_all_text(self):
+        self.assertEqual(telegram_bot.html_to_text("<p>plain answer</p>"), "plain answer")
+
+    def test_split_text_respects_the_limit(self):
+        text = ("word " * 2500).strip()
+        chunks = telegram_bot.split_text(text, limit=500)
+        self.assertTrue(chunks)
+        self.assertTrue(all(len(chunk) <= 500 for chunk in chunks))
+        self.assertEqual(" ".join(chunks).split(), text.split())
+
+    def test_empty_text_has_no_chunks(self):
+        self.assertEqual(telegram_bot.split_text("   "), [])
+
+
+class StateTests(unittest.TestCase):
+    def _state(self, messages, busy=False):
+        event = {"type": "sync", "messages": messages, "presentation": {"active_message_id": ""}}
+        return {"chat": json.dumps({"event": event}), "busy": busy, "restoration": None}
+
+    def test_state_messages_reads_the_snapshot_json_string(self):
+        state = self._state([{"role": "assistant", "html": "<p>hi</p>"}])
+        self.assertEqual(len(telegram_bot.state_messages(state)), 1)
+
+    def test_assistant_reply_follows_the_submission(self):
+        messages = [
+            {"role": "user", "client_submission_id": "old", "html": "old"},
+            {"role": "assistant", "html": "<p>old reply</p>"},
+            {"role": "user", "client_submission_id": "new", "html": "new"},
+            {"role": "assistant", "html": "<p>new reply</p>"},
+        ]
+        reply = telegram_bot.assistant_reply(messages, "new")
+        self.assertIsNotNone(reply)
+        self.assertEqual(telegram_bot.html_to_text(reply["html"]), "new reply")
+        self.assertIsNone(telegram_bot.assistant_reply(messages, "missing"))
+
+    def test_turn_is_not_finished_while_busy_or_active(self):
+        state = self._state([], busy=True)
+        self.assertFalse(telegram_bot.turn_finished(state))
+        state = self._state([])
+        state["busy"] = False
+        state["restoration"] = {"pending": True}
+        self.assertFalse(telegram_bot.turn_finished(state))
+        state = self._state([])
+        event = json.loads(state["chat"])["event"]
+        event["presentation"]["active_message_id"] = "message"
+        state["chat"] = json.dumps({"event": event})
+        self.assertFalse(telegram_bot.turn_finished(state))
+        self.assertTrue(telegram_bot.turn_finished(self._state([])))
+
+
+class ConfigTests(unittest.TestCase):
+    def test_base_url_accepts_the_deepy_path(self):
+        self.assertEqual(telegram_bot.normalise_base_url("http://host:7860/deepy/"), "http://host:7860")
+        self.assertEqual(telegram_bot.normalise_base_url("host:7860"), "http://host:7860")
+        self.assertEqual(telegram_bot.normalise_base_url("https://host/prefix/deepy"), "https://host/prefix")
+
+    def test_id_set_parsing(self):
+        self.assertEqual(telegram_bot.parse_id_set("1, 2;3"), frozenset({1, 2, 3}))
+        self.assertEqual(telegram_bot.parse_id_set(""), frozenset())
+        with self.assertRaises(ValueError):
+            telegram_bot.parse_id_set("1,abc")
+
+
+if __name__ == "__main__":
+    unittest.main()

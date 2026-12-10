@@ -381,6 +381,10 @@ The Web app has tabs for **Chat**, **Image/video**, **Audio**, and **Settings**.
 
 For an app-like view on iPhone, open the Deepy address in Safari and choose **Share > Add to Home Screen**. On Android, use **Install app** or **Add to home screen**. The connection overlay tells you when the phone loses contact with WanGP and disappears after reconnection.
 
+### Telegram
+
+A standalone Telegram bot can forward text and images to this Deepy conversation and send the replies back: see [Telegram bot for Deepy](TELEGRAM.md). It uses the same web password and shares the active conversation with the Web app.
+
 ### Protect network access
 
 See [Authentication, HTTPS, and Reverse Proxies](AUTHENTICATION.md) for the shared Gradio/Deepy password login, session behavior, and network protection.
