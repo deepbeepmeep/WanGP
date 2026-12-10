@@ -1155,6 +1155,7 @@ class LiveStream:
         # instructions its viewers send (take_instructions), and the reference images they can pick (those of the generation, then the
         # ones they add)
         self.controls, self.reference_images, self._instructions = controls, list(references), []
+        self.on_take = None  # on_take(batches): called as the model takes instructions (after its read of the chunk they start at)
         # listen: (audio file, its first sample's time on the frames' clock) the live view plays with the frames it shows
         self.listen = listen
         self.stats = StreamStats(fps) if stats else None  # figures drawn on the streamed frames only
@@ -1238,6 +1239,8 @@ class LiveStream:
         """The instructions sent since the last call, the newest batch last (a list of batches; each batch, one viewer's Send)."""
         with self._condition:
             batches, self._instructions = self._instructions, []
+        if batches and self.on_take is not None:
+            self.on_take(batches)
         return batches
 
     @property
