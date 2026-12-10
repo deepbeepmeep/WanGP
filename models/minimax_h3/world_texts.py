@@ -69,3 +69,44 @@ H3_WORLD_DEEPY_PROMPT_INFOS = """Prompt: the scene as one continuous take (place
 allowed, no cuts, no timestamps, no <Picture N>, no camera moves: the instructions add them). Then one instruction per line: [Forward]
 [Backward] [Left] [Right] [Look_Left] [Look_Right] [Look_Up] [Look_Down] [Jump] [Sprint] [Crouch] [Wait], + to combine,
 optional length in seconds (whole 4.25 s moves), [Event] followed by what happens during that move."""
+
+SOLARWM_INFOS = """### What it makes
+A scene you walk through with a precise camera: it starts from your image and its description, then each move adds video whose camera
+follows the keys held, 0.7 s (17 frames) at a time, as one continuous shot. It runs SolarWM's camera and memory adapters on the pruned
+H3 model, at 832x480 by default. The world is saved in the **Worlds** gallery, where **Explore** continues it with the keyboard: **W A S D**
+walk and step sideways, the **arrows** turn and tilt the view. Keys pressed while a move is being generated make the next moves, in order.
+
+### Inputs
+- **Start Image** (required for a new world): the first view.
+- **Prompt**: a description of the scene (plain sentences: places, materials, light), then optional instruction lines that move the
+  camera: `[Forward]`, `[Backward]`, `[Left]`, `[Right]`, `[Look_Left]`, `[Look_Right]`, `[Look_Up]`, `[Look_Down]`, `[Wait]`, joined
+  with `+` (`[Forward+Look_Right]`). Each instruction lasts 0.7 s unless it gives a length: `[Forward 3s]`. Without instructions the
+  camera stays still for the selected length.
+- **Continue a World**: a world of the Worlds gallery to extend with the prompt's instructions; the description can be left out.
+
+### Camera and memory
+The camera moves by fixed speeds (walking speed, a steady turn), so a move always goes as far as its keys say, whatever the picture.
+Each new part sees the last 3.5 s and, once the walk is longer, the 5 older frames whose viewpoint best matches where the camera is
+going: coming back to a place brings it back as it was.
+
+### Limits
+- The description is set when the world starts: there are no text events, and the video has no sound.
+- About 5 s of generation per 0.7 s of video at 832x480 on an RTX 5090 with the model kept in VRAM (slower when it streams from RAM):
+  explore by short moves.
+- Trained at 1344x768; smaller sizes work but were checked on few scenes."""
+
+SOLARWM_PROMPT_INFOS = """Describe the place, not a story: the layout, materials, lighting and what stays fixed, in plain sentences, as the camera will move
+through it. Example:
+`A snow-covered village square surrounded by timber houses with steep roofs, a covered well and fenced paths. Pale overcast light,
+warm window glow. The houses, fences and paths stay fixed.`
+Then one line per move: `[Forward 2s]`, `[Forward+Look_Right]`, `[Look_Left 1.5s]`, `[Backward]`, `[Wait]`."""
+
+SOLARWM_DEEPY_INFOS = """SolarWM-H3 world model (task gen_world): camera-controlled causal video from a start image (`image_prompt_type` "S", image_start
+required for a new world) and a scene description; 17 frames (0.71 s at 24 fps) per chunk, 4 fixed steps, no guidance, no sound, no
+text events. The camera follows keys at fixed speeds; each chunk sees the last 5 chunks plus 5 older frames retrieved by camera overlap,
+so revisited places persist. `custom_guide` takes a .wgpworld to continue; `world_output` "world" saves the world file. Default
+832x480; trained at 1344x768. Cost: about 5 s per chunk on an RTX 5090 with weights in VRAM."""
+
+SOLARWM_DEEPY_PROMPT_INFOS = """`prompt`: a plain description of a static place (layout, materials, light), then optional instruction lines, one move each:
+`[Forward]`, `[Backward]`, `[Left]`, `[Right]`, `[Look_Left]`, `[Look_Right]`, `[Look_Up]`, `[Look_Down]`, `[Wait]`, combined with `+`,
+with an optional length (`[Forward 3s]`; default 0.71 s). No `[Event]`. Without instructions, `video_length` frames of a still camera."""

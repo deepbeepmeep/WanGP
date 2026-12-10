@@ -437,7 +437,7 @@
 #mediaflow-app .mf-status-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 #mediaflow-app .mf-pill { display: inline-flex; align-items: center; gap: 7px; height: 26px; padding: 0 11px 0 9px; border-radius: 99px; font-size: 12.5px; font-weight: 650; color: var(--mf-text); background: var(--mf-surface); border: 1px solid var(--mf-line-strong); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #mediaflow-app .mf-pill i { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--mf-muted); }
-#mediaflow-app .mf-status[data-tone="running"] .mf-pill i { background: var(--mf-accent); box-shadow: 0 0 0 0 var(--mf-ring); animation: mf-pulse 1.4s ease-out infinite; }
+#mediaflow-app .mf-status[data-tone="running"] .mf-pill i { background: var(--mf-accent); box-shadow: 0 0 0 0 var(--mf-ring); animation: mf-pulse 1.6s var(--mf-pulse-steps, steps(3)) infinite; }
 #mediaflow-app .mf-status[data-tone="done"] .mf-pill i { background: var(--mf-green); }
 #mediaflow-app .mf-status[data-tone="error"] .mf-pill i { background: var(--mf-red); }
 #mediaflow-app .mf-status[data-tone="warn"] .mf-pill i { background: var(--mf-amber); }
@@ -453,7 +453,10 @@
 #mediaflow-app .mf-meter.thin { height: 5px; }
 #mediaflow-app .mf-meter.thin > span { background: linear-gradient(90deg, var(--mf-accent-3), var(--mf-accent)); }
 #mediaflow-app .mf-meter.batch > span { background: linear-gradient(90deg, #13a56b, #3ddc97); }
-#mediaflow-app .mf-status[data-tone="running"] .mf-meter > span { background-size: 200% 100%; animation: mf-flow 2.4s linear infinite; }
+#mediaflow-app .mf-status[data-tone="running"] .mf-meter > span { background-size: 200% 100%; animation: mf-flow 2.4s var(--mf-flow-steps, steps(6)) infinite; }
+/* Both move by steps on one grid (2.5 pictures a second): an indicator that moves at every frame takes GPU time from the run it reports.
+   10 pictures a second when the browser draws the page with a GPU (class set by WanGP's page_gpu.js): a picture costs less there. */
+:root.wangp-gpu-page { --mf-pulse-steps: steps(12); --mf-flow-steps: steps(24); }
 #mediaflow-app .mf-status-text { font-size: 12.5px; color: var(--mf-text-2); line-height: 1.45; overflow-wrap: anywhere; }
 #mediaflow-app .mf-status-text.muted { color: var(--mf-muted); }
 #mediaflow-app .mf-status.batch { background: var(--mf-surface); }
@@ -518,7 +521,7 @@
 #mediaflow-app .mf-tile span { display: block; color: var(--mf-muted); font-size: 12.5px; line-height: 1.4; margin-top: 2px; }
 
 @keyframes mf-fade { from { opacity: 0; } }
-@keyframes mf-pulse { 0% { box-shadow: 0 0 0 0 rgba(79, 107, 246, .45); } 70% { box-shadow: 0 0 0 7px rgba(79, 107, 246, 0); } 100% { box-shadow: 0 0 0 0 rgba(79, 107, 246, 0); } }
+@keyframes mf-pulse { 0% { box-shadow: 0 0 0 0 rgba(79, 107, 246, .45); } 75%, 100% { box-shadow: 0 0 0 7px rgba(79, 107, 246, 0); } }
 @keyframes mf-flow { from { background-position: 0% 0; } to { background-position: -200% 0; } }
 
 @media (max-width: 900px) {

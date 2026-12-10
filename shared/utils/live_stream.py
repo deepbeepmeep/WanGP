@@ -1,0 +1,1483 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+"""Live video streams for models that edit or generate video chunk after chunk while the generation runs.
+
+- A source gives a model its input frames as it goes (open_source), with the time of each frame on the source's clock:
+  - a video file read at the model's pace, frames resampled to the model's frame rate and resized to the size it asks for (FileSource);
+  - a camera (`camera://<device>`) or a video file played as a camera (`camera://file:<path>`), or a video file read with frame skipping:
+    frames given on a wall clock, the newest ones when the model is slower than real time (ClockedSource).
+  A camera reaches the model as a Control Video given as a camera address: the camera picker of the Control Video input (model def
+  `camera_guide`) fills that input with a short placeholder video holding the address in its metadata (camera_placeholder), and WanGP
+  hands the address to the model instead of reading the video.
+- A LiveStream shows the frames a model publishes in the browser while the generation runs and records them in a video file
+  (stream.close() returns its path, to be handed to WanGP as samples["video_file"]). It is listed in the video gallery as soon as its
+  first frame is published (callback(latent=stream.preview())): the gallery item, a JPEG placeholder, plays the live MJPEG stream (served
+  for that file's URL while the stream lives), and WanGP puts the recording in its place at the end (gallery_file()). With stats=True the
+  streamed frames (not the recording) carry the stream's figures in their upper left corner (StreamStats).
+Models declare `streaming_output: True` in their model def and read their Control Video themselves (`skip_video_guide_preprocess`)."""
+import contextlib
+import functools
+import glob
+import hashlib
+import io
+import os
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from fractions import Fraction
+from urllib.parse import parse_qsl
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from shared.tinyvae.media import VideoPreview
+
+ROUTE = "/gradio_api/wangp_stream"
+CAMERA_PREFIX = "camera://"
+SIMULATED_CAMERA = "file:"  # camera://file:<path>: a video file played as a camera (tests, demos)
+PLACEHOLDER_MAX_BYTES = 512 * 1024
+MILLISECONDS = Fraction(1, 1000)  # the time base of timed recordings
+CAMERA_SILENCE_SECONDS = 10  # a camera that sends nothing for this long ends the edit with an error
+_LIVE_NAME = re.compile(r"wangp_live_([0-9a-f]{32})\.jpg$")
+_streams = {}
+_streams_lock = threading.Lock()
+_gallery_files = {}  # recording path -> the gallery placeholder it replaces
+# a static "LIVE" mark on the gallery items of live streams (thumbnail and enlarged view)
+GALLERY_CSS = """
+#gallery .preview > .media-button:has(> img[src*="wangp_live_"], > img[data-wangp-live]) { position: relative; }
+#gallery .preview > .media-button:has(> img[src*="wangp_live_"], > img[data-wangp-live])::after {
+    content: "LIVE"; position: absolute; top: 6px; left: 6px; z-index: 5; padding: 1px 6px; border-radius: 3px; pointer-events: none;
+    background: #d62c2c; color: white; font-size: 11px; font-weight: 700; letter-spacing: 0.05em;
+}
+"""
+_installed = False
+
+
+# ---------------------------------------------------------------------------------------------------------------- cameras
+
+def camera_address(value):
+    """The camera a Control Video stands for: a "camera://<device>" address, or the placeholder video the camera picker made for one (the
+    address in its metadata); None for an ordinary video."""
+    if not isinstance(value, str):
+        return None
+    if value.startswith(CAMERA_PREFIX):
+        return value
+    if not value.lower().endswith(".mp4") or not os.path.isfile(value) or os.path.getsize(value) > PLACEHOLDER_MAX_BYTES:
+        return None
+    import av
+    try:
+        with av.open(value) as container:
+            address = container.metadata.get("comment", "")
+    except av.FFmpegError:  # any small mp4 the user gives
+        return None
+    return address if address.startswith(CAMERA_PREFIX) else None
+
+
+def camera_label(address):
+    target = address[len(CAMERA_PREFIX):]
+    return f"Simulated Camera: {os.path.basename(target[len(SIMULATED_CAMERA):])}" if target.startswith(SIMULATED_CAMERA) else f"Camera: {target.split('?')[0]}"
+
+
+def list_cameras():
+    """(label, address) of the cameras of this machine (DirectShow on Windows, AVFoundation on macOS, Video4Linux elsewhere)."""
+    if sys.platform.startswith("linux"):
+        return [(f"Camera: {path}", CAMERA_PREFIX + path) for path in sorted(glob.glob("/dev/video*"))]
+    from shared.utils.video_decode import resolve_media_binary
+    ffmpeg = resolve_media_binary("ffmpeg") or "ffmpeg"
+    if sys.platform == "darwin":
+        output = subprocess.run([ffmpeg, "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""], capture_output=True, text=True, errors="replace").stderr
+        video = output.split("video devices:")[-1].split("audio devices:")[0]
+        return [(f"Camera: {name}", CAMERA_PREFIX + index) for index, name in re.findall(r"\[(\d+)\] (.+)", video)]
+    output = subprocess.run([ffmpeg, "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"], capture_output=True, text=True, errors="replace").stderr
+    return [(f"Camera: {name}", CAMERA_PREFIX + name) for name in re.findall(r'"([^"]+)" \(video\)', output)]
+
+
+def _camera_card(label, address):
+    """The picture of a camera placeholder: what the Control Video input shows for a camera."""
+    image = Image.new("RGB", (640, 360), (28, 30, 36))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((250, 70, 390, 160), radius=16, outline=(230, 230, 235), width=6)
+    draw.ellipse((290, 85, 350, 145), outline=(230, 230, 235), width=6)
+    draw.polygon([(390, 100), (430, 80), (430, 150), (390, 130)], outline=(230, 230, 235), fill=(230, 230, 235))
+    draw.ellipse((262, 80, 276, 94), fill=(220, 50, 50))
+    for y, text, size in ((190, label, 26), (235, address, 16), (275, "Read live when the generation starts", 18)):
+        font = ImageFont.load_default(size=size)
+        width = draw.textlength(text, font=font)
+        if width > 600:  # long addresses: their end, where the device or file name is
+            while text and draw.textlength("..." + text, font=font) > 600:
+                text = text[1:]
+            text, width = "..." + text, draw.textlength("..." + text, font=font)
+        draw.text(((640 - width) / 2, y), text, font=font, fill=(230, 230, 235))
+    return image
+
+
+def camera_placeholder(address):
+    """A one second still video standing for a camera in a Control Video input, its address in the file's metadata (camera_address)."""
+    import av
+    folder = os.path.join(tempfile.gettempdir(), "wangp_cameras")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"camera_{hashlib.sha1(address.encode('utf-8')).hexdigest()[:16]}.mp4")
+    if os.path.isfile(path):
+        return path
+    card = av.VideoFrame.from_image(_camera_card(camera_label(address), address))
+    temporary = path[:-4] + f"_{uuid.uuid4().hex[:8]}.mp4"
+    with av.open(temporary, "w") as container:
+        container.metadata["comment"] = address
+        stream = container.add_stream("libx264", rate=24, options={"crf": "30"})
+        stream.width, stream.height, stream.pix_fmt = 640, 360, "yuv420p"
+        for index in range(24):
+            card.pts = index
+            container.mux(stream.encode(card))
+        container.mux(stream.encode(None))
+    os.replace(temporary, path)
+    return path
+
+
+def _device_input(device):
+    """av.open arguments of a camera: its name (DirectShow), index (AVFoundation) or path (Video4Linux), with optional demuxer options after
+    "?" (camera://Some Camera?video_size=1280x720&framerate=30)."""
+    name, _, options = device.partition("?")
+    options = dict(parse_qsl(options))
+    options.pop("audio", None)  # the microphone recorded with it (camera_microphone)
+    if sys.platform == "win32":
+        if "video_size" not in options:
+            options = {**_capture_mode(name), **options}
+        return f"video={name}", "dshow", {"rtbufsize": "64M", **options}
+    return name, "avfoundation" if sys.platform == "darwin" else "v4l2", options
+
+
+@functools.cache
+def camera_microphone(device):
+    """The microphone recorded with a camera (DirectShow): the one whose name holds the camera's (a webcam's own microphone), else the first
+    one; None elsewhere or without any. A camera address may name it: camera://Name?audio=Microphone name (audio=none: no sound)."""
+    name, _, options = device.partition("?")
+    chosen = dict(parse_qsl(options)).get("audio")
+    if chosen is not None:
+        return None if chosen.lower() == "none" else chosen
+    if sys.platform != "win32":
+        return None
+    from shared.utils.video_decode import resolve_media_binary
+    listing = subprocess.run([resolve_media_binary("ffmpeg"), "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
+                             capture_output=True, text=True, errors="replace", timeout=20).stderr
+    microphones = re.findall(r'"([^"]+)" \(audio\)', listing)
+    return next((mic for mic in microphones if name.lower() in mic.lower()), microphones[0] if microphones else None)
+
+
+class _Microphone:
+    """A microphone recorded to a WAV file (48 kHz stereo) on a thread, with the wall time (time.perf_counter) of its first sample."""
+
+    def __init__(self, name):
+        handle, self.path = tempfile.mkstemp(suffix=".wav", prefix="wangp_microphone_")
+        os.close(handle)
+        self.name, self.start, self._stop = name, None, threading.Event()
+        self._thread = threading.Thread(target=self._run, name="Live Microphone", daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        import av
+        import wave
+        try:
+            with av.open(f"audio={self.name}", format="dshow", options={"rtbufsize": "16M"}) as container, wave.open(self.path, "wb") as output:
+                output.setnchannels(2)
+                output.setsampwidth(2)
+                output.setframerate(48000)
+                resampler = av.AudioResampler(format="s16", layout="stereo", rate=48000)
+                for frame in container.decode(audio=0):
+                    if self.start is None:  # the frame arrives with its last sample
+                        self.start = time.perf_counter() - frame.samples / frame.sample_rate
+                    for chunk in resampler.resample(frame):
+                        output.writeframes(chunk.to_ndarray().tobytes())
+                    if self._stop.is_set():
+                        return
+        except Exception as error:  # no sound in the recording, the edit goes on
+            print(f"Microphone {self.name}: {error}")
+
+    def stop(self):
+        """Stops the recording: (WAV path, wall time of its first sample), None when nothing was recorded."""
+        self._stop.set()
+        self._thread.join(timeout=3)
+        return None if self.start is None else (self.path, self.start)
+
+    def discard(self):
+        self.stop()
+        if os.path.exists(self.path):
+            os.remove(self.path)
+
+
+# ---------------------------------------------------------------------------------------------------------------- microphones
+
+MICROPHONE_PREFIX = "microphone://"  # microphone://<device>, or microphone://file:<path> (an audio file played as a microphone: tests, demos)
+
+
+def list_microphones():
+    """(label, address) of the microphones of this machine (DirectShow on Windows, AVFoundation on macOS, the default ALSA input elsewhere)."""
+    from shared.utils.video_decode import resolve_media_binary
+    ffmpeg = resolve_media_binary("ffmpeg") or "ffmpeg"
+    if sys.platform.startswith("linux"):
+        return [("Microphone: default", MICROPHONE_PREFIX + "default")]
+    if sys.platform == "darwin":
+        output = subprocess.run([ffmpeg, "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""], capture_output=True, text=True, errors="replace").stderr
+        return [(f"Microphone: {name}", MICROPHONE_PREFIX + index) for index, name in re.findall(r"\[(\d+)\] (.+)", output.split("audio devices:")[-1])]
+    output = subprocess.run([ffmpeg, "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"], capture_output=True, text=True, errors="replace").stderr
+    return [(f"Microphone: {name}", MICROPHONE_PREFIX + name) for name in re.findall(r'"([^"]+)" \(audio\)', output)]
+
+
+MICROPHONE_FOLDER = os.path.join(tempfile.gettempdir(), "wangp_microphones")
+
+
+def microphone_placeholder(address):
+    """A one second silent WAV standing for a microphone in an audio input (its address in a file of the same name in the placeholders'
+    folder: the audio input hands the model a copy of the WAV, named as it is)."""
+    import wave
+    folder = MICROPHONE_FOLDER
+    os.makedirs(folder, exist_ok=True)
+    target = address[len(MICROPHONE_PREFIX):]
+    name = re.sub(r"[^A-Za-z0-9]+", "_", os.path.basename(target[len(SIMULATED_CAMERA):]) if target.startswith(SIMULATED_CAMERA) else target).strip("_")[:40]
+    path = os.path.join(folder, f"live_microphone_{name}_{hashlib.sha1(address.encode('utf-8')).hexdigest()[:8]}.wav")
+    with open(path[:-4] + ".address", "w", encoding="utf-8") as handle:
+        handle.write(address)
+    if not os.path.isfile(path):
+        with wave.open(path, "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(16000)
+            output.writeframes(bytes(32000))
+    return path
+
+
+def microphone_address(value):
+    """The microphone an audio input stands for: a "microphone://<device>" address, or the placeholder the microphone picker made; None for
+    an ordinary audio file."""
+    if not isinstance(value, str):
+        return None
+    if value.startswith(MICROPHONE_PREFIX):
+        return value
+    sidecar = os.path.join(MICROPHONE_FOLDER, os.path.splitext(os.path.basename(value))[0] + ".address")
+    if not os.path.basename(value).startswith("live_microphone_") or not os.path.isfile(sidecar):
+        return None
+    with open(sidecar, encoding="utf-8") as handle:
+        address = handle.read().strip()
+    return address if address.startswith(MICROPHONE_PREFIX) else None
+
+
+class LiveMicrophone:
+    """A microphone (or an audio file played on a clock: microphone://file:<path>) read live: read(samples) waits for the next samples, as
+    (channels, samples) float32 at rate; what was read is kept as the recording's soundtrack (soundtrack(): a WAV of exactly those samples)."""
+
+    def __init__(self, address, rate=48000, channels=2):
+        self.address, self.rate, self.channels = address, rate, channels
+        self._pending, self._kept, self._condition, self._stop, self._error, self._ended = [], [], threading.Condition(), threading.Event(), None, False
+        self._thread = threading.Thread(target=self._run, name="Live Microphone", daemon=True)
+        self._thread.start()
+
+    def _open(self):
+        import av
+        target = self.address[len(MICROPHONE_PREFIX):]
+        if target.startswith(SIMULATED_CAMERA):
+            return av.open(target[len(SIMULATED_CAMERA):]), True
+        if sys.platform == "win32":  # small capture buffers: the audio reaches the model without delay
+            return av.open(f"audio={target}", format="dshow", options={"rtbufsize": "1M", "audio_buffer_size": "40"}), False
+        return av.open(target, format="avfoundation" if sys.platform == "darwin" else "alsa"), False
+
+    def _run(self):
+        import av
+        try:
+            container, simulated = self._open()
+            with container:
+                resampler = av.AudioResampler(format="fltp", layout="stereo" if self.channels == 2 else "mono", rate=self.rate)
+                start, played = time.perf_counter(), 0
+                for frame in container.decode(audio=0):
+                    for chunk in resampler.resample(frame):
+                        samples = chunk.to_ndarray().astype(np.float32)
+                        if simulated:  # a file plays at its own pace
+                            played += samples.shape[1]
+                            time.sleep(max(0.0, start + played / self.rate - time.perf_counter()))
+                        with self._condition:
+                            self._pending.append(samples)
+                            self._condition.notify_all()
+                    if self._stop.is_set():
+                        return
+        except Exception as error:
+            self._error = error
+        finally:
+            with self._condition:
+                self._ended = True
+                self._condition.notify_all()
+
+    def read(self, samples, timeout=CAMERA_SILENCE_SECONDS):
+        """The next samples (channels, samples) float32, waiting for them; None once the source has ended (a file played to its end)."""
+        deadline = time.perf_counter() + timeout
+        with self._condition:
+            while sum(piece.shape[1] for piece in self._pending) < samples and not self._ended:
+                if time.perf_counter() > deadline:
+                    raise RuntimeError(f"The microphone sent no sound for {timeout} s")
+                self._condition.wait(0.1)
+            if self._error is not None:
+                raise self._error
+            if not self._pending:
+                return None
+            audio = np.concatenate(self._pending, axis=1)
+            taken, rest = audio[:, :samples], audio[:, samples:]
+            self._pending = [rest] if rest.shape[1] else []
+        if taken.shape[1] < samples:
+            taken = np.pad(taken, ((0, 0), (0, samples - taken.shape[1])))
+        self._kept.append(taken)
+        return taken
+
+    def soundtrack(self):
+        """A WAV of the samples read so far (the recording's soundtrack: its first sample is the first one the model read) and 0.0 (its
+        place on the frames' clock, as ClockedSource.soundtrack gives), None when nothing was read."""
+        import wave
+        if not self._kept:
+            return None
+        handle, path = tempfile.mkstemp(suffix=".wav", prefix="wangp_microphone_")
+        os.close(handle)
+        audio = (np.clip(np.concatenate(self._kept, axis=1), -1, 1) * 32767).round().astype(np.int16)
+        with wave.open(path, "wb") as output:
+            output.setnchannels(self.channels)
+            output.setsampwidth(2)
+            output.setframerate(self.rate)
+            output.writeframes(audio.T.tobytes())
+        return path, 0.0
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=3)
+
+
+# ------------------------------------------------------------------------------------------------------------------ audio feeds
+
+FEED_PREFIX = MICROPHONE_PREFIX + "feed:"  # microphone://feed:<id>: audio a program sends (create_feed), read as a microphone
+_feeds, _feeds_lock = {}, threading.Lock()
+
+
+def create_feed(rate=48000, channels=2, lead=0.25, turn=None, idle_reads=0, on_idle=None):
+    """A LiveFeed, and the placeholder audio file that stands for it in a generation's settings (an audio input, as a microphone's)."""
+    feed = LiveFeed(FEED_PREFIX + uuid.uuid4().hex, rate, channels, lead, turn, idle_reads, on_idle)
+    return feed, microphone_placeholder(feed.address)
+
+
+class GpuTurn:
+    """The GPU shared in turns between a model reading a LiveFeed and the program feeding it (a speech synthesizer, a transcriber): never
+    both at once (MMGP's graph scopes and captures are process-wide). The model holds the turn from its LiveFeed's attach() and gives it while
+    it waits in read() for its pace; the program takes it with hold() and, at its own step boundaries, pause() hands it back to a model that
+    waits for it until the model waits again."""
+
+    def __init__(self):
+        self._condition, self._owner, self._model_waiting, self._closed = threading.Condition(), None, False, False
+
+    def model_acquire(self):
+        with self._condition:
+            self._model_waiting = True
+            while self._owner not in (None, "model") and not self._closed:
+                self._condition.wait()
+            self._owner, self._model_waiting = "model", False
+            self._condition.notify_all()
+
+    def model_release(self):
+        with self._condition:
+            if self._owner == "model":
+                self._owner = None
+                self._condition.notify_all()
+
+    def _take(self, token):
+        while self._owner not in (None, token) and not self._closed:
+            self._condition.wait()
+        self._owner = token
+
+    @contextlib.contextmanager
+    def hold(self):
+        """The GPU for the program until the block ends: yields a handle whose pause() lets a waiting model run its step first."""
+        handle = _TurnHandle(self)
+        with self._condition:
+            self._take(handle)
+        try:
+            yield handle
+        finally:
+            with self._condition:
+                if self._owner is handle:
+                    self._owner = None
+                self._condition.notify_all()
+
+    def _pause(self, handle):
+        with self._condition:
+            if not self._model_waiting or self._closed or self._owner is not handle:
+                return
+            self._owner = None
+            self._condition.notify_all()
+            while self._owner != "model" and not self._closed:  # the model takes it,
+                self._condition.wait()
+            while self._owner == "model" and not self._closed:  # runs its step and waits for its pace again
+                self._condition.wait()
+            self._take(handle)
+
+    def close(self):
+        """The model has ended: the program keeps the GPU to itself."""
+        with self._condition:
+            self._closed, self._owner = True, None
+            self._condition.notify_all()
+
+
+class _TurnHandle:
+    def __init__(self, turn):
+        self.turn = turn
+
+    def pause(self):
+        """A model waiting for the GPU runs its step first (call between the program's own steps)."""
+        self.turn._pause(self)
+
+
+def open_microphone(address, rate=48000, channels=2):
+    """What a model reads for a microphone address: the LiveFeed of a feed address (create_feed), else the microphone itself."""
+    if address.startswith(FEED_PREFIX):
+        with _feeds_lock:
+            feed = _feeds.get(address)
+        if feed is None:
+            raise RuntimeError("This audio feed has ended: start the live session again")
+        if feed.turn is not None:  # the model's GPU work from now on (its captions, references, chunks) never runs beside the program's
+            feed.turn.model_acquire()
+        return feed
+    return LiveMicrophone(address, rate, channels)
+
+
+class LiveFeed(LiveMicrophone):
+    """Audio a program sends to a model that reads a microphone (a speech synthesizer driving an avatar): push() queues (channels, samples)
+    float32 at rate, read() gives them and silence when none are waiting, paced on the wall clock so that the model stays at most lead
+    seconds ahead of real time (its frames are shown live: running further ahead would only delay what it says next). After a stall (the
+    model suspended), the pace starts again from now instead of catching up. listener(index, audio, speech): each read, its index from 0 and
+    the samples of speech it holds (the rest is silence); attach(stream) gives the model's LiveStream to the program (feed.stream). turn: a
+    GpuTurn the model holds from open_microphone() on, given back while read() waits for the pace. idle_reads: after that many reads of
+    silence in a row with nothing pushed, read() waits for the next push instead of feeding silence (the model stops working: a player loops
+    its last frames meanwhile), answering the generation's pause requests and abort; on_idle(first, last) is called when it starts waiting,
+    with the indexes of the reads of silence."""
+
+    def __init__(self, address, rate=48000, channels=2, lead=0.25, turn=None, idle_reads=0, on_idle=None):
+        self.address, self.rate, self.channels, self.lead, self.turn = address, rate, channels, lead, turn
+        self._pending, self._kept, self._condition = [], [], threading.Condition()
+        self._closed, self._clock, self.reads, self.stream, self.listener = False, None, 0, None, None
+        self.idle_reads, self.on_idle, self._silent = idle_reads, on_idle, 0
+        with _feeds_lock:
+            _feeds[address] = self
+
+    def push(self, audio):
+        audio = np.asarray(audio, dtype=np.float32)
+        audio = np.repeat(audio[None], self.channels, 0) if audio.ndim == 1 else audio
+        with self._condition:
+            self._pending.append(audio)
+            self._condition.notify_all()
+
+    def clear(self):
+        """Drops the audio not read yet (the speaker interrupted): returns its length in seconds."""
+        with self._condition:
+            dropped, self._pending = sum(piece.shape[1] for piece in self._pending), []
+        return dropped / self.rate
+
+    @property
+    def pending_seconds(self):
+        with self._condition:
+            return sum(piece.shape[1] for piece in self._pending) / self.rate
+
+    def attach(self, stream):
+        self.stream = stream
+        with self._condition:
+            self._condition.notify_all()
+
+    def _wait_speech(self):
+        """Idle: waits for a push (True) or the end (False: closed, or the generation aborted), checking the generation's pauses meanwhile."""
+        if self.on_idle is not None:
+            self.on_idle(self.reads - self._silent, self.reads - 1)
+        from shared.utils.media_control import current_control
+        while True:
+            with self._condition:
+                if self._closed:
+                    return False
+                if self._pending:
+                    self._clock, self._silent = None, 0  # the pace starts again from now
+                    return True
+                self._condition.wait(0.1)
+            control = current_control()
+            if control is not None:
+                control.checkpoint()
+                if control.gen.get("abort"):
+                    return False
+
+    def read(self, samples, timeout=None):
+        if self.turn is not None:
+            self.turn.model_release()
+        if self.idle_reads and self._silent >= self.idle_reads and not self._pending and not self._wait_speech():
+            return None
+        now = time.perf_counter()
+        if self._clock is None or now - (self._clock + self.reads * samples / self.rate) > 0.5:
+            self._clock = now - self.reads * samples / self.rate
+        due = self._clock + self.reads * samples / self.rate - self.lead
+        with self._condition:
+            while not self._closed and (left := due - time.perf_counter()) > 0:
+                self._condition.wait(left)
+            if self._closed:
+                return None
+            audio = np.concatenate(self._pending, axis=1) if self._pending else np.zeros((self.channels, 0), np.float32)
+            taken, rest = audio[:, :samples], audio[:, samples:]
+            self._pending = [rest] if rest.shape[1] else []
+        speech = taken.shape[1]
+        self._silent = 0 if speech else self._silent + 1
+        if speech < samples:
+            taken = np.pad(taken, ((0, 0), (0, samples - speech)))
+        self._kept.append(taken)
+        index, self.reads = self.reads, self.reads + 1
+        if self.listener is not None:
+            self.listener(index, taken, speech)
+        if self.turn is not None:
+            self.turn.model_acquire()
+        return taken
+
+    def close(self):
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+        if self.turn is not None:
+            self.turn.close()
+        with _feeds_lock:
+            _feeds.pop(self.address, None)
+
+
+CAPTURE_MIN_HEIGHT, CAPTURE_MIN_FPS = 720, 24  # the model works at 688x384 at most: a 4K capture only costs CPU (MJPEG decoding, resizing)
+_DSHOW_MODE = re.compile(r"(vcodec|pixel_format)=(\w+)\s+min s=(\d+)x(\d+) fps=([\d.]+)")
+
+
+@functools.cache
+def _capture_mode(name):
+    """The DirectShow options of a camera's smallest mode of at least CAPTURE_MIN_HEIGHT lines at CAPTURE_MIN_FPS frames per second or more
+    (compressed modes first: a raw mode of that size is often slow), from the modes ffmpeg lists; none (the camera's default mode) when it
+    lists none that fits. A camera opened at 4K by default decoded 30 MJPEG frames a second on a CPU core, beside the thread that queues the
+    GPU's work: 19 ms more per chunk at 480p."""
+    from shared.utils.video_decode import resolve_media_binary
+    listing = subprocess.run([resolve_media_binary("ffmpeg"), "-hide_banner", "-f", "dshow", "-list_options", "true", "-i", f"video={name}"],
+                             capture_output=True, text=True, errors="replace", timeout=20).stderr
+    modes = [(kind, value, int(width), int(height), float(fps)) for kind, value, width, height, fps in _DSHOW_MODE.findall(listing)]
+    fast = [mode for mode in modes if mode[4] >= CAPTURE_MIN_FPS]
+    if not fast:
+        return {}
+    largest = max(fast, key=lambda mode: mode[2] * mode[3])  # its aspect ratio is the camera's framing (other ratios crop the sensor)
+    fitting = [mode for mode in fast if mode[3] >= CAPTURE_MIN_HEIGHT and abs(mode[2] * largest[3] - mode[3] * largest[2]) <= 0.01 * mode[2] * largest[3]]
+    if not fitting:
+        return {}
+    kind, value, width, height, fps = min(fitting, key=lambda mode: (mode[0] != "vcodec", mode[2] * mode[3], -mode[4]))
+    return {kind: value, "video_size": f"{width}x{height}", "framerate": f"{fps:g}"}
+
+
+# ---------------------------------------------------------------------------------------------------------------- sources
+
+class FileSource:
+    """Frames of a video file at fps, read as they are asked for (never the whole video in RAM), resized to size once set_size is called."""
+    live = camera = False  # camera: a camera's frames (or the video standing in for one), which have no beginning to keep
+
+    def __init__(self, path, fps, max_frames=None):
+        import av
+        self.path, self.fps, self.max_frames = path, fps, max_frames
+        self.container = av.open(path)
+        self.stream = self.container.streams.video[0]
+        self.stream.thread_type = "AUTO"
+        self.source_size = (self.stream.codec_context.width, self.stream.codec_context.height)
+        self.size = self.source_size
+        duration = float(self.stream.duration * self.stream.time_base) if self.stream.duration else float(self.container.duration or 0) / 1e6
+        self.frame_count = max(1, int(duration * fps)) if duration > 0 else None
+        if max_frames is not None:
+            self.frame_count = max_frames if self.frame_count is None else min(self.frame_count, max_frames)
+        self.has_audio = len(self.container.streams.audio) > 0
+        self.soundtrack = path if self.has_audio else None  # the recording's soundtrack (see ClockedSource.soundtrack)
+        self.rate = fps  # every frame at fps
+        self._frames = self.container.decode(self.stream)
+        self._pending, self._next_time, self._emitted, self._ended = deque(), 0.0, 0, False
+
+    def set_size(self, width, height):
+        self.size = (width, height)
+
+    def _fill(self, count):
+        while len(self._pending) < count and not self._ended:
+            frame = next(self._frames, None)
+            if frame is None:
+                self._ended = True
+                break
+            # the source frame shown at each output time: output frame i at i / fps takes the source frame whose display time covers it
+            end = (frame.time or 0.0) + 0.5 / float(self.stream.average_rate or self.fps)
+            pixels = None
+            while self._next_time <= end:
+                if pixels is None:
+                    pixels = frame.to_ndarray(width=self.size[0], height=self.size[1], format="rgb24")
+                self._pending.append(pixels)
+                self._next_time += 1.0 / self.fps
+
+    def read_timed(self, count):
+        """Up to count frames (count, height, width, 3) uint8, fewer at the end of the video, with their times in seconds; None once it is over."""
+        if self.max_frames is not None:
+            count = min(count, self.max_frames - self._emitted)
+        if count <= 0:
+            return None
+        self._fill(count)
+        if not self._pending:
+            return None
+        frames = [self._pending.popleft() for _ in range(min(count, len(self._pending)))]
+        times = [(self._emitted + index) / self.fps for index in range(len(frames))]
+        self._emitted += len(frames)
+        return np.stack(frames), times
+
+    def close(self):
+        self.container.close()
+
+
+class ClockedSource:
+    """Frames on a wall clock: a camera, or a video file played at its own pace (a simulated camera, or a file read with frame skipping,
+    whose soundtrack the recording keeps). Each read gives count frames fps apart: the next ones while the model keeps up (it waits for
+    them), the newest ones when it is slower (the frames in between are skipped). The clock starts at the first read and is set back at
+    the second one, so that the model's first chunk (which prepares the model: seconds) skips nothing. Frames are decoded and resized on a
+    thread, a camera's as they come (only the last second is kept)."""
+    live, camera = True, False
+    KEEP_SECONDS = 1.0
+
+    def __init__(self, fps, max_frames=None, path=None, device=None, audio=False, unlocked=False):
+        import av
+        self.fps, self.path, self.device = fps, path, device
+        if device is not None:
+            url, demuxer, options = _device_input(device)
+            self.container = av.open(url, format=demuxer, options=options)
+        else:
+            self.container = av.open(path)
+        self.stream = self.container.streams.video[0]
+        self.stream.thread_type = "AUTO"
+        self.source_size = (self.stream.codec_context.width, self.stream.codec_context.height)
+        self.period = 1.0 / float(self.stream.average_rate or self.stream.guessed_rate or 30)
+        # the closest two frames of a chunk may be: 1 / fps, or the source's own frame interval when unlocked (a 30 fps camera edited at up
+        # to 30 frames a second when the edit is that fast)
+        self.min_step = min(self.period, 1.0 / fps) if unlocked else 1.0 / fps
+        self.rate = 1.0 / self.min_step
+        self.has_audio = audio and len(self.container.streams.audio) > 0
+        # a camera's microphone, recorded while it is read: the saved edit's soundtrack (never played live: no echo)
+        microphone = camera_microphone(device) if device is not None else None
+        self.microphone = _Microphone(microphone) if microphone is not None else None
+        self.max_time = None if max_frames is None else (max_frames - 1) / fps
+        self.frame_count = max_frames
+        if device is None:
+            duration = float(self.stream.duration * self.stream.time_base) if self.stream.duration else float(self.container.duration or 0) / 1e6
+            if duration > 0:
+                self.frame_count = max(1, int(duration * fps)) if max_frames is None else min(max_frames, max(1, int(duration * fps)))
+        self.size, self._start, self._previous, self._reads, self._ended, self._error, self._stop = None, None, None, 0, False, None, False
+        self._frames = deque()  # (wall time on time.perf_counter's clock, av.VideoFrame or (height, width, 3) uint8)
+        self._condition = threading.Condition()
+        self._thread = threading.Thread(target=self._run, name="Live Camera" if device is not None else "Live Clocked Video", daemon=True)
+        self._thread.start()
+
+    def set_size(self, width, height):
+        with self._condition:
+            self.size = (width, height)
+
+    def _pixels(self, frame):
+        return frame if isinstance(frame, np.ndarray) else frame.to_ndarray(width=self.size[0], height=self.size[1], format="rgb24")
+
+    def _run(self):
+        try:
+            for index, frame in enumerate(self.container.decode(self.stream)):
+                if self.device is not None:
+                    when = time.perf_counter()
+                else:  # a file: each frame is published at its own time on the clock (the first one at the first read, the next ones from the second)
+                    with self._condition:
+                        while not self._stop and (self._start is None or index > 0 and self._reads < 2):
+                            self._condition.wait(0.1)
+                        when = (self._start or 0.0) + (frame.time or 0.0)
+                with self._condition:
+                    size = self.size
+                pixels = frame if size is None else frame.to_ndarray(width=size[0], height=size[1], format="rgb24")
+                with self._condition:
+                    while not self._stop and time.perf_counter() < when:
+                        self._condition.wait(when - time.perf_counter())
+                    if self._stop:
+                        return
+                    self._frames.append((when, pixels))
+                    while self._frames[0][0] < when - self.KEEP_SECONDS:
+                        self._frames.popleft()
+                    self._condition.notify_all()
+        except Exception as error:  # raised by the next read
+            self._error = error
+        with self._condition:
+            self._ended = True
+            self._condition.notify_all()
+
+    def read_timed(self, count):
+        """count frames (count, height, width, 3) uint8 and their times in seconds on the source's clock; None once the source is over
+        or the maximum duration reached."""
+        with self._condition:
+            now = time.perf_counter()
+            if self._start is None:
+                self._start = now
+            elif self._reads == 1:  # after the first chunk: the clock resumes from the first frame
+                shift = now - count / self.fps - self._start
+                self._start += shift
+                if self.device is None:
+                    self._frames = deque((when + shift, pixels) for when, pixels in self._frames)
+            self._reads += 1
+            self._condition.notify_all()
+            # the chunk's frames spread evenly over the time since the previous chunk's last one (the source resampled at the pace the edit
+            # keeps), never closer than min_step (the edit then waits for new frames)
+            now_time = now - self._start
+            if self._previous is None:
+                times = [max(0.0, now_time - (count - 1 - index) * self.min_step) for index in range(count)]
+            else:
+                step = max(self.min_step, (now_time - self._previous) / count)
+                times = [self._previous + step * (index + 1) for index in range(count)]
+            if self.max_time is not None and times[-1] > self.max_time + 1e-6:
+                return None
+            due, silence = self._start + times[-1], now + CAMERA_SILENCE_SECONDS
+            # until a frame at the last time has come (one source frame of tolerance: the newest frame, while the model is slower)
+            while not self._ended and (not self._frames or self._frames[-1][0] < due - self.period):
+                if time.perf_counter() > max(silence, due + CAMERA_SILENCE_SECONDS):
+                    raise RuntimeError(f"The camera sent no frame for {CAMERA_SILENCE_SECONDS} s")
+                self._condition.wait(0.1)
+            if self._error is not None:
+                raise self._error
+            if not self._frames or self._frames[-1][0] < due - self.period:
+                return None  # the video ended before
+            picked = []
+            for t in times:  # the frame shown at each time: the newest one at or before it (half a source frame of tolerance)
+                wall = self._start + t + 0.5 * self.period
+                picked.append(next(((when, pixels) for when, pixels in reversed(self._frames) if when <= wall), self._frames[0]))
+            self._previous = times[-1]
+            self.last_captures = [when for when, _ in picked]  # when each frame came from the camera (time.perf_counter): the stream's latency
+        return np.stack([self._pixels(frame) for _, frame in picked]), times
+
+    def newest_image(self):
+        """The newest frame read (PIL), None before the first: what the camera's preview shows while this source reads the camera."""
+        with self._condition:
+            if not self._frames:
+                return None
+            frame = self._frames[-1][1]
+        return frame.to_image() if hasattr(frame, "to_image") else Image.fromarray(frame)
+
+    @property
+    def soundtrack(self):
+        """The recording's soundtrack: the file's own (its times are the frames'), a camera's microphone (a function stopping it, called
+        when the recording ends: its file and where its first sample falls on the frames' clock), or None."""
+        if self.microphone is not None:
+            def stop():
+                recorded = self.microphone.stop()
+                return None if recorded is None or self._start is None else (recorded[0], recorded[1] - self._start)
+            return stop
+        return self.path if self.has_audio else None
+
+    def close(self):
+        with self._condition:
+            self._stop = True
+            self._condition.notify_all()
+        self._thread.join(timeout=2 * CAMERA_SILENCE_SECONDS)
+        if not self._thread.is_alive():  # a camera still blocked in its driver keeps its container
+            self.container.close()
+        if self.microphone is not None:
+            self.microphone.discard()
+        _cameras_in_use.pop(self.device, None)  # its own preview resumes
+
+
+class ReadAhead:
+    """The chunks of a source, `first` frames then `step` at a time: read() gives (frames, times) in order, None at the end. A file's chunks
+    are read on a thread ahead of the model (decoding and resizing hidden behind its GPU work); a clocked source is read when asked, so
+    that the model gets its newest frames."""
+
+    def __init__(self, source, first, step, depth=2):
+        self.source, self.count, self.step, self.error, self.thread = source, first, step, None, None
+        if source.live:
+            return
+        self.queue, self.stop = queue.Queue(depth), threading.Event()
+        self.thread = threading.Thread(target=self._run, name="Live Stream Reader", daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            while not self.stop.is_set():
+                read = self.source.read_timed(self.count)
+                self.queue.put(read)
+                if read is None or len(read[0]) < self.count:
+                    return
+                self.count = self.step
+        except Exception as error:  # raised by read()
+            self.error = error
+            self.queue.put(None)
+
+    def read(self):
+        if self.thread is None:
+            read, self.count = self.source.read_timed(self.count), self.step
+            return read
+        read = self.queue.get()
+        if self.error is not None:
+            raise self.error
+        return read
+
+    def close(self):
+        if self.thread is None:
+            return
+        self.stop.set()
+        while self.thread.is_alive():
+            try:
+                self.queue.get(timeout=0.05)
+            except queue.Empty:
+                pass
+        self.thread.join()
+
+
+class CameraPreview:
+    """What a camera films, shown in the Control Video input while no generation reads it: one reader per camera for all its viewers, JPEG
+    frames at a reduced size. It gives the camera back when a generation opens it (stop_preview: the viewers then get a last picture
+    saying so) or a few seconds after its last viewer left."""
+    WIDTH, FPS, IDLE_SECONDS = 640, 15, 3.0
+
+    def __init__(self, device):
+        self.device, self.jpeg, self.index, self.viewers, self.ended, self.taken = device, None, 0, 0, False, False
+        self.left = time.perf_counter()  # when the last viewer left (the reader stops IDLE_SECONDS later)
+        self.condition = threading.Condition()
+        self.thread = threading.Thread(target=self._run, name="Camera Preview", daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        import av
+        try:
+            url, demuxer, options = _device_input(self.device)
+            with av.open(url, format=demuxer, options=options) as container:
+                stream, last = container.streams.video[0], 0.0
+                for frame in container.decode(stream):
+                    now = time.perf_counter()
+                    with self.condition:
+                        if self.taken or self.viewers == 0 and now - self.left > self.IDLE_SECONDS:
+                            break
+                    if now - last < 1.0 / self.FPS:
+                        continue
+                    last = now
+                    buffer = io.BytesIO()
+                    frame.to_image(width=self.WIDTH, height=2 * round(frame.height * self.WIDTH / frame.width / 2)).save(buffer, format="JPEG", quality=80)
+                    with self.condition:
+                        self.jpeg, self.index = buffer.getvalue(), self.index + 1
+                        self.condition.notify_all()
+        except Exception as error:  # the camera is busy or gone: the viewers get the card
+            print(f"Camera preview of {self.device}: {error}")
+        finally:
+            with self.condition:
+                self.ended = True
+                self.condition.notify_all()
+            with _previews_lock:
+                if _previews.get(self.device) is self:
+                    del _previews[self.device]
+
+    def frames(self):
+        """The JPEG frames as they come, for one viewer, until the reader stops."""
+        with self.condition:
+            self.viewers += 1
+        try:
+            index = 0
+            while True:
+                with self.condition:
+                    while self.index == index and not self.ended:
+                        self.condition.wait(1.0)
+                    if self.index == index:
+                        return
+                    index, jpeg = self.index, self.jpeg
+                yield jpeg
+        finally:
+            with self.condition:
+                self.viewers -= 1
+                self.left = time.perf_counter()
+
+
+_previews, _previews_lock = {}, threading.Lock()
+_cameras_in_use = {}  # device -> the ClockedSource of the generation reading it (its preview then shows that source's frames), None while it opens
+
+
+def _preview_card(device, text):
+    buffer = io.BytesIO()
+    card = _camera_card(camera_label(CAMERA_PREFIX + device), CAMERA_PREFIX + device)
+    ImageDraw.Draw(card).rectangle((0, 262, 640, 300), fill=(28, 30, 36))
+    ImageDraw.Draw(card).text((320, 284), text, font=ImageFont.load_default(size=18), fill=(230, 230, 235), anchor="mm")
+    card.save(buffer, format="JPEG", quality=85)
+    return buffer.getvalue()
+
+
+def camera_frames(device):
+    """A camera's preview for one viewer, for as long as it watches: while a generation reads the camera, the frames it reads (one reader
+    per camera); a card and a new attempt every 2 s while the camera cannot be opened (another program uses it)."""
+    while True:
+        if device in _cameras_in_use:
+            last = 0.0
+            while device in _cameras_in_use:
+                source, now = _cameras_in_use.get(device), time.perf_counter()
+                image = None if source is None or now - last < 1.0 / CameraPreview.FPS else source.newest_image()
+                if image is None:
+                    time.sleep(0.02)
+                    continue
+                if image.width > CameraPreview.WIDTH:
+                    image = image.resize((CameraPreview.WIDTH, 2 * round(image.height * CameraPreview.WIDTH / image.width / 2)))
+                buffer, last = io.BytesIO(), now
+                image.save(buffer, format="JPEG", quality=80)
+                yield buffer.getvalue()
+        preview = camera_preview(device)
+        yield from preview.frames()
+        if not preview.taken:
+            yield _preview_card(device, "The camera could not be opened (used by another program?)")
+            time.sleep(2.0)
+
+
+def camera_preview(device):
+    """The preview of a camera (a device, not a simulated camera), started if needed."""
+    with _previews_lock:
+        preview = _previews.get(device)
+        if preview is None or preview.ended or preview.taken:
+            preview = _previews[device] = CameraPreview(device)
+        return preview
+
+
+def stop_preview(device):
+    """Gives a camera's preview reader up before a generation opens the camera (a camera has one reader at a time)."""
+    with _previews_lock:
+        preview = _previews.pop(device, None)
+    if preview is not None:
+        with preview.condition:
+            preview.taken = True
+            preview.condition.notify_all()
+        preview.thread.join(timeout=2 * CAMERA_SILENCE_SECONDS)
+
+
+def preview_url(address):
+    """The URL of the live preview of a camera address, None for a simulated camera."""
+    target = address[len(CAMERA_PREFIX):]
+    if target.startswith(SIMULATED_CAMERA):
+        return None
+    key = hashlib.sha1(address.encode("utf-8")).hexdigest()[:16]
+    _preview_keys[key] = target
+    return f"{PREVIEW_ROUTE}/{key}"
+
+
+PREVIEW_ROUTE, _preview_keys = "/gradio_api/wangp_camera_ws", {}
+
+
+def first_frame(value):
+    """A picture of what a Control Video shows (PIL), for a prompt enhancer: the first frame of a video file, or what a camera films now (its
+    preview's or the generation's newest frame when one reads it, else one frame read from it); None when nothing can be read."""
+    import av
+    address = camera_address(value)
+    target = None if address is None else address[len(CAMERA_PREFIX):]
+    if target is not None and not target.startswith(SIMULATED_CAMERA):
+        source = _cameras_in_use.get(target)
+        if source is not None:
+            return source.newest_image()
+        preview = _previews.get(target)
+        if preview is not None and preview.jpeg is not None:
+            return Image.open(io.BytesIO(preview.jpeg)).convert("RGB")
+        url, demuxer, options = _device_input(target)
+    else:
+        url, demuxer, options = (value if target is None else target[len(SIMULATED_CAMERA):]), None, None
+    try:
+        with av.open(url, format=demuxer, options=options) as container:
+            return next(container.decode(video=0)).to_image()
+    except (av.FFmpegError, StopIteration, OSError):
+        return None
+
+
+def open_source(value, fps, max_frames=None, pace="off"):
+    """The frame source of a Control Video: a camera address (or its placeholder video), else a video file. pace: "off" reads a file's
+    every frame at fps, at the model's pace; "on" reads it on its own clock, resampled evenly when the model is slower than real time, at
+    up to fps; "unlock" the same at up to the source's own frame rate. A camera is always read on its clock ("off" as "on")."""
+    unlocked = pace == "unlock"
+    address = camera_address(value)
+    if address is not None:
+        target = address[len(CAMERA_PREFIX):]
+        if target.startswith(SIMULATED_CAMERA):
+            source = ClockedSource(fps, max_frames, path=target[len(SIMULATED_CAMERA):], audio=True, unlocked=unlocked)  # its soundtrack, as a camera's microphone
+            source.camera = True
+            return source
+        _cameras_in_use[target] = None  # before the preview gives it up: no viewer starts it again
+        stop_preview(target)
+        try:
+            source = _cameras_in_use[target] = ClockedSource(fps, max_frames, device=target, unlocked=unlocked)
+            source.camera = True
+            return source
+        except BaseException:
+            _cameras_in_use.pop(target, None)
+            raise
+    return FileSource(value, fps, max_frames) if pace == "off" else ClockedSource(fps, max_frames, path=value, audio=True, unlocked=unlocked)
+
+
+# ---------------------------------------------------------------------------------------------------------------- stream
+
+@dataclass(frozen=True)
+class StreamPreview(VideoPreview):
+    """A live stream announced to WanGP (callback(latent=stream.preview())): listed in the video gallery, where its item plays the stream,
+    until the recording takes its place. API clients get its first picture."""
+    url: str = field(default="")
+    gallery_file: str = field(default="")
+
+    def to_html(self, modal=False):
+        style = "display:block;max-width:100%;max-height:80vh" if modal else "display:block;max-width:100%;max-height:200px"
+        return f'<div style="display:flex;justify-content:center"><img src="{self.url}" alt="Live" style="{style}"></div>'
+
+
+class _Recorder:
+    """Frames piped to WanGP's ffmpeg as they come, the source's soundtrack muxed in at the end. Frames with their own times (a camera, frame
+    skipping) are recorded with them (variable frame rate): they go to ffmpeg in a NUT stream, which carries a time per frame."""
+
+    def __init__(self, size, fps, audio_source=None, timed=False):
+        from shared.utils.video_codecs import get_video_encode_args
+        from shared.utils.video_decode import resolve_media_binary
+        handle, self.path = tempfile.mkstemp(suffix=".mp4", prefix="wangp_stream_")
+        os.close(handle)
+        self.ffmpeg, self.audio_source, self.size, self.fps = resolve_media_binary("ffmpeg") or "ffmpeg", audio_source, size, fps
+        self.video_path = self.path if audio_source is None else self.path[:-4] + "_video.mp4"  # a file, or a function giving (file, start time)
+        source = ["-f", "nut", "-i", "-", "-fps_mode", "passthrough", "-enc_time_base:v", "demux", "-video_track_timescale", "1000"] if timed else ["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size[0]}x{size[1]}", "-r", str(Fraction(fps).limit_denominator(1001)), "-i", "-"]
+        command = [self.ffmpeg, "-y", "-loglevel", "error", *source, *get_video_encode_args(None, "mp4", size=size), "-movflags", "+faststart", self.video_path]
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.frames, self.duration, self.muxer, self.origin = 0, 0.0, None, 0.0
+        if timed:
+            import av
+            self.muxer = av.open(self.process.stdin, "w", format="nut")
+            self.track = self.muxer.add_stream("rawvideo", rate=Fraction(fps).limit_denominator(1001))
+            self.track.width, self.track.height, self.track.pix_fmt = size[0], size[1], "rgb24"
+            self.track.time_base = self.track.codec_context.time_base = MILLISECONDS
+
+    def write(self, frames, times):
+        if self.muxer is None:
+            self.process.stdin.write(np.ascontiguousarray(frames).tobytes())
+        else:
+            import av
+            if self.frames == 0:  # the recording starts at its first frame, on the source's clock
+                self.origin = times[0]
+            times = [t - self.origin for t in times]
+            for pixels, t in zip(frames, times):
+                frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(pixels), format="rgb24")
+                frame.pts, frame.time_base = round(t * 1000), MILLISECONDS
+                self.muxer.mux(self.track.encode(frame))
+        self.frames += len(frames)
+        self.duration = times[-1] + 1 / self.fps
+
+    def close(self, keep):
+        if self.muxer is not None:
+            self.muxer.mux(self.track.encode(None))
+            self.muxer.close()
+        self.process.stdin.close()
+        error = self.process.stderr.read().decode(errors="replace").strip()
+        if self.process.wait() != 0:
+            raise RuntimeError(f"Live stream recording failed: {error}")
+        if not keep or self.frames == 0:
+            for path in {self.path, self.video_path}:
+                if os.path.exists(path):
+                    os.remove(path)
+            return None
+        if self.audio_source is not None:
+            audio = self.audio_source() if callable(self.audio_source) else (self.audio_source, 0.0)
+            if audio is None:  # a microphone that recorded nothing
+                os.replace(self.video_path, self.path)
+                return self.path
+            audio = (audio[0], audio[1] - self.origin)
+            # where the soundtrack's first sample falls on the frames' clock: later (a delay) or earlier (its start cut)
+            shift = ["-itsoffset", f"{audio[1]:.3f}"] if audio[1] > 0 else ["-ss", f"{-audio[1]:.3f}"] if audio[1] < 0 else []
+            command = [self.ffmpeg, "-y", "-loglevel", "error", "-i", self.video_path, *shift, "-i", audio[0], "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy", "-c:a", "aac",
+                       "-t", f"{self.duration:.3f}", "-movflags", "+faststart", self.path]
+            result = subprocess.run(command, capture_output=True)
+            os.remove(self.video_path)
+            if result.returncode != 0:
+                raise RuntimeError(f"Live stream soundtrack muxing failed: {result.stderr.decode(errors='replace').strip()}")
+        return self.path
+
+
+class StreamStats:
+    """The figures of a stream, from the times its chunks are published (wall clock) and their frames' times (media clock): frames shown per
+    second, time per chunk, speed against real time, frames skipped (frames more than one frame apart on the media clock), chunks."""
+    WINDOW = 3.0  # seconds of publishes the rates are taken over
+
+    def __init__(self, fps):
+        self.fps, self.publishes, self.chunks, self.frames, self.skipped, self.last_time = fps, deque(), 0, 0, 0, None
+        self.latencies = deque()  # (when sent, seconds from the camera to the viewer) of the frames sent over the last WINDOW seconds
+
+    def sent(self, captured):
+        """A frame captured at `captured` (time.perf_counter) leaves for a viewer now."""
+        now = time.perf_counter()
+        self.latencies.append((now, now - captured))
+        while self.latencies and now - self.latencies[0][0] > self.WINDOW:
+            self.latencies.popleft()
+
+    def publish(self, times):
+        now = time.perf_counter()
+        self.publishes.append((now, len(times), times[-1]))
+        while len(self.publishes) > 2 and now - self.publishes[1][0] > self.WINDOW:
+            self.publishes.popleft()
+        previous = self.last_time
+        for t in times:
+            if previous is not None:
+                self.skipped += max(0, round((t - previous) * self.fps) - 1)
+            previous = t
+        self.last_time, self.chunks, self.frames = times[-1], self.chunks + 1, self.frames + len(times)
+
+    def lines(self, size):
+        lines = [f"{size[0]}x{size[1]}  chunk {self.chunks}"]
+        if len(self.publishes) > 1:
+            wall, chunks = self.publishes[-1][0] - self.publishes[0][0], len(self.publishes) - 1
+            shown = sum(count for _, count, _ in list(self.publishes)[1:])
+            # the edit's speed: frames made per second against the source's (a camera's other frames are skipped)
+            lines += [f"{shown / wall:.1f} fps shown ({self.fps:g} fps source)", f"{1000 * wall / chunks:.0f} ms per chunk",
+                      f"{shown / wall / self.fps:.2f}x real time"]
+        lines.append(f"{self.skipped} frames skipped" if self.skipped else f"{self.frames} frames")
+        latencies = sorted(latency for _, latency in list(self.latencies))
+        if latencies:
+            lines.append(f"{1000 * latencies[len(latencies) // 2]:.0f} ms camera to screen")
+        return lines
+
+    def box(self, lines, height):
+        """lines in a translucent box for frames of that height, and where it goes: made once per chunk (its frames share the figures)."""
+        size = max(11, height // 64)
+        font = ImageFont.load_default(size=size)
+        margin, spacing = size // 2, size // 4
+        width = max(font.getbbox(line)[2] for line in lines)
+        box = Image.new("RGBA", (width + 2 * margin, len(lines) * (size + spacing) - spacing + 2 * margin), (0, 0, 0, 150))
+        ImageDraw.Draw(box).multiline_text((margin, margin), "\n".join(lines), font=font, fill=(255, 255, 255, 255), spacing=spacing)
+        return box, (margin, 3 * size)  # below the gallery item's LIVE badge
+
+    def draw(self, image, lines):
+        """lines in a translucent box in the upper left corner of image (PIL, drawn in place)."""
+        box, place = self.box(lines, image.height)
+        image.paste(box, place, box)
+
+
+class LiveStream:
+    """Frames published by a model, shown live (MJPEG) and recorded. publish() returns at once: JPEG encoding and recording run on a worker
+    thread, which keeps only the last seconds of JPEG frames for the viewers. timed: the frames come with their own times (a camera, frame
+    skipping), the recording and the viewers follow them."""
+
+    def __init__(self, fps, record=True, audio_source=None, timed=False, quality=85, buffer_seconds=4, stats=False, controls=None, references=(), listen=None):
+        self.id, self.fps, self.record, self.audio_source, self.timed, self.quality = uuid.uuid4().hex, fps, record, audio_source, timed, quality
+        # live instructions (model def "live_controls", declared by the model's handler): the panel the gallery shows under the stream, the
+        # instructions its viewers send (take_instructions), and the reference images they can pick (those of the generation, then the
+        # ones they add)
+        self.controls, self.reference_images, self._instructions = controls, list(references), []
+        self.on_take = None  # on_take(batches): called as the model takes instructions (after its read of the chunk they start at)
+        # listen: (audio file, its first sample's time on the frames' clock) the live view plays with the frames it shows
+        self.listen = listen
+        self.stats = StreamStats(fps) if stats else None  # figures drawn on the streamed frames only
+        self.url = f"{ROUTE}/{self.id}"
+        self.gallery_file = os.path.join(tempfile.gettempdir(), "wangp_live", f"wangp_live_{self.id}.jpg")
+        self._jpegs, self._first_index = deque(maxlen=max(8, int(buffer_seconds * fps))), 0  # (time, JPEG, capture time or None)
+        self._published, self._ended, self._error = 0, False, None
+        self._condition = threading.Condition()
+        self._work = queue.Queue(maxsize=32)
+        self._recorder = None
+        self.first_image = None
+        self._worker = threading.Thread(target=self._run, name="Live Stream Encoder", daemon=True)
+        self._worker.start()
+        with _streams_lock:
+            _streams[self.id] = self
+
+    def _run(self):
+        while True:
+            work = self._work.get()
+            if work is None:
+                return
+            frames, times, captures, lines = work
+            try:
+                if self.record:
+                    if self._recorder is None:
+                        self._recorder = _Recorder((frames.shape[2], frames.shape[1]), self.fps, self.audio_source, self.timed)
+                    self._recorder.write(frames, times)
+                encoded = []
+                box = None if lines is None else self.stats.box(lines, frames.shape[1])
+                for frame in frames:
+                    buffer = io.BytesIO()
+                    image = Image.fromarray(frame)
+                    if box is not None:
+                        image.paste(box[0], box[1], box[0])
+                    image.save(buffer, format="JPEG", quality=self.quality)
+                    encoded.append(buffer.getvalue())
+                with self._condition:
+                    for jpeg, t, captured in zip(encoded, times, captures or [None] * len(encoded)):
+                        if len(self._jpegs) == self._jpegs.maxlen:
+                            self._first_index += 1
+                        self._jpegs.append((t, jpeg, captured))
+                    self._condition.notify_all()
+            except Exception as error:  # reported to the model at its next publish or at close
+                self._error = error
+
+    @property
+    def frames_published(self):
+        return self._published
+
+    def publish(self, frames, times=None, captures=None):
+        """frames: (count, height, width, 3) uint8 in RAM; times: their times in seconds (by default, fps apart after the previous ones);
+        captures: when their source frames were captured (time.perf_counter, a camera's: the stats' latency), if known."""
+        if self._error is not None:
+            raise self._error
+        if times is None:
+            times = [(self._published + index) / self.fps for index in range(len(frames))]
+        if self.first_image is None:  # the gallery item's picture (its thumbnail while the stream plays)
+            self.first_image = Image.fromarray(frames[0])
+            os.makedirs(os.path.dirname(self.gallery_file), exist_ok=True)
+            self.first_image.save(self.gallery_file, format="JPEG", quality=self.quality)
+        self._published += len(frames)
+        lines = None
+        if self.stats is not None:
+            self.stats.publish(list(times))
+            lines = self.stats.lines((frames.shape[2], frames.shape[1]))
+        self._work.put((frames, list(times), captures, lines))
+
+    def add_references(self, images):
+        """Reference images a viewer adds (PIL) -> their positions in reference_images (from 1)."""
+        with self._condition:
+            start = len(self.reference_images)
+            self.reference_images += list(images)
+        return list(range(start + 1, start + 1 + len(images)))
+
+    def instruct(self, instructions):
+        """A viewer's instructions ([{"text", "seconds", "refs": positions in reference_images from 1}]): the model takes them at its next chunk."""
+        with self._condition:
+            self._instructions.append(instructions)
+
+    def take_instructions(self):
+        """The instructions sent since the last call, the newest batch last (a list of batches; each batch, one viewer's Send)."""
+        with self._condition:
+            batches, self._instructions = self._instructions, []
+        if batches and self.on_take is not None:
+            self.on_take(batches)
+        return batches
+
+    @property
+    def instructions_waiting(self):
+        """Whether instructions were sent since the last take_instructions() (a model running two chunks together waits for them first)."""
+        with self._condition:
+            return bool(self._instructions)
+
+    def preview(self):
+        """The announcement of this stream (callback(latent=stream.preview())), once a frame is published: WanGP lists it in the video gallery."""
+        return StreamPreview(self.first_image, b"", self.url, self.gallery_file)
+
+    def frames(self, start=None):
+        """(time, JPEG, capture time or None) frames from index start (by default the newest: a viewer joins live; the oldest kept when start is behind), waiting for
+        new ones; ends with the stream."""
+        with self._condition:
+            index = max(self._first_index, self._first_index + len(self._jpegs) - 1) if start is None else start
+        while True:
+            with self._condition:
+                while index >= self._first_index + len(self._jpegs) and not self._ended:
+                    self._condition.wait(1.0)
+                if index >= self._first_index + len(self._jpegs):
+                    return
+                index = max(index, self._first_index)
+                frame = self._jpegs[index - self._first_index]
+            yield frame
+            index += 1
+
+    def close(self, keep=True):
+        """Ends the stream: the viewers get its last frames, the recording (with the source's soundtrack) is finished and its path returned
+        (None when keep is False or nothing was published). A kept recording takes the place of the stream's gallery item (gallery_file)."""
+        self._work.put(None)
+        self._worker.join()
+        with self._condition:
+            self._ended = True
+            self._condition.notify_all()
+        with _streams_lock:
+            _streams.pop(self.id, None)
+        path = None
+        try:
+            path = None if self._recorder is None else self._recorder.close(keep and self._error is None)
+            if self._error is not None:
+                raise self._error
+        finally:
+            if path is None and os.path.isfile(self.gallery_file):
+                os.remove(self.gallery_file)  # the gallery drops the item (its file is gone) at its next refresh
+            elif path is not None:
+                _gallery_files[path] = self.gallery_file
+        return path
+
+
+def gallery_file(recording):
+    """The gallery item of the live stream that made this recording (WanGP lists the recording in its place), None for other videos."""
+    return _gallery_files.pop(recording, None) if recording is not None else None
+
+
+def forget_gallery_items(gallery):
+    """Removes the live items of a gallery (file list, settings list): an edit aborted while it streamed leaves nothing in it."""
+    file_list, settings_list = gallery
+    for index in reversed(range(len(file_list))):
+        if isinstance(file_list[index], str) and _LIVE_NAME.search(file_list[index]):
+            del file_list[index], settings_list[index]
+
+
+def _paced(stream, times=False):
+    """The JPEG frames of a stream for one viewer, paced by their times: frames published in bursts (a chunk at a time) are shown one after
+    the other, a viewer that falls behind jumps to the oldest frame kept (a file's frames keep their pace up to half a second late). A
+    camera's frames (capture times known) are only spread as far apart as their times (a chunk's frames resampled over the time it took),
+    never held to a pace: that would keep the delay of the first chunk, which takes seconds, for the whole edit."""
+    clock, sent, previous = None, 0.0, None
+    for t, jpeg, captured in stream.frames():
+        now = time.perf_counter()
+        if captured is not None:
+            delay = sent + min(t - previous, 0.5) - now if previous is not None else 0.0  # (a jump in the times is not waited for)
+            previous = t
+        else:
+            if clock is None or now - (clock + t) > 0.5:
+                clock = now - t
+            delay = clock + t - now
+        if delay > 0:
+            time.sleep(delay)
+        sent = time.perf_counter()
+        if captured is not None and stream.stats is not None:
+            stream.stats.sent(captured)
+        yield (t, jpeg) if times else jpeg
+
+
+def _multipart(jpegs):
+    for jpeg in jpegs:
+        yield b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n"
+
+
+def _thumbnail(image, size=160):
+    """A small JPEG data URL of a reference image, for the live controls panel."""
+    import base64
+    image = image.convert("RGB").copy()
+    image.thumbnail((size, size))
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=80)
+    return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def _data_url_image(url):
+    """An image a viewer adds (a data URL from the live controls panel), at most 4096 pixels a side."""
+    import base64
+    header, _, data = str(url).partition(",")
+    if not header.startswith("data:image/") or ";base64" not in header:
+        raise ValueError
+    image = Image.open(io.BytesIO(base64.b64decode(data, validate=True)))
+    if max(image.size) > 4096:
+        raise ValueError
+    return image.convert("RGB")
+
+
+def install_gradio_routes():
+    """Adds the stream routes to the Gradio app (behind its login, as WanGP's other routes), before the app is created: WebSockets for the
+    pages (shared/gradio/live_media.js: an HTTP stream would hold one of the 6 connections Chrome shares between all the pages of a server),
+    MJPEG for other clients (StreamPreview's HTML)."""
+    global _installed
+    if _installed:
+        return
+    from fastapi import Depends, HTTPException, Request, WebSocket
+    from fastapi.responses import FileResponse, StreamingResponse
+    from gradio.routes import API_PREFIX, App
+    from starlette.concurrency import run_in_threadpool
+    from shared.utils.fastapi_routes import iter_app_routes
+
+    original = App.create_app
+
+    def create_app(*args, **kwargs):
+        app = original(*args, **kwargs)
+        login_check = next(route.endpoint for route in iter_app_routes(app) if getattr(route, "path", None) == f"{API_PREFIX}/login_check")
+
+        def signed_in(socket):  # Gradio's login, read from the socket's cookies as login_check reads a request's
+            if app.auth is None and app.auth_dependency is None:
+                return True
+            if app.auth_dependency is not None:
+                return app.auth_dependency(socket) is not None
+            token = socket.cookies.get(f"access-token-{app.cookie_id}") or socket.cookies.get(f"access-token-unsecure-{app.cookie_id}")
+            return app.tokens.get(token) is not None
+
+        async def send_frames(socket, frames):
+            """Each JPEG of the frames generator as a binary message (after a text message with its time, for (time, JPEG) frames), until it
+            ends or the page leaves."""
+            if not signed_in(socket):
+                await socket.close(code=1008)
+                return
+            await socket.accept()
+            try:
+                while (frame := await run_in_threadpool(next, frames, None)) is not None:
+                    if isinstance(frame, tuple):
+                        await socket.send_text(f'{{"t": {frame[0]:.4f}}}')
+                        frame = frame[1]
+                    await socket.send_bytes(frame)
+                await socket.close()
+            except Exception:  # the page closed the socket
+                pass
+            finally:
+                frames.close()
+
+        def live_stream(stream_id):
+            with _streams_lock:
+                return _streams.get(stream_id)
+
+        @app.get(f"{API_PREFIX}/wangp_stream/{{stream_id}}", dependencies=[Depends(login_check)])
+        def stream_route(stream_id: str):
+            stream = live_stream(stream_id)
+            if stream is None:
+                raise HTTPException(status_code=404, detail="This live stream has ended")
+            return StreamingResponse(_multipart(_paced(stream)), media_type="multipart/x-mixed-replace; boundary=frame", headers={"Cache-Control": "no-store"})
+
+        @app.websocket(f"{API_PREFIX}/wangp_stream_ws/{{stream_id}}")
+        async def stream_socket(socket: WebSocket, stream_id: str):
+            stream = live_stream(stream_id)
+            if stream is None:  # ended: the page keeps the picture it has
+                await socket.close()
+                return
+            await send_frames(socket, _paced(stream, times=stream.listen is not None or socket.query_params.get("times") == "1"))  # times=1: a page that plays its own audio
+
+        @app.get(f"{API_PREFIX}/wangp_live_controls/{{stream_id}}", dependencies=[Depends(login_check)])
+        def controls_route(stream_id: str):
+            """The live controls of a stream ({} when it has none): its instructions panel and the thumbnails of the reference images they can
+            pick, the audio its live view plays."""
+            stream = live_stream(stream_id)
+            if stream is None or not (stream.controls or stream.listen):
+                return {}
+            with stream._condition:
+                images = list(stream.reference_images) if stream.controls else []
+            listen = None if stream.listen is None else {"url": f"{API_PREFIX}/wangp_live_audio/{stream_id}", "offset": stream.listen[1]}
+            return {"controls": stream.controls or {}, "references": [_thumbnail(image) for image in images], "audio": listen}
+
+        @app.get(f"{API_PREFIX}/wangp_live_audio/{{stream_id}}", dependencies=[Depends(login_check)])
+        def audio_route(stream_id: str):
+            stream = live_stream(stream_id)
+            if stream is None or stream.listen is None or not os.path.isfile(stream.listen[0]):
+                raise HTTPException(status_code=404, detail="This live stream has ended or plays no audio")
+            return FileResponse(stream.listen[0], media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+        @app.post(f"{API_PREFIX}/wangp_live_instruct/{{stream_id}}", dependencies=[Depends(login_check)])
+        async def instruct_route(stream_id: str, request: Request):
+            """{"instructions": [{"text", "seconds", "refs": [positions from 1]}], "images": [data URLs]}: the new images become the next
+            reference positions (the instructions name them with negative positions: -1 the first new image)."""
+            stream = live_stream(stream_id)
+            if stream is None or not stream.controls:
+                raise HTTPException(status_code=404, detail="This live stream has ended or takes no instructions")
+            body = await request.json()
+            try:
+                images = [_data_url_image(url) for url in body.get("images", [])]
+                limits = stream.controls["instructions"]
+                instructions = []
+                for item in body["instructions"]:
+                    text, seconds = str(item.get("text", "")).strip(), float(item.get("seconds", limits["seconds"]["default"]))
+                    refs = [int(ref) for ref in item.get("refs", [])]
+                    if not text or not limits["seconds"]["min"] <= seconds <= limits["seconds"]["max"] or len(refs) > limits.get("max_references", 0):
+                        raise ValueError
+                    instructions.append({"text": text, "seconds": seconds, "refs": refs})
+            except (KeyError, TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="Invalid instructions")
+            if not instructions:
+                raise HTTPException(status_code=400, detail="No instruction")
+            available = len(stream.reference_images)
+            if any(not (1 <= ref <= available or -len(images) <= ref <= -1) for item in instructions for ref in item["refs"]):
+                raise HTTPException(status_code=400, detail="Unknown reference image")
+            new = stream.add_references(images)
+            for item in instructions:
+                item["refs"] = [new[-ref - 1] if ref < 0 else ref for ref in item["refs"]]
+            stream.instruct(instructions)
+            return {"accepted": len(instructions), "references": new}
+
+        @app.websocket(f"{API_PREFIX}/wangp_camera_ws/{{key}}")
+        async def camera_socket(socket: WebSocket, key: str):
+            device = _preview_keys.get(key)
+            if device is None:
+                await socket.close()
+                return
+            await send_frames(socket, camera_frames(device))
+        return app
+
+    App.create_app = staticmethod(create_app)
+    _installed = True

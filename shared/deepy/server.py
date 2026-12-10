@@ -70,6 +70,7 @@ def create_app(service, *, token=None, auth=None, voice_language=None, https_por
     def chat_page(name):
         shell = chat.render_shell_html(service._deps.controller.get_deepy_type())
         page = (WEB / name).read_text(encoding="utf-8").replace("<!-- CHAT -->", shell).replace("<!-- STATS -->", chat.render_stats_html())
+        page = page.replace("<!-- PAGE GPU -->", f"<script>{(WEB.parents[1] / 'gradio' / 'page_gpu.js').read_text(encoding='utf-8')}</script>")
         def version_asset(match):
             name = match[1]
             path = WEB.parents[1] / 'gradio' / name if name in {'form_sync.js', 'progress.css', 'image_zoom.js', 'image_zoom.css'} else WEB / name

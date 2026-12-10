@@ -524,7 +524,9 @@ each processor's own minimum. **Manual Choice** shows a preload amount in MB;
 the effective amount is the greater of that value and the processor's minimum.
 **Dynamic** lets memory profile 0 adapt preload to available VRAM. Whole-model
 requirements remain intact. These controls affect model preload, not a hard
-limit on total VRAM consumed by processing.
+limit on total VRAM consumed by processing. They are not used with Memory Profile
+0+ as the default for videos: processors then stay in VRAM after use and give it
+to the models that run.
 
 The most recently used spatial processor stays loaded in RAM for reuse. Switching
 to another processor releases it, as does changing the shared VRAM policy.

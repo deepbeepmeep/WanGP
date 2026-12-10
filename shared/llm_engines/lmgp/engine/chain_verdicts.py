@@ -11,7 +11,7 @@ from pathlib import Path
 
 import torch
 
-VERSION = 1  # of the rule and of what it measures
+VERSION = 2  # of the rule and of what it measures (2: a verdict per range of experts in VRAM)
 SHORT_CONTEXT = 20480  # a verdict against the long chain counts only when measured with at most this many tokens of context: beyond, the verification attention weighs on the long pass
 _entries = None
 
@@ -41,6 +41,17 @@ def _kernels() -> str:
 def key(device, checkpoint: str, kv_layout: str, usual: int, long: int) -> str:
     props = torch.cuda.get_device_properties(device)
     return "|".join((props.name, f"{props.major}.{props.minor}", f"{props.total_memory >> 20} MiB", Path(checkpoint).name, kv_layout or "bf16", f"{usual}+{long} drafts", _kernels(), f"cuda {torch.version.cuda}"))
+
+
+def with_residency(entry_key: str, share) -> str:
+    """The key of a verdict for a share of the model's experts in VRAM (mmgp.runtime.resident_experts; None: a model without experts): a
+    pass with experts streamed costs another price than with all of them in VRAM, and the long chain's longer verification more so. Ranges:
+    all of them, then quarters. A verdict measured with experts out of VRAM (another model holding it) once left the long chain out of every
+    later load, all experts in VRAM included."""
+    if share is None:
+        return entry_key
+    label = "all experts in VRAM" if share >= 0.999 else f"experts in VRAM {25 * min(3, int(share * 4))}-{25 * min(4, int(share * 4) + 1)}%"
+    return f"{entry_key}|{label}"
 
 
 def verdict(entry_key: str):

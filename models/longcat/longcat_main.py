@@ -305,7 +305,7 @@ class LongCatModel:
             )
             ids = ids.to(device)
             mask = mask.to(device)
-            with text_encoding_progress(self.text_encoder.model.blocks, prompt_count=len(prompts)):
+            with text_encoding_progress(self.text_encoder.model.blocks, prompt_count=len(prompts), calls=len(prompts)):
                 prompt_embeds = self.text_encoder.model(ids, mask).to(dtype)
             return list(zip(prompt_embeds, mask))
         prompt_list = [prompt] if isinstance(prompt, str) else prompt
@@ -313,7 +313,7 @@ class LongCatModel:
         neg_list = [] if negative_prompt is None else [negative_prompt] if isinstance(negative_prompt, str) else negative_prompt
         if len(neg_list) == 1 and batch_size > 1:
             neg_list = neg_list * batch_size
-        contexts = self.text_encoder_cache.encode(encode_fn, prompt_list + neg_list, device=device)
+        contexts = self.text_encoder_cache.encode(encode_fn, prompt_list + neg_list, device=device, parallel=True)
         prompt_contexts, negative_contexts = contexts[:batch_size], contexts[batch_size:]
         prompt_embeds = torch.stack([ctx[0] for ctx in prompt_contexts], dim=0)
         mask = torch.stack([ctx[1] for ctx in prompt_contexts], dim=0)

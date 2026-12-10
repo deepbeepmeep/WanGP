@@ -846,6 +846,7 @@ def session_metadata(session) -> dict[str, Any]:
         "updated_at": str(session.storage_updated_at or ""),
         "gallery_media_mode": normalize_gallery_media_mode(session.gallery_media_mode),
         **({"gallery_workspace_id": session.gallery_workspace_id} if session.gallery_workspace_id else {}),
+        **({"assistant": {"name": session.assistant_name, "persona": session.assistant_persona}} if session.assistant_name or session.assistant_persona else {}),
     }
 
 
@@ -1045,6 +1046,7 @@ def _write_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         "updated_at": updated_at,
         "gallery_media_mode": mode,
         **({"gallery_workspace_id": metadata["gallery_workspace_id"]} if metadata.get("gallery_workspace_id") else {}),
+        **({"assistant": metadata["assistant"]} if metadata.get("assistant") else {}),
         "context_revision": int(snapshot["revision"]),
         "message_count": len(context["chat"]["messages"]),
         "card_count": card_count,
@@ -1284,6 +1286,8 @@ def load_session(session, storage_id: str, deepy_type: str) -> dict[str, Any]:
     session.storage_updated_at = str(manifest.get("updated_at", "") or "")
     session.gallery_media_mode = normalize_gallery_media_mode(manifest.get("gallery_media_mode"))
     session.gallery_workspace_id = str(manifest.get("gallery_workspace_id", "") or "")
+    assistant = manifest.get("assistant") if isinstance(manifest.get("assistant"), dict) else {}  # a session's own name and personality
+    session.assistant_name, session.assistant_persona = str(assistant.get("name", "") or ""), str(assistant.get("persona", "") or "")
     session.session_environment = _json_safe(context.get("environment", {}))
     session.chat_session_id = storage_id
     session.messages = _tool_arguments_as_mappings(list(chat.get("messages", []) or []))
@@ -1517,6 +1521,7 @@ def start_new_session(session, *, save_current: bool = True) -> None:
     session.storage_created_at = ""
     session.storage_updated_at = ""
     session.gallery_workspace_id = ""  # a new conversation takes the workspace shown at its first request
+    session.assistant_name = session.assistant_persona = ""
     session.session_environment = {}
     session.model_selection_runtime_signature = ""
     session.safe_checkpoint_revision = 0

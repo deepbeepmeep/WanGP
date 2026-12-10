@@ -319,6 +319,8 @@ class StateRing:
         self.writebacks = {}  # block -> future of the lane's copy of its updated rows into its pageable record
         self.prepared = False  # the records, slots and layout of the blocks stored since the last reset are made
         self.leads = []  # the modules whose forward prefetches a block of this ring (blocks spaced out in their model)
+        self.parked = None  # park(): {"capacity", "slots", "resident": block -> tensors}, GPU tensors kept (VRAM given back) for the next generation
+        self.state_names = {}  # storage address -> the graph state name a parked tensor is registered under
         self.modules = []
         for index, module in enumerate(modules or ()):
             _hook(module, "_mm_state_rings", (self, index))
@@ -405,6 +407,8 @@ class StateRing:
         return set(locked)
 
     def _allocate(self, shapes):
+        if self.parked is not None and self.parked["capacity"] != list(shapes):  # parked tensors of other shapes: not reused
+            self._discard_parked()
         self.capacity = list(shapes)
         _, self.record = _packed(shapes)
         if self.minimal:  # one slot, made when a block starts
@@ -420,7 +424,7 @@ class StateRing:
             self.staging_count = self.count
             self.held, self.ready, self.slot_saving = [None] * self.count, [None] * self.count, [None] * self.count
         budget = getattr(self.manager, "max_reservable_memory", 0)
-        room = budget - pinned.total_bytes - offload._pool.reserved() if budget > 0 else 0
+        room = pinned.room(budget) - offload._pool.reserved() if budget > 0 else 0
         # with MMGP's staging ring, the pageable records cross it with their blocks' weights while MMGP streams them (fetch decides per block),
         # if a record fits in it with the largest block of the ring; the others cross the lane
         mmgp_ring = getattr(self.manager, "ring", None) if self.entries is not None and MMGP_STAGES_RECORDS and not self.minimal else None
@@ -520,10 +524,19 @@ class StateRing:
         """The GPU slots of the streamed blocks (a dynamic ring makes them when a block first streams), the streamed blocks' views of them."""
         if self.slots is not None:
             return
-        self.slots = [[torch.empty(shape, dtype=dtype, device=self.device) for shape, dtype in self.capacity] for _ in range(self.count)]
+        parked = self.parked["slots"] if self.parked is not None else None
+        if parked is not None:
+            self.parked["slots"] = None
+            if len(parked) != self.count:  # another prefetch window: other slots
+                self._forget([tensor for slot in parked for tensor in slot])
+                self._unregister([tensor for slot in parked for tensor in slot])
+                parked = None
+        self.slots = self._resumed(parked) if parked is not None else None
+        if self.slots is None:
+            self.slots = [[self._gpu_empty(shape, dtype) for shape, dtype in self.capacity] for _ in range(self.count)]
         self.ready, self.held, self.slot_saving = [torch.cuda.Event() for _ in range(self.count)], [None] * self.count, [None] * self.count
         if self.layout is not None:
-            self.views = [[tensor[:shape[0]] for tensor, (shape, _, _, _) in zip(slot, self.layout)] for slot in self.slots]
+            self.views = [self._adoptable([tensor[:shape[0]] for tensor, (shape, _, _, _) in zip(slot, self.layout)]) for slot in self.slots]
             for block in self.stored - set(self.resident):
                 self.handles[block][:] = self.views[block % self.count]
         if self.dynamic and not self.storing:
@@ -537,13 +550,22 @@ class StateRing:
         """The tensors stored from now on (after a reset): their packing in the records, the views of the slots and of the resident tensors."""
         self.layout, used = _packed(shapes)
         self.records = {block: (ram[:used], locked) for block, (ram, locked) in self.full.items()}
-        self.views = None if self.slots is None else [[tensor[:shape[0]] for tensor, (shape, _) in zip(slot, shapes)] for slot in self.slots]
+        self.views = None if self.slots is None else [self._adoptable([tensor[:shape[0]] for tensor, (shape, _) in zip(slot, shapes)]) for slot in self.slots]
         for block in range(self.blocks):
             self.handles.setdefault(block, [])[:] = (self._resident_views(block) if block in self.resident
                                                      else [] if self.views is None else self.views[block % self.count])
 
     def _resident_views(self, block):
-        return [tensor[:shape[0]] for tensor, (shape, _, _, _) in zip(self.resident[block], self.layout)]
+        return self._adoptable([tensor[:shape[0]] for tensor, (shape, _, _, _) in zip(self.resident[block], self.layout)])
+
+    def _adoptable(self, views):
+        """A dynamic ring's views of its slots and of the state it keeps in VRAM, marked for CUDA graphs: they adopt them as the static buffers
+        of the blocks' arguments wherever they were allocated (cuda_graphs), the ring dropping the graphs that adopted a tensor it frees
+        (_forget). The other rings' tensors are copied into the graphs' own buffers."""
+        if self.dynamic:
+            for view in views:
+                view._mm_state_ring = True
+        return views
 
     def _unlock(self, staging):
         for buffer, _ in staging:
@@ -596,7 +618,31 @@ class StateRing:
         tensors = self.resident.pop(block)
         if self.dynamic:  # CUDA graphs adopted them as the static buffers of the block's arguments: they let them go
             self._forget(tensors)
+            self._unregister(tensors)
         self.handles[block][:] = [] if self.views is None else self.views[block % self.count]  # a dynamic ring's slots come at its fetch
+
+    def _park(self, block):
+        """Dynamic: a block's state leaves the VRAM (written back already) keeping the addresses of its tensors, as park() keeps them between
+        generations: their held buffers give their VRAM back, registered as graph state, in parked["resident"]; the block promoted again takes
+        them back filled from its record (_new_resident, _promote). The CUDA graphs that adopted them as static buffers stay (a held buffer is
+        never handed to another call) and replay then; dropped (_drop), they were all captured again after each pause of the model or each
+        VRAM shortage (a live avatar paused for an LM turn: its first chunk 2.1 s instead of 0.3). Tensors not on held buffers (another
+        allocator): dropped."""
+        tensors = self.resident[block]
+        if not (self.capacity is not None and allocator.active == "vmm" and all(allocator.held_mapped(tensor) for tensor in tensors)):
+            self._drop(block)
+            return
+        for event in (self.resident_ready.pop(block, None), self.saving.get(block)):
+            if event is not None:  # the memory is given back after the copy that fills it, and after an update's copy reading it
+                torch.cuda.current_stream().wait_event(event)
+        del self.resident[block]
+        self.handles[block][:] = [] if self.views is None else self.views[block % self.count]  # the slots come at its fetch
+        if self.parked is None:
+            self.parked = {"capacity": list(self.capacity), "slots": None, "resident": {}}
+        self.parked["resident"][block] = tensors
+        for tensor in tensors:
+            self._register(tensor)
+            allocator.suspend_held(tensor)  # after the work queued that reads it
 
     def _group(self, group):
         return range(group * self.count, (group + 1) * self.count)
@@ -606,14 +652,17 @@ class StateRing:
         if graphs is not None:
             graphs.forget_storage(tensors)
 
-    def _new_resident(self, blocks, adopted=None):
+    def _new_resident(self, blocks, adopted=None):  # (TRACE: TEMP-TRACE counters, module level below)
         """GPU tensors of their own for the blocks' state (or adopted: the tensors a store handed over), which CUDA graphs adopt as the static
         buffers of the block's arguments, as they adopt a cache kept on the GPU (no copy at each replay, a graph per guidance branch); they
         let them go when they leave the VRAM."""
         self.planning = True  # their allocation does not release the state of this ring
         try:
             for block in blocks:
-                self.resident[block] = list(adopted) if adopted is not None else [torch.empty(shape, dtype=dtype, device=self.device) for shape, dtype in self.capacity]
+                parked = self.parked["resident"].pop(block, None) if self.parked is not None and adopted is None else None
+                parked = None if parked is None else self._resumed([parked])
+                self.resident[block] = (list(adopted) if adopted is not None else parked[0] if parked is not None
+                                        else [self._gpu_empty(shape, dtype) for shape, dtype in self.capacity])
                 if self.layout is not None:
                     self.handles.setdefault(block, [])[:] = self._resident_views(block)
         finally:
@@ -651,7 +700,7 @@ class StateRing:
         for block in blocks:
             if block in self.stored and block not in self.written:
                 self._write_back(block)
-            self._drop(block)
+            self._park(block)
         self.promote.difference_update(blocks)
         if blocks and not self.resident:
             memory_pressure.unregister(self)
@@ -680,7 +729,9 @@ class StateRing:
             return
         stats = allocator.stats(self.device)
         if stats["reserved"] - stats["allocated"] + allocator.room(self.device) < self.group_bytes // self.count + memory_pressure.HEADROOM:
+            TRACE["refused"] = TRACE.get("refused", 0) + 1  # TEMP-TRACE
             return
+        TRACE["promoted"] = TRACE.get("promoted", 0) + 1  # TEMP-TRACE
         self.promote.discard(block)
         slot = block % self.count
         prefetched = self.slots is not None and self.held[slot] == block
@@ -712,7 +763,7 @@ class StateRing:
                 for block in [group[position] for position in auto_preload.even_order(len(group))]:
                     if block not in waiting:
                         continue
-                    if budget - pinned.total_bytes - offload._pool.reserved() < self.stride or not pinned.fits(self.stride, budget):
+                    if pinned.room(budget) - offload._pool.reserved() < self.stride or not pinned.fits(self.stride, budget):
                         break
                     ram = self.full[block][0]
                     registration = pinned.lock(self.owner, ram.data_ptr(), self.stride, "state")
@@ -730,7 +781,7 @@ class StateRing:
                         if not records:
                             self.manager.state_records.pop(self.entries[block], None)
         own_staging = self.model_id in self.manager.pinned_models
-        if (own_staging and self.copier is None and budget > 0 and budget - pinned.total_bytes - offload._pool.reserved() >= self.staging_count * self.record
+        if (own_staging and self.copier is None and budget > 0 and pinned.room(budget) - offload._pool.reserved() >= self.staging_count * self.record
                 and any(not self.full[block][1] and block not in self.mmgp_staged for block in self.written)):
             self._make_staging()
 
@@ -773,12 +824,13 @@ class StateRing:
         self.manager.state_changed(self.model_id)
 
     def drop_resident(self):
-        """All the state kept in VRAM leaves it (the model is unloaded: a quiet point), written back to RAM first by a dynamic ring."""
+        """All the state kept in VRAM leaves it (the model is unloaded: a quiet point), written back to RAM first by a dynamic ring, whose
+        tensors keep their addresses (_park): a generation paused for another model, then resumed, replays the graphs of its blocks."""
         if self.resident:
             for block in list(self.resident):
                 if self.dynamic and block in self.stored and block not in self.written:
                     self._write_back(block)
-                self._drop(block)
+                self._park(block) if self.dynamic else self._drop(block)
             self.promote.clear()
             for block in range(self.blocks):
                 self.handles[block][:] = self.views[block % self.count] if self.views is not None else []
@@ -1092,6 +1144,7 @@ class StateRing:
                 self.manager.state_changed(self.model_id)
         slot, self.current = block % self.count, block
         if block not in self.resident:
+            TRACE["streamed"] = TRACE.get("streamed", 0) + 1  # TEMP-TRACE
             if self.held[slot] != block:
                 self._copy(block)
             self._slot_filled(slot, torch.cuda.current_stream())
@@ -1267,6 +1320,7 @@ class StateRing:
             self.drop_resident()
         if self.dynamic and self.slots is not None:  # the graphs that adopted the slots let them go
             self._forget([tensor for slot in self.slots for tensor in slot])
+            self._unregister([tensor for slot in self.slots for tensor in slot])
         self.slots, self.views, self.held, self.ready, self.stored, self.full, self.records, self.memory, self.staging, self.copier = \
             None, None, [None] * self.count, [None] * self.count, set(), {}, {}, [], [], None
         for block in self.mmgp_staged:
@@ -1282,9 +1336,85 @@ class StateRing:
         for handle in self.handles.values():
             handle.clear()
 
+    def park(self):
+        """The end of a generation, the ring kept for the next one (which stores its blocks again, with the same shapes): a dynamic ring's GPU
+        tensors (its slots, the state it keeps in VRAM: held buffers) give their VRAM back to the driver and keep their addresses, each
+        registered as graph state of the model, so that the CUDA graphs that adopted them stay through the model's unload (the graph cache
+        keeps graphs whose buffers are registered state) and replay at the next generation instead of being captured again; its RAM goes, as
+        with release(), and it stays attached to its blocks. The tensors are mapped again when the next generation's blocks take them (their
+        contents undefined: stored again). Other rings: as release(), attached to their blocks."""
+        self._quiet()
+        if not self.dynamic or self.capacity is None or allocator.active != "vmm":
+            self._discard_parked()
+            self._free()
+            return
+        held = lambda tensors: all(allocator.held_mapped(tensor) is not None for tensor in tensors)
+        previous = self.parked
+        kept = {"capacity": list(self.capacity), "slots": None, "resident": {}}
+        for block in [block for block, tensors in self.resident.items() if held(tensors)]:
+            kept["resident"][block] = self.resident.pop(block)
+        if self.slots is not None and held([tensor for slot in self.slots for tensor in slot]):
+            kept["slots"], self.slots = self.slots, None
+        if previous is not None and previous["capacity"] == kept["capacity"]:  # parked before and not taken back since: kept still
+            kept["slots"] = kept["slots"] or previous["slots"]
+            for block, tensors in previous["resident"].items():
+                kept["resident"].setdefault(block, tensors)
+        self.parked = None
+        if previous is not None:  # what was parked and is not kept now
+            ids = {id(tensor) for tensors in kept["resident"].values() for tensor in tensors} | {id(tensor) for slot in kept["slots"] or [] for tensor in slot}
+            dropped = [tensor for tensors in previous["resident"].values() for tensor in tensors] + [tensor for slot in previous["slots"] or [] for tensor in slot]
+            dropped = [tensor for tensor in dropped if id(tensor) not in ids]
+            self._forget(dropped)
+            self._unregister(dropped)
+        tensors = [tensor for slot in kept["slots"] or [] for tensor in slot] + [tensor for state in kept["resident"].values() for tensor in state]
+        for tensor in tensors:
+            self._register(tensor)
+        if not self.resident:
+            memory_pressure.unregister(self)
+        self._free()
+        for tensor in tensors:  # after the work queued that reads them
+            allocator.suspend_held(tensor)
+        self.parked = kept if tensors else None
+        self.manager.state_changed(self.model_id)
+
+    def _gpu_empty(self, shape, dtype):
+        """A GPU tensor of the ring's own: on a held buffer for a dynamic ring (park keeps its addresses between generations)."""
+        return cuda_graphs.held_like(shape, dtype, self.device) if self.dynamic else torch.empty(shape, dtype=dtype, device=self.device)
+
+    def _resumed(self, groups):
+        """Parked tensors (lists of them) mapped again; None when the VRAM has no room for them (they are then released)."""
+        tensors = [tensor for group in groups for tensor in group]
+        if all(allocator.held_mapped(tensor) is not False or allocator.resume_held(tensor) for tensor in tensors):
+            return groups
+        self._forget(tensors)
+        self._unregister(tensors)
+        return None
+
+    def _register(self, tensor):
+        pointer = tensor.untyped_storage().data_ptr()
+        if pointer not in self.state_names and self.modules:
+            self.state_names[pointer] = name = f"{self.name} ({self.serial}) {pointer:x}"
+            cuda_graphs.register_state(self.modules[0], name, (tensor,))
+
+    def _unregister(self, tensors):
+        for tensor in tensors:
+            name = self.state_names.pop(tensor.untyped_storage().data_ptr(), None)
+            if name is not None and self.modules:
+                cuda_graphs.release_state(self.modules[0], name, drop_graphs=False)
+
+    def _discard_parked(self):
+        """The parked tensors go (their graphs with them)."""
+        if self.parked is None:
+            return
+        tensors = [tensor for slot in self.parked["slots"] or [] for tensor in slot] + [tensor for state in self.parked["resident"].values() for tensor in state]
+        self.parked = None
+        self._forget(tensors)
+        self._unregister(tensors)
+
     def release(self):
         """Frees the slots and the RAM (waits for the GPU) and detaches the ring from the blocks."""
         self._quiet()
+        self._discard_parked()
         self._free()
         if self.allow_resident:
             self.manager.state_rings.discard(self)
@@ -1359,3 +1489,5 @@ class _TensorRecord(StateRing):
         # The producer owns this storage already. Save directly from it, including the first write.
         self._save(0, slice(0, length), None, sources=(flat,))
         flat.record_stream(self.save_stream)
+
+TRACE = {}  # TEMP-TRACE: ring blocks streamed / promoted / refused

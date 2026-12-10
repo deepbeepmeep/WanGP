@@ -3,10 +3,11 @@ import sys
 import json
 import subprocess
 import argparse
+import shlex
 import shutil
 import platform
 
-from installation.catalog import kernel_variant, load_config as load_install_config, os_key, resolve_command
+from installation.catalog import component_commands, kernel_variant, load_config as load_install_config, os_key, resolve_command
 from installation.environments import inspect_interpreter, interpreter_path, managed_record
 from installation.hardware import profile_for_name
 from installation.recommendations import recommend_settings
@@ -19,7 +20,7 @@ _PY_PATH = f'"{os.path.join("{dir}", "Scripts", "python.exe")}"' if IS_WIN else 
 
 ENV_TEMPLATES = {
     "uv": {
-        "create": "uv venv --seed --python {ver} \"{dir}\"",
+        "create": "uv venv --allow-existing --seed --python {ver} \"{dir}\"",
         "run": _PY_PATH,
         "install": f"uv pip install --index-strategy unsafe-best-match --python {_PY_PATH}"
     },
@@ -243,9 +244,11 @@ def get_amd_device_extras():
 
 def resolve_torch_cmd(config, torch_k):
     cmd = resolve_cmd(config['components']['torch'][torch_k]['cmd'])
-    if "{device}" in cmd:
-        cmd = cmd.replace("{device}", get_amd_device_extras())
-    return cmd
+    if "{device}" not in cmd:
+        return cmd, []
+    extras = get_amd_device_extras()
+    targets = [extra.removeprefix("device-") for extra in extras.split(",") if extra]
+    return cmd.replace("{device}", extras), targets
 
 def get_profile_key(gpu_name, vendor):
     return profile_for_name(gpu_name, vendor)
@@ -275,13 +278,12 @@ def run_cmd(cmd, env_vars=None):
 
     subprocess.run(cmd, shell=True, check=True, env=custom_env)
 
-def run_pip_component(pip, cmd, env_path=None, component=None):
+def run_pip_component(pip, cmd, env_path=None, component=None, env_vars=None):
     if not cmd: return
-    env_vars = None
     if not IS_WIN:
         build_bin = (os.path.join(os.path.abspath(env_path), "bin") if env_path else os.path.dirname(os.path.abspath(sys.executable)))
         # Build-time generators may invoke bare python instead of sys.executable.
-        env_vars = {"PATH": build_bin + os.pathsep + os.environ.get("PATH", "")}
+        env_vars = dict(env_vars or {}, PATH=build_bin + os.pathsep + os.environ.get("PATH", ""))
     try:
         run_cmd(cmd.format(pip=pip) if "{pip}" in cmd else f"{pip} {cmd}", env_vars=env_vars)
     except subprocess.CalledProcessError as e:
@@ -409,13 +411,12 @@ def install_logic(env_name, env_type, env_path, py_k, torch_k, triton_k, sage_k,
                 sys_py=sys.executable
             )
 
-    if create_cmd:
         run_cmd(create_cmd)
 
     pip = template["install"].format(dir=env_path)
 
     print(f"\n[2/3] Installing Torch: {config['components']['torch'][torch_k]['label']}...")
-    torch_cmd = resolve_torch_cmd(config, torch_k)
+    torch_cmd, amd_targets = resolve_torch_cmd(config, torch_k)
     run_cmd(f"{pip} {torch_cmd}")
 
     print(f"\n[3/3] Installing Requirements & Extras...")
@@ -461,11 +462,11 @@ def install_logic(env_name, env_type, env_path, py_k, torch_k, triton_k, sage_k,
                 raise SystemExit(1)
 
     if flash_k:
-        cmd = resolve_cmd(config['components']['flash'][flash_k]['cmd'])
-        if cmd: run_cmd(f"{pip} {cmd}")
+        for recipe in component_commands(config, "flash", flash_k, get_os_key(), py_k, amd_targets):
+            cmd = subprocess.list2cmdline(recipe["args"]) if IS_WIN else shlex.join(recipe["args"])
+            run_pip_component(pip, cmd, env_path=env_path if env_type != "none" else None, env_vars=recipe["environment"])
 
     for k in kernel_list:
-        amd_targets = [arch for arch in ("gfx1200", "gfx1201") if f"device-{arch}" in torch_cmd]
         k = kernel_variant(k, torch_k, py_k, amd_targets)
         if k is None:
             continue

@@ -108,6 +108,7 @@ export function mountBrief(container, doc) {
           <label class="row" style="gap:12px;cursor:pointer"><span class="toggle ${brief.plan_first ? 'on' : ''}" id="plan-first"></span><span><b>Review the plan before shooting</b><br><span class="muted">The showrunner stops after planning; you edit the storyboard, then press Shoot.</span></span></label>
           <label class="row" style="gap:12px;cursor:pointer"><span class="toggle ${brief.review_before_edit ? 'on' : ''}" id="review-edit"></span><span><b>Review the takes before the edit</b><br><span class="muted">The showrunner shoots and checks the shots, then waits for you: it assembles the edit only once you have approved every take. Assemble on the Board, the Timeline or the showrunner's panel works at any time.</span></span></label>
           <label class="row" style="gap:12px;cursor:pointer"><span class="toggle ${brief.read_other_productions ? 'on' : ''}" id="read-others"></span><span><b>Let the showrunner look at my other productions</b><br><span class="muted">When you ask for it ("make it like my other film", "the same characters as in Lanterns"), it reads them and copies the files it needs (pictures, voices) into this production; it never changes them. Off, it only knows this production.</span></span></label>
+          ${['music_video', 'story', 'remake'].includes(brief.kind) ? '' : `<label class="row" style="gap:12px;cursor:pointer${brief.screenplay_3d ? '' : ';display:none'}"><span class="toggle ${brief.screenplay_3d ? 'on' : ''}" id="screenplay-3d"></span><span><b>3D screenplay</b><br><span class="muted">Every shot is staged in 3D first (who stands where, the moves, the camera and the cuts), then filmed following that mock-up. Each shot gets a <b>Motion</b> note for what you expect in it.</span></span></label>`}
           <div class="field"><div class="label">${icon('bolt')} GPU budget</div><div class="slider-row"><input type="range" class="range" id="budget" min="0" max="240" step="5" value="${brief.budget_minutes || 0}"><span class="value" id="budget-v">${brief.budget_minutes ? `${brief.budget_minutes} min` : 'Auto'}</span></div></div>
           ${['music_video', 'story'].includes(brief.kind) ? '' : `<div class="field" style="grid-column:1/-1"><div class="label">${icon('chat')} Voices</div>
             <div class="row" style="gap:10px;flex-wrap:wrap"><div class="seg" id="voices"><button class="${brief.voices_from_model ? '' : 'on'}" data-voices="">Recorded first</button><button class="${brief.voices_from_model ? 'on' : ''}" data-voices="1">From the video model</button></div>
@@ -208,6 +209,8 @@ export function mountBrief(container, doc) {
     root.querySelector('#plan-first').parentElement.onclick = () => actions.ops([{ op: 'brief', fields: { plan_first: !state.doc.brief.plan_first } }]).then(render);
     root.querySelector('#read-others').parentElement.onclick = () => actions.ops([{ op: 'brief', fields: { read_other_productions: !state.doc.brief.read_other_productions } }]).then(render);
     root.querySelector('#review-edit').parentElement.onclick = () => actions.ops([{ op: 'brief', fields: { review_before_edit: !state.doc.brief.review_before_edit } }]).then(render);
+    const staged = root.querySelector('#screenplay-3d');
+    if (staged) staged.parentElement.onclick = () => actions.ops([{ op: 'brief', fields: { screenplay_3d: !state.doc.brief.screenplay_3d } }]).then(render);
     root.querySelector('#to-cast').onclick = () => actions.go('cast');
     root.querySelectorAll('[data-cast-tile]').forEach(tile => tile.onclick = () => actions.go('cast'));
     root.querySelector('#models-head').onclick = () => { try { localStorage.setItem('sr.models', modelsOpen() ? '0' : '1'); } catch { /* a convenience */ } render(); };
@@ -260,11 +263,12 @@ export function mountBrief(container, doc) {
     try { roles = await actions.templateRoles(); } catch (error) { box.innerHTML = `<div class="muted">${esc(error.message)}</div>`; return; }
     if (!root.contains(box)) return;
     voicesModels(roles);
+    stagedModels(roles);
     const kind = state.doc.brief.kind, picked = roles.filter(role => role.value).length;
     const hint = root.querySelector('#models-hint');
     if (hint) hint.textContent = picked ? `${picked} picked by you · the others on Auto` : "Auto: the templates selected in Deepy's settings";
     const editing = ['people_edits', 'scene_edits', 'frame_painter'], used = role => kind === 'remake' ? ['image_edits', 'frame_painter'].includes(role.id) : !editing.includes(role.id)
-      && !(kind === 'music_video' && ['voices', 'cloned_voices'].includes(role.id)) && !(role.id === 'music' && state.doc.brief.song);  // kinds this production makes
+      && !(kind === 'music_video' && ['voices', 'cloned_voices'].includes(role.id)) && !(role.id === 'music' && state.doc.brief.song) && !(role.id === 'staged_shots' && !state.doc.brief.screenplay_3d);  // kinds this production makes
     box.innerHTML = modelRows(roles.filter(role => used(role) || role.value))  // a remake's shots are Viggle Remake's: their templates show only when picked before, to be reset
       + '<div class="muted" style="grid-column:1/-1;font-size:12px">Auto is the template selected in Deepy\'s settings for the category (the Frame Painter\'s is H3-Image, which keeps each person\'s pose and expression); add your own templates there (Ask Deepy &gt; Settings). A pick applies to the shots of its category that still use the previous template; the shot panel changes one shot. The notes button beside a list holds your rules for the prompts written with its model. <button class="link" id="models-defaults">Default models</button> sets what new productions start with.</div>';
     box.querySelector('#models-defaults').onclick = () => openDefaultModels();
@@ -286,6 +290,12 @@ export function mountBrief(container, doc) {
     const current = roles.filter(role => ['cast_shots', 'shots_without_cast'].includes(role.id)).map(role => role.value || role.auto);
     note.textContent = !able ? 'None of your video templates can do this: lines are recorded first.'
       : current.every(value => choices.find(choice => choice.value === value)?.speaks) ? '' : `The model picked for some shots cannot speak: shots with lines use ${able.label} or another model that can.`;
+  }
+
+  // The 3D screenplay choice shows only with a template that films a mock-up clip (none while Deepy hides that task)
+  function stagedModels(roles) {
+    const row = root.querySelector('#screenplay-3d')?.parentElement;
+    if (row && roles.some(role => role.id === 'staged_shots')) row.style.display = '';
   }
 
   function modelsOpen() { try { return localStorage.getItem('sr.models') === '1'; } catch { return false; } }

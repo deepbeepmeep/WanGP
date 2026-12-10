@@ -71,6 +71,7 @@ class PromptRelayConditioning:
     audio_context: torch.Tensor | None
     video_mask_builder: PromptRelayMaskBuilder | None
     audio_mask_builder: PromptRelayMaskBuilder | None
+    negative_contexts: tuple[torch.Tensor, torch.Tensor | None] | None = None
 
     @property
     def mask_builder(self) -> PromptRelayMaskBuilder | None:
@@ -185,24 +186,29 @@ def encode_prompt_relay(
     tokenizer: Any,
     visible_frame_offset: int = 0,
     epsilon: float = 1e-3,
+    negative_prompt: str | None = None,
 ) -> PromptRelayConditioning | None:
     plan = parse_prompt_relay(prompt)
     if plan is None:
         return None
     full_prompt, token_ranges = _build_full_prompt_and_token_ranges(plan, tokenizer)
-    encoded = text_encoder_cache.encode(
+    # negative_prompt: encoded in the same pass
+    prompts = [full_prompt] if negative_prompt is None else [full_prompt, negative_prompt]
+    encodings = text_encoder_cache.encode(
         encode_fn,
-        [full_prompt],
+        prompts,
         device=device,
         parallel=True,
-        cache_keys=[("prompt_relay_full", full_prompt)],
-    )[0]
+        cache_keys=[("prompt_relay_full", text) for text in prompts],
+    )
+    encoded = encodings[0]
     video_context, audio_context, video_mask, audio_mask = encoded
     return PromptRelayConditioning(
         video_context=video_context,
         audio_context=audio_context,
         video_mask_builder=_build_mask_builder(plan, video_context, video_mask, token_ranges, num_frames, frame_rate, visible_frame_offset, epsilon),
         audio_mask_builder=None if audio_context is None else _build_mask_builder(plan, audio_context, audio_mask, token_ranges, num_frames, frame_rate, visible_frame_offset, epsilon),
+        negative_contexts=None if negative_prompt is None else encodings[1][:2],
     )
 
 

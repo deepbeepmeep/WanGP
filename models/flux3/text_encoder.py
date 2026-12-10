@@ -5,6 +5,7 @@ import torch
 from torch import nn
 from mmgp import runtime
 from shared import attention_kit
+from shared.utils.layerwise_encoding import run_together
 from shared.utils.phase_progress import GenerationAborted, text_encoding_progress
 from models.ideogram4.qwen3_vl_configuration import Qwen3VLConfig
 from models.ideogram4.qwen3_vl_transformers import Qwen3VLTextAttention, Qwen3VLTextDecoderLayer, Qwen3VLTextRotaryEmbedding, _apply_rotary_inplace
@@ -50,7 +51,11 @@ class TextEncoder(nn.Module):
         self.language_model = LanguageModel(config.text_config)
         self._interrupt = False
 
-    def forward(self, input_ids, mask):
+    def forward(self, prompts):
+        with text_encoding_progress(self.language_model.layers, prompt_count=len(prompts), calls=len(prompts)):
+            return run_together(self._encode(*prompt) for prompt in prompts)
+
+    def _encode(self, input_ids, mask):
         model = self.language_model
         h = model.embed_tokens(input_ids)
         positions = (mask.long().cumsum(-1) - 1).masked_fill(mask == 0, 1)
@@ -59,22 +64,26 @@ class TextEncoder(nn.Module):
         indexes = torch.arange(length, device=h.device)
         causal_mask = (indexes[:, None] >= indexes[None, :])[None, :, None, :] & mask[:, None, None, :].bool()
         output = h.new_empty((length, len(OUTPUT_LAYERS), h.shape[-1]))
-        with text_encoding_progress(model.layers):
-            for index, layer in enumerate(model.layers, 1):
-                h = layer(h, position_embeddings=frequencies, attention_mask=causal_mask)
-                if self._interrupt:
-                    raise GenerationAborted
-                if index in OUTPUT_LAYERS:
-                    output[:, OUTPUT_LAYERS.index(index)].copy_(h[0])
+        for index, layer in enumerate(model.layers, 1):
+            yield
+            h = layer(h, position_embeddings=frequencies, attention_mask=causal_mask)
+            if self._interrupt:
+                raise GenerationAborted
+            if index in OUTPUT_LAYERS:
+                output[:, OUTPUT_LAYERS.index(index)].copy_(h[0])
         return output.flatten(1)
 
 
-def encode_prompt(model, tokenizer, prompt):
+def _tokenize(tokenizer, prompt, device):
     prompt = '\n'.join(line for line in prompt.splitlines() if not line.lstrip().startswith('#'))
     text = tokenizer.apply_chat_template([{'role': 'user', 'content': prompt}], tokenize=False, add_generation_prompt=True)
     with torch.device('cpu'):
         real = len(tokenizer(text, truncation=True, max_length=4096)['input_ids'])
         length = min(math.ceil(real / 80) * 80, 4096)
         inputs = tokenizer(text, return_tensors='pt', padding='max_length', truncation=True, max_length=length)
+    return inputs['input_ids'].to(device), inputs['attention_mask'].to(device)
+
+
+def encode_prompts(model, tokenizer, prompts):
     device = runtime.execution_device(model)
-    return model(inputs['input_ids'].to(device), inputs['attention_mask'].to(device))
+    return model([_tokenize(tokenizer, prompt, device) for prompt in prompts])

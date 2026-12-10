@@ -1,4 +1,6 @@
-from shared.utils.phase_progress import text_encoding_progress
+from functools import partial
+from shared.utils.layerwise_encoding import encode_together
+import torch
 from torch import Tensor, nn
 from transformers import CLIPTextModel, CLIPTokenizer, T5EncoderModel, T5Tokenizer
 import os
@@ -36,10 +38,10 @@ class HFEmbedder(nn.Module):
             return_tensors="pt",
         )
 
-        with text_encoding_progress(self.hf_module.text_model.encoder.layers if self.is_clip else self.hf_module.encoder.block, prompt_count=len(text)):
-            outputs = self.hf_module(
-                input_ids=batch_encoding["input_ids"].to(self.hf_module.device),
-                attention_mask=None,
-                output_hidden_states=False,
-            )
-        return outputs[self.output_key].bfloat16()
+        input_ids = batch_encoding["input_ids"].to(self.hf_module.device)
+
+        def encode(row):
+            return self.hf_module(input_ids=input_ids[row:row + 1], attention_mask=None, output_hidden_states=False)[self.output_key]
+
+        outputs = encode_together([partial(encode, row) for row in range(len(text))], self.hf_module.text_model.encoder.layers if self.is_clip else self.hf_module.encoder.block)
+        return torch.cat(outputs).bfloat16()

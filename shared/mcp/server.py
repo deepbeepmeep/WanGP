@@ -57,8 +57,8 @@ _AGENT_INSTRUCTIONS_HEADER = ("WanGP MCP API 2.1: generate and edit images, vide
                               "These instructions are also readable as wangp://guides/agent; wangp://guides/workflows indexes workflow sections to read on demand.")
 _AGENT_SKILLS_DIR = Path(__file__).resolve().parents[1] / "deepy" / "skills"
 _DOCS_DIR = Path(__file__).resolve().parents[2] / "docs"
-_DEEPY_VISUAL_TOOL_IDS = {"gen_image", "edit_image", "gen_video", "gen_video_with_speech", "gen_video_with_refs", "swap_video", "edit_video"}
-_DEEPY_VIDEO_TOOL_IDS = {"gen_video", "gen_video_with_speech", "gen_video_with_refs", "swap_video", "edit_video"}
+_DEEPY_VISUAL_TOOL_IDS = {"gen_image", "edit_image", "gen_video", "gen_video_with_speech", "gen_video_with_refs", "swap_video", "edit_video", "gen_video_from_mockup"}
+_DEEPY_VIDEO_TOOL_IDS = {"gen_video", "gen_video_with_speech", "gen_video_with_refs", "swap_video", "edit_video", "gen_video_from_mockup"}
 _DEEPY_AUDIO_TOOL_IDS = {"gen_song", "gen_speech_from_description", "gen_speech_from_sample"}
 _DEEPY_MODEL_DEF_STRING_LIMIT = 256
 _TOOLBOX_ACTIONS = {
@@ -84,6 +84,7 @@ _TOOLBOX_ACTIONS = {
     "resize_crop",
     "side_by_side",
     "render_3d_views",
+    # render_3d_screenplay: hidden with its task (tool_settings.HIDDEN_TOOL_IDS)
     "draw_svg",
     "merge_videos",
     "search_doc",
@@ -141,6 +142,7 @@ def _read_markdown_section(path: Path, start_heading: str, end_heading: str) -> 
 
 def _register_documentation_resources(mcp, file_access_policy=None, long_text_active: bool = False, api_version: str | int = 1) -> None:
     from shared.deepy.config import python_apps_level
+    from shared.deepy.tool_settings import HIDDEN_TOOL_IDS
     from shared.deepy.web_search import enabled as web_search_enabled
 
     from .skills import skill_metadata
@@ -170,6 +172,8 @@ def _register_documentation_resources(mcp, file_access_policy=None, long_text_ac
         if skill_name in {"long-story-writing", "long-generation-prompts"} and not long_text_active:
             continue
         if skill_name in ("web-research", "lora-search") and not web_search_enabled():
+            continue
+        if skill_name == "3d-screenplay" and "gen_video_from_mockup" in HIDDEN_TOOL_IDS:
             continue
         if skill_name == "web-apps" and python_apps_level() == "off" or skill_name == "progression-design" and python_apps_level() == "off" and not long_text_active:
             continue

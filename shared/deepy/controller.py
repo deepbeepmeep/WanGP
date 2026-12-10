@@ -138,6 +138,17 @@ def _unload_prompt_enhancer_runtime(prompt_enhancer_image_caption_model, prompt_
     unload_prompt_enhancer_models(prompt_enhancer_image_caption_model, prompt_enhancer_llm_model)
 
 
+def session_identity(session) -> str:
+    """The opening of a session's system prompt when it has its own name and personality (session.assistant_name / assistant_persona, set
+    by a plugin job's run(assistant=...) and saved with the session), empty otherwise."""
+    name, persona = str(session.assistant_name or "").strip(), str(session.assistant_persona or "").strip()
+    if not name and not persona:
+        return ""
+    who = f"In this conversation your name is {name}: you are {name}, not Deepy, whatever the instructions below call you, and you introduce yourself as {name}." if name else ""
+    character = f"Your personality: {persona}" if persona else ""
+    return " ".join(part for part in (who, character) if part) + "\n\n"
+
+
 class DeepyController:
     def __init__(self, deps: DeepyDeps):
         self._deps = deps
@@ -681,7 +692,8 @@ class DeepyController:
                 try:
                     self._debug_log(f"Prompt enhancer dispatch starting user_message_id={user_message_id}")
                     if replay is None:
-                        self._deps.exec_prompt_enhancer_engine(state, "", None, "AK", [active_request], None, None, False, False, 0, None, 3.5, send_cmd, my_tools)
+                        modes = "AK" if session.plugin_thinking else "A"  # a plugin job may answer without thinking first (run(thinking=False))
+                        self._deps.exec_prompt_enhancer_engine(state, "", None, modes, [active_request], None, None, False, False, 0, None, 3.5, send_cmd, my_tools)
                     else:
                         modes = "AK" if replay["thinking_enabled"] else "A"
                         self.run_assistant_prompt_turn(state, None, modes, [active_request], replay["seed"], send_cmd=send_cmd, tools=my_tools, replay_action=replay)
@@ -793,19 +805,20 @@ class DeepyController:
     def _build_session_system_prompt(self, session, tools) -> tuple[str, str]:
         host = getattr(self, 'workspace_host', None)
         server_config = host.workspace_output_config(host.deepy_workspace_id()) if host is not None else self._server_config()
+        identity = session_identity(session)
         if self.get_deepy_type() == DEEPY_TYPE_PRIME:
             session.file_access_policy = tools.file_access_policy
             scope = "Reading may extend outside these roots; writing does not." if tools.file_access_policy.read_everywhere else "Use authorized @alias paths from IO discovery."
             access = f"Filesystem access outside the session workspace is configured as {tools.file_access_policy.mode}. {scope}"
             job = f"\n\n{session.plugin_instructions}" if session.plugin_instructions else ""  # a plugin job's own instructions, for its session only
-            return f"{PRIME_SYSTEM_PROMPT}\n\n{tools.get_system_instructions()}\n\n{access}{job}", DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY
+            return f"{identity}{PRIME_SYSTEM_PROMPT}\n\n{tools.get_system_instructions()}\n\n{access}{job}", DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY
         from shared.deepy.filesystem import build_file_access_policy
         from shared.deepy.long_text import add_session_workspace, long_text_system_instructions, long_text_tools_active
 
         workspace = session_store.session_workspace(session) if self._multi_session_enabled or session.storage_session_dir else session_store.ensure_mono_session_workspace(session.chat_session_id)
         file_access_policy = add_session_workspace(build_file_access_policy(server_config), session.chat_session_id, workspace)
         session.file_access_policy = file_access_policy
-        system_prompt = ZERO_SYSTEM_PROMPT
+        system_prompt = identity + ZERO_SYSTEM_PROMPT
         custom_system_prompt_key = DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY
         if file_access_policy.read_enabled:
             access = "read/write" if file_access_policy.write_enabled else "read-only"

@@ -14,7 +14,10 @@ Attributes (class or instance):
 - _lm_engine_ids_with_embeds: the model also reads the token ids of embedded prompts.
 - _lm_engine_adaptive_experts: its GPU experts follow the routing (mmgp elastic residency: the engine folds the routing counts).
 - _lm_engine_measured_drafts: block drafters choose their draft count per window (MeasuredDrafts / ConfidentDrafts) in Auto.
+- _lm_engine_ring_rows: its attention computes each query row's exact range (the ring of a mixed KV layout) from the row's own position: the runner keeps twice
+  the ring's positions (kv_formats.KVCacheLayout.with_row_rings), so that the rows of a verification window read what plain decoding reads.
 - _lm_engine_output_size: what forward returns per token, when it is not hidden_size (Flash-Next: its residual streams).
+- _lm_engine_output_dtype: the dtype of what forward returns, when it is not the model's (Flash-Next: float32 streams): the engine's output buffers keep it.
 - lm_engine_prompt_graph_rows: padded sizes of short prompt passes replayed as MMGP graphs (with lm_engine_prompt_graph_ready() and
   lm_engine_prompt_forward(input_ids, positions, outputs, real, draft_features)).
 
@@ -54,8 +57,15 @@ class LMEngineModel(nn.Module):
     _lm_engine_ids_with_embeds = False
     _lm_engine_adaptive_experts = False
     _lm_engine_measured_drafts = False
+    _lm_engine_ring_rows = False
     _lm_engine_output_size = None
+    _lm_engine_output_dtype = None
     lm_engine_prompt_graph_rows = ()
+
+    @property
+    def draft_output(self):
+        """The head a block drafter's hidden states go through (the target's output stage: a model whose output reads more than one hidden state per token gives its head)."""
+        return self.output
 
     def _sequence_positions(self, tokens, device):
         """The positions in the sequence (and the cache) of the tokens of this pass, on the device."""

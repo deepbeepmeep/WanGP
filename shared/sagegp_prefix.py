@@ -5,7 +5,7 @@ staged SageAttention 2 core when SageGP serves the "sage2" mode.
 - Keys in SageGP's INT8 layout (one scale per 64 keys and head) centred on the prefix's own mean, which the keys attended with it
   subtract too (settings["k_mean"]), so that the two passes' log-sum-exps share one offset.
 - Values packed once in FP8 with one scale per channel (SageGP's pack_value).
-- Each pass runs SageGP's precise kernel with the base-2 log-sum-exp the kit merges them with: its precise_lse image (SageGP 1.0.4),
+- Each pass runs SageGP's precise kernel with the base-2 log-sum-exp the kit merges them with: its precise_lse image (SageGP 1.0.5),
   else its split image as one range of all the keys.
 The arithmetic of each pass is that of the Precise route of the dense calls. Batch 1, as many query as key heads, BF16, head_dim 128.
 """
@@ -29,7 +29,7 @@ def available(device):
 
 @lru_cache(None)
 def _lse_kernel(device):
-    """SageGP's precise image over all the keys with the log-sum-exp (SageGP 1.0.4), None before it: the split image then, ~1 % slower."""
+    """SageGP's precise image over all the keys with the log-sum-exp (SageGP 1.0.5), None before it: the split image then, ~1 % slower."""
     image = dense.cubin(device, "precise_lse")
     if not image.exists():
         return None

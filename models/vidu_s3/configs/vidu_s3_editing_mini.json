@@ -1,0 +1,4 @@
+{
+    "backbone": {"hidden_size": 4096, "video_channels": 48, "num_attention_heads": 32, "num_layers": 24, "ffn_hidden_size": 10880, "text_dim": 3584, "caption_length": 4096},
+    "refiner": {"hidden_size": 4096, "video_channels": 48, "num_attention_heads": 32, "num_layers": 24, "ffn_hidden_size": 10880, "upscaler_channels": 256, "upscaler_blocks": 4}
+}

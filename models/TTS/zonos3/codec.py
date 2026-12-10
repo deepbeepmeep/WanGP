@@ -61,11 +61,13 @@ class TransformerLayer(nn.Module):
         self.attention_scale = nn.Parameter(torch.empty(dim))
         self.ffn_scale = nn.Parameter(torch.empty(dim))
 
-    def attention(self, x):
+    def attention(self, x, cache=None, position=0):
+        """cache (streaming, DecoderStream): [keys, values] of the window's earlier rows, replaced by those the next rows attend to;
+        position: that of x's first row."""
         b, t, d = x.shape
         q, k, v = self.qkv(x.to(BF16)).reshape(b, t, 3, self.heads, self.head_dim).unbind(2)
         frequency = torch.exp(torch.arange(self.head_dim // 2, device=x.device, dtype=torch.float32) * (-math.log(10000.0) * 2 / self.head_dim))
-        phase = torch.arange(t, device=x.device, dtype=torch.float32)[:, None] * frequency[None, :]
+        phase = torch.arange(position, position + t, device=x.device, dtype=torch.float32)[:, None] * frequency[None, :]
         cos, sin = phase.cos()[None, :, None, :], phase.sin()[None, :, None, :]
 
         def rope(z):
@@ -73,17 +75,22 @@ class TransformerLayer(nn.Module):
             return torch.stack((r * cos - i * sin, r * sin + i * cos), -1).flatten(-2).to(z.dtype)
 
         q, k = rope(q), rope(k)
+        past = 0
+        if cache is not None:
+            k, v = torch.cat((cache[0], k), 1), torch.cat((cache[1], v), 1)
+            past = k.shape[1] - t
+            cache[0], cache[1] = k[:, -(self.context - 1):], v[:, -(self.context - 1):]
         out = torch.empty_like(q)
         for start in range(0, t, ATTENTION_ROWS):
             end = min(t, start + ATTENTION_ROWS)
-            left = max(0, start - self.context + 1)
-            delta = torch.arange(start, end, device=x.device)[:, None] - torch.arange(left, end, device=x.device)[None, :]
+            left = max(0, past + start - self.context + 1)
+            delta = torch.arange(past + start, past + end, device=x.device)[:, None] - torch.arange(left, past + end, device=x.device)[None, :]
             mask = (delta >= 0) & (delta < self.context)
-            out[:, start:end] = pay_attention([q[:, start:end], k[:, left:end], v[:, left:end]], attention_mask=mask[None, :, None], force_attention="sdpa")
+            out[:, start:end] = pay_attention([q[:, start:end], k[:, left:past + end], v[:, left:past + end]], attention_mask=mask[None, :, None], force_attention="sdpa")
         return self.attention_out(out.reshape(b, t, d))
 
-    def forward(self, x):
-        x = x + self.attention_scale * self.attention(self.norm1(x.float()))
+    def forward(self, x, cache=None, position=0):
+        x = x + self.attention_scale * self.attention(self.norm1(x.float()), cache, position)
         h = self.ffn["0"](self.norm2(x).to(BF16))
         return x + self.ffn_scale * self.ffn["3"](F.gelu(h))
 
@@ -95,10 +102,10 @@ class TransformerStage(nn.Module):
         self.layers = nn.ModuleList([TransformerLayer(spec["dim"], spec["heads"], spec["ffn"], spec["context"]) for _ in range(spec["layers"])])
         self.output_proj = None if spec["output_dim"] is None else nn.Linear(spec["dim"], spec["output_dim"], bias=False, dtype=BF16)
 
-    def forward(self, x):
+    def forward(self, x, caches=None, position=0):
         x = self.input_proj(x.transpose(1, 2).to(BF16))
-        for layer in self.layers:
-            x = layer(x)
+        for layer, cache in zip(self.layers, caches or [None] * len(self.layers)):
+            x = layer(x, cache, position)
         x = x if self.output_proj is None else self.output_proj(x.to(BF16))
         return x.transpose(1, 2)
 
@@ -182,3 +189,61 @@ class ZAC1Decoder(nn.Module):
             x = stage(x)
         audio = self.resample(self.head(x)[:, 0])
         return audio[:, :frames * self.hop]
+
+
+SEMANTIC_CONTEXT = 24  # frames the semantic head's causal convolutions reach back (4 blocks of 6 taps)
+HEAD_CONTEXT = 5  # frames the iSTFT head is computed again before the first new one: its convolutions (8 blocks of 6 taps at 16 rows a
+# frame), the iSTFT window (1104 samples each side), the FIR mixer (63) and the resampler (385) reach about 3.6 frames back
+HOLD = 1  # frames held back: the last samples of a frame wait for the next frame's iSTFT window, mixer and resampler taps (~1550 samples)
+
+
+class DecoderStream:
+    """ZAC1Decoder frame by frame: push(codes [codebooks, n]) returns the audio no later frame changes, finish() the rest; their
+    concatenation is forward() on all the frames, up to rounding. The transformer stages keep the keys and values of their local
+    attention windows (each new frame computed once); the semantic head and the iSTFT head, cheap, run again over a few frames of
+    context. Its model must run eagerly (no CUDA graphs for its layers: its shapes change at every call, its caches are Python lists)."""
+
+    def __init__(self, decoder):
+        self.decoder = decoder
+        self.codes = self.head_input = None
+        self.caches = [[[None, None] for _ in stage.layers] if isinstance(stage, TransformerStage) else None for stage in decoder.stages]
+        self.positions = [0] * len(decoder.stages)
+        self.frames = self.emitted = self.head_start = 0
+
+    def push(self, codes):
+        n = codes.shape[-1]
+        history = codes[None] if self.codes is None else torch.cat((self.codes, codes[None]), -1)
+        x = self.decoder.latent(history.long())[..., -n:]
+        self.codes = history[..., -SEMANTIC_CONTEXT:]
+        for index, stage in enumerate(self.decoder.stages):
+            if isinstance(stage, TransformerStage):
+                caches = self.caches[index]
+                if caches[0][0] is None:
+                    width = stage.layers[0]
+                    for cache in caches:
+                        cache[0] = cache[1] = x.new_empty(1, 0, width.heads, width.head_dim, dtype=BF16)
+                rows = x.shape[-1]
+                x = stage(x, caches, self.positions[index])
+                self.positions[index] += rows
+            else:
+                x = stage(x)
+        self.head_input = x if self.head_input is None else torch.cat((self.head_input, x), -1)
+        self.frames += n
+        return self._audio(self.frames - HOLD)
+
+    def finish(self):
+        return self._audio(self.frames)
+
+    def _audio(self, upto):
+        hop = self.decoder.hop
+        if upto <= self.emitted:
+            return self.head_input.new_zeros(0, dtype=torch.float32) if self.head_input is not None else torch.zeros(0)
+        window = self.frames - self.head_start
+        audio = self.decoder.resample(self.decoder.head(self.head_input)[:, 0])[0, :window * hop]
+        part = audio[(self.emitted - self.head_start) * hop:(upto - self.head_start) * hop]
+        self.emitted = upto
+        rows = self.head_input.shape[-1] // window  # final-rate rows of a frame
+        start = max(self.head_start, upto - HEAD_CONTEXT)
+        self.head_input = self.head_input[..., (start - self.head_start) * rows:]
+        self.head_start = start
+        return part

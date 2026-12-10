@@ -1,16 +1,60 @@
 """Parallel drafters using the established target verification/rejection sampler."""
+import os
+
 import torch
 
 from mmgp import cuda_graphs
 
+from .draft_sources import PointDrafts
 from .model_runner import ModelRunner
+from ..models import block_draft_parts
+from shared.kernels import lm_parts
 from ..utils.context import reset_context, set_context
 
 
 DRAFT_SAMPLE_ROWS = 64  # a sampled draft's law over the head's best rows: the filtered target law rarely holds more at 0.6 / 0.9
+AHEAD = "ahead" in lm_parts.PARTS  # (of a drafter on the LM decoding parts) the drafter's passes after a verification launched before the host reads its acceptance (_launch_ahead)
+COPY = "copy" not in os.environ.get("WGP_LMGP_DISABLE", "").split(",")  # where the text repeats: the drafter's long chain (_text_repeats), drafts copied from the text out of its sight (_copied_drafts), for the models measured with them (those on the LM decoding parts: Qwen4-35B-A3B); the switch is the comparison
+COPY_MATCH = 6  # tokens of the text that must repeat (recorded Deepy sessions: what followed them then follows again 83 % of the time from 6 tokens, 93 % from 12, 98 % from 24; 57 % for 3 to 5)
+COPY_SIGHT = 64  # a repeated text this close to the edge of the drafter's attention window counts as out of its sight (the block it drafts and the match reach back)
 
 
 class BlockDraftRunner(ModelRunner):
+    _ahead_words = _ahead_gpu = _ahead_done = None  # the acceptance result in mapped RAM: the host's view, the device's, the event after its copy
+    _ahead_side = _commit_stream = None  # a side stream for the commit of the target's states while the passes launched ahead run
+
+    def _launch_ahead(self, seq, packed):
+        """After the acceptance graph (speculative_sampling.sample_verified_block): the drafter's passes that only need what the device holds - the context rows of the
+        emitted tokens and the next block - are launched before the host reads the result, which a copy into mapped RAM and an event give it while they run. Returns the
+        result's values, or None when the round keeps its usual order (the drafter not on the LM decoding parts). The usual calls that follow find their work done
+        (block_draft_parts.confirm); a block the reference sampler decides again, or a sequence that ends, simply does not use it."""
+        drafter = self.model.mtp
+        self._commit_stream = None
+        if not (AHEAD and getattr(drafter, "_parts_on", False)) or self.model._draft_features is None:
+            return None
+        if self._ahead_words is None:
+            from mmgp import mapped
+            host, gpu = mapped.empty(8 * 32, packed.device, "lm")
+            self._ahead_words, self._ahead_gpu, self._ahead_done = host.view(torch.int64).numpy(), gpu.view(torch.int64), torch.cuda.Event()
+        size = packed.numel()
+        self._ahead_gpu[:size].copy_(packed)
+        self._ahead_done.record()
+        launched = block_draft_parts.launch_ahead(drafter, self.model._draft_features, packed)
+        if launched and "side" in lm_parts.PARTS:  # the commit of the target's states beside the drafter's passes just launched
+            if self._ahead_side is None:
+                self._ahead_side = torch.cuda.Stream(packed.device)
+            self._commit_stream = self._ahead_side
+        self._ahead_done.synchronize()
+        values = self._ahead_words[:size].tolist()
+        if launched and not values[3]:
+            block_draft_parts.confirm(drafter, values[0], values[4 + values[0]])
+        return values
+
+    def _device_sampling(self, seq):
+        """Whether the drafter's own pass draws this sequence's drafts and the LM decoding parts verify them (device_acceptance): a sampled sequence, a drafter on the parts."""
+        from . import device_acceptance
+        return (getattr(self.model.mtp, "_parts_on", False) and seq.top_k != 1 and device_acceptance.supported(self.model, seq) and self._can_batch_dflash_acceptance(seq))
+
     def _can_batch_dflash_acceptance(self, seq):
         from .speculative_sampling import can_batch_acceptance
         return (self.model.mtp.method in ("dflash2", "dspine")
@@ -25,7 +69,10 @@ class BlockDraftRunner(ModelRunner):
         self.model.mtp.reset_sequence_state()
         self._prepare_target_speculative_state()
         tokens, count = seq.token_ids, seq.num_tokens
-        chunk = int(getattr(self.model, "_prefill_chunk_tokens", 0)) or 1024
+        from mmgp import runtime
+        # every expert in VRAM: the chunk of the same read without drafts, so that both modes cut the prompt at the same tokens and read the same sums. With experts out of
+        # VRAM (or not placed yet: the first read of a load) the fixed chunk, whose passes push none out (16 GB card, the model's choice there: the reads after a 30K context 20 % slower)
+        chunk = (int(getattr(self.model, "_prefill_chunk_tokens", 0)) if runtime.streamed_experts(self.model) else self._prefill_chunk(count)) or 1024
         try:
             for start in range(0, count, chunk):
                 end = min(count, start + chunk)
@@ -70,15 +117,49 @@ class BlockDraftRunner(ModelRunner):
         self.speculative_stats["emitted_tokens"] += 1
         return [[token]]
 
-    def _advance_mtp(self, seq, token_ids, positions, hidden_states):
+    def _advance_mtp(self, seq, token_ids, positions, hidden_states, start=None):
         self.model.mtp.append_context(self.model._draft_features[:, :len(token_ids)], positions)
         self._speculative_drafts[seq.seq_id] = {"anchor": torch.full((), token_ids[-1], dtype=torch.long, device=hidden_states.device)}
+
+    def _text_repeats(self, seq):
+        """The sequence's last COPY_MATCH tokens or more occurred before (draft_sources.SuffixDrafter over the prompt and the output): a text written again, an edited
+        document, a quotation. Such a round takes the drafter's long chain whatever its recent acceptance: the usual chain kept a real session at 3.2 tokens a pass on
+        repeated text where the drafts beyond it were accepted nine times out of ten."""
+        return COPY and getattr(self.model, "_lm_engine_parts", False) and self._suffix_proposal(seq, 1)[1] >= COPY_MATCH
+
+    def _copied_drafts(self, seq):
+        """Where the text repeats out of the drafter's sight (the earlier occurrence lies beyond its attention window: it cannot read what followed), the tokens that
+        followed then are this round's drafts instead of the drafter's: as many as their measured acceptance pays for against the drafter's windows
+        (WindowCosts.lookup_rows), None otherwise. Within its sight the drafter does better than a copy: it also follows the changes made to the text (a word replaced,
+        a list renumbered: 7.5 tokens a pass against 5.6 to 6.8 for copies). Verified as any drafts (a sampled sequence accepts a copied draft with the target's
+        probability of it: PointDrafts): the output's law does not depend on them."""
+        limit, sight = getattr(self, "_window_limit", 0), getattr(self.model.mtp, "_window", None)
+        if not COPY or limit < 1 or sight is None or not getattr(self.model, "_lm_engine_parts", False):
+            return None
+        tokens, match = self._suffix_proposal(seq, limit)
+        rows = self._draft_costs().lookup_rows(len(tokens), match) if match >= COPY_MATCH and self._suffix_state[1].distance > sight - COPY_SIGHT else 0
+        if not rows:
+            return None
+        device = self._get_runtime_device()
+        drafts = torch.tensor(tokens[:rows - 1], dtype=torch.long, device=device)
+        lengths = self.__dict__.setdefault("_draft_full_lengths", {})
+        if drafts.numel() not in lengths:
+            lengths[drafts.numel()] = torch.full((), drafts.numel(), dtype=torch.int64, device=device)
+        self._draft_valid_length, self._window_lookup = lengths[drafts.numel()], match
+        return drafts, self.model.mtp.get_cache_length(), PointDrafts(drafts, int(self.config.hf_config.vocab_size)) if seq.top_k != 1 else None
 
     def _build_mtp_drafts(self, seq, sample_params, draft_count, start_position, profile=None):
         drafter = self.model.mtp
         self._window_lookup, self._window_confidences = 0, ()  # the window statistics of the native chain: no repeated-text lookup, no per-draft confidences
         self._draft_confidences = None  # the GPU chain's probabilities of its drafts, when the drafter asks for them (ConfidentDrafts)
-        hidden, unary = drafter.propose(seq.last_token, start_position, self.model.token_embd, self.model.output)
+        copied = self._copied_drafts(seq)
+        if copied is not None:
+            return copied
+        if getattr(drafter, "_parts_on", False):  # the law its own pass draws the drafts with (none: its best candidates)
+            from . import device_acceptance
+            from ..models import block_draft_parts
+            block_draft_parts.set_sampling(drafter, (*device_acceptance.config_values(seq), device_acceptance.sampling_seed(self, seq)) if self._device_sampling(seq) else None)
+        hidden, unary = drafter.propose(seq.last_token, start_position, self.model.token_embd, self.model.draft_output)
         if drafter.method == "dflash2":
             return self._build_dflash_drafts(seq, sample_params, draft_count, hidden, unary, profile)
         if drafter.method == "dspine":
@@ -215,7 +296,7 @@ class BlockDraftRunner(ModelRunner):
             graph = cuda_graphs.Graph(self)
             if getattr(self, "_dspark_chain_pool", None) is None:
                 self._dspark_chain_pool = torch.cuda.graph_pool_handle()  # one pool for the chains of every draft count: they never run together
-            with torch.cuda.graph(graph, pool=self._dspark_chain_pool, capture_error_mode="thread_local"):
+            with torch.cuda.graph(graph, pool=self._dspark_chain_pool, stream=cuda_graphs.capture_stream(torch.cuda.current_device()), capture_error_mode="thread_local"):
                 tokens, probabilities, length, confidences = self._dspark_gpu_chain(seq, inputs, logits, anchor, fixed_bias, noise, threshold, confident)
             state = (graph, inputs, logits, anchor, fixed_bias, noise, tokens, probabilities, length, confidences)
             graphs[key] = state
@@ -243,6 +324,14 @@ class BlockDraftRunner(ModelRunner):
 
     def _build_dflash_drafts(self, seq, sample_params, draft_count, hidden, unary, profile):
         drafter = self.model.mtp
+        if self._device_sampling(seq):  # drawn by the drafter's own pass with their distributions (a draft the sequence's rules forbid is refused by the acceptance: no rule here)
+            selected = drafter.selected_drafts()
+            if selected is not None:
+                lengths = self.__dict__.setdefault("_draft_full_lengths", {})
+                if draft_count not in lengths:
+                    lengths[draft_count] = torch.full((), draft_count, dtype=torch.int64, device=hidden.device)
+                self._draft_valid_length = lengths[draft_count]
+                return selected[:draft_count], drafter.get_cache_length(), drafter.device_drafts()
         tokens, distributions = [], [] if seq.top_k != 1 else None
         previous = seq.last_token
         penalty = 1.0 if sample_params[-1] is None else float(sample_params[-1][0].item())
@@ -251,10 +340,10 @@ class BlockDraftRunner(ModelRunner):
                 and (not seq.predictive_penalty or penalty == 1.0)):
             return self._build_dflash_gpu_chain(seq, draft_count, hidden, unary)
         for index in range(draft_count):
-            scores, candidates = drafter.proposal_candidates(hidden[index], unary[index], previous)
+            scores, candidates = drafter.proposal_candidates(hidden[index], (unary.values[index], unary.indices[index]), previous)
             # Process the full logits only for the existing arbitrary grammar,
             # bias and repetition interfaces. Sampling stays on the 16 entries.
-            logits = torch.full_like(unary[index], -torch.inf)
+            logits = torch.full((drafter.config.vocab_size,), -torch.inf, dtype=scores.dtype, device=scores.device)
             logits.scatter_(0, candidates, scores)
             logits = self._apply_speculative_logit_rules(seq, logits, penalty, tokens, predictive=True)
             scores = logits[candidates]
@@ -277,12 +366,13 @@ class BlockDraftRunner(ModelRunner):
             previous = token
         return tokens, drafter.get_cache_length(), distributions
 
-    def _dflash_gpu_chain(self, seq, hidden, unary, anchor, bias, noise):
+    def _dflash_gpu_chain(self, seq, hidden, values, ids, anchor, bias, noise):
         tokens, probabilities, valid_prefix = [], [], []
         previous = anchor
         active = torch.ones((), dtype=torch.bool, device=hidden.device)
+        vocab = bias.shape[-1]
         for index in range(noise.shape[0]):
-            scores, candidates = self.model.mtp.proposal_candidates(hidden[index], unary[index], previous)
+            scores, candidates = self.model.mtp.proposal_candidates(hidden[index], (values[index], ids[index]), previous)
             scores = scores + bias[candidates]
             valid = ~torch.isneginf(scores).all()
             active = active & valid
@@ -293,11 +383,11 @@ class BlockDraftRunner(ModelRunner):
             if seq.top_k != 1:
                 probs = self._compact_draft_distribution(seq, scores, seq.temperature)
                 previous = candidates.gather(0, (probs / noise[index]).argmax().reshape(1))[0]
-                full = torch.zeros_like(unary[index])
+                full = torch.zeros(vocab, dtype=probs.dtype, device=probs.device)
                 full.scatter_(0, candidates, probs)
                 probabilities.append(full)
             else:
-                previous = candidates.masked_fill(scores != scores.max(), unary.shape[-1]).min()
+                previous = candidates.masked_fill(scores != scores.max(), vocab).min()
             tokens.append(previous)
         return torch.stack(tokens), probabilities, torch.stack(valid_prefix).sum()
 
@@ -311,34 +401,45 @@ class BlockDraftRunner(ModelRunner):
         if graphs is None:
             graphs = self._dflash_sampling_graphs = {}
         state = graphs.get(key)
-        bias = self._get_logits_bias(seq, unary)
+        values, ids = unary  # the draft rows' best tokens: (head scores, token ids)
+        vocab = self.model.mtp.config.vocab_size
+        bias = self._get_logits_bias(seq, values)
         processor = self._speculative_logits_processor(seq, True)
         if processor is not None:
-            rule_bias = torch.zeros_like(unary[:1])
+            rule_bias = torch.zeros((1, vocab), dtype=values.dtype, device=values.device)
             if bias is not None:
                 rule_bias.copy_(bias)
             # Preserve processor-after-bias precedence, including a thinking
             # budget forcing its sole close token over an earlier suppression.
             bias = processor(None, rule_bias)[0]
+        if bias is None and seq.top_k == 1 and self._can_batch_dflash_acceptance(seq):
+            selected = self.model.mtp.selected_drafts()  # the drafter's pass chose them itself (no logit rule to apply, greedy)
+            if selected is not None:
+                lengths = self.__dict__.setdefault("_draft_full_lengths", {})
+                if draft_count not in lengths:
+                    lengths[draft_count] = torch.full((), draft_count, dtype=torch.int64, device=hidden.device)
+                self._draft_valid_length = lengths[draft_count]
+                return selected[:draft_count], self.model.mtp.get_cache_length(), None
         if state is None:
             if len(graphs) >= 8:
                 graphs.pop(next(iter(graphs)))
             inputs = hidden[:draft_count].clone()
-            logits = unary[:draft_count].clone()
+            scores, candidates = values[:draft_count].clone(), ids[:draft_count].clone()
             anchor = torch.tensor(seq.last_token, dtype=torch.long, device=hidden.device)
-            fixed_bias = torch.zeros_like(unary[0])
+            fixed_bias = torch.zeros(vocab, dtype=values.dtype, device=values.device)
             if bias is not None:
                 fixed_bias.copy_(bias.reshape(-1))
             noise = torch.ones((draft_count, self.model.mtp.candidate_selector.top_k), dtype=torch.float32, device=hidden.device)
-            self._dflash_gpu_chain(seq, inputs, logits, anchor, fixed_bias, noise)
+            self._dflash_gpu_chain(seq, inputs, scores, candidates, anchor, fixed_bias, noise)
             graph = cuda_graphs.Graph(self)
-            with torch.cuda.graph(graph, capture_error_mode="thread_local"):
-                tokens, probabilities, length = self._dflash_gpu_chain(seq, inputs, logits, anchor, fixed_bias, noise)
-            state = (graph, inputs, logits, anchor, fixed_bias, noise, tokens, probabilities, length)
+            with torch.cuda.graph(graph, stream=cuda_graphs.capture_stream(torch.cuda.current_device()), capture_error_mode="thread_local"):
+                tokens, probabilities, length = self._dflash_gpu_chain(seq, inputs, scores, candidates, anchor, fixed_bias, noise)
+            state = (graph, inputs, scores, candidates, anchor, fixed_bias, noise, tokens, probabilities, length)
             graphs[key] = state
-        graph, inputs, logits, anchor, fixed_bias, noise, tokens, probabilities, length = state
+        graph, inputs, scores, candidates, anchor, fixed_bias, noise, tokens, probabilities, length = state
         inputs.copy_(hidden[:draft_count])
-        logits.copy_(unary[:draft_count])
+        scores.copy_(values[:draft_count])
+        candidates.copy_(ids[:draft_count])
         anchor.fill_(seq.last_token)
         if bias is None:
             fixed_bias.zero_()
@@ -424,7 +525,7 @@ class BlockDraftRunner(ModelRunner):
             noise = torch.ones((draft_count, candidates.shape[1]), dtype=torch.float32, device=table.device)
             self._dspine_gpu_chain(seq, inputs, ids, fixed_bias, noise)
             graph = cuda_graphs.Graph(self)
-            with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+            with torch.cuda.graph(graph, stream=cuda_graphs.capture_stream(torch.cuda.current_device()), capture_error_mode="thread_local"):
                 tokens, probabilities, length = self._dspine_gpu_chain(seq, inputs, ids, fixed_bias, noise)
             state = (graph, inputs, ids, fixed_bias, noise, tokens, probabilities, length)
             graphs[key] = state
@@ -493,7 +594,7 @@ class BlockDraftRunner(ModelRunner):
         state = self._tree_vars()
         start_position = len(seq) - 1 + int(getattr(seq, "position_offset", 0) or 0)
         cache_length = drafter.get_cache_length()
-        table, candidates = drafter.propose(seq.last_token, start_position, self.model.token_embd, self.model.output)
+        table, candidates = drafter.propose(seq.last_token, start_position, self.model.token_embd, self.model.draft_output)
         tokens = tree.draft(table, candidates)
         tokens[0] = seq.last_token
         current_slot = seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1
@@ -592,4 +693,7 @@ class BlockDraftRunner(ModelRunner):
         self._dspark_sampling_graphs = {}
         self._dspark_chain_pool = None  # its pool goes with its graphs (PyTorch's allocator frees it with the last one)
         self._draft_valid_length = None
+        self._ahead_words = self._ahead_gpu = self._ahead_done = None
+        self._ahead_side = self._commit_stream = None
+        self._draft_full_lengths = {}
         self.model._draft_features = None

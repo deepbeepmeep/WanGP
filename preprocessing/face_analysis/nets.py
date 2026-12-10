@@ -12,7 +12,7 @@ def _conv(cin, cout, kernel=3, stride=1, groups=1, bias=True):
 
 
 def _normalize(x, mean, std, dtype):
-    return ((x.float() - mean) / std).to(dtype)
+    return ((x.float() - mean) * (1.0 / std)).to(dtype)
 
 
 class _Block(nn.Module):

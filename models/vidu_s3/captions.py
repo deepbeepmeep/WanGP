@@ -1,0 +1,134 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+"""Vidu S3 captions. Editing: the model reads a six-section Markdown caption ("# Multimodal Input Description", ...). WanGP prompt lines
+starting with # are comments, so the sections are written as their names alone on a line (a trailing colon allowed) and become headings
+here; a prompt without sections (a plain edit instruction) is placed in a generic caption of the six sections."""
+import json
+import math
+import re
+
+from shared.utils.frame_scheduler import SLASH_BLOCK_RE, parse_refs, prompt_segments
+
+HEADINGS = ("Multimodal Input Description", "Visual Style", "Static Description", "Retention Analysis", "Shot Overview", "Frame Overlays")
+STYLE_PRESERVATION = "Preserve the source video's overall visual style and scene lighting outside the declared edits."
+SUMMARY_PRESERVATION = "Outside the explicitly edited attributes, preserve original identities, other appearance, scene, motion, camera and timing."
+OVERLAYS = "Preserve existing screen overlays outside the declared edit scope."
+_HEADING = re.compile(r"^\s*(?:#\s*)?(" + "|".join(map(re.escape, HEADINGS)) + r")\s*:?\s*$", re.IGNORECASE)
+
+
+def build_caption(prompt, reference_count=0):
+    lines = prompt.replace("\r", "").strip().split("\n")
+    if any(_HEADING.match(line) for line in lines):
+        canonical = {name.lower(): name for name in HEADINGS}
+        return "\n".join(f"# {canonical[match.group(1).lower()]}" if (match := _HEADING.match(line)) else line for line in lines)
+    instruction = " ".join(line.strip() for line in lines if line.strip())
+    images = [f"<Image{i}>: Reference image {i}, used as the instruction describes." for i in range(1, reference_count + 1)]
+    transfers = [f"<Image{i}>: attribute_transfer only for what the instruction takes from reference image {i}; not its background, pose or camera view." for i in range(1, reference_count + 1)]
+    return "\n".join(["# Multimodal Input Description", "<Video1>: The reference source video.", *images, "",
+                      "# Visual Style", STYLE_PRESERVATION, "",
+                      "# Static Description", f"<Subject1>: The edited subject in <Video1>: {instruction}", "<Scene1>: The existing scene in <Video1>.", "",
+                      "# Retention Analysis", *transfers, f"<Subject1>: {instruction}", "<Scene1>: Preserve the original setting and layout outside the declared edits.",
+                      "<Video1>: fully_preserved for source identities outside the edit, source motion, camera movement, framing, action order and timing.", "",
+                      "# Shot Overview", f"{instruction} {SUMMARY_PRESERVATION}", "",
+                      "# Frame Overlays", OVERLAYS])
+
+
+# ---------------------------------------------------------------------------------------------------------------- Avatar
+
+AVATAR_HEADINGS = ("Multimodal Input Description", "Visual Style", "Static Description", "Retention Analysis", "Shot Overview", "Dynamic Description", "Frame Overlays")
+_AVATAR_HEADING = re.compile(r"^\s*(?:#\s*)?(" + "|".join(map(re.escape, AVATAR_HEADINGS)) + r")\s*:?\s*$", re.IGNORECASE)
+
+
+def build_avatar_caption(prompt, reference_count=0, seconds=None, continuing=False):
+    """An Avatar segment's seven-section caption: its sections restored as headings (written bare in WanGP prompts, whose # lines are
+    comments), or a plain direction placed in a generic caption of the seven sections: the person and setting of the first frame, or for a
+    part that continues the video (continuing: a live instruction) as they are now (a "first frame" caption brings back a setting changed since)."""
+    lines = prompt.replace("\r", "").strip().split("\n")
+    if any(_AVATAR_HEADING.match(line) for line in lines):
+        canonical = {name.lower(): name for name in AVATAR_HEADINGS}
+        return "\n".join(f"# {canonical[match.group(1).lower()]}" if (match := _AVATAR_HEADING.match(line)) else line for line in lines)
+    direction = " ".join(line.strip() for line in lines if line.strip())
+    images = [f"<Image{i}>: Reference image {i}, used as the direction describes." for i in range(1, reference_count + 1)] or ["None"]
+    retention = [f"<Image{i}>: partially_preserved, only for what the direction takes from reference image {i}." for i in range(1, reference_count + 1)] or ["None"]
+    timing = f"At 0.0-{seconds:.1f} seconds, " if seconds else ""
+    source = "the video so far" if continuing else "the first frame"
+    return "\n".join(["# Multimodal Input Description", *images, "",
+                      "# Visual Style", f"A photorealistic video keeping the look, lighting and atmosphere of {source}.", "",
+                      "# Static Description", f"<Subject1>: The person {'in' if continuing else 'from'} {source}, with the same identity, face, hair and clothing as now.",
+                      f"<Scene1>: The current setting of {source}, which stays in place.", "",
+                      "# Retention Analysis", *retention, "",
+                      "# Shot Overview", f"In <Scene1>, <Subject1> speaks to the camera. {direction}".strip(), "",
+                      "# Dynamic Description", f"{timing}the camera stays fixed in the current framing. {direction} While speaking, <Subject1>'s mouth and jaw "
+                      "articulate naturally and fluidly with the speech; when silent, the lips relax closed, while the body and hands stay free to move.".replace("  ", " "), "",
+                      "# Frame Overlays", "The frame is clean, with no subtitles, watermarks or graphic overlays."])
+
+
+def _refs(value, index):
+    """A JSON item's "refs": positions (1-based) as a list, or the [/refs=...] syntax as a string."""
+    if isinstance(value, str):
+        refs, error = parse_refs(value)
+        if error is not None:
+            raise ValueError(f"Prompt timeline item {index + 1}: {error}")
+        return refs
+    if not isinstance(value, list) or not all(isinstance(ref, int) and ref >= 1 for ref in value):
+        raise ValueError(f"Prompt timeline item {index + 1}: refs must be reference image positions from 1, e.g. [1, 3] or '1-3'")
+    return value
+
+
+def parse_timeline(prompt, duration, fps=24):
+    """An Avatar prompt as segments [(start, end, text, refs), ...] covering [0, duration) seconds, refs the 1-based positions of the
+    segment's reference images (None: all of them):
+    - [/duration=...] and [/refs=...] commands opening segments (shared.utils.frame_scheduler.prompt_segments: a line starting with them opens
+      one; durations in frames, Ns in seconds or N%; segments without a duration share the rest of the video);
+    - a JSON timeline as released ([{"time_range": [start, end], "prompt": ..., "refs": [1, 2]}, ...], [{"start", "end", "prompt"}, ...],
+      [[start, end, text], ...] or one such object): chronological, not overlapping, from 0; the last segment extends to duration;
+    - else one segment of the whole text."""
+    text = prompt.strip()
+    if text.startswith("```") and text.endswith("```"):  # a timeline in a Markdown code block (as language models often write it)
+        text = text[3:-3].strip()
+        text = text[4:].lstrip() if text.lower().startswith("json") else text
+    if not text.startswith(("[{", "[[", "{")) and SLASH_BLOCK_RE.search(text):
+        frames = round(duration * fps)
+        segments, error = prompt_segments(text, fps=fps, total_frames=frames)
+        if error is not None:
+            raise ValueError(error)
+        return [(segment["start_frame"] / fps, (segment["start_frame"] + segment["frames"]) / fps if index + 1 < len(segments) else float(duration), segment["text"], segment["refs"])
+                for index, segment in enumerate(segments) if segment["start_frame"] < frames]
+    data = text
+    if text.startswith(("[", "{")):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"The prompt looks like a JSON timeline but is not valid JSON: {error}") from None
+    if isinstance(data, str):
+        return [(0.0, float(duration), data, None)]
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list) or not data:
+        raise ValueError("A prompt timeline must be a non-empty JSON list")
+    segments = []
+    for index, item in enumerate(data):
+        refs = None
+        if isinstance(item, dict) and {"start", "end", "prompt"} <= item.keys():
+            start, end, value = item["start"], item["end"], item["prompt"]
+            refs = _refs(item["refs"], index) if "refs" in item else None
+        elif isinstance(item, dict) and "time_range" in item:
+            item = dict(item)
+            start, end = item.pop("time_range")
+            refs = _refs(item.pop("refs"), index) if "refs" in item else None
+            value = item["prompt"] if set(item) == {"prompt"} else json.dumps(item, ensure_ascii=False)
+        elif isinstance(item, (list, tuple)) and len(item) == 3:
+            start, end, value = item
+        else:
+            raise ValueError(f"Prompt timeline item {index + 1} needs start / end / prompt or time_range and prompt: {json.dumps(item, ensure_ascii=False)[:300]}")
+        start, end = float(start), float(end)
+        if not (math.isfinite(start) and math.isfinite(end)) or start < 0 or end <= start:
+            raise ValueError(f"Prompt timeline item {index + 1} has an invalid time range [{start}, {end}]")
+        if segments and start < segments[-1][1] - 1e-6:
+            raise ValueError(f"Prompt timeline item {index + 1} overlaps the previous one")
+        segments.append((start, end, str(value), refs))
+    if segments[0][0] > 1e-6:
+        raise ValueError("A prompt timeline must start at 0 seconds")
+    segments = [segment for segment in segments if segment[0] < duration]
+    start, _, value, refs = segments[-1]
+    segments[-1] = (start, max(float(duration), segments[-1][1]), value, refs)
+    return segments

@@ -1501,6 +1501,7 @@ class WorldGallery(StripGallery):
         manifest = cls.read_manifest(path)
         poster = f' poster="{cls._poster(path)}"'
         from shared.gradio.world_explorer import explorer_choices, explorer_menus, world_model_available
+        from shared.utils.world_exploration import start_settings
         if not world_model_available(manifest):  # its model was removed or disabled: the world's video plays, without the explorer
             return f"""<wangp-world-viewer class="world-viewer" data-world="{html.escape(path)}" data-video="{video_url}" style="height:{cls.viewer_height}px">
 <video class="world-video" src="{video_url}"{poster} autoplay loop muted playsinline></video>
@@ -1517,11 +1518,12 @@ class WorldGallery(StripGallery):
         seconds = "".join(f'<option value="{value}" data-frames="{frames}"{" selected" if value == chosen["seconds"] else ""}>{label}</option>' for value, label, frames in menus["seconds"])
         steps = "".join(f'<option value="{value}"{" selected" if value == chosen["steps"] else ""}>{label}</option>' for value, label in menus["steps"])
         start_setting = ""
-        if setting := menus.get("start_setting"):
+        for setting in start_settings(menus):  # the model settings offered before Explore
             selected = menus["task"].get("custom_settings", {}).get(setting["id"], setting["default"])
             options = "".join(f'<option value="{html.escape(value)}"{" selected" if value == selected else ""}>{html.escape(label)}</option>'
                               for label, value in setting["choices"])
-            start_setting = f'<label class="world-start-setting" title="{html.escape(setting["info"])}">{html.escape(setting["name"])} <select>{options}</select></label>'
+            start_setting += (f'<label class="world-start-setting" data-setting="{html.escape(setting["id"])}" title="{html.escape(setting["info"])}">'
+                              f'{html.escape(setting["name"])} <select>{options}</select></label>')
         # the Memory menu: a list drawn inside the viewer (a native menu with these labels leaves the window); the hidden select keeps the
         # value, its options the data the labels are made from (WangpWorld.memoryLabels: moves of the chosen length)
         memory = "".join(f'<option value="{value}" data-seconds="{video_seconds}" data-needs="{needs}"{" selected" if value == chosen["memory"] else ""}></option>'
@@ -1845,9 +1847,9 @@ window.WangpWorld = window.WangpWorld || (function () {
       if (session === current && document.fullscreenElement === viewer) { current.enteredFullscreen = true; lockEscape(); }
     }).catch(() => {});
     status('Preparing the world… (the model loads the first time)');
-    const startSetting = viewer.querySelector('.world-start-setting select');
+    const startSettings = Object.fromEntries([...viewer.querySelectorAll('.world-start-setting')].map(label => [label.dataset.setting, label.querySelector('select').value]));
     send({action: 'start', path: session.path, seconds: session.seconds, steps: session.steps, memory: session.memory,
-          ...(startSetting && {start_setting: startSetting.value})});
+          ...(Object.keys(startSettings).length && {start_settings: startSettings})});
   }
   function leave() {
     if (!session) return;

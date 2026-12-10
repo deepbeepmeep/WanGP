@@ -6,7 +6,7 @@
     "duration_seconds": 30,
     "seed": -1,
     "temperature": 0.8,
-    "top_k": 30,
+    "top_k": 0,
     "top_p": 0.95,
     "prompt_enhancer": "",
     "override_profile": -1,

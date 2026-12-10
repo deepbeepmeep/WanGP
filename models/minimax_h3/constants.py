@@ -44,12 +44,13 @@ def h3_grouped_masking_enabled(custom_settings):
     return mode == H3_MASK_MODE_GROUPED_ROWS
 
 
-# checkpoint names: here, so that the handler reads them without importing the model
+# checkpoint names: here, so that the handler reads them without importing the model. The INT8 VAEs are "qkv_split" files: the q / k / v
+# rows of their attention projections are stored grouped, so that their load splits them without a copy in RAM
 VIDEO_VAE_FILE = "MiniMax-H3-video_vae_fp16.safetensors"
 VIDEO_VAE_FP8MIX_FILE = "minimax_h3_video_vae_fp8mix.safetensors"
-VIDEO_VAE_INT8_FILE = "minimax_h3/minimax_h3_video_vae_int8_convrot.safetensors"
+VIDEO_VAE_INT8_FILE = "minimax_h3/minimax_h3_video_vae_qkv_split_int8_convrot.safetensors"
 VIDEO_VAE_LIGHT_FILE = "minimax_h3/minimax_h3_lightvae_lite_bf16.safetensors"
-VIDEO_VAE_LIGHT_INT8_FILE = "minimax_h3/minimax_h3_lightvae_lite_int8_convrot.safetensors"
+VIDEO_VAE_LIGHT_INT8_FILE = "minimax_h3/minimax_h3_lightvae_qkv_split_lite_int8_convrot.safetensors"
 VIDEO_VAE_SOL_INT8_FILE = "minimax_h3/minimax_h3_sol_vae_int8_convrot.safetensors"  # the H3 encoder with Sol-H3-VAE's decoder
 AUDIO_VAE_FILE = "MiniMax-H3-audio_vae_fp32.safetensors"
 LATENT_UPSCALER_FOLDER = "minimax_h3"

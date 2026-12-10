@@ -63,7 +63,7 @@ export function mountDeliver(container) {
             <div class="row"><span class="muted grow">Picture</span><b>${current.width || '?'}×${current.height || '?'}${current.fps ? ` · ${current.fps} fps` : ''}</b></div>
             <div class="row"><span class="muted grow">Made by</span><b>${current.by === 'deepy' ? 'the showrunner' : 'you'} · ${esc(method(current))}</b></div>
             <div class="row"><span class="muted grow">When</span><b>${ago(current.time)}</b></div></div>
-            ${state.upscaling ? `<select class="select" style="margin-top:12px" disabled title="${esc(state.upscaling.status || 'Upscaling…')}"><option>Upscaling${state.upscaling.progress != null ? ` · ${Math.round(state.upscaling.progress)}%` : '…'}</option></select>`
+            ${state.upscaling ? `<div class="muted" role="status" style="margin-top:12px">${esc(state.upscaling.status || 'Upscaling…')}${state.upscaling.step != null && state.upscaling.steps > 0 ? ` · ${esc(state.upscaling.step)}/${esc(state.upscaling.steps)}` : ''}</div>`
               : `<div class="col" style="gap:6px;margin-top:12px"><div class="row" style="gap:6px;flex-wrap:nowrap"><select class="select grow" id="upscale" title="The same edit at a larger size, by one of WanGP's upsamplers: faces and lips stay as they are. For more detail in every shot, Shoot Final renders them again at the target size"><option value="">Upscale this version…</option></select>
                 <select class="select" id="upscale-scale" hidden title="How many times larger" style="width:auto"></select><button class="btn" id="upscale-go" hidden>${icon('bolt')} Upscale</button></div>
                 <div class="muted" id="upscale-help" hidden style="font-size:12.5px"></div></div>`}
@@ -124,7 +124,18 @@ export function mountDeliver(container) {
       });
       go.addEventListener('click', async () => {
         const item = list.find(entry => entry.id === upscale.value);
-        if (item) try { await api.upscale(state.pid, current.id, item.id, item.multipliers.length ? +scale.value : null); state.upscaling = { version: current.id }; render(); toast('Upscaling the version: it comes in Versions when ready.', 'info'); } catch (error) { toast(error.message, 'error', 7000); }
+        if (!item) return;
+        const multiplier = item.multipliers.length ? +scale.value : null;
+        state.upscaling = { version: current.id };
+        render();
+        try {
+          await api.upscale(state.pid, current.id, item.id, multiplier);
+          if (state.upscaling) toast('The upscaled video will appear in Versions.', 'info');
+        } catch (error) {
+          state.upscaling = null;
+          render();
+          toast(error.message, 'error', 7000);
+        }
       });
     }
     bindSound();

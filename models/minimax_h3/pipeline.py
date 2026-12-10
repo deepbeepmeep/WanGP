@@ -26,6 +26,8 @@ from .constants import (H3_AUDIO_REFINEMENT_DENOISE, H3_AUDIO_REFINEMENT_SETTING
                         h3_grouped_masking_enabled, h3_veda_full_layers)
 from .dialogue import H3_DIALOGUE_GENERATION, generate_dialogue, is_dialogue_prompt
 from .excerpts import H3_AUDIO_EXCERPTS_SETTING, H3_VIDEO_EXCERPTS_SETTING, parse_excerpts, reference_video_frame_limit
+from .reference_compression import (H3_REFERENCE_LORA_FILE, H3_REFERENCE_LORA_KEY, REFERENCE_LORA, REFERENCE_LORA_TEST_FILE, kept_tokens, reference_compression_drop,
+                                    submit_reference_masks)
 from .first_block_cache import MiniMaxH3FirstBlockCache
 from .interrupt import GenerationInterrupted
 from .h3_image import (H3_IMAGE_MAX_IMAGES, H3_IMAGE_MODEL, H3_IMAGE_PICTURE_LABEL, H3_IMAGE_REFERENCE_SHORT_EDGE, H3_IMAGE_VISION_SHORT_EDGE,
@@ -33,6 +35,7 @@ from .h3_image import (H3_IMAGE_MAX_IMAGES, H3_IMAGE_MODEL, H3_IMAGE_PICTURE_LAB
 from .p_h3_image import p_h3_image_sigmas, reference_size, size_at_area
 from .hyperflow import HYPERFLOW_STEPS, HYPERFLOW_VIDEO_SHIFT, checkpoint_lora_offsets, grid_tail_sigmas, video_sigmas as hyperflow_video_sigmas
 from .pdd import pdd_sampling_plans, pdd_sampling_plans_for_sigmas
+from shared.utils.anyflow2 import anyflow2_body_steps, raw_schedule
 from .dwd import pi_h3_sigmas
 from .pika import PIKA_SOLVER, PIKA_STEPS, PIKA_VIDEO_SHIFT, noise as pika_noise, renoise_ as pika_renoise_, sigma_schedule as pika_sigma_schedule
 from .dmad import DMAD_AUDIO_SHIFT, DMAD_SOLVER, LCM_SOLVER, renoise_ as dmad_renoise_
@@ -424,6 +427,7 @@ class MiniMaxH3Pipeline:
     refinement_api = "masked_video_sigma_v1"
 
     def __init__(self, transformer, text_encoder, video_vae, audio_vae, latent_upscaler=None, reference_mode=False, audio_only=False, dtype=torch.bfloat16, fixed_prompt=None, image_model=None, remake_mode=None):
+        self.dwd_lora = None  # pi-H3 DWD: the URL of its built-in LoRA (handler)
         self.image_model = image_model  # None, "p_h3_image" (Pruna's P-H3-Image) or H3_IMAGE_MODEL (MiniMax-H3-Image)
         self.h3_image = image_model == H3_IMAGE_MODEL
         self.transformer = transformer
@@ -449,6 +453,7 @@ class MiniMaxH3Pipeline:
         self.reference_mode = bool(reference_mode)
         self.ptd = False
         self.audio_only = bool(audio_only)
+        self.reference_drop = None  # reference compression, while a generation adds its references: the share of each reference video's tokens left out
         self.dialogue_whisper = None
         self.dtype = dtype
         self.text_encoder_cache = TextEncoderCache()
@@ -494,7 +499,29 @@ class MiniMaxH3Pipeline:
 
     def get_loras_transformer(self, _get_model_recursive_prop, model_type, model_def, guidance_phases, activated_loras,
                               loras_multipliers="", transformer_loras_filenames=(), num_inference_steps=1, prompts=(), **_kwargs):
+        loras, multipliers = self._system_loras(_get_model_recursive_prop, model_type, model_def, guidance_phases, activated_loras, loras_multipliers,
+                                                transformer_loras_filenames, num_inference_steps, prompts, **_kwargs)
+        # Reference compression: its LoRA after the others, unless the user selected the file (mmgp keeps it off but on the references' rows)
+        if (REFERENCE_LORA and self._compresses_references(_kwargs.get("custom_settings"), _kwargs.get("image_mode", 0), _kwargs.get("video_prompt_type") or "") is not None
+                and not any(os.path.basename(str(lora).split("|", 1)[0]).lower() == self._reference_lora_name() for lora in activated_loras)):
+            return [*loras, REFERENCE_LORA_TEST_FILE or model_def[H3_REFERENCE_LORA_KEY]], [*multipliers, "1"]
+        return loras, multipliers
+
+    @staticmethod
+    def _reference_lora_name():
+        return os.path.basename(REFERENCE_LORA_TEST_FILE or H3_REFERENCE_LORA_FILE).lower()
+
+    def _compresses_references(self, custom_settings, image_mode, video_prompt_type):
+        """Reference compression of this generation: the share of each reference video's tokens left out, None when off or without
+        anything to compress (Ref2VA videos with reference pictures or a reference / in-context control video)."""
+        supported = self.reference_mode and not (self.source_edit or self.audio_only or self.image_model or image_mode)
+        return reference_compression_drop(custom_settings, video_prompt_type) if supported else None
+
+    def _system_loras(self, _get_model_recursive_prop, model_type, model_def, guidance_phases, activated_loras,
+                      loras_multipliers="", transformer_loras_filenames=(), num_inference_steps=1, prompts=(), **_kwargs):
         self._phase_2_loras = None
+        if self.dwd_lora is not None:  # pi-H3 DWD: the LoRA of the loaded release (the model definition here has no config applied)
+            return [self.dwd_lora], ["1"]
         if int(guidance_phases) > 1 and not model_def.get("pdd", False) and not model_def.get("hyperflow", False):  # no automatic LoRA Accelerator on HyperFlow Flash
             accelerator_loras, _ = extract_loras_side(activated_loras, loras_multipliers)
             self._phase_2_loras = (len(transformer_loras_filenames), len(accelerator_loras))
@@ -734,6 +761,7 @@ class MiniMaxH3Pipeline:
         video = self._prepare_image_reference(image, target_width, target_height, image_refs_relative_size)
         if video is None:
             return
+        masks = None if self.reference_drop is None else submit_reference_masks(video, "image", self.reference_drop)  # while the VAE encodes it
         latent = self._encode_video(video)
         if self.remake_mode:
             presentation.append({"type": "image"})
@@ -744,7 +772,7 @@ class MiniMaxH3Pipeline:
                 video = _pil_to_video(source if source.size == vision_size else source.resize(vision_size, Image.Resampling.LANCZOS))
             presentation.append({"type": "image", "frames": _qwen_frames(video.clone())})
         visual_latents.append(latent)
-        refs.append({"kind": "image", "latent_h": latent.shape[-2], "latent_w": latent.shape[-1]})
+        refs.append({"kind": "image", "latent_h": latent.shape[-2], "latent_w": latent.shape[-1], **({} if masks is None else {"keep": kept_tokens(masks, latent)})})
 
     @torch.inference_mode()
     def prewarm_refinement_prompt(self, prompt, reference_images, width, height, image_refs_relative_size=100.0):
@@ -766,6 +794,7 @@ class MiniMaxH3Pipeline:
             return
         if video.shape[1] < 5 or (video.shape[1] - 5) % 17:
             raise ValueError(f"MiniMax H3 reference videos must contain 17n+5 preprocessed frames, got {video.shape[1]}")
+        masks = None if self.reference_drop is None or latent is not None else submit_reference_masks(video, "video", self.reference_drop)  # while the VAE encodes it
         if latent is None:  # a given latent is the video's (a phase-1 draft)
             with control_video_encoding():
                 latent = self._encode_video(video)
@@ -784,7 +813,7 @@ class MiniMaxH3Pipeline:
         visual_latents.append(latent)
         refs.append({"kind": "video_audio" if audio_latent is not None else "video", "latent_t": latent.shape[2],
                      "latent_h": latent.shape[-2], "latent_w": latent.shape[-1],
-                     "ref_audio_t": 0 if audio_latent is None else audio_latent.shape[-1]})
+                     "ref_audio_t": 0 if audio_latent is None else audio_latent.shape[-1], **({} if masks is None else {"keep": kept_tokens(masks, latent)})})
 
     def _add_audio_reference(self, waveform, presentation, audio_latents, refs):
         if waveform is None:
@@ -868,7 +897,8 @@ class MiniMaxH3Pipeline:
         condition_rows = torch.zeros(condition_count, target_rows.shape[1], device="cpu")
         return torch.cat((condition_rows, target_rows)).to(self.device)
 
-    def _prepare_condition_rows(self, visual_latents, audio_latents, generator, keyframes=(), pika=False):
+    def _prepare_condition_rows(self, visual_latents, audio_latents, generator, keyframes=(), pika=False, keeps=None):
+        """keeps: per visual latent, None or the tokens it keeps (reference compression): its other rows are left out, the noise of the kept ones unchanged."""
         video_rows = []
         for index, latent in enumerate(visual_latents):
             if pika:
@@ -878,7 +908,8 @@ class MiniMaxH3Pipeline:
                      torch.randn(latent.shape, generator=generator, dtype=torch.float32, device="cpu"))
             noise = patchify_video(noise, self.transformer.patch_size)
             timestep = keyframes[index].get("timestep", VISUAL_COND_TIMESTEP) if index < len(keyframes) else VISUAL_COND_TIMESTEP
-            video_rows.append(rows.mul(timestep).add_(noise.mul_(1.0 - timestep)) if pika else rows.mul(timestep).add_(noise, alpha=1.0 - timestep))
+            rows = rows.mul(timestep).add_(noise.mul_(1.0 - timestep)) if pika else rows.mul(timestep).add_(noise, alpha=1.0 - timestep)
+            video_rows.append(rows if keeps is None or keeps[index] is None else rows[keeps[index].to(rows.device)])
         return (torch.cat(video_rows) if video_rows else None,
                 torch.cat([pack_audio(latent.float()) for latent in audio_latents]) if audio_latents else None)
 
@@ -917,9 +948,15 @@ class MiniMaxH3Pipeline:
         self._use_shared_components()
         hyperflow = self.transformer.endpoint_gate is not None  # HyperFlow H3 Flash
         two_phases = int(guide_phases) > 1
+        anyflow = anyflow2_body_steps(loras_selected, loras_slists, "h3_ref2va" if self.reference_mode else "h3_t2va", sampling_steps)
         # LoRAs with their own process are recognized by their file name: HyperFlow 8-step (pruned AdaLN offsets) and Regenerate 2K IC
         hyperflow_lora_path, hyperflow_lora_1 = _selected_lora(loras_selected, loras_slists, H3_HYPERFLOW_LORA, 1)
         hyperflow_lora_2 = _selected_lora(loras_selected, loras_slists, H3_HYPERFLOW_LORA, 2)[1] if two_phases else 0.0
+        if anyflow and (two_phases or sample_solver != "euler" or float(shift) != 12 or starting_sigma is not None
+                        or any(grid is not None for grid in custom_sigmas or ()) or self.transformer.cache is not None
+                        or hyperflow or hyperflow_lora_1 or self.transformer.pdd_num_steps is not None or self.transformer.dwd_head is not None
+                        or self.image_model or self.source_edit or self.audio_only or self.transformer.control_layers):
+            raise ValueError("AnyFlow 2.0 requires the matching H3 base model, one Euler phase, shift 12, No Skipping and empty Custom Sigmas.")
         hyperflow_lora = self._hyperflow_lora_offsets(hyperflow_lora_path) if hyperflow_lora_1 or hyperflow_lora_2 else None
         hyperflow_phase_1, hyperflow_phase_2 = hyperflow or bool(hyperflow_lora_1), two_phases and (hyperflow or bool(hyperflow_lora_2))
         regenerate_ic = two_phases and bool(_selected_lora(loras_selected, loras_slists, H3_REGENERATE_IC_LORA, 2)[1])
@@ -941,7 +978,7 @@ class MiniMaxH3Pipeline:
                 raise ValueError(f"This pi-H3 DWD model generates videos in one phase of exactly {self.transformer.dwd_steps} Euler steps on its own schedule, "
                                  "without custom sigmas, step skipping or VAE upsampling")
             shift = 12.0
-            custom_sigmas = [pi_h3_sigmas(sampling_steps, shift)]
+            custom_sigmas = [pi_h3_sigmas(sampling_steps, self.transformer.dwd_release, shift)]
         phase_1_sigmas = (h3_image_sigmas(int(sampling_steps)) if self.h3_image else  # 6 steps: the grid of the output heads; others: the pDMD grid
                           custom_sigmas[0] if custom_sigmas and custom_sigmas[0] is not None else p_h3_image_sigmas(int(sampling_steps)) if self.image_model else VIGGLE_REMAKE_SIGMAS[self.remake_mode] if self.remake_mode
                           else hyperflow_video_sigmas(sampling_steps) if hyperflow_phase_1 else None)
@@ -953,6 +990,11 @@ class MiniMaxH3Pipeline:
             sampling_steps2 = len(phase_2_sigmas)
         grouped_masked_denoising = h3_grouped_masking_enabled(custom_settings) and not self.transformer.control_layers  # control rows follow the natural target order
         image_outputs = image_mode > 0 and not self.audio_only
+        # Reference compression (Ref2VA videos): masks for the references added below; its LoRA came with the generation's LoRAs
+        self.reference_drop = self._compresses_references(custom_settings, image_mode, video_prompt_type or "")
+        reference_lora = offload.own_lora(self.transformer, self._reference_lora_name()) if self.reference_drop is not None and REFERENCE_LORA else None
+        if self.reference_drop is not None and REFERENCE_LORA and reference_lora is None:
+            raise RuntimeError(f"MiniMax H3 Reference Compression: its LoRA '{self._reference_lora_name()}' is not loaded, or its file does not say that the model applies it to its own rows")
         # Image saving uses 1 FPS, but H3's joint latents retain their native 24 FPS timing.
         fps = 24.0 if image_outputs else float(fps)
         if fps <= 0:
@@ -1364,7 +1406,16 @@ class MiniMaxH3Pipeline:
         audio_t = 0 if self.h3_image else round(aligned_target_frames / fps * AUDIO_LATENT_FPS - audio_time_offset) + audio_tail_latents  # H3-Image has no audio rows
         generator = torch.Generator(device=self.device if pika else "cpu").manual_seed(int(seed))
         condition_generator = torch.Generator(device=self.device).manual_seed(int(seed) + 7919) if pika else generator
-        cond_video_rows, cond_audio_rows = self._prepare_condition_rows(visual_latents, audio_latents, condition_generator, keyframes, pika=pika)
+        keeps = None
+        if self.reference_drop is not None:  # the visual latents are the keyframes', then the references' pictures and videos
+            kept = [ref.get("keep") for ref in refs if ref["kind"] != "audio"]
+            if len(visual_latents) - len(kept) != len(keyframes):
+                raise RuntimeError("MiniMax H3 reference compression: the references do not match their latents")
+            keeps = [None] * len(keyframes) + kept
+            if verbose_level >= 1 and kept:
+                tokens, left = sum(keep.numel() for keep in kept if keep is not None), sum(int(keep.sum()) for keep in kept if keep is not None)
+                tqdm.write(f"[H3] Reference Compression: {left:,} of the references' {tokens:,} tokens kept ({100 - round(100 * left / max(tokens, 1))}% left out).")
+        cond_video_rows, cond_audio_rows = self._prepare_condition_rows(visual_latents, audio_latents, condition_generator, keyframes, pika=pika, keeps=keeps)
         remake_keyframe_rows = sum(keyframe["latent_frame_count"] for keyframe in keyframes) * (latent_h // self.transformer.patch_size[1]) * (latent_w // self.transformer.patch_size[2]) if self.remake_mode else 0
         target_video_condition_frames = 0 if target_video_condition is None else target_video_condition.shape[2]
         batch_audio = None
@@ -1402,7 +1453,9 @@ class MiniMaxH3Pipeline:
                    "cond_audio_rows": cond_audio_rows, "frame_count": aligned_target_frames, "text_token_tags": text_tags,
                    "fps": fps, "audio_time_offset": audio_time_offset, "target_audio_condition_latents": target_audio_condition_latents,
                    "target_video_condition_frames": target_video_condition_frames,
-                   "attention_sparsity": float(attention_sparsity), "hyperflow_lora": (hyperflow_lora, hyperflow_lora_1) if hyperflow_lora_1 else None}
+                   "attention_sparsity": float(attention_sparsity), "hyperflow_lora": (hyperflow_lora, hyperflow_lora_1) if hyperflow_lora_1 else None,
+                   "reference_lora": reference_lora}
+        self.reference_drop = None  # the references of later phases are added whole
         if control_rows is not None:
             payload.update(control_rows=control_rows, control_scale=float(context_scale[0]), control_anchor_frames=control_anchor_frames)
         control_rows = None
@@ -1415,7 +1468,9 @@ class MiniMaxH3Pipeline:
             if not pdd or int(sampling_steps) != len(fasth3["pdd_step_indices"]) - 1 or sample_solver != "euler":
                 raise ValueError(f"MiniMax H3 FastH3 requires exactly {len(fasth3['pdd_step_indices']) - 1} PDD inference steps with the Euler sampler")
             shift, grid_max_t = float(fasth3["video_scheduler_shift"]), float(fasth3.get("grid_max_t", 1.0))
-        if starting_sigma is None:
+        if anyflow:
+            base_sigmas = raw_schedule(0.6, self.device)
+        elif starting_sigma is None:
             base_sigmas = torch.linspace(1.0, 0.0, int(sampling_steps) + 1, dtype=torch.float32, device=self.device)
         else:
             starting_sigma = float(starting_sigma)
@@ -1568,7 +1623,10 @@ class MiniMaxH3Pipeline:
                     self._set_interrupt_state()
                     self._check_abort()
                     payload["attention_sparsity"] = tau_start + (SOL_ATTN_TAU_END - tau_start) * step / tau_denominator
-                    offload.set_step_no_for_lora(self.transformer, step)
+                    if anyflow:
+                        payload["output_lora_steps"] = (anyflow[step], step)
+                    else:
+                        offload.set_step_no_for_lora(self.transformer, step)
                     if pdd:
                         self.transformer.final_layer.video_out.set_plan(stage_pdd_video_plans[step:step + 1])
                         self.transformer.final_layer.audio_out.set_plan(stage_pdd_audio_plans[step:step + 1])

@@ -51,7 +51,7 @@ class H3Engine:
         for track_index, (transform, strengths, matched_reference) in enumerate(tracked_faces):
             track_references = [matched_reference] if INJECT_REFERENCE_IMAGE and matched_reference is not None else None
             if INJECT_REFERENCE_IMAGE and track_references is None and self.reference_mode:
-                reference_frame, reference_crop = best_reference_crop(job.frames, transform)
+                reference_frame, reference_crop = best_reference_crop(job.frames, transform, job.frame_detections)
                 track_references = [Image.fromarray(reference_crop.permute(1, 2, 0).numpy())]
                 print(f"[FaceRefine] Face track {track_index + 1}: using stabilized single-face crop from pose-aware source frame {reference_frame + 1} as reference")
             track_prompt = self.prompt if not track_references or "<Picture 1>" in self.prompt else REFERENCE_BINDING + "\n" + self.prompt

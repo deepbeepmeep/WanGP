@@ -15,7 +15,7 @@ from shared.utils import files_locator as fl
 from .convrot_layout import get_convrot_layout
 from .hyperflow import replace_low_rank_linears
 from .latent_upscaler import MiniMaxH3LatentUpscaler
-from .h3_image import H3_IMAGE_MODEL, H3_IMAGE_VAE_FILE
+from .h3_image import H3_IMAGE_MODEL, H3_IMAGE_OSTRIS_VAE_FILE, H3_IMAGE_VAE_FILE
 from .p_h3_image import P_H3_IMAGE_TEXT_ENCODER_FOLDER, P_H3_IMAGE_VAE_FILE, P_H3_IMAGE_VAE_INT8_FILE
 from .pipeline import MiniMaxH3Pipeline
 from .text_encoder import MiniMaxH3DistilledTextEncoder, MiniMaxH3TextEncoder, load_h3_qwen_config
@@ -28,6 +28,7 @@ from .vae_upsampler import X2_VAE_FILE, X2_VAE_INT8_FILE, X2_VAE_VALUE
 from .constants import (AUDIO_VAE_FILE, LATENT_UPSCALER_FILE, LATENT_UPSCALER_FOLDER, TEXT_ENCODER_FOLDER, VIDEO_VAE_FILE, VIDEO_VAE_FP8MIX_FILE, VIDEO_VAE_INT8_FILE,  # noqa: F401 (also read from here)
                         VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE, VIDEO_VAE_SOL_INT8_FILE)
 VIDEO_VAE_SPLIT_INT8 = True  # comparison switch: the INT8 VAEs split their q / k / v projections too (decoder attention through the attention kit)
+VIDEO_VAE_ROWS_IN_PLACE = True  # comparison switch: the 16-bit VAEs keep their fused q / k / v rows in the checkpoint file (MMGP row views) instead of copying them apart at load
 ADALN_CURVE_DIM = 8
 NUM_TRANSFORMER_BLOCKS = 50
 
@@ -207,11 +208,12 @@ def _load_transformer(filename, dtype, qkv_splitting=True, qkv_layout="interleav
     if pdd and (int(pdd_num_steps) < 1 or int(pdd_block_size) < 1 or int(pdd_num_steps) % int(pdd_block_size)):
         raise ValueError(f"Invalid MiniMax H3 PDD grid={pdd_num_steps}, block={pdd_block_size}")
     control_layers, control_in_dim = probe_h3_control_module(filenames[1:], checkpoint["time_embed_dim"])
-    dwd_steps = None  # pi-H3 DWD module: the step count its blocks and pixel head were trained for
+    dwd_steps = dwd_release = None  # pi-H3 DWD module: the step count its blocks and pixel head were trained for, and its release
     for path in filenames[1:]:
         state_dict, metadata = quant_router.load_metadata_state_dict(path)
         if "dwd_head.time_table" in state_dict:
             dwd_steps = int(metadata["num_inference_steps"])
+            dwd_release = metadata.get("release", "1.0")  # the 1.0 modules do not name theirs
     if veda:
         from .veda.attention import FORMAT as VEDA_FORMAT, VedaAttention, VedaPolicy, read_metadata
         # the predictor among the modules, whatever follows it (PTD's step heads); read_metadata names the file when none is
@@ -252,7 +254,7 @@ def _load_transformer(filename, dtype, qkv_splitting=True, qkv_layout="interleav
                             fused_split_map=split_map)
     transformer.eval().requires_grad_(False)
     transformer.h3_checkpoint_info = checkpoint
-    transformer.dwd_steps = dwd_steps
+    transformer.dwd_steps, transformer.dwd_release = dwd_steps, dwd_release
     transformer.h3_lora_affine_package = lora_affine_package
     transformer.h3_lora_map_checked = hybrid_ref2va_blocks is None
     transformer.split_linear_modules_map = split_map
@@ -285,7 +287,13 @@ def _load_video_vae(filename, qkv_splitting=True, upsampling=False, single_frame
     sol = filename == VIDEO_VAE_SOL_INT8_FILE
     qkv_splitting = qkv_splitting and not sol  # Sol's windows read the fused q / k / v projection
     filename = fl.locate_file(filename)
-    dtype = quant_router.load_metadata_state_dict(filename)[0]["encoder.conv_in.weight"].dtype
+    stored, metadata = quant_router.load_metadata_state_dict(filename)
+    dtype = stored["encoder.conv_in.weight"].dtype
+    # the fused q / k / v rows of the decoder: grouped (q/k/v, heads, head_dim) in WanGP's qkv_split checkpoints, which MMGP splits as row
+    # ranges; else (heads, q/k/v, head_dim) as released: 16-bit ones are read where they are, quantized ones are grouped at load (a copy)
+    grouped = (metadata or {}).get("qkv_layout") == "grouped"
+    in_place = VIDEO_VAE_ROWS_IN_PLACE and not grouped and next((tensor.dtype for key, tensor in stored.items() if key.endswith(".attn.to_qkv.weight")), None) in (torch.float16, torch.bfloat16)
+    qkv_splitting = qkv_splitting or grouped  # grouped rows are not the layout the fused projection is read with
     dtype = torch.float16 if dtype == torch.float32 else dtype  # checkpoint-native FP16/BF16; FP32 wastes VRAM for little precision
     print(f"Loading MiniMax H3 Video VAE '{filename}'...")
     with init_empty_weights(include_buffers=False):
@@ -293,11 +301,15 @@ def _load_video_vae(filename, qkv_splitting=True, upsampling=False, single_frame
     if sol:  # its output head and LayerNorm are stored and run in FP32
         vae.decoder.proj_out._lock_dtype = vae.decoder.norm_out._lock_dtype = torch.float32
     decoder_heads = vae.decoder.transformer_blocks[0].attn.heads
-    split_map = get_video_vae_linear_split_map(decoder_heads * 64) if qkv_splitting else None
+    split_map = get_video_vae_linear_split_map(decoder_heads * 64, decoder_heads, in_place) if qkv_splitting else None
     if split_map is not None:
         offload.split_linear_modules(vae, split_map)
     def preprocess(state_dict):
-        if split_map is not None:  # q / k / v rows grouped, as MMGP splits them (quantized ones included)
+        if image_decoder:  # files laid out for other loaders of the 2D decoder: a mask token it never reads, a 2D post_quant_conv (a view)
+            state_dict.pop("decoder.mask_token", None)
+            if state_dict["post_quant_conv.weight"].ndim == 4:
+                state_dict["post_quant_conv.weight"] = state_dict["post_quant_conv.weight"].unsqueeze(2)
+        if split_map is not None and not in_place and not grouped:
             group_qkv_rows(state_dict, decoder_heads)
         for name in ("latents_mean", "latents_std"):
             if upsampling:
@@ -365,7 +377,7 @@ def model_factory(model_filename, text_encoder_filename, qkv_splitting, dtype=to
     h3_image = image_model == H3_IMAGE_MODEL
     if shared_h3_pipeline is None:
         text_encoder = _load_text_encoder(text_encoder_filename, dtype, distilled_text_encoder) if fixed_prompt_filename is None else None
-        video_vae_qkv_splitting = qkv_splitting and video_vae_filename in (VIDEO_VAE_FILE, VIDEO_VAE_LIGHT_FILE, X2_VAE_FILE, P_H3_IMAGE_VAE_FILE, H3_IMAGE_VAE_FILE) + (
+        video_vae_qkv_splitting = qkv_splitting and video_vae_filename in (VIDEO_VAE_FILE, VIDEO_VAE_LIGHT_FILE, X2_VAE_FILE, P_H3_IMAGE_VAE_FILE, H3_IMAGE_VAE_FILE, H3_IMAGE_OSTRIS_VAE_FILE) + (
             (VIDEO_VAE_INT8_FILE, VIDEO_VAE_LIGHT_INT8_FILE, X2_VAE_INT8_FILE, P_H3_IMAGE_VAE_INT8_FILE) if VIDEO_VAE_SPLIT_INT8 else ())
         video_vae = _load_video_vae(video_vae_filename, video_vae_qkv_splitting, upsampling=video_vae_filename in (X2_VAE_FILE, X2_VAE_INT8_FILE),
                                     single_frame=bool(image_model), image_decoder=h3_image)

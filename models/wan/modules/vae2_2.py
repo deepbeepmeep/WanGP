@@ -41,9 +41,11 @@ class CausalConv3d(nn.Conv3d):
 
     def forward(self, x, cache_x=None, padded=False, residual=None):
         if padded:  # fast path: x is already the padded channels-last input; residual is added to the output
-            if _kernels.conv_eligible(x, self):
-                return _kernels.conv(x, self.weight, self.bias, residual)
-            x = F.conv3d(x, _kernels.channels_last_weight(self.weight), self.bias, self.stride)  # cuDNN, without PyTorch's slower weight layout copy
+            # an input shorter than the kernel in time had zero frames before it (a first frame without history): their taps add nothing
+            weight = self.weight if x.shape[2] >= self.kernel_size[0] else self.weight[:, :, self.kernel_size[0] - x.shape[2]:]
+            if _kernels.conv_eligible(x, self, weight=weight):
+                return _kernels.conv(x, weight, self.bias, residual)
+            x = F.conv3d(x, _kernels.channels_last_weight(weight), self.bias, self.stride)  # cuDNN, without PyTorch's slower weight layout copy
             return x if residual is None else x.add_(residual)
         padding = list(self._padding)
         if cache_x is not None and self._padding[4] > 0:
@@ -484,7 +486,7 @@ class Down_ResidualBlock(nn.Module):
             shortcut = x
             for module in self.downsamples:
                 x = module(x, feat_cache, feat_idx, fast=True)
-            return x.add_(self.avg_shortcut(shortcut))
+            return _kernels.avg_down_add_(x, shortcut, self.avg_shortcut)
         x_copy = x.clone()
         for module in self.downsamples:
             x = module(x, feat_cache, feat_idx)
@@ -531,7 +533,7 @@ class Up_ResidualBlock(nn.Module):
             x_main = x
             for module in self.upsamples:
                 x_main = module(x_main, feat_cache, feat_idx, fast=True)
-            return x_main if self.avg_shortcut is None else x_main.add_(self.avg_shortcut(x, first_chunk))
+            return x_main if self.avg_shortcut is None else _kernels.dup_up_add_(x_main, x, self.avg_shortcut, first_chunk)
         x_main = x.clone()
         for module in self.upsamples:
             x_main = module(x_main, feat_cache, feat_idx)
@@ -1221,7 +1223,7 @@ class WanVAE_(nn.Module):
         self._enc_feat_map = [None] * self._enc_conv_num
 
 
-def _video_vae(pretrained_path=None, z_dim=16, dim=160, device="cpu", *, dtype, **kwargs):
+def _video_vae(pretrained_path=None, z_dim=16, dim=160, device="cpu", *, dtype, decoder_path=None, **kwargs):
     # params
     cfg = dict(
         dim=dim,
@@ -1246,7 +1248,12 @@ def _video_vae(pretrained_path=None, z_dim=16, dim=160, device="cpu", *, dtype, 
     # offload.save_model(model, "Wan_vae_2_2.safetensors")
     # model.to(torch.bfloat16)
     # offload.save_model(model, "Wan_vae_2_2_bf16.safetensors")
-    offload.load_model_data(model, pretrained_path.replace(".pth", ".safetensors"), writable_tensors=False, default_dtype=dtype)
+    preprocess_sd = None
+    if decoder_path is not None:  # this VAE's encoder with another decoder (a distilled one: its own decoder and conv2 weights)
+        def preprocess_sd(state_dict):
+            from safetensors.torch import load_file
+            return {**{k: v for k, v in state_dict.items() if not k.startswith(("decoder.", "conv2."))}, **load_file(decoder_path)}
+    offload.load_model_data(model, pretrained_path.replace(".pth", ".safetensors"), writable_tensors=False, default_dtype=dtype, preprocess_sd=preprocess_sd)
 
     return model
 
@@ -1263,6 +1270,8 @@ class Wan2_2_VAE:
         dtype=torch.float,
         upsampler_factor=1,
         device="cuda",
+        decoder_path=None,
+        dec_dim=256,
     ):
 
         self.dtype = dtype
@@ -1387,6 +1396,8 @@ class Wan2_2_VAE:
                 dim=c_dim,
                 dim_mult=dim_mult,
                 temperal_downsample=temperal_downsample,
+                decoder_path=decoder_path,
+                dec_dim=dec_dim,
             ).eval().requires_grad_(False).to(device))
         
         self.model._model_dtype = dtype
@@ -1449,19 +1460,23 @@ class Wan2_2_VAE:
 
     def encode_stream(self, frame_size, tile_size=0):
         """A stream of frames of frame_size (height, width): pass stream_encode the first frame, then 4 frames at a time."""
-        return VAEStream(self.model.encoder, exact=self._exact_stream(self.model.encoder, False, frame_size, tile_size))
+        stream = VAEStream(self.model.encoder, exact=self._exact_stream(self.model.encoder, False, frame_size, tile_size))
+        stream.scale = [u.to(device=self.device) for u in self.scale]  # once: a copy at each call would wait for the GPU
+        return stream
 
     def decode_stream(self, frame_size, tile_size=0):
         """A stream of latent frames of frames of frame_size (height, width), for stream_decode."""
-        return VAEStream(self.model.decoder, exact=self._exact_stream(self.model.decoder, True, frame_size, tile_size))
+        stream = VAEStream(self.model.decoder, exact=self._exact_stream(self.model.decoder, True, frame_size, tile_size))
+        stream.scale = [u.to(device=self.device) for u in self.scale]
+        return stream
 
     def stream_encode(self, frames, stream):
         """frames (3, T, H, W) in [-1, 1] on the GPU: the next chunk's latent (channels, 1, height, width), float32."""
-        return self.model.stream_encode(frames.to(device=self.device, dtype=self.dtype).unsqueeze(0), stream, [u.to(device=self.device) for u in self.scale]).float().squeeze(0)
+        return self.model.stream_encode(frames.to(device=self.device, dtype=self.dtype).unsqueeze(0), stream, stream.scale).float().squeeze(0)
 
     def stream_decode(self, latent, stream):
         """latent (channels, 1, height, width): the next frames (3, T, H, W) in [-1, 1] on the GPU, in the VAE's dtype."""
-        return self.model.stream_decode(latent.to(device=self.device, dtype=self.dtype).unsqueeze(0), stream, [u.to(device=self.device) for u in self.scale]).clamp_(-1, 1).squeeze(0)
+        return self.model.stream_decode(latent.to(device=self.device, dtype=self.dtype).unsqueeze(0), stream, stream.scale).clamp_(-1, 1).squeeze(0)
 
     def decode_to_cpu_uint8(self, zs, tile_size=256, target_frames=None, target_height=None, target_width=None, any_end_frame=False):
         scale = [u.to(device=self.device) for u in self.scale]

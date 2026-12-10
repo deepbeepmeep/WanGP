@@ -25,6 +25,7 @@ class SuffixDrafter:
     def __init__(self, min_match=3, max_match=64):
         self.min_match, self.max_match = max(3, min_match), max_match
         self.history, self.index = [], {}
+        self.distance = 0  # of the last proposal: how many tokens back its match ends
 
     def reset(self):
         self.history, self.index = [], {}
@@ -56,6 +57,7 @@ class SuffixDrafter:
         """Up to count tokens and the length of their match, ([], 0) without a match of min_match tokens."""
         history = self.history
         current = len(history) - 1
+        self.distance = 0
         if current < 3 or count <= 0:
             return [], 0
         places = self.index.get((history[current - 2] << 40) | (history[current - 1] << 20) | history[current], ())
@@ -69,8 +71,28 @@ class SuffixDrafter:
                     best, best_place = length, place
         if best < self.min_match:
             return [], 0
+        self.distance = current - best_place
         tokens = history[best_place + 1:best_place + 1 + count]
         return (tokens * (count // len(tokens) + 1))[:count], best  # periodic text: the period goes on
+
+
+class PointDrafts:
+    """The distributions of drafts that are certain (copied from the text): each is its token with probability 1. A sampled verification accepts such a draft with the target's
+    probability of it and, refused, draws among the target's other tokens: the sequence's law stays the target's, as with any drafts."""
+    def __init__(self, tokens, vocab):
+        self.tokens, self.vocab = tokens, vocab  # int64 [drafts], on the verification's device
+
+    def __len__(self):
+        return self.tokens.numel()
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return PointDrafts(self.tokens[index], self.vocab)
+        return torch.zeros(self.vocab, dtype=torch.float32, device=self.tokens.device).scatter_(0, self.tokens[index].reshape(1), 1.0)
+
+    def fill(self, q):
+        """Their dense rows into q [drafts, vocabulary]."""
+        q.zero_().scatter_(1, self.tokens.reshape(-1, 1), 1.0)
 
 
 class WindowCosts:
@@ -86,7 +108,8 @@ class WindowCosts:
         self.held, self.offered = [0.0] * CONFIDENCE_BUCKETS, [0.0] * CONFIDENCE_BUCKETS  # by the drafter's confidence
         self.expected = self.chance = 1.0  # tokens and chance of the chain being built
         self.passes = {}  # drafts of a drafter's window -> [passes, milliseconds of a whole pass: its draft chain and its verification]
-        self.verdict_recorded = False  # the long chain's verdict of this machine went to chain_verdicts (once per runner)
+        self.ranges = {}  # the same, by range of experts in VRAM (chain_verdicts.with_residency): what the long chain's verdict of a range compares
+        self.verdict_recorded = set()  # the verdict keys (a range of experts in VRAM each) this runner recorded in chain_verdicts
 
     def cost_of(self, rows):
         if self.seen[rows]:
@@ -143,14 +166,17 @@ class WindowCosts:
             self.held[bucket] = CONFIDENCE_FADE * self.held[bucket] + (index < accepted)
             self.offered[bucket] = CONFIDENCE_FADE * self.offered[bucket] + 1.0
 
-    def observe_pass(self, drafts, milliseconds):
-        entry = self.passes.setdefault(drafts, [0, milliseconds])
-        entry[0] += 1
-        entry[1] = min(entry[1], milliseconds) if entry[0] <= PASS_START else entry[1] + PASS_WEIGHT * (min(milliseconds, PASS_SPIKE * entry[1]) - entry[1])
+    def observe_pass(self, drafts, milliseconds, verdict_key=None):
+        for passes in (self.passes,) if not verdict_key else (self.passes, self.ranges.setdefault(verdict_key, {})):
+            entry = passes.setdefault(drafts, [0, milliseconds])
+            entry[0] += 1
+            entry[1] = min(entry[1], milliseconds) if entry[0] <= PASS_START else entry[1] + PASS_WEIGHT * (min(milliseconds, PASS_SPIKE * entry[1]) - entry[1])
 
-    def pass_ratio(self, usual, long, samples):
-        """The time of a pass with `long` drafts against one with `usual`, None until both were measured `samples` times."""
-        short, longer = self.passes.get(usual), self.passes.get(long)
+    def pass_ratio(self, usual, long, samples, verdict_key=None):
+        """The time of a pass with `long` drafts against one with `usual`, None until both were measured `samples` times; with verdict_key,
+        in that range of experts in VRAM only: a long pass timed with experts streamed is never compared with a usual one timed with all in VRAM."""
+        passes = self.passes if verdict_key is None else self.ranges.get(verdict_key, {})
+        short, longer = passes.get(usual), passes.get(long)
         return None if short is None or longer is None or min(short[0], longer[0]) < samples else longer[1] / short[1]
 
     def observe_draft(self, milliseconds):

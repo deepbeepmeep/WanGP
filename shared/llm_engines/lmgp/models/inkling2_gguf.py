@@ -1,8 +1,9 @@
 # Copyright (c) 2026 DeepBeepMeep - WanGP Community License 2.0 (see LICENSE.txt)
 """Restore the Inkling 2 module layout from llama.cpp's inkling2_loop GGUF.
-The packed expert gate and up projections occupy consecutive halves. The
-checkpoint's GGUF linears use the shared loader and the drafter shares its
-target's packed vocabulary projection.
+The expert gate and up projections are stored apart in the WanGP checkpoint
+and mapped as they are; llama.cpp's own files pack them as consecutive halves
+of one tensor, which are copied apart. The checkpoint's GGUF linears use the
+shared loader and the drafter shares its target's packed vocabulary projection.
 """
 import torch
 
@@ -68,13 +69,14 @@ def preprocess(model):
                 layer = int(number)
                 prefix = f"layers.{layer}."
                 if field == "ffn_gate_up_exps":
-                    # MMGP pages each bank by consecutive per-expert byte ranges. In GGUF the two halves alternate per expert.
+                    # llama.cpp's own layout: the two halves alternate per expert, and MMGP pages each bank by consecutive per-expert
+                    # byte ranges: copied apart, into private RAM
                     gate, up = raw.chunk(2, dim=1)
                     result[prefix + "mlp.experts.gate_exps"] = gate.contiguous()
                     result[prefix + "mlp.experts.up_exps"] = up.contiguous()
                     continue
-                if field == "ffn_down_exps":
-                    result[prefix + "mlp.experts.down_exps"] = raw
+                if field in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"):  # gate and up stored apart in the WanGP checkpoint: every bank is the file's own bytes
+                    result[prefix + "mlp.experts." + field[4:]] = raw
                     continue
                 if field == "loop_msg_query":
                     queries[layer], kv_queries[layer] = raw[[0, 3]], raw[1:3]

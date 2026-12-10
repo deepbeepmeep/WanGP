@@ -281,12 +281,12 @@ def load_tokenizer(folder):
     return tokenizer
 
 
-def encode(encoder, tokenizer, prompt):
-    """[tokens, 5120] bf16 features of one prompt."""
-    ids = tokenizer([normalize_prompt(prompt)], max_length=MAX_TOKENS, truncation=True).input_ids
-    ids = torch.tensor(ids, device=runtime.execution_device(encoder), dtype=torch.long)
-    with text_encoding_progress(encoder.layers[:len(encoder.layers) - SKIP_LAYERS]):
-        return encoder(ids, skip_layers=SKIP_LAYERS)[0]
+def encode(encoder, tokenizer, prompts):
+    """[tokens, 5120] bf16 features of each prompt."""
+    ids = [tokenizer([normalize_prompt(prompt)], max_length=MAX_TOKENS, truncation=True).input_ids for prompt in prompts]
+    ids = [torch.tensor(prompt_ids, device=runtime.execution_device(encoder), dtype=torch.long) for prompt_ids in ids]
+    with text_encoding_progress(encoder.layers[:len(encoder.layers) - SKIP_LAYERS], prompt_count=len(ids), calls=len(ids)):
+        return [features[0] for features in encoder(ids, skip_layers=SKIP_LAYERS)]
 
 
 def special_token(tokenizer, prompt, target, features):

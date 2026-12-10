@@ -57,6 +57,17 @@ def media_available(path):
     return isinstance(path, str) and os.path.isfile(path)
 
 
+def media_deleted(path, folders):
+    """An unavailable media whose folder is there: it was deleted. A folder that is not there (a drive unplugged, a moved
+    folder) or an unavailable Deepy session may bring its media back. `folders`: folder -> reachable, for one save."""
+    if not isinstance(path, str):
+        return False
+    folder = os.path.dirname(path)
+    if folder not in folders:
+        folders[folder] = os.path.isdir(folder)
+    return folders[folder]
+
+
 def _media_key(path):
     return (path['deepy_session_id'], path['path']) if isinstance(path, dict) else path
 
@@ -71,6 +82,7 @@ class WorkspaceStore:
         self.lock = threading.RLock()
         self.records = {}
         self._paths = {}
+        self._relative = {}  # media folder -> saved form of its paths, resolved once each
         self.session_workspaces = {}
         from shared.deepy.session_store import SessionReferences
         references = self._references = SessionReferences()
@@ -209,7 +221,8 @@ class WorkspaceStore:
         saved = record
         if record.get('storage_mode') == 'dedicated':
             directory = self._directory(record)
-            saved = self._map_paths(record, lambda value: Path(value).resolve().relative_to(directory).as_posix())
+            relative = self._relative.setdefault(directory, {})  # every selection writes the manifest
+            saved = self._map_paths(record, lambda value: relative.get(value) or relative.setdefault(value, Path(value).resolve().relative_to(directory).as_posix()))
         else:
             from shared.deepy.session_store import SessionReferences
             references = SessionReferences()
@@ -295,31 +308,38 @@ class WorkspaceStore:
             created = []
             try:
                 gallery = copy.deepcopy(gallery)
+                kept, folders = {}, {}  # the entries of each gallery less the purged ones; folder -> reachable
                 if retain_missing:
-                    # Opening/saving a filtered gallery must not erase unavailable media.
+                    # Opening/saving a filtered gallery must not erase media that may come back: their entries stay, at
+                    # their place among the others. The entries of deleted media are purged.
                     for source in GALLERY_SOURCES:
-                        if source.files_key not in gallery and source.files_key not in record['gallery']:
-                            continue
+                        if gallery.get(source.files_key, []) == record['gallery'].get(source.files_key, []):
+                            continue  # a selection: the files it already lists
                         paths = gallery.setdefault(source.files_key, [])
                         selected = gallery.get(source.selected_key, -1)
                         counts, previous_counts = Counter(map(_media_key, paths)), Counter()
-                        for index, path in enumerate(record['gallery'].get(source.files_key, [])):
+                        entries = kept[source.files_key] = []
+                        for path in record['gallery'].get(source.files_key, []):
                             key = _media_key(path)
                             previous_counts[key] += 1
-                            if not media_available(path) and counts[key] < previous_counts[key]:
-                                position = min(index, len(paths))
+                            if counts[key] < previous_counts[key] and not media_available(path):
+                                if media_deleted(path, folders):
+                                    continue
+                                position = min(len(entries), len(paths))
                                 paths.insert(position, path)
                                 counts[key] += 1
                                 if position <= selected:
                                     selected += 1
+                            entries.append(path)
                         if source.selected_key in gallery:
                             gallery[source.selected_key] = selected
                 if record.get('storage_mode') == 'dedicated':
                     for source in GALLERY_SOURCES:
                         if source.files_key in gallery:
-                            gallery[source.files_key] = [self.adopt(workspace_id, [path], created=created)[0] if media_available(path) else path for path in gallery[source.files_key]]
+                            own = set(map(_media_key, record['gallery'].get(source.files_key, [])))  # the files its folder already holds
+                            gallery[source.files_key] = [path if _media_key(path) in own or not media_available(path) else self.adopt(workspace_id, [path], created=created)[0] for path in gallery[source.files_key]]
                 if record['gallery'] != gallery:
-                    changed = any(record['gallery'].get(source.files_key, []) != gallery.get(source.files_key, []) for source in GALLERY_SOURCES)
+                    changed = any(kept.get(source.files_key, record['gallery'].get(source.files_key, [])) != gallery.get(source.files_key, []) for source in GALLERY_SOURCES)  # a purge is no activity
                     self._write({**record, 'gallery': gallery, 'last_activity': time.time() if changed else record['last_activity']})
                     return changed
             except BaseException:

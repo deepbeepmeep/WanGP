@@ -48,7 +48,7 @@ gradio-app {
 
 /* Keep actions at the bottom of their column, floating until their slot is in
    view. Native sticky positioning also follows wrapping, tab and form updates. */
-.gradio-container:has(.wangp-settings-actions) {
+.gradio-container.wangp-floating-actions {
     /* Clip without creating an unscrolled ancestor that traps sticky bars. */
     overflow: clip;
 }
@@ -107,7 +107,7 @@ gradio-app {
 }
 /* Preview visibility still follows the same Gradio generation-state column,
    although its contents now stay beside the gallery rather than in the bar. */
-.gradio-container:not(:has(#wangp-generate-current-actions:not(.hide))) .wangp-generation-details {
+.wangp-settings-actions:not(:has(> #wangp-generate-current-actions:not(.hide))) + .wangp-generation-details {
     display: none;
 }
 
@@ -883,6 +883,24 @@ user-select: text;
 .resolution-picker-toggle:hover, .resolution-picker-toggle:focus-visible { background: var(--background-fill-secondary) !important; }
 .resolution-picker-toggle::after { content: "Switch between Presets and Megapixels"; position: absolute; left: 0; top: calc(100% + 6px); z-index: 100; padding: 6px 9px; border-radius: 4px; background: var(--body-text-color); color: var(--background-fill-primary); font-size: var(--text-sm); font-weight: normal; white-space: nowrap; pointer-events: none; opacity: 0; visibility: hidden; }
 .resolution-picker-toggle:hover::after, .resolution-picker-toggle:focus-visible::after { opacity: 1; visibility: visible; transition: opacity 0.15s 2s, visibility 0s 2s; }
+
+/* Settings list: one icon per kind of file, shown only for models that have accelerators or presets. */
+.wangp-lset-picker { flex-wrap: nowrap !important; align-items: center; gap: 6px !important; overflow: visible !important; }
+.wangp-lset-picker > .form { flex: 1 1 0 !important; min-width: 0 !important; }
+.wangp-lset-filters { flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; flex-wrap: nowrap !important; gap: 2px !important; overflow: visible !important; }
+button.wangp-lset-filter { position: relative; flex: 0 0 30px !important; width: 30px !important; min-width: 30px !important; height: 30px !important; padding: 6px !important; font-size: 0 !important; border: 1px solid transparent !important; border-radius: 6px !important; background: transparent !important; box-shadow: none !important; color: var(--studio-label, var(--body-text-color)) !important; overflow: visible !important; }
+button.wangp-lset-filter::before { content: ""; flex: 0 0 18px; width: 18px; height: 18px; background: currentColor; }
+button.wangp-lset-filter.is-user_settings::before { mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='8' r='4'/%3E%3Cpath d='M4 21a8 8 0 0 1 16 0'/%3E%3C/svg%3E") center / contain no-repeat; }
+button.wangp-lset-filter.is-accelerator_profiles::before { mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M13 2 4 14h7l-1 8 9-12h-7Z'/%3E%3C/svg%3E") center / contain no-repeat; }
+button.wangp-lset-filter.is-preset_settings::before { mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 6h10m6 0h2M3 12h2m6 0h10M3 18h10m6 0h2'/%3E%3Ccircle cx='16' cy='6' r='2.5'/%3E%3Ccircle cx='8' cy='12' r='2.5'/%3E%3Ccircle cx='16' cy='18' r='2.5'/%3E%3C/svg%3E") center / contain no-repeat; }
+button.wangp-lset-filter:hover { background: var(--studio-soft, var(--background-fill-secondary)) !important; }
+button.wangp-lset-filter.primary { border-color: var(--studio-accent, var(--color-accent)) !important; background: var(--studio-accent, var(--color-accent)) !important; color: var(--studio-input, var(--background-fill-primary)) !important; }
+button.wangp-lset-filter:focus-visible { outline: 2px solid var(--studio-accent, var(--color-accent)) !important; outline-offset: 2px; }
+button.wangp-lset-filter::after { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 100; padding: 6px 9px; border-radius: 4px; background: var(--body-text-color); color: var(--background-fill-primary); font-size: var(--text-sm); font-weight: normal; line-height: 1.3; white-space: nowrap; pointer-events: none; opacity: 0; visibility: hidden; }
+button.wangp-lset-filter.is-user_settings::after { content: "User Settings"; }
+button.wangp-lset-filter.is-accelerator_profiles::after { content: "Accelerators"; }
+button.wangp-lset-filter.is-preset_settings::after { content: "Presets"; }
+button.wangp-lset-filter:hover::after, button.wangp-lset-filter:focus-visible::after { opacity: 1; visibility: visible; transition: opacity 0.15s 1s, visibility 0s 1s; }
 
 .gr-group:has(> .styler > .wangp-input-mode-row), .styler:has(> .wangp-input-mode-row) { overflow: visible !important; }
 .wangp-input-mode-row > .form { flex-wrap: nowrap !important; align-items: center; gap: 10px !important; min-width: 0 !important; padding: 8px; background: var(--studio-surface, var(--block-background-fill)) !important; border-radius: 8px; overflow: visible !important; }

@@ -6,6 +6,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from mmgp import runtime
 
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.utils.accelerate_utils import apply_forward_hook
@@ -1232,7 +1233,7 @@ class AutoencoderKLHunyuanVideo(ModelMixin, ConfigMixin):
         """Returns optimal tiling for given shape."""
         h, w = shape[3:]
 
-        free_mem = torch.cuda.mem_get_info()[0]
+        free_mem = torch.cuda.mem_get_info()[0] + runtime.reclaimable_vram()
         max_area = free_mem / 256 / 17 / 8
         num_vals = 256 * 17 * (h + 32) * (w + 32) 
 

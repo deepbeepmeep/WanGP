@@ -27,6 +27,7 @@ RAS_WINDOW_FRAMES = 16
 RAS_TEMPERATURE = 1.0
 RAS_TOP_K = 30
 RAS_TOP_P = 0.95
+CODEBOOK_TOP_K = 30
 MIN_TEMPERATURE = 1e-5
 TOWER_CHECKPOINT_PREFIXES = {
     "audio_decoder.codebook_embeddings.": "codebook_embeddings.",
@@ -393,9 +394,17 @@ class FishOmniAudioDecoder(nn.Module):
         caches = self.layer_caches(kv)
         candidate_logits = logits[:, candidate_rows]
         finite = torch.isfinite(candidate_logits).all()
+        # A zero top-k leaves EOS and the semantic band eligible under top-p.
+        # The acoustic codebooks retain their narrower sampling distribution.
+        if isinstance(top_k, Tensor):
+            main_top_k = torch.where(top_k > 0, top_k, candidate_logits.shape[-1])
+            codebook_top_k = main_top_k.clamp(max=CODEBOOK_TOP_K)
+        else:
+            main_top_k = top_k if top_k > 0 else candidate_logits.shape[-1]
+            codebook_top_k = min(main_top_k, CODEBOOK_TOP_K)
         first = candidates[
             sample_top_k_top_p(
-                candidate_logits, temperature, top_k, top_p, check_finite=False
+                candidate_logits, temperature, main_top_k, top_p, check_finite=False
             )
         ]
         retry = candidates[
@@ -423,7 +432,7 @@ class FishOmniAudioDecoder(nn.Module):
             finite &= torch.isfinite(head_logits).all()
             codes.append(
                 sample_top_k_top_p(
-                    head_logits, temperature, top_k, top_p, check_finite=False
+                    head_logits, temperature, codebook_top_k, top_p, check_finite=False
                 )
             )
         sampled = torch.stack((main, *codes), dim=-1)

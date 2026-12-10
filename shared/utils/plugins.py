@@ -412,6 +412,7 @@ SYSTEM_PLUGINS = [
     "about",
 ]
 BUNDLED_PLUGINS = {
+    "avatar",
     "downloads",
     "media_flow",
     "models_manager",

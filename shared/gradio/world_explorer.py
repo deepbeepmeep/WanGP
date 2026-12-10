@@ -29,8 +29,8 @@ controls its model understands (shared.utils.world_instructions.CONTROLS: the ke
 events), "seconds": [(value, label, frames)], "steps": [(value, label)] (one choice: no Quality menu), "memory": [(value, video seconds,
 needs)] (value in the frames unit of "seconds"), "memory_title", "defaults": {"seconds", "steps", "memory"}, "task": settings of the
 exploration task, optionally "queue_moves": True (the keys pressed while a move is generated make the next moves, in order)}.
-An optional "start_setting" is a model dropdown definition. The viewer offers its choices before Explore, initially from
-task.custom_settings or the setting default. Queued tasks and borrowed sessions receive the chosen value in custom_settings."""
+An optional "start_setting" is a model dropdown definition, or a list of them. The viewer offers their choices before Explore, initially
+from task.custom_settings or each setting's default. Queued tasks and borrowed sessions receive the chosen values in custom_settings."""
 import json
 import shutil
 import threading
@@ -198,7 +198,7 @@ def move_responses(request, outputs_folder):
 
 
 def handle_request(state, request, outputs_folder, explore_now=None):
-    from shared.utils.world_exploration import EXPLORE_PROMPT, exploration_for, open_exploration
+    from shared.utils.world_exploration import EXPLORE_PROMPT, exploration_for, open_exploration, start_settings
     request = json.loads(request)
     action, path = request["action"], request["path"]
     if action == "move":
@@ -213,12 +213,14 @@ def handle_request(state, request, outputs_folder, explore_now=None):
         _remember_choices(request, manifest)
         menus = explorer_menus(manifest)
         task = dict(menus["task"])
-        setting = menus.get("start_setting")
-        if setting and "start_setting" in request:
-            value = request["start_setting"]
-            if value not in [choice for _, choice in setting["choices"]]:
-                raise ValueError(f"Invalid {setting['name']} choice.")
-            task["custom_settings"] = {**task.get("custom_settings", {}), setting["id"]: value}
+        settings = start_settings(menus)
+        values = request.get("start_settings") or ({settings[0]["id"]: request["start_setting"]} if settings and "start_setting" in request else {})
+        for setting in settings:
+            if setting["id"] in values:
+                value = values[setting["id"]]
+                if value not in [choice for _, choice in setting["choices"]]:
+                    raise ValueError(f"Invalid {setting['name']} choice.")
+                task["custom_settings"] = {**task.get("custom_settings", {}), setting["id"]: value}
         previous = exploration_for(path)
         exploration = open_exploration(path, request.get("viewer"), task.get("custom_settings"))
         if previous is not None:

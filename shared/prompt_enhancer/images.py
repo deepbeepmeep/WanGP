@@ -4,6 +4,7 @@
 from dataclasses import dataclass
 
 from shared.remote_llm import is_remote_engine, resolve_role_engine
+from shared.remote_llm.config import LM_ENGINE_ENHANCER_IDS
 from shared.utils.frame_scheduler import SLASH_BLOCK_RE, build_default_window_plan, build_frame_scheduler, fit_video_length, floor_frame_count
 
 
@@ -21,7 +22,7 @@ class ImageContext:
 def enabled(server_config, mode):
     """Whether the enhancer receives every image of a prompt with its label: the local vision-language enhancers caption them, remote engines receive them."""
     enhancer = server_config.get("enhancer_enabled", 0)
-    return MULTI_IMAGE_PROMPT_ENHANCEMENT and "I" in mode and (enhancer in (3, 4, 5, 6, 7, 8) or enhancer > 0 and is_remote_engine(resolve_role_engine(server_config, "prompt_enhancer")))
+    return MULTI_IMAGE_PROMPT_ENHANCEMENT and "I" in mode and (enhancer in LM_ENGINE_ENHANCER_IDS or enhancer > 0 and is_remote_engine(resolve_role_engine(server_config, "prompt_enhancer")))
 
 
 VISION_MAX_PIXELS = 1024 * 1024  # the reading resolution of a model's vision stage, as Deepy's vision reads images
@@ -51,8 +52,19 @@ def image_list(images):
     return [] if images is None else images if isinstance(images, list) else [images]
 
 
-def control_image_input(inputs):
+def control_image_input(inputs, model_def=None):
+    if inputs["image_mode"] == 0 and model_def is not None:
+        return control_video_frame(inputs.get("video_guide"), inputs["video_prompt_type"], model_def)
     return inputs.get("image_guide") if inputs["image_mode"] > 0 and "V" in inputs["video_prompt_type"] else None
+
+
+def control_video_frame(video_guide, video_prompt_type, model_def):
+    """The Control Image of a video model's enhancer: what its Control Video shows (first frame, or a camera's picture), for the models whose
+    captions name what that video shows (model def prompt_enhancer_control_video_frame); None otherwise."""
+    if not model_def.get("prompt_enhancer_control_video_frame", False) or "V" not in video_prompt_type or not video_guide:
+        return None
+    from shared.utils.live_stream import first_frame
+    return first_frame(video_guide)
 
 
 def reference_name(number, main_reference=False):
@@ -272,7 +284,7 @@ def prepare_manual(prompts, inputs, model_def, *, fps, source_frames, open_image
         windows = [dict(frame_num=window_size, output_frames=window_size, overlap_frames=0, discard_last_frames=0, trim_last_frames=0)]
         expanded = prompts
     positions = inputs["frames_positions"] if "F" in inputs["video_prompt_type"] else ""
-    control_image = control_image_input(inputs)
+    control_image = control_image_input(inputs, model_def)
     common = dict(fps=fps, window_size=window_size, positions=positions, source_frames=source_frames, reset_alignment="T" in inputs["video_prompt_type"], extract_from_window_start=model_def.get("extract_guide_from_window_start", False), discard_frames=discard, reuse_frames=default_overlap, main_reference="K" in inputs["video_prompt_type"], control_image=open_image(control_image) if control_image is not None else None, continuation_image=continuation_image, picture_labels=model_def.get("prompt_enhancer_picture_labels", False))
     if sliding:
         contexts = window_contexts(windows, start, ends, references, **common)

@@ -47,7 +47,7 @@ class family_handler:
     @staticmethod
     def query_model_def(base_model_type, model_def):
         distilled = base_model_type == 'flux3_klein'
-        settings = '16 steps, no CFG' if distilled else '50 steps, guidance_scale=3.5'
+        settings = '16 steps, no CFG' if distilled else '50 steps, guidance_scale=3.5. The AnyFlow 2.0 accelerator profile generates images from text in four steps at guidance 1'
         return {
             'image_outputs': True, 'device_explicit': True, 'cuda_graphs': ['transformer'],
             'skip_prompt_template': True, 'preserve_empty_prompt_lines': True,

@@ -301,11 +301,8 @@ def generate_sample(
         type_of_content = "video"
 
     with torch.no_grad(), text_encoding_prompts(sum((type_of_content, p) not in text_embedder.text_encoder_cache._entries for p in dict.fromkeys([caption, negative_caption]))):
-        bs_text_embed, text_cu_seqlens, attention_mask = text_embedder.encode(
-            [caption], type_of_content=type_of_content
-        )
-        bs_null_text_embed, null_text_cu_seqlens, null_attention_mask = text_embedder.encode(
-            [negative_caption], type_of_content=type_of_content
+        (bs_text_embed, text_cu_seqlens, attention_mask), (bs_null_text_embed, null_text_cu_seqlens, null_attention_mask) = text_embedder.encode_each(
+            [caption, negative_caption], type_of_content=type_of_content
         )
 
     for key in bs_text_embed:
@@ -421,11 +418,8 @@ def generate_sample_ti2i(
         img = torch.cat([img, edit_latent],dim=-1)
     
     with torch.no_grad(), text_encoding_prompts(2 if image is not None else sum((type_of_content, p) not in text_embedder.text_encoder_cache._entries for p in dict.fromkeys([caption, negative_caption]))):
-        bs_text_embed, text_cu_seqlens, attention_mask = text_embedder.encode(
-            [caption], type_of_content=type_of_content, images=image
-        )
-        bs_null_text_embed, null_text_cu_seqlens, null_attention_mask = text_embedder.encode(
-            [negative_caption], type_of_content=type_of_content, images=image
+        (bs_text_embed, text_cu_seqlens, attention_mask), (bs_null_text_embed, null_text_cu_seqlens, null_attention_mask) = text_embedder.encode_each(
+            [caption, negative_caption], type_of_content=type_of_content, images=image
         )
 
     for key in bs_text_embed:
@@ -529,11 +523,8 @@ def generate_sample_i2v(
         type_of_content = "video"
         
     with torch.no_grad(), text_encoding_prompts(sum((type_of_content, p) not in text_embedder.text_encoder_cache._entries for p in dict.fromkeys([caption, negative_caption]))):
-        bs_text_embed, text_cu_seqlens, attention_mask = text_embedder.encode(
-            [caption], type_of_content=type_of_content
-        )
-        bs_null_text_embed, null_text_cu_seqlens, null_attention_mask = text_embedder.encode(
-            [negative_caption], type_of_content=type_of_content
+        (bs_text_embed, text_cu_seqlens, attention_mask), (bs_null_text_embed, null_text_cu_seqlens, null_attention_mask) = text_embedder.encode_each(
+            [caption, negative_caption], type_of_content=type_of_content
         )
 
     for key in bs_text_embed:

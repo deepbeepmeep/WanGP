@@ -218,13 +218,12 @@ class Qwen21Pipeline(QwenImage21Pipeline):
                    self._drop_idx, self._img_token_id, json.dumps(self.processor.config, sort_keys=True), tuple(image_keys))
         def encode(prompts_to_encode):
             check_abort()
-            result = self.encode_prompt(prompt=prompts_to_encode[0], image=images or None,
-                                        device=device, num_images_per_prompt=1)
+            result = self._get_qwen_prompt_embeds(prompts_to_encode, images or None, device)
             check_abort()
-            return [result]
+            return result
         check_abort()
         contexts = self.text_encoder_cache.encode(encode, prompts, device=device,
-                                                  cache_keys=[(prompt, context) for prompt in prompts])
+                                                  cache_keys=[(prompt, context) for prompt in prompts], parallel=True)
         check_abort()
         return [(embeds.repeat(batch_size, 1, 1),
                  None if mask is None else mask.repeat(batch_size, 1),

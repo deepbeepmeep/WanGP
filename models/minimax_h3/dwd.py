@@ -27,14 +27,16 @@ from mmgp import transfer
 
 from .components.sol_decoder import BLOCK, CHUNK_ROWS, EMIT_BYTES, EMIT_TOKEN_BYTES, MiniMaxH3SolDecoder3d, _State
 
-PI_MAX_RAW_T = {2: 0.93, 4: 0.96}  # the first time of the trained schedules, before the flow shift
-PI_FINAL_STEP_SCALE = 0.6  # the last step is this fraction of the others
+PI_RELEASE = "1.5"  # the release the model definitions load by default
+# each release's trained schedules: the first time before the flow shift (per step count), and the last step as a fraction of the others
+PI_SCHEDULES = {"1.0": ({2: 0.93, 4: 0.96}, 0.6), "1.5": ({2: 1.0, 4: 1.0}, 0.5)}
 
 
-def pi_h3_sigmas(steps, shift=12.0):
+def pi_h3_sigmas(steps, release=PI_RELEASE, shift=12.0):
     """The video sigmas of a pi-H3 student trained for this number of steps: equal steps in unshifted time, a shorter last one."""
-    first = PI_MAX_RAW_T[int(steps)]
-    raw = torch.linspace(first, first * PI_FINAL_STEP_SCALE / (int(steps) - 1 + PI_FINAL_STEP_SCALE), int(steps), dtype=torch.float64)
+    first_times, last_scale = PI_SCHEDULES[release]
+    first = first_times[int(steps)]
+    raw = torch.linspace(first, first * last_scale / (int(steps) - 1 + last_scale), int(steps), dtype=torch.float64)
     return (float(shift) * raw / (1.0 + (float(shift) - 1.0) * raw)).tolist()
 
 

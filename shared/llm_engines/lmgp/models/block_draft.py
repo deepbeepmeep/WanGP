@@ -14,8 +14,10 @@ from torch import nn
 from transformers.models.qwen3.modeling_qwen3 import Qwen3MLP, Qwen3RMSNorm, Qwen3RotaryEmbedding, rotate_half
 
 from ..layers import attention as shared_attention
+from shared.kernels import ops
 from shared.utils.cancellation import check_cancelled
-from mmgp import cuda_graphs, transfer
+from mmgp import cuda_graphs, runtime, transfer
+from . import block_draft_parts
 
 _REWIND_ROWS = 4096  # rows kept beyond a sliding window: a rewind up to this far stays exact
 _SHIFT_ROWS = 2048  # rows appended between two moves of the kept rows
@@ -23,6 +25,26 @@ _SHIFT_ROWS = 2048  # rows appended between two moves of the kept rows
 
 def rotate(x, cos, sin):
     return x * cos.unsqueeze(2) + rotate_half(x) * sin.unsqueeze(2)
+
+
+class Rope:
+    """A pass's rotary tables: Qwen3's cos / sin (B, T, D) and their split-half pairs (B, T, 1, D / 2, 2) in FP32, which the fused per-head norm and rotation read."""
+    def __init__(self, cos, sin):
+        half = cos.shape[-1] // 2
+        self.cos, self.sin, self.table = cos, sin, torch.stack((cos[..., :half], sin[..., :half]), -1).unsqueeze(2).float()
+
+
+def norm(module, x):
+    """module(x) of a Qwen3RMSNorm in one pass where the shared kernel runs (FP32 rounded once: as precise as Qwen3's two roundings, or more), a new tensor."""
+    out = ops.gather_rms_norm(x.reshape(-1, x.shape[-1]), module.variance_epsilon, x.numel() // x.shape[-1], weight=module.weight)
+    return module(x) if out is None else out.view(x.shape)
+
+
+def norm_rope(module, x, rope):
+    """The per-head Qwen3RMSNorm then the rotation of x (B, T, heads, D): in place in one pass where the shared kernel runs (FP32 rounded once), else Qwen3's ops."""
+    if ops.norm_rope_once_(x, module.weight, module.variance_epsilon, rope.table) is None:
+        x = rotate(module(x), rope.cos, rope.sin)
+    return x
 
 
 class GroupedConv(nn.Module):
@@ -35,13 +57,17 @@ class GroupedConv(nn.Module):
         self.base_kernel = nn.Parameter(torch.empty(2, self.taps, config.hidden_size))
         self.kernel_projection = nn.Linear(config.hidden_size, 2 * self.taps * self.groups, bias=False)
 
-    def convolve(self, x, delta, side):
+    def convolve(self, x, delta, side, residual=None):
+        """The convolution of x, or residual + it (residual updated in place, returned)."""
+        out = ops.token_conv(x, self.base_kernel[side], delta, self.group_size, residual)
+        if out is not None:
+            return out
         coefficients = self.base_kernel[side].reshape(1, 1, self.taps, self.groups, self.group_size) + delta.unsqueeze(-1)
         grouped = x.reshape(*x.shape[:2], self.groups, self.group_size)
         out = coefficients[:, :, 0] * grouped
         for tap in range(1, self.taps):
             out[:, tap:] += coefficients[:, tap:, tap] * grouped[:, :-tap]
-        return out.reshape_as(x)
+        return out.reshape_as(x) if residual is None else residual.add_(out.reshape_as(x))
 
     def prepare(self, x):
         delta = self.kernel_projection(x).reshape(*x.shape[:2], 2, self.taps, self.groups)
@@ -62,15 +88,14 @@ class DraftAttention(nn.Module):
         self.q_norm = Qwen3RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = Qwen3RMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
-    def context_kv(self, x, cos, sin):
-        k = self.k_norm(self.k_proj(x).reshape(*x.shape[:2], self.kv_heads, self.head_dim))
+    def context_kv(self, x, rope):
+        k = norm_rope(self.k_norm, self.k_proj(x).reshape(*x.shape[:2], self.kv_heads, self.head_dim), rope)
         v = self.v_proj(x).reshape(*x.shape[:2], self.kv_heads, self.head_dim)
-        return rotate(k, cos, sin), v
+        return k, v
 
-    def forward(self, x, cos, sin, context_k, context_v, window, cache_lengths):
-        q = self.q_norm(self.q_proj(x).reshape(*x.shape[:2], self.heads, self.head_dim))
-        q = rotate(q, cos, sin)
-        k, v = self.context_kv(x, cos, sin)
+    def forward(self, x, rope, context_k, context_v, window, cache_lengths):
+        q = norm_rope(self.q_norm, self.q_proj(x).reshape(*x.shape[:2], self.heads, self.head_dim), rope)
+        k, v = self.context_kv(x, rope)
         result = shared_attention.flash_attn_with_kvcache(q, context_k, context_v, k=k, v=v, cache_seqlens=cache_lengths, causal=self.causal, window_size=(-1, -1) if window is None else (window - 1, -1))
         return self.o_proj(result.reshape(*x.shape[:2], -1))
 
@@ -88,21 +113,18 @@ class DraftLayer(nn.Module):
         else:
             self.attention_conv = self.mlp_conv = None
 
-    def forward(self, x, cos, sin, k, v, window, cache_lengths):
-        y = self.input_layernorm(x)
+    def forward(self, x, rope, k, v, window, cache_lengths):
+        """x: the layer's input, updated in place by its residual additions where the convolutions are fused."""
+        y = norm(self.input_layernorm, x)
         if self.attention_conv is not None:
             y, delta = self.attention_conv.prepare(y)
-        y = self.self_attn(y, cos, sin, k, v, window, cache_lengths)
-        if self.attention_conv is not None:
-            y = self.attention_conv.convolve(y, delta, 1)
-        x = x + y
-        y = self.post_attention_layernorm(x)
+        y = self.self_attn(y, rope, k, v, window, cache_lengths)
+        x = x + y if self.attention_conv is None else self.attention_conv.convolve(y, delta, 1, residual=x)
+        y = norm(self.post_attention_layernorm, x)
         if self.mlp_conv is not None:
             y, delta = self.mlp_conv.prepare(y)
         y = self.mlp(y)
-        if self.mlp_conv is not None:
-            y = self.mlp_conv.convolve(y, delta, 1)
-        return x + y
+        return x + y if self.mlp_conv is None else self.mlp_conv.convolve(y, delta, 1, residual=x)
 
 
 class MarkovHead(nn.Module):
@@ -201,7 +223,15 @@ class BlockDraft(nn.Module):
         self._proposal_graph = None
         self._append_graphs = {}
         self._append_graph_pool = None
+        self._graph_generation = self._seen_generation = None  # MMGP's placement generation when the graphs were recorded, and at the last call
         self.draft_vocab_size = config.vocab_size
+        self.head = None  # use_head: a head of its own over the target head's first rows, else the target's head (the runner's output)
+        self.parts, self._parts_state, self._parts_on = None, None, False  # its passes on the LM decoding parts (block_draft_parts): weights, a sequence's state, whether the sequence is on them
+
+    def use_head(self, head):
+        """Drafts over the first rows of the target's head only (a row view: GGUFFirstRowsLinear), as the target's MTP head drafts: the other tokens are verified without drafts."""
+        self.head, self.draft_vocab_size = head, head.row_count
+        self._proposal_graph = None
 
     def prepare_cache(self, max_length, device, dtype):
         self._append_graphs.clear()
@@ -220,17 +250,22 @@ class BlockDraft(nn.Module):
         self._cache_lengths = torch.zeros(1, dtype=torch.int32, device=device)
         self._proposal_graph = None
         self._proposal_buffers = None
+        block_draft_parts.prepare(self, device)
 
     def get_cache_length(self):
         return self._length
 
     def truncate_cache(self, length):
         # A rewind past the kept rows leaves the next blocks a shorter context until it refills: drafts only, verification is exact.
+        if self._parts_on:
+            self._length = length
+            return
         self._length, self._offset = length, min(self._offset, length)
         self._cache_lengths.fill_(length - self._offset)
 
     def reset_sequence_state(self):
         self._length = self._offset = 0
+        self._parts_on = self._parts_state is not None
         if self._keys is not None:
             self._cache_lengths.zero_()
 
@@ -251,9 +286,21 @@ class BlockDraft(nn.Module):
         self._append_graph_pool = None
         self._proposal_graph = None
         self._proposal_buffers = None
+        self._parts_state, self._parts_on = None, False
         self._keys = self._values = None
-        self._positions = None
+        self._positions = self._cache_lengths = None  # (the lengths too: made during a capture's warmup, a few bytes left on the GPU would keep that graph's pool for the process)
         self._length = self._offset = 0
+
+    def _graphs_follow_weights(self):
+        """The proposal and append graphs read the weights where they were when recorded: dropped when MMGP has installed tensors since (blocks released or
+        moved under VRAM pressure). Whether a graph may be recorded now: the weights stayed where they are since the last call (blocks that stream move at
+        every pass: those calls run without a graph)."""
+        generation = runtime.placement_generation()
+        if generation != self._graph_generation:
+            self._graph_generation, self._proposal_graph, self._append_graph_pool = generation, None, None
+            self._append_graphs.clear()
+        settled, self._seen_generation = generation == self._seen_generation, generation
+        return settled
 
     def append_context(self, features, positions):
         count = features.shape[1]
@@ -261,13 +308,16 @@ class BlockDraft(nn.Module):
             return
         check_cancelled()
         positions = positions[0, 0] if positions.ndim == 3 else positions.reshape(-1)
+        if self._parts_on and block_draft_parts.append(self, features, positions):
+            return
         if count > self._capacity:  # a long suffix: only its newest rows can be read again
             self._length += count - self._capacity
             self._offset = self._length
             features, positions, count = features[:, -self._capacity:], positions[-self._capacity:], self._capacity
         self._make_room(count)
         start, end = self._length - self._offset, self._length - self._offset + count
-        if features.is_cuda and count <= self.block_size:
+        settled = self._graphs_follow_weights()
+        if features.is_cuda and count <= self.block_size and (settled or count in self._append_graphs):
             state = self._append_graphs.get(count)
             if state is None:
                 inputs = torch.empty_like(features, memory_format=torch.contiguous_format)
@@ -277,7 +327,8 @@ class BlockDraft(nn.Module):
                 fixed_positions.copy_(positions)
                 self._append_context_tensors(inputs, fixed_positions, indices)
                 graph = cuda_graphs.Graph()
-                with torch.cuda.graph(graph, pool=self._append_graph_pool, capture_error_mode="thread_local"):
+                # recorded on MMGP's capture stream, whose cuBLAS workspaces exist already: made during a capture on another stream, one would sit in the graph's pool and keep it for the process
+                with torch.cuda.graph(graph, pool=self._append_graph_pool, stream=cuda_graphs.capture_stream(torch.cuda.current_device()), capture_error_mode="thread_local"):
                     self._append_context_tensors(inputs, fixed_positions, indices)
                 self._append_graph_pool = graph.pool()
                 state = (graph, inputs, fixed_positions, indices)
@@ -293,12 +344,12 @@ class BlockDraft(nn.Module):
         self._cache_lengths.fill_(end)
 
     def _append_context_tensors(self, features, positions, indices=None):
-        x = self.hidden_norm(self.fc(features.to(self.fc.weight.dtype)))
-        cos, sin = self.rotary_emb(x, positions.unsqueeze(0))
+        x = norm(self.hidden_norm, self.fc(features.to(self.fc.weight.dtype)))
+        rope = Rope(*self.rotary_emb(x, positions.unsqueeze(0)))
         start, end = self._length - self._offset, self._length - self._offset + x.shape[1]
         for index, layer in enumerate(self.layers):
             check_cancelled()
-            k, v = layer.self_attn.context_kv(x, cos, sin)
+            k, v = layer.self_attn.context_kv(x, rope)
             if indices is None:
                 self._keys[index, :, start:end].copy_(k)
                 self._values[index, :, start:end].copy_(v)
@@ -318,27 +369,29 @@ class BlockDraft(nn.Module):
         return self._forward_block(ids, positions, embedding, output)
 
     def _forward_block(self, ids, positions, embedding, output):
+        output = output if self.head is None else self.head
         x = embedding(ids).to(self.fc.weight.dtype)
-        cos, sin = self.rotary_emb(x, positions)
+        rope = Rope(*self.rotary_emb(x, positions))
         window = self.config.sliding_window if self.config.use_sliding_window else None
         if self.method == "dspine":
-            return self._forward_dspine(ids[:, 0], x, cos, sin, window, output)
+            return self._forward_dspine(ids[:, 0], x, rope, window, output)
         for index, layer in enumerate(self.layers):
             check_cancelled()
-            x = layer(x, cos, sin, self._keys[index], self._values[index], window, self._cache_lengths)
-        x = self.norm(x)
-        if self.method == "dflash2":
-            x = x[:, 1:]
+            x = layer(x, rope, self._keys[index], self._values[index], window, self._cache_lengths)
+        x = norm(self.norm, x)
         # Target GGUF output handles its own compute dtype and Bonsai rotation.
+        if self.method == "dflash2":  # the best tokens of every draft row in one launch, in the proposal's graph: the chain reads (their scores, their ids), [drafts, top_k] each
+            x = x[:, 1:]
+            return x[0], output(x)[0].float().topk(self.candidate_selector.top_k)
         return x[0], output(x)[0].float()
 
-    def _forward_dspine(self, anchor, x, cos, sin, window, output):
+    def _forward_dspine(self, anchor, x, rope, window, output):
         """(refinement table [n, K, K], candidate ids [n, K] ascending) of the block's proposal rows 1.."""
         bridge, last = self.selected_prefix_bridge, len(self.layers) - 1
         residual, y = x, self.layers[0].input_layernorm(x)
         for index, layer in enumerate(self.layers):
             check_cancelled()
-            h = residual + layer.self_attn(y, cos, sin, self._keys[index], self._values[index], window, self._cache_lengths)
+            h = residual + layer.self_attn(y, rope, self._keys[index], self._values[index], window, self._cache_lengths)
             out = h + layer.mlp(layer.post_attention_layernorm(h))
             y, residual, (raw, rms, query) = bridge(out, anchor, index, self.layers[index + 1].input_layernorm if index < last else self.norm)
         candidates = output(y[:, 1:])[0].float().topk(self.head_topk).indices.sort().values
@@ -347,13 +400,20 @@ class BlockDraft(nn.Module):
 
     def propose(self, anchor, start_position, embedding, output):
         check_cancelled()
+        if self._parts_on:
+            if start_position == self._length:
+                return block_draft_parts.propose(self, anchor, start_position, embedding, output)
+            block_draft_parts.leave(self)  # the anchor is not at its row number
+        settled = self._graphs_follow_weights()
         if self._proposal_graph is None:
             ids = torch.full((1, self.block_size), self.mask_token_id, dtype=torch.long, device=self._keys.device)
             ids[0, 0].fill_(anchor)
             positions = torch.arange(start_position, start_position + self.block_size, device=ids.device).unsqueeze(0)
+            if not settled:
+                return self._forward_block(ids, positions, embedding, output)
             self._forward_block(ids, positions, embedding, output)
             graph = cuda_graphs.Graph()
-            with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+            with torch.cuda.graph(graph, stream=cuda_graphs.capture_stream(torch.cuda.current_device()), capture_error_mode="thread_local"):
                 hidden, logits = self._forward_block(ids, positions, embedding, output)
             self._proposal_buffers = (ids, positions, hidden, logits)
             self._proposal_graph = graph
@@ -363,6 +423,15 @@ class BlockDraft(nn.Module):
         self._proposal_graph.replay()
         return hidden, logits
 
+    def selected_drafts(self):
+        """The drafts of the last proposal already chosen by its own pass (int64 [drafts]; greedy, no logit rule), where the drafter's pass does that; else None."""
+        return block_draft_parts.selected(self) if self._parts_on else None
+
+    def device_drafts(self):
+        """The distributions the last proposal's own pass drew its drafts from, for the acceptance on the device (engine.device_acceptance.DeviceDrafts)."""
+        from ..engine.device_acceptance import DeviceDrafts
+        return DeviceDrafts(*block_draft_parts.distributions(self))
+
     def proposal_logits(self, hidden, logits, previous):
         previous = torch.as_tensor(previous, dtype=torch.long, device=hidden.device)
         if self.method == "dspark":
@@ -371,7 +440,7 @@ class BlockDraft(nn.Module):
             confidence = self.confidence_head.proj(torch.cat((hidden, markov), dim=-1)).sigmoid()
             return scores, confidence
         scores, candidates = self.proposal_candidates(hidden, logits, previous)
-        full = torch.full_like(logits, -torch.inf)
+        full = torch.full((self.config.vocab_size,), -torch.inf, dtype=scores.dtype, device=scores.device)
         full.scatter_(0, candidates, scores)
         return full, None
 
@@ -379,9 +448,10 @@ class BlockDraft(nn.Module):
         """Draft index of the dependent chain: (scores, confidence, the state its next draft takes: none for this head)."""
         return (*self.proposal_logits(hidden, logits, previous), None)
 
-    def proposal_candidates(self, hidden, logits, previous):
+    def proposal_candidates(self, hidden, top, previous):
+        """(scores, ids) of a draft row's best tokens; top: the row's (head scores, token ids) from the proposal."""
         selector = self.candidate_selector
-        unary, candidates = logits.topk(selector.top_k)
+        unary, candidates = top
         if torch.is_tensor(previous):
             predecessor = selector.predecessor_codebook.index_select(0, previous.reshape(1))[0]
         else:
@@ -394,12 +464,17 @@ class BlockDraft(nn.Module):
         # CPU copies are blocking; snapshots survive vision lending and teardown.
         if self._keys is None:  # no cache: an empty state
             return None
+        if self._parts_on:
+            return block_draft_parts.snapshot(self)
         rows = self._length - self._offset
         return {"seq_length": self._length, "offset": self._offset, "keys": transfer.move(self._keys[:, :, :rows], "cpu"), "values": transfer.move(self._values[:, :, :rows], "cpu"), "positions": self._positions[:rows].to("cpu", copy=True)}
 
     def restore_sequence_state(self, snapshot):
         if snapshot is None:
             self.reset_sequence_state()
+            return
+        self._parts_on = False
+        if self._parts_state is not None and block_draft_parts.restore(self, snapshot):
             return
         self._length, self._offset = snapshot["seq_length"], snapshot["offset"]
         rows = self._length - self._offset
