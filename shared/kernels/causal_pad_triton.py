@@ -118,6 +118,102 @@ def causal_pad(x, pad, cache=None, norm=None, keep=0, replicate=False):
     return (out, kept) if keep else out
 
 
+
+@triton.jit(do_not_specialize=["TOTAL", "T", "H", "W", "TX", "FIRST"])
+def _dup_up_add_kernel(OUT, X, TOTAL, T, H, W, TX, FIRST, C: tl.constexpr, CIN: tl.constexpr, FT: tl.constexpr, FS: tl.constexpr,
+                       REPEATS: tl.constexpr, G: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK_P: tl.constexpr):
+    """BLOCK_P pixels of OUT (batch, T, H, W, C channels-last) += the Wan 2.2 decoder's DupUp3D shortcut of X (batch, TX, H / FS, W / FS,
+    CIN channels-last) read in place: output frame t, row h, column w, channel c take X's channel (c F + k) // REPEATS (F = FT FS FS,
+    k = (i FS + j) FS + l) at frame (t + FIRST) // FT, row h // FS, column w // FS, where i = (t + FIRST) % FT, j = h % FS, l = w % FS
+    (FIRST = FT - 1 for the first chunk, whose leading frames are dropped). G = F / REPEATS > 1: X's channels c G .. c G + G - 1 loaded
+    together and channel c G + k // REPEATS kept. The sum rounded once, as add_. C and CIN are architecture constants."""
+    p = tl.program_id(0).to(tl.int64) * BLOCK_P + tl.arange(0, BLOCK_P)
+    valid = p < TOTAL
+    w = p % W
+    r = p // W
+    h = r % H
+    r = r // H
+    t = r % T + FIRST
+    b = r // T
+    k = ((t % FT) * FS + h % FS) * FS + w % FS
+    base = (((b * TX + t // FT) * (H // FS) + h // FS) * (W // FS) + w // FS) * CIN
+    c = tl.arange(0, BLOCK_C)
+    mask = valid[:, None] & (c < C)[None, :]
+    target = OUT + (p * C)[:, None] + c[None, :]
+    out = tl.load(target, mask, other=0.0).to(tl.float32)
+    if G == 1:
+        x = tl.load(X + base[:, None] + (c[None, :] * (FT * FS * FS) + k[:, None]) // REPEATS, mask, other=0.0).to(tl.float32)
+    else:
+        g = tl.arange(0, G)
+        x = tl.load(X + base[:, None, None] + (c[None, :, None] * G + g[None, None, :]), mask[:, :, None], other=0.0).to(tl.float32)
+        x = tl.sum(tl.where((k // REPEATS)[:, None, None] == g[None, None, :], x, 0.0), axis=2)
+    tl.store(target, (out + x).to(OUT.dtype.element_ty), mask)
+
+
+def dup_up_add_(out, x, shortcut, first_chunk=False):
+    """out += shortcut(x, first_chunk) for the Wan 2.2 decoder's DupUp3D shortcut on channels-last activations, without its repeated and
+    permuted copies (x read in place). Bit-identical to the PyTorch path."""
+    batch, channels, frames, height, width = out.shape
+    factor = shortcut.factor_t * shortcut.factor_s ** 2
+    x = x.contiguous(memory_format=_CL)
+    total = batch * frames * height * width
+    block_c = triton.next_power_of_2(channels)
+    block_p = max(1, 4096 // block_c)
+    grouped = factor // shortcut.repeats if factor % shortcut.repeats == 0 else 1
+    _dup_up_add_kernel[(triton.cdiv(total, block_p),)](out, x, total, frames, height, width, x.shape[2], shortcut.factor_t - 1 if first_chunk else 0, channels,
+                                                       x.shape[1], shortcut.factor_t, shortcut.factor_s, shortcut.repeats, grouped, block_c, block_p, num_warps=4)
+    torch.autograd.graph.increment_version(out)
+    return out
+
+
+
+@triton.jit(do_not_specialize=["TOTAL", "T", "H", "W", "TX", "PAD_T"])
+def _avg_down_add_kernel(OUT, X, TOTAL, T, H, W, TX, PAD_T, SCALE, C: tl.constexpr, CIN: tl.constexpr, FT: tl.constexpr, FS: tl.constexpr,
+                         GROUP: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK_P: tl.constexpr):
+    """BLOCK_P pixels of OUT (batch, T, H, W, C channels-last) += the Wan 2.2 encoder's AvgDown3D shortcut of X (batch, TX, H FS, W FS,
+    CIN channels-last) read in place: output channel c is the mean of the GROUP values k = c GROUP + g (g < GROUP) of X's channel k // F
+    at frame t FT + i - PAD_T (zero before the first frame), row h FS + j, column w FS + l (F = FT FS FS, k % F = (i FS + j) FS + l).
+    As PyTorch: the sum in FP32 times SCALE (1 / GROUP) rounded to the output dtype, then the sum with OUT rounded."""
+    p = tl.program_id(0).to(tl.int64) * BLOCK_P + tl.arange(0, BLOCK_P)
+    valid = p < TOTAL
+    w = p % W
+    r = p // W
+    h = r % H
+    r = r // H
+    t = r % T
+    b = r // T
+    c = tl.arange(0, BLOCK_C)
+    mask = valid[:, None] & (c < C)[None, :]
+    total = tl.zeros((BLOCK_P, BLOCK_C), dtype=tl.float32)
+    for g in tl.static_range(GROUP):
+        k = c * GROUP + g
+        rest = k % (FT * FS * FS)
+        frame = t[:, None] * FT + (rest // (FS * FS))[None, :] - PAD_T
+        row = h[:, None] * FS + ((rest // FS) % FS)[None, :]
+        column = w[:, None] * FS + (rest % FS)[None, :]
+        source = X + (((b[:, None] * TX + frame) * (H * FS) + row) * (W * FS) + column) * CIN + (k // (FT * FS * FS))[None, :]
+        total += tl.load(source, mask & (frame >= 0), other=0.0).to(tl.float32)
+    dtype = OUT.dtype.element_ty
+    target = OUT + (p * C)[:, None] + c[None, :]
+    out = tl.load(target, mask, other=0.0).to(tl.float32)
+    tl.store(target, (out + (total * SCALE).to(dtype).to(tl.float32)).to(dtype), mask)
+
+
+def avg_down_add_(out, x, shortcut):
+    """out += shortcut(x) for the Wan 2.2 encoder's AvgDown3D shortcut on channels-last activations, without its padded, permuted copies
+    (x read in place). The group sums in FP32 as PyTorch's mean, in its own order."""
+    batch, channels, frames, height, width = out.shape
+    x = x.contiguous(memory_format=_CL)
+    total = batch * frames * height * width
+    block_c = triton.next_power_of_2(channels)
+    block_p = max(1, 4096 // block_c)
+    pad_t = (shortcut.factor_t - x.shape[2] % shortcut.factor_t) % shortcut.factor_t
+    _avg_down_add_kernel[(triton.cdiv(total, block_p),)](out, x, total, frames, height, width, x.shape[2], pad_t, 1.0 / shortcut.group_size, channels, x.shape[1],
+                                                         shortcut.factor_t, shortcut.factor_s, shortcut.group_size, block_c, block_p, num_warps=4)
+    torch.autograd.graph.increment_version(out)
+    return out
+
+
 from shared.kernels.triton_compilation_log import install_triton_compilation_logger  # noqa: E402
 
 install_triton_compilation_logger()

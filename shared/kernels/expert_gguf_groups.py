@@ -3,8 +3,6 @@
 """Routed experts of a pass of many tokens (prompt reading) on tensor cores, the weights of the GPU copies staying in their GGUF storage: the (token, slot) pairs routed to an expert form groups, and each block of a weight row is
 an exact small integer in BF16 times its float32 scale, so that the dot product of a block with BF16 activations (exact in BF16) accumulates in float32 and takes its scale once. The output projection reads float32 activations: on FMA units under strict
 precision, as BF16 pairs on tensor cores otherwise. Against float64, on real weights: 1.2e-7 strict (the PyTorch path: 1.5-2.2e-7), 2e-6 otherwise, whatever the expert format. The block layouts are ggml's (MIT License)."""
-import importlib
-import importlib.util
 import os
 from functools import cache
 
@@ -15,14 +13,14 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from shared.kernels import gguf_rows_triton as gguf_rows, kernel_policy
-from shared.kernels.expert_gguf_triton import _tables as expert_tables, IQ2_S, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_0, prepare
+from shared.kernels.expert_gguf_triton import _iq2_xs_codes, _iq2_xs_scale, _tables as expert_tables, IQ2_S, IQ2_XS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_0, native_experts, prepare
 
-ROW_BYTES = {IQ2_S: 82, IQ3_XXS: 98, IQ3_S: 110, IQ4_XS: 136}  # per 256 columns
+ROW_BYTES = {IQ2_XS: 74, IQ2_S: 82, IQ3_XXS: 98, IQ3_S: 110, IQ4_XS: 136}  # per 256 columns
 # Launch configurations of the best measured on a 5090, each kernel alone at 8K tokens: rows per program, warps. The gate/up kernel takes about 0.1 us per pair, IQ2_S 0.15 (its dots hold 16 columns), and the down kernel 0.085 on BF16 pairs, 0.16-0.2 on float32.
 GATE_UP_TILES = {IQ2_S: (32, 8), IQ3_XXS: (64, 4), IQ3_S: (64, 4), IQ4_XS: (64, 4), Q2_0: (64, 4)}
 DOWN_TILE = (64, 4)
 LONG_GROUPS_TOKENS = 2048  # from this many tokens, the experts of a pass read 64 pairs at a time, 32 below: nearly full tiles either way
-COLUMNS = {IQ2_S: 16, IQ3_XXS: 32, IQ3_S: 32, IQ4_XS: 32, Q2_0: 64}  # per block of a same scale, gate and up rows
+COLUMNS = {IQ2_XS: 16, IQ2_S: 16, IQ3_XXS: 32, IQ3_S: 32, IQ4_XS: 32, Q2_0: 64}  # per block of a same scale, gate and up rows
 MID_FP32, MID_BF16, MID_CODES = 0, 1, 2  # how the SwiGLU of a pair waits for the output projection
 NATIVE_PASS = "native" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # until the switches are removed
 
@@ -35,7 +33,12 @@ def _unit(row, unit, GRID, VALUES, TYPE: tl.constexpr, ROWS: tl.constexpr, CODES
     c4 = tl.arange(0, 4)
     c8 = tl.arange(0, 8)
     c16 = tl.arange(0, 16)
-    if TYPE == 21:  # 2: scale, 64: codes, 8: 9th bits, 32: signs, 4: scales of the units; a code gives 4 magnitudes
+    if TYPE == 17:
+        block = row + (unit // 16) * 74
+        start = (unit % 16) * 16
+        w = _iq2_xs_codes(block[:, None], start + c16[None, :], GRID)
+        scale = _iq2_xs_scale(block, start)
+    elif TYPE == 21:  # 2: scale, 64: codes, 8: 9th bits, 32: signs, 4: scales of the units; a code gives 4 magnitudes
         block, s = row + (unit // 8) * 110, unit % 8
         words = tl.load((block[:, None] + 2 + s * 8 + c4[None, :] * 2).to(tl.pointer_type(tl.uint16))).to(tl.int32)
         codes = tl.reshape((words[:, :, None] >> (c2[None, None, :] * 8)) & 255, (ROWS, 8)) | (((tl.load(block + 66 + s).to(tl.int32)[:, None] >> c8[None, :]) & 1) << 8)
@@ -437,7 +440,7 @@ class GroupedPass:
         self.experts = torch.from_numpy(experts).to(device)
         mid = (MID_FP32 if self.exact else MID_BF16) if mid is None else mid  # BF16 activations for the output projection: one dot instead of two, an error of the order of the rounding of its input and output rows (1.2e-3 against 2e-6 for pairs)
         self.legacy_gate, self.legacy_down = self.gate in COLUMNS, self.down in (IQ4_NL, Q2_0)  # the formats of the first kernels, which keep them
-        self.codes, self.mid_kind = codes and self.gate != IQ2_S and self.legacy_gate and self.legacy_down, mid  # IQ2_S has a scale per 16 columns: integer dots take 32 at least
+        self.codes, self.mid_kind = codes and self.gate not in (IQ2_S, IQ2_XS) and self.legacy_gate and self.legacy_down, mid  # integer dots take at least 32 columns of one scale
         if self.mid_kind == MID_CODES and not self.codes:
             raise ValueError("int8 SwiGLU codes go with the int8 kernels of the first formats")
         if self.codes:  # int8 activations with a scale per 32 of them, as the block path of INT8 linears: integer products on tensor cores, each dot exact
@@ -484,15 +487,9 @@ class GroupedPass:
         return output
 
 
-@cache
-def _native_experts():
-    # the int8 kernels of WGPKernels, when the installed version has them
-    return importlib.import_module("wgpkernels.experts") if importlib.util.find_spec("wgpkernels.experts") else None
-
-
 def prompt_pass(x, ids, probabilities, intermediate, types, order=None, zero=False):
     """The pass of many tokens for these weights: the native int8 kernels (three times faster, their activations and SwiGLU in int8: an error of about 1% per layer against 0.1%) where approximate kernels are allowed and the device and the formats have them, else the kernels above."""
-    if NATIVE_PASS and kernel_policy.allow_approximate() and types[0] == types[1] and (native := _native_experts()) is not None and native.supported(x.device, types[0], types[2]):
+    if NATIVE_PASS and kernel_policy.allow_approximate() and types[0] == types[1] and (native := native_experts()) is not None and native.supported(x.device, types[0], types[2]):
         return native.ExpertPass(x, ids, probabilities, intermediate, types, order, zero=zero)
     return GroupedPass(x, ids, probabilities, intermediate, types, order, zero=zero)
 

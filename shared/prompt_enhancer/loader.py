@@ -237,6 +237,9 @@ def load_prompt_enhancer_runtime(process_files_def, enhancer_enabled: int, qwen_
         runtime.pipe_models["vision_tower_model"] = vision_tower_model
         runtime.pipe_models["embedding_model"] = caption_embedding_model
         runtime.llm_model._mm_pinned_pool = True  # the prompt enhancer's and Deepy Prime's language model decodes token by token: its blocks enter MMGP's pinned pool
+        # Deepy's Keep in Reserved RAM: pinned for good and never given back to other models' RAM needs ("experts": its expert banks too)
+        from shared.deepy.config import deepy_reserved_ram, deepy_reserved_ram_attributes, get_deepy_runtime_config
+        runtime.llm_model._mm_keep_in_ram, runtime.llm_model._mm_keep_experts_bytes = deepy_reserved_ram_attributes(deepy_reserved_ram(get_deepy_runtime_config()))
         runtime.pipe_models["llm_model"] = runtime.llm_model
         runtime.budgets["vision_tower_model"] = spec.get("vision_budget", 3000)
         runtime.budgets["embedding_model"] = spec.get("embedding_budget", 2000)

@@ -12,7 +12,7 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 | Modality | Supported models |
 | --- | --- |
 | **Video** | **Wan 2.1/2.2** and derived models, **MiniMax H3** (including **pi-H3** and **Viggle**), **LTX-2/2.3/2.5**, **Hunyuan Video 1/1.5**, **LongCat Video / Avatar**, **Kandinsky 5/6**, **LTX Video**, **MAGI-2**, **MAGI-Human** |
-| **Image** | **Fibo 2.0**, **FLUX 1/2** and derived models, **FLUX.3 Klein**, **MOSS Image / Edit**, **Krea 2**, **Qwen Image / Edit / Layered**, **Qwen Image 2.1**, **Z-Image**, **SenseNova U1.5/U1.6**, **Ideogram 4**, **HiDream O1**, **Ming Image 0.1/0.2 Design / Design-Layer**, **MiniMax H3-Image / P-H3-Image** |
+| **Image** | **Fibo 2.0**, **FLUX 1/2** and derived models, **FLUX.3 Klein**, **MOSS Image / Edit**, **Krea 2**, **Qwen Image / Edit / Layered**, **Qwen Image 2.1**, **Z-Image**, **SenseNova U1.5/U1.6**, **Ideogram 4 / 4.6**, **HiDream O1**, **Ming Image 0.1/0.2 Design / Design-Layer**, **MiniMax H3-Image / P-H3-Image** |
 | **Speech / TTS** | **Fish Audio Drama 3**, **MOSS-TTS v1.5**, **Qwen3 TTS**, **MiniMax H3 Voice Clone**, **OmniVoice**, **Index TTS 2/2.5**, **KugelAudio**, **Chatterbox**, **ZONOS3 Mini**, **AuK / AuK Flash**, **DramaBox Audio**, **Scenema Audio** |
 | **Music / sound effects** | **ACE-Step 1.0/1.5/XL**, **HeartMuLa**, **YuE2**, **MiniMax Music 3**, **Stable Audio 3** |
 | **Transcription** | **Nemotron 3.5 Transcribe** |

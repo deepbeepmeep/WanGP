@@ -32,6 +32,8 @@ class Context:
     # the dense prefill's key and value buffers (layers.attention_mixed.dense): one pair for the layers of a pass, released with its context
     dense_kv: tuple | None = None
     dense_slices: list | None = None  # of a long context read by slices: (first key, keys, the slice's cu_seqlens_k)
+    # a padded prompt pass (ModelRunner._prompt_graph_pass): its real rows, int32 [1] on the device; the rows after them write no state
+    real_rows: torch.Tensor | None = None
 
 _CONTEXT = Context()
 
@@ -39,10 +41,10 @@ def get_context():
     return _CONTEXT
 
 def set_context(is_prefill, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0, max_seqlen_k=0, slot_mapping=None, context_lens=None, block_tables=None, has_previous_state=False, speculative_verify=False,
-                overlay_mapping=None, overlay_base=None, ring_start=None, tree_mask=None, tree_paths=None, tree_rows=None):
+                overlay_mapping=None, overlay_base=None, ring_start=None, tree_mask=None, tree_paths=None, tree_rows=None, real_rows=None):
     global _CONTEXT
     _CONTEXT = Context(is_prefill, bool(has_previous_state), cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, context_lens, block_tables, bool(speculative_verify),
-                       overlay_mapping, overlay_base, ring_start, tree_mask, tree_paths, tree_rows)
+                       overlay_mapping, overlay_base, ring_start, tree_mask, tree_paths, tree_rows, real_rows=real_rows)
 
 def use_context(context):
     # an existing context made current as is (its buffers kept), e.g. to switch between the sequences of a pass and back
@@ -57,7 +59,7 @@ def reset_context():
 def _graph_key():
     # the Python values of the context that change what the blocks compute: part of the keys of their MMGP graphs
     context = _CONTEXT
-    return context.is_prefill, context.has_previous_state, context.speculative_verify, context.block_tables is None, context.max_seqlen_q, context.max_seqlen_k, context.tree_mask is not None
+    return context.is_prefill, context.has_previous_state, context.speculative_verify, context.block_tables is None, context.max_seqlen_q, context.max_seqlen_k, context.tree_mask is not None, context.real_rows is not None
 
 
 cuda_graphs.register_key(_graph_key)

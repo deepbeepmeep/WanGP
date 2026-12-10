@@ -32,13 +32,13 @@ def conv_supported(device):
 _CONV_MIN_PIXELS = 8192  # with fewer output pixels (small tiles at low resolution), cuDNN is as fast or faster (launch cost, occupancy)
 
 
-def conv_eligible(x, conv, upsample=False):
-    """Triton convolution for conv (stride 1, channels multiple of 32) on the 16-bit channels-last input x of a validated GPU."""
-    cout, cin = conv.weight.shape[:2]
+def conv_eligible(x, conv, upsample=False, weight=None):
+    """Triton convolution for conv (stride 1, channels multiple of 32) on the 16-bit channels-last input x of a validated GPU (weight: if not conv's)."""
+    cout, cin = (weight := conv.weight if weight is None else weight).shape[:2]
     if upsample:
         pixels = x.shape[0] * x.shape[2] * x.shape[3] * 4
     else:
-        pixels = x.shape[0] * (x.shape[2] - conv.kernel_size[0] + 1) * (x.shape[3] - conv.kernel_size[1] + 1) * (x.shape[4] - conv.kernel_size[2] + 1)
+        pixels = x.shape[0] * (x.shape[2] - weight.shape[2] + 1) * (x.shape[3] - weight.shape[3] + 1) * (x.shape[4] - weight.shape[4] + 1)
     return x.dtype != torch.float32 and cin % 32 == 0 and cout % 32 == 0 and all(s == 1 for s in conv.stride) and pixels >= _CONV_MIN_PIXELS and conv_supported(x.device)
 
 

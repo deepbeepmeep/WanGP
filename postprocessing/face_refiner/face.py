@@ -15,6 +15,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
+from tqdm import tqdm
 
 from shared.utils.utils import get_default_workers, process_images_multithread
 
@@ -865,7 +866,7 @@ def _crop_track(frames, selected, *, confidence=0.35, crop_factor=2.5, canvas_wi
                  "crop_factor": float(crop_factor), "largest_face_frame": largest_face_frame, "reduce_large": bool(canvas_tiers)}
     magnifications = [canvas_height / max(box[3], 1e-6) for box in boxes]
     padded = sum(x < 0.0 or y < 0.0 or x + width > source_w or y + height > source_h for x, y, width, height in boxes)
-    print(f"[FaceRefine] {track_label}: frames={frame_count} detected={int(valid.sum())} ({valid.mean() * 100:.0f}%) optical-flow={int(via_flow.sum())} body-fallback={int(via_body.sum())} short-gap={int(active.sum() - known.sum())} inactive={int((~active).sum())} discontinuities={discontinuities}")
+    tqdm.write(f"[FaceRefine] {track_label}: frames={frame_count} detected={int(valid.sum())} ({valid.mean() * 100:.0f}%) optical-flow={int(via_flow.sum())} body-fallback={int(via_body.sum())} short-gap={int((active & ~known).sum())} inactive={int((~active).sum())} discontinuities={discontinuities}")
     print(f"[FaceRefine] kept face centered with border padding in {padded}/{frame_count} edge frames")
     print(f"[FaceRefine] face height min={face_h.min():.0f}px mean={face_h.mean():.0f}px max={face_h.max():.0f}px; magnification into {canvas_width}x{canvas_height}: min={min(magnifications):.2f}x mean={np.mean(magnifications):.2f}x max={max(magnifications):.2f}x")
     print(f"[FaceRefine] per-frame denoise strength {strengths.max():.2f} (smallest) .. {strengths.min():.2f} (largest), mean={strengths.mean():.2f}")

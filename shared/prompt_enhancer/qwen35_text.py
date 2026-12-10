@@ -142,11 +142,11 @@ def _resolve_gguf_linear_attention_layout_from_filename(model_path: str) -> tupl
     return False, False, True
 
 
-def _qwen35_kv_bytes(config, kv_cache_layout: str, tokens: int) -> int:
-    # the KV cache of the full-attention layers for tokens: BF16, or the body and exact overlays of a Deepy layout
+def _qwen35_kv_bytes(config, kv_cache_layout: str, tokens: int, row_rings: bool = False) -> int:
+    # the KV cache of the full-attention layers for tokens: BF16, or the body and exact overlays of a Deepy layout (row_rings: a model with _lm_engine_ring_rows)
     layers = sum(layer_type == "full_attention" for layer_type in config.layer_types)
     from shared.llm_engines.lmgp.layers.kv_formats import paged_kv_bytes
-    return paged_kv_bytes(layers, int(config.num_key_value_heads), int(getattr(config, "head_dim", int(config.hidden_size) // int(config.num_attention_heads))), tokens, kv_cache_layout)
+    return paged_kv_bytes(layers, int(config.num_key_value_heads), int(getattr(config, "head_dim", int(config.hidden_size) // int(config.num_attention_heads))), tokens, kv_cache_layout, row_rings=row_rings)
 
 
 def _qwen35_checkpoint_quantization(spec, model_path):
@@ -1591,6 +1591,9 @@ class _FlashNextArchitecture(_Architecture):
 
     def load(self, model_path, config_path, assets_dir, spec, features, mtp_modules, **options):
         return _load_qwen4_exp_model(model_path, config_path, assets_dir, spec, features, mtp_modules, options.get("enable_mtp", False))
+
+    def kv_bytes(self, model, kv_cache_layout, tokens):
+        return _qwen35_kv_bytes(model.config, kv_cache_layout, tokens, row_rings=True)  # Qwen4ExpForCausalLM._lm_engine_ring_rows
 
 
 class _Inkling2Architecture(_Architecture):

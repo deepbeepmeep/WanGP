@@ -251,7 +251,7 @@ def prepare(model, native):
             break
         if all((device, qtype, rows, shape) in _choices for rows in ROWS):
             continue
-        default_mma = (props.major, props.minor) == (12, 0)
+        default_mma = (props.major, props.minor) in ((12, 0), (12, 1))
         device_key = _device_key(device, native)
         entries = _load_disk().setdefault(device_key, {})
         peers, total, dtype = [], 0, next(iter(weights.values()))[1]

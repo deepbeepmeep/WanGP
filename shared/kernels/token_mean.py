@@ -153,11 +153,71 @@ def token_mean(x, dim, fp32=False):
 
     config = _TUNER.config("partial_sums", f"{width}|{hb}|{'l2' if resident else 'dram'}", x.device, _CANDIDATES, scratch,
                            x.numel() * x.element_size() >= _TUNE_MIN_BYTES)
+    if _reuse(x, source, target, a0, heads, tokens, width, sa0, sa1, st, hb, bits, kind, tuple(config), sms):
+        return out
     _launch(source, target, a0, heads, tokens, width, sa0, sa1, st, hb, bits, kind, tuple(config), sms)
     return out
 
 
 if triton is not None:
+    from . import row_statistics
+
+    @triton.jit(do_not_specialize=["TOKENS", "SPAN", "SPANS", "HEADS"])
+    def _partial_sums_stale_kernel(X, PARTIAL, STALE, TOKENS, SPAN, SPANS, HEADS, SA0, SA1, ST, D: tl.constexpr, HB: tl.constexpr,
+                                   BLOCK_T: tl.constexpr, STAGES: tl.constexpr, BITS: tl.constexpr, NR: tl.constexpr):
+        """_partial_sums_kernel for the spans that one of the NR row ranges of STALE overlaps; the others keep their partial sums."""
+        span, group, a0 = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+        c = tl.arange(0, HB * D)
+        head = group * HB + c // D
+        column = group * SA1 + c if HB == 1 else group * (HB * D) + c
+        start = span.to(tl.int64) * SPAN
+        end = tl.minimum(start + SPAN, TOKENS)
+        r = tl.arange(0, NR)
+        stale = tl.max(((tl.load(STALE + 2 * r).to(tl.int64) < end) & (tl.load(STALE + 2 * r + 1).to(tl.int64) > start)).to(tl.int32), 0) > 0
+        base = X + a0 * SA0
+        hi = tl.zeros((BLOCK_T, HB * D), dtype=tl.float32)
+        lo = tl.zeros((BLOCK_T, HB * D), dtype=tl.float32)
+        for offset in tl.range(0, tl.where(stale, SPAN, 0), BLOCK_T, num_stages=STAGES):
+            rows = start + offset + tl.arange(0, BLOCK_T)
+            x = tl.load(base + rows[:, None] * ST + column[None, :], (rows < end)[:, None], 0)
+            x = bf16_bits_to_fp32(x) if BITS else x.to(tl.float32)
+            total = hi + x
+            back = total - hi
+            lo += (hi - (total - back)) + (x - back)
+            hi = total
+        tl.store(PARTIAL + ((a0 * HEADS + head) * SPANS + span) * D + c % D, tl.sum(hi.to(tl.float64) + lo.to(tl.float64), axis=0), stale)
+
+    def _spans(tokens, heads, a0, hb, config, sms):
+        block_t, _, _, per_sm = config
+        spans = max(1, min(triton.cdiv(tokens, block_t), per_sm * sms // (triton.cdiv(heads, hb) * a0)))
+        return spans, triton.cdiv(tokens, spans)
+
+    def _reuse(x, source, target, a0, heads, tokens, width, sa0, sa1, st, hb, bits, kind, config, sms):
+        """The mean from the partial sums kept for x (row_statistics), the spans of its changed rows summed again; False when x has none."""
+        entry = row_statistics.lookup(x)
+        if entry is None:
+            return False
+        spans, span = _spans(tokens, heads, a0, hb, config, sms)
+        if tuple(entry.partial.shape) != (a0, heads, spans, width):
+            return False
+        block_t, warps, stages, _ = config
+        _partial_sums_stale_kernel[(spans, triton.cdiv(heads, hb), a0)](source, entry.partial, entry.stale, tokens, span, spans, heads, sa0, sa1, st, width, hb,
+                                                                       block_t, stages, bits, row_statistics.RANGES, num_warps=warps)
+        _finish_kernel[(heads, a0)](entry.partial, target, tokens, spans, width, kind, num_warps=1)
+        return True
+
+    def partial_buffer(x, dim):
+        """The buffer of partial sums that token_mean(x, dim) keeps for a row_statistics scope (its launch configuration resolved, tuned on
+        x's memory if it is the first of its kind), None where token_mean does not run its Triton kernels for x."""
+        if not _eligible(x):
+            return None
+        token_mean(x, dim)  # resolves (and tunes once) the configuration, as the calls will
+        a0, heads, tokens, width, sa0, sa1, st, hb = _plan(x.shape, x.stride(), dim)
+        sms, l2 = _device(x.device.index)
+        resident = x.numel() * x.element_size() <= l2
+        config = _TUNER.config("partial_sums", f"{width}|{hb}|{'l2' if resident else 'dram'}", x.device, _CANDIDATES, None, False)
+        return torch.zeros((a0, heads, _spans(tokens, heads, a0, hb, tuple(config), sms)[0], width), dtype=torch.float64, device=x.device)
+
     from shared.kernels.triton_compilation_log import install_triton_compilation_logger  # noqa: E402
 
     install_triton_compilation_logger()

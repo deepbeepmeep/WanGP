@@ -9,6 +9,7 @@ Whole-head normalization and compact rotary layouts remain model supplied.
 """
 import collections
 import weakref
+from contextlib import nullcontext
 
 import torch
 import torch.nn.functional as F
@@ -52,15 +53,19 @@ except ValueError as exc:
 
 
 def can_linear(layer, x, *, dtypes=(torch.bfloat16,), act=None):
-    """Whether layer(x) can run through the INT8 backend's fused kernel, with the input operation act ('gelu' needs WGPKernels)."""
-    return int8_backend.can_fuse_linear(layer, x, dtypes=dtypes, act=act)
+    """Whether layer(x) can run through the INT8 backend's fused kernel, with the input operation act ('gelu' needs WGPKernels), or, with act, through
+    another weight format that declares it (mmgp quant_router.fused_input: the bits of act then the linear)."""
+    return int8_backend.can_fuse_linear(layer, x, dtypes=dtypes, act=act) or act is not None and x.dtype in dtypes and quant_router.fused_input(layer, x, act)
 
 
 def linear(layer, x_list, **fusion):
     """Use the shared qtype implementation and normal module hooks."""
     if not fusion:
         return layer(take(x_list))
-    return int8_backend.linear_with_fusion(layer, take(x_list), **fusion)
+    x, act = take(x_list), fusion.get("input_act")
+    if act is not None and not int8_backend.can_fuse_linear(layer, x, act=act) and quant_router.fused_input(layer, x, act):
+        return quant_router.fused_linear(layer, x, **fusion)
+    return int8_backend.linear_with_fusion(layer, x, **fusion)
 
 
 def _lora_output(out, y, factor, scale, rank_first):
@@ -222,13 +227,44 @@ def rms_norm_modulate_supported(rows, shift=None, scale=None):
             and bool(choose("RMSNorm + Modulation", owned_triton=True)))
 
 
-def rms_norm_modulate(rows, eps, count, first=0, shift=None, scale=None, span=0, counter=None, step=0):
+def rms_norm_modulate(rows, eps, count, first=0, shift=None, scale=None, span=0, counter=None, step=0, residual=None):
     """The weightless RMSNorm of `count` rows of rows (R, D) from first (+ counter * step, the counter on the device: a CUDA graph loop's),
     with shift / scale (segments, D) x * (1 + scale[s]) + shift[s] for the segment s = row // span: one Triton pass in FP32, rounded once
     (against FP64 at most the error of rms_norm then the modulation in 16 bits: tests/test_rms_norm_modulate_precision.py), a new tensor
-    (count, D). Check rms_norm_modulate_supported first."""
+    (count, D). residual (count, D, all rows from 0, modulated): added to it in place in the same pass instead (bit-identical to
+    residual.add_ of the new tensor), residual returned. Check rms_norm_modulate_supported first."""
     from . import row_loop_triton
+    if residual is not None:
+        return row_loop_triton.rms_norm_modulate_add_(rows, eps, shift, scale, span, residual)
     return row_loop_triton.rms_norm_modulate(rows, eps, count, first, shift, scale, span, counter, step)
+
+
+def rms_norm_modulate_source(rows, eps, shift, scale, span=0):
+    """rms_norm_modulate of all the rows of rows (R, D) as an mmgp offload.RowSource, for an input that only linears read (an attention's projections, an
+    FFN): fill makes a range's 16-bit rows (rms_norm_modulate's), and the weight formats that declare it (quant_router.rms_modulate_kinds: WGPKernels' INT8
+    and NVFP4) make their prepared inputs from rows in one pass, bit for bit their preparation of those 16-bit rows (fused forms, taken by
+    offload.prepare_linear_input / prepare_rows and mlp()). None where no format does or the Triton norm they match is not this GPU's (compute capability
+    12, whose packed FMA they follow): keep the modulated tensor."""
+    if not (rms_norm_modulate_supported(rows, shift, scale) and rows.dtype == torch.bfloat16 and rows.dim() == 2 and packed_fma(rows.device.index)
+            and shift.dtype == torch.float32 and scale.dtype == torch.float32 and shift.dim() == 2 and scale.dim() == 2):
+        return None
+    kinds = quant_router.rms_modulate_kinds(rows)
+    if not kinds:
+        return None
+    span = span or rows.shape[0]
+
+    def fill(start, stop):
+        return rms_norm_modulate(rows, eps, stop - start, start, shift, scale, span)
+
+    def fill_prepared(start, stop, form, want_rows):
+        y, prepared = quant_router.rms_modulate_prepare(form, rows[start:stop], eps, scale, shift, span, start, want_rows)
+        return y, prepared, None
+
+    def fill_prepared_many(start, stop, forms, want_rows):  # the forms of several linears (input scales) in one pass where their format can
+        return [(y, prepared, None) for y, prepared in quant_router.rms_modulate_prepare_many(forms, rows[start:stop], eps, scale, shift, span, start, want_rows)]
+    source = offload.RowSource(rows.shape, rows.dtype, rows.device, fill, fill_prepared=fill_prepared, fused_kinds=kinds)
+    source.fill_prepared_many = fill_prepared_many
+    return source
 
 
 def mean_square_scale_(rows, squares, eps, weight):
@@ -468,22 +504,53 @@ def linear_residual_(layer, x_list, residual, scale=None):
     return residual.add_(y, alpha=scale) if isinstance(scale, (int, float)) else residual.addcmul_(y, scale.to(y.dtype))
 
 
-def column_input(layer, rows, dtype, device, segments=None, residual=None):
+def column_input(layer, rows, dtype, device, segments=None, residual=None, lora_rows=None):
     """For a layer whose input (rows, in_features) in dtype is computed by ranges of columns (an attention output by groups of
     heads: attention_kit out_proj=) and then read by project(layer, [input], residual, gate, segments): an object that takes each
     range as it is ready (append(x_list)) and keeps it as the layer's weight format reads it, smaller than the 16-bit input (INT8
     layers: half), LoRAs included. The layer's weight format declares it (the column_input of its quantization handler, through
-    mmgp.quant_router.column_input); None when the layer cannot read its input that way."""
-    return quant_router.column_input(layer, rows, dtype, device, segments, residual)
+    mmgp.quant_router.column_input); None when the layer cannot read its input that way. lora_rows: see project."""
+    return quant_router.column_input(layer, rows, dtype, device, segments, residual, lora_rows)
 
 
-def project(layer, x_list, residual=None, gate=None, segments=None):
+def _lora_row_spans(total, lora_rows):
+    """(first, last, on) over the rows [0, total) of a layer's input: the rows one of the model's own LoRAs applies to (an mmgp
+    offload.InternalLoraRows) and the rows before and after them."""
+    start, stop = max(0, min(lora_rows.start, total)), max(0, min(lora_rows.stop, total))
+    return [(first, last, on) for first, last, on in ((0, start, False), (start, stop, True), (stop, total, False)) if last > first]
+
+
+def _span_segments(segments, first, last):
+    """segments [(start, stop, value)] over the rows, for the rows [first, last) alone."""
+    return None if segments is None else [(max(start, first) - first, min(stop, last) - first, value) for start, stop, value in segments if min(stop, last) > max(start, first)]
+
+
+def _own_lora(lora_rows, *layers):
+    """Whether one of the model's own LoRAs changes one of these layers on some rows (lora_rows: None or an mmgp offload.InternalLoraRows)."""
+    return lora_rows is not None and lora_rows.stop > lora_rows.start and any(layer is not None and lora_rows.data(layer) is not None for layer in layers)
+
+
+def _project_ranged(layer, x, residual, gate, segments, lora_rows):
+    """project() of a tensor with one of the model's own LoRAs on some of its rows: these rows projected apart with the LoRA on, the
+    rows before and after them without it."""
+    shape, x = x.shape, x.reshape(-1, x.shape[-1])
+    target, parts = None if residual is None else residual.view(-1, residual.shape[-1]), []
+    for first, last, on in _lora_row_spans(x.shape[0], lora_rows):
+        with lora_rows.on() if on else nullcontext():
+            parts.append(project(layer, [x[first:last]], None if target is None else target[first:last], gate, _span_segments(segments, first, last)))
+    return residual if residual is not None else torch.cat(parts).view(*shape[:-1], -1)
+
+
+def project(layer, x_list, residual=None, gate=None, segments=None, lora_rows=None):
     """layer(x), x (..., in_features) handed off in x_list or the layer's column_input(): returned, (..., out_features) ((rows,
     out_features) from a column input); or, with residual (..., out_features), added to it and residual returned: linear_residual_
-    with gate as its scale, or with segments [(start, stop, row)] over the rows gated_linear with the gate table."""
+    with gate as its scale, or with segments [(start, stop, row)] over the rows gated_linear with the gate table. lora_rows: the rows
+    of x (flattened) that one of the model's own LoRAs applies to (an mmgp offload.InternalLoraRows; a column_input() was given it)."""
     x = take(x_list)
     if not torch.is_tensor(x):  # a column_input(): its handler's own projection
         return x.linear() if residual is None else x.linear_residual(residual, gate) if segments is None else x.gated_linear(residual, gate, segments)
+    if _own_lora(lora_rows, layer):
+        return _project_ranged(layer, x, residual, gate, segments, lora_rows)
     if residual is None:
         return layer(x)
     x_list, x = [x.reshape(*residual.shape[:-1], x.shape[-1])], None
@@ -542,6 +609,7 @@ def mlp_chunk_rows(tokens, expanded_row_bytes, device, double=False):
 MLP_PROBE = True  # comparison switch: False keeps mlp_chunk_rows' size
 MLP_PROBED_CHUNKS = 64  # per call with a probed size: a size faster per row may take more chunks than MLP_MAX_CHUNKS
 _mlp_probing = False
+_probe_times = weakref.WeakKeyDictionary()  # fc2 -> {rows: milliseconds per row}: its FFN's probe curve, which sizes its graph loops' turns (_chunk_ms)
 
 
 def _probed_chunk_rows(x, out, fc1, fc2, act, up, residual, scale, rows):
@@ -572,7 +640,11 @@ def _probed_chunk_rows(x, out, fc1, fc2, act, up, residual, scale, rows):
 
     total = x.rows() if isinstance(x, offload.RowSource) else x.shape[0]
     times = chunk_rows.curve(identity, x.device, "FFN", prepare, min(rows, total))
-    return rows if times is None else chunk_rows.choose(times, total, rows, MLP_PROBED_CHUNKS) or rows
+    if times is None:
+        _probe_times.pop(fc2, None)
+        return rows
+    _probe_times[fc2] = times
+    return chunk_rows.choose(times, total, rows, MLP_PROBED_CHUNKS) or rows
 
 
 MLP_LOOP_COST = 0.001  # share of a turn's chunks' time its pause (as probed: a real body pays somewhat more) may cost: chunks per turn follow (cuda_graphs.loop_turn_size; LTX-2.5 720p FFN, ~1 ms chunks, ConvRot Triton: 1 per turn +0.9 %, 2-3 +0.5 %, 8 +0.3 %)
@@ -582,7 +654,12 @@ _LOOP_ACTIVATIONS = {"gelu": lambda h: torch.ops.aten.gelu_(h, approximate="tanh
 mlp_loop_refusals = collections.Counter()  # why mlp() calls recorded in graphs ran without a loop ("looped": those with one)
 cuda_graphs.register_key(lambda: (MLP_LOOP_COST, MLP_LOOP_CHUNKS_PER_TURN, SEGMENT_GATED_GEMM))  # (cuda_graphs.GRAPH_LOOPS is in the key: graphs with and without loops)
 def _chunk_ms(fc2, rows):
-    """The time of a chunk of `rows` rows of this FFN in its block's eager warmup (the call before its capture), None if not timed."""
+    """The time of a chunk of `rows` rows of this FFN: from its probe curve (the time per row of the probed size nearest `rows`), known
+    before the block runs, so that its capture waits for nothing; else as timed in its block's eager warmup (the call before its
+    capture); None if neither."""
+    times = _probe_times.get(fc2)
+    if times:
+        return times[min(times, key=lambda size: abs(size - rows))] * rows
     return cuda_graphs.loop_turn_ms(fc2, ("mlp chunk", rows))
 
 
@@ -709,7 +786,28 @@ def gate_segments(gate, batch, tokens):
     return [(b * tokens + g * span, b * tokens + (g + 1) * span, gate[b if gate.shape[0] > 1 else 0, g]) for b in range(batch) for g in range(groups)]
 
 
-def mlp(x_list, fc1, fc2, act, *, up=None, prefix=None, residual=None, gate=None, segments=None):
+def _mlp_ranged(x_list, fc1, fc2, act, up, prefix, residual, gate, segments, lora_rows):
+    """mlp() with one of the model's own LoRAs on some rows: these rows through the FFN apart with the LoRA on, the rows before and
+    after them without it, each range by its own chunks."""
+    x = take(x_list)
+    source = x if isinstance(x, offload.RowSource) else None
+    shape, dim = x.shape, x.shape[-1]
+    total = source.rows() if source is not None else x.numel() // dim
+    if source is None:
+        x = x.view(-1, dim)
+    target = None if residual is None else residual.view(-1, dim)
+    prefix = None if prefix is None else prefix.view(-1, prefix.shape[-1])
+    for first, last, on in _lora_row_spans(total, lora_rows):
+        # a range of an input given by ranges of rows: its rows, in a CUDA graph loop as well where the input can
+        rows = x[first:last] if source is None else offload.RowSource((last - first, dim), source.dtype, source.device, lambda start, stop, first=first: source.fill(first + start, first + stop),
+                                                                       None if source.fill_at is None else lambda start, step, count, first=first: source.fill_at(first + start, step, count))
+        with lora_rows.on() if on else nullcontext():
+            mlp([rows], fc1, fc2, act, up=up, prefix=None if prefix is None else prefix[first:last], residual=None if target is None else target[first:last],
+                gate=gate, segments=_span_segments(segments, first, last))
+    return (x if target is None else target).view(shape)
+
+
+def mlp(x_list, fc1, fc2, act, *, up=None, prefix=None, residual=None, gate=None, segments=None, lora_rows=None):
     """fc2(act(fc1(x))) by chunks of tokens (mlp_chunk_rows): each chunk's output replaces its input rows, or is added to residual
     scaled by gate and written into residual. x, handed off in x_list, and residual have shape (..., dim) and are contiguous.
     act: 'gelu' (tanh approximation), 'gelu_erf', 'silu', 'situ' (fc1 rows value | gate), 'swiglu' (fc1 rows gate | value), or
@@ -720,16 +818,22 @@ def mlp(x_list, fc1, fc2, act, *, up=None, prefix=None, residual=None, gate=None
     for all tokens, or segments [(start, stop, vector)] over the flattened tokens (frames, spans, batch rows: gate_segments). Where
     the INT8 backend supports it, the activation is fused into fc2's kernel (gelu, packed swiglu, without prefix) and the gated residual
     into its epilogue, rounded once; otherwise the activation runs in place and the residual update follows. Returns x, or residual.
-    x may be an mmgp offload.RowSource when residual is given: each chunk of rows is made (its fill) just before fc1 reads it, so that
-    the input is never whole (a normalized and modulated copy of the residual: a chunk reads its own rows before its output is added)."""
+    x may be an mmgp offload.RowSource: each chunk of rows is made (its fill) just before fc1 reads it, so that the input is never whole (a
+    normalized and modulated copy of the residual: a chunk reads its own rows before its output is added; without residual the output is a new
+    tensor), or prepared for fc1 in one pass where the source makes fc1's format's form (its fused kinds: rms_norm_modulate_source).
+    lora_rows: the rows (flattened tokens) that one of the model's own LoRAs applies to (an mmgp offload.InternalLoraRows)."""
+    if _own_lora(lora_rows, fc1, fc2, up):
+        return _mlp_ranged(x_list, fc1, fc2, act, up, prefix, residual, gate, segments, lora_rows)
     x = take(x_list)
     source = x if isinstance(x, offload.RowSource) else None
     shape, dim = x.shape, x.shape[-1]
     total = source.rows() if source is not None else x.numel() // dim
     if source is None:
         x = x.view(-1, dim)
-    out = x if residual is None else residual.view(-1, dim)
+    out = (x if source is None else torch.empty((total, dim), dtype=source.dtype, device=source.device)) if residual is None else residual.view(-1, dim)
     chunk_of = source.fill if source is not None else lambda first, last: x[first:last]
+    if source is not None and source.fused_kinds and up is None and prefix is None and not offload.lora_active(fc1):  # fc1's input prepared in one pass
+        chunk_of = lambda first, last: offload.fused_rows_input(source, (fc1,), first, last) or source.fill(first, last)
     prefix = None if prefix is None else prefix.view(-1, prefix.shape[-1])
     # working set per row: the fc1 (and up) output, plus the concatenated fc2 input that coexists with it for a prefix MLP
     width = fc1.out_features + (0 if up is None else up.out_features) + (0 if prefix is None else prefix.shape[-1] + fc1.out_features)
@@ -746,9 +850,10 @@ def mlp(x_list, fc1, fc2, act, *, up=None, prefix=None, residual=None, gate=None
         """One chunk: rows_in (the chunk's input rows) through the FFN into target (its output rows: residual rows updated, else written),
         gated by scale. CUDA graph loops run it on rows at fixed addresses (_mlp_graph_loop's generic route): the same calls."""
         # an activation that fc2's kernel cannot take (fc2 has a LoRA, whose product needs it) can still share fc1's pass over its rows
-        h = _swiglu_of_linear(fc1, rows_in) if fusable == "swiglu" and not can_linear(fc2, rows_in, act=fusable) else None
+        prepared = isinstance(rows_in, offload.LinearInput)  # fc1's input made in its prepared form (a fused row source)
+        h = _swiglu_of_linear(fc1, rows_in) if not prepared and fusable == "swiglu" and not can_linear(fc2, rows_in, act=fusable) else None
         activated = h is not None
-        h = h if activated else fc1(rows_in)
+        h = h if activated else offload.linear_rows(fc1, rows_in, 0, fc1.out_features) if prepared else fc1(rows_in)
         fused = fusable if not activated and fusable and can_linear(fc2, h, act=fusable) else None
         if fused is None and not activated:
             h = (situ([h, up(rows_in)], packed=False) if act == "situ" and up is not None else situ([h]) if act == "situ"
@@ -781,7 +886,8 @@ def mlp(x_list, fc1, fc2, act, *, up=None, prefix=None, residual=None, gate=None
                 mlp_loop_refusals[refusal] += 1
             else:
                 chunks = _mlp_graph_loop(source if source is not None else x, out, fc1, fc2, act, residual, chunks, segments, up, chunk)
-        timed = loops and not torch.cuda.is_current_stream_capturing()  # the eager warmup: every chunk timed (the shortest of a size is kept)
+        # the eager warmup: every chunk timed (the shortest of a size is kept), unless the FFN's probe gives its chunks' time (_chunk_ms)
+        timed = loops and not torch.cuda.is_current_stream_capturing() and not _probe_times.get(fc2)
         for first, last, scale in chunks:
             end = cuda_graphs.loop_turn_begin(fc2, ("mlp chunk", last - first)) if timed else None
             chunk(chunk_of(first, last), out[first:last], scale, None if prefix is None else prefix[first:last])
@@ -1069,22 +1175,24 @@ def matrix_rope(x_list, freqs):
     return output.add_(x).reshape(shape).to(dtype)
 
 
-def rounded_norm_rope_(x, rope, norm=None, *, interleaved=False):
-    """Native per-head norm, rounded to the projection dtype, then paired FP32 rotation into x."""
+def rounded_norm_rope_(x, rope, norm=None, *, interleaved=False, source=None):
+    """Native per-head norm, rounded to the projection dtype, then paired FP32 rotation into x; of source (same shape) instead of x when
+    given, x then only written."""
+    source = x if source is None else source
     if (x.ndim != 4 or rope.ndim != 5 or rope.device != x.device or rope.size(0) not in (1, x.size(0))
             or rope.size(1) != x.size(1) or rope.size(2) not in (1, x.size(2)) or rope.shape[-2:] != (x.size(3) // 2, 2)
             or x.size(3) % 2):
         raise ValueError("Expected a full rotary table for the projection's tokens, heads and channel pairs.")
     if (_triton is not None and cuda_inference(x, dtypes=(torch.bfloat16, torch.float16))
             and x.shape[-1] in (32, 64, 128, 256) and x.stride(-1) == 1):
-        normalized = x if norm is None else norm(x)
+        normalized = source if norm is None else norm(source)
         return _triton.rounded_rope_(x, normalized, rope, interleaved)
     rows = max(1, (64 << 20) // (x.shape[0] * x.shape[2] * x.shape[3] * 4))
     for first in range(0, x.size(1), rows):
-        part = x[:, first:first + rows]
+        part = source[:, first:first + rows]
         values = (part if norm is None else norm(part).to(x.dtype)).float()
         table = rope[:, first:first + rows]
-        part.copy_(paired_rope_(values, table[..., 0], table[..., 1], interleaved=interleaved))
+        x[:, first:first + rows].copy_(paired_rope_(values, table[..., 0], table[..., 1], interleaved=interleaved))
 
 
 def paired_rope_(x, cosine, sine, scratch=None, *, interleaved=False):

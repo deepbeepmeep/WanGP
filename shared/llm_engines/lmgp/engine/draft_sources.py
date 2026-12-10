@@ -25,6 +25,7 @@ class SuffixDrafter:
     def __init__(self, min_match=3, max_match=64):
         self.min_match, self.max_match = max(3, min_match), max_match
         self.history, self.index = [], {}
+        self.distance = 0  # of the last proposal: how many tokens back its match ends
 
     def reset(self):
         self.history, self.index = [], {}
@@ -56,6 +57,7 @@ class SuffixDrafter:
         """Up to count tokens and the length of their match, ([], 0) without a match of min_match tokens."""
         history = self.history
         current = len(history) - 1
+        self.distance = 0
         if current < 3 or count <= 0:
             return [], 0
         places = self.index.get((history[current - 2] << 40) | (history[current - 1] << 20) | history[current], ())
@@ -69,8 +71,28 @@ class SuffixDrafter:
                     best, best_place = length, place
         if best < self.min_match:
             return [], 0
+        self.distance = current - best_place
         tokens = history[best_place + 1:best_place + 1 + count]
         return (tokens * (count // len(tokens) + 1))[:count], best  # periodic text: the period goes on
+
+
+class PointDrafts:
+    """The distributions of drafts that are certain (copied from the text): each is its token with probability 1. A sampled verification accepts such a draft with the target's
+    probability of it and, refused, draws among the target's other tokens: the sequence's law stays the target's, as with any drafts."""
+    def __init__(self, tokens, vocab):
+        self.tokens, self.vocab = tokens, vocab  # int64 [drafts], on the verification's device
+
+    def __len__(self):
+        return self.tokens.numel()
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return PointDrafts(self.tokens[index], self.vocab)
+        return torch.zeros(self.vocab, dtype=torch.float32, device=self.tokens.device).scatter_(0, self.tokens[index].reshape(1), 1.0)
+
+    def fill(self, q):
+        """Their dense rows into q [drafts, vocabulary]."""
+        q.zero_().scatter_(1, self.tokens.reshape(-1, 1), 1.0)
 
 
 class WindowCosts:

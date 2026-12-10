@@ -77,10 +77,10 @@
                 }
             },
             "v220_cu13": {
-                "label": "SageGP 1.0.5: Sage Attention 2.2 + RTX 50XX Precise / Adaptive / Fast (Torch 2.10 / CUDA 13, RTX 30XX+ / Ampere+, Recommended)",
+                "label": "SageGP 1.0.6: Sage Attention 2.2 + RTX 50XX Precise / Adaptive / Fast (Torch 2.10 / CUDA 13, RTX 30XX+ / Ampere+, Recommended)",
                 "cmd": {
-                    "win": "https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.5/sagegp-1.0.5+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl",
-                    "linux": "https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.5/sagegp-1.0.5+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl"
+                    "win": "https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.6/sagegp-1.0.6+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl",
+                    "linux": "https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.6/sagegp-1.0.6+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl"
                 }
             }
         },
@@ -102,16 +102,16 @@
                 "label": "Flash Attention 2.8.4 (AMD ROCm / Triton)",
                 "cmd": {
                     "win": "https://github.com/0xDELUXA/flash-attention/releases/download/v2.8.4_win-rocm/flash_attn-2.8.4-py3-none-win_amd64.whl",
-                    "linux": "FLASH_ATTENTION_TRITON_AMD_ENABLE=\"TRUE\" pip install --no-build-isolation git+https://github.com/Dao-AILab/flash-attention.git"
+                    "linux": "AITER_USE_SYSTEM_TRITON=1 AITER_TRITON_ONLY=1 pip install --no-build-isolation git+https://github.com/ROCm/aiter.git@f0966b0aed0b38198e2e1ca1cff8cca343bbcb7e && FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE FLASH_ATTENTION_USE_SYSTEM_AITER=TRUE pip install --no-build-isolation --no-deps git+https://github.com/Dao-AILab/flash-attention.git@0fe4615ffa4f027f0682c6d7272aa660652ded73"
                 }
             }
         },
         "kernels": {
             "wgpkernels": {
-                "label": "WGPKernels 1.6.0 (CUDA 13, RTX 20XX+)",
+                "label": "WGPKernels 1.7.0 (CUDA 13, RTX 20XX+)",
                 "cmd": {
-                    "win": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Bcu130-py3-none-win_amd64.whl",
-                    "linux": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Bcu130-py3-none-linux_x86_64.whl"
+                    "win": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Bcu130-py3-none-win_amd64.whl",
+                    "linux": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Bcu130-py3-none-linux_x86_64.whl"
                 }
             },
             "wgpkernels_cu128": {
@@ -122,24 +122,24 @@
                 }
             },
             "wgpkernels_rocm10": {
-                "label": "WGPKernels 1.6.0 (ROCm 10, RDNA4, experimental)",
+                "label": "WGPKernels 1.7.0 (ROCm 10, RDNA4, experimental)",
                 "cmd": {
-                    "win": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Brocm100-py3-none-win_amd64.whl",
-                    "linux": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Brocm100-py3-none-linux_x86_64.whl"
+                    "win": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Brocm100-py3-none-win_amd64.whl",
+                    "linux": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Brocm100-py3-none-linux_x86_64.whl"
                 }
             },
             "nunchaku": { 
                 "label": "Nunchaku INT4/FP4", 
                 "cmd": {
-                    "win": "https://github.com/deepbeepmeep/kernels/releases/download/v1.2.0_Nunchaku/nunchaku-1.2.0+torch2.7-cp310-cp310-win_amd64.whl",
-                    "linux": "https://github.com/deepbeepmeep/kernels/releases/download/v1.2.0_Nunchaku/nunchaku-1.2.0+torch2.7-cp310-cp310-linux_x86_64.whl"
+                    "win": "--no-deps https://github.com/deepbeepmeep/kernels/releases/download/v1.2.0_Nunchaku/nunchaku-1.2.0+torch2.7-cp310-cp310-win_amd64.whl",
+                    "linux": "--no-deps https://github.com/deepbeepmeep/kernels/releases/download/v1.2.0_Nunchaku/nunchaku-1.2.0+torch2.7-cp310-cp310-linux_x86_64.whl"
                 }
             },
             "nunchaku_cu13": { 
                 "label": "Nunchaku INT4/FP4 (CUDA 13)", 
                 "cmd": {
-                    "win": "https://github.com/nunchaku-ai/nunchaku/releases/download/v1.2.1/nunchaku-1.2.1+cu13.0torch2.10-cp311-cp311-win_amd64.whl",
-                    "linux": "https://github.com/nunchaku-ai/nunchaku/releases/download/v1.2.1/nunchaku-1.2.1+cu13.0torch2.10-cp311-cp311-linux_x86_64.whl"
+                    "win": "--no-deps https://github.com/nunchaku-ai/nunchaku/releases/download/v1.2.1/nunchaku-1.2.1+cu13.0torch2.10-cp311-cp311-win_amd64.whl",
+                    "linux": "--no-deps https://github.com/nunchaku-ai/nunchaku/releases/download/v1.2.1/nunchaku-1.2.1+cu13.0torch2.10-cp311-cp311-linux_x86_64.whl"
                 }
             },
             "light2xv": { 

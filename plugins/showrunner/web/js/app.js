@@ -281,7 +281,7 @@ function eventsFor(pid) {
       mounted?.songVoice?.();
     },
     upscale: event => {  // a version made larger, from Deliver
-      state.upscaling = event.done ? null : { version: event.version, progress: event.progress, status: event.status };
+      state.upscaling = event.done ? null : event;
       if (event.error) toast(`The version could not be upscaled: ${event.error}`, 'error', 8000);
       else if (event.done) toast('The upscaled version is ready: it is the newest in Versions.', 'ok');
       mounted?.upscaling?.();

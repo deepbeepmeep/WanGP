@@ -888,6 +888,7 @@ class Qwen35AssistantRuntime:
             f"tokens_per_pass={tokens_per_pass:.3f} sequence={current['sequence_tokens']} "
             f"mtp_cache={current['mtp_cache_tokens']} sync_delta={current['sync_delta']:+d} "
             f"pending={current['pending']} draft={current['draft']} pass_ms={current['pass_ms']} long_chain_rate={current['long_chain_rate']}"
+            + (f" copied={current['lookup_accepted'] - baseline.get('lookup_accepted', 0)}/{current['lookup_drafted'] - baseline.get('lookup_drafted', 0)} in {current['lookup_windows'] - baseline.get('lookup_windows', 0)} windows" if "lookup_windows" in current else "")
         )
         return current
 

@@ -14,6 +14,8 @@ Attributes (class or instance):
 - _lm_engine_ids_with_embeds: the model also reads the token ids of embedded prompts.
 - _lm_engine_adaptive_experts: its GPU experts follow the routing (mmgp elastic residency: the engine folds the routing counts).
 - _lm_engine_measured_drafts: block drafters choose their draft count per window (MeasuredDrafts / ConfidentDrafts) in Auto.
+- _lm_engine_ring_rows: its attention computes each query row's exact range (the ring of a mixed KV layout) from the row's own position: the runner keeps twice
+  the ring's positions (kv_formats.KVCacheLayout.with_row_rings), so that the rows of a verification window read what plain decoding reads.
 - _lm_engine_output_size: what forward returns per token, when it is not hidden_size (Flash-Next: its residual streams).
 - _lm_engine_output_dtype: the dtype of what forward returns, when it is not the model's (Flash-Next: float32 streams): the engine's output buffers keep it.
 - lm_engine_prompt_graph_rows: padded sizes of short prompt passes replayed as MMGP graphs (with lm_engine_prompt_graph_ready() and
@@ -55,6 +57,7 @@ class LMEngineModel(nn.Module):
     _lm_engine_ids_with_embeds = False
     _lm_engine_adaptive_experts = False
     _lm_engine_measured_drafts = False
+    _lm_engine_ring_rows = False
     _lm_engine_output_size = None
     _lm_engine_output_dtype = None
     lm_engine_prompt_graph_rows = ()

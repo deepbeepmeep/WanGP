@@ -34,17 +34,39 @@ if hasattr(_ck_cuda, "_cublas_workspaces"):  # its cuBLAS workspace (32 MiB), ke
     from mmgp import cuda_graphs as _cuda_graphs
     _cuda_graphs.on_blas_release(_ck_cuda._cublas_workspaces.clear)
 
+try:  # WGPKernels 1.7+: lightx2v_kernel's NVFP4 operators (the same kernels and bits) behind a C interface, with fused producers of activations
+    from wgpkernels import nvfp4 as _wgn
+    if not _wgn.available() or torch.version.hip is not None:
+        _wgn = None
+except ImportError:
+    _wgn = None
+
 try:
-    _maybe_add_nvfp4_cu13_dll_dir()
-    from lightx2v_kernel import gemm as _lx_gemm
+    if _wgn is not None:
+        _lx_gemm = _wgn  # scaled_nvfp4_quant and cutlass_scaled_nvfp4_mm, the same signatures
+    else:
+        _maybe_add_nvfp4_cu13_dll_dir()
+        from lightx2v_kernel import gemm as _lx_gemm
     _lx_gemm_available = True
 except Exception:
     _lx_gemm = None
     _lx_gemm_available = False
 
-# lightx2v_kernel 0.0.3+: a quantizer writing either nibble order (both checkpoint layouts without a swap) and a cuBLASLt GEMM prepared once per
-# problem, with FP16 / BF16 output; 0.0.2 installs keep the original operators and paths
-_lx_v2 = _lx_gemm_available and all(hasattr(torch.ops.lightx2v_kernel, op) for op in ("scaled_nvfp4_quant_v2_sm120", "nvfp4_mm_v2_sm120"))
+# lightx2v_kernel 0.0.3+ (or WGPKernels): a quantizer writing either nibble order (both checkpoint layouts without a swap) and a cuBLASLt GEMM prepared
+# once per problem, with FP16 / BF16 output; 0.0.2 installs keep the original operators and paths
+_lx_v2 = _wgn is not None or _lx_gemm_available and all(hasattr(torch.ops.lightx2v_kernel, op) for op in ("scaled_nvfp4_quant_v2_sm120", "nvfp4_mm_v2_sm120"))
+
+
+def _lx_quantize_v2_into(q, x, scales, input_scale, hi_first, inverse_scale, alpha=None, alpha_out=None):
+    if _wgn is not None:
+        return _wgn.quantize_v2_into(q, x, scales, input_scale, hi_first, inverse_scale, alpha, alpha_out)
+    torch.ops.lightx2v_kernel.scaled_nvfp4_quant_v2_sm120(q, x, scales, input_scale, hi_first, inverse_scale)
+
+
+def _lx_mm_v2(out, q, weight_fp4, q_scale, weight_scale, alpha, bias):
+    if _wgn is not None:
+        return _wgn.nvfp4_mm(out, q, weight_fp4, q_scale, weight_scale, alpha, bias)
+    torch.ops.lightx2v_kernel.nvfp4_mm_v2_sm120(out, q, weight_fp4, q_scale, weight_scale, alpha, bias)
 try:  # comfy-kitchen quantizes in either nibble order since 0.2.x: legacy weights then need no swapped copy per call
     import inspect
     _ck_hi_first = _ck_cuda_available and "hi_first" in inspect.signature(_ck_cuda.quantize_nvfp4).parameters
@@ -166,7 +188,7 @@ def _nvfp4_backend_candidates():
 
 def _nvfp4_backend_label(backend):
     if backend == _NVFP4_BACKEND_LIGHTX2V:
-        return "lightx2v v2" if _lx_v2 else "lightx2v"
+        return "WGPKernels nvfp4" if _wgn is not None else "lightx2v v2" if _lx_v2 else "lightx2v"
     if backend == _NVFP4_BACKEND_COMFY:
         return "comfy-kitchen"
     return backend
@@ -267,6 +289,8 @@ def _check_nvfp4_kernel_support(device, backend):
             return False
         if not _nvfp4_lightx2v_device_ok(device):
             return False
+        if _wgn is not None:
+            return _wgn.supported(device)
         if not (hasattr(torch.ops, "lightx2v_kernel") and hasattr(torch.ops.lightx2v_kernel, "cutlass_scaled_nvfp4_mm_sm120")):
             return False
         if not hasattr(torch.ops.lightx2v_kernel, "scaled_nvfp4_quant_sm120"):
@@ -373,16 +397,16 @@ _ROW_SLICE_BYTES = 64 << 20  # scratch of the activation rows quantized and mult
 _ROW_SLICE_MIN = 16384  # rows per FP4 GEMM, which lose tensor core throughput on fewer rows
 
 
-def _nvfp4_rows(x2d, out_shape, out_dtype, quantize, gemm):
+def _nvfp4_rows(x2d, out_shape, out_dtype, quantize, gemm, source=None, out=None):
     """gemm(quantize(x), out rows) (FP4 activations multiplied into their rows of the output) by slices of 128-row tiles when x2d
     spans two or more: the FP4 copy of x2d never exceeds one slice. Its scales are per block of 16 values of a row with a fixed
-    tensor scale, so the slices quantize as the whole tensor does."""
+    tensor scale, so the slices quantize as the whole tensor does. source: the rows quantize reads instead of x2d's (the packed rows
+    of a fused SwiGLU, x2d their gate half); out: the output when given."""
     rows, k = x2d.shape
     step = max(_ROW_SLICE_MIN, _ROW_SLICE_BYTES // (k // 2 + k // 16) // 128 * 128)
     step = -(-rows // (max(1, rows // step) * 128)) * 128  # slices of even size, none below the minimum
-    out = None
     for start in range(0, rows, step):
-        prepared = quantize(x2d[start:start + step])
+        prepared = quantize((x2d if source is None else source)[start:start + step])
         if out is None:  # allocated once the temporaries of the first quantization are released
             out = torch.empty(out_shape, dtype=out_dtype, device=x2d.device)
         gemm(prepared, out[start:start + step])
@@ -513,25 +537,27 @@ def _nvfp4_linear_cuda_lightx2v(input, weight, bias=None):
     return out.reshape(*input.shape[:-1], weight.size(0))
 
 
-def _nvfp4_lx_quantize_v2(x, input_scale, layout):
+def _nvfp4_lx_quantize_v2(x, input_scale, layout, alpha=None):
     """FP4 activations and their tiled block scales in the weights' nibble order (0.0.3 quantizer: it writes the scale padding itself).
-    Tensorcore weights store the per-tensor decode scale, inverted in the kernel as torch.reciprocal(torch.clamp(s, min=1e-8)) is."""
+    Tensorcore weights store the per-tensor decode scale, inverted in the kernel as torch.reciprocal(torch.clamp(s, min=1e-8)) is.
+    alpha (tensorcore, WGPKernels): the GEMM's alpha * input_scale made by the same launch, returned third (None otherwise)."""
     rows, k = x.shape
     q = torch.empty((rows, k // 2), dtype=torch.uint8, device=x.device)
     scales = torch.empty((-(-rows // 128) * 128, -(-(k // 16) // 4) * 4), dtype=torch.float8_e4m3fn, device=x.device)
     tensorcore = layout == _NVFP4_LAYOUT_TENSORCORE
-    torch.ops.lightx2v_kernel.scaled_nvfp4_quant_v2_sm120(q, x, scales, input_scale, tensorcore, tensorcore)
-    return q, scales
+    folded = torch.empty(1, dtype=torch.float32, device=x.device) if alpha is not None and tensorcore and _wgn is not None else None
+    _lx_quantize_v2_into(q, x, scales, input_scale, tensorcore, tensorcore, alpha, folded)
+    return q, scales, folded
 
 
 def _nvfp4_linear_cuda_lightx2v_v2(input, x2d, out_dtype, orig_dtype, weight_fp4, weight_scale, input_scale, alpha, layout, n, bias):
-    if layout == _NVFP4_LAYOUT_TENSORCORE:
+    fold = layout == _NVFP4_LAYOUT_TENSORCORE and _wgn is not None  # alpha * input_scale formed by the quantizer: no launch of its own
+    if layout == _NVFP4_LAYOUT_TENSORCORE and not fold:
         alpha = alpha * input_scale
     if bias is not None and bias.dtype != out_dtype:
         bias = bias.to(out_dtype)
-    mm = torch.ops.lightx2v_kernel.nvfp4_mm_v2_sm120
-    out = _nvfp4_rows(x2d, (x2d.shape[0], n), out_dtype, lambda x: _nvfp4_lx_quantize_v2(x, input_scale, layout),
-                      lambda q, out: mm(out, q[0], weight_fp4, q[1], weight_scale, alpha, bias))
+    out = _nvfp4_rows(x2d, (x2d.shape[0], n), out_dtype, lambda x: _nvfp4_lx_quantize_v2(x, input_scale, layout, alpha if fold else None),
+                      lambda q, out: _lx_mm_v2(out, q[0], weight_fp4, q[1], weight_scale, alpha if q[2] is None else q[2], bias))
     if out.dtype != orig_dtype:
         out = out.to(orig_dtype)
     return out.reshape(*input.shape[:-1], n)
@@ -576,8 +602,54 @@ def _prefer_triton_w4a16(input, weight):
     return rows <= _TRITON_W4A16_MAX_ROWS or not _ck_cuda_available or weight._layout != _NVFP4_LAYOUT_TENSORCORE
 
 
+def _nvfp4_swiglu_linear(h, weight, bias, out):
+    """The linear of silu(gate) * value for rows [gate | value] of h (BF16, contiguous), as the separate passes give it (WanGP's Triton SwiGLU, then the
+    lightx2v v2 path of this linear: its row slices, quantizer and GEMM), the activation made and quantized in one pass (WGPKernels). out: the output
+    rows when given (the GEMM writes them)."""
+    h2, k, n = h.reshape(-1, h.shape[-1]), weight.shape[1], weight.size(0)
+    device, tensorcore = h.device, weight._layout == _NVFP4_LAYOUT_TENSORCORE
+    weight_fp4, weight_scale = weight._data.to(device).contiguous(), weight._scale.to(device).contiguous()
+    input_scale, alpha = weight._input_global_scale.to(device, torch.float32), weight._alpha.to(device, torch.float32)
+    bias = None if bias is None else bias.to(torch.bfloat16)
+    y = _nvfp4_rows(h2[:, :k], (h2.shape[0], n), torch.bfloat16, lambda rows: _wgn.swiglu_quantize(rows, input_scale, tensorcore, tensorcore, alpha if tensorcore else None),
+                    lambda q, rows: _lx_mm_v2(rows, q[0], weight_fp4, q[1], weight_scale, alpha if q[2] is None else q[2], bias), source=h2,
+                    out=None if out is None else out.view(-1, n))
+    return y.view(*h.shape[:-1], n)
+
+
+def fused_input(module, x, act):
+    """quant_router.fused_input: an NVFP4 linear takes act 'swiglu' (x holding rows [gate | value], BF16) where its WGPKernels path runs, the activation made
+    and quantized in one pass with the bits of the separate passes (no LoRA on the module, no pre-quantization scale)."""
+    weight = getattr(module, "weight", None)
+    if act != "swiglu" or _wgn is None or not isinstance(weight, NVFP4WeightTensor) or weight._pre_quant_scale is not None:
+        return False
+    from mmgp.offload import lora_active
+    from shared.kernels.dispatch import cuda_inference
+    if (not cuda_inference(x) or x.dim() < 2 or not x.is_contiguous() or x.shape[-1] != 2 * weight.shape[1] or lora_active(module)):  # autograd off: no_grad or inference mode
+        return False
+    gate = x[..., :weight.shape[1]]
+    return _nvfp4_can_use_kernel(gate, weight) and _nvfp4_select_backend(gate, weight) == _NVFP4_BACKEND_LIGHTX2V
+
+
+def fused_linear(module, x, input_act=None, act_weight=None, act_eps=0.0, residual=None, residual_scale=None, out=None):
+    """quant_router.fused_linear for an input fused_input accepted: module(act(x)) through the module's call (its hooks run), into out without residual,
+    else added to residual (times residual_scale) as residual.add_ / addcmul_ of the output, returned."""
+    weight = module.weight
+    weight._wangp_nvfp4_swiglu = (out if residual is None else None,)
+    try:
+        y = module(x)
+    finally:
+        del weight._wangp_nvfp4_swiglu
+    if residual is None:
+        return y
+    return residual.add_(y) if residual_scale is None else residual.addcmul_(y, residual_scale)
+
+
 @torch.compiler.disable()
 def _nvfp4_linear(input, weight, bias=None, op=None):
+    fusion = weight.__dict__.get("_wangp_nvfp4_swiglu")  # fused_linear's call: input holds the SwiGLU's rows [gate | value]
+    if fusion is not None:
+        return _nvfp4_swiglu_linear(input, weight, bias, fusion[0])
     if _nvfp4_can_use_kernel(input, weight):
         if _is_fake_tensor(input):
             return input.new_empty((*input.shape[:-1], weight.size(0)))
@@ -805,6 +877,32 @@ def convert_to_quanto(state_dict, default_dtype, verboseLevel=1, detection=None)
     return convert_nvfp4_to_quanto(state_dict, default_dtype=default_dtype, verboseLevel=verboseLevel)
 
 
+def rms_modulate_kinds(rows):
+    """quant_router.rms_modulate_kinds: {'nvfp4'} where WGPKernels make NVFP4 inputs from these rows' norm and modulation in one pass."""
+    return {"nvfp4"} if _wgn is not None and _wgn.rms_modulate_supported(rows) else set()
+
+
+def rms_modulate_prepare(form, rows, eps, scale, shift, span, first, want_rows):
+    """quant_router.rms_modulate_prepare of an 'nvfp4' form (the row projection's fused_form): (the 16-bit rows or None, prepare()'s tuple), else None."""
+    if form[0] != "nvfp4":
+        return None
+    q, scales, y = _wgn.rms_modulate_quantize(rows, eps, scale, shift, span, form[1].float(), form[2], form[2], first, want_rows)
+    return y, (q, scales, rows.shape[0], rows.dtype, 0)
+
+
+def rms_modulate_prepare_many(forms, rows, eps, scale, shift, span, first, want_rows):
+    """quant_router.rms_modulate_prepare_many: the 'nvfp4' forms of one layout (input scales of linears reading the same rows) by groups of up to 4 per pass over
+    the rows, bit for bit rms_modulate_prepare's: {form: (the 16-bit rows or None, prepare()'s tuple)}."""
+    made = {}
+    for tensorcore in (False, True):
+        group = [form for form in forms if form[0] == "nvfp4" and form[2] == tensorcore]
+        for start in range(0, len(group) if len(group) > 1 else 0, 4):
+            part = group[start:start + 4]
+            pairs, y = _wgn.rms_modulate_quantize_many(rows, eps, scale, shift, span, [form[1].float() for form in part], tensorcore, tensorcore, first, want_rows)
+            made.update({form: (y, (q, scales, rows.shape[0], rows.dtype, 0)) for form, (q, scales) in zip(part, pairs)})
+    return made
+
+
 class _NVFP4RowProjection:
     @staticmethod
     def supports(module, x):
@@ -832,7 +930,7 @@ class _NVFP4RowProjection:
             scale = weight._input_global_scale.float() if tensorcore else _nvfp4_get_act_scale(x.device)
             q, scales = _ck_cuda.quantize_nvfp4(x, scale, 0.0, x.shape[0] % 16 != 0, *(() if tensorcore or not _ck_hi_first else (False,)))
         elif _lx_v2:
-            q, scales = _nvfp4_lx_quantize_v2(x, weight._input_global_scale.float(), weight._layout)
+            q, scales, _ = _nvfp4_lx_quantize_v2(x, weight._input_global_scale.float(), weight._layout)
         else:
             scale = weight._input_global_scale.float()
             if weight._layout == _NVFP4_LAYOUT_TENSORCORE:
@@ -841,6 +939,22 @@ class _NVFP4RowProjection:
             if weight._layout == _NVFP4_LAYOUT_TENSORCORE:
                 q = _nvfp4_swap_nibbles(q)
         return q, scales, x.shape[0], x.dtype, 0
+
+    @staticmethod
+    def fused_form(module, rows):
+        """('nvfp4', input scale, tensorcore): the form in which an mmgp RowSource that makes this module's prepared input itself (fused_kinds, e.g.
+        shared.kernels.ops.rms_norm_modulate_source: WGPKernels' fused producers) gives its rows, prepare()'s codes and scales; None off that path."""
+        weight = module.weight
+        k = weight.shape[1]
+        if (_wgn is None or weight._pre_quant_scale is not None or _NVFP4RowProjection.key(module)[1] != _NVFP4_BACKEND_LIGHTX2V
+                or rows > max(_ROW_SLICE_MIN, _ROW_SLICE_BYTES // (k // 2 + k // 16) // 128 * 128)):  # one GEMM, as the module's call (_nvfp4_rows)
+            return None
+        return "nvfp4", weight._input_global_scale, weight._layout == _NVFP4_LAYOUT_TENSORCORE
+
+    @staticmethod
+    def block_prepared(module, q, scales, dtype):
+        """The prepared input a fused form's source made (its fill_prepared gives prepare()'s tuple)."""
+        return q
 
     @staticmethod
     def slice_input(prepared, start, stop):
@@ -853,8 +967,10 @@ class _NVFP4RowProjection:
         first = start // 128 * 128
         return q[first:min(q.shape[0], -(-stop // 16) * 16)], scales[first:-(-stop // 128) * 128], stop - start, dtype, start - first
 
+    rows_into = True  # rows() writes into a given output (offload.linear_rows(..., out=)) where it computes the module's whole output
+
     @staticmethod
-    def rows(module, prepared, start, stop):
+    def rows(module, prepared, start, stop, out=None):
         weight = module.weight
         # Swizzled block scales store contiguous groups of 128 output rows.
         first, last = start // 128 * 128, min((stop + 127) // 128 * 128, weight.shape[0])
@@ -884,9 +1000,9 @@ class _NVFP4RowProjection:
                                                   alpha=(alpha * input_scale).float())
             elif _lx_v2:
                 alpha = alpha.float() * input_scale.float() if weight._layout == _NVFP4_LAYOUT_TENSORCORE else alpha.float()
-                out = torch.empty((q.shape[0], data.shape[0]), dtype=dtype, device=q.device)
-                torch.ops.lightx2v_kernel.nvfp4_mm_v2_sm120(out, q.contiguous(), data.contiguous(), qs.contiguous(), scales.contiguous(), alpha,
-                                                            None if bias is None else bias.to(dtype).contiguous())
+                into = out is not None and offset == 0 and rows == q.shape[0] and first == start and last == stop and out.dtype == dtype
+                out = out if into else torch.empty((q.shape[0], data.shape[0]), dtype=dtype, device=q.device)
+                _lx_mm_v2(out, q.contiguous(), data.contiguous(), qs.contiguous(), scales.contiguous(), alpha, None if bias is None else bias.to(dtype).contiguous())
             else:
                 alpha = alpha.float()
                 if weight._layout == _NVFP4_LAYOUT_TENSORCORE:

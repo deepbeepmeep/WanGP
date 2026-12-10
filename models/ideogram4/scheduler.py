@@ -31,11 +31,13 @@ def get_schedule_for_resolution(
   known_resolution: tuple[int, int] = (512, 512),
   known_mean: float = 1.0,
   std: float = 1.0,
+  alpha: float = 0.5,
 ) -> LogitNormalSchedule:
-  """Resolution-aware schedule used at eval time."""
+  """Resolution-aware schedule used at eval time: the mean is shifted by ``alpha * log(num_pixels / known_pixels)``
+  (0.5 for Ideogram 4, 0.25 for Ideogram 4.6)."""
   num_pixels = image_resolution[0] * image_resolution[1]
   known_pixels = known_resolution[0] * known_resolution[1]
-  mean = known_mean + 0.5 * math.log(num_pixels / known_pixels)
+  mean = known_mean + alpha * math.log(num_pixels / known_pixels)
   return LogitNormalSchedule(mean=mean, std=std)
 
 

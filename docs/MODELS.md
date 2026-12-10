@@ -29,7 +29,7 @@ Model links below select a model when this guide is opened inside WanGP. When re
 | Talking characters and longer dialogue | [LongCat Avatar 1.5](modeltype:longcat_avatar_v1_5), [InfiniteTalk](modeltype:infinitetalk), [Magi Human Distill](modeltype:magi_human_distill) | LongCat Avatar and InfiniteTalk follow speech audio. Magi Human can generate speech with motion or follow supplied audio. |
 | General image generation | [Krea 2 Turbo](modeltype:krea2_turbo), [Z-Image Turbo](modeltype:z_image), [Flux 2 Klein 4B](modeltype:flux2_klein_4b) | Distilled choices for iteration. Compare their appearance, reference support and memory use on your own prompts. |
 | Image editing and references | [Qwen Image 2.1](modeltype:qwen_image_21_7B), [Qwen Image Edit Plus 2511](modeltype:qwen_image_edit_plus2_20B), [Krea 2 Identity Edit](modeltype:krea2_raw_edit) | Qwen 2.1 combines generation and editing with up to ten references. Edit Plus emphasizes image edits and identity. Krea Identity Edit accepts up to two references. |
-| Posters, typography and infographics | [Ming Image Design](modeltype:ming_image_0_1_design), [Ideogram 4](modeltype:ideogram4), [SenseNova U1.5](modeltype:sensenova_u1_5_8b_mot) | Ming and Ideogram offer structured layout helpers; SenseNova supports detailed native-4K layouts. Proofread generated text. |
+| Posters, typography and infographics | [Ming Image Design](modeltype:ming_image_0_1_design), [Ideogram 4.6](modeltype:ideogram4_6), [SenseNova U1.5](modeltype:sensenova_u1_5_8b_mot) | Ming and Ideogram offer structured layout helpers, and Ideogram 4.6 also edits from reference images; SenseNova supports detailed native-4K layouts. Proofread generated text. |
 | Editable transparent layers | [Ming Image Design-Layer](modeltype:ming_image_0_1_design_layer), [Qwen Image Layered](modeltype:qwen_image_layered_20B) | Decompose a flattened image into separate RGBA layers for further editing. |
 | Speech generation, editing and cleanup | [AuK Flash](modeltype:auk_flash), [AuK Base](modeltype:auk) | Describe the speech or the change to a source recording. Flash uses four steps; Base offers more sampling control. |
 | Cloned voices and dialogue | [Qwen3 TTS Base](modeltype:qwen3_tts_base), [IndexTTS 2.5](modeltype:index_tts25), [OmniVoice](modeltype:omnivoice) | Use short, clean voice references. Compatible dialogue modes accept up to three speakers; IndexTTS adds emotion controls. |
@@ -193,6 +193,8 @@ Choose LoRAs and reference workflows for the exact Flux architecture and variant
 ### Ideogram 4
 
 **[Ideogram 4](modeltype:ideogram4)** focuses on typography, layout and structured graphic design. Plain prompts work; its Magic Prompt and visual helper assist with the model's JSON layout format. **TurboTime** and **NF4** variants offer different speed or memory trade-offs.
+
+**[Ideogram 4.6](modeltype:ideogram4_6)** adds editing from one or more reference images to Ideogram's typography and layout strengths, in 12 steps without guidance and with a single transformer: about three times faster than Ideogram 4. Choose **Main Ref. Image** to edit a picture: the result takes its shape and, with Snapback on, keeps its untouched pixels exactly. Write edits as plain requests or as *instruction captions*: the Magic Prompt edit mode and the Prompt Helper's Edit Instruction mode write them for you. Its weights are under a non-commercial license.
 
 ### HiDream
 

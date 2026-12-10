@@ -18,6 +18,8 @@ from shared.utils.frame_scheduler import normalize_overlap
 from shared.utils.generation_overrides import get_override, set_override
 
 from .excerpts import H3_AUDIO_EXCERPTS_SETTING, H3_EXCERPT_SETTINGS, H3_VIDEO_EXCERPTS_SETTING, parse_excerpts, reference_video_frame_limit
+from .reference_compression import (H3_REFERENCE_COMPRESSION, H3_REFERENCE_COMPRESSION_SETTING, H3_REFERENCE_LORA_FILE, H3_REFERENCE_LORA_KEY,
+                                    reference_compression_drop)
 from .constants import (H3_AUDIO_REFINEMENT_SETTING, H3_CONTROL_LATENT_CONTINUATION, H3_MASK_MODE_DEFAULT, H3_MASK_MODE_GROUPED_ROWS,
                         H3_MASK_MODE_SHARED_TIMESTEP, H3_MASK_MODE_SETTING, H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, H3_REGENERATE_LORA,
                         H3_VEDA_FULL_LAYERS_CHOICES, H3_VEDA_FULL_LAYERS_SETTING, h3_grouped_masking_enabled, h3_veda_full_layers)
@@ -34,6 +36,7 @@ from .hyperflow import HYPERFLOW_DEFAULT_STEPS, HYPERFLOW_STEPS, HYPERFLOW_VIDEO
 from .pdd import PDD_BLOCK_SIZE, PDD_NUM_STEPS
 from .pika import PIKA_SOLVER, PIKA_STEPS, PIKA_VIDEO_SHIFT
 from .dmad import DMAD_SOLVER, LCM_SOLVER
+from .mockup import MOCKUP_GUIDE, mockup_task
 from .ptd import PTD_FOLDER, PTD_HEAD_FILE, PTD_INFOS, PTD_DEEPY_INFOS
 from .vae_upsampler import X2_VAE_DESCRIPTION, X2_VAE_FILE, X2_VAE_INT8_FILE, X2_VAE_METHOD, X2_VAE_VALUE, query_x2_vae_files
 from .viggle import (VIGGLE_ARCHITECTURE, VIGGLE_ASSET_FOLDER, VIGGLE_INFOS, VIGGLE_PROMPT_FILE, VIGGLE_REMAKE_ARCHITECTURE, VIGGLE_REMAKE_DEEPY_INFOS, VIGGLE_REMAKE_DEEPY_PROMPT_INFOS,
@@ -430,6 +433,22 @@ When enabled, the refinement uses 6 extra steps at 0.5 denoising strength.
 
 The extra phase uses the text prompt and the locked final video only. Reference images, reference video or audio, Control Video, and selected LoRAs are not injected again. Each extra step still processes the full-resolution packed sequence so that audio can attend to the video; the video output of those steps is discarded. FL2VA hides this option when an input soundtrack controls the result, and PDD variants do not offer it because their denoising schedule is fixed to 8 steps.
 """
+
+H3_REFERENCE_COMPRESSION_INFOS = """
+### Compress Control Video and Reference Frames
+
+Each step costs more as reference frames and control videos are added. **Compress Control Video and Reference Frames** leaves out the parts of them that carry little information (still backgrounds, flat areas, content that repeats from frame to frame) and keeps what moves or holds detail, so the generation runs up to about twice as fast.
+
+- **Off:** every reference frame and control video is read whole.
+- **On:** recommended with several reference frames or a control video. Reference frames lose their flat areas, each control video about 70% of its content.
+- **Strong:** each control video keeps about a tenth of its content. For calm footage and effect clips; fast camera moves and busy scenes may lose detail.
+
+The option appears when reference frames or a control video are supplied, for video generation. Step Skipping must be set to No Skipping. A dedicated file is downloaded the first time it is used.
+"""
+
+H3_REFERENCE_COMPRESSION_DEEPY_INFOS = (" `custom_settings." + H3_REFERENCE_COMPRESSION_SETTING + "`: `off` (default), `on` or `strong`: leaves the static and flat parts of reference frames and control videos out of the "
+                                        "model's input for up to about twice faster steps when `image_refs` or a `video_guide` reference / control video are supplied (`strong`: control videos keep about a tenth, for calm footage and effects). "
+                                        "Needs skip_steps_cache_type=''.")
 
 H3_COMMON_RUNTIME_INFOS = """
 - **Sol3:** in **Advanced Mode > Configs > Override Attention Mode**, or **Configuration > Performance > Attention Type**, select **Sol3**. It computes part of the attention exactly and approximates the rest, which speeds up large videos. **Sol3 Tau** (default `0.8`) sets the balance: a higher value keeps fewer full blocks and is faster, a lower one is more faithful. The same seed can give a visibly different result from other attention modes. The dropdown shows availability on the current GPU.
@@ -1129,6 +1148,7 @@ class family_handler:
                 "video_continuation": True,
                 "deepy_infos": REF2VA_DEEPY_INFOS,
                 "deepy_prompt_infos": REF2VA_DEEPY_PROMPT_INFOS,
+                "mockup_guide": MOCKUP_GUIDE,  # it follows a 3D mock-up clip given as an in-context control video: what one part may hold
                 "sliding_window_defaults": {"window_min": 124, "window_max": 736, "window_step": 17, "window_default": 362,
                                             "overlap_min": 1, "overlap_max": 120, "overlap_step": 17, "overlap_offset": 1, "overlap_default": 18,
                                             "discard_step": 1},
@@ -1202,6 +1222,12 @@ class family_handler:
                 "video_length_not_limited_by_audio": True,
             })
             result["custom_settings"] = result["custom_settings"] + H3_EXCERPT_SETTINGS
+            # not with VDN (its attention does not take a LoRA on a range of rows), nor with FastH3 or the sparse attentions (VEDA, VSA), untested with pruned references
+            if not (vdn or fasth3 or model_def.get("veda", False) or model_def.get("vsa", False)):
+                result["custom_settings"] = result["custom_settings"] + [H3_REFERENCE_COMPRESSION]
+                result[H3_REFERENCE_LORA_KEY] = build_hf_url(REPO_ID, "loras", H3_REFERENCE_LORA_FILE)  # added to the generation's LoRAs when the compression is on
+                result["infos"] += H3_REFERENCE_COMPRESSION_INFOS
+                result["deepy_infos"] += H3_REFERENCE_COMPRESSION_DEEPY_INFOS
         else:
             result.update({
                 "sliding_window": True,
@@ -1342,6 +1368,11 @@ class family_handler:
                 "infos": H3_WORLD_INFOS, "prompt_infos": H3_WORLD_PROMPT_INFOS, "deepy_infos": H3_WORLD_DEEPY_INFOS, "deepy_prompt_infos": H3_WORLD_DEEPY_PROMPT_INFOS,
             })
         return result
+
+    @staticmethod
+    def mockup_guide_task(base_model_type, part, settings=None):
+        """The prompt and input modes of a part of a 3D screenplay (models declaring mockup_guide), for the template's settings."""
+        return mockup_task(part, settings)
 
     @staticmethod
     def query_world_explorer(base_model_type, manifest, memory):
@@ -1512,6 +1543,8 @@ class family_handler:
         inputs["sliding_window_overlap"] = min(overlap, 107) if H3_CONTROL_LATENT_CONTINUATION and base_model_type in CONTROL_ARCHITECTURES else overlap
         from shared.utils.utils import get_outpainting_dims
 
+        if reference_compression_drop(inputs.get("custom_settings"), inputs.get("video_prompt_type") or "") is not None and inputs["skip_steps_cache_type"]:
+            return "MiniMax H3: Compress Control Video and Reference Frames cannot be combined with Step Skipping: set Step Skipping to No Skipping, or this option to Off"
         if model_def.get("veda", False):
             try:
                 h3_veda_full_layers(inputs.get("custom_settings"))
@@ -1718,11 +1751,12 @@ class family_handler:
     @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
         if base_model_type in H3_IMAGE_ARCHITECTURES:  # H3's text encoder, unchanged, or Pruna's distilled one
+            vae_file = model_def.get("video_vae_file", H3_IMAGE_VAE_FILE).rsplit("/", 1)[-1]  # the released decoder, or the VAE config's
             if model_def.get("text_encoder_folder") == P_H3_IMAGE_TEXT_ENCODER_FOLDER:
-                return [{"repoId": REPO_ID, "sourceFolderList": [H3_IMAGE_FOLDER], "fileList": [[H3_IMAGE_VAE_FILE.rsplit("/", 1)[-1]]]},
+                return [{"repoId": REPO_ID, "sourceFolderList": [H3_IMAGE_FOLDER], "fileList": [[vae_file]]},
                         {"repoId": P_H3_IMAGE_REPO_ID, "sourceFolderList": [P_H3_IMAGE_TEXT_ENCODER_FOLDER], "fileList": [["config.json", "tokenizer.json", "tokenizer_config.json"]]}]
             return [{"repoId": REPO_ID, "sourceFolderList": [H3_IMAGE_FOLDER, TEXT_ENCODER_FOLDER],
-                     "fileList": [[H3_IMAGE_VAE_FILE.rsplit("/", 1)[-1]], ["config.json", "tokenizer.json", "tokenizer_config.json", "preprocessor_config.json", "vocab.json"]]}]
+                     "fileList": [[vae_file], ["config.json", "tokenizer.json", "tokenizer_config.json", "preprocessor_config.json", "vocab.json"]]}]
         if base_model_type == P_H3_IMAGE_ARCHITECTURE:
             vae_file = model_def.get("video_vae_file", P_H3_IMAGE_VAE_FILE)
             return [{"repoId": P_H3_IMAGE_REPO_ID, "sourceFolderList": [P_H3_IMAGE_FOLDER, P_H3_IMAGE_TEXT_ENCODER_FOLDER, LATENT_UPSCALER_FOLDER],

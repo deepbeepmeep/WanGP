@@ -509,7 +509,9 @@ class RoutedExperts(ExpertBank):
                     out = expert_rows_native.forward(self.format.kind, x, ids, weights, self._pointers(x.device), self.caps, self.intermediate)
                     self._stream_batches(stream, stream.take(self, np.zeros(self.num_experts, dtype=bool)))  # those planned for this bank (sent ahead): read by nothing now, they still pass through the ring
                 if self.reports_usage:
-                    self.add_device_usage(torch.bincount(ids.reshape(-1).long(), minlength=self.num_experts))
+                    # counted without reading anything back (torch.bincount reads the largest id: the host then waits for the GPU at every layer of the pass)
+                    flat = ids.reshape(-1).long()
+                    self.add_device_usage(torch.zeros(self.num_experts, dtype=torch.int64, device=flat.device).scatter_add_(0, flat, torch.ones_like(flat)))
                 return out
         if DEVICE_GROUPS and not self.dense_pass and getattr(self.format, "kind", None) is not None and np.count_nonzero(self._flags == 0) <= NEAR_COMPLETE:
             # the routing stays on the device: the experts with a GPU copy are read in place, the few others stream whole (whatever the routing: no host round trip) and a second launch computes their pairs
@@ -610,6 +612,11 @@ class RoutedExperts(ExpertBank):
         residency = None if self._residency is None else self._residency()
         if residency is not None and residency.stream is not None:
             return self._ring_forward(residency.stream, x, ids, weights)
+        if torch.cuda.is_current_stream_capturing() and self._flags.all() and not self.dense_pass:
+            from shared.kernels import expert_rows_native
+            if expert_rows_native.eligible(self, x):  # the kernels the same pass run eagerly takes (_ring_forward): a graph gives its bits; its routing is not counted
+                with self.lease():
+                    return expert_rows_native.forward(self.format.kind, x, ids, weights, self._pointers(device), self.caps, self.intermediate)
         if torch.cuda.is_current_stream_capturing() and DEVICE_GROUPS and self._flags.all() and getattr(self.format, "kind", None) is not None and self.format.gpu_pass_supported(device):
             # a prompt pass recorded in a graph (every expert in VRAM): the device grouping; its routing is not counted (a replay would count nothing)
             from shared.kernels import prefill_fused_triton

@@ -52,7 +52,9 @@ def detected_nvidia_vram_gb() -> float:
 
         if not torch.cuda.is_available() or not getattr(torch.version, "cuda", None) or getattr(torch.version, "hip", None):
             return 0.0
-        return torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024 ** 3)
+        from mmgp import runtime
+
+        return runtime.vram_capacity() / (1024 ** 3)  # a shared-memory GPU's own memory, not the RAM Windows lends it
     except Exception:
         return 0.0
 

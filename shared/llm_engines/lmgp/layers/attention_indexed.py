@@ -149,7 +149,8 @@ class IndexedAttention(Attention):
             return (data.view(*shape[:-1], scales.shape[-1], kvf.GROUP).float() * scales.float().unsqueeze(-1)).view(shape)
         return kvf.dequantize_heads(data, scales, None if minimum is None else minimum[pages, slots], fmt, torch.float32)
 
-    def _read_kv(self, positions, table, row):
+    def _read_kv(self, positions, table, row, queries=None):
+        """queries: the positions of the queries of positions' rows (row rings: each query's exact range starts recent tokens before it)."""
         layout = self.kv_layout
         quantized = self.k_cache.dtype in (torch.int8, torch.uint8)
         page = self.k_cache.shape[1]
@@ -159,7 +160,9 @@ class IndexedAttention(Attention):
         if quantized and layout.overlay and self.k_overlay is not None and get_context().overlay_base is not None:
             context = get_context()
             base, ring_start = context.overlay_base[row], context.ring_start[row]
-            sink, recent = layout.sink_tokens(page), layout.recent_tokens
+            sink, recent = layout.sink_tokens(page), layout.slots
+            if layout.ring_slots and queries is not None:  # as _select_kernel: the query's own start, the ring's floor at the lowest
+                ring_start = torch.maximum(ring_start, ((queries + 1 - layout.recent_tokens).clamp_min(sink) + kvf.TILE - 1) // kvf.TILE * kvf.TILE)[:, None]
             exact = (positions < sink) | (positions >= ring_start)
             exact = exact & (base >= 0)
             rows = base.clamp_min(0) + torch.where(positions < sink, positions, sink + (positions & (max(recent, 1) - 1)))
@@ -175,10 +178,10 @@ class IndexedAttention(Attention):
         shape = data.shape
         return (data.view(*shape[:-1], scales.shape[-1], kvf.GROUP).float() * scales.float().unsqueeze(-1)).view(shape)
 
-    def _attend(self, q, positions, valid, table, row):
-        """float32 q [queries, heads, dim]; [queries, heads * dim] attention over the rows of positions [queries, tokens]."""
+    def _attend(self, q, positions, valid, table, row, query_positions=None):
+        """float32 q [queries, heads, dim]; [queries, heads * dim] attention over the rows of positions [queries, tokens] (query_positions [queries]: see _read_kv)."""
         queries, groups = q.shape[0], self.num_heads // self.num_kv_heads
-        keys, values = self._read_kv(positions, table, row)  # [queries, tokens, kv_heads, dim]
+        keys, values = self._read_kv(positions, table, row, query_positions)  # [queries, tokens, kv_heads, dim]
         q = q.view(queries, self.num_kv_heads, groups, self.head_dim)
         scores = torch.matmul(q, keys.permute(0, 2, 3, 1)).mul_(self.scale)  # [queries, kv_heads, groups, tokens]
         keys = None
@@ -200,11 +203,11 @@ class IndexedAttention(Attention):
         positions, valid = self._selected_tokens(index_q, sequence, table)
         queries = q.shape[0]
         if queries <= ATTENTION_ROWS:
-            return self._attend(q, positions, valid, table, 0)
+            return self._attend(q, positions, valid, table, 0, sequence)
         outputs = q.new_empty(queries, self.num_heads * self.head_dim)
         for start in range(0, queries, ATTENTION_ROWS):
             stop = start + ATTENTION_ROWS
-            outputs[start:stop] = self._attend(q[start:stop], positions[start:stop], valid[start:stop], table, 0)
+            outputs[start:stop] = self._attend(q[start:stop], positions[start:stop], valid[start:stop], table, 0, sequence[start:stop])
         return outputs
 
     def fused(self, x, *weights):
@@ -225,11 +228,11 @@ class IndexedAttention(Attention):
         """The indexer's keys of the pass appended, then the blocks each query reads: (ids, counts, table, base, ring) for attend_fused."""
         context = get_context()
         table = context.block_tables[0]
-        fused_kernels.append_index(index_raw, cos, sin, sequence, table, self.raw_ring, self.cos_ring, self.sin_ring, self.index_pool, k_norm, self.ratio, self.eps)
+        fused_kernels.append_index(index_raw, cos, sin, sequence, table, self.raw_ring, self.cos_ring, self.sin_ring, self.index_pool, k_norm, self.ratio, self.eps, real=context.real_rows)
         overlay = self.kv_layout is not None and self.kv_layout.overlay and self.k_overlay is not None and context.overlay_base is not None
         base, ring = (context.overlay_base[:1], context.ring_start[:1]) if overlay else (None, None)
-        sink = self.kv_layout.sink_tokens(self.k_cache.shape[1]) if overlay else 0
-        ids, counts = fused_kernels.select_blocks(index_q, self.index_pool, table, sequence, self.top_blocks, self.ratio, ring, sink)
+        sink, recent = (self.kv_layout.sink_tokens(self.k_cache.shape[1]), self.kv_layout.recent_tokens if self.kv_layout.ring_slots else 0) if overlay else (0, 0)
+        ids, counts = fused_kernels.select_blocks(index_q, self.index_pool, table, sequence, self.top_blocks, self.ratio, ring, sink, recent=recent)
         return ids, counts, table, base, ring
 
     def attend_fused(self, q, q_full, selection, sequence):
@@ -247,19 +250,19 @@ class IndexedAttention(Attention):
                       k_min=self.k_min, v_min=self.v_min, k_overlay=self.k_overlay, v_overlay=self.v_overlay, k_overlay_scale=self.k_overlay_scale,
                       v_overlay_scale=self.v_overlay_scale, overlay_mapping=context.overlay_mapping, layout=self.kv_layout)
         table = context.block_tables[0]
-        fused_kernels.append_index(index_raw, cos, sin, sequence, table, self.raw_ring, self.cos_ring, self.sin_ring, self.index_pool, k_norm, self.ratio, self.eps)
+        fused_kernels.append_index(index_raw, cos, sin, sequence, table, self.raw_ring, self.cos_ring, self.sin_ring, self.index_pool, k_norm, self.ratio, self.eps, real=context.real_rows)
         overlay = self.kv_layout is not None and self.kv_layout.overlay and self.k_overlay is not None and context.overlay_base is not None
         base, ring = (context.overlay_base[:1], context.ring_start[:1]) if overlay else (None, None)
-        sink = self.kv_layout.sink_tokens(self.k_cache.shape[1]) if overlay else 0
+        sink, recent = (self.kv_layout.sink_tokens(self.k_cache.shape[1]), self.kv_layout.recent_tokens if self.kv_layout.ring_slots else 0) if overlay else (0, 0)
         queries = q.shape[0]
         if queries <= ATTENTION_ROWS:
-            ids, counts = fused_kernels.select_blocks(index_q, self.index_pool, table, sequence, self.top_blocks, self.ratio, ring, sink)
+            ids, counts = fused_kernels.select_blocks(index_q, self.index_pool, table, sequence, self.top_blocks, self.ratio, ring, sink, recent=recent)
             return fused_kernels.attend_selected(q, q_full, ids, counts, sequence, table, self, base, ring, precision=fused_kernels.SPLIT_BF16 if _DECODE_SPLIT and kernel_policy.allow_approximate() else fused_kernels.PRECISION)
         outputs = q.new_empty(queries, self.num_heads * self.head_dim, dtype=torch.bfloat16)
         rows = LAUNCH_QUERIES if queries >= PROMPT_ROWS else ATTENTION_ROWS
         precision = fused_kernels.SPLIT_BF16 if queries >= PROMPT_ROWS and kernel_policy.allow_approximate() else fused_kernels.PRECISION  # what it adds is far below the BF16 rounding of the output
         for start in range(0, queries, rows):
             stop = start + rows
-            ids, counts = fused_kernels.select_blocks(index_q[start:stop], self.index_pool, table, sequence[start:stop], self.top_blocks, self.ratio, ring, sink)
+            ids, counts = fused_kernels.select_blocks(index_q[start:stop], self.index_pool, table, sequence[start:stop], self.top_blocks, self.ratio, ring, sink, recent=recent)
             fused_kernels.attend_selected(q[start:stop], q_full[start:stop], ids, counts, sequence[start:stop], table, self, base, ring, precision=precision, chunks=1 if queries - start >= PROMPT_ROWS else None, output=outputs[start:stop])
         return outputs

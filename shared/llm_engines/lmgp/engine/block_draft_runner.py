@@ -1,8 +1,11 @@
 """Parallel drafters using the established target verification/rejection sampler."""
+import os
+
 import torch
 
 from mmgp import cuda_graphs
 
+from .draft_sources import PointDrafts
 from .model_runner import ModelRunner
 from ..models import block_draft_parts
 from shared.kernels import lm_parts
@@ -11,6 +14,9 @@ from ..utils.context import reset_context, set_context
 
 DRAFT_SAMPLE_ROWS = 64  # a sampled draft's law over the head's best rows: the filtered target law rarely holds more at 0.6 / 0.9
 AHEAD = "ahead" in lm_parts.PARTS  # (of a drafter on the LM decoding parts) the drafter's passes after a verification launched before the host reads its acceptance (_launch_ahead)
+COPY = "copy" not in os.environ.get("WGP_LMGP_DISABLE", "").split(",")  # where the text repeats: the drafter's long chain (_text_repeats), drafts copied from the text out of its sight (_copied_drafts), for the models measured with them (those on the LM decoding parts: Qwen4-35B-A3B); the switch is the comparison
+COPY_MATCH = 6  # tokens of the text that must repeat (recorded Deepy sessions: what followed them then follows again 83 % of the time from 6 tokens, 93 % from 12, 98 % from 24; 57 % for 3 to 5)
+COPY_SIGHT = 64  # a repeated text this close to the edge of the drafter's attention window counts as out of its sight (the block it drafts and the match reach back)
 
 
 class BlockDraftRunner(ModelRunner):
@@ -63,7 +69,10 @@ class BlockDraftRunner(ModelRunner):
         self.model.mtp.reset_sequence_state()
         self._prepare_target_speculative_state()
         tokens, count = seq.token_ids, seq.num_tokens
-        chunk = int(getattr(self.model, "_prefill_chunk_tokens", 0)) or 1024
+        from mmgp import runtime
+        # every expert in VRAM: the chunk of the same read without drafts, so that both modes cut the prompt at the same tokens and read the same sums. With experts out of
+        # VRAM (or not placed yet: the first read of a load) the fixed chunk, whose passes push none out (16 GB card, the model's choice there: the reads after a 30K context 20 % slower)
+        chunk = (int(getattr(self.model, "_prefill_chunk_tokens", 0)) if runtime.streamed_experts(self.model) else self._prefill_chunk(count)) or 1024
         try:
             for start in range(0, count, chunk):
                 end = min(count, start + chunk)
@@ -112,10 +121,40 @@ class BlockDraftRunner(ModelRunner):
         self.model.mtp.append_context(self.model._draft_features[:, :len(token_ids)], positions)
         self._speculative_drafts[seq.seq_id] = {"anchor": torch.full((), token_ids[-1], dtype=torch.long, device=hidden_states.device)}
 
+    def _text_repeats(self, seq):
+        """The sequence's last COPY_MATCH tokens or more occurred before (draft_sources.SuffixDrafter over the prompt and the output): a text written again, an edited
+        document, a quotation. Such a round takes the drafter's long chain whatever its recent acceptance: the usual chain kept a real session at 3.2 tokens a pass on
+        repeated text where the drafts beyond it were accepted nine times out of ten."""
+        return COPY and getattr(self.model, "_lm_engine_parts", False) and self._suffix_proposal(seq, 1)[1] >= COPY_MATCH
+
+    def _copied_drafts(self, seq):
+        """Where the text repeats out of the drafter's sight (the earlier occurrence lies beyond its attention window: it cannot read what followed), the tokens that
+        followed then are this round's drafts instead of the drafter's: as many as their measured acceptance pays for against the drafter's windows
+        (WindowCosts.lookup_rows), None otherwise. Within its sight the drafter does better than a copy: it also follows the changes made to the text (a word replaced,
+        a list renumbered: 7.5 tokens a pass against 5.6 to 6.8 for copies). Verified as any drafts (a sampled sequence accepts a copied draft with the target's
+        probability of it: PointDrafts): the output's law does not depend on them."""
+        limit, sight = getattr(self, "_window_limit", 0), getattr(self.model.mtp, "_window", None)
+        if not COPY or limit < 1 or sight is None or not getattr(self.model, "_lm_engine_parts", False):
+            return None
+        tokens, match = self._suffix_proposal(seq, limit)
+        rows = self._draft_costs().lookup_rows(len(tokens), match) if match >= COPY_MATCH and self._suffix_state[1].distance > sight - COPY_SIGHT else 0
+        if not rows:
+            return None
+        device = self._get_runtime_device()
+        drafts = torch.tensor(tokens[:rows - 1], dtype=torch.long, device=device)
+        lengths = self.__dict__.setdefault("_draft_full_lengths", {})
+        if drafts.numel() not in lengths:
+            lengths[drafts.numel()] = torch.full((), drafts.numel(), dtype=torch.int64, device=device)
+        self._draft_valid_length, self._window_lookup = lengths[drafts.numel()], match
+        return drafts, self.model.mtp.get_cache_length(), PointDrafts(drafts, int(self.config.hf_config.vocab_size)) if seq.top_k != 1 else None
+
     def _build_mtp_drafts(self, seq, sample_params, draft_count, start_position, profile=None):
         drafter = self.model.mtp
         self._window_lookup, self._window_confidences = 0, ()  # the window statistics of the native chain: no repeated-text lookup, no per-draft confidences
         self._draft_confidences = None  # the GPU chain's probabilities of its drafts, when the drafter asks for them (ConfidentDrafts)
+        copied = self._copied_drafts(seq)
+        if copied is not None:
+            return copied
         if getattr(drafter, "_parts_on", False):  # the law its own pass draws the drafts with (none: its best candidates)
             from . import device_acceptance
             from ..models import block_draft_parts

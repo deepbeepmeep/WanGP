@@ -3,7 +3,8 @@
 import torch
 
 from shared.utils.hf import build_hf_url
-from .prompt_enhancer import IDEOGRAM4_PROMPT_ENHANCER, IDEOGRAM4_PROMPT_INFOS
+from .prompt_enhancer import (IDEOGRAM4_PROMPT_ENHANCER, IDEOGRAM4_PROMPT_INFOS, IDEOGRAM46_DEEPY_PROMPT_INFOS, IDEOGRAM46_EDIT_PROMPT_ENHANCER,
+                              IDEOGRAM46_EDIT_VISION_PROMPT, IDEOGRAM46_PROMPT_INFOS, IDEOGRAM46_TEXT_PROMPT_ENHANCER)
 
 
 _PROJECT_REPO = "DeepBeepMeep/Ideogram4"
@@ -12,6 +13,49 @@ _TEXT_ENCODER_FOLDER = "Qwen3-VL-8B-Instruct"
 _VAE_REPO = "DeepBeepMeep/Flux2"
 _VAE_FILENAME = "flux2_vae.safetensors"
 _TURBOTIME_MODEL_TYPE = "ideogram4_turbotime"
+_V46_MODEL_TYPE = "ideogram4_6"
+# Ideogram 4.6 dev: one CFG-free transformer, 12 steps; mu / std / alpha set its resolution-aware logit-normal schedule (official V4_6_TURBO_12)
+_V46_SETTINGS = {"num_inference_steps": 12, "guidance_phases": 0, "guidance_scale": 0, "guidance2_scale": 0, "guidance3_scale": 0, "switch_threshold": 0, "switch_threshold2": 0, "sample_solver": "euler", "flow_shift": 1.0}
+_V46_CUSTOM_SETTINGS = {"ideogram_mu": 1.25, "ideogram_std": 2.25, "ideogram_alpha": 0.25, "ideogram_snapback": "1"}
+_V46_SCHEDULE_SETTINGS = [
+    {"id": "ideogram_mu", "label": "Scheduler Mu", "name": "Scheduler Mu", "type": "float", "default": 1.25, "min": -10.0, "max": 10.0, "inc": 0.05},
+    {"id": "ideogram_std", "label": "Scheduler Std", "name": "Scheduler Std", "type": "float", "default": 2.25, "min": 0.1, "max": 5.0, "inc": 0.05},
+    {"id": "ideogram_alpha", "label": "Scheduler Resolution Shift (Alpha)", "name": "Scheduler Alpha", "type": "float", "default": 0.25, "min": 0.0, "max": 1.0, "inc": 0.05},
+    {"id": "ideogram_snapback", "label": "Snapback: Keep Unedited Pixels of the Main Ref. Image", "name": "Snapback", "type": "dropdown", "default": "1", "choices": [("On", "1"), ("Off", "0")]},
+]
+IDEOGRAM46_INFOS = """## Ideogram 4.6
+
+Ideogram 4.6 makes images from a text prompt and edits images from Reference Images, with strong prompt following, text rendering, layout, posters, logos and graphic design. It runs in 12 steps without guidance and loads a single transformer: about three times faster than Ideogram 4, with half its memory.
+
+## Prompts
+
+Plain sentences work, but Ideogram 4.6 follows **JSON captions** best. Use **Magic Prompt** to turn a short idea into one, or the **Prompt Helper** to place elements in boxes. See the Prompt Guide for the format.
+
+## Editing with Reference Images
+
+- **Main Ref. Image (KI)**: the first image is the one to edit; the output takes its shape. Later images are extra references (a person, an object, a style).
+- **Additional Refs (I)**: the references feed the picture but the output keeps the resolution you selected.
+- Refer to the images as *image 1*, *image 2*... in the order you added them. Several references can be combined (up to about 20 images of 1 megapixel).
+- **Snapback** (Custom Settings, on by default): when the output has the shape of the Main Ref. Image, the pixels the edit did not change are copied back from it, so untouched areas stay exact. Turn it off for edits that subtly change the whole picture (a restyle), which it can partly revert.
+
+## Magic Prompt
+
+- **Ideogram JSON caption from Text Prompt**: for text-to-image.
+- **Edit instruction from Text Prompt and Images**: for edits; the enhancer looks at the reference images and writes the instruction caption.
+
+## Settings
+
+The defaults are the official ones (12 steps, Scheduler Mu 1.25, Std 2.25, Alpha 0.25). Sizes from 256 pixels per side up to 4096x4096 pixels in total, aspect ratio up to 6:1.
+
+## License
+
+The weights are under the Ideogram 4.6 Non-Commercial license (commercial use allowed under US$1M annual revenue); it also covers what you may do with the generated images."""
+IDEOGRAM46_DEEPY_INFOS = ("### Ideogram 4.6\n\nText-to-image and reference image editing in one model; strong text rendering, layout, posters, logos, graphic design. CFG free: "
+    "12 steps, guidance 0 (custom_settings ideogram_mu 1.25, ideogram_std 2.25, ideogram_alpha 0.25). Edits: image_refs with video_prompt_type 'KI' (image 1 is edited "
+    "and sets the output shape; custom_settings.ideogram_snapback=1 copies its unedited pixels back) or 'I' (references only, the chosen resolution). Refer to "
+    "references as 'image 1', 'image 2'... in order; up to 20480 reference tokens (one per 32x32 pixels). Prompts: plain text works, JSON captions work best "
+    "(prompt_enhancer 'T' writes a text-to-image caption, 'TI' an edit instruction caption from the images). Sizes: sides >= 256, multiples of 16, up to "
+    "4096x4096 pixels in total, aspect ratio up to 6:1. Weights: Ideogram 4.6 Non-Commercial license.")
 _PRESET_CHOICES = [
     ("Quality 48", "V4_QUALITY_48"),
     ("Default 20", "V4_DEFAULT_20"),
@@ -159,12 +203,95 @@ def _model_uses_nf4(model_def):
 
 
 def _conditional_transformer_only(base_model_type, model_def=None):
-    return base_model_type == _TURBOTIME_MODEL_TYPE or bool((model_def or {}).get("conditional_transformer_only", False))
+    return base_model_type in (_TURBOTIME_MODEL_TYPE, _V46_MODEL_TYPE) or bool((model_def or {}).get("conditional_transformer_only", False))
+
+
+def _apply_v46_settings(ui_defaults, preserve_user_values=False):
+    custom_settings = ui_defaults.get("custom_settings", None)
+    custom_settings = dict(custom_settings) if isinstance(custom_settings, dict) else {}
+    for key, value in _V46_CUSTOM_SETTINGS.items():
+        if preserve_user_values:
+            custom_settings.setdefault(key, value)
+        else:
+            custom_settings[key] = value
+    for key, value in _V46_SETTINGS.items():  # no guidance: the phases and guidance scales are always the model's
+        if preserve_user_values and key in ("num_inference_steps", "sample_solver", "flow_shift"):
+            ui_defaults.setdefault(key, value)
+        else:
+            ui_defaults[key] = value
+    if ui_defaults.get("sample_solver", "") not in _SAMPLE_SOLVER_IDS:
+        ui_defaults["sample_solver"] = _DEFAULT_SAMPLE_SOLVER
+    ui_defaults["custom_settings"] = custom_settings
+    ui_defaults["model_mode"] = None
+
+
+def _query_v46_model_def(base_model_type, model_def):
+    return {
+        "image_outputs": True,
+        "device_explicit": True,
+        "flux2": True,
+        "ref_in_channels": 512,
+        "conditional_transformer_only": True,
+        "cuda_graphs": ["transformer"],
+        "accelerated": "native",
+        "tiny_vae_architecture": "flux2_klein_4b",
+        "vae_upsamplers": {"flux2_vae_pid": [1]},
+        "excluded_spatial_upsamplers": ["flux2_pid"],
+        "guidance_max_phases": 0,
+        "lora_multiplier_phases": 1,
+        "inference_steps": True,
+        "profiles_dir": [base_model_type],
+        "sample_solvers": _SAMPLE_SOLVERS,
+        "flow_shift": True,
+        "custom_settings": [one.copy() for one in _V46_SCHEDULE_SETTINGS],
+        "infos": IDEOGRAM46_INFOS,
+        "specialities": [{"name": name} for name in ("logos", "posters", "typography", "graphic design", "text rendering", "multi-reference image editing")],
+        "no_negative_prompt": True,
+        "skip_prompt_template": True,
+        "resolution_budget": "4096x4096",
+        "max_width": 8192,
+        "max_height": 8192,
+        "vae_block_size": 16,
+        "image_ref_choices": {
+            "choices": [
+                ("None", ""),
+                ("Main Ref. Image to Edit (sets the output shape), then Additional Refs", "KI"),
+                ("Additional Refs (People / Objects / Styles)", "I"),
+            ],
+            "letters_filter": "KI",
+            "default": "",
+        },
+        "fit_into_canvas_image_refs": 0,
+        "no_background_removal": False,
+        "background_removal_label": "Remove Backgrounds only behind People / Objects except the Main Ref. Image",
+        "prompt_enhancer_button_label": "Magic Prompt",
+        "prompt_infos": IDEOGRAM46_PROMPT_INFOS,
+        "deepy_infos": IDEOGRAM46_DEEPY_INFOS,
+        "deepy_prompt_infos": IDEOGRAM46_DEEPY_PROMPT_INFOS,
+        "prompt_helper_popup_dims": [78, 100],
+        "prompt_enhancer_def": {
+            "selection": ["T", "TI"],
+            "labels": {"T": "Ideogram JSON caption from Text Prompt (Text-to-Image)", "TI": "Ideogram edit instruction from Text Prompt and {image_inputs}"},
+            "default": "",
+        },
+        "text_prompt_enhancer_instructions": IDEOGRAM46_TEXT_PROMPT_ENHANCER,
+        "image_prompt_enhancer_instructions": IDEOGRAM46_EDIT_PROMPT_ENHANCER,
+        "image_prompt_enhancer_vision_instructions": IDEOGRAM46_EDIT_VISION_PROMPT,
+        "image_prompt_enhancer_vision_max_tokens": 2048,
+        "image_prompt_enhancer_vision_highres": True,
+        "text_prompt_enhancer_max_tokens": 4096,
+        "image_prompt_enhancer_max_tokens": 4096,
+        "text_encoder_folder": _TEXT_ENCODER_FOLDER,
+        # Ideogram 4.6's text encoder is stock Qwen3-VL-8B-Instruct, the same weights as these files
+        "text_encoder_URLs": [build_hf_url(_PROJECT_REPO, _TEXT_ENCODER_FOLDER, _TEXT_ENCODER_FOLDER + suffix) for suffix in ("_bf16.safetensors", "_int8_convrot.safetensors")],
+    }
 
 
 class family_handler:
     @staticmethod
     def query_model_def(base_model_type, model_def):
+        if base_model_type == _V46_MODEL_TYPE:
+            return _query_v46_model_def(base_model_type, model_def)
         conditional_only = _conditional_transformer_only(base_model_type, model_def)
         text_encoder_filename = "Qwen3-VL-8B-Instruct_nf4.safetensors" if _model_uses_nf4(model_def) else "Qwen3-VL-8B-Instruct_fp8.safetensors"
         model_def_update = {
@@ -223,7 +350,7 @@ class family_handler:
 
     @staticmethod
     def query_supported_types():
-        return ["ideogram4", _TURBOTIME_MODEL_TYPE]
+        return ["ideogram4", _TURBOTIME_MODEL_TYPE, _V46_MODEL_TYPE]
 
     @staticmethod
     def query_family_maps():
@@ -263,7 +390,25 @@ class family_handler:
 
     @staticmethod
     def get_lora_dir(base_model_type):
-        return "ideogram4"
+        return "ideogram4_6" if base_model_type == _V46_MODEL_TYPE else "ideogram4"
+
+    @staticmethod
+    def validate_generative_prompt(model_type, model_def, inputs, one_prompt):
+        if model_def.get("ref_in_channels") is None:  # Ideogram 4.6 only
+            return None
+        from .captions import issues
+
+        found = issues(one_prompt, reference_images="I" in inputs.get("video_prompt_type", "") and bool(inputs.get("image_refs")))
+        return None if not found else "Ideogram 4.6 prompt: " + " ".join(found[:4])
+
+    @staticmethod
+    def validate_generative_settings(model_type, model_def, inputs):
+        if model_def.get("ref_in_channels") is None:
+            return None
+        width, height = (int(value) for value in inputs["resolution"].split("x"))
+        if min(width, height) < 256 or max(width, height) > 6 * min(width, height) or width * height > 4096 * 4096:
+            return f"Ideogram 4.6 generates images with sides of at least 256 pixels, an aspect ratio of at most 6:1 and at most 4096x4096 pixels in total ({width}x{height} requested)."
+        return None
 
     @staticmethod
     def query_retired_files(model_type):
@@ -273,6 +418,11 @@ class family_handler:
 
     @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
+        if base_model_type == _V46_MODEL_TYPE:
+            return [
+                {"repoId": _VAE_REPO, "sourceFolderList": [""], "fileList": [[_VAE_FILENAME]]},
+                {"repoId": _PROJECT_REPO, "sourceFolderList": [_TEXT_ENCODER_FOLDER], "fileList": [["config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"]]},
+            ]
         transformer_configs = ["ideogram4_transformer_config.json"]
         if not _conditional_transformer_only(base_model_type, model_def):
             transformer_configs.append("ideogram4_unconditional_transformer_config.json")
@@ -342,6 +492,9 @@ class family_handler:
     @staticmethod
     def update_default_settings(base_model_type, model_def, ui_defaults):
         ui_defaults.update({"image_mode": 1, "model_mode": None, "batch_size": 1})
+        if base_model_type == _V46_MODEL_TYPE:
+            _apply_v46_settings(ui_defaults)
+            return
         if _conditional_transformer_only(base_model_type, model_def):
             _apply_turbotime_settings(ui_defaults)
             return
@@ -349,6 +502,10 @@ class family_handler:
 
     @staticmethod
     def fix_settings(base_model_type, settings_version, model_def, ui_defaults):
+        if base_model_type == _V46_MODEL_TYPE:
+            _apply_v46_settings(ui_defaults, preserve_user_values=True)
+            ui_defaults.setdefault("image_mode", 1)
+            return
         if _conditional_transformer_only(base_model_type, model_def):
             _apply_turbotime_settings(ui_defaults, preserve_user_values=True)
             return

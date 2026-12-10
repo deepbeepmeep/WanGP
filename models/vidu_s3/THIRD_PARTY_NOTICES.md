@@ -1,0 +1,13 @@
+# Vidu S3 third-party model notices
+
+The quick start downloads the Wan VAE, T5Gemma and wav2vec2 weights from their upstream repositories. The notices below identify their terms and the components adapted for Vidu S3. For code attributions, the separately licensed Audio VAE and runtime libraries, see [NOTICE](NOTICE).
+
+| Component | Source and applicable terms |
+| --- | --- |
+| Wan2.2 video VAE | Avatar and Editing use the encoder from `Wan2.2_VAE.pth`. The Wan-derived code in this repository includes changes for checkpoint loading and distributed inference. [Upstream weights](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) · [Apache License 2.0](engine/video_vae/LICENSE.Apache-2.0) · [Code attribution and modifications](engine/video_vae/NOTICE) |
+| LightVAE (0.75 pruning rate) | Shengshu adapted the Wan VAE architecture and trained a pruned decoder. The upstream Wan portions retain their Apache-2.0 terms. Consult the terms accompanying the specific decoder weights. [Apache License 2.0](engine/video_vae/LICENSE.Apache-2.0) · [Implementation notes](engine/video_vae/NOTICE) |
+| wav2vec2-base-960h | Avatar extracts audio features using the original checkpoint published by Meta. [Upstream model card](https://huggingface.co/facebook/wav2vec2-base-960h) · [Apache License 2.0](engine/video_vae/LICENSE.Apache-2.0) |
+| T5Gemma text encoder and tokenizer | Avatar and Editing use Google’s `t5gemma-9b-9b-prefixlm-it`. The Gemma Terms of Use and the Gemma Prohibited Use Policy apply. [Upstream model card](https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it) · [Gemma Terms of Use](https://gemma.ai/resources/terms/) · [Prohibited Use Policy](https://gemma.ai/resources/prohibited_use_policy) |
+| Hosted Director models | S3-Director clients call configurable hosted models rather than bundling model weights. Use of hosted APIs is governed by the selected provider's terms and your configuration. [S3-Director configuration](configs/director/example.yaml) |
+
+If you distribute T5Gemma or a derivative covered by the Gemma terms, pass the applicable use restrictions to recipients as binding terms, notify them of those restrictions, provide the agreement and mark modified files. For distributions other than through a hosted service, also include the Notice file specified in section 3.1. The Gemma terms define when providing model functionality through a hosted service counts as distribution. [Distribution and required Notice (section 3.1)](https://gemma.ai/resources/terms/#31-distribution-and-redistribution) · [Use restrictions (section 3.2)](https://gemma.ai/resources/terms/#32-use-restrictions) · [Vidu S3 agreement, section V.4](LICENSE)

@@ -72,6 +72,7 @@ _SCALARS = (bool, int, float, str, type(None), torch.dtype, torch.device)
 _depth = 0
 _recording = 0
 _key_providers = []
+_scoped_key_providers = []  # provider(graphs) -> hashable: a state of one model, part of its own graphs' keys only (register_key(scoped=True))
 _gates = []
 _eager_checks = []  # register_eager
 _blocked = None  # why the blocks of the scope running are not graphed (a gate's reason), or None; _PENDING until a graphed call asks
@@ -283,8 +284,9 @@ def register_state(owner, name, tensors, holders=()):
     graphs.holder_ids = {id(h) for state in graphs.holders.values() for h in state}
 
 
-def release_state(owner, name=None):
-    """Forgets the state registered under name (all of owner's when None) and drops the graphs of its model, which read it."""
+def release_state(owner, name=None, drop_graphs=True):
+    """Forgets the state registered under name (all of owner's when None) and drops the graphs of its model, which read it. drop_graphs=False:
+    the caller drops the graphs that read it itself (forget_storage: those whose buffers are these tensors), the others stay."""
     graphs = _graphs(owner)
     if graphs is None or not graphs.state:
         return
@@ -296,7 +298,130 @@ def release_state(owner, name=None):
     graphs.holders.pop(name, None)
     graphs.state_ids = {id(t) for state in graphs.state.values() for t in state}
     graphs.holder_ids = {id(h) for state in graphs.holders.values() for h in state}
-    graphs.clear()
+    if drop_graphs:
+        graphs.clear()
+
+
+def held_like(shape, dtype, device):
+    """An empty tensor on a held buffer of the VMM allocator (its VRAM can be given back between generations, its addresses kept: graphs
+    reading it replay), a plain one with another allocator."""
+    from . import allocator
+    nbytes = math.prod(shape) * dtype.itemsize
+    held = allocator.held_empty(max(nbytes, 1), device) if nbytes else None
+    return torch.empty(shape, dtype=dtype, device=device) if held is None else held[:nbytes].view(dtype).view(shape)
+
+
+def state_tensors(owner, name, shapes, device):
+    """Tensors of shapes [(shape, dtype)] registered as owner's graph state under name: on held buffers (VMM allocator), the same tensors as
+    the previous call under this name when the shapes are the same (their VRAM mapped again by this call, their contents undefined), so that
+    the graphs reading them replay from one generation to the next; new tensors otherwise (the graphs of owner's model dropped, as a new
+    registration does). park_state() gives their VRAM back at the end of a generation, the graphs kept."""
+    from . import allocator
+    shapes = [(tuple(shape), dtype) for shape, dtype in shapes]
+    kept = _kept_state.get((id(owner), name))
+    if kept is not None and kept[0] == shapes and all(tensor.numel() == 0 or allocator.held_mapped(tensor) is not False or allocator.resume_held(tensor) for tensor in kept[1]):
+        register_state(owner, name, kept[1])  # (the same tensors: nothing dropped)
+        return list(kept[1])
+    tensors = [held_like(shape, dtype, device) for shape, dtype in shapes]
+    _kept_state[(id(owner), name)] = (shapes, tensors)
+    register_state(owner, name, tensors)
+    return list(tensors)
+
+
+def park_state(owner, name=None):
+    """End of a generation: the VRAM of owner's state tensors made by state_tensors (under name, all of them when None) goes back to the driver
+    (after the work queued), their addresses and registration kept for the next generation; tensors not on held buffers are released (their
+    graphs dropped, release_state)."""
+    from . import allocator
+    for (key, kept_name), (_, tensors) in list(_kept_state.items()):
+        if key != id(owner) or name is not None and kept_name != name:
+            continue
+        if all(tensor.numel() == 0 or allocator.held_mapped(tensor) is not None for tensor in tensors):  # (empty tensors: no memory)
+            for tensor in tensors:
+                if tensor.numel():
+                    allocator.suspend_held(tensor)
+        else:
+            del _kept_state[(key, kept_name)]
+            release_state(owner, kept_name)
+
+
+def forget_state(owner, name=None):
+    """Releases the state tensors made by state_tensors (under name, all of owner's when None) and the graphs of owner's model."""
+    for (key, kept_name) in [k for k in _kept_state if k[0] == id(owner) and (name is None or k[1] == name)]:
+        del _kept_state[(key, kept_name)]
+        release_state(owner, kept_name)
+
+
+_kept_state = {}  # (id(owner), name) -> (shapes, tensors) of state_tensors
+
+
+def _object_tensors(obj, seen=None):
+    """The CUDA tensors an object holds (attributes, lists, tuples, dicts, recursively), in a fixed order."""
+    seen = set() if seen is None else seen
+    if id(obj) in seen:
+        return []
+    seen.add(id(obj))
+    if isinstance(obj, torch.Tensor):
+        return [obj] if obj.is_cuda else []
+    if isinstance(obj, dict):
+        items = list(obj.values())
+    elif isinstance(obj, (list, tuple)):
+        items = list(obj)
+    elif hasattr(obj, "__dict__") and not isinstance(obj, (type, types.ModuleType, torch.nn.Module)):
+        items = list(vars(obj).values())
+    else:
+        return []
+    return [tensor for item in items for tensor in _object_tensors(item, seen)]
+
+
+def hold_object(obj):
+    """Moves the CUDA tensors an object holds (a graph holder: a token layout, its tables) onto held buffers in place: one held buffer per
+    storage, every tensor of the object on that storage pointed at it (tensor.set_: the same tensor objects, views included), so that
+    park_object() can give their VRAM back between generations while the CUDA graphs reading them stay. Without the VMM allocator: unchanged."""
+    from . import allocator
+    if allocator.active != "vmm":
+        return obj
+    by_storage = {}
+    for tensor in _object_tensors(obj):
+        if tensor.numel() and allocator.held_mapped(tensor) is None:
+            by_storage.setdefault(tensor.untyped_storage().data_ptr(), []).append(tensor)
+    for tensors in by_storage.values():
+        storage = tensors[0].untyped_storage()
+        held = allocator.held_empty(storage.nbytes(), tensors[0].device)
+        held.copy_(torch.empty(0, dtype=torch.uint8, device=held.device).set_(storage, 0, (storage.nbytes(),), (1,)))
+        for tensor in tensors:
+            tensor.set_(held.untyped_storage(), tensor.storage_offset(), tensor.shape, tensor.stride())
+    return obj
+
+
+def _held_storages(obj):
+    from . import allocator
+    storages = {}
+    for tensor in _object_tensors(obj):
+        if tensor.numel() and allocator.held_mapped(tensor) is not None:
+            storages.setdefault(tensor.untyped_storage().data_ptr(), tensor)
+    return list(storages.values())
+
+
+def park_object(obj):
+    """End of a generation: the VRAM of an object's held tensors (hold_object) goes back to the driver, their addresses kept (contents lost)."""
+    from . import allocator
+    for tensor in _held_storages(obj):
+        allocator.suspend_held(tensor)
+
+
+def unpark_object(obj, source):
+    """An object parked by park_object mapped again and refilled with the values of source, an object built the same way (the same tensors in
+    the same order); False when the VRAM has no room for it or source differs (the caller then uses source)."""
+    from . import allocator
+    if not all(allocator.held_mapped(tensor) is not False or allocator.resume_held(tensor) for tensor in _held_storages(obj)):
+        return False
+    targets, values = _object_tensors(obj), _object_tensors(source)
+    if len(targets) != len(values) or any(t.shape != v.shape or t.dtype != v.dtype for t, v in zip(targets, values)):
+        return False
+    for target, value in zip(targets, values):
+        target.copy_(value)
+    return True
 
 
 def run_blocks(owner, blocks, step, carry, *shared):
@@ -343,10 +468,14 @@ class _Span(torch.nn.Module):
         return carry
 
 
-def register_key(provider):
-    """provider() -> hashable: a global state that changes what blocks compute (attention mode, kernel options), part of every key."""
-    if provider not in _key_providers:
-        _key_providers.append(provider)
+def register_key(provider, scoped=False):
+    """provider() -> hashable: a global state that changes what blocks compute (attention mode, kernel options), part of every key.
+    scoped: provider(graphs) -> hashable, a state that changes what the blocks of one model compute (its experts' placement), part of the
+    keys of that model's graphs only (graphs: its BlockGraphs, .name its model id, .manager its offload object): another model's graphs
+    keep theirs when it changes."""
+    providers = _scoped_key_providers if scoped else _key_providers
+    if provider not in providers:
+        providers.append(provider)
 
 
 def register_eager(check):
@@ -444,19 +573,34 @@ def loop_turn_begin(owner, key):
     return finish
 
 
+_turn_shapes = {}  # (owner's class, its parameters' shapes and dtypes, key) -> ms: the turn time of identical blocks, the shortest measured
+
+
+def _turn_shape(owner, key):
+    return type(owner), tuple((name, tuple(p.shape), p.dtype) for name, p in owner._parameters.items() if p is not None), key
+
+
 def loop_turn_ms(owner, key):
-    """The time of the turn loop_turn_begin(owner, key) timed in the warmup of the block being captured, None if none was."""
-    return _turn_times.get(owner, {}).get(key)
+    """The time of the turn loop_turn_begin(owner, key) timed in the warmup of the block being captured, else that of an identical block
+    (same class, parameter shapes and key) measured before, None if none was."""
+    found = _turn_times.get(owner, {}).get(key)
+    return _turn_shapes.get(_turn_shape(owner, key)) if found is None else found
 
 
 def _read_turn_times(stream):
-    """A capture setup: the warmup's turn times, read once its kernels are done (one synchronization per capture: events cannot be waited
-    for while a stream records)."""
+    """A capture setup: the warmup's turn times. Events whose kernels are done are read at no cost; a block identical to one measured before
+    takes that one's time rather than wait for its own, so that only the first block of each shape synchronizes (events cannot be waited
+    for while a stream records: the GPU would idle while the capture is recorded)."""
     for owner, events in list(_turn_events.items()):
         times = _turn_times.setdefault(owner, {})
         for key, pairs in events.items():
-            pairs[-1][1].synchronize()
+            shape = _turn_shape(owner, key)
+            if not pairs[-1][1].query():
+                if shape in _turn_shapes:
+                    continue
+                pairs[-1][1].synchronize()
             times[key] = min(start.elapsed_time(end) for start, end in pairs)
+            _turn_shapes[shape] = min(times[key], _turn_shapes.get(shape, times[key]))
     _turn_events.clear()
 
 
@@ -646,7 +790,8 @@ def _adoptable(tensor, owner):
     static = _static_storages.get(_storage(tensor)) if tensor.is_cuda else None
     return (type(tensor) is torch.Tensor and tensor.is_cuda and not tensor.requires_grad and tensor.storage_offset() == 0 and
             torch._debug_has_internal_overlap(tensor) == 0 and tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size() and
-            allocator.owns_tensor(tensor) and (static is None or static._mm_graphs() is owner))
+            (allocator.owns_tensor(tensor) or allocator.held_mapped(tensor) is not None)  # or a held buffer (its holder keeps it: never reused)
+            and (static is None or static._mm_graphs() is owner))
 
 
 def _movable(leaf, static):
@@ -1032,6 +1177,7 @@ class BlockGraphs:
         # graphs are gone, so are the records that weights_key keeps on the blocks; alive(weights key) -> whether the weights it names may still
         # be used (a graph kept between generations, GRAPH_CACHE, of weights gone could never replay again)
         self.name, self.weights_key, self.weight_tensors, self.extra_inputs, self.ready = name, weights_key, weight_tensors, extra_inputs, ready
+        self.manager = None  # weakref of its offload object, for the scoped key providers (register_key(scoped=True))
         # resumable(module): while not ready(), whether the graphs kept for module may replay (a stage whose weights stay where they are)
         self.resumable, self.suspended_bytes = lambda module: False, 0
         self.forget, self.alive = forget, alive
@@ -1040,6 +1186,7 @@ class BlockGraphs:
         self.parked = False  # its model's offload object is parked (offload.park): its graphs idle
         self.rebuilt = 0  # executables made again from their templates since the model was last loaded (Graph)
         self.verbose = verbose
+        self.first_calls = []  # verbose 2: (block, warm-up host s, its GPU events, capture host s, reads checked) of first calls, reported once their GPU work is done
         self.reported, self.captures = False, 0
         self.checked = set()  # (block, method, signature) whose capture checked the reads
         self.blas = {}  # (block, method, signature) -> whether its eager warmup used cuBLAS (its capture stream then needs the workspaces)
@@ -1126,7 +1273,7 @@ class BlockGraphs:
             self.forget()
         if self.verbose >= 2:
             outside = {_storage(buffer): buffer.untyped_storage().nbytes() for buffer in self.static.values() if not allocator.in_pool(buffer, self.pool)
-                       and not (self.side_suspended and allocator.in_pool(buffer, self.side_pool))}
+                       and not (self.side_suspended and allocator.in_pool(buffer, self.side_pool)) and allocator.held_mapped(buffer) is not False}  # (suspended held buffers: no VRAM)
             tqdm.write(f"[MMGP] CUDA graphs of '{self.name}' kept while unloaded, for {len(settings)} generation setting(s) ({len(kept)} passes): "
                        f"{len(self.entries)} graphs ({self.captured} captured and {self.rebuilt} rebuilt from their templates since the last load), "
                        f"{sum(outside.values()) / 2**20:.1f} MiB of their static buffers stay in VRAM.")
@@ -1242,7 +1389,7 @@ class BlockGraphs:
         memo = self.memo.get((id(module), id(args[0]) if args else None)) if not kwargs else None
         if (memo is not None and memo[0] is method and len(memo[1]) == len(args) and all(a is b for a, b in zip(args, memo[1]))
                 and all(p is None or a.data_ptr() == p for a, p in zip(args, memo[2]))):
-            weights, providers = self.weights_key(module), tuple(provider() for provider in _key_providers)
+            weights, providers = self.weights_key(module), self._key_values()
             entry = memo[5]
             # its weights key is the same tuple object while the weights stay where they are (_graph_weights_key); an evicted graph leaves memo
             if (weights[0] is memo[3][0] and weights[1:] == memo[3][1:] and providers == memo[4] and not self.extra_inputs(module)
@@ -1276,7 +1423,7 @@ class BlockGraphs:
             raise ValueError(f"CUDA graph block call of '{self.name}' ({type(module).__name__}): argument {name} is a view whose elements share memory "
                              f"(shape {tuple(leaf.shape)}, stride {leaf.stride()}, e.g. from expand), which a graph's static buffer cannot hold. Pass the "
                              f"unexpanded tensor and expand it inside the block's forward (no cost), or make it contiguous before the call.") from None
-        key = (id(module), spec if _SPEC_HASHABLE else repr(spec), signature, extra_signature, self.weights_key(module), tuple(provider() for provider in _key_providers), tuple(static_key), method)
+        key = (id(module), spec if _SPEC_HASHABLE else repr(spec), signature, extra_signature, self.weights_key(module), self._key_values(), tuple(static_key), method)
         keys = self.keys.setdefault(id(module), {})
         entry = self.entries.get(key, None)
         lifetimes = None
@@ -1313,6 +1460,12 @@ class BlockGraphs:
                 with allocator.graph_warmup(self.pool):
                     plan = allocator.OutputPlan(self.pool)
                     try:
+                        if self.verbose >= 2: # the warm-up's host time (its weights' load included) and GPU time, then its capture's host time
+                            self._report_first_calls()
+                            timing = [time.perf_counter(), (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))]
+                            timing[1][0].record()
+                        else:
+                            timing = None
                         blas_key = (id(module), method, None if module.__dict__.get("_mm_graph_check_once", False) else signature)
                         try:
                             if blas_key in self.blas:  # decided at an earlier capture of the same call
@@ -1327,6 +1480,9 @@ class BlockGraphs:
                         except BaseException as error:
                             _name_phase(error, f"CUDA graph warmup of a block of '{self.name}' ({type(module).__name__}) failed")
                             raise
+                        if timing is not None:
+                            timing[1][1].record()
+                            timing.append(time.perf_counter())
                         plan.pause()
                         if consumed:
                             # An escaped warmup result must not retain pages loaned by a static input: the preceding graph may
@@ -1343,10 +1499,13 @@ class BlockGraphs:
                         # Returned views keep execution storage alive: capture them with the ordinary owner's version counter.
                         self._capture_lifetimes, self._capture_output_plan = consumed, plan
                         shared = [leaves[index] for index in consumed if allocator.storage_shared(leaves[index])]
+                        capture_started, self._capture_checked = time.perf_counter(), False
                         entry = self._leave_shared_chunks(shared) if shared else self._capture_room(module, forward, leaves, spec, signature, extras, extra_signature, out, static_key, buffers, not retained_output, self.blas[blas_key])
                         if entry is None and self._capture_output_plan is not None:  # a different allocation trace must not replay the proposed aliases
                             self._capture_output_plan = None
                             entry = self._capture_room(module, forward, leaves, spec, signature, extras, extra_signature, out, static_key, buffers, not retained_output, self.blas[blas_key])
+                        if timing is not None:
+                            self.first_calls.append((f"{type(module).__name__} #{self.captured + 1}", timing[2] - timing[0], timing[1], time.perf_counter() - capture_started, self._capture_checked, timing[0], diagnostics.key_change(key, [k for k in keys if k != key], _KEY_PARTS)))
                         if entry:
                             self.entries[key] = entry
                             entry.pass_key = _pass_of(leaves)
@@ -1458,10 +1617,12 @@ class BlockGraphs:
             for tensor in tensors:
                 tensor.set_(copy, tensor.storage_offset(), tensor.shape, tensor.stride())
             del storage
-        left = allocator.pool_live(self.pool) - live - kept
+        after = allocator.pool_live(self.pool)
+        left = after - live - kept
         if left:
             raise RuntimeError(f"A pooled stage of '{self.name}' kept {left} allocation(s) in the graph pool beyond its outputs (a cache filled or a tensor "
-                               f"stored elsewhere), which the next graph replay would overwrite: fill such caches outside the stage.")
+                               f"stored elsewhere), which the next graph replay would overwrite: fill such caches outside the stage. (Pool allocations "
+                               f"{live} before, {after} after, {kept} outputs kept; a capture running: {allocator.capture_running()}.)")
         return out
 
     def _consumable(self, args, kwargs, leaves, positions, buffers):
@@ -1610,8 +1771,9 @@ class BlockGraphs:
                 if state:
                     self.static[key] = _buffer_alias(source)
                     self.state_keys.add(key)
-                elif (source is not None and (allocator.in_pool(source, self.pool) if pooled else allocator.in_pool(source, side) if side is not None
-                                            else not (late and allocator.in_pool(source, self.pool)))
+                elif (source is not None and (getattr(source, "_mm_state_ring", False)  # a dynamic state ring's tensor, dropped by the ring before it frees it
+                                              or (allocator.in_pool(source, self.pool) if pooled else allocator.in_pool(source, side) if side is not None
+                                                  else not (late and allocator.in_pool(source, self.pool))))
                         and _adoptable(source, self)):
                     self.static[key] = _buffer_alias(source)
                     self.borrowed.add(key)
@@ -1699,7 +1861,12 @@ class BlockGraphs:
         versions = [static._version for static in entry.static]
         # a module whose calls read the same tensors whatever their shapes (_mm_graph_check_once, e.g. an LLM's decoding passes of any length)
         # has its reads checked at its first capture only
-        checked_key = (id(module), getattr(forward, "__func__", forward), None if module.__dict__.get("_mm_graph_check_once", False) else signature)
+        # per code path: blocks of the same structure (their submodules' classes, e.g. a model's 50 identical blocks, not a full-attention
+        # and a linear-attention layer of one class) run the same operations, so one check covers them all
+        path = module.__dict__.get("_mm_graph_path")
+        if path is None:
+            path = module._mm_graph_path = tuple(type(child) for child in module.modules())
+        checked_key = (path, getattr(forward, "__func__", forward), None if module.__dict__.get("_mm_graph_check_once", False) else signature)
         if checked_key in self.checked:
             check = contextlib.nullcontext()
         else:  # costly (each operation goes through Python): once per code path, which other weights capture again
@@ -1707,6 +1874,7 @@ class BlockGraphs:
             allowed.update(_storage(t) for tensors in self.state.values() for t in tensors)
             allowed.update(_storage(t) for t in self.weight_tensors(module) if t.is_cuda)
             check = _ReadCheck(allowed)
+            self._capture_checked = True
         if self.pool is None:
             self.pool = torch.cuda.graph_pool_handle()
         entry.graph = Graph(self)
@@ -1809,8 +1977,22 @@ class BlockGraphs:
                     _reported.add(("capture again", self.name))
                     tqdm.write(f"[MMGP] VRAM short during a CUDA graph capture of '{self.name}': captured again once memory was freed.")
 
+    def _key_values(self):
+        # the key providers' values: the global ones, then those of this model's own state (scoped)
+        return tuple(provider() for provider in _key_providers) + tuple(provider(self) for provider in _scoped_key_providers)
+
+    def _report_first_calls(self, wait=False):
+        # verbose 2: the first calls timed whose warm-up GPU work is done (all of them with wait), one line each
+        while self.first_calls and (wait or self.first_calls[0][2][1].query()):
+            name, warm, events, capture, checked, started, change = self.first_calls.pop(0)
+            events[1].synchronize()
+            tqdm.write(f"[MMGP] '{self.name}' first call of {name} at {started:.3f} s ({change}): eager warm-up {warm * 1e3:.0f} ms of host time, {events[0].elapsed_time(events[1]):.0f} ms on the GPU; "
+                       f"capture {capture * 1e3:.0f} ms of host time{' (its reads checked, each operation through Python)' if checked else ''}")
+
     def _replay(self, entry, leaves, extras):
         from . import allocator
+        if self.first_calls:
+            self._report_first_calls(wait=True)
         for key in entry.static_key[len(entry.static) + len(entry.extra_static):]:
             if key in self.borrowed:
                 allocator.prepare_reuse(self.static[key])

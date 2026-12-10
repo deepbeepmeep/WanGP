@@ -205,8 +205,9 @@ class Showrunner:
         doc = production.snapshot()
         shot = model.find(doc["shots"], shot_id, "shot")
         take = model.find(shot["takes"], take_id, "take")
-        lines = [line["line"] for line in shot.get("dialogue") or [] if str(line.get("line") or "").strip()]
-        if not lines or take.get("kind") != "video" or not take.get("has_audio") or (take.get("settings") or {}).get("audio_guide") \
+        lines = [line["line"] for line in shot.get("dialogue") or [] if str(line.get("line") or "").strip()
+                 and (not shot.get("staged") or model.says(model.shot_prompt(shot), line["line"]))]  # a shot staged in 3D says the lines its staging wrote into its prompt
+        if not lines or take.get("kind") != "video" or not take.get("has_audio") or (take.get("settings") or {}).get("audio_guide") and not shot.get("staged") \
                 or not templates.model_speaks(doc, shot, templates.resolve(self.catalog(doc), shot["generation"].get("template"))):
             return None
         if listening:
@@ -350,7 +351,8 @@ class Showrunner:
             with self.host.gpu_turn(context.cancelled):  # never beside a language model, after the showrunners at work
                 workspace = self.host.production_workspace(production.snapshot()["title"], production.folder / "media")
                 made = self.host.upscale_video(production.resolve(version["path"]), upscaler["id"], multiplier, workspace,
-                                               on_progress=lambda update: publish(progress=getattr(update, "progress", None), status=getattr(update, "status", "")))
+                                               on_progress=lambda update: publish(progress=getattr(update, "progress", None), status=getattr(update, "status", ""),
+                                                                                  step=getattr(update, "current_step", None), steps=getattr(update, "total_steps", None)))
             source = production.resolve(version["path"])
             out = source.with_name(f"{source.stem}-{upscaler['id']}{f'-x{multiplier:g}' if multiplier else ''}{made.suffix}")
             shutil.move(str(made), out)
@@ -668,8 +670,8 @@ class Showrunner:
             raise ValueError("This shot has no take with saved settings yet: use Render now.")
         tier = take.get("tier")
         ends = {"image_start", "image_end"}
-        if shot.get("continues") or shot.get("start_from") or shot.get("end_on") or ends & set(take["settings"]) or ends & set(shot["generation"].get("settings") or {}) or shot.get("audio_slice") or templates.own_audio(shot):
-            # Rebuild the shot with the current pictures and audio, including its excerpt of the current song.
+        if shot.get("continues") or shot.get("start_from") or shot.get("end_on") or ends & set(take["settings"]) or ends & set(shot["generation"].get("settings") or {}) or shot.get("audio_slice") or templates.own_audio(shot) or shot.get("staged"):
+            # Rebuild the shot with the current pictures and audio, including its excerpt of the current song (a shot staged in 3D: with its staging's settings as they are now).
             self.render_directly(production_id, [shot_id], final=tier == "final", new_seed=True if new_seed else take["settings"].get("seed", False))
             return {"shot": shot_id, "status": "rendering"}
         settings = production.resolve_settings(take["settings"])

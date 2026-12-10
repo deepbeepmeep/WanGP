@@ -86,13 +86,13 @@ def norm_rope(x, weight, cos, sin, eps, heads, dim, stride_dim=None):
 
 
 @triton.jit(do_not_specialize=("TABLE_WIDTH",), do_not_specialize_on_alignment=("TABLE_WIDTH",))
-def _append_kernel(RAW, COS, SIN, SEQUENCE, TABLE, RAW_RING, COS_RING, SIN_RING, POOL, WEIGHT, TABLE_WIDTH, EPS: tl.constexpr, D: tl.constexpr, ROTARY: tl.constexpr, RATIO: tl.constexpr, PER_PAGE: tl.constexpr,
-                   RING: tl.constexpr, WRITE_RINGS: tl.constexpr, PDL: tl.constexpr = False):
-    """One program per token of the pass: the pooled key of the block it completes into the paged cache, its rows into the rings. A member before the pass is read from the rings, which
-    the programs of this launch do not overwrite: the tokens of the pass and the RATIO - 1 before them fit in the rings, or WRITE_RINGS is off."""
+def _append_kernel(RAW, COS, SIN, SEQUENCE, TABLE, RAW_RING, COS_RING, SIN_RING, POOL, WEIGHT, TABLE_WIDTH, REAL, EPS: tl.constexpr, D: tl.constexpr, ROTARY: tl.constexpr, RATIO: tl.constexpr, PER_PAGE: tl.constexpr,
+                   RING: tl.constexpr, WRITE_RINGS: tl.constexpr, PADDED: tl.constexpr = False, PDL: tl.constexpr = False):
+    """One program per token of the pass (those of its REAL rows: a padded pass's others write nothing): the pooled key of the block it completes into the paged cache, its rows into the rings. A member before the pass is read from the rings, which the programs of this launch do not overwrite: the tokens of the pass and the RATIO - 1 before them fit in the rings, or WRITE_RINGS is off."""
     row = tl.program_id(0); pdl.start(PDL); pdl.wait(PDL)
-    position = tl.load(SEQUENCE + row).to(tl.int32)
-    dims = tl.arange(0, D)
+    if PADDED:
+        if row >= tl.load(REAL): return
+    position = tl.load(SEQUENCE + row).to(tl.int32); dims = tl.arange(0, D)
     block = position // RATIO
     page_index = block // PER_PAGE
     if ((position + 1) % RATIO == 0) & (page_index < TABLE_WIDTH):
@@ -134,19 +134,19 @@ def _append_kernel(RAW, COS, SIN, SEQUENCE, TABLE, RAW_RING, COS_RING, SIN_RING,
         tl.store(SIN_RING + ring * ROTARY + turns, tl.load(SIN + row * ROTARY + turns))
 
 
-def append_index(raw, cos, sin, sequence, table, raw_ring, cos_ring, sin_ring, pool, weight, ratio, eps):
-    """raw [tokens, dim] in a float dtype Triton reads; the rows of the pass into the rings, the pooled keys of the blocks it completes into pool [pages, page // ratio, dim] (table: the pages of the sequence)."""
+def append_index(raw, cos, sin, sequence, table, raw_ring, cos_ring, sin_ring, pool, weight, ratio, eps, real=None):
+    """raw [tokens, dim] in a float dtype Triton reads; the rows of the pass into the rings, the pooled keys of the blocks it completes into pool [pages, page // ratio, dim] (table: the pages of the sequence). real: int32 [1] on the device, the rows of a padded pass that are the prompt's (the others write nothing); None: all of them."""
     tokens, dim = raw.shape
     assert raw.is_cuda and cos.is_cuda and sin.is_cuda and sequence.is_cuda and table.is_cuda and raw_ring.is_cuda and pool.is_cuda and weight.is_cuda
     rotary, ring = cos.shape[1], raw_ring.shape[0]
     fits = tokens + ratio - 1 <= ring
-    _append_kernel[(tokens,)](raw, cos, sin, sequence, table, raw_ring, cos_ring, sin_ring, pool, weight, table.shape[0], eps, dim, rotary, ratio, pool.shape[1], ring, fits, PDL=pdl.enabled(raw.device), num_warps=2,
+    _append_kernel[(tokens,)](raw, cos, sin, sequence, table, raw_ring, cos_ring, sin_ring, pool, weight, table.shape[0], sequence if real is None else real, eps, dim, rotary, ratio, pool.shape[1], ring, fits, real is not None, PDL=pdl.enabled(raw.device), num_warps=2,
                               num_stages=1, launch_pdl=pdl.enabled(raw.device))
-    if not fits:  # a long pass: the end of it, after the programs that read the rings
-        rows = sequence[-ring:] % ring
-        raw_ring[rows] = raw[-ring:].float()
-        cos_ring[rows] = cos[-ring:]
-        sin_ring[rows] = sin[-ring:]
+    if not fits:  # a long pass: the end of it, after the programs that read the rings (of a padded pass, its last real rows: the first one repeated where they are fewer than the ring)
+        last = slice(-ring, None) if real is None else (real.long() - ring + torch.arange(ring, device=raw.device)).clamp_min(0); rows = sequence[last] % ring
+        raw_ring[rows] = raw[last].float()
+        cos_ring[rows] = cos[last]
+        sin_ring[rows] = sin[last]
     torch.autograd.graph.increment_version((raw_ring, cos_ring, sin_ring, pool))
 
 
@@ -188,8 +188,8 @@ def _radix_digit(source, stride, count, threshold, above, BUDGET, SHIFT: tl.cons
     return threshold | (digit << SHIFT), above + tl.sum(tl.where(bins > digit, total, 0), axis=0)
 
 
-@triton.jit(do_not_specialize=("STRIDE", "BUDGET", "ENTRIES", "SINK", "CAP"), do_not_specialize_on_alignment=("STRIDE", "BUDGET", "ENTRIES", "SINK", "CAP"))
-def _select_kernel(SCORES, SEQUENCE, RING_START, IDS, COUNTS, LIST_KEYS, LIST_IDS, STRIDE, BUDGET, ENTRIES, SINK, CAP, RATIO: tl.constexpr, C: tl.constexpr, SAMPLE: tl.constexpr, PDL: tl.constexpr = False):
+@triton.jit(do_not_specialize=("STRIDE", "BUDGET", "ENTRIES", "SINK", "CAP", "RECENT"), do_not_specialize_on_alignment=("STRIDE", "BUDGET", "ENTRIES", "SINK", "CAP", "RECENT"))
+def _select_kernel(SCORES, SEQUENCE, RING_START, IDS, COUNTS, LIST_KEYS, LIST_IDS, STRIDE, BUDGET, ENTRIES, SINK, CAP, RECENT, RATIO: tl.constexpr, C: tl.constexpr, SAMPLE: tl.constexpr, PDL: tl.constexpr = False):
     """Per query, the list of its best BUDGET complete blocks in ascending order and its incomplete block, and three counts: the entries of the list, those in the sink, and those before the
     ring. SCORES as int32: their bits order them, being sums of relus (a negative zero is a zero). Radix selection of the threshold: the exponent, then the mantissa. Beyond a few chunks of
     scores, every SAMPLE-th score bounds the threshold from below, and only the scores above the bound (about 3 BUDGET, whatever the context) are read again; the rare query whose bound was
@@ -237,7 +237,7 @@ def _select_kernel(SCORES, SEQUENCE, RING_START, IDS, COUNTS, LIST_KEYS, LIST_ID
     written = 0
     seen = 0
     sink = 0
-    ring_start = tl.load(RING_START)
+    ring_start = tl.maximum(tl.load(RING_START), tl.where(RECENT > 0, (tl.maximum(position + 1 - RECENT, SINK) + 31) // 32 * 32, 0))  # RECENT > 0 (row rings): the query's own start, kv_formats.TILE-aligned as ring_start()
     before_ring = 0
     for start in tl.range(0, count, C):
         index = start + lanes
@@ -264,9 +264,9 @@ def _select_kernel(SCORES, SEQUENCE, RING_START, IDS, COUNTS, LIST_KEYS, LIST_ID
     tl.store(COUNTS + query * 3 + 2, before_ring)
 
 
-def select_blocks(q, pool, table, sequence, budget, ratio, ring_start=None, sink=0, precision=PRECISION):
+def select_blocks(q, pool, table, sequence, budget, ratio, ring_start=None, sink=0, precision=PRECISION, recent=0):
     """(ids [queries, budget + 1] int32, counts [queries, 3] int32): the selection of each query q [queries, heads, dim] float32 at positions sequence [queries] over the blocks of pool through table, as
-    _select_kernel writes it. ring_start: one int32 for the sequence, or None without overlay."""
+    _select_kernel writes it. ring_start: one int32 for the sequence, or None without overlay; recent > 0 (row rings): each query's ring starts recent positions before it, at ring_start at the lowest."""
     queries, heads, dim = q.shape
     assert q.is_cuda and pool.is_cuda and table.is_cuda and sequence.is_cuda
     device, per_page = q.device, pool.shape[1]
@@ -279,7 +279,7 @@ def select_blocks(q, pool, table, sequence, budget, ratio, ring_start=None, sink
     ring = torch.full((1,), 1 << 30, dtype=torch.int32, device=device) if ring_start is None else ring_start
     capacity = max(LIST_FACTOR * budget, SELECT_CHUNK)
     listed_keys, listed_ids = torch.empty(2, queries, capacity, dtype=torch.int32, device=device) if stride > 2 * SELECT_CHUNK else (ids, ids)  # a table this short reads the scores only
-    _select_kernel[(queries,)](scores.view(torch.int32), sequence, ring, ids, counts, listed_keys, listed_ids, stride, budget, budget + 1, sink, capacity, ratio, SELECT_CHUNK, SELECT_SAMPLE, PDL=pdl.enabled(q.device), num_warps=SELECT_WARPS,
+    _select_kernel[(queries,)](scores.view(torch.int32), sequence, ring, ids, counts, listed_keys, listed_ids, stride, budget, budget + 1, sink, capacity, recent if ring_start is not None else 0, ratio, SELECT_CHUNK, SELECT_SAMPLE, PDL=pdl.enabled(q.device), num_warps=SELECT_WARPS,
                                num_stages=1, launch_pdl=pdl.enabled(q.device))
     return ids, counts
 
@@ -496,7 +496,7 @@ def attend_selected(q, q_full, ids, counts, sequence, table, module, base, ring_
     groups = heads // module.num_kv_heads
     _attend_kernel[(queries, module.num_kv_heads, chunks)](q, k_cache, v_cache, k_scale, v_scale, k_min, v_min, *overlay, ids, counts, sequence, table, base if has_overlay else dummy, ring_start if has_overlay else dummy, partial, maximum, denominator,
                                                            ids.shape[1], table.shape[0], triton.cdiv(module.top_blocks, chunks), heads, module.num_kv_heads, dim, page, module.ratio, chunks, triton.next_power_of_2(groups), TILE_TOKENS, module.scale, k_bits, k_asym, v_bits, v_asym,
-                                                           has_overlay, layout.sink_tokens(page) if has_overlay else 0, max(layout.recent_tokens, TILE_TOKENS) if has_overlay else TILE_TOKENS, PRECISION if precision == SPLIT_BF16 else precision, precision == SPLIT_BF16, PDL=pdl.enabled(device), num_warps=4, num_stages=1,
+                                                           has_overlay, layout.sink_tokens(page) if has_overlay else 0, max(layout.slots, TILE_TOKENS) if has_overlay else TILE_TOKENS, PRECISION if precision == SPLIT_BF16 else precision, precision == SPLIT_BF16, PDL=pdl.enabled(device), num_warps=4, num_stages=1,
                                                            launch_pdl=pdl.enabled(device))
     output = torch.empty(queries, heads * dim, dtype=dtype, device=device) if output is None else output
     _reduce_gate_kernel[(queries * heads,)](partial, maximum, denominator, q_full, output, chunks, dim, PDL=pdl.enabled(device), num_warps=4, num_stages=1, launch_pdl=pdl.enabled(device))

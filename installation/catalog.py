@@ -9,6 +9,9 @@ import sys
 from pathlib import Path
 
 
+COMPONENT_ENVIRONMENT = {"FLASH_ATTENTION_TRITON_AMD_ENABLE", "FLASH_ATTENTION_USE_SYSTEM_AITER", "AITER_USE_SYSTEM_TRITON", "AITER_TRITON_ONLY"}
+
+
 class CatalogError(ValueError):
     pass
 
@@ -152,7 +155,7 @@ def component_commands(data, group, key, platform=None, python_key=None, amd_tar
             args.append(token)
         elif not args and re.fullmatch(r"[A-Z_][A-Z_0-9]*=.*", token):
             name, value = token.split("=", 1)
-            if name != "FLASH_ATTENTION_TRITON_AMD_ENABLE":
+            if name not in COMPONENT_ENVIRONMENT:
                 raise CatalogError(f"Unsupported recipe environment variable: {name}")
             environment[name] = value
         elif token in ("|", "||", ";", ">", ">>", "<") or "{pip}" in token or re.search(r"\{[a-z_]+\}", token):

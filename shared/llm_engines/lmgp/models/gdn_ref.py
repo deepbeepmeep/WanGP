@@ -88,6 +88,11 @@ def mixer(block, x):
         qkvz = torch.cat((block.attn_qkv(x)[0], block.attn_gate(x)[0]), -1).to(torch.bfloat16).index_select(1, columns)
         ab = torch.cat((block.ssm_alpha(x)[0].float().index_select(1, heads), block.ssm_beta(x)[0].float().index_select(1, heads)), -1).contiguous()
         parts.gdn_gating(ab, a_log, dt_bias, gate, beta)
+    real = context.real_rows if context.is_prefill and not verify else None  # a padded prompt pass: its rows after the real ones leave the states as they are
+    if real is not None:  # no decay and no update (gate 0, beta 0): the recurrence leaves the state untouched past the real rows
+        padded = (torch.arange(tokens, device=device) >= real)[:, None]
+        gate.masked_fill_(padded, 0.0)
+        beta.masked_fill_(padded, 0.0)
     conv_out = torch.empty(tokens, CHANNELS, dtype=torch.bfloat16, device=device)
     core, out = torch.empty(tokens, VALUES, dtype=torch.bfloat16, device=device), torch.empty(tokens, VALUES, dtype=torch.bfloat16, device=device)
     if verify or tokens == 1 and previous:  # a verification (records, the states left as they are) or a decoding pass (in place)
@@ -98,7 +103,10 @@ def mixer(block, x):
         if not previous:
             history.zero_()
             state.zero_()
+        old = None if real is None else history.clone()
         parts.gdn_conv_prefill(qkvz, conv_weight, history, conv_out)
+        if old is not None:  # the history of the last 3 real rows, as the kernel leaves it after a pass of them alone (older history where they are fewer)
+            history.copy_(torch.cat((old, qkvz[:, :CHANNELS])).index_select(0, real.long() + torch.arange(3, device=device)))
         parts.gdn_prefill(conv_out, gate, beta, state, core)
     parts.gdn_out_norm(core, qkvz[:, CHANNELS:], norm, out)
     write = block._stream_write

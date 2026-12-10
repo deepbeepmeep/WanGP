@@ -242,9 +242,9 @@ def resolve_prompt_enhancer_speculative_decoding(enhancer_enabled: Any, value: A
         return 0, "Speculative Decoding disabled automatically because the selected model does not support it."
     if total_vram_gb is None:
         try:
-            import torch
+            from mmgp import runtime
 
-            total_vram_gb = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024 ** 3)
+            total_vram_gb = runtime.vram_capacity() / (1024 ** 3)  # a shared-memory GPU's own memory, not the RAM Windows lends it
         except Exception:
             total_vram_gb = 0
     bonsai = enhancer_no == ENHANCER_QWEN38_27B and qwen_backend in BONSAI_QUANTIZATIONS

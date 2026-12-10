@@ -75,6 +75,12 @@ from shared.deepy.config import (
     DEEPY_KV_CACHE_QUANTIZATION_AUTO,
     DEEPY_KV_CACHE_QUANTIZATION_KEY,
     DEEPY_VRAM_MODE_KEY,
+    DEEPY_RESERVED_RAM_KEY,
+    DEEPY_RESERVED_RAM_OFF,
+    DEEPY_RESERVED_RAM_BASE,
+    DEEPY_RESERVED_RAM_EXPERTS,
+    DEEPY_RESERVED_RAM_HOT,
+    DEEPY_RESERVED_RAM_HOT_GB,
     DEEPY_VRAM_MODE_ALWAYS_LOADED,
     DEEPY_VRAM_MODE_UNLOAD,
     DEEPY_VRAM_MODE_UNLOAD_ON_REQUEST,
@@ -121,6 +127,7 @@ from shared.deepy.config import (
     normalize_deepy_prime_guidance,
     normalize_deepy_prime_mcp_servers,
     normalize_deepy_vram_mode,
+    normalize_deepy_reserved_ram,
     normalize_deepy_type,
     set_deepy_runtime_config,
     split_deepy_mode,
@@ -549,7 +556,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         self.perc_reserved_mem_max_choice = gr.Slider(
                             0, 80, value=self.server_config.get("perc_reserved_mem_max", 0), step=5,
                             label="Reserved RAM for Pinning (% of RAM, 0 = Auto)",
-                            info="Auto: 40% on Windows, 60% on Linux. Same as the command line --perc-reserved-mem-max (a fraction, e.g. 0.4), which takes precedence, and as the environment variable perc_reserved_mem_max, which this setting overrides.",
+                            info="Auto: 40% on Windows, 60% on Linux and on PCs whose GPU shares the system's memory (RTX Spark). Same as the command line --perc-reserved-mem-max (a fraction, e.g. 0.4), which takes precedence, and as the environment variable perc_reserved_mem_max, which this setting overrides.",
                         )
                     self.llm_cpu_compute_choice = gr.Dropdown(
                         choices=[("Auto: the CPU helps when it is faster on this PC (recommended)", "auto"),
@@ -789,6 +796,16 @@ class ConfigTabPlugin(WAN2GPPlugin):
                             ],
                             value=normalize_deepy_vram_mode(self.server_config.get(DEEPY_VRAM_MODE_KEY, DEEPY_VRAM_MODE_UNLOAD)),
                             label="Deepy VRAM Loading Mode (the longer Deepy stays in VRAM, the less time it takes Deepy to resume thinking after a gen or a user turn)",
+                        )
+                        self.deepy_reserved_ram_choice = gr.Dropdown(
+                            choices=[("Disabled", DEEPY_RESERVED_RAM_OFF), ("Base Model", DEEPY_RESERVED_RAM_BASE),
+                                     ("Base Model and Most Used Experts (as many as VRAM can hold)", DEEPY_RESERVED_RAM_HOT),
+                                     *[(f"Base Model and Most Used Experts ({gb} GB)", f"{DEEPY_RESERVED_RAM_HOT}:{gb}") for gb in DEEPY_RESERVED_RAM_HOT_GB],
+                                     ("Base Model and All Experts", DEEPY_RESERVED_RAM_EXPERTS)],
+                            value=normalize_deepy_reserved_ram(self.server_config.get(DEEPY_RESERVED_RAM_KEY, DEEPY_RESERVED_RAM_OFF)),
+                            label="Keep Deepy in Reserved RAM",
+                            info="Deepy's model stays in RAM while other models run, so it is back in VRAM at full speed after a generation. That RAM is taken from what the generation models can pin. "
+                                 "Experts: for Qwen3.8 Flash-Next and Qwen4, whose experts are most of their size; the most used ones are those Deepy keeps in VRAM, the others stay in RAM as long as Windows leaves them.",
                         )
                     with gr.Group(visible=deepy_type_default != DEEPY_TYPE_DISABLED and not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS) as self.deepy_context_row:
                         with gr.Row():
@@ -1202,7 +1219,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             self.enhancer_enabled_choice, self.enhancer_quantization_choice, self.enhancer_speculative_decoding_choice, self.enhancer_speculative_tokens_choice, self.enhancer_mode_choice,
             self.prompt_enhancer_temperature_choice, self.prompt_enhancer_top_p_choice, self.prompt_enhancer_randomize_seed_choice,
             self.matanyone_version_choice, self.whisper_model_choice, self.background_removal_model_choice,
-            self.deepy_type_choice, self.deepy_vram_mode_choice, self.deepy_voice_language_choice, self.voice_mode_choice, self.deepy_allow_read_file_system_choice, self.deepy_file_system_paths_choice, self.deepy_read_everywhere_choice,
+            self.deepy_type_choice, self.deepy_vram_mode_choice, self.deepy_reserved_ram_choice, self.deepy_voice_language_choice, self.voice_mode_choice, self.deepy_allow_read_file_system_choice, self.deepy_file_system_paths_choice, self.deepy_read_everywhere_choice,
             self.deepy_context_tokens_choice, self.deepy_kv_cache_quantization_choice, self.deepy_kv_cache_exact_choice, self.deepy_compaction_type_choice, self.deepy_repetition_penalty_choice, self.deepy_kept_kv_caches_choice, self.deepy_route_tail_skip_choice, self.deepy_fast_cpu_experts_choice, self.deepy_qwen4_uncensored_choice, self.deepy_fast_context_reading_choice, self.deepy_zero_custom_system_prompt_choice, self.deepy_prime_custom_system_prompt_choice, self.deepy_prime_mcp_servers_choice, self.deepy_mcp_auto_discover_paths_choice, self.deepy_python_sandbox_choice, self.python_apps_choice, self.deepy_web_search_choice, self.deepy_advanced_transcription_choice, self.deepy_transcription_terms_choice, self.civitai_api_key_choice, self.civitai_api_key_secure_choice, self.huggingface_token_choice, self.huggingface_token_secure_choice,
             self.video_container_choice, self.video_output_codec_choice, self.video_hardware_encoding_choice, self.background_video_save_choice, self.rgba_video_output_choice, self.hdr_video_crf_choice, self.image_output_codec_choice, self.audio_output_codec_choice, self.audio_stand_alone_output_codec_choice,
             self.metadata_choice, self.embed_source_images_choice,
@@ -1330,7 +1347,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             enhancer_enabled_choice, enhancer_quantization_choice, enhancer_speculative_decoding_choice, enhancer_speculative_tokens_choice, enhancer_mode_choice,
             prompt_enhancer_temperature_choice, prompt_enhancer_top_p_choice, prompt_enhancer_randomize_seed_choice,
             matanyone_version_choice, whisper_model_choice, background_removal_model_choice,
-            deepy_type_choice, deepy_vram_mode_choice, deepy_voice_language_choice, voice_mode_choice, deepy_allow_read_file_system_choice, deepy_file_system_paths_choice, deepy_read_everywhere_choice,
+            deepy_type_choice, deepy_vram_mode_choice, deepy_reserved_ram_choice, deepy_voice_language_choice, voice_mode_choice, deepy_allow_read_file_system_choice, deepy_file_system_paths_choice, deepy_read_everywhere_choice,
             deepy_context_tokens_choice, deepy_kv_cache_quantization_choice, deepy_kv_cache_exact_choice, deepy_compaction_type_choice, deepy_repetition_penalty_choice, deepy_kept_kv_caches_choice, deepy_route_tail_skip_choice, deepy_fast_cpu_experts_choice, deepy_qwen4_uncensored_choice, deepy_fast_context_reading_choice, deepy_zero_custom_system_prompt_choice, deepy_prime_custom_system_prompt_choice, deepy_prime_mcp_servers_choice, deepy_mcp_auto_discover_paths_choice, deepy_python_sandbox_choice, python_apps_choice, deepy_web_search_choice, deepy_advanced_transcription_choice, deepy_transcription_terms_choice, civitai_api_key_choice, civitai_api_key_secure_choice, huggingface_token_choice, huggingface_token_secure_choice,
             video_container_choice, video_output_codec_choice, video_hardware_encoding_choice, background_video_save_choice, rgba_video_output_choice, hdr_video_crf_choice, image_output_codec_choice, audio_output_codec_choice, audio_stand_alone_output_codec_choice,
             metadata_choice, embed_source_images_choice,
@@ -1548,6 +1565,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
                 })
             if not deepy_remote:
                 new_server_config[DEEPY_VRAM_MODE_KEY] = normalize_deepy_vram_mode(deepy_vram_mode_choice)
+                new_server_config[DEEPY_RESERVED_RAM_KEY] = normalize_deepy_reserved_ram(deepy_reserved_ram_choice)
             if qwen_local:
                 new_server_config.update({
                     DEEPY_CONTEXT_TOKENS_KEY: normalize_deepy_context_tokens(deepy_context_tokens_choice),
@@ -1613,7 +1631,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             "metadata_type", "clear_file_list", "multi_prompts_gen_type", "keep_intermediate_sliding_windows", "fit_canvas", "depth_anything_v2_variant",
             "notification_sound_enabled", "notification_sound_volume", *notifications.CONFIG_KEYS, "audio_processors", "temporal_upsamplers", "spatial_upsamplers", "matanyone_version", REMBG_MODEL_KEY,
             "prompt_enhancer_temperature", "prompt_enhancer_top_p", "prompt_enhancer_randomize_seed", "prompt_enhancer_quantization", PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, "enhancer_mode",
-            DEEPY_ENABLED_KEY, DEEPY_TYPE_KEY, DEEPY_VRAM_MODE_KEY, DEEPY_ALLOW_READ_FILE_SYSTEM_KEY, DEEPY_FILE_SYSTEM_PATHS_KEY, DEEPY_READ_EVERYWHERE_KEY, DEEPY_CONTEXT_TOKENS_KEY, DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_ROUTE_TAIL_SKIP_KEY, DEEPY_FAST_CPU_EXPERTS_KEY, DEEPY_QWEN4_UNCENSORED_KEY, DEEPY_FAST_CONTEXT_READING_KEY, DEEPY_COMPACTION_TYPE_KEY, DEEPY_COMPACTION_THINKING_KEY, DEEPY_REPETITION_PENALTY_KEY, DEEPY_KEPT_KV_CACHES_KEY, DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_MCP_SERVERS_KEY, DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY, PYTHON_APPS_KEY, DEEPY_ADVANCED_TRANSCRIPTION_KEY, DEEPY_TRANSCRIPTION_TERMS_KEY,
+            DEEPY_ENABLED_KEY, DEEPY_TYPE_KEY, DEEPY_VRAM_MODE_KEY, DEEPY_RESERVED_RAM_KEY, DEEPY_ALLOW_READ_FILE_SYSTEM_KEY, DEEPY_FILE_SYSTEM_PATHS_KEY, DEEPY_READ_EVERYWHERE_KEY, DEEPY_CONTEXT_TOKENS_KEY, DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_ROUTE_TAIL_SKIP_KEY, DEEPY_FAST_CPU_EXPERTS_KEY, DEEPY_QWEN4_UNCENSORED_KEY, DEEPY_FAST_CONTEXT_READING_KEY, DEEPY_COMPACTION_TYPE_KEY, DEEPY_COMPACTION_THINKING_KEY, DEEPY_REPETITION_PENALTY_KEY, DEEPY_KEPT_KV_CACHES_KEY, DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_MCP_SERVERS_KEY, DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY, PYTHON_APPS_KEY, DEEPY_ADVANCED_TRANSCRIPTION_KEY, DEEPY_TRANSCRIPTION_TERMS_KEY,
             LLM_CONFIG_KEY,
             "max_frames_multiplier", "display_stats", "keep_resolution_on_model_switch", "enable_4k_resolutions", "max_reserved_loras", "keep_loras_loaded", "direct_checkpoint_reads", "video_output_codec", "video_hardware_encoding", "background_video_save", "hdr_video_crf", "video_container",
             "embed_source_images", "image_output_codec", "audio_output_codec", "audio_stand_alone_output_codec", "checkpoints_paths", "loras_root", "save_queue_if_crash",
@@ -1651,7 +1669,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
         deepy_prime_mcp_servers_changed = DEEPY_PRIME_MCP_SERVERS_KEY in changes or DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY in changes or PYTHON_APPS_KEY in changes  # Prime's tools change: the app actions of wangp_python
         deepy_file_access_changed = any(key in changes for key in (DEEPY_ALLOW_READ_FILE_SYSTEM_KEY, DEEPY_FILE_SYSTEM_PATHS_KEY, DEEPY_READ_EVERYWHERE_KEY, "save_path", "image_save_path", "audio_save_path", "mesh_save_path"))
         speculative_decoding_changed = PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY in changes
-        enhancer_profile_changed = "profile" in changes or "video_profile" in changes or "llm_cpu_compute" in changes
+        enhancer_profile_changed = "profile" in changes or "video_profile" in changes or "llm_cpu_compute" in changes or DEEPY_RESERVED_RAM_KEY in changes
         chat_event_update = gr.update()
         if enhancer_runtime_changed:
             session = get_or_create_assistant_session(state)

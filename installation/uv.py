@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .catalog import COMPONENT_ENVIRONMENT
 from .environments import clean_environment, inspect_interpreter, interpreter_path
 
 
@@ -103,7 +104,7 @@ class UvRuntime:
             raise ValueError("uv package installation requires an explicit virtual environment")
         env = self.environment(target)
         for key, value in (environment or {}).items():
-            if key != "FLASH_ATTENTION_TRITON_AMD_ENABLE":
+            if key not in COMPONENT_ENVIRONMENT:
                 raise ValueError(f"Unsupported component environment variable: {key}")
             env[key] = value
         return self._run(self.install_command(target, arguments, index_strategy), env, cwd)

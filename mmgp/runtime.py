@@ -465,6 +465,35 @@ def shared_memory(device=None):
     return _shared_memory[index]
 
 
+def dedicated_memory(properties):
+    """The GPU's own memory (NVML's total; CUDA's total adds the shared system memory Windows lends it), None without NVML."""
+    try:
+        import pynvml
+    except ImportError:
+        return None
+    bus = f"{properties.pci_domain_id:08X}:{properties.pci_bus_id:02X}:{properties.pci_device_id:02X}.0"
+    try:
+        pynvml.nvmlInit()
+        return pynvml.nvmlDeviceGetMemoryInfo(pynvml.nvmlDeviceGetHandleByPciBusId(bus)).total
+    except pynvml.NVMLError:
+        return None
+
+
+_vram_capacity = {}
+
+
+def vram_capacity(device=None):
+    """The GPU's VRAM in bytes: CUDA's total, except on a shared-memory GPU, where CUDA's total adds the system memory Windows lends it
+    (RTX Spark: 110 GiB for its own 62.5): its own memory there, an emulated card (--max-vram) being the smaller."""
+    index = torch.cuda._utils._get_device_index(device, optional=True)
+    properties = torch.cuda.get_device_properties(index)
+    if not shared_memory(index):
+        return properties.total_memory
+    if index not in _vram_capacity:
+        _vram_capacity[index] = dedicated_memory(properties)
+    return properties.total_memory if _vram_capacity[index] is None else min(properties.total_memory, _vram_capacity[index])
+
+
 def free_vram():
     """VRAM free now on the current GPU, in bytes: what an allocation can still take without pressure on a model running, the VRAM of parked
     models included (offload.park: they give it back first, as allocations need it)."""
@@ -487,6 +516,13 @@ def lendable_experts(module):
     owner = _owner(module)
     residency = None if owner is None else owner[0].expert_residency.get(owner[1])
     return residency.nbytes if residency is not None and residency.elastic else 0
+
+
+def streamed_experts(module):
+    """Bytes of the experts of a managed model that have no GPU copy now: what each of its passes of many tokens reads through its stream (stream_experts)."""
+    owner = _owner(module)
+    residency = None if owner is None else owner[0].expert_residency.get(owner[1])
+    return 0 if residency is None else residency.streamed_bytes()
 
 
 def stream_experts(module, banks, tokens, nbytes=0, ring_bytes=None):

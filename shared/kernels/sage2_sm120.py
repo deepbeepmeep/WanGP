@@ -82,7 +82,11 @@ def pack_value(v, nhd, *, partial=None, peak_rows=128, tiles=None):
     batch, tokens, heads, dim = x.shape
     padded = triton.cdiv(tokens, 64) * 64
     groups = triton.cdiv(tokens, peak_rows)
-    if partial is None:
+    entry = None if partial is not None or peak_rows != 128 else row_statistics.lookup(v)
+    if entry is not None and tuple(entry.partial.shape) == (batch, heads, groups, dim):  # the maxima kept for the unchanged rows
+        partial = entry.partial
+        _value_amax_stale[(groups, heads, batch)](x, partial, entry.stale, tokens, heads, dim, *x.stride()[:3], peak_rows, row_statistics.RANGES, num_warps=4)
+    elif partial is None:
         partial = torch.empty((batch, heads, groups, dim), dtype=torch.float32, device=x.device)
         _value_amax[(groups, heads, batch)](x, partial, tokens, heads, dim, *x.stride()[:3], peak_rows, num_warps=4)
     scale = torch.empty((batch, heads, dim), dtype=torch.float32, device=x.device)
@@ -224,5 +228,29 @@ def split_attention(out, q, k, v, qs, ks, vs, sm_scale, return_lse):
     torch.autograd.graph.increment_version(out)
     return lse if return_lse else out
 
-from shared.kernels.triton_compilation_log import install_triton_compilation_logger
+from shared.kernels import row_statistics  # noqa: E402
+
+
+@triton.jit(do_not_specialize=["N", "H"])
+def _value_amax_stale(V, PARTIAL, STALE, N, H, D: tl.constexpr, VZ, VT, VH, ROWS: tl.constexpr, NR: tl.constexpr):
+    """_value_amax for the groups of rows that one of the NR row ranges of STALE overlaps; the others keep their maxima."""
+    block, head, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    row = block.to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    channel = tl.arange(0, D)
+    r = tl.arange(0, NR)
+    first = block.to(tl.int64) * ROWS
+    stale = tl.max(((tl.load(STALE + 2 * r).to(tl.int64) < first + ROWS) & (tl.load(STALE + 2 * r + 1).to(tl.int64) > first)).to(tl.int32), 0) > 0
+    x = tl.load(V + batch * VZ + head * VH + row[:, None] * VT + channel[None, :], (row[:, None] < N) & stale, 0)
+    peak = tl.max(tl.abs(x.to(tl.float32)), 0)
+    tl.store(PARTIAL + ((batch * H + head) * tl.cdiv(N, ROWS) + block) * D + channel, peak, (channel < D) & stale)
+
+
+def partial_buffer(v, nhd, peak_rows=128):
+    """The buffer of per-group maxima that pack_value(v, nhd) keeps for a row_statistics scope."""
+    x = v if nhd else v.transpose(1, 2)
+    batch, tokens, heads, dim = x.shape
+    return torch.zeros((batch, heads, triton.cdiv(tokens, peak_rows), dim), dtype=torch.float32, device=x.device)
+
+
+from shared.kernels.triton_compilation_log import install_triton_compilation_logger  # noqa: E402
 install_triton_compilation_logger()

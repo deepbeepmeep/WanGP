@@ -643,8 +643,8 @@ WGP_MOE = "wgp_moe" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # WG
 @cache
 def _moe_library(device, shape=MOE_SHAPES[0]):
     """The library of the NVFP4 window kernels for experts of shape (hidden, intermediate, top k) where they were measured faster, RTX 50 desktop GPUs (compute capability
-    12.0): WGPKernels' moe library when it is installed and holds the shape, else the GGUF kernels' routed library (Qwen4's shape)."""
-    if "nvfp4_moe" in _DISABLED or torch.version.hip is not None or torch.cuda.get_device_capability(device) != (12, 0):
+    12.0) and RTX Spark (12.1, Qwen4: 2-27 % more tokens/s): WGPKernels' moe library when it is installed and holds the shape, else the GGUF kernels' routed library (Qwen4's shape)."""
+    if "nvfp4_moe" in _DISABLED or torch.version.hip is not None or torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
         return None
     try:
         from wgpkernels import moe

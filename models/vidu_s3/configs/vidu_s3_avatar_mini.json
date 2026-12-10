@@ -1,0 +1,7 @@
+{
+    "backbone": {"hidden_size": 4096, "video_channels": 48, "num_attention_heads": 32, "num_layers": 24, "ffn_hidden_size": 10880, "text_dim": 3584, "caption_length": 4096,
+                 "dac_channels": 64, "speech_channels": 768, "rope_interpolate_factor": 8.333333333333334, "reference_embeddings": 8},
+    "refiner": {"hidden_size": 4096, "video_channels": 48, "num_attention_heads": 32, "num_layers": 24, "ffn_hidden_size": 10880, "upscaler_channels": 256, "upscaler_blocks": 4,
+                "dac_channels": 64, "rope_interpolate_factor": 8.333333333333334},
+    "dac_encoder": {"in_channels": 2, "latent_dim": 128, "d_model": 128, "strides": [4, 5, 6, 8]}
+}

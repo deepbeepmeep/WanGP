@@ -78,6 +78,8 @@ WGPKernels 1.6.0 adds kernels for the language models behind Deepy and the Promp
 - **RTX 40XX**: the same kernels except those that need the FP4 hardware of RTX 50XX. With Qwen4 35B-A3B, choose the UD-IQ4_XS experts. This RTX 40XX support is new and has not been confirmed on an RTX 40XX card yet: reports are welcome.
 - **Other GPUs**: language models keep the kernels they already had.
 
+WGPKernels 1.7.0 also runs the NVFP4 (4-bit) layers of RTX 50XX models itself, without the separate LightX2V kernel package, and prepares their inputs in fewer passes: NVFP4 models such as Vidu S3 Editing Mini run a few percent faster, with the same results. With CUDA 12.8, keep the 1.6.0 wheels.
+
 This version also shortens the pauses between the small INT8 operations of a language model on RTX 50XX, with unchanged results.
 
 WGPKernels tunes silently at WanGP's default verbosity. Start WanGP with `--verbose 2` to see each tuning search and its selected configuration. Cache-write warnings appear at every level.
@@ -88,9 +90,9 @@ For **PyTorch 2.10 / CUDA 13** (NVIDIA R580+ driver):
 
 ```bash
 # Windows
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Bcu130-py3-none-win_amd64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Bcu130-py3-none-win_amd64.whl
 # Linux (glibc 2.34+)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Bcu130-py3-none-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Bcu130-py3-none-linux_x86_64.whl
 ```
 
 For **PyTorch 2.7.1 / CUDA 12.8** (NVIDIA R570+ driver):
@@ -106,9 +108,9 @@ For **AMD RDNA4 (`gfx1200`, `gfx1201`) with PyTorch 2.13.0 / ROCm 10.0** (experi
 
 ```bash
 # Windows
-python -m pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Brocm100-py3-none-win_amd64.whl
+python -m pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Brocm100-py3-none-win_amd64.whl
 # Linux
-python -m pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Brocm100-py3-none-linux_x86_64.whl
+python -m pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Brocm100-py3-none-linux_x86_64.whl
 ```
 
 The AMD wheel provides INT8 linear kernels; the language-model kernels are for NVIDIA GPUs only. Native AdaLN, PixelNorm + SiLU and Conv3D remain CUDA-only; AMD retains the independent supported backends for those operations. AMD packages pass installation and library-loading checks, but kernel execution on AMD hardware remains unvalidated.
@@ -219,7 +221,7 @@ pip install sageattention==1.0.6
 For the recommended PyTorch 2.10 environment (any Python from 3.10). SageGP replaces SageAttention, so remove it first:
 ```
 pip uninstall -y sageattention
-pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.5/sagegp-1.0.5+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl
+pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.6/sagegp-1.0.6+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl
 ```
 SageGP keeps SageAttention's fastest kernels in the **CUDA Graph** compilation mode on RTX 40XX/50XX.
 
@@ -234,7 +236,7 @@ Prebuilt wheels, no compilation needed. They keep SageAttention's fastest kernel
 For the recommended PyTorch 2.10 / CUDA 13 environment (any Python from 3.10). SageGP replaces SageAttention, so remove it first:
 ```
 pip uninstall -y sageattention
-pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.5/sagegp-1.0.5+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.6/sagegp-1.0.6+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl
 ```
 The wheel needs a Linux distribution from 2018 or later (glibc 2.28). The 1 click installer picks the right wheel automatically.
 
@@ -368,26 +370,28 @@ These kernels will offer optimized INT4 / FP4 dequantization.
 
 ### Nunchaku INT4/FP4 Kernels Wheels for Python 3.11 / Pytorch 2.10 / Cuda 13
 
+Install WanGP's requirements first. For either Nunchaku version below, `--no-deps` installs only the wheel and preserves WanGP's Transformers and Hugging Face Hub versions.
+
 - Windows 
    ```
-  pip install https://github.com/nunchaku-ai/nunchaku/releases/download/v1.2.1/nunchaku-1.2.1+cu13.0torch2.10-cp311-cp311-win_amd64.whl
+  pip install --no-deps https://github.com/nunchaku-ai/nunchaku/releases/download/v1.2.1/nunchaku-1.2.1+cu13.0torch2.10-cp311-cp311-win_amd64.whl
    ```
 
 - Linux 
    ```
-  pip install https://github.com/nunchaku-ai/nunchaku/releases/download/v1.2.1/nunchaku-1.2.1+cu13.0torch2.10-cp311-cp311-linux_x86_64.whl
+  pip install --no-deps https://github.com/nunchaku-ai/nunchaku/releases/download/v1.2.1/nunchaku-1.2.1+cu13.0torch2.10-cp311-cp311-linux_x86_64.whl
    ```
 
 
 ### Nunchaku INT4/FP4 Kernels Wheels for Python 3.10 / Pytorch 2.7.1 / Cuda 12.8  
 - Windows
    ```
-   pip install https://github.com/deepbeepmeep/kernels/releases/download/v1.2.0_Nunchaku/nunchaku-1.2.0+torch2.7-cp310-cp310-win_amd64.whl
+   pip install --no-deps https://github.com/deepbeepmeep/kernels/releases/download/v1.2.0_Nunchaku/nunchaku-1.2.0+torch2.7-cp310-cp310-win_amd64.whl
    ```
 
 - Linux (Pytorch 2.7.1 / Cuda 12.8) 
    ```
-  pip install https://github.com/deepbeepmeep/kernels/releases/download/v1.2.0_Nunchaku/nunchaku-1.2.0+torch2.7-cp310-cp310-linux_x86_64.whl
+  pip install --no-deps https://github.com/deepbeepmeep/kernels/releases/download/v1.2.0_Nunchaku/nunchaku-1.2.0+torch2.7-cp310-cp310-linux_x86_64.whl
    ```
 
 

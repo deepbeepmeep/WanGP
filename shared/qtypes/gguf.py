@@ -2629,7 +2629,7 @@ class GgufExperts(ExpertFormat):
             return routed_iq.GroupedPass(x, host_ids, probabilities, bank.intermediate, bank.blocks, bank.caps, order, zero=zero)
         from shared.kernels import expert_gguf_groups
         types = tuple(bank.blocks)
-        if not expert_gguf_groups.decodes(types) and self._precise_rows(types):  # unsloth's UD-IQ2_XS: IQ2_XS gate and up rows, which only the precise kernels read
+        if (expert_gguf_groups.IQ2_XS in types or not expert_gguf_groups.decodes(types)) and self._precise_rows(types):  # preserve the native precise pass for UD-IQ2_XS
             return PrecisePass(bank, x, host_ids, probabilities, order)
         return expert_gguf_groups.prompt_pass(x, host_ids, probabilities, bank.intermediate, bank.blocks, order, zero)
 
