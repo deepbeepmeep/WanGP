@@ -2,6 +2,8 @@
 """Unit tests for the Telegram-to-Deepy bridge. They use no network."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import unittest
 
@@ -36,6 +38,15 @@ class TextTests(unittest.TestCase):
 
     def test_empty_text_has_no_chunks(self):
         self.assertEqual(telegram_bot.split_text("   "), [])
+
+    def test_log_message_prints_the_message_and_its_route(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            telegram_bot.log_message("telegram in", 123, "hello", user_id=456, kind="text")
+            telegram_bot.log_message("telegram out", 123, "first\nsecond", kind="text")
+        lines = output.getvalue()
+        self.assertIn("[telegram in] chat=123 user=456 text: hello", lines)
+        self.assertIn("[telegram out] chat=123 text: first\n    second", lines)
 
 
 class StateTests(unittest.TestCase):

@@ -46,6 +46,20 @@ Useful options:
 | `--send-media` | `TELEGRAM_SEND_MEDIA` | `images` (default), `all`, or `none` |
 | `--telegram-api` | `TELEGRAM_API_BASE` | Telegram Bot API base, for a proxy |
 
+### Console log
+
+The bot prints every message it receives, every request and reply exchanged with Deepy, and every message or file it sends. It is the quickest way to see what the bot is doing:
+
+```text
+18:41:02 [telegram in] chat=123456789 user=123456789 text: Привет, кто ты?
+18:41:02 [deepy request] chat=123456789 text: Привет, кто ты?
+18:41:09 [deepy reply] chat=123456789 text: Я Deepy...
+18:41:09 [telegram out] chat=123456789 text: Я Deepy...
+18:41:10 [telegram out] chat=123456789 photo: A red fox...jpg (347829 bytes)
+```
+
+Long messages are shortened to 2000 characters in the log. The bot token and the WanGP password are never printed. The log does contain message and reply text, so keep the terminal or service journal restricted to trusted users.
+
 ### Find your Telegram id
 
 Start the bot without an allowlist, send it any message, and read the denial reply: it prints both the `user_id` and the `chat_id`. Add the `user_id` to `TELEGRAM_ALLOWED_USER_IDS` and restart. Delete the denial message if you prefer.

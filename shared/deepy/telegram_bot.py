@@ -260,6 +260,26 @@ def human_error(error: Exception) -> str:
     return text or error.__class__.__name__
 
 
+_LOG_LOCK = threading.Lock()
+
+
+def _log_text(text: str, limit: int = 2000) -> str:
+    body = str(text or "").strip()
+    if len(body) > limit:
+        body = body[:limit] + f"... ({len(body)} chars)"
+    return body.replace("\n", "\n    ") if "\n" in body else body
+
+
+def log_message(flow: str, chat_id: int, text: str, *, user_id: int | None = None, kind: str = "text") -> None:
+    """Print a received, forwarded or sent message to the console (message contents included)."""
+    target = f"[{flow}] chat={chat_id}"
+    if user_id is not None:
+        target += f" user={user_id}"
+    body = _log_text(text)
+    with _LOG_LOCK:
+        print(f"{time.strftime('%H:%M:%S')} {target} {kind}: {body}", flush=True)
+
+
 def _encode_multipart(fields: dict[str, str], files: list[tuple[str, str, str, bytes]]) -> tuple[bytes, str]:
     boundary = "----WanGPTelegram" + uuid.uuid4().hex
     parts: list[bytes] = []
@@ -596,6 +616,7 @@ class DeepyTelegramBot:
         self._closing = True
 
     def _reply(self, chat_id: int, text: str):
+        log_message("telegram out", chat_id, text)
         try:
             self.telegram.send_message(chat_id, text)
         except Exception as exc:
@@ -612,25 +633,42 @@ class DeepyTelegramBot:
         if not chat_id:
             return
         if not self.config.authorised(user_id, chat_id):
+            log_message("telegram in", chat_id, "access denied", user_id=user_id, kind="denied")
             self._reply(chat_id, f"Доступ запрещён.\nТвой Telegram user id: {user_id}\nChat id: {chat_id}")
             return
-        text = str(message.get("text") or message.get("caption") or "").strip()
+        telegram_text = str(message.get("text") or "").strip()
+        caption = str(message.get("caption") or "").strip()
+        photo = message.get("photo")
+        document = message.get("document")
+        if telegram_text.startswith("/"):
+            log_message("telegram in", chat_id, telegram_text, user_id=user_id, kind="command")
+            self._handle_command(chat_id, user_id, telegram_text)
+            return
+        if isinstance(photo, list) and photo:
+            log_message("telegram in", chat_id, caption or "[photo]", user_id=user_id, kind="photo")
+        elif isinstance(document, dict):
+            log_message("telegram in", chat_id, caption or str(document.get("file_name") or "[document]"), user_id=user_id, kind="document")
+        elif telegram_text:
+            log_message("telegram in", chat_id, telegram_text, user_id=user_id, kind="text")
+        else:
+            log_message("telegram in", chat_id, "[unsupported message]", user_id=user_id, kind="message")
+        text = telegram_text or caption
         try:
-            if text.startswith("/"):
-                self._handle_command(chat_id, user_id, text)
-                return
-            photo = message.get("photo")
-            document = message.get("document")
             if isinstance(photo, list) and photo:
                 largest = photo[-1]
                 data = self.telegram.download_file(self.telegram.get_file_path(str(largest.get("file_id", ""))))
                 self.deepy.upload_media(data, "telegram-photo.jpg", "image/jpeg")
+                log_message("deepy upload", chat_id, f"telegram-photo.jpg ({len(data)} bytes)", kind="image")
                 text = text or "Опиши это изображение."
             elif isinstance(document, dict) and str(document.get("mime_type", "")).startswith("image/"):
                 data = self.telegram.download_file(self.telegram.get_file_path(str(document.get("file_id", ""))))
                 filename = str(document.get("file_name") or "telegram-image")
                 self.deepy.upload_media(data, filename, str(document.get("mime_type") or None))
+                log_message("deepy upload", chat_id, f"{filename} ({len(data)} bytes)", kind="image")
                 text = text or "Опиши это изображение."
+            elif isinstance(document, dict):
+                self._reply(chat_id, "Пока поддерживаются только изображения (фото или файл с image/*).")
+                return
             if not text:
                 self._reply(chat_id, "Отправь текст, фото или изображение файлом.")
                 return
@@ -687,11 +725,13 @@ class DeepyTelegramBot:
         with self._turn_lock, TypingIndicator(self.telegram, chat_id):
             before = self.deepy.state()
             before_ids = {str(item.get("id")) for item in before.get("gallery", []) if isinstance(item, dict)}
+            log_message("deepy request", chat_id, text, kind="text")
             self.deepy.submit(text, submission_id)
             state, reply = self._wait_for_reply(submission_id)
             answer = html_to_text(str(reply.get("html", ""))) if reply else ""
             if not answer:
                 answer = "Deepy завершил запрос без текстового ответа."
+            log_message("deepy reply", chat_id, answer, kind="text")
             self._reply(chat_id, answer)
             self._send_new_media(chat_id, state, before_ids)
 
@@ -731,10 +771,15 @@ class DeepyTelegramBot:
                 if not data:
                     continue
                 if kind == "image" or content_type.startswith("image/"):
-                    self.telegram.send_photo(chat_id, data, name if Path(name).suffix else name + ".jpg", content_type)
+                    filename = name if Path(name).suffix else name + ".jpg"
+                    log_message("telegram out", chat_id, f"{filename} ({len(data)} bytes)", kind="photo")
+                    self.telegram.send_photo(chat_id, data, filename, content_type)
                 elif len(data) <= MAX_TELEGRAM_UPLOAD and content_type.startswith("video/"):
-                    self.telegram.send_video(chat_id, data, name if Path(name).suffix else name + ".mp4", content_type)
+                    filename = name if Path(name).suffix else name + ".mp4"
+                    log_message("telegram out", chat_id, f"{filename} ({len(data)} bytes)", kind="video")
+                    self.telegram.send_video(chat_id, data, filename, content_type)
                 elif len(data) <= MAX_TELEGRAM_UPLOAD:
+                    log_message("telegram out", chat_id, f"{name} ({len(data)} bytes)", kind="document")
                     self.telegram.send_document(chat_id, data, name, content_type)
                 else:
                     self._reply(chat_id, f"Новый файл Deepy слишком большой для Telegram: {name}")
