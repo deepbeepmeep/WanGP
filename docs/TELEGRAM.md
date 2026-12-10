@@ -111,5 +111,9 @@ Do not put the real token in a world-readable unit file.
 
 - The bot shares the one active Deepy conversation with the `/deepy/` Web app. `/new` affects both. Multi-session mode and per-Telegram-user conversations are not implemented.
 - Text and image input are supported. Voice, video and arbitrary files are not uploaded yet.
-- The bot polls Deepy once per second. Very long Deepy turns keep the Telegram typing indicator alive but may hit `--timeout`; raise it for long generations.
+- The bot polls Deepy every two seconds. Very long Deepy turns keep the Telegram typing indicator alive and print a `[deepy wait]` heartbeat; the default four-hour limit can be raised or disabled with `--timeout`.
 - If Deepy runs on a different GPU, start WanGP with the intended `--deepy-gpu`; the bot does not choose GPUs.
+
+---
+
+> Applies to: The standalone Telegram bot that forwards text and images to the Deepy Web API of a running WanGP server, including its token and allowlist setup, Deepy authentication, proxy configuration, console message log, commands, and long-running generation waits.
