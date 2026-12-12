@@ -5,6 +5,7 @@ semantic head, the pruned keep2_plain stages of its MOSS-v2-style causal transfo
 Precision follows the released decoder: its transformer stages run under BF16 autocast (BF16 matrices; LayerNorms, layer scales and
 the residual stream float32), the codebook lookups, the semantic head, the iSTFT head, the FIR mixer of its two branches and the
 44160 -> 44100 Hz resampler in float32. Causal throughout: a frame's audio depends on the frames before it only."""
+import functools
 import math
 
 import torch
@@ -122,6 +123,12 @@ class Unpatch(nn.Module):
         return x.reshape(b, c // self.size, self.size, t).permute(0, 1, 3, 2).reshape(b, c // self.size, t * self.size)
 
 
+@functools.lru_cache(maxsize=None)
+def _hann_window(n_fft, device):
+    """The iSTFT window, built on the CPU as released, once per size: building it at each call woke PyTorch's CPU threads (which then spin)."""
+    return torch.hann_window(n_fft, periodic=True, device="cpu").to(device)
+
+
 class MultiResISTFTHead(nn.Module):
     """Causal ConvNeXt trunk, one log-magnitude / phase projection per window size, a centered iSTFT per branch at the shared hop and
     a linear FIR mixer of the branches (float32)."""
@@ -143,7 +150,7 @@ class MultiResISTFTHead(nn.Module):
             magnitude = torch.exp(log_magnitude.clamp(max=math.log(100.0))).transpose(1, 2)
             phase = phase.transpose(1, 2)
             spec = torch.complex(magnitude * torch.cos(phase), magnitude * torch.sin(phase))
-            window = torch.hann_window(n_fft, periodic=True, device="cpu").to(x.device)  # built on the CPU as released
+            window = _hann_window(n_fft, x.device)
             branches.append(torch.istft(spec, n_fft, hop_length=self.hop, win_length=n_fft, window=window, center=True, length=frames * self.hop))
             del spec, magnitude, phase, log_magnitude
         return self.mixer(torch.stack(branches, dim=1))

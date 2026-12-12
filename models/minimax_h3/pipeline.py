@@ -36,7 +36,7 @@ from .p_h3_image import p_h3_image_sigmas, reference_size, size_at_area
 from .hyperflow import HYPERFLOW_STEPS, HYPERFLOW_VIDEO_SHIFT, checkpoint_lora_offsets, grid_tail_sigmas, video_sigmas as hyperflow_video_sigmas
 from shared.utils.pdd import pdd_sampling_plans, pdd_sampling_plans_for_sigmas
 from shared.utils.anyflow2 import anyflow2_body_steps, raw_schedule
-from .dwd import pi_h3_sigmas
+from .dwd import DWD_TWO_PHASE, PI_SCHEDULES, pi_h3_sigmas
 from .pika import PIKA_SOLVER, PIKA_STEPS, PIKA_VIDEO_SHIFT, noise as pika_noise, renoise_ as pika_renoise_, sigma_schedule as pika_sigma_schedule
 from .dmad import DMAD_AUDIO_SHIFT, DMAD_SOLVER, LCM_SOLVER, renoise_ as dmad_renoise_
 from .spectrum import MiniMaxH3Spectrum
@@ -972,13 +972,21 @@ class MiniMaxH3Pipeline:
                               or sample_solver not in ("euler", LCM_SOLVER) or self.transformer.cache is not None):
             raise ValueError("H3-Image samples one phase with Euler or LCM, without custom sigmas or step skipping")
         dwd = self.transformer.dwd_head is not None  # pi-H3 DWD: the last step's forward also predicts the frames
+        # DWD UltraFrame: that step runs alone in a second, higher-resolution phase; the first phase has the other steps of the schedule
+        dwd_two_phase = DWD_TWO_PHASE.get(self.transformer.dwd_release) if dwd else None
         if dwd:
-            if (int(sampling_steps) != self.transformer.dwd_steps or two_phases or sample_solver != "euler" or starting_sigma is not None or refinement_mode or image_mode
+            schedule_steps = int(sampling_steps) + 1 if dwd_two_phase else int(sampling_steps)
+            if ((not two_phases or schedule_steps not in PI_SCHEDULES[self.transformer.dwd_release][0] or H3_PHASE_2_TILING_FLAG in (video_prompt_type or "")) if dwd_two_phase
+                    else two_phases or schedule_steps != self.transformer.dwd_steps) or (sample_solver != "euler" or starting_sigma is not None or refinement_mode or image_mode
                     or self.transformer.cache is not None or any(sigmas is not None for sigmas in custom_sigmas or ()) or int(batch_size) != 1 or self.vae.upsampling):
-                raise ValueError(f"This pi-H3 DWD model generates videos in one phase of exactly {self.transformer.dwd_steps} Euler steps on its own schedule, "
+                raise ValueError(f"DWD UltraFrame generates videos in two phases, {' or '.join(str(steps - 1) for steps in PI_SCHEDULES[self.transformer.dwd_release][0])} "
+                                 "low-resolution Euler steps then one high-resolution step, on its own schedule, without custom sigmas, step skipping, "
+                                 "phase 2 tiling or VAE upsampling" if dwd_two_phase else
+                                 f"This pi-H3 DWD model generates videos in one phase of exactly {self.transformer.dwd_steps} Euler steps on its own schedule, "
                                  "without custom sigmas, step skipping or VAE upsampling")
             shift = 12.0
-            custom_sigmas = [pi_h3_sigmas(sampling_steps, self.transformer.dwd_release, shift)]
+            dwd_sigmas = pi_h3_sigmas(schedule_steps, self.transformer.dwd_release, shift)
+            custom_sigmas = [dwd_sigmas[:-1], dwd_sigmas[-1:]] if dwd_two_phase else [dwd_sigmas]
         phase_1_sigmas = (h3_image_sigmas(int(sampling_steps)) if self.h3_image else  # 6 steps: the grid of the output heads; others: the pDMD grid
                           custom_sigmas[0] if custom_sigmas and custom_sigmas[0] is not None else p_h3_image_sigmas(int(sampling_steps)) if self.image_model else VIGGLE_REMAKE_SIGMAS[self.remake_mode] if self.remake_mode
                           else hyperflow_video_sigmas(sampling_steps) if hyperflow_phase_1 else None)
@@ -1118,8 +1126,9 @@ class MiniMaxH3Pipeline:
         if two_phase:
             if self.latent_upscaler is None:
                 raise RuntimeError("MiniMax H3 two-phase generation requires the latent upscaler")
-            height = max(32, round(target_height / H3_TWO_PHASE_SCALE / 32) * 32)
-            width = max(32, round(target_width / H3_TWO_PHASE_SCALE / 32) * 32)
+            phase_1_scale = dwd_two_phase["phase_1_scale"] if dwd_two_phase else H3_TWO_PHASE_SCALE
+            height = max(32, round(target_height / phase_1_scale / 32) * 32)
+            width = max(32, round(target_width / phase_1_scale / 32) * 32)
 
         def activate_lora_phase(phase, steps):
             if loras_slists is None:
@@ -1479,7 +1488,7 @@ class MiniMaxH3Pipeline:
             base_start = starting_sigma / (float(shift) - starting_sigma * (float(shift) - 1.0))
             base_sigmas = torch.linspace(base_start, 0.0, int(sampling_steps) + 1, dtype=torch.float32, device=self.device)
         sigmas_video = torch.unique_consecutive(float(shift) * base_sigmas / (1.0 + (float(shift) - 1.0) * base_sigmas))
-        audio_shift = DMAD_AUDIO_SHIFT if dmad else 3.0
+        audio_shift = DMAD_AUDIO_SHIFT if dmad else dwd_two_phase["audio_shift"] if dwd_two_phase else 3.0
         sigmas_audio = torch.unique_consecutive(audio_shift * base_sigmas / (1.0 + (audio_shift - 1.0) * base_sigmas))
         if pika:
             sigmas_video, sigmas_audio = pika_sigma_schedule(self.device)
@@ -1655,7 +1664,7 @@ class MiniMaxH3Pipeline:
                                                sigma_video, source_buffer, 1.0 - VISUAL_COND_TIMESTEP)
                     model_sigma_video = condition_control_video(video, sigma_video)
                     payload["endpoint_sigmas"] = (sigma_video_next, stage_sigmas_audio[step + 1])  # where the step lands: HyperFlow's r
-                    if dwd and step == model_steps - 1:  # frames as WGP's uint8 conversion gives them, converted on the GPU
+                    if dwd and step == model_steps - 1 and pass_no == dwd_pass:  # frames as WGP's uint8 conversion gives them, converted on the GPU
                         payload["dwd_convert"] = lambda pixels: self.vae._prepare_decoded_chunk(pixels, "truncate")
                     video_velocity, audio_velocity = self.transformer(
                         video, audio, model_sigma_video, stage_sigmas_audio[step:step + 1], context, payload,
@@ -1836,6 +1845,9 @@ class MiniMaxH3Pipeline:
                 if audio_on_video_schedule:
                     audio[..., target_audio_condition_latents:].div_(audio_scale)
 
+        if dwd_two_phase and not two_phase:
+            raise ValueError("DWD UltraFrame draws every frame in its second phase: it cannot keep the frames of a control video")
+        dwd_pass = 2 if dwd_two_phase else -1  # the pass whose last step feeds the DWD head
         phase_1_extra = "Phase 1/2 Low Resolution" if two_phase else ""
         if set_progress_status is not None:
             set_progress_status(phase_1_extra or "Denoising")
@@ -1843,7 +1855,7 @@ class MiniMaxH3Pipeline:
         run_denoising(sigmas_video, sigmas_audio, "H3 phase 1 denoising" if two_phase else "H3 denoising", phase_1_extra, 1 if two_phase else -1,
                       effective_sigmas_video=refinement_sigmas_video, refiner_plan=refiner_plans[0] if refiner_plans and refiner_plans[0] else None)
 
-        decoded_video = payload.pop("dwd_video")[0, :, :target_frames] if dwd else None
+        decoded_video = payload.pop("dwd_video")[0, :, :target_frames] if dwd and not dwd_two_phase else None
         if two_phase:
             self._use_shared_components()
             if set_progress_status is not None:
@@ -1923,7 +1935,8 @@ class MiniMaxH3Pipeline:
                                    else torch.linspace(float(switch_threshold), 0.0, int(sampling_steps2) + 1, dtype=torch.float32, device=self.device))
             if phase_2_sigmas is not None:
                 phase_2_sigmas_video = torch.tensor([*phase_2_sigmas, 0.0], dtype=torch.float32, device=self.device)
-            target_audio_condition_latents = audio_t
+            if not dwd_two_phase:  # phase 2 keeps the audio of phase 1, except for DWD UltraFrame, which denoises it again
+                target_audio_condition_latents = audio_t
             target_video_condition_frames = 0
 
             if tiled_phase_2:
@@ -2086,7 +2099,7 @@ class MiniMaxH3Pipeline:
                 payload["keyframes"] = keyframes or None
                 payload["refs"] = phase_2_refs or None
                 payload["text_token_tags"] = text_tags
-                payload["target_audio_condition_latents"] = audio_t
+                payload["target_audio_condition_latents"] = target_audio_condition_latents
                 payload["target_video_condition_frames"] = 0
                 for key in ("layout_signature", "layout", "rope"):
                     payload.pop(key, None)
@@ -2111,8 +2124,16 @@ class MiniMaxH3Pipeline:
                 phase_2_noise = source_video = source_mask = None
                 if set_progress_status is not None:
                     set_progress_status("Phase 2/2 High Resolution")
-                run_denoising(phase_2_sigmas_video, torch.zeros_like(phase_2_sigmas_video), "H3 phase 2 denoising", "Phase 2/2 High Resolution", 2,
-                              freeze_audio=True, stage_solver=H3_PHASE_2_SAMPLE_SOLVER, use_cache=False, refiner_plan=refiner_plans[1] if len(refiner_plans) > 1 and refiner_plans[1] else None)
+                phase_2_sigmas_audio = torch.zeros_like(phase_2_sigmas_video)
+                if dwd_two_phase:  # the audio of phase 1 re-noised to the level of its trained audio shift
+                    phase_2_sigmas_audio = _map_shifted_sigma(phase_2_sigmas_video, float(shift), audio_shift)
+                    audio_noise = unpack_audio(torch.randn((audio_t * 2, 32), generator=torch.Generator(device="cpu").manual_seed(int(seed) + 1), dtype=torch.float32, device="cpu"))
+                    audio[..., target_audio_condition_latents:].lerp_(audio_noise[..., target_audio_condition_latents:].to(audio), phase_2_sigmas_audio[0])
+                    audio_noise = None
+                run_denoising(phase_2_sigmas_video, phase_2_sigmas_audio, "H3 phase 2 denoising", "Phase 2/2 High Resolution", 2,
+                              freeze_audio=not dwd_two_phase, stage_solver=H3_PHASE_2_SAMPLE_SOLVER, use_cache=False, refiner_plan=refiner_plans[1] if len(refiner_plans) > 1 and refiner_plans[1] else None)
+                if dwd_two_phase:
+                    decoded_video = payload.pop("dwd_video")[0, :, :target_frames]
             phase_2_presentation = phase_2_visual_latents = phase_2_reference_presentation = phase_2_reference_latents = phase_2_refs = draft_latent = None
             if saved_phase_1_audio is not None:
                 audio = saved_phase_1_audio

@@ -38,13 +38,14 @@ AVATAR_HEADINGS = ("Multimodal Input Description", "Visual Style", "Static Descr
 _AVATAR_HEADING = re.compile(r"^\s*(?:#\s*)?(" + "|".join(map(re.escape, AVATAR_HEADINGS)) + r")\s*:?\s*$", re.IGNORECASE)
 
 
-def build_avatar_caption(prompt, reference_count=0, seconds=None, continuing=False, references=None):
+def build_avatar_caption(prompt, reference_count=0, seconds=None, continuing=False, references=None, listening=False):
     """An Avatar segment's seven-section caption: its sections restored as headings (written bare in WanGP prompts, whose # lines are
     comments), or a plain direction placed in a generic caption of the seven sections: the person and setting of the first frame, or for a
     part that continues the video (continuing: a live instruction) as they are now (a "first frame" caption brings back a setting changed since).
     references: what each reference image is, [{"description", "use": "prop" | "garment" | "background"}] for <Image1>...: each one is then
     declared as Vidu S3 was trained (described, its own subject or scene, bound fully_preserved to its image), the direction naming it by that
-    label; without them, each image is used as the direction describes."""
+    label; without them, each image is used as the direction describes. listening: the person is silent (listening, idle): the caption
+    says it does not speak instead of describing speech."""
     lines = prompt.replace("\r", "").strip().split("\n")
     if any(_AVATAR_HEADING.match(line) for line in lines):
         canonical = {name.lower(): name for name in AVATAR_HEADINGS}
@@ -75,9 +76,10 @@ def build_avatar_caption(prompt, reference_count=0, seconds=None, continuing=Fal
                       "# Visual Style", f"A photorealistic video keeping the look, lighting and atmosphere of {source}.", "",
                       "# Static Description", *subjects, *scenes, "",
                       "# Retention Analysis", *retention, "",
-                      "# Shot Overview", f"In <Scene1>, <Subject1> speaks to the camera. {direction}".strip(), "",
-                      "# Dynamic Description", f"{timing}the camera stays fixed in the current framing. {direction} While speaking, <Subject1>'s mouth and jaw "
-                      "articulate naturally and fluidly with the speech; when silent, the lips relax closed, while the body and hands stay free to move.".replace("  ", " "), "",
+                      "# Shot Overview", f"In <Scene1>, <Subject1> {'listens silently without speaking' if listening else 'speaks to the camera'}. {direction}".strip(), "",
+                      "# Dynamic Description", (f"{timing}the camera stays fixed in the current framing. {direction} " + ("<Subject1> does not speak: the lips stay closed and still "
+                      "and the jaw relaxed, while the head, eyes and body move naturally." if listening else "While speaking, <Subject1>'s mouth and jaw articulate naturally "
+                      "and fluidly with the speech; when silent, the lips relax closed, while the body and hands stay free to move.")).replace("  ", " "), "",
                       "# Frame Overlays", "The frame is clean, with no subtitles, watermarks or graphic overlays."])
 
 

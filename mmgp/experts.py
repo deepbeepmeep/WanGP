@@ -800,6 +800,7 @@ class Residency:
         self.slabs, self.free_slots, self.slab_of, self.next_slab = {}, [[] for _ in self.slot_bytes], np.full(total, -1, dtype=np.int64), 0
         self.slabs_ahead = None  # a placement on a shared-memory GPU: class of slot -> futures of the slabs being made for it (_upload_slots)
         self.round_staging = [pinned.Buffer("experts", granularity=16 << 20) for _ in range(2)]
+        self.staging_refused = False  # (said once: no locked RAM for the copies of the rounds)
         allocator.before_graph_warmup(self._room_for_capture)
 
     def _read_ranking(self):
@@ -1719,8 +1720,11 @@ class Residency:
         size = max(ELASTIC_SWAPS, len(additions)) * self.slot_bytes[-1]
         with torch.inference_mode(False):
             staging = self.round_staging[slot].get(size)
-        if staging is None:
-            raise RuntimeError(f"Unable to lock {size / 2**20:.0f} MB of RAM for the expert copies of {self.model_id}")
+        if staging is None:  # no RAM can be locked for the copies (the reserved RAM taken by other models, a lock refused): the experts stay
+            if not self.staging_refused:  # where they are, the decoding goes on with them (a later round tries again: the RAM may come back)
+                self.staging_refused = True
+                tqdm.write(f"[MMGP] '{self.model_id}': {size / 2**20:.0f} MB of RAM could not be locked for its expert copies: its experts in VRAM stay as they are")
+            return
         if self.round_thread is None:
             self.round_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mmgp_expert_rounds")
         self.batch = _Batch(self.round_thread.submit(_copy_moves, staging.data_ptr(), moves), plan, removals, staging, slot)

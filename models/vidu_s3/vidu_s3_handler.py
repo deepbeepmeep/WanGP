@@ -4,12 +4,23 @@ import torch
 from models.help_shared import merge_help
 from shared.utils.hf import build_hf_url
 from .enhancer import VIDU_S3_AVATAR_ENHANCER_PROMPT, VIDU_S3_AVATAR_VISION_PROMPT, VIDU_S3_ENHANCER_PROMPT, VIDU_S3_VISION_PROMPT
-from .infos import VIDU_S3_AVATAR_HELP, VIDU_S3_DECODER_INFOS, VIDU_S3_EDITING_HELP
+from .infos import VIDU_S3_AVATAR_HELP, VIDU_S3_DECODER_INFOS, VIDU_S3_EDITING_HELP, VIDU_S3_TEXT_ENCODER_INFOS
 
 VIDU_S3_REPO = "DeepBeepMeep/Vidu-S3"
 EDITING_MINI = "vidu_s3_editing_mini"
 AVATAR_MINI = "vidu_s3_avatar_mini"
 TEXT_ENCODER_FOLDER = "t5gemma-9b-9b-prefixlm-it"
+TEXT_ENCODER_W4A8 = "w4a8"  # the Text Encoder config of the 4-bit encoder
+
+
+def text_encoder_url(suffix):
+    return build_hf_url(VIDU_S3_REPO, TEXT_ENCODER_FOLDER, f"{TEXT_ENCODER_FOLDER}_{suffix}.safetensors")
+
+
+def text_encoder_configs():
+    """The Text Encoder choice (the first config group, the Video Decoder the second): Auto follows the Text Encoder Quantization setting."""
+    return {"_name": "Text Encoder", "_default_label": "Auto (Text Encoder Quantization)", "_infos": VIDU_S3_TEXT_ENCODER_INFOS,
+            TEXT_ENCODER_W4A8: {"name": "T5Gemma W4A8 (4-bit)", "text_encoder_URLs": [text_encoder_url("w4a8")]}}
 
 
 # the cached frames' keys and values of the causal backbones, kept in VRAM as far as it allows and in RAM beyond whatever the choice
@@ -80,7 +91,7 @@ class family_handler:
             "no_background_removal": True,
             "config_file": "models/vidu_s3/configs/vidu_s3_editing_mini.json",
             "text_encoder_folder": TEXT_ENCODER_FOLDER,
-            "text_encoder_URLs": [build_hf_url(VIDU_S3_REPO, TEXT_ENCODER_FOLDER, f"{TEXT_ENCODER_FOLDER}_{suffix}.safetensors") for suffix in ("bf16", "int8_convrot")],
+            "text_encoder_URLs": [text_encoder_url(suffix) for suffix in ("bf16", "int8_convrot")],
             # the enhancer writes the six-section edit caption: it sees the Control Video's first frame (or the camera's picture) as its Control
             # Image, to name who or what is edited, and the reference images; without the video it has nothing to name, so it requires it
             "prompt_enhancer_def": {"selection": ["TI"], "labels": {"TI": "An Edit Caption from the Instruction, the Video to Edit and the Reference Images"}, "default": ""},
@@ -89,8 +100,9 @@ class family_handler:
             "text_prompt_enhancer_max_tokens": 1536, "video_prompt_enhancer_max_tokens": 1536,
             "image_prompt_enhancer_vision_instructions": VIDU_S3_VISION_PROMPT,
             "video_decoder": "light",
-            "system_configs": {"_name": "Video Decoder", "_default_label": "LightVAE (real time)", "_infos": VIDU_S3_DECODER_INFOS,
-                               "full": {"name": "Wan 2.2 VAE (higher quality)", "video_decoder": "full"}},
+            "system_configs": text_encoder_configs(),
+            "system_configs2": {"_name": "Video Decoder", "_default_label": "LightVAE (real time)", "_infos": VIDU_S3_DECODER_INFOS,
+                                "full": {"name": "Wan 2.2 VAE (higher quality)", "video_decoder": "full"}},
         }
         extra_model_def.update(model_def)
         return merge_help(extra_model_def, VIDU_S3_EDITING_HELP)
@@ -145,10 +157,11 @@ class family_handler:
             "text_prompt_enhancer_max_tokens": 3072, "video_prompt_enhancer_max_tokens": 3072,
             "image_prompt_enhancer_vision_instructions": VIDU_S3_AVATAR_VISION_PROMPT,
             "text_encoder_folder": TEXT_ENCODER_FOLDER,
-            "text_encoder_URLs": [build_hf_url(VIDU_S3_REPO, TEXT_ENCODER_FOLDER, f"{TEXT_ENCODER_FOLDER}_{suffix}.safetensors") for suffix in ("bf16", "int8_convrot")],
+            "text_encoder_URLs": [text_encoder_url(suffix) for suffix in ("bf16", "int8_convrot")],
             "video_decoder": "light",
-            "system_configs": {"_name": "Video Decoder", "_default_label": "LightVAE (real time)", "_infos": VIDU_S3_DECODER_INFOS,
-                               "full": {"name": "Wan 2.2 VAE (higher quality)", "video_decoder": "full"}},
+            "system_configs": text_encoder_configs(),
+            "system_configs2": {"_name": "Video Decoder", "_default_label": "LightVAE (real time)", "_infos": VIDU_S3_DECODER_INFOS,
+                                "full": {"name": "Wan 2.2 VAE (higher quality)", "video_decoder": "full"}},
         }
         extra_model_def.update(model_def)
         return merge_help(extra_model_def, VIDU_S3_AVATAR_HELP)
@@ -188,7 +201,9 @@ class family_handler:
 
     @staticmethod
     def fix_settings(base_model_type, settings_version, model_def, ui_defaults):
-        pass
+        if settings_version < 2.85:  # the Text Encoder choice became the first config group, the Video Decoder the second
+            decoder, encoder, third, user = (str(ui_defaults.get("config", "")).split(",") + [""] * 4)[:4]
+            ui_defaults["config"] = ",".join((encoder, decoder, third, user)).rstrip(",")
 
     @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):

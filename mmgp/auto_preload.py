@@ -677,6 +677,7 @@ class AutoPreload:
             plan.held_seen.append(held)
             held = max(plan.held_seen)
         peak = self._planned((*plan.structure, work), held)
+        held_bytes = held if HELD_APART else 0  # (in peak: reported apart from the activations)
         estimated = peak is None
         if estimated:
             peak = self._estimated(plan, work, held)
@@ -742,8 +743,9 @@ class AutoPreload:
         if self.verbose >= 1 and not plan.optimistic and (dropped or plan.pending) and (dropped or report != plan.reported):
             plan.reported = report
             penalty = self.measures.get((*plan.structure, work, "penalty"), (0,))[0]
-            activations = 0 if peak is None else peak - penalty
+            activations = 0 if peak is None else peak - penalty - held_bytes
             measured = "the budget's preload until measured" if peak is None else f"{activations / ONE_MB:0.0f} MB of activations measured" + \
+                       (f", {held_bytes / ONE_MB:0.0f} MB held by other models" if held_bytes else "") + \
                        (f", {penalty / ONE_MB:0.0f} MB more left free after VRAM shortages" if penalty else "")
             tqdm.write(f"Automatic VRAM preload of '{model_id}': {len(current) + len(plan.pending)} of its {len(plan.sizes)} blocks to keep in VRAM ({measured})")
         if len(current) + len(plan.pending) == len(plan.sizes):

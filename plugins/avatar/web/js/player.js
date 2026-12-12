@@ -9,6 +9,8 @@
 // stretches on either side of it loop and the blink is crossed only now and then. A pause without a loop of its own (the avatar stopped
 // right after speaking: the user answered at once, another character took over) replays the avatar's last loop, kept as its spare (at
 // first, the listening frames of its warmup: spare events), cross-fading from the picture; with the idle animation off, the picture holds.
+// Whole lines (Line Playback, for GPUs slower than real time): the frames and speech of a line wait from its start (hold events) until it
+// is made (made events) and its last frames came, then the line plays from its first words, a stretch of its own: it never stops midway.
 
 export const audio = { context: null };
 
@@ -24,6 +26,8 @@ const LEAD = 0.5;   // the playout delay before the engine's first estimate: one
 const LATE = 0.3;   // a frame due this long ago starts a new stretch (the model stalled), the delay waited again: its speech waits for it
 const FADE = 6;     // frames over which new frames cross-fade from the idle loop
 const PASSES = [3, 3, 3, 3, 5, 5, 5, 7, 7, 9];  // passes over a stretch without a blink before the loop crosses the blink: mostly 3
+const RELEASE = 0.3;  // whole lines: the playout delay of a line made (its frames all here, decoded as it plays)
+const EPS = 0.25 / FPS;  // (video times compared across frames, speech and events)
 
 export class AvatarPlayer {
   constructor(canvas, onFrame) {
@@ -48,6 +52,13 @@ export class AvatarPlayer {
     this.spare = null;    // {frames, first, last, blink, after}: the avatar's last idle loop (its own frames), replayed by pauses without one
     this.timer = null;
     this.decoding = Promise.resolve();
+    this.hold = null;     // whole lines: {from}, the video time from which frames and speech wait for their line to be made (hold events)
+    this.held = [];       // {blob, time} waiting, not decoded (a long line's pictures would take hundreds of MB)
+    this.heldAudio = [];  // the speech waiting with them
+    this.made = null;     // {from, to}: a line made, played once its frames up to `to` came
+    this.rebase = null;   // {from}: the line let go starts a stretch of its own at its first frame, once the frames before it are drawn
+    this.dropping = false;  // a line cut off before it was made: the frames and speech still coming of it are dropped until the avatar stops
+    this.dropBefore = -Infinity;  // and those coming late, before the video time where it stopped
   }
 
   running() {
@@ -84,6 +95,15 @@ export class AvatarPlayer {
   }
 
   receive(blob, time) {
+    if (time != null && time < this.dropBefore - EPS) return;
+    if (this.hold && time != null && time >= this.hold.from - EPS) {
+      if (!this.dropping) { this.held.push({ blob, time }); this.release(); }
+      return;
+    }
+    this.decode(blob, time);
+  }
+
+  decode(blob, time) {
     this.decoding = this.decoding.then(async () => {
       try {
         const bitmap = await createImageBitmap(blob);
@@ -92,7 +112,7 @@ export class AvatarPlayer {
           return;
         }
         this.queue.push({ bitmap, time });
-        if (time != null && (this.base === null || this.base.context !== this.running())) this.start(time);
+        if (time != null && !this.rebase && (this.base === null || this.base.context !== this.running())) this.start(time);
         this.run();
       } catch { /* a frame cut short */ }
     });
@@ -100,6 +120,47 @@ export class AvatarPlayer {
 
   setLead(event) {
     if (event.stream === this.stream) this.lead = event.lead;
+  }
+
+  holdFrom(event) {  // whole lines: what the avatar makes from event.from on waits for its line to be made (what a line cut off left before it
+    if (event.stream !== this.stream) return;  // too: dropped with the listening before the line's first words)
+    if (!this.hold) this.hold = { from: event.from };
+    this.dropping = false;
+    this.lead = RELEASE;
+  }
+
+  lineMade(event) {
+    if (event.stream !== this.stream) return;
+    this.made = event;
+    this.release();
+  }
+
+  release() {  // the line made plays once its last frames came
+    const made = this.made;
+    if (!made || !this.held.some(frame => frame.time >= made.to - 1.5 / FPS)) return;
+    this.made = null;
+    this.rebase = { from: made.from };
+    this.letGo(made.from, made.to, true);
+    this.run();
+  }
+
+  letGo(from, to, restart) {
+    // the frames and speech held before `to` go on (before `from`, the listening before the line's first words, they are dropped), the
+    // later ones wait for the next line made; restart: the speech waits for the stretch the line starts (rebase)
+    const frames = this.held.filter(frame => frame.time < to - EPS), speech = this.heldAudio.filter(item => item.t < to - EPS);
+    this.held = this.held.filter(frame => frame.time >= to - EPS);
+    this.heldAudio = this.heldAudio.filter(item => item.t >= to - EPS);
+    this.hold = to === Infinity ? null : { from: to };
+    frames.filter(frame => frame.time >= from - EPS).forEach(frame => this.decode(frame.blob, frame.time));
+    speech.filter(item => item.t >= from - EPS).forEach(item => restart ? this.pending.push(item) : this.play(item));
+  }
+
+  dropLine(event) {  // a line cut off before it was made: never heard, nor what the avatar still makes of it
+    if (event.stream !== this.stream || !this.hold) return;
+    this.held = [];
+    this.heldAudio = [];
+    this.made = null;
+    this.dropping = true;
   }
 
   start(time, ahead = this.lead) {
@@ -141,6 +202,7 @@ export class AvatarPlayer {
   tick() {
     const now = this.clock();
     const queue = this.queue;
+    if (this.rebase && queue.length && (queue[0].time >= this.rebase.from - EPS || this.base === null)) { this.rebase = null; this.start(queue[0].time, RELEASE); }
     if (queue.length && (queue[0].time == null || this.base !== null && now >= this.base.clock + queue[0].time)) {
       let index = 0;  // the newest frame due: those before it are passed over (a page that was hidden)
       while (index + 1 < queue.length && queue[index + 1].time != null && now >= this.base.clock + queue[index + 1].time) index++;
@@ -243,6 +305,14 @@ export class AvatarPlayer {
 
   idle(event) {
     if (event.stream !== this.stream) return;
+    if (this.hold) {  // whole lines: the avatar stopped, what it made up to there plays on (a line made still waiting for its last frames first);
+      const made = this.made, from = this.hold.from;  // what comes after waits on (a line begun: the warmup's own stop comes after its hold)
+      if (made && made.to <= event.to + EPS) { this.made = null; this.rebase = { from: made.from }; this.letGo(made.from, made.to, true); }
+      if (!this.dropping) this.letGo(-Infinity, event.to, false);
+      else this.dropBefore = event.to;  // (its last chunk's frames can come after the stop)
+      this.dropping = false;
+      this.hold = { from: Math.max(from, event.to) };
+    }
     // its frames are still on their way (the stream paces them, the buffer holds them a chunk): the loop starts once the stretch's last frame is drawn
     const start = () => {
       if (this.loop || this.queue.length) return;
@@ -262,12 +332,14 @@ export class AvatarPlayer {
     };
     const last = () => this.kept.length && this.kept.at(-1).time >= event.to - 1.5 / FPS;
     let tries = 0;
-    const check = () => { if (this.stream !== event.stream) return; if (last() || ++tries > 100) start(); else setTimeout(check, 50); };
+    // (whole lines: a line can take far longer than 5 s to play out)
+    const check = () => { if (this.stream !== event.stream) return; if (last() || ++tries > 100 && (!this.queue.length || tries > 2400)) start(); else setTimeout(check, 50); };
     check();
   }
 
   play(item) {
     if (item.stream !== this.stream) return;
+    if (this.hold && item.t >= this.hold.from - EPS) { if (!this.dropping) this.heldAudio.push(item); return; }
     audioContext();
     if (this.base === null || this.base.context === null || this.base.context !== this.running()) { this.pending.push(item); return; }  // placed again by its next frame
     const context = audio.context;
@@ -281,13 +353,13 @@ export class AvatarPlayer {
     source.connect(context.destination);
     const when = this.base.clock + item.t;
     const late = context.currentTime - when;
-    if (late >= buffer.duration) return;  // its frames are gone already
-    if (late > 0) source.start(0, late); else source.start(when);
-    const entry = { source, item, when, audible: false };
-    if (item.line) {
+    if (item.line) {  // (a piece come too late counts too: the line's text keeps its speech's place, it would stop before its end)
       if (!this.lineAudio.has(item.line)) this.lineAudio.set(item.line, new Map());
       this.lineAudio.get(item.line).set(`${item.stream}:${item.t}`, { when, duration: buffer.duration });
     }
+    if (late >= buffer.duration) return;  // its frames are gone already
+    if (late > 0) source.start(0, late); else source.start(when);
+    const entry = { source, item, when, audible: false };
     entry.timer = setTimeout(() => { entry.audible = true; this.audible(); if (item.line) this.onLine?.(item.line); }, Math.max(0, when - context.currentTime) * 1000);
     this.sources.add(entry);
     source.onended = () => { clearTimeout(entry.timer); this.sources.delete(entry); this.audible(); };
@@ -338,5 +410,10 @@ export class AvatarPlayer {
     [...this.kept, ...this.queue].forEach(frame => frame.bitmap.close());
     this.kept = [];
     this.queue = [];
+    this.held = [];
+    this.heldAudio = [];
+    this.made = this.hold = this.rebase = null;
+    this.dropping = false;
+    this.dropBefore = -Infinity;
   }
 }

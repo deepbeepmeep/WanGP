@@ -5517,6 +5517,7 @@ class offload:
         self.state_rooms = {} # model id -> VRAM its budget leaves beyond the blocks it preloads (tune_preloading): room for state kept in VRAM
         self.prefetch_executor = None
         self.prefetch_futures = {}
+        self.model_prefetch = None # (its thread, done event) while prefetch_models loads models ahead of their next call
         self.main_waiting = False
         self.prefetch_window = 0
         self.prefetch_windows = {}
@@ -8910,7 +8911,35 @@ class offload:
             target_fn = _mm_lora_generic_forward
         return functools.update_wrapper(functools.partial(target_fn, submodule), old_forward)
 
+    def prefetch_models(self, model_ids):
+        """Loads models on a helper thread as their next call would (their base and the blocks their preload keeps, their co-tenancy
+        applied), for a caller that knows they run soon: their transfers hide behind other work (an avatar loaded back while a voice
+        makes its first audio). Every call of this object's models, on another thread, waits for it (ensure_model_loaded). Does nothing
+        while a prefetch runs."""
+        if self.model_prefetch is not None:
+            return
+        device, done = torch.cuda.current_device(), threading.Event()
+
+        def load():
+            torch.cuda.set_device(device)
+            try:
+                for model_id in model_ids:
+                    self.ensure_model_loaded(model_id)
+                torch.cuda.current_stream().synchronize() # its copies done before another thread's call reads the weights
+            except Exception as error: # the model's own call loads it again (a load that failed leaves it unloaded: _gpu_load)
+                tqdm.write(f"[MMGP] Prefetch of {', '.join(model_ids)} failed: {error}")
+            finally:
+                self.model_prefetch = None
+                done.set()
+
+        thread = threading.Thread(target=load, name="mmgp_model_prefetch", daemon=True)
+        self.model_prefetch = (thread, done)
+        thread.start()
+
     def ensure_model_loaded(self, model_id):
+        prefetch = self.model_prefetch
+        if prefetch is not None and prefetch[0] is not threading.current_thread():
+            prefetch[1].wait() # (prefetch_models: the models it loads are active before their weights are all in VRAM)
         self.used[model_id] = memory_pressure.stamp()
         if self.in_place and (_work_phase is None or _work_phase[0] is not self or _work_phase[1] != model_id) and _vmm_active():
             self._work_switch(model_id) # before the fill below, which reads the measure of the model that ran before it
@@ -8935,11 +8964,12 @@ class offload:
         """cpuCompute: the rows of this call of a block left out of VRAM if the CPU computes its large weights (0 otherwise): a short call
         (decoding) whose plan gives this block to the CPU (_cpu_plan: the share that timed passes find faster, the others streamed); a block
         already transferred (or on its way) or about to be kept by the automatic preload runs in VRAM."""
-        if model_id not in self.cpu_compute or blocks_name in self.preloaded_blocks_per_model[model_id]:
+        entry_name = model_id + "/" + blocks_name
+        # a block whose weights all joined the base (tensors shared by several blocks) has none for the CPU: it runs in VRAM
+        if model_id not in self.cpu_compute or blocks_name in self.preloaded_blocks_per_model[model_id] or not self.blocks_of_modules[entry_name]:
             return 0
         model = self.models[model_id]
         rows = (getattr(model, "_mm_cpu_compute_rows", None) or _call_rows)(args, kwargs)
-        entry_name = model_id + "/" + blocks_name
         plan = self._cpu_plan(model_id, rows, entry_name) if rows <= getattr(model, "_mm_cpu_compute_max_rows", CPU_COMPUTE_MAX_ROWS) else (False, (), False)
         short = plan is None or plan[0]  # forced and not measured yet at this row count: the CPU computes, which measures it
         self.cpu_streamed[model_id] = () if plan is None else plan[1]
@@ -9158,7 +9188,8 @@ class offload:
                 moved_size += size
             self.blocks_of_modules[entry] = kept
             computed += kept
-            blocks.append((entry, kept))
+            if kept:
+                blocks.append((entry, kept))
         self.blocks_of_modules_sizes[model_id] = self.blocks_of_modules_sizes.get(model_id, 0) + moved_size
         if self.verboseLevel >= 2:
             print(f"CPU compute of model '{model_id}': {len(computed)} weights ({builtins.sum(nbytes(p) for _, _, p, _, _ in computed)/ONE_MB:0.1f} MB) computed on the CPU "
@@ -9331,11 +9362,18 @@ def {fname}(module, *args, **kwargs):
             return
         previous = module._mm_cpu_forward = module.forward
         to_cpu = lambda value: value.to("cpu") if torch.is_tensor(value) else value
+        lookup = type(module).forward is torch.nn.Embedding.forward and module.max_norm is None and module.weight.element_size() in (1, 2, 4, 8) if isinstance(module, torch.nn.Embedding) else False
 
         def forward(*args, **kwargs):
             if getattr(module, "_mm_unused", False):
                 raise RuntimeError(f"{type(module).__name__} was marked by runtime.unused as never running: its weights are not loaded to the GPU")
-            out = previous(*[to_cpu(arg) for arg in args], **{key: to_cpu(value) for key, value in kwargs.items()})
+            if lookup and len(args) == 1 and not kwargs:  # a plain token table: its rows taken on this thread (PyTorch's CPU threads spin after a lookup)
+                weight, ids = module.weight.detach(), to_cpu(args[0])
+                bits = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[weight.element_size()]
+                # (indexing, not numpy.take: a table mapped at an unaligned address is copied whole by take, 1.8 GB at each lookup)
+                out = torch.from_numpy(weight.view(bits).numpy()[ids.numpy()]).view(weight.dtype)
+            else:
+                out = previous(*[to_cpu(arg) for arg in args], **{key: to_cpu(value) for key, value in kwargs.items()})
             return out.to(torch.device("cuda", torch.cuda.current_device()))
 
         module.forward = functools.update_wrapper(forward, previous)

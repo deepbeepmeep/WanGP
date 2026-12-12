@@ -627,19 +627,20 @@ class DeepyClient:
         again), as an import of the file in the gallery would. Returns {"path": the copy, "workspace": its workspace id}."""
         return self._service.plugin_add_to_user_gallery(path)
 
-    def release_vram(self, timeout: float = 120.0, beside_generation: bool = False) -> bool:
+    def release_vram(self, timeout: float = 120.0, beside_generation: bool = False, job=None) -> bool:
         """Take Deepy's model out of VRAM (its conversation stays, and comes back at its next request) once Deepy is idle: no job, request
         or generation running (beside_generation: a running generation does not count, as for run(beside_generation=True): one release frees
-        the VRAM a paused generation takes back). Waits up to timeout seconds for that; returns whether it released."""
+        the VRAM a paused generation takes back; job: the caller's own held job does not count, between its turns). Waits up to timeout
+        seconds for that; returns whether it released."""
         service, holder = self._service, SimpleNamespace(beside_generation=beside_generation)
         deadline = time.monotonic() + timeout
         with service._condition:
-            while not (service._plugin_job is None and service._plugin_idle(holder)):
+            while not (service._plugin_job in (None, job) and service._plugin_idle(holder)):
                 if time.monotonic() > deadline:
                     return False
                 service._condition.wait(timeout=1)
         with service._mutation_lock:
-            if service._plugin_job is not None or not service._plugin_idle(holder):
+            if service._plugin_job not in (None, job) or not service._plugin_idle(holder):
                 return False
             service._deps.controller.release_vram(service._state)
         return True

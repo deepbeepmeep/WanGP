@@ -2596,16 +2596,16 @@ class DeepyZeroTools:
         return {**task, "custom_guide": str(record["path"])}, None
 
     def _get_video_output_settings(self) -> tuple[str, str]:
-        server_config = self._server_config()
-        return str(server_config.get("video_output_codec", "libx264_8") or "libx264_8"), str(server_config.get("video_container", "mp4") or "mp4")
+        from shared.utils.video_codecs import video_output_settings
+        return video_output_settings(self._server_config())[:2]
 
     def _get_standalone_audio_output_codec(self) -> str:
         server_config = self._server_config()
         return str(server_config.get("audio_stand_alone_output_codec", "wav") or "wav")
 
     def _get_video_audio_output_codec(self) -> str:
-        server_config = self._server_config()
-        return str(server_config.get("audio_output_codec", "aac_128") or "aac_128")
+        from shared.utils.video_codecs import video_output_settings
+        return video_output_settings(self._server_config())[2]
 
     def _resolve_image_media(self, media_id: str, parameter_name: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         media_id = str(media_id or "").strip()
@@ -9662,6 +9662,9 @@ class AssistantEngine:
             tool_policy = self.tool_box.get_tool_policy(tool_name, arguments)
             self._set_status("Python" if tool_name == "wangp_python" else tool_label.rstrip(".…") + "...", kind="tool")  # a script's title stays on its card, its progress follows "Python"; a shortened label already ends with an ellipsis
             if tool_policy.get("pause_runtime", True):
+                if tool_policy.get("pause_reason") == "light_job" and not self._gpu_acquired:
+                    self._acquire_runtime()  # written with an earlier call that sent Deepy out of VRAM: back first, then parked while the job runs, as
+                    # when the calls come one by one (Deepy loaded to write the second one): the next request finds it in VRAM
                 self._pause_runtime(pause_reason=tool_policy.get("pause_reason", "tool"))
             self._active_tool_context = (message_id, tool_id)
             result = self.tool_box.call(tool_name, arguments)

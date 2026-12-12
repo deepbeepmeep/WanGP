@@ -36,7 +36,7 @@ class AvatarPlugin(WAN2GPPlugin):
 
     def setup_ui(self):
         for name in ("server_config", "args", "get_model_def", "get_model_handler", "get_model_filename", "download_models", "load_models", "hold_main_profile",
-                     "memory_profile_choices"):
+                     "memory_profile_choices", "WanGP_version"):
             self.request_global(name)
         self.add_tab(tab_id=PlugIn_Id, label=PlugIn_Name, component_constructor=self.create_ui)
         self.register_web_app(WEB_PATH, self.create_web_app)

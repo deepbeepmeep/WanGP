@@ -13,6 +13,51 @@ MODEL_TYPE = "zonos3_mini"
 REGISTRY_NAME = "avatar_voice"
 AVATAR_RATE = 48000
 AHEAD_SECONDS = 1.5  # speech the voice makes before the avatar may run a chunk: interleaved, the first frames come 2 s sooner than a whole line first (MMGP keeps the avatar's graphs through the VRAM it lends the voice)
+# The characters' voices at one level. ZONOS3 makes each voice at the level of its reference (its loudness condition moves it by 1 to 5 dB
+# only, measured from its quietest to its loudest bucket), 13 dB apart between the built-in voices and 3 dB from line to line with their
+# emotions. Each voice gets a gain bringing its usual level (the median of its last lines) to REFERENCE_DB, the active level of
+# shared.utils.audio_video's Normalize Audio Volumes: the emotions of its lines keep their differences; a line far below MINIMUM_DB (a whisper
+# made almost silent) is raised to it, by at most MAX_BOOST_DB.
+REFERENCE_DB, MINIMUM_DB, MAX_BOOST_DB = -22.0, -32.0, 15.0
+VOICE_LEVELS = {"warm": -23.9, "bright": -30.6, "easy": -21.1, "robot": -17.8, "alien": -23.0, "mellow": -26.0}  # their lines' active levels (ZONOS3, 12 lines each)
+LEVEL_HISTORY = 8
+
+
+def active_db(audio):
+    """The active level (dB) of audio, as Normalize Audio Volumes measures it; None for silence."""
+    from shared.utils.audio_video import _compute_active_abs_amplitude
+    level = _compute_active_abs_amplitude(audio)[1]
+    return 20 * math.log10(level) if level > 1e-6 else None
+
+
+class _Leveler:
+    """One line's gain: its voice's (REFERENCE_DB less the voice's usual level), or for a voice not heard yet, the level of the line so far
+    (from its first half second); raised when the line stays far below MINIMUM_DB. Gain changes ramp over a chunk; a soft limit keeps the
+    peaks under full scale."""
+
+    def __init__(self, usual):
+        self.usual, self.parts, self.size = usual, [], 0
+        self.base = self.gain = 0.0 if usual is None else REFERENCE_DB - usual  # (base: the voice's gain; gain: the one applied last)
+
+    def __call__(self, part):
+        self.parts.append(part)
+        self.size += len(part)
+        level = active_db(np.concatenate(self.parts)) if self.size >= AVATAR_RATE // 2 else None
+        if level is not None and self.usual is None:  # a voice not heard yet: its gain follows the line so far
+            self.base = min(MAX_BOOST_DB, max(-12.0, REFERENCE_DB - level))
+        target = self.base
+        if level is not None and self.size >= 3 * AVATAR_RATE // 2 and level + target < MINIMUM_DB:  # (after 1.5 s: not a quiet start)
+            target = min(MAX_BOOST_DB, MINIMUM_DB - level)
+        gains = 10 ** (np.linspace(self.gain, target, len(part), dtype=np.float32) / 20)
+        self.gain = target
+        out = part * gains
+        loud = np.abs(out) > 0.8  # (a soft knee from 0.8 to full scale)
+        if loud.any():
+            out[loud] = np.sign(out[loud]) * (0.8 + 0.2 * np.tanh((np.abs(out[loud]) - 0.8) / 0.2))
+        return out
+
+    def level(self):
+        return active_db(np.concatenate(self.parts)) if self.parts else None
 
 
 class _Resampler:
@@ -93,9 +138,12 @@ class Voice:
         self.pipeline = self.offloadobj = None
         self.awake = False  # its models in VRAM since a line (rest gives them back)
         self.lock = threading.Lock()
+        self.speaking = threading.Lock()  # one line at a time: a conversation exported during its session voices the user's typed requests with it
+        self.levels = {}  # voice (a preset, or a sample's path) -> the active levels of its last lines, for its gain (_Leveler)
 
-    def load(self, progress=lambda text: None):
-        """Loads ZONOS3 Mini (downloading its files the first time) into an offload object of its own, and captures its graphs on a short line."""
+    def load(self, progress=lambda text: None, warmup=True):
+        """Loads ZONOS3 Mini (downloading its files the first time) into an offload object of its own, and captures its graphs on a short line
+        (warmup: a session's first line is then quick; an export's first line captures them)."""
         with self.lock:
             if self.pipeline is not None:
                 return
@@ -120,8 +168,9 @@ class Voice:
             self.offloadobj = offload.profile(pipe, profile_no=3, quantizeTransformer=False, convertWeightsFloatTo=torch.bfloat16, residencyClass=0, verboseLevel=1, **kwargs)
             offload_registry.register_offloadobj(REGISTRY_NAME, self.offloadobj, self.release)
             self.pipeline = pipeline
-        progress("Warming up the Voice")
-        self.speak("Hello.", "warm", lambda audio: None)
+        if warmup:
+            progress("Warming up the Voice")
+            self.speak("Hello.", "warm", lambda audio: None)
 
     def release(self):
         from shared.utils import offload_registry
@@ -131,15 +180,18 @@ class Voice:
                 self.offloadobj.release()
             self.pipeline = self.offloadobj = None
 
-    def speak(self, text, voice, sink, turn=None, cancelled=lambda: False, ahead=lambda: 0.0, rest=True):
-        """Voices text with one of the presets' voices: sink(audio) gets mono float32 chunks at 48 kHz as they are made (the first after about
-        0.3 s). turn: a context manager factory giving the GPU to the voice (the avatar's feed), taken around each chunk. Returns the seconds of
+    def speak(self, text, voice, sink, turn=None, cancelled=lambda: False, ahead=lambda: 0.0, rest=True, sample=None):
+        """Voices text with one of the presets' voices, or the voice of an audio sample (ZONOS3's voice reference: its speaker embedding,
+        computed once per file): sink(audio) gets mono float32 chunks at 48 kHz as they are made (the first after about 0.3 s). turn: a context manager factory giving the GPU to the voice (the avatar's feed), taken around each chunk. Returns the seconds of
         speech."""
-        from .presets import VOICES
-        preset = VOICES.get(voice) or VOICES["warm"]
+        from .presets import USER_VOICES, VOICES
+        preset = VOICES.get(voice) or USER_VOICES.get(voice) or VOICES["warm"]
         pipeline = self.pipeline
         resample = _Resampler(pipeline.sample_rate, AVATAR_RATE)
         produced, handle, clock = [0], [None], [time.perf_counter()]
+        key = sample or voice
+        history = self.levels.get(key) or ([VOICE_LEVELS[voice]] if not sample and voice in VOICE_LEVELS else [])
+        leveler = _Leveler(float(np.median(history)) if history else None)
 
         def on_audio(audio):
             if len(clock) == 2:  # timing of the line's first audio: waiting for the GPU, then making it
@@ -149,24 +201,29 @@ class Voice:
                 pipeline._interrupt = True
                 return
             part = resample(audio.numpy().astype(np.float32, copy=False))
+            if len(part):
+                part = leveler(part)
             produced[0] += len(part)
             if len(part):
                 sink(part)
             if handle[0] is not None and ahead() >= AHEAD_SECONDS:  # once the voice is ahead of the face, the avatar's chunk may run
                 handle[0].pause()
 
-        with (turn.hold() if turn is not None else _NoTurn()) as held, torch.inference_mode():
+        with self.speaking, (turn.hold() if turn is not None else _NoTurn()) as held, torch.inference_mode():
             handle[0] = held if turn is not None else None
             clock.append(time.perf_counter())
             pipeline._interrupt = False  # as WanGP does before each generation: a line cut off left it set, and generate()'s wrapper reads it first
-            pipeline.generate(text, alt_prompt=preset["controls"], duration_seconds=60, seed=-1, custom_settings={"language": "en_us", "speaking_rate": "auto",
-                              "dialogue_voices": "", "voice": preset["voice"]}, callback=None, audio_stream=on_audio)
+            pipeline.generate(text, alt_prompt="" if sample else preset["controls"], duration_seconds=60, seed=-1, audio_guide=sample, audio_prompt_type="A" if sample else "",
+                              custom_settings={"language": "en_us", "speaking_rate": "auto", "dialogue_voices": "", "voice": preset["voice"]}, callback=None, audio_stream=on_audio)
             self.awake = True
             if rest:  # (the last line of an answer: the next line of another character keeps it, see rest)
                 self.rest()  # holding the GPU: the avatar's next chunk starts once the voice's VRAM is back, not while it is released
         tail = resample(np.zeros(0, np.float32), last=True)
         if len(tail) and not cancelled():
-            sink(tail)
+            sink(leveler(tail))
+        level = leveler.level()
+        if level is not None and level > MINIMUM_DB - 12 and not cancelled():  # (the voice's usual level: a line made almost silent left out)
+            self.levels[key] = (history + [level])[-LEVEL_HISTORY:]
         return produced[0] / AVATAR_RATE
 
     def rest(self):

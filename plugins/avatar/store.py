@@ -2,22 +2,30 @@
 """The Avatar plugin's settings (<settings>/avatar/config.json), its custom avatars and their portraits, and its conversations: one folder
 each (sessions/<id>: conversation.json, transcript.jsonl, clips.jsonl, the recordings of its spoken lines, and its Deepy session in deepy/)."""
 import copy
+import io
 import json
 import re
+import subprocess
 import threading
 import time
 import uuid
+import zipfile
 from pathlib import Path
 
-from .presets import DEFAULT_VOICE, PRESETS, PRESET_IDS, VOICES
+from .presets import DEFAULT_VOICE, PRESETS, PRESET_IDS, USER_VOICES, VOICES
 
 WEB = Path(__file__).with_name("web")
 RESOLUTIONS = {"480p": "480x832", "540p": "544x960", "720p": "720x1280"}
+SAMPLE_SECONDS, SAMPLE_MIN_SECONDS = 60, 3  # a custom voice sample: kept up to the speaker encoder's 60 s; shorter than 3 s, refused
 # kv_cache: the avatar model's KV Cache setting (its choices in its model definition); memory_profile: the avatar's MMGP memory profile
 # (WanGP's choices), Profile 1 by default: its blocks kept in VRAM by the dynamic preload, every model of a chunk loaded beside the others
-# weights / upscaling: the avatar's Weights and Upscaling settings (WEIGHTS, UPSCALING), Auto by default (engine.auto_weights / auto_upscaling)
-DEFAULTS = {"mode": "solo", "solo": "zoe", "group": ["zoe", "jack", "gizmo"], "resolution": "480p", "custom": [], "user_name": "", "idle_animation": True,
-            "kv_cache": "int8", "memory_profile": "auto", "memory": "off", "while_working": "finish", "weights": "auto", "upscaling": "auto"}
+# weights / text_encoder / upscaling / playback: the avatar's Weights, Text Encoder, Upscaling and Line Playback settings (WEIGHTS,
+# TEXT_ENCODERS, UPSCALING, PLAYBACK), Auto by default (engine.auto_weights / auto_text_encoder / auto_upscaling / auto_playback)
+# user_name / user_about / user_voice: About You (the user's name and few words about them for the characters, and the voice of the requests
+# they typed in an exported conversation: a stock voice of USER_VOICES or "sample", their own voice sample)
+DEFAULTS = {"mode": "solo", "solo": "zoe", "group": ["zoe", "jack", "gizmo"], "resolution": "480p", "custom": [], "user_name": "", "user_about": "", "user_voice": "you_male", "idle_animation": True,
+            "kv_cache": "int8", "memory_profile": "auto", "memory": "off", "while_working": "finish", "weights": "auto", "text_encoder": "auto",
+            "upscaling": "auto", "playback": "auto"}
 # The avatar's weights: one model per format, its backbone and refiner in that format (as Vidu S3 Editing's).
 # value -> (label, detail, {an RTX 50: model type})
 WEIGHTS = {
@@ -28,6 +36,12 @@ WEIGHTS = {
     "w4a8": ("W4A8", "The smallest: a 4-bit backbone and refiner (about 13.7 GB), for 24 GB and smaller GPUs; a little less faithful to the portrait.",
              {False: "vidu_s3_avatar_mini_w4a8", True: "vidu_s3_avatar_mini_w4a8"}),
 }
+# The text encoder that reads the avatar's directions (T5Gemma 9B): value -> (label, detail, the Vidu S3 loading config: its first group, the
+# Text Encoder; "" its Auto, forced to 8-bit)
+TEXT_ENCODERS = {
+    "int8": ("8-bit", "The 8-bit encoder (about 10 GB): reads directions the most exactly.", ""),
+    "w4a8": ("4-bit", "The 4-bit encoder (about 6.5 GB): less RAM and a faster load; it reads directions slightly less exactly, with no visible difference in tests.", "w4a8"),
+}
 # How the avatar is made and shown: at a share of the Video Quality's size, DLSS 5 Neural Rendering (Windows, RTX 30 and newer) bringing it
 # back up. value -> (label, detail, share of the Video Quality's width and height, DLSS 5 mode or None)
 UPSCALING = {
@@ -35,6 +49,12 @@ UPSCALING = {
     "two_thirds": ("2/3 + DLSS x1.5", "Made at two thirds of the Video Quality's size, which DLSS 5 brings back: about twice as fast.", 2 / 3, 1.5),
     "half": ("1/2 + DLSS x2", "Made at half the Video Quality's size, which DLSS 5 brings back: faster still, a little softer.", 1 / 2, 2),
     "dlss2": ("DLSS x2", "Made at the Video Quality's size and shown twice as large by DLSS 5: sharper on a large screen, a little slower.", 1, 2),
+}
+# How a line plays on the page: as it is made, after a delay estimated so that it does not stop, or once made in full (the GPUs that cannot
+# make the avatar in real time: their estimated delays still let a line stop or stutter now and then). value -> (label, detail)
+PLAYBACK = {
+    "live": ("Live", "Each line plays as it is made, after a short delay estimated so that it does not stop: the quickest answers when the GPU keeps up with real time."),
+    "whole": ("Whole Line", "Each line is made in full, then played: a longer wait before each line, but it never stops or stutters. For GPUs that cannot make the avatar in real time."),
 }
 # while_working: what the user's words do while Deepy runs a generation (an image it announced): wait for it, or cancel it
 WHILE_WORKING_CHOICES = [
@@ -57,10 +77,12 @@ class AvatarStore:
     def __init__(self, settings_root):
         self.root = Path(settings_root) / "avatar"
         self.portraits = self.root / "portraits"
+        self.voice_samples = self.root / "voices"  # the voice samples of custom avatars (mono 16 kHz WAV, as ZONOS3's speaker encoder reads them)
+        self.you_sample = self.voice_samples / "_you.wav"  # the user's own (About You; avatar ids never start with "_")
         self.sessions = self.root / "sessions"
         self.media = self.root / "media"
         self.memory = self.root / "memory"  # the Avatars' Memory notes (Deepy's @memory for the characters)
-        for folder in (self.portraits, self.sessions, self.media):
+        for folder in (self.portraits, self.voice_samples, self.sessions, self.media):
             folder.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
 
@@ -87,7 +109,11 @@ class AvatarStore:
         config["memory"] = config["memory"] if config["memory"] in [choice["value"] for choice in MEMORY_CHOICES] else DEFAULTS["memory"]
         config["while_working"] = config["while_working"] if config["while_working"] in [choice["value"] for choice in WHILE_WORKING_CHOICES] else DEFAULTS["while_working"]
         config["weights"] = config["weights"] if config["weights"] in WEIGHTS else "auto"
+        config["text_encoder"] = config["text_encoder"] if config["text_encoder"] in TEXT_ENCODERS else "auto"
         config["upscaling"] = config["upscaling"] if config["upscaling"] in UPSCALING else "auto"
+        config["playback"] = config["playback"] if config["playback"] in PLAYBACK else "auto"
+        config["user_name"], config["user_about"] = str(config["user_name"])[:40], str(config["user_about"])[:600]
+        config["user_voice"] = config["user_voice"] if config["user_voice"] in USER_VOICES or config["user_voice"] == "sample" and self.you_sample.is_file() else DEFAULTS["user_voice"]
         try:
             profile = float(config["memory_profile"])
             config["memory_profile"] = int(profile) if profile.is_integer() else profile
@@ -117,8 +143,11 @@ class AvatarStore:
         for preset in PRESETS:
             result.append({**preset, "builtin": True, "portrait_url": f"portraits/{preset['id']}.jpg", "portrait": str(WEB / "portraits" / f"{preset['id']}.jpg")})
         for avatar in config["custom"]:
-            portrait = self._portrait_path(avatar)
-            result.append({**avatar, "builtin": False, "portrait_url": f"api/portrait/{avatar['id']}?v={int(portrait.stat().st_mtime) if portrait.is_file() else 0}", "portrait": str(portrait)})
+            portrait, sample = self._portrait_path(avatar), self.voice_samples / f"{avatar['id']}.wav"
+            extra = {"voice_sample": str(sample), "voice_sample_url": f"api/voice_sample/{avatar['id']}?v={int(sample.stat().st_mtime)}"} if sample.is_file() else {}
+            voice = avatar["voice"] if avatar["voice"] != "sample" or extra else DEFAULT_VOICE
+            result.append({**avatar, "voice": voice, **extra, "builtin": False, "portrait": str(portrait),
+                           "portrait_url": f"api/portrait/{avatar['id']}?v={int(portrait.stat().st_mtime) if portrait.is_file() else 0}"})
         return result
 
     def avatar(self, avatar_id):
@@ -130,12 +159,13 @@ class AvatarStore:
             return WEB / "portraits" / f"{source}.jpg"
         return self.portraits / f"{avatar['id']}.jpg"
 
-    def save_avatar(self, data, portrait_bytes=None):
-        """Creates or updates a custom avatar (data: id or none, name, personality, look, voice, portrait_source: a built-in id or "upload")."""
+    def save_avatar(self, data, portrait_bytes=None, sample=None):
+        """Creates or updates a custom avatar (data: id or none, name, personality, look, voice: a preset or "sample", portrait_source: a built-in
+        id or "upload", voice_sample: "remove" to drop its sample). sample: (the bytes of an audio file, its name), the voice it speaks with."""
         name = " ".join(str(data.get("name", "")).split())[:40]
         if not name:
             raise ValueError("An avatar needs a name.")
-        voice = data.get("voice") if data.get("voice") in VOICES else DEFAULT_VOICE
+        voice = data.get("voice") if data.get("voice") in VOICES or data.get("voice") == "sample" else DEFAULT_VOICE
         with self._lock:
             config = self._read()
             avatar_id = str(data.get("id") or "")
@@ -150,11 +180,78 @@ class AvatarStore:
                 source = "upload"
             if source not in PRESET_IDS and not (self.portraits / f"{avatar_id}.jpg").is_file():
                 raise ValueError("Choose a portrait for this avatar: a built-in one or an image of your own.")
+            sample_path = self.voice_samples / f"{avatar_id}.wav"
+            if sample is not None:
+                self._store_sample(sample_path, *sample)
+            elif data.get("voice_sample") == "remove" and sample_path.is_file():
+                sample_path.unlink()
+            if voice == "sample" and not sample_path.is_file():
+                voice = (existing or {}).get("voice") if (existing or {}).get("voice") in VOICES else DEFAULT_VOICE
             avatar = {"id": avatar_id, "name": name, "voice": voice, "portrait_source": source, "updated": time.time(),
                       "personality": str(data.get("personality", "")).strip()[:1500], "look": str(data.get("look", "")).strip()[:300]}
             config["custom"] = [avatar if item["id"] == avatar_id else item for item in config["custom"]] if existing else config["custom"] + [avatar]
             self._write(config)
         return self.avatar(avatar_id)
+
+    def you(self):
+        """About You: the user's name, their few words, the voice of their typed requests in exported conversations and their sample's URL."""
+        config = self.config()
+        sample = self.you_sample
+        return {"name": config["user_name"], "about": config["user_about"], "voice": config["user_voice"],
+                **({"voice_sample_url": f"api/you/voice_sample?v={int(sample.stat().st_mtime)}"} if sample.is_file() else {})}
+
+    def save_you(self, data, sample=None):
+        """Saves About You (data: name, about, voice: a stock voice or "sample", voice_sample: "remove" to drop the sample). sample: (the bytes of
+        an audio file, its name)."""
+        if sample is not None:
+            self._store_sample(self.you_sample, *sample)
+        elif data.get("voice_sample") == "remove":
+            self.you_sample.unlink(missing_ok=True)
+        voice = data.get("voice") if data.get("voice") in USER_VOICES or data.get("voice") == "sample" and self.you_sample.is_file() else DEFAULTS["user_voice"]
+        self.update(user_name=" ".join(str(data.get("name", "")).split())[:40], user_about=str(data.get("about", "")).strip()[:600], user_voice=voice)
+        return self.you()
+
+    def export_avatar(self, avatar_id):
+        """An avatar as the bytes of a zip file: avatar.json (its name, personality, look and voice), portrait.jpg and voice_sample.wav (a
+        voice of its own). Returns (its name, the bytes)."""
+        avatar = self.avatar(avatar_id)
+        if avatar is None:
+            raise ValueError("This avatar does not exist.")
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            fields = {"format": "wangp-avatar", "version": 1, **{key: avatar.get(key, "") for key in ("name", "personality", "look", "voice")}}
+            archive.writestr("avatar.json", json.dumps(fields, indent=2, ensure_ascii=False))
+            archive.write(avatar["portrait"], "portrait.jpg")
+            if avatar.get("voice_sample"):
+                archive.write(avatar["voice_sample"], "voice_sample.wav")
+        return avatar["name"], buffer.getvalue()
+
+    def import_avatar(self, data):
+        """A zip file of export_avatar -> a new avatar of the user's (its other files are ignored)."""
+        try:
+            archive = zipfile.ZipFile(io.BytesIO(data))
+        except zipfile.BadZipFile:
+            raise ValueError("This is not an avatar file (a .zip exported by the Avatar app).") from None
+        with archive:
+            names = set(archive.namelist())
+            if not {"avatar.json", "portrait.jpg"} <= names:
+                raise ValueError("This is not an avatar file: it has no avatar.json or no portrait.jpg.")
+            def read(name, limit):
+                with archive.open(name) as file:
+                    content = file.read(limit + 1)
+                if len(content) > limit:
+                    raise ValueError(f"The {name} of this avatar file is too large.")
+                return content
+            try:
+                fields = json.loads(read("avatar.json", 2**20).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                fields = None
+            if not isinstance(fields, dict):
+                raise ValueError("The avatar.json of this avatar file cannot be read.")
+            portrait = read("portrait.jpg", 20 * 2**20)
+            sample = (read("voice_sample.wav", 50 * 2**20), "voice_sample.wav") if "voice_sample.wav" in names else None
+        fields = {**{key: str(fields.get(key) or "") for key in ("name", "personality", "look", "voice")}, "id": "", "portrait_source": "upload"}
+        return self.save_avatar(fields, portrait, sample)
 
     def _store_portrait(self, avatar_id, data):
         import io
@@ -164,14 +261,34 @@ class AvatarStore:
             image.thumbnail((2048, 2048))
         image.save(self.portraits / f"{avatar_id}.jpg", quality=92)
 
+    @staticmethod
+    def _store_sample(path, data, filename):
+        """An audio file of the user's -> mono 16 kHz 16-bit WAV, its first SAMPLE_SECONDS (ffmpeg reads any format a browser records)."""
+        import soundfile
+        from shared.utils.video_decode import resolve_media_binary
+        suffix = Path(filename or "sample").suffix.lower()[:8] or ".audio"
+        source = path.with_name(f"{path.stem}.upload{suffix}")
+        source.write_bytes(data)
+        try:
+            result = subprocess.run([resolve_media_binary("ffmpeg"), "-y", "-loglevel", "error", "-i", str(source), "-vn", "-ac", "1", "-ar", "16000",
+                                     "-t", str(SAMPLE_SECONDS), "-c:a", "pcm_s16le", str(path.with_suffix(".tmp.wav"))], capture_output=True, text=True)
+            if result.returncode:
+                raise ValueError(f"This voice sample could not be read as audio ({result.stderr.strip().splitlines()[-1] if result.stderr.strip() else 'unknown format'}).")
+            seconds = soundfile.info(str(path.with_suffix(".tmp.wav"))).duration
+            if seconds < SAMPLE_MIN_SECONDS:
+                path.with_suffix(".tmp.wav").unlink()
+                raise ValueError(f"This voice sample lasts {seconds:.1f} s: give at least {SAMPLE_MIN_SECONDS} seconds of speech (10 to 30 work best).")
+            path.with_suffix(".tmp.wav").replace(path)
+        finally:
+            source.unlink(missing_ok=True)
+
     def delete_avatar(self, avatar_id):
         with self._lock:
             config = self._read()
             config["custom"] = [avatar for avatar in config["custom"] if avatar["id"] != avatar_id]
             self._write(config)
-        portrait = self.portraits / f"{avatar_id}.jpg"
-        if portrait.is_file():
-            portrait.unlink()
+        for path in (self.portraits / f"{avatar_id}.jpg", self.voice_samples / f"{avatar_id}.wav"):
+            path.unlink(missing_ok=True)
 
     # ---------------------------------------------------------------------------------------------------------------- conversations
 
@@ -225,6 +342,18 @@ class AvatarStore:
         folder.mkdir(parents=True)
         self._write_json(folder / "conversation.json", {"cast": sorted(cast_ids), "created": time.time()})
         return conversation_id
+
+    def conversation_info(self, conversation_id):
+        """conversation.json: its cast, creation time and the settings of its sessions."""
+        return self._read_json(self.conversation_dir(conversation_id) / "conversation.json") or {}
+
+    def note_session(self, conversation_id, settings):
+        """Adds a session's settings to its conversation (an exported video's metadata lists them; the last 50 kept)."""
+        with self._lock:
+            path = self.conversation_dir(conversation_id) / "conversation.json"
+            info = self._read_json(path) or {}
+            info["sessions"] = (info.get("sessions") or [])[-49:] + [settings]
+            self._write_json(path, info)
 
     def delete_conversation(self, conversation_id):
         import shutil

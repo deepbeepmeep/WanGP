@@ -8,12 +8,13 @@ Events, counted per model and cause since the last report:
 - capture: a graph captured for a module that already had one, with the part of its key that changed (weights moved, a new shape);
 - graphs dropped: the graphs of a model that could not be kept when it unloaded, and why (a caller still holding one of their buffers);
 - side pool kept: static buffers made after the first captures that stayed in VRAM while the graphs are suspended, and why.
-report() adds the VRAM: allocated now against the level when diagnostics started, and the static buffers of suspended graphs still in VRAM."""
+report() adds the VRAM: allocated now against the level when diagnostics started, and the static buffers of suspended graphs still in VRAM,
+and the CPU time of PyTorch's CPU thread pool, with what woke it under MMGP_CPU_OPS=1 (cpu_threads)."""
 import collections
 import os
 import time
 
-enabled = os.environ.get("MMGP_DIAGNOSTICS", "0") != "0"
+enabled = os.environ.get("MMGP_DIAGNOSTICS", "0") != "0" or os.environ.get("MMGP_CPU_OPS", "0") != "0"
 _events = collections.Counter()  # (model, kind, detail) -> count
 _baseline = None  # bytes allocated when the diagnostics started (before any model loaded)
 _since = time.perf_counter()  # the start of the diagnostics or the last report: the time the generation took
@@ -178,7 +179,9 @@ def report(label=""):
                 flags.append(f"'{model}' {kind}: {sum(count for count, _ in faults)}" + (f" (e.g. {top[:160]})" if top else ""))
         lines.append("")
     _events.clear()
-    return lines, flags
+    from . import cpu_threads
+    more, more_flags = cpu_threads.report()
+    return lines + more, flags + more_flags
 
 
 def key_change(new, old_keys, parts):

@@ -18,7 +18,8 @@
 A DWD model does not decode its last latent: the last step's forward also hands the video rows after the last block to a pixel head,
 which predicts the frames from them. The head is an AdaLN (a weightless LayerNorm modulated from the step's time) followed by the
 last 8 layers of Sol-H3-VAE's decoder, retrained: every transformer token (2 x 2 latents) is expanded into 2 x 2 Sol tokens, and
-the first latent of each native 5-latent block has its own one-frame output projection."""
+the first latent of each native 5-latent block has its own one-frame output projection. DWD UltraFrame (Relic Studios), a student of H3 Ref2VA
+Pruned, has the same head and runs its last step alone in a second, higher-resolution phase."""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -29,13 +30,17 @@ from .components.sol_decoder import BLOCK, CHUNK_ROWS, EMIT_BYTES, EMIT_TOKEN_BY
 
 PI_RELEASE = "1.5"  # the release the model definitions load by default
 # each release's trained schedules: the first time before the flow shift (per step count), and the last step as a fraction of the others
-PI_SCHEDULES = {"1.0": ({2: 0.93, 4: 0.96}, 0.6), "1.5": ({2: 1.0, 4: 1.0}, 0.5)}
+# (per step count where it differs). "ultraframe": Relic Studios' DWD UltraFrame, a student of H3 Ref2VA Pruned (3 steps = 2+1, 4 = 3+1)
+PI_SCHEDULES = {"1.0": ({2: 0.93, 4: 0.96}, 0.6), "1.5": ({2: 1.0, 4: 1.0}, 0.5), "ultraframe": ({3: 0.96, 4: 0.96}, {3: 0.45, 4: 0.70})}
+# students whose last step runs alone in a second, higher-resolution phase (after the latent upscaler) and feeds the head: the divisor of the
+# first phase's size and the audio flow shift they were trained with; that step denoises the audio again
+DWD_TWO_PHASE = {"ultraframe": {"phase_1_scale": 1.875, "audio_shift": 6.0}}
 
 
 def pi_h3_sigmas(steps, release=PI_RELEASE, shift=12.0):
     """The video sigmas of a pi-H3 student trained for this number of steps: equal steps in unshifted time, a shorter last one."""
     first_times, last_scale = PI_SCHEDULES[release]
-    first = first_times[int(steps)]
+    first, last_scale = first_times[int(steps)], last_scale[int(steps)] if isinstance(last_scale, dict) else last_scale
     raw = torch.linspace(first, first * last_scale / (int(steps) - 1 + last_scale), int(steps), dtype=torch.float64)
     return (float(shift) * raw / (1.0 + (float(shift) - 1.0) * raw)).tolist()
 

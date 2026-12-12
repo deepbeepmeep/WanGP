@@ -10,6 +10,10 @@ VIDU_S3_DECODER_INFOS = """Which decoder turns the edited video into frames.
 - **Wan 2.2 VAE (higher quality)**: the full decoder of the same VAE: sharper textures and fine detail, but about 13 times slower (about 0.4 s per 4 frames at the 1080p choices) and about 4 GB more VRAM, so the edit runs well below real time. For edits of video files you watch afterwards. The VAE Tiling setting applies to it.
 Encoding always uses the Wan 2.2 VAE encoder."""
 
+VIDU_S3_TEXT_ENCODER_INFOS = """How much RAM the text encoder (T5Gemma 9B) takes to read the prompt.
+- **Auto** (default): the 16-bit or 8-bit encoder, as the Text Encoder Quantization setting picks (about 18.5 or 10 GB).
+- **T5Gemma W4A8 (4-bit)**: 4-bit weights computed with 8-bit activations: about 6.5 GB (4.5 GB of Reserved RAM instead of 8 GB in 8-bit), so it loads faster and leaves more RAM to the rest. It reads prompts slightly less exactly, though avatar videos made with it matched those of the 8-bit encoder."""
+
 VIDU_S3_EDITING_HELP = help_text("Vidu S3 Editing", f'''Edit a **Control Video** with a text instruction, optionally guided by one or two **Reference Images**. The edit keeps the source's motion and timing and its soundtrack, and is made as the video is read: the edit appears in the video gallery as soon as it starts, as a live item that plays each new part while the rest is still being edited (click it for full screen), and it becomes the saved video at the end.
 
 ### Resolution and Speed

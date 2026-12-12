@@ -208,7 +208,7 @@ class Pipeline:
             set_phase_status("Preparing SheetSage2 Transcription")
             process_files_def_if_needed(assets, gen=kwargs.get("gen"))
             checkpoint = fl.locate_file("sheetsage2/" + assets["fileList"][0][0])
-            self.engine.release_runtime_allocations()
+            self.engine.suspend()
             if offloadobj is not None:
                 offloadobj.unload_all()
             try:
@@ -224,7 +224,7 @@ class Pipeline:
             codes, condition, score = self.composer.compose(style, lyrics, score, source != "2", duration_seconds,
                                                             seed, temperature, top_k, top_p, fields)
         finally:
-            self.engine.release_runtime_allocations()
+            self.engine.suspend()  # its VRAM given back for the acoustic stages, its CUDA graphs kept for the next song
         check_abort()
         parts = self.synthesize(codes, condition, seed, sampling_steps, callback, loras_slists, sample_solver)
         audio = self.decode(parts, len(codes), VAE_tile_size)

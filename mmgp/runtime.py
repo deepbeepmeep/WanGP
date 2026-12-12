@@ -201,6 +201,18 @@ def ensure_loaded(module):
         manager.ensure_model_loaded(model_id)
 
 
+def prefetch(*modules):
+    """Load managed models on a helper thread ahead of their next call (offload.prefetch_models), for a caller that knows they run soon:
+    their transfers hide behind other work. Their next call waits for the prefetch. Unmanaged modules are ignored."""
+    by_manager = {}
+    for module in modules:
+        owner = _owner(module)
+        if owner is not None:
+            by_manager.setdefault(owner[0], []).append(owner[1])
+    for manager, model_ids in by_manager.items():
+        manager.prefetch_models(model_ids)
+
+
 def unload(module):
     """Unload only the managed model owning module, leaving its co-tenants and profile in place."""
     owner = _owner(module)

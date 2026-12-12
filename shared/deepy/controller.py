@@ -86,6 +86,7 @@ from shared.utils.process_locks import acquire_GPU_ressources, release_GPU_resso
 
 _DEEPY_GPU_PROCESS_ID = "deepy"
 _DEEPY_DISABLED_TEXT = "Deepy is disabled in Configuration > Deepy."
+ASSISTANT_CRASHED = "Assistant crashed: "  # the start of a failed turn's reply (plugins tell a failure from an answer by it)
 AGENT_VISION_PROCESS, AGENT_VISION_NAME = "agent_vision", "Agent Visual Inspection"
 _AGENT_VISION_LOCK = threading.Lock()  # one GPU owner id: agents' questions take turns
 _CHAT_BATCH_MAX_EVENTS = 16
@@ -705,7 +706,7 @@ class DeepyController:
                     if runtime_assistant_badge:
                         assistant_chat.set_message_badge(session, error_turn_id, runtime_assistant_badge)
                     mark_assistant_turn_message(session, error_turn_id)
-                    error_event = assistant_chat.set_assistant_content(session, error_turn_id, str(e) if user_action_required else f"Assistant crashed: {e}")
+                    error_event = assistant_chat.set_assistant_content(session, error_turn_id, str(e) if user_action_required else f"{ASSISTANT_CRASHED}{e}")
                     if error_event is not None:
                         send_cmd("chat_output", error_event)
                     send_cmd("chat_output", assistant_chat.build_status_event(None, visible=False, session=session))

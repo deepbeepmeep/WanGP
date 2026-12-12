@@ -78,7 +78,7 @@ class ViduS3EditingModel:
         self._interrupt = self._early_stop = False  # Early Stop (WanGP sets _early_stop): the edit ends and keeps what was made
         self._vae_scale, self._tables = None, {}
         files = list(model_filename)
-        config = json.loads(open(fl.locate_file(model_def["config_file"]), encoding="utf-8").read())
+        config = json.loads(open(model_def["config_file"], encoding="utf-8").read())  # (a file of WanGP, as the other models' configs: never in the checkpoint folders)
         with init_empty_weights():
             self.backbone = ViduS3EditingBackbone(config["backbone"])
             self.refiner = ViduS3EditingRefiner(config["refiner"])

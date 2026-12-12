@@ -1203,6 +1203,7 @@ class LiveStream:
         # ones they add)
         self.controls, self.reference_images, self._instructions = controls, list(references), []
         self.on_take = None  # on_take(batches): called as the model takes instructions (after its read of the chunk they start at)
+        self.on_publish = None  # on_publish(times): called as the model publishes frames (their times)
         # listen: (audio file, its first sample's time on the frames' clock) the live view plays with the frames it shows
         self.listen = listen
         self.stats = StreamStats(fps) if stats else None  # figures drawn on the streamed frames only
@@ -1271,6 +1272,8 @@ class LiveStream:
             os.makedirs(os.path.dirname(self.gallery_file), exist_ok=True)
             self.first_image.save(self.gallery_file, format="JPEG", quality=self.quality)
         self._published += len(frames)
+        if self.on_publish is not None:
+            self.on_publish(times)
         lines = None
         if self.stats is not None:
             self.stats.publish(list(times))

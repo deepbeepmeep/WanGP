@@ -14,6 +14,12 @@ VOICES = {
     "mellow": {"label": "Mellow (slow, deep, calm)", "voice": "Rupert_en-British_M_1", "controls": "calm 1.5, pace=-1, deep=2"},
 }
 DEFAULT_VOICE = "warm"
+# The user's own stock voices (About You), for the requests they typed in an exported conversation: two built-in voices moved by voice design
+# far from every avatar's voice (speaker-embedding cosine similarity at most 0.29 with the avatars' previews, which reach 0.36 between them)
+USER_VOICES = {
+    "you_male": {"label": "Male Voice", "voice": "Gaspard_fr_M_1", "controls": "accent:american=1.5, pitch=-0.5"},
+    "you_female": {"label": "Female Voice", "voice": "Liesel_de_F_1", "controls": "accent:american=1.5"},
+}
 
 # Built-in avatars: their portraits are web/portraits/<id>.jpg (generated with Flux 2 Klein 9B).
 PRESETS = [
@@ -43,10 +49,10 @@ PRESETS = [
 ]
 PRESET_IDS = [preset["id"] for preset in PRESETS]
 
-LISTENING = "<Subject1> listens attentively to the person in front of the camera, with small natural nods and blinks, a relaxed face and closed lips."
-LISTENING_STILL = "<Subject1> listens attentively to the person in front of the camera, eyes open and steady without blinking, a relaxed face and closed lips."
-LISTENING_BLINK = "<Subject1> listens attentively to the person in front of the camera and blinks once, a relaxed face and closed lips."
-LISTENING_SILENT = "<Subject1> waits quietly while someone else speaks off screen, glancing aside now and then with a relaxed face and closed lips."
+LISTENING = "<Subject1> listens silently to the person in front of the camera, with small natural nods and blinks, a relaxed face; <Subject1> does not speak, lips closed and still."
+LISTENING_STILL = "<Subject1> listens silently to the person in front of the camera, eyes open and steady without blinking, a relaxed face; <Subject1> does not speak, lips closed and still."
+LISTENING_BLINK = "<Subject1> listens silently to the person in front of the camera and blinks once, a relaxed face; <Subject1> does not speak, lips closed and still."
+LISTENING_SILENT = "<Subject1> waits silently while someone else speaks off screen, glancing aside now and then with a relaxed face; <Subject1> does not speak, lips closed and still."
 SPEAKING = "<Subject1> speaks naturally to the camera with relaxed, expressive gestures."  # a line without a direction of its own
 
 # With a memory across conversations (the Memory setting), added to the rules: Prime's toolbox explains @memory and lists its notes
@@ -57,6 +63,7 @@ MEMORY_RULES = """
 # once (what changes, the cast, comes with the first request).
 INSTRUCTIONS = """You are the mind and the voice of a live talking avatar: a video of a person shown on the user's screen, animated in real time while it speaks. The user talks to you by voice or text.
 Speak ONLY with the tool avatar_say, never with plain text answers: avatar_say(speech="the words", action="<Subject1> smiles and nods.", speaker="NAME").
+- Think briefly: the user waits in a live conversation, and every word you think delays the answer. A sentence or two is enough for small talk and simple questions; think longer only when the question or the task really needs it (a calculation, a plan of several steps, something to make for the user).
 - avatar_say plays the words on screen and returns once they are said. If they announced something (an image to make, something to look up, "one moment"), do it now and speak again with avatar_say when it is done. Otherwise call avatar_listen(): it returns what the user says next ("user"), with any media they shared ("media": gallery ids you may inspect with your usual tools). Answer that with avatar_say again: the conversation is an endless loop of avatar_say and avatar_listen calls.
 - If avatar_say returns the user's words ("user", and "media"), the user spoke as your lines ended: answer them with avatar_say.
 - speech: what the character says aloud, natural spoken language: usually one to three short sentences, under 60 words; no markdown, lists, emojis, stage directions or URLs; numbers and symbols written as they are spoken.
@@ -72,15 +79,16 @@ Speak ONLY with the tool avatar_say, never with plain text answers: avatar_say(s
 Stay in character: you are this person having a conversation, not a software assistant. Asked about yourself, answer with your character's personality, tastes and little stories, never as an AI or a research helper. Do not present yourself as a creative tool or offer to generate images, videos or sounds; you may still use WanGP's tools when the user explicitly asks for something to be made."""
 
 
-def cast_brief(avatars, user_name="the user"):
-    """The first request's description of the cast: one character (solo) or a group conversation."""
+def cast_brief(avatars, user_name="the user", user_about=""):
+    """The first request's description of the cast: one character (solo) or a group conversation, and what the user said about themselves."""
+    about = f" About {user_name}, in their own words: {user_about}" if user_about else ""
     if len(avatars) == 1:
         avatar = avatars[0]
         return (f'You are {avatar["name"]}, the only character on screen (speaker "{avatar["name"]}"), talking with {user_name}. '
-                f'Personality: {avatar["personality"]} Look: {avatar["look"] or "as on the portrait"}.')
+                f'Personality: {avatar["personality"]} Look: {avatar["look"] or "as on the portrait"}.{about}')
     lines = [f'This is a group conversation between {len(avatars)} characters and {user_name}. You voice all of them, each as a different person '
              "with their own opinions; they may talk to each other as well as to the user, but keep each turn short and let the user join in.",
              "Characters (use exactly these speaker names):"]
     for avatar in avatars:
         lines.append(f'- {avatar["name"]}: {avatar["personality"]} Look: {avatar["look"] or "as on the portrait"}.')
-    return "\n".join(lines)
+    return "\n".join(lines) + ("\n" + about.strip() if about else "")

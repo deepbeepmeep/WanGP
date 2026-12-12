@@ -99,10 +99,12 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 
 
 ## 🔥 Latest Updates
-## 12th of December 2026: WanGP v21.20 - A Face for Deepy
+## 12th of December 2026: WanGP v21.21 - A Face for Deepy
 - **ACE Music V1 Flash**: **new Best Music Generator in town**. Compose directly or guide the performance with a **generated ABC score**, your own score, or music transcribed from audio. Control **tempo, key, meter and target duration**, and optionally save the **song plan, ABC notation and MIDI** alongside the audio.
 
 - **Avatar App**: speak or type to an animated character powered by **Deepy Prime** & **Vidu S3**, with its own personality, portrait and voice. Chat one-to-one or bring together **up to three characters**, interrupt them naturally and resume conversations later. They can **search the internet** when Deepy's web access is enabled, and **create images, videos, music and sounds** for you to keep in your gallery. Runs from **16 GB of VRAM**, with a delay before each video reply at that size; **24 GB+ is recommended for real-time animation**. Open **Avatar** from the app bar. [Avatar guide](docs/AVATAR.md).
+
+*New in v21.21**: Give custom voices to your own avatars, export them and share them with other users ! also one click export of a conversation with your avatars to show them off.
 
 - **Vidu S3 Avatar**: turn a **portrait and a voice recording or song** into a talking or singing character, with lip sync, expressions and gestures guided by your prompt. Add up to **three reference images** for outfits, props or backgrounds, or use **Live Microphone** to animate the character as you speak. Watch the video appear live in the gallery as it is generated.
 
@@ -113,6 +115,8 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 - **Grog3D**: build a **complete 3D mesh of a room or place** from **one to sixteen photos**, video frames, or a mixture of both. Choose **Textured Mesh (PBR)** for a scene ready to explore in the 3D viewer, or **Geometry Only** for a faster result. Grog3D fills in unseen areas with plausible geometry and textures, so those parts are imagined. Use **Outdoor** for gardens, courtyards and other open scenes. Released for **non-commercial research use**.
 
 - **Kandinsky 6 Pro PDD**: generate **5-second videos with lip-synced speech, music and sound effects in 8 steps**. NVIDIA FastGen's distilled **30B Pro** runs slightly faster than Pro Distilled, with the same memory needs. **Text prompts only**; use Pro Distilled for a start image.
+
+- **H3 DWD UltraFrame**: the Decoder without Decoder (that is without a VAE) exists now for H3 Ref2VA. At 2 steps, you will generate 5s of 480p in only 4s on a RTX5090 ! Choose **2+1 Fast** or **3+1 Cinema** for finer motion and detail: two or three low-resolution steps, followed by one high-resolution step that delivers frames directly
 
 ## 10th of December 2026: WanGP v21.11 - It's Real Time, Baby!
 

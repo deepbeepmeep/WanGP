@@ -214,7 +214,7 @@ class MagiHumanModel:
 
         transformer_paths = list(model_filename) if isinstance(model_filename, (list, tuple)) else [model_filename]
         transformer_path = transformer_paths[0]
-        self.transformer_config_path = fl.locate_file(self.model_def.get("config_file", "models/magi_human/configs/magi_human_distill.json"))
+        self.transformer_config_path = self.model_def.get("config_file", "models/magi_human/configs/magi_human_distill.json")  # (a file of WanGP: never in the checkpoint folders)
         model_cfg = self._build_model_config()
         self.transformer = self._load_transformer(transformer_path, model_cfg, quantizeTransformer, save_quantized, dtype)
         self.transformer2 = None

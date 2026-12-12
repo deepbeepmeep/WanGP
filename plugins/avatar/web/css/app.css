@@ -102,12 +102,13 @@ svg { width: 16px; height: 16px; flex: none; }
 
 /* Stage */
 .stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; gap: 18px; padding: 22px; }
-.tile { position: relative; height: 100%; max-height: 100%; aspect-ratio: 9 / 16; border-radius: 20px; overflow: hidden; background: #000; box-shadow: var(--shadow-lg); border: 1px solid var(--line-strong); transition: box-shadow .35s var(--ease), transform .35s var(--ease), opacity .35s; }
-.stage.group .tile { height: 86%; }
+/* a card takes its character's video shape (--ar: width / height), as large as its seat allows (container units: the seat's size) */
+.tile { position: relative; --tile-h: 100cqh; width: min(100cqw, var(--tile-h) * var(--ar)); flex: none; aspect-ratio: var(--ar); border-radius: 20px; overflow: hidden; background: #000; box-shadow: var(--shadow-lg); border: 1px solid var(--line-strong); transition: box-shadow .35s var(--ease), transform .35s var(--ease), opacity .35s; }
+.stage.group .tile { --tile-h: 86cqh; }
 /* a seat: the card, and below it the character's virtual table (what it made for the user) */
-.seat { height: 100%; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; --table: 92px; }
-.seat.tabled .tile { height: calc(100% - var(--table) - 12px); }
-.stage.group .seat.tabled .tile { height: calc(86% - var(--table) - 12px); }
+.seat { height: 100%; min-width: 0; flex: var(--ar, .5625) 1 0; container-type: size; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; --table: 92px; }
+.seat.tabled .tile { --tile-h: calc(100cqh - var(--table) - 12px); }
+.stage.group .seat.tabled .tile { --tile-h: calc(86cqh - var(--table) - 12px); }
 .table { display: none; flex: none; height: var(--table); align-items: center; justify-content: center; gap: 10px; padding: 8px 14px; border-radius: 16px;
   background: linear-gradient(180deg, rgba(255, 255, 255, .07), rgba(255, 255, 255, .02)); border: 1px solid var(--line); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .06), 0 14px 30px -18px rgba(0, 0, 0, .7); }
 .seat.tabled .table { display: flex; }
@@ -160,6 +161,7 @@ svg { width: 16px; height: 16px; flex: none; }
 .transcript { flex: 1; min-height: 0; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
 .msg { display: flex; gap: 9px; align-items: flex-end; max-width: 92%; animation: rise .25s var(--ease); }
 .msg.seen { animation: none; }
+.modal.still, .start-inner.still { animation: none; }  /* drawn again (a choice in it): no entrance again */
 .start-advice { margin: 4px auto 14px; max-width: 480px; padding: 9px 12px; border-radius: 10px; background: var(--surface-3); border: 1px solid var(--line); font-size: 12.5px; line-height: 1.45; color: var(--muted); text-align: left; }
 .msg img { width: 28px; height: 28px; border-radius: 50%; object-fit: cover; flex: none; border: 1px solid var(--line-strong); }
 .msg .bubble { padding: 9px 12px; border-radius: 14px; background: var(--surface-3); border: 1px solid var(--line); line-height: 1.45; }
@@ -197,6 +199,7 @@ svg { width: 16px; height: 16px; flex: none; }
 .avatar-card .edit { position: absolute; top: 8px; right: 8px; }
 .avatar-card.new { display: grid; place-items: center; min-height: 230px; color: var(--muted); border-style: dashed; }
 .avatar-card.new svg { width: 28px; height: 28px; }
+a.btn { color: inherit; text-decoration: none; }
 .editor { display: grid; grid-template-columns: 220px 1fr; gap: 18px; }
 .editor .portrait { border-radius: 16px; overflow: hidden; border: 1px solid var(--line-strong); aspect-ratio: 3 / 4; background: var(--surface-3); }
 .editor .portrait img { width: 100%; height: 100%; object-fit: cover; }
@@ -207,6 +210,9 @@ svg { width: 16px; height: 16px; flex: none; }
 .voice-row { display: flex; gap: 6px; flex-wrap: wrap; }
 .voice-row button { height: 32px; padding: 0 12px; border-radius: 99px; border: 1px solid var(--line-strong); background: var(--surface-2); cursor: pointer; display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; }
 .voice-row button.on { background: var(--grad-soft); border-color: rgba(255, 61, 129, .5); }
+.sample-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+.sample-row label { cursor: pointer; }
+.sample-hint { font-size: 12px; margin-top: 6px; line-height: 1.4; }
 .settings-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; }
 
 /* Toasts */
@@ -256,8 +262,58 @@ svg { width: 16px; height: 16px; flex: none; }
 
 /* ---------------------------------------------------------------------------------------------------------------- replay */
 .replay-btn { position: absolute; right: 12px; bottom: 12px; z-index: 3; width: 34px; height: 34px; border-radius: 50%; border: 1px solid rgba(255, 255, 255, .25);
-  background: rgba(8, 9, 14, .66); color: #fff; display: none; align-items: center; justify-content: center; cursor: pointer; }
-.tile:hover .replay-btn, .replay-btn:focus-visible { display: inline-flex; }
+  background: rgba(8, 9, 14, .66); color: #fff; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; opacity: .75; }
+.tile:hover .replay-btn, .replay-btn:focus-visible { opacity: 1; }
+.stage-wrap.replaying .start-card { display: none; }
+.replay-wait { position: absolute; inset: 0; display: grid; place-items: center; color: rgba(255, 255, 255, .8); font-size: 13px; pointer-events: none; }
+.msg-replay { flex: none; align-self: flex-end; width: 26px; height: 26px; border-radius: 50%; border: 1px solid var(--line-strong); background: var(--surface-2);
+  color: var(--muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; padding: 0; margin-bottom: 4px; }
+.msg-replay:hover { color: var(--text); border-color: rgba(255, 61, 129, .5); }
+.msg-replay { opacity: 0; transition: opacity .12s; }  /* shown while the mouse is over its message (always on touch screens) */
+.msg:hover .msg-replay, .msg-replay:focus-visible { opacity: 1; }
+@media (hover: none) { .msg-replay { opacity: 1; } }
+.msg-replay svg { width: 13px; height: 13px; }
+.modal.guide { width: min(1000px, calc(100% - 32px)); height: min(740px, calc(100% - 48px)); max-height: none; overflow: hidden; }
+.guide-head { display: flex; align-items: center; gap: 10px; padding: 12px 12px 12px 16px; border-bottom: 1px solid var(--line); }
+.guide-head h2 { margin: 0; font-size: 16px; }
+.guide-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 250px minmax(0, 1fr); }
+.guide-nav { display: flex; flex-direction: column; gap: 2px; padding: 10px; border-right: 1px solid var(--line); background: var(--surface-2); overflow: auto; }
+.guide-nav button { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 0; border-radius: 9px; background: none; color: var(--text-2); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.guide-nav button svg { width: 16px; height: 16px; flex: none; color: var(--muted); }
+.guide-nav button:hover { background: var(--surface-hover); color: var(--text); }
+.guide-nav button.on { background: var(--grad-soft); color: var(--text); font-weight: 600; }
+.guide-nav button.on svg { color: var(--accent); }
+.guide-page { overflow: auto; padding: 22px 28px 30px; color: var(--text-2); font-size: 14px; line-height: 1.62; }
+.guide-page h2 { margin: 0 0 14px; color: var(--text); font-size: 22px; letter-spacing: -.01em; }
+.guide-page h3 { margin: 18px 0 8px; color: var(--text); font-size: 15px; }
+.guide-page p, .guide-page ul, .guide-page ol, .guide-page table { margin: 0 0 12px; }
+.guide-page ul, .guide-page ol { padding-left: 22px; }
+.guide-page li { margin: 5px 0; }
+.guide-page strong { color: var(--text); }
+.guide-page a[data-page] { color: var(--accent); font-weight: 600; text-decoration: none; }
+.guide-page a[data-page]:hover { text-decoration: underline; }
+.guide-page code { font-size: 12.5px; padding: 1px 5px; border-radius: 5px; background: var(--surface-3); color: var(--text); }
+.guide-page table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.guide-page th, .guide-page td { padding: 7px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.guide-page th { color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; }
+@media (max-width: 720px) {
+  .guide-body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
+  .guide-nav { flex-direction: row; border-right: 0; border-bottom: 1px solid var(--line); overflow-x: auto; }
+  .guide-nav button { white-space: nowrap; }
+  .guide-page { padding: 16px 16px 24px; }
+}
+.export-cta { display: flex; justify-content: center; padding: 14px 0 6px; }
+.export-cta .btn svg { width: 16px; height: 16px; }
+.tip { position: fixed; z-index: 1000; max-width: 280px; padding: 6px 10px; border-radius: 8px; background: #1d212b; color: #f4f5f8; border: 1px solid rgba(255, 255, 255, .14);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .35); font-size: 12.5px; line-height: 1.4; pointer-events: none; opacity: 0; transition: opacity .12s; }
+.tip.on { opacity: 1; }
+.side-head { position: relative; }
+#export-slot { position: absolute; left: 0; right: 0; top: 100%; z-index: 15; font-weight: 400; }  /* over the conversation: it does not move */
+.export-strip { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--text-2);
+  background: var(--surface); box-shadow: 0 6px 16px rgba(0, 0, 0, .18); }
+.export-strip.done { background: var(--grad-soft), var(--surface); }
+.export-strip.error { color: var(--red); }
+.export-strip svg { width: 16px; height: 16px; flex: none; }
 .replay-menu { position: absolute; right: 12px; bottom: 54px; left: 12px; z-index: 4; max-height: 55%; overflow: auto; padding: 5px; border-radius: 12px;
   background: rgba(12, 13, 19, .92); border: 1px solid rgba(255, 255, 255, .16); display: flex; flex-direction: column; gap: 2px; }
 .replay-menu button { display: flex; gap: 8px; align-items: baseline; padding: 7px 9px; border: 0; border-radius: 8px; background: transparent; color: #fff; cursor: pointer; text-align: left; font-size: 12.5px; }
@@ -299,8 +355,8 @@ svg { width: 16px; height: 16px; flex: none; }
   .status-row .progress { width: 80px; }
   .status-row.deepy .lag { display: none; }  /* (Deepy's speed: no room on a phone) */
   .stage { padding: 8px 10px; gap: 8px; }
-  .stage.group .seat { flex: 1 1 0; }
-  .stage.group .tile, .stage.group .seat.tabled .tile { height: auto; width: 100%; max-height: 100%; }
+  .stage.group .tile { --tile-h: 100cqh; }
+  .stage.group .seat.tabled .tile { --tile-h: calc(100cqh - var(--table) - 8px); }
   .stage.group .tile.speaking { transform: scale(1.02); }
   .seat { --table: 60px; gap: 8px; }
   .stage.group .table { padding: 5px; gap: 5px; max-width: 100%; }

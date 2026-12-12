@@ -6,6 +6,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
+import numpy as np
 import soundfile as sf
 import torch
 from safetensors.torch import load_file
@@ -271,11 +272,13 @@ class Zonos3Pipeline:
         return self._level(torch.cat(parts))
 
     def _level(self, audio):
-        """The output gain, then a soft limiter above -1 dBFS: slope 1 at the knee, bounded by full scale (sample by sample)."""
-        audio = audio * self.gain
-        over = audio.abs() > self.limit
-        audio[over] = audio[over].sign() * (self.limit + (1 - self.limit) * torch.tanh((audio[over].abs() - self.limit) / (1 - self.limit)))
-        return audio
+        """The output gain, then a soft limiter above -1 dBFS: slope 1 at the knee, bounded by full scale (sample by sample). In NumPy, on this
+        thread: PyTorch's masked indexing wakes its CPU threads (which then spin) at every streamed piece."""
+        gain, limit, span = np.float32(self.gain), np.float32(self.limit), np.float32(1 - self.limit)
+        audio = audio.numpy() * gain
+        over = np.abs(audio) > limit
+        audio[over] = np.sign(audio[over]) * (limit + span * np.tanh((np.abs(audio[over]) - limit) / span))
+        return torch.from_numpy(audio)
 
     @torch.inference_mode()
     @generation_progress
@@ -329,16 +332,13 @@ class Zonos3Pipeline:
                     produced += len(audio[-1]) // self.hop
                     if self._early_stop or produced >= max_frames:
                         break
-                audio = torch.cat(audio)
+                audio = torch.from_numpy(np.concatenate([part.numpy() for part in audio]))  # (NumPy, one thread: PyTorch's CPU threads spin after a large CPU operation)
                 if audio.numel() == 0:
                     return None
-                if not torch.isfinite(audio).all():
+                if not np.isfinite(audio.numpy()).all():
                     raise FloatingPointError("ZONOS3 decoded non-finite audio")
                 return {"x": audio[None], "audio_sampling_rate": self.sample_rate}
-        except GenerationCancelled as error:
-            import os, traceback  # TEMP-TRACE
-            if os.environ.get("WANGP_AVATAR_TRACE"):
-                tqdm.write(f"[TEMP ZONOS cancelled] interrupt={self._interrupt} early={self._early_stop} at " + " <- ".join(f"{frame.name}:{frame.lineno}" for frame in traceback.extract_tb(error.__traceback__)[::-1][:6]))
+        except GenerationCancelled:
             return None
         finally:
             self.release_caches()
@@ -387,7 +387,7 @@ class _TakeStream:
         if target > self.pushed:
             self._push(target)
         self._emit(self.decoder.finish())
-        return torch.cat(self.parts)
+        return torch.from_numpy(np.concatenate([part.numpy() for part in self.parts]))
 
 
 DEFAULT_CONDITIONING = "prefix"

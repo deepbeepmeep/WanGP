@@ -1,6 +1,8 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """The spoken lines of an avatar run kept for replay: the stream's frames (its JPEGs as published, with their times) and the speech the page
-plays, while a line is spoken. A line becomes a clip (the conversation's clips.jsonl) that clip_video turns into an MP4 when asked."""
+plays, while a line is spoken. A line becomes a clip (the conversation's clips.jsonl) that clip_video turns into an MP4 when asked. The
+frames of the LISTEN_SECONDS after a line are kept too: the avatar listening, which the conversation's exported video loops back and forth
+while the user speaks (export.py), as the page does live."""
 import json
 import os
 import subprocess
@@ -11,6 +13,7 @@ import wave
 import numpy as np
 
 TAIL_SECONDS = 0.5  # kept after a line's last speech: its lips close
+LISTEN_SECONDS = 2.0  # frames recorded after a line's clip (its tail, the avatar listening)
 
 
 class Recorder:
@@ -53,7 +56,7 @@ class Recorder:
 
     def _wanted(self, t):
         with self.lock:
-            return any(start <= t < end + (1.0 if open_ else 0.0) for start, end, open_ in self.windows[-3:])
+            return any(start <= t < end + (1.0 if open_ else LISTEN_SECONDS) for start, end, open_ in self.windows[-3:])
 
     def _record(self, stream):
         with open(self.folder / "frames.bin", "ab") as frames, open(self.folder / "frames.idx", "a", encoding="utf-8") as index:

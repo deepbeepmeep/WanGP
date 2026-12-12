@@ -28,26 +28,10 @@ def usable_caption(value: Any) -> str | None:
 
 SYSTEM_PROMPT = "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n"
 MUSIC_TOKEN_RATE_HZ = 25
-# Initial estimates only. LMGP can grow the cache for denser notation.
-ABC_HEADER_TOKENS = 64
-ABC_TOKENS_PER_SECOND = 10
-ABC_TOKENS_PER_BEAT = 4
 MUSIC_TOKEN_VOCAB = 32_768
 MIN_AUTOMATIC_DURATION_SECONDS = 30
 MAX_DURATION_SECONDS = 600
 COT_RETRY_SEED_STRIDE = 1_000_003
-
-
-def abc_cache_tokens(duration, bpm):
-    """Allow for faster scores without raising the reservation for slower songs."""
-    rate = ABC_TOKENS_PER_SECOND
-    try:
-        tempo = float(bpm)
-    except (TypeError, ValueError, OverflowError):
-        tempo = 0
-    if 0 < tempo <= 300:
-        rate = max(rate, tempo * ABC_TOKENS_PER_BEAT / 60)
-    return ABC_HEADER_TOKENS + math.ceil(duration * rate)
 
 
 def is_instrumental_lyric(value: Any) -> bool:
@@ -244,7 +228,7 @@ class Composer:
         self.abort = abort
         self.early_stop = early_stop
 
-    def sample(self, stage, text, limit, seed, recipe, *, initial_tokens=512):
+    def sample(self, stage, text, limit, seed, recipe):
         prefix = self.tokens.encode(text)
         if len(prefix) + limit > CONTEXT:
             raise ValueError("ACE Music context exceeded. Shorten the score, lyrics or maximum duration.")
@@ -261,13 +245,11 @@ class Composer:
 
         with PhaseProgress(limit, title, "tokens") as progress:
             try:
-                # LMGP adds the actual prefix and rounds to pages. The generation
-                # limit stays independent of the estimate used to avoid live copies.
+                # every stage runs in the LM runtime of the whole context (FlashLM): its KV cache and CUDA graphs stay from one to the next
                 return self.engine.generate_tokens(
                     prefix, end_token=end, max_tokens=limit, seed=seed, logits_processor=process,
                     callback=lambda **_: progress.advance(), abort_fn=self.abort, progress_label=title,
-                    stop_fn=self.early_stop if stage == "music" else None, stop_min_tokens=2,
-                    initial_cache_tokens=min(limit, initial_tokens))
+                    stop_fn=self.early_stop if stage == "music" else None, stop_min_tokens=2)
             except InterruptedError:
                 if self.abort():
                     raise GenerationAborted
@@ -319,17 +301,14 @@ class Composer:
                    f"{condition.bpm or 'Auto'} BPM, {condition.keyscale or 'auto key'}, "
                    f"meter {condition.timesignature or 'auto'}, planned duration {duration:g} s")
         if use_abc and not score:
-            ids, _ = self.sample("abc", chat + plan + "\n<abc>\n", 8192, seed, (.7, 30, .9, 1.005, 100),
-                                 initial_tokens=abc_cache_tokens(duration, condition.bpm))
+            ids, _ = self.sample("abc", chat + plan + "\n<abc>\n", 8192, seed, (.7, 30, .9, 1.005, 100))
             body, closed, _ = self.tokens.decode(ids).partition("</abc>")
             score = body.rstrip() if closed else completed_abc_prefix(body)
             if not score:
                 chat = chat_for(False)
         prefix = chat + plan + ("\n<abc>\n" + score.rstrip() + "\n</abc>" if score else "") + "\n\n"
         budget = duration if "duration" in fields else maximum
-        ids, _ = self.sample("music", prefix, math.floor(budget * MUSIC_TOKEN_RATE_HZ), seed + 1,
-                             (temperature, top_k, top_p, 1.2, 50),
-                             initial_tokens=math.ceil(duration * MUSIC_TOKEN_RATE_HZ))
+        ids, _ = self.sample("music", prefix, math.floor(budget * MUSIC_TOKEN_RATE_HZ), seed + 1, (temperature, top_k, top_p, 1.2, 50))
         if not ids or any(not MUSIC_START <= code < MUSIC_START + MUSIC_TOKEN_VOCAB for code in ids):
             raise ValueError("ACE Music returned no usable music codes.")
         return [code - MUSIC_START for code in ids], condition, score

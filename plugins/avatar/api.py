@@ -13,16 +13,17 @@ from contextlib import suppress
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from .engine import auto_profile_text
-from .presets import VOICES
+from .presets import USER_VOICES, VOICES
 from .recorder import clip_video
 from .store import MAX_GROUP, MEMORY_CHOICES, RESOLUTIONS, WEB, WHILE_WORKING_CHOICES
 
 GALLERY = Path(__file__).resolve().parents[2] / "shared" / "gradio"
+GUIDE = Path(__file__).resolve().parents[2] / "docs" / "AVATAR.md"
 SHARED_ASSETS = ("page_gpu.js", "media_viewer.js", "media_viewer.css", "image_zoom.js", "image_zoom.css")  # its mark of a page drawn with a GPU, WanGP's media viewer
 ASSET = re.compile(r"(?:js|css)/[\w.-]+\.(?:js|css)|(?:portraits|voices|icons)/[\w.-]+\.(?:jpg|png|svg|mp3|ogg|wav)|[\w.-]+\.(?:svg|png)")
 MEDIA_TYPES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mp4", ".mov", ".webm", ".mkv", ".mp3", ".wav", ".ogg", ".flac", ".m4a"}
@@ -41,7 +42,9 @@ class ConfigUpdate(BaseModel):
     memory: str | None = None
     while_working: str | None = None
     weights: str | None = None
+    text_encoder: str | None = None
     upscaling: str | None = None
+    playback: str | None = None
 
 
 class Start(BaseModel):
@@ -94,23 +97,43 @@ def create_app(service) -> FastAPI:
 
     def avatar_choices():
         """The choices of the avatar's settings, from their sources: its model's KV Cache setting and WanGP's memory profiles."""
-        from .engine import deepy_ram_advice, face_model, upscaling_choices, weights_choices
-        kv_cache = next(setting for setting in service.plugin.get_model_def(face_model(store.config())[0])["custom_settings"] if setting["id"] == "kv_cache")
+        from .engine import deepy_ram_advice, dlss_install_advice, face_model, playback_choices, text_encoder_choices, upscaling_choices, weights_choices
+        kv_cache = next(setting for setting in service.plugin.get_model_def(face_model(store.config(), service.plugin.server_config)[0])["custom_settings"] if setting["id"] == "kv_cache")
         return {"kv_caches": [{"label": label, "value": value} for label, value in kv_cache["choices"]],
                 "memory_profiles": [{"label": f"Auto: {auto_profile_text()}", "value": "auto"}, *({"label": label, "value": value} for label, value in service.plugin.memory_profile_choices)], "memory_choices": MEMORY_CHOICES,
-                "while_working_choices": WHILE_WORKING_CHOICES, "weights_choices": weights_choices(), "upscaling_choices": upscaling_choices(),
-                "ram_advice": deepy_ram_advice(store.config(), service.plugin.server_config)}
+                "while_working_choices": WHILE_WORKING_CHOICES, "weights_choices": weights_choices(service.plugin.server_config), "text_encoder_choices": text_encoder_choices(store.config(), service.plugin.server_config), "upscaling_choices": upscaling_choices(), "playback_choices": playback_choices(),
+                "start_advice": [advice for advice in (dlss_install_advice(), deepy_ram_advice(store.config(), service.plugin.server_config)) if advice]}
+
+    def avatars():
+        """Every avatar, with the shape of its video (width / height: the portrait fitted to the Video Quality, as its runs are made), which
+        the page's card takes."""
+        from .engine import face_model, render_plan
+        config = store.config()
+        resolution, model_type = render_plan(config)[0], face_model(config, service.plugin.server_config)[0]
+        listed = store.avatars()
+        for avatar in listed:
+            avatar["aspect"] = round(service.face.frame_aspect(avatar["portrait"], resolution, model_type), 4)
+        return listed
 
     def state():
         config = store.config()
         casts = {"solo": [config["solo"]], "group": config["group"]}
-        return {"config": config, "avatars": store.avatars(), "voices": [{"id": key, **value} for key, value in VOICES.items()], "resolutions": list(RESOLUTIONS),
+        return {"config": config, "avatars": avatars(), "voices": [{"id": key, **value} for key, value in VOICES.items()], "resolutions": list(RESOLUTIONS),
+                "you": store.you(), "user_voices": [{"id": key, "label": value["label"]} for key, value in USER_VOICES.items()],
                 "max_group": MAX_GROUP, "conversations": {mode: store.conversations(cast) for mode, cast in casts.items()},
                 "group_conversations": store.group_conversations(avatar["id"] for avatar in store.avatars()), **avatar_choices(), **service.snapshot()}
 
     @app.get("/api/state")
     def get_state():
         return state()
+
+    @app.get("/api/guide")
+    def guide():
+        """The Guide's pages, read when the page opens it: the sections of docs/AVATAR.md (its introduction as Overview), as HTML."""
+        import markdown
+        intro, *parts = re.split(r"^## ", GUIDE.read_text(encoding="utf-8").split("\n---\n")[0], flags=re.MULTILINE)
+        pages = [("Overview", intro.split("\n", 1)[1]), *(part.split("\n", 1) for part in parts)]
+        return {"pages": [{"title": title.strip(), "html": markdown.markdown(body.strip(), extensions=["tables", "sane_lists"], output_format="html5")} for title, body in pages]}
 
     @app.post("/api/config")
     def update_config(update: ConfigUpdate):
@@ -119,13 +142,13 @@ def create_app(service) -> FastAPI:
             raise ValueError(f"A group has 1 to {MAX_GROUP} avatars.")
         choices = avatar_choices()
         for name, key in (("kv_cache", "kv_caches"), ("memory_profile", "memory_profiles"), ("memory", "memory_choices"), ("while_working", "while_working_choices"),
-                          ("weights", "weights_choices"), ("upscaling", "upscaling_choices")):
+                          ("weights", "weights_choices"), ("text_encoder", "text_encoder_choices"), ("upscaling", "upscaling_choices"), ("playback", "playback_choices")):
             if name in fields and fields[name] not in [choice["value"] for choice in choices[key]]:
                 raise ValueError(f"Unknown {name.replace('_', ' ')}: {fields[name]}")
         before = store.config()
         after = store.update(**fields)
-        if any(before[key] != after[key] for key in ("kv_cache", "memory_profile", "weights", "upscaling")):
-            service.avatar_settings_changed(unload=any(before[key] != after[key] for key in ("memory_profile", "weights")))
+        if any(before[key] != after[key] for key in ("kv_cache", "memory_profile", "weights", "text_encoder", "upscaling")):
+            service.avatar_settings_changed(unload=any(before[key] != after[key] for key in ("memory_profile", "weights", "text_encoder")))
         return state()
 
     def memory_state():
@@ -153,13 +176,39 @@ def create_app(service) -> FastAPI:
         store.forget()
         return memory_state()
 
+    @app.get("/api/voice_sample/{avatar_id}")
+    def voice_sample(avatar_id: str):
+        avatar = store.avatar(avatar_id)
+        if avatar is None or not avatar.get("voice_sample"):
+            raise HTTPException(404)
+        return FileResponse(avatar["voice_sample"], media_type="audio/wav", headers={"Cache-Control": "no-cache"})
+
     @app.post("/api/avatars")
-    async def save_avatar(data: str = Form(...), portrait: UploadFile | None = File(default=None)):
+    async def save_avatar(data: str = Form(...), portrait: UploadFile | None = File(default=None), sample: UploadFile | None = File(default=None)):
         fields = json.loads(data)
         content = await portrait.read() if portrait is not None else None
         if content is not None and len(content) > 20 * 2**20:
             raise ValueError("The portrait is too large (20 MB at most).")
-        avatar = await run_in_threadpool(store.save_avatar, fields, content)
+        sound = (await sample.read(), sample.filename) if sample is not None else None
+        if sound is not None and len(sound[0]) > 50 * 2**20:
+            raise ValueError("The voice sample is too large (50 MB at most).")
+        avatar = await run_in_threadpool(store.save_avatar, fields, content, sound)
+        return {"avatar": avatar, **state()}
+
+    @app.get("/api/avatars/{avatar_id}/export")
+    def export_avatar(avatar_id: str):
+        from urllib.parse import quote
+        name, content = store.export_avatar(avatar_id)
+        filename = f"{name}.avatar.zip"
+        ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename)
+        return Response(content, media_type="application/zip", headers={"Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"})
+
+    @app.post("/api/avatars/import")
+    async def import_avatar(file: UploadFile = File(...)):
+        content = await file.read()
+        if len(content) > 80 * 2**20:
+            raise ValueError("This avatar file is too large (80 MB at most).")
+        avatar = await run_in_threadpool(store.import_avatar, content)
         return {"avatar": avatar, **state()}
 
     @app.delete("/api/avatars/{avatar_id}")
@@ -183,6 +232,56 @@ def create_app(service) -> FastAPI:
         if session is not None and session.alive and session.conversation_id == conversation_id:
             raise RuntimeError("This conversation is running: end it first.")
         store.delete_conversation(conversation_id)
+        return state()
+
+    @app.get("/api/conversations/{conversation_id}")
+    def conversation(conversation_id: str):
+        """A conversation to look at without a session: its messages and the clips of its lines (replays, export)."""
+        if not store.conversation_dir(conversation_id).is_dir():
+            raise HTTPException(404)
+        return {"id": conversation_id, "transcript": store.transcript(conversation_id), "clips": store.clips(conversation_id)}
+
+    @app.post("/api/conversations/{conversation_id}/export")
+    def export_conversation(conversation_id: str):
+        service.export_conversation(conversation_id)
+        return {"export": service.export}
+
+    @app.delete("/api/export")
+    def cancel_export():
+        service.cancel_export()
+        return {"ok": True}
+
+    def exported_file(conversation_id, name):
+        target = store.conversation_dir(conversation_id) / "exports" / name
+        if not re.fullmatch(r"[\w-]+\.(mp4|mkv|mov)", name) or not target.is_file():
+            raise HTTPException(404)
+        return target
+
+    @app.get("/api/exports/{conversation_id}/{name}")
+    def exported(conversation_id: str, name: str, download: bool = False):
+        """An exported video: played in the page, or downloaded (download=1)."""
+        target = exported_file(conversation_id, name)
+        media_type = {".mp4": "video/mp4", ".mkv": "video/x-matroska", ".mov": "video/quicktime"}[target.suffix]
+        return FileResponse(target, media_type=media_type, filename=name, content_disposition_type="attachment" if download else "inline")
+
+    @app.post("/api/exports/{conversation_id}/{name}/keep")
+    async def keep_exported(conversation_id: str, name: str):
+        """A copy of an exported video in the user's own WanGP gallery."""
+        copy = await run_in_threadpool(service.plugin.deepy.add_to_user_gallery, exported_file(conversation_id, name))
+        return {"ok": True, "name": Path(copy["path"]).name}
+
+    @app.get("/api/you/voice_sample")
+    def you_voice_sample():
+        if not store.you_sample.is_file():
+            raise HTTPException(404)
+        return FileResponse(store.you_sample, media_type="audio/wav", headers={"Cache-Control": "no-cache"})
+
+    @app.post("/api/you")
+    async def save_you(data: str = Form(...), sample: UploadFile | None = File(default=None)):
+        sound = (await sample.read(), sample.filename) if sample is not None else None
+        if sound is not None and len(sound[0]) > 50 * 2**20:
+            raise ValueError("The voice sample is too large (50 MB at most).")
+        await run_in_threadpool(store.save_you, json.loads(data), sound)
         return state()
 
     @app.get("/api/clips/{conversation_id}/{clip_id}")
@@ -225,6 +324,16 @@ def create_app(service) -> FastAPI:
         if session is None or not session.alive:
             raise RuntimeError("No session is running.")
         return session
+
+    @app.post("/api/session/pause")
+    async def pause():
+        await run_in_threadpool(live_session().pause)
+        return {"ok": True}
+
+    @app.post("/api/session/resume")
+    async def resume():
+        await run_in_threadpool(live_session().resume)
+        return {"ok": True}
 
     @app.post("/api/session/say")
     async def say(request: Say):

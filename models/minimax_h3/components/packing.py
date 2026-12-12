@@ -352,29 +352,38 @@ def build_row_timesteps(layout, video_timestep, audio_timestep, condition_video_
                         condition_audio_timestep, target_condition_timestep=1.0, keyframe_timesteps=()):
     """(timestep table, row -> table index): one table row per role present in the layout (text and target video, video conditions,
     keyframes, target video conditions, target audio, audio conditions), in that order whatever their values, rows of equal values
-    included: the table and the indices are the same at every denoising step (CUDA graphs captured at the first step replay at the next)."""
-    roles = torch.zeros((layout.sequence_length,), dtype=torch.int64, device=layout.token_tags.device)
-    values = [video_timestep]
+    included: the table and the indices are the same at every denoising step (CUDA graphs captured at the first step replay at the next).
+    The rows' roles depend on the layout and the keyframes' rows only: found once per layout (indexing its rows on the CPU at every step
+    woke PyTorch's CPU threads, which then spin)."""
+    cache = layout.__dict__.setdefault("_row_roles", {})
+    key = tuple((start, stop) for start, stop, _ in keyframe_timesteps)
+    if key not in cache:
+        roles = torch.zeros((layout.sequence_length,), dtype=torch.int64, device=layout.token_tags.device)
+        role = [0]
 
-    def assign(value, *rows):
-        for indices in rows:
-            roles[indices] = len(values)
-        values.append(value)
+        def assign(*rows):
+            role[0] += 1
+            for indices in rows:
+                roles[indices] = role[0]
 
-    assign(condition_video_timestep, layout.video_indices[:layout.num_condition_video_rows])
-    for start, stop, timestep in keyframe_timesteps:  # softened keyframes keep their own noise level
-        assign(timestep, layout.video_indices[start:stop])
-    if layout.num_target_condition_video_rows:
-        assign(target_condition_timestep, layout.video_indices[-layout.num_target_condition_video_rows:])
-    assign(audio_timestep, layout.audio_indices[layout.num_condition_audio_rows:])
-    assign(condition_audio_timestep, layout.audio_indices[:layout.num_condition_audio_rows])
-    condition_latents = layout.num_target_condition_audio_latents
-    if condition_latents:
-        target_audio_indices = layout.audio_indices[layout.num_condition_audio_rows:]
-        channel_latents = target_audio_indices.numel() // MINIMAX_H3_AUDIO_CHANNELS
-        assign(condition_audio_timestep, target_audio_indices[:condition_latents], target_audio_indices[channel_latents:channel_latents + condition_latents])
-    present, indices = torch.unique(roles, sorted=True, return_inverse=True)
-    return torch.tensor(values, dtype=torch.float32, device=roles.device)[present], indices
+        assign(layout.video_indices[:layout.num_condition_video_rows])
+        for start, stop in key:  # softened keyframes keep their own noise level
+            assign(layout.video_indices[start:stop])
+        if layout.num_target_condition_video_rows:
+            assign(layout.video_indices[-layout.num_target_condition_video_rows:])
+        assign(layout.audio_indices[layout.num_condition_audio_rows:])
+        assign(layout.audio_indices[:layout.num_condition_audio_rows])
+        condition_latents = layout.num_target_condition_audio_latents
+        if condition_latents:
+            target_audio_indices = layout.audio_indices[layout.num_condition_audio_rows:]
+            channel_latents = target_audio_indices.numel() // MINIMAX_H3_AUDIO_CHANNELS
+            assign(target_audio_indices[:condition_latents], target_audio_indices[channel_latents:channel_latents + condition_latents])
+        cache[key] = torch.unique(roles, sorted=True, return_inverse=True)
+    present, indices = cache[key]
+    values = [video_timestep, condition_video_timestep, *(timestep for _, _, timestep in keyframe_timesteps)]
+    values += [target_condition_timestep] * bool(layout.num_target_condition_video_rows) + [audio_timestep, condition_audio_timestep]
+    values += [condition_audio_timestep] * bool(layout.num_target_condition_audio_latents)
+    return torch.tensor(values, dtype=torch.float32, device=present.device)[present], indices
 
 
 __all__ = ["MINIMAX_H3_AUDIO_TAG", "MINIMAX_H3_KEYFRAME_NOISE_AUG", "MINIMAX_H3_TEXT_TAG",

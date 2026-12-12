@@ -2,6 +2,7 @@
 """The avatar's model (Vidu S3 Avatar Mini) in an offload object of the plugin's own, beside the queue's model slot, and WanGP's GPU lock
 shared by the session's models."""
 import contextlib
+import os
 import threading
 
 import torch
@@ -61,45 +62,59 @@ class Face:
         self.plugin = plugin
         self.model = self.offloadobj = self.model_type = self.config = self.profile = None
         self.lock = threading.Lock()
+        self._sizes = {}  # size(): (portrait, its date, resolution, model type, fit canvas) -> (height, width)
 
     def load(self, model_type, config, profile):
-        """model_type: the Weights setting's model (one per format); config: its loading config. Its backbone loads in INT8 whatever WanGP's
-        Model Weights setting (the other models' files are 4-bit)."""
+        """model_type: the Weights setting's model (one per format); config: its loading config (the Text Encoder setting's 4-bit encoder).
+        Its backbone loads in INT8 whatever WanGP's Model Weights setting (the other models' files are 4-bit), its text encoder in 8-bit
+        unless config takes the 4-bit one."""
         from shared.utils import offload_registry
         with self.lock:
             if self.model is not None and (self.model_type, self.config, self.profile) == (model_type, config, profile):
                 return
             self._release()
             self.model, self.offloadobj = self.plugin.load_models(model_type, override_profile=profile, output_type="video", config_id=config, track_as_main=False,
-                                                                  overrides={"transformer_quantization": "int8"})
+                                                                  overrides={"transformer_quantization": "int8", "text_encoder_quantization": "int8"})
             self.model_type, self.config, self.profile = model_type, config, profile
             offload_registry.register_offloadobj(REGISTRY_NAME, self.offloadobj, self.release)
 
-    def _fitted(self, portrait, resolution, model_type):
-        """The portrait fitted to the resolution as WanGP fits a Start Image: (image, height, width)."""
+    def _fitted(self, portrait, resolution, model_type, size=None):
+        """The portrait fitted to the resolution as WanGP fits a Start Image: (image, height, width). size: (height, width) to crop it to
+        instead (a group's characters share one size)."""
         from PIL import Image, ImageOps
         from shared.utils.utils import calculate_dimensions_and_resize_image
         model_def = self.plugin.get_model_def(model_type)
-        width, height = (int(value) for value in resolution.split("x"))
-        fit_canvas = 2 if model_def.get("lock_resolutions", False) else self.plugin.server_config.get("fit_canvas", 0)
+        width, height = (int(value) for value in resolution.split("x")) if size is None else size[::-1]
+        fit_canvas = 2 if size is not None or model_def.get("lock_resolutions", False) else self.plugin.server_config.get("fit_canvas", 0)
         image = ImageOps.exif_transpose(Image.open(portrait)).convert("RGB")
         return calculate_dimensions_and_resize_image(image, height, width, fit_canvas, fit_canvas == 2, block_size=model_def.get("vae_block_size", 16))
 
     def size(self, portrait, resolution, model_type):
-        """The (height, width) of a run of portrait at resolution: runs of one size are made in turns (they share the model's caches)."""
-        return tuple(self._fitted(portrait, resolution, model_type)[1:])
+        """The (height, width) of a run of portrait at resolution: runs of one size are made in turns (they share the model's caches); the
+        page's card takes its shape. Kept per portrait file and settings."""
+        key = (str(portrait), os.path.getmtime(portrait), resolution, model_type, self.plugin.server_config.get("fit_canvas", 0))
+        if key not in self._sizes:
+            self._sizes[key] = tuple(self._fitted(portrait, resolution, model_type)[1:])
+        return self._sizes[key]
 
-    def generate(self, portrait, audio, prompt, resolution, seed, frames, kv_cache, upscale):
-        """A run: returns when its audio (a LiveFeed's address) ends. The portrait is fitted to the resolution as WanGP fits a Start Image;
-        kv_cache: the model's KV Cache setting; upscale: the DLSS 5 upsampling value the model applies to its frames ("": none), its files
-        downloaded the first time."""
+    def frame_aspect(self, portrait, resolution, model_type):
+        """The width / height of a run's frames: twice the backbone size the model takes for the fitted portrait (model_resolution)."""
+        from models.vidu_s3.vidu_s3_model import backbone_preset, model_resolution
+        height, width = self.size(portrait, resolution, model_type)
+        backbone_height, backbone_width = model_resolution(width, height, backbone_preset(width, height))
+        return backbone_width / backbone_height
+
+    def generate(self, portrait, audio, prompt, resolution, seed, frames, kv_cache, upscale, size=None):
+        """A run: returns when its audio (a LiveFeed's address) ends. The portrait is fitted to the resolution as WanGP fits a Start Image,
+        or cropped to size (height, width); kv_cache: the model's KV Cache setting; upscale: the DLSS 5 upsampling value the model applies to
+        its frames ("": none), its files downloaded the first time."""
         from postprocessing import spatial_upsamplers
         from shared.attention import attention_shared_state
         from shared.utils.default_device import call_with_default_device
         from shared.utils.download import process_files_def
         from shared.utils.utils import convert_image_to_tensor
         model_def = self.plugin.get_model_def(self.model_type)
-        image, height, width = self._fitted(portrait, resolution, self.model_type)
+        image, height, width = self._fitted(portrait, resolution, self.model_type, size)
         if upscale:
             spatial_upsamplers.download_for_value(upscale, process_files_def)
         upsampling = {"spatial": upscale, "temporal": "", "spatial_parameters": {}, "temporal_parameters": {}} if upscale else None
