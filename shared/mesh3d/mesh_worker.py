@@ -159,6 +159,8 @@ def decimate_cell(points, triangles, target_faces, aggressiveness=7):
     single[1:] &= keys[1:] != keys[:-1]
     single[:-1] &= keys[:-1] != keys[1:]
     target = int(target_faces) + 2 * int(single.sum())
+    if target >= len(triangles):  # a small cell that is mostly border: already within its share
+        return points, triangles
     return fast_simplification.simplify(points, triangles, target_count=target, agg=aggressiveness, preserve_border=True)
 
 

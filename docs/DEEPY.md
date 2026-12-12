@@ -183,6 +183,21 @@ The tab works on the `user_skills` folder of your WanGP installation, so copying
 
 **Read a skill from elsewhere before importing it.** A skill is a set of instructions Prime will follow, like standing guidance. Skills written for coding agents may also assume tools Deepy does not have, such as a terminal. Prime reads a skill's text files only: it never runs the scripts a skill may include.
 
+## Memory (Prime)
+
+Deepy Prime writes down what it should not forget as **memory notes**: short Markdown files whose first line sums the note up, such as `Prefers a calm female narrator with a French accent`, with any details on the following lines. You do not need to manage them: Prime saves a note when you state a lasting preference, correct it or ask it to remember something, updates a note rather than adding a second one, and deletes one that turns out wrong. Ask it what it remembers, or to forget something, at any time.
+
+There are two kinds of notes:
+
+- **Session memory** is always on. Each session keeps its own notes, so Prime holds on to the decisions, chosen settings, characters and corrections of a long conversation even after its context fills up and is summarized. These notes live in the session's folder (its `memory` subfolder): they are copied, exported and deleted with the session, and cleared when the session is reset.
+- **Shared memory** carries notes from one session to the next: your preferences, recurring characters, the corrections you do not want to repeat. It is off until you turn on **Enable Shared Memory** in **Configuration > Deepy / Prompt Enhancer > Memory** and choose **Apply Changes**; Prime then uses it from its next request. At the start of every session Prime sees the first line of each shared note (the 40 most recently changed ones) and reads a note when it needs its details.
+
+The **Memory** tab lists the shared notes with the first line Prime sees, their size and when they changed, and estimates how many tokens they add to each session. Select a note to read it, **Edit Note** to change it (keep a short summary on its first line), or **Delete Note** to remove it after a confirmation; both act at once, without **Apply Changes**. The notes are kept in the `_memory` folder of the Deepy sessions folder, and turning shared memory off keeps them for later.
+
+Apps that drive Deepy, such as Showrunner, have their sessions' own notes. They reach your shared notes only when the app asks for them, and an app can keep notes of its own instead, for example per production, which the Memory tab does not list.
+
+**Recommendation:** keep shared notes about you and your recurring work, and use **Guidance** for rules that must apply to every request. A note that Prime keeps getting wrong is better edited or deleted in the tab than corrected again in each session. Shared notes may hold personal details you told Deepy: they stay on this machine, but a remote LLM engine receives their first lines with every session.
+
 ## Everyday workflow
 
 1. Select a suitable template for each generation tool.
@@ -623,7 +638,7 @@ When enabled, this reduces rambling and repeated phrases across Deepy's response
 
 ### Filesystem access
 
-Under **Configuration > Deepy / Prompt Enhancer**, Prime groups its options into **Filesystem**, **Guidance**, **Skills**, **MCP Servers**, **Python**, **Internet Access**, and **Transcription** tabs. Deepy Zero shows only **Filesystem**. The **Internet Access** tab contains Web Search, the Civitai API key, the Hugging Face token, and their OS Credential Manager options. The **Transcription** tab chooses the transcription model (Whisper only, or a Nemotron model for Advanced Transcription) and, for Nemotron, your names and jargon.
+Under **Configuration > Deepy / Prompt Enhancer**, Prime groups its options into **Filesystem**, **Guidance**, **Skills**, **Memory**, **MCP Servers**, **Python**, **Internet Access**, and **Transcription** tabs. Deepy Zero shows only **Filesystem**. The **Internet Access** tab contains Web Search, the Civitai API key, the Hugging Face token, and their OS Credential Manager options. The **Transcription** tab chooses the transcription model (Whisper only, or a Nemotron model for Advanced Transcription) and, for Nemotron, your names and jargon.
 
 Filesystem access determines which local files Deepy can inspect or create. Use the smallest scope that supports the task.
 
@@ -667,6 +682,12 @@ The **Guidance** tab's **Deepy Prime User Guidance** field provides standing ins
 The **Skills** tab creates, lists, edits, imports and archives your skills: see [Your own skills](#your-own-skills-prime).
 
 **Impact:** each skill's description is added to every Prime session (a few dozen tokens each, shown under the list), and Prime follows a skill's instructions whenever a request matches its description. **Recommendation:** keep descriptions short and specific, put standing preferences that apply to every request in Guidance instead, delete skills you no longer use, and read a skill from elsewhere before importing it.
+
+### Memory
+
+The **Memory** tab turns **Enable Shared Memory** on or off (off by default) and lists, edits and deletes the notes Prime keeps across sessions: see [Memory](#memory-prime). Each session's own notes are always on.
+
+**Impact:** with shared memory on, the first line of each shared note is added to every Prime session (shown under the list), and Prime acts on what the notes say. **Recommendation:** turn it on when you want Prime to remember your preferences between sessions, and review the notes from time to time: delete the ones that are no longer true.
 
 ### External MCP Servers
 

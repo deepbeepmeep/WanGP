@@ -60,21 +60,23 @@ def target_probabilities(logits, top_k, top_p, min_p, temperature):
     return probabilities, unsafe
 
 
-def apply_rules(logits, drafts, history, bias, suppressed, thinking_stops, thinking, penalty, exempt=None):
+def apply_rules(logits, drafts, history, bias, suppressed, thinking_stops, thinking, penalty, exempt=None, start=0):
+    """The scores of a drafted block's rows under the sequence's rules (row i: after i drafts). start: the block's row of logits' first row, for a block taken by parts."""
     rows, vocab = logits.shape
     scores = logits.clone()
     if penalty != 1:
         seen = history.unsqueeze(0).expand(rows, -1).clone()
-        for i in range(drafts.numel()):
-            seen[i + 1:].scatter_(1, drafts[i:i + 1].expand(rows - i - 1, 1), True)
+        for i in range(min(drafts.numel(), start + rows - 1)):
+            first = max(0, i + 1 - start)
+            seen[first:].scatter_(1, drafts[i:i + 1].expand(rows - first, 1), True)
         if exempt is not None:
             seen &= ~exempt  # drafted tokens the sequence never penalizes (Sequence.repetition_exempt_ids)
         scores = torch.where(seen, torch.where(scores < 0, scores * penalty, scores / penalty), scores)
     scores.add_(bias)
     scores.masked_fill_(suppressed.unsqueeze(0), -torch.inf)
-    row = torch.arange(rows, device=logits.device)
+    row = torch.arange(start, start + rows, device=logits.device)
     close, remaining, active = thinking.unbind()
-    closed = torch.cat((torch.zeros(1, dtype=torch.int64, device=logits.device), (drafts == close).long().cumsum(0))) > 0
+    closed = torch.cat((torch.zeros(1, dtype=torch.int64, device=logits.device), (drafts == close).long().cumsum(0)))[start:start + rows] > 0
     in_thinking = (active != 0) & ~closed
     force = in_thinking & (row >= remaining)
     scores.masked_fill_(in_thinking[:, None] & thinking_stops[None, :], -torch.inf)

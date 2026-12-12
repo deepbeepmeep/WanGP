@@ -5,7 +5,7 @@ import torch
 
 from mmgp import cuda_graphs
 
-from .draft_sources import PointDrafts
+from .draft_sources import WIDE_MATCH, PointDrafts
 from .model_runner import ModelRunner
 from ..models import block_draft_parts
 from shared.kernels import lm_parts
@@ -132,12 +132,16 @@ class BlockDraftRunner(ModelRunner):
         followed then are this round's drafts instead of the drafter's: as many as their measured acceptance pays for against the drafter's windows
         (WindowCosts.lookup_rows), None otherwise. Within its sight the drafter does better than a copy: it also follows the changes made to the text (a word replaced,
         a list renumbered: 7.5 tokens a pass against 5.6 to 6.8 for copies). Verified as any drafts (a sampled sequence accepts a copied draft with the target's
-        probability of it: PointDrafts): the output's law does not depend on them."""
-        limit, sight = getattr(self, "_window_limit", 0), getattr(self.model.mtp, "_window", None)
+        probability of it: PointDrafts): the output's law does not depend on them.
+        Where the model offers wide copy windows (_wide_limit: the drafts one may take now), a copy whose drafts all held at the drafter's widest goes on wider
+        (WindowCosts.lookup_rows), and a match of WIDE_MATCH tokens is copied within the drafter's sight too: a text written again word for word."""
+        limit, sight, wide = getattr(self, "_window_limit", 0), getattr(self.model.mtp, "_window", None), getattr(self, "_wide_limit", 0)
         if not COPY or limit < 1 or sight is None or not getattr(self.model, "_lm_engine_parts", False):
             return None
-        tokens, match = self._suffix_proposal(seq, limit)
-        rows = self._draft_costs().lookup_rows(len(tokens), match) if match >= COPY_MATCH and self._suffix_state[1].distance > sight - COPY_SIGHT else 0
+        tokens, match = self._suffix_proposal(seq, max(limit, wide))
+        wide = wide if wide and match >= COPY_MATCH and self._wide_ready() else 0
+        copies = self._suffix_state[1].distance > sight - COPY_SIGHT or wide and match >= WIDE_MATCH  # the drafter cannot read what followed, or the text is written again word for word
+        rows = self._draft_costs().lookup_rows(min(len(tokens), limit), match, min(len(tokens), wide)) if match >= COPY_MATCH and copies else 0
         if not rows:
             return None
         device = self._get_runtime_device()

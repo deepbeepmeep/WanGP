@@ -56,3 +56,7 @@ AUDIO_VAE_FILE = "MiniMax-H3-audio_vae_fp32.safetensors"
 LATENT_UPSCALER_FOLDER = "minimax_h3"
 LATENT_UPSCALER_FILE = "minimax_h3_latent_upscaler_3d_bf16.safetensors"
 TEXT_ENCODER_FOLDER = "Qwen3-VL-32B-Instruct"
+
+# PDD students: 32 heads on the fine grid, fused 4 per step (8 steps)
+PDD_NUM_STEPS = 32
+PDD_BLOCK_SIZE = 4

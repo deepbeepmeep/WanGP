@@ -60,7 +60,7 @@ from shared.deepy import DEFAULT_COMPACTION_PROMPT as ASSISTANT_COMPACTION_PROMP
 from shared.deepy.debug_bootstrap import capture_external_logs
 from shared import extra_settings
 from shared.deepy import advanced_transcription as deepy_advanced_transcription
-from shared.deepy import filesystem as deepy_filesystem, image_channels as deepy_image_channels, long_text as deepy_long_text, media_registry, session_store, tool_settings as deepy_tool_settings, transcription as deepy_transcription, ui_settings as deepy_ui_settings, video_tools as deepy_video_tools, vision as deepy_vision
+from shared.deepy import filesystem as deepy_filesystem, image_channels as deepy_image_channels, long_text as deepy_long_text, media_registry, memory as deepy_memory, session_store, tool_settings as deepy_tool_settings, transcription as deepy_transcription, ui_settings as deepy_ui_settings, video_tools as deepy_video_tools, vision as deepy_vision
 from shared.deepy.paged_files import list_directory_page
 from shared.deepy.tool_aliases import canonical_arguments
 from shared.deepy.zero_catalog import ZERO_DIRECT, ZERO_DIRECT_TEXT, ZERO_TOOL_PARAMETERS, ZERO_TOOLBOX_DESCRIPTION, ZERO_TOOLBOX_NOTES, ZERO_TOOLBOX_SUMMARIES, ZERO_TOOLBOX_SYNONYMS, check_zero_catalog
@@ -559,6 +559,7 @@ class AssistantSessionState:
     gallery_workspace_id: str = ""
     plugin_instructions: str = ""  # a plugin job's instructions, added to Deepy Prime's system prompt for the job only
     plugin_thinking: bool = True  # a plugin job's requests think first (its run(thinking=...)); the user's always do
+    shared_memory: bool | str = True  # Prime's notes kept across sessions: the user's (True, when enabled), none, or a plugin job's own folder (its run(shared_memory=...))
     assistant_name: str = ""  # the session's own name and personality (saved with it), instead of Deepy's: see controller._build_session_system_prompt
     assistant_persona: str = ""
     session_environment: dict[str, Any] = field(default_factory=dict)
@@ -8540,7 +8541,7 @@ class AssistantEngine:
             corrective_prompts.append(_COMPACTION_EMPTY_SUMMARY_RETRY)
         if corrective_too_long:
             corrective_prompts.append(_COMPACTION_TOO_LONG_RETRY)
-        compaction_prompt = "\n\n".join([ASSISTANT_COMPACTION_PROMPT, *corrective_prompts, *_compaction_budget_note(max_new_tokens)])
+        compaction_prompt = "\n\n".join([ASSISTANT_COMPACTION_PROMPT, *deepy_memory.compaction_note(self.session.file_access_policy), *corrective_prompts, *_compaction_budget_note(max_new_tokens)])
         self._compaction_thinking_enabled = normalize_deepy_compaction_thinking(get_deepy_config_value(DEEPY_COMPACTION_THINKING_KEY, DEEPY_COMPACTION_THINKING_DEFAULT))
         try:
             instruction_suffix = render_text_user_turn_suffix(self.runtime.tokenizer, compaction_prompt, thinking_enabled=self._compaction_thinking_enabled)
@@ -8585,7 +8586,7 @@ class AssistantEngine:
             active_prompt = f"{active_prompt}\n\n{_COMPACTION_EMPTY_SUMMARY_RETRY}"
         if corrective_too_long:
             active_prompt = f"{active_prompt}\n\n{_COMPACTION_TOO_LONG_RETRY}"
-        active_prompt = "\n\n".join([active_prompt, *([_COMPACTION_REQUEST_KEPT_NOTE] if request_kept else []), *_compaction_budget_note(max_new_tokens)])
+        active_prompt = "\n\n".join([active_prompt, *deepy_memory.compaction_note(self.session.file_access_policy), *([_COMPACTION_REQUEST_KEPT_NOTE] if request_kept else []), *_compaction_budget_note(max_new_tokens)])
         self._compaction_thinking_enabled = normalize_deepy_compaction_thinking(get_deepy_config_value(DEEPY_COMPACTION_THINKING_KEY, DEEPY_COMPACTION_THINKING_DEFAULT))
         try:
             source_tokens = (
@@ -8757,6 +8758,7 @@ class AssistantEngine:
                     "This summary is the authoritative working state: preserve its important findings, continue from its remaining work, and do not repeat completed actions unless they are marked failed or uncertain, their result is unavailable, a later step requires rerunning them, or the user explicitly asks; do not try a listed dead end again the same way unless the user asks.\n\n"
                     f"{str(summary or '').strip()}\n"
                     "</deepy_conversation_summary>"
+                    f"{deepy_memory.compaction_block(self.session.file_access_policy)}"  # the memory notes, listed again once the context is compacted
                 ),
             },
         ]

@@ -163,13 +163,16 @@ class TrellisFlowDiT(nn.Module):
     def phases(self, coords):
         return rope_phases(coords, self.head_dim, self.rope_freq)
 
-    def forward(self, x, t, contexts, phases):
+    def forward(self, x, t, contexts, phases, residual=None):
         """x (1, tokens, in_channels) FP32, t (1,) FP32 timestep in [0, 1000], contexts: list of (1, cond tokens, cond_channels) BF16
         conditionings (CFG branches, joint pass: each block runs every branch while its weights are loaded), phases (tokens, head_dim / 2)
-        complex64. Returns one (1, tokens, out_channels) FP32 prediction per context."""
+        complex64, residual: optional (tokens, model_channels) BF16 added to every branch before the first block. Returns one
+        (1, tokens, out_channels) FP32 prediction per context."""
         with torch.autocast(device_type=x.device.type, dtype=torch.float32):
             h = self.input_layer(x).to(torch.bfloat16)
             mod = self.adaLN_modulation(self.t_embedder(t)).to(torch.bfloat16)
+        if residual is not None:
+            h += residual
         hidden = [h] + [h.clone() for _ in contexts[1:]]
         del h
         rope = torch.view_as_real(phases)[None, :, None]  # cos / sin of each channel pair

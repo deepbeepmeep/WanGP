@@ -140,6 +140,8 @@ PYTHON_APPS_KEY = "python_apps"  # shared config group of App Development (Advan
 PYTHON_APPS_LEVELS = ("off", "apps", "plugins")
 DEEPY_WEB_SEARCH_KEY = "deepy_web_search"
 DEEPY_WEB_SEARCH_DEFAULT = "disabled"
+DEEPY_SHARED_MEMORY_KEY = "deepy_shared_memory"  # Prime's notes kept across sessions (@memory); each session's own notes are always on
+DEEPY_SHARED_MEMORY_DEFAULT = "disabled"
 DEEPY_ADVANCED_TRANSCRIPTION_KEY = "deepy_advanced_transcription"  # the transcription model of Prime's advanced_transcription toolbox action, or disabled
 DEEPY_ADVANCED_TRANSCRIPTION_DEFAULT = "disabled"
 DEEPY_ADVANCED_TRANSCRIPTION_CHOICES = [
@@ -632,6 +634,9 @@ def normalize_deepy_web_search(value: Any) -> str:
     if isinstance(value, bool):
         return "enabled" if value else "disabled"
     return "enabled" if str(value or "").strip().lower() in {"enabled", "on", "true", "1", "yes"} else "disabled"
+
+
+normalize_deepy_shared_memory = normalize_deepy_web_search
 
 
 def normalize_deepy_advanced_transcription(value: Any) -> str:

@@ -2603,7 +2603,20 @@ class GgufExperts(ExpertFormat):
         if self._precise_rows(types):
             from llamacpp_gguf_cuda import routed_iq
             from shared.kernels import routed_precise
-            warps = routed_precise.warps(types, bank.hidden, bank.intermediate, ids.shape[-1], x.device)
+            topk = ids.shape[-1]
+            warps = routed_precise.warps(types, bank.hidden, bank.intermediate, topk, x.device)
+            if ids.numel() > routed_precise.MAX_PAIRS:
+                # Without an expert streaming ring, a whole prompt arrives here with all its slots.
+                # Keep each token's reduction together and write each chunk directly into its output rows.
+                rows = routed_precise.MAX_PAIRS // topk
+                if out is None:
+                    out = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+                for first in range(0, x.shape[0], rows):
+                    stop = min(first + rows, x.shape[0])
+                    scratch = None if mid is None else mid[first * topk:stop * topk]
+                    routed_iq.forward_precise(x[first:stop], ids[first:stop], probabilities[first:stop], pointers,
+                                              bank.intermediate, types, out=out[first:stop], mid=scratch, warps=warps)
+                return out
             return routed_iq.forward_precise(x, ids, probabilities, pointers, bank.intermediate, types, out=out, mid=mid, warps=warps)
         from shared.kernels import expert_gguf_triton
         return expert_gguf_triton.forward(x, ids, probabilities, pointers, bank.intermediate, bank.blocks, out=out, mid=mid)
@@ -2656,7 +2669,7 @@ class PrecisePass:
         self.bank, self.types, self.x, self.order = bank, tuple(bank.blocks), x.contiguous(), torch.from_numpy(order.astype(np.int64)).to(x.device)
         self.ids, self.probabilities = host_ids.to(x.device, torch.int32), probabilities.to(x.device, torch.float32)
         self.topk = self.ids.shape[-1]
-        self.rows = 65535  # tokens per launch: a launch takes at most 65535 pairs (one slot at a time)
+        self.rows = routed_precise.MAX_PAIRS  # one slot at a time
         self.warps = routed_precise.warps(self.types, bank.hidden, bank.intermediate, 1, x.device)
         self.parts = torch.zeros(self.topk, x.shape[0], bank.hidden, dtype=torch.float32, device=x.device)  # [slot, token, hidden]: each pair's weighted down row
 

@@ -7,6 +7,8 @@ engine resets, snapshots and restores them as any other state. Every pass of suc
   - a decoding pass of one row updates the states in place;
   - a speculative verification leaves them as they are and writes records; fold() then takes the accepted rows' records into the states of the 30 layers in one launch
     (bit for bit what as many decoding passes leave);
+  - a wide copy window (more rows than the records take: draft_sources.WIDE_ROWS) keeps the states and its rows' inputs (prepare_wide), runs its rows in place as a
+    prompt's, and commit_wide() brings the states back and runs the accepted rows again when not all of them were;
   - any other pass (a prompt) uses the kernels' prompt forms on WanGP's own projections, whose rows are brought into the kernels' order of value heads.
 Short passes (lm_parts.MAX_ROWS) read the layer's weights of the parts file (row-scaled FP8 q | k | v | gate, BF16 alpha | beta); so do the others with the parts' forms
 for any number of rows (lm_parts.serves_rows)."""
@@ -43,7 +45,36 @@ def states(model, device):
 
 
 def release(model):
-    model._gdn_ref_states = model._gdn_ref_records = model._gdn_ref_control = None
+    model._gdn_ref_states = model._gdn_ref_records = model._gdn_ref_control = model._gdn_wide = None
+
+
+def prepare_wide(model, rows, device):
+    """The buffers of wide copy windows of up to `rows` rows, made once (plain attributes: registered with the graphs' state): the states of the 30 layers before a
+    window, and each layer's q | k | v | gate rows and gates of the window, for a replay of its accepted rows (commit_wide)."""
+    held, wide = states(model, device), getattr(model, "_gdn_wide", None)
+    if wide is not None and wide[2].shape[1] >= rows and wide[2].device == device:
+        return
+    layers = held.recurrent.shape[1]
+    model._gdn_wide = (torch.empty_like(held.conv[0]), torch.empty_like(held.recurrent[0]), torch.empty(layers, rows, CHANNELS + VALUES, dtype=torch.bfloat16, device=device),
+                       torch.empty(layers, rows, HEADS, dtype=torch.float32, device=device), torch.empty(layers, rows, HEADS, dtype=torch.float32, device=device))
+
+
+def commit_wide(model, processed, rows):
+    """After a wide copy window of `rows` rows: the states of the 30 layers after its first `processed` rows. All accepted, the window left them so; otherwise the states
+    kept before it come back and the accepted rows' inputs run again through the prompt forms (eagerly: their number changes at each window)."""
+    if processed == rows:
+        return
+    held, (conv, recurrent, qkvz, gates, betas) = model._gdn_ref_states, model._gdn_wide
+    device = held.pool.device
+    parts = lm_parts.library(device)
+    held.conv[0].copy_(conv)
+    held.recurrent[0].copy_(recurrent)
+    conv_out, core = torch.empty(processed, CHANNELS, dtype=torch.bfloat16, device=device), torch.empty(processed, VALUES, dtype=torch.bfloat16, device=device)
+    for block in model.blk:
+        if block._gdn_ref:
+            layer = block._gdn_index
+            parts.gdn_conv_prefill(qkvz[layer, :processed], lm_parts.registered(block, NAMES)[3], held.conv[0, layer], conv_out)
+            parts.gdn_prefill(conv_out, gates[layer, :processed], betas[layer, :processed], held.recurrent[0, layer], core)
 
 
 def fold(model, width):
@@ -65,6 +96,7 @@ def mixer(block, x):
     context = get_context()
     previous = bool(context.has_previous_state) if context.is_prefill else True
     verify = bool(context.speculative_verify) and previous and tokens > 1
+    wide = verify and tokens > parts.MAX_ROWS  # a wide copy window: more rows than the kernels' records take
     gate, beta = torch.empty(tokens, HEADS, dtype=torch.float32, device=device), torch.empty(tokens, HEADS, dtype=torch.float32, device=device)
     short = tokens <= lm_parts.MAX_ROWS
     if (short or lm_parts.serves_rows(rows)) and rows.dtype == torch.bfloat16 and rows.is_contiguous():
@@ -95,7 +127,17 @@ def mixer(block, x):
         beta.masked_fill_(padded, 0.0)
     conv_out = torch.empty(tokens, CHANNELS, dtype=torch.bfloat16, device=device)
     core, out = torch.empty(tokens, VALUES, dtype=torch.bfloat16, device=device), torch.empty(tokens, VALUES, dtype=torch.bfloat16, device=device)
-    if verify or tokens == 1 and previous:  # a verification (records, the states left as they are) or a decoding pass (in place)
+    if wide:  # the layer's states and the window's inputs kept (commit_wide), its rows in place as a prompt's
+        kept_conv, kept_recurrent, kept_qkvz, kept_gates, kept_betas = block._owner()._gdn_wide
+        history, state = held.conv[0, layer], held.recurrent[0, layer]
+        kept_conv[layer].copy_(history)
+        kept_recurrent[layer].copy_(state)
+        kept_qkvz[layer, :tokens].copy_(qkvz)
+        kept_gates[layer, :tokens].copy_(gate)
+        kept_betas[layer, :tokens].copy_(beta)
+        parts.gdn_conv_prefill(qkvz, conv_weight, history, conv_out)
+        parts.gdn_prefill(conv_out, gate, beta, state, core)
+    elif verify or tokens == 1 and previous:  # a verification (records, the states left as they are) or a decoding pass (in place)
         parts.gdn_conv(held, layer, qkvz, conv_weight, conv_out, verify)
         parts.gdn_recurrent(held, layer, conv_out, gate, beta, core, verify)
     else:

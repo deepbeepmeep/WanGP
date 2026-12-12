@@ -11,6 +11,7 @@ from models.hyvideo.vae.autoencoder_kl_causal_3d import AutoencoderKLCausal3D
 from postprocessing.mmaudio.ext.autoencoder import AutoEncoderModule
 from shared.image_vae.output import float_to_video_bytes
 from shared.utils import files_locator as fl
+from shared.utils.pdd import pdd_sampling_plans, pdd_time_grid
 from shared.utils.phase_progress import check_abort, generation_progress, set_phase_status
 from .piflow import DXPolicy, policy_rollout, segment_schedule, shift_timesteps
 from .text_encoder import Kandinsky6TextEncoder
@@ -81,6 +82,46 @@ class model_factory:
         latent = self.vae.encode(image).latent_dist.sample(generator) * self.vae.config.scaling_factor
         return latent.permute(0, 2, 3, 4, 1)  # (1, 1, height, width, channels)
 
+    def _piflow_denoise(self, video, audio, forward, sampling_steps, step_done):
+        piflow = self.config["piflow"]
+        shift, eps = piflow["shift"], piflow["eps"]
+        raw_t_src = torch.ones(1, device=video.device, dtype=torch.float32)
+        for step, segment_size in enumerate(tqdm(segment_schedule(sampling_steps, piflow["final_step_size_scale"], eps))):
+            tau_src = raw_t_src
+            tau_dst = (tau_src - segment_size).clamp(min=eps)
+            sigma = shift_timesteps(tau_src, shift)
+            pred_video, pred_audio = forward(video, audio, sigma)
+            segment = torch.full((1,), float(segment_size), device=video.device, dtype=sigma.dtype)
+            video = _piflow_step(pred_video, video, sigma, segment, tau_src, tau_dst, piflow)
+            del pred_video
+            audio = _piflow_step(pred_audio, audio, sigma, segment, tau_src, tau_dst, piflow)
+            del pred_audio
+            raw_t_src = tau_dst
+            step_done(step, video)
+        return video, audio
+
+    def _pdd_denoise(self, video, audio, forward, sampling_steps, step_done):
+        """PDD student (NVIDIA FastGen's Euler PDD sampler, no noise injection): each step runs the network at a node of the fine grid
+        and advances both latents over the next block of intervals with the plan-weighted mean of their heads' velocities."""
+        pdd, transformer = self.config["pdd"], self.transformer
+        num_steps, block = transformer.pdd_num_steps, pdd["block_size"]
+        if sampling_steps * block != num_steps:
+            raise ValueError(f"Kandinsky 6 PDD requires exactly {num_steps // block} inference steps")
+        sigmas = (1.0 - pdd_time_grid(pdd["shift"], num_steps, pdd["max_t"]))[::block].tolist()
+        plans = pdd_sampling_plans(pdd["shift"], num_steps, block, pdd["max_t"])
+        heads = (transformer.out_layer.out_layer, transformer.audio_out_layer.out_layer)
+        video, audio = video.float(), audio.float()
+        for step in tqdm(range(sampling_steps)):
+            for head in heads:
+                head.set_plan(plans[step:step + 1])
+            pred_video, pred_audio = forward(video, audio, torch.full((1,), sigmas[step], device=video.device, dtype=torch.float32))
+            video.add_(pred_video[:, 0], alpha=sigmas[step + 1] - sigmas[step])
+            del pred_video
+            audio.add_(pred_audio[:, 0], alpha=sigmas[step + 1] - sigmas[step])
+            del pred_audio
+            step_done(step, video)
+        return video, audio
+
     @generation_progress
     @torch.inference_mode()
     def generate(self, input_prompt, seed, sampling_steps, frame_num, height, width, fps, image_start=None, callback=None, VAE_tile_size=None, **kwargs):
@@ -107,29 +148,22 @@ class model_factory:
         ropes = transformer.rope_tables(latent_frames, latent_height // patch[1], latent_width // patch[2], text["text_embeds"].shape[1], audio_tokens,
                                         self.config["rope_scale_factor"], device, reference_frame=reference is not None)
 
-        piflow = self.config["piflow"]
-        shift, eps = piflow["shift"], piflow["eps"]
-        raw_t_src = torch.ones(1, device=device, dtype=torch.float32)
-        if callback is not None:
-            callback(-1, None, True, override_num_inference_steps=sampling_steps)
-        for step, segment_size in enumerate(tqdm(segment_schedule(sampling_steps, piflow["final_step_size_scale"], eps))):
-            tau_src = raw_t_src
-            tau_dst = (tau_src - segment_size).clamp(min=eps)
-            sigma = shift_timesteps(tau_src, shift)
+        def forward(video, audio, sigma):
+            """One transformer pass at the DiT time sigma (shape (1,), FP32), the start image re-injected as the clean tail frame."""
             if reference is not None:
                 video[:, -1] = reference.to(video.dtype)
             model_input = torch.cat([video, torch.zeros_like(video), mask.to(video.dtype)], dim=-1)
-            pred_video, pred_audio = transformer(model_input, audio, text["text_embeds"], text["pooled_embed"], sigma * 1000, ropes, token_types)
-            del model_input
-            segment = torch.full((1,), float(segment_size), device=device, dtype=sigma.dtype)
-            video = _piflow_step(pred_video, video, sigma, segment, tau_src, tau_dst, piflow)
-            del pred_video
-            audio = _piflow_step(pred_audio, audio, sigma, segment, tau_src, tau_dst, piflow)
-            del pred_audio
-            raw_t_src = tau_dst
+            return transformer(model_input, audio, text["text_embeds"], text["pooled_embed"], sigma * 1000, ropes, token_types)
+
+        def step_done(step, video):
             if callback is not None:
                 callback(step, video[0, :latent_frames].permute(3, 0, 1, 2), False)
             check_abort()
+
+        if callback is not None:
+            callback(-1, None, True, override_num_inference_steps=sampling_steps)
+        denoise = self._pdd_denoise if "pdd" in self.config else self._piflow_denoise
+        video, audio = denoise(video, audio, forward, sampling_steps, step_done)
         del text, ropes
 
         latents = (video[:, :latent_frames] / self.vae.config.scaling_factor).permute(0, 4, 1, 2, 3).to(self.vae.dtype)

@@ -67,6 +67,15 @@ def control_video_frame(video_guide, video_prompt_type, model_def):
     return first_frame(video_guide)
 
 
+def missing_control_video(model_def, prompt_enhancer, video_prompt_type, video_guide):
+    """Why an enhancer that writes its captions from the Control Video (model def prompt_enhancer_requires_control_video) cannot run: no
+    Control Video given; "" when it can (or no enhancer is chosen)."""
+    if not prompt_enhancer or not model_def.get("prompt_enhancer_requires_control_video", False) or "V" in video_prompt_type and video_guide:
+        return ""
+    source = " (a video file, or a camera with Start a Realtime Session)" if model_def.get("camera_guide", False) else ""
+    return f"The Prompt Enhancer writes its caption from what the {model_def.get('video_guide_label', 'Control Video')} shows: provide it first{source}."
+
+
 def reference_name(number, main_reference=False):
     return "Main Ref. Image" if number == 1 and main_reference else f"Image reference no {number}"
 

@@ -133,6 +133,7 @@ class LowRankLinear(nn.Linear):
     (offload.linear_rows), so a base-model LoRA of the projection applies unchanged. The parameters are its down and up layers
     (down INT8 ConvRot in WanGP's checkpoints, up BF16)."""
     _mm_requires_native_linear_forward = True  # LoRA forwards call forward(), not F.linear on the weight
+    _mm_lora_residency_child = "up"  # the full projection's adapter travels with this weighted child
 
     def __init__(self, in_features, out_features, rank, dtype=None, device=None):
         nn.Module.__init__(self)

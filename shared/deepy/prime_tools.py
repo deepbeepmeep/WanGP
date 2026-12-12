@@ -88,8 +88,8 @@ class DeepyPrimeTools:
         self.assistant_session = assistant_session
         self._zero_tools = zero_tools
         from shared.deepy.filesystem import build_file_access_policy
-        from shared.deepy.prime_filesystem import build_prime_policy
-        from shared.deepy import session_store
+        from shared.deepy.prime_filesystem import build_prime_policy, with_memory
+        from shared.deepy import memory, session_store
 
         base_policy = build_file_access_policy(zero_tools._server_config() if zero_tools is not None else get_deepy_runtime_config())
         self._api_session = WanGPSession(webui_state=state, console_output=False, console_isatty=False, webui_concurrent=allow_async)
@@ -105,7 +105,9 @@ class DeepyPrimeTools:
         workspace = session_store.session_workspace(assistant_session)
         if workspace is None:
             workspace = session_store.ensure_mono_session_workspace(assistant_session.chat_session_id)
-        self.file_access_policy = build_prime_policy(base_policy, workspace)
+        # The session's notes beside its workspace; the notes kept across sessions: the user's when enabled, or a plugin job's own folder (see memory.py)
+        self.file_access_policy = with_memory(build_prime_policy(base_policy, workspace), workspace.parent / memory.SESSION_FOLDER, memory.shared_folder(assistant_session.shared_memory))
+        self._memory_instructions = memory.instructions(self.file_access_policy)
         if zero_tools is not None:
             zero_tools.file_access_policy_override = self.file_access_policy
         self.assistant_session.file_access_policy = self.file_access_policy
@@ -554,6 +556,9 @@ class DeepyPrimeTools:
 
     def get_system_instructions(self) -> str:
         return str(self._server_instructions or "").strip()
+
+    def get_memory_instructions(self) -> str:
+        return self._memory_instructions
 
     def get_remote_execution_instructions(self) -> str:
         return (f"wangp_generate and wangp_postprocess wait for their job for up to {REMOTE_JOB_WAIT_S} seconds, or timeout_s when shorter. A job still running then returns status timeout with its job_id and keeps running: "

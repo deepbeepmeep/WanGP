@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -323,7 +324,7 @@ class LiveMicrophone:
             if not self._pending:
                 return None
             audio = np.concatenate(self._pending, axis=1)
-            taken, rest = audio[:, :samples], audio[:, samples:]
+            taken, rest = np.ascontiguousarray(audio[:, :samples]), audio[:, samples:]  # contiguous: PyTorch copies a strided array with its CPU threads, which then spin
             self._pending = [rest] if rest.shape[1] else []
         if taken.shape[1] < samples:
             taken = np.pad(taken, ((0, 0), (0, samples - taken.shape[1])))
@@ -364,30 +365,32 @@ def create_feed(rate=48000, channels=2, lead=0.25, turn=None, idle_reads=0, on_i
 
 
 class GpuTurn:
-    """The GPU shared in turns between a model reading a LiveFeed and the program feeding it (a speech synthesizer, a transcriber): never
-    both at once (MMGP's graph scopes and captures are process-wide). The model holds the turn from its LiveFeed's attach() and gives it while
-    it waits in read() for its pace; the program takes it with hold() and, at its own step boundaries, pause() hands it back to a model that
-    waits for it until the model waits again."""
+    """The GPU shared in turns between the models reading LiveFeeds (several videos made in turns may share one turn) and the program
+    feeding them (a speech synthesizer, a transcriber): never two at once (MMGP's graph scopes and captures are process-wide). Each model (its
+    feed) holds the turn from open_microphone() on and gives it while it waits in read() for its pace or for speech; the program takes it
+    with hold() and, at its own step boundaries, pause() hands it back to a model that waits for it until the model waits again."""
 
     def __init__(self):
-        self._condition, self._owner, self._model_waiting, self._closed = threading.Condition(), None, False, False
+        self._condition, self._owner, self._waiting, self._ended = threading.Condition(), None, set(), weakref.WeakSet()  # (ended feeds not kept alive)
 
-    def model_acquire(self):
+    def model_acquire(self, model):
         with self._condition:
-            self._model_waiting = True
-            while self._owner not in (None, "model") and not self._closed:
+            self._waiting.add(model)
+            while self._owner not in (None, model) and model not in self._ended:
                 self._condition.wait()
-            self._owner, self._model_waiting = "model", False
+            self._waiting.discard(model)
+            if model not in self._ended:
+                self._owner = model
             self._condition.notify_all()
 
-    def model_release(self):
+    def model_release(self, model):
         with self._condition:
-            if self._owner == "model":
+            if self._owner == model:
                 self._owner = None
                 self._condition.notify_all()
 
     def _take(self, token):
-        while self._owner not in (None, token) and not self._closed:
+        while self._owner not in (None, token):
             self._condition.wait()
         self._owner = token
 
@@ -407,20 +410,23 @@ class GpuTurn:
 
     def _pause(self, handle):
         with self._condition:
-            if not self._model_waiting or self._closed or self._owner is not handle:
+            if not self._waiting or self._owner is not handle:
                 return
             self._owner = None
             self._condition.notify_all()
-            while self._owner != "model" and not self._closed:  # the model takes it,
+            while self._owner in (None, handle) and self._waiting:  # a model waiting takes it,
                 self._condition.wait()
-            while self._owner == "model" and not self._closed:  # runs its step and waits for its pace again
+            while self._owner not in (None, handle):  # runs its step and waits for its pace again
                 self._condition.wait()
             self._take(handle)
 
-    def close(self):
-        """The model has ended: the program keeps the GPU to itself."""
+    def close(self, model):
+        """The model has ended: it gives the turn back and waits for it no more (the program keeps the GPU to itself when it was the last)."""
         with self._condition:
-            self._closed, self._owner = True, None
+            self._ended.add(model)
+            self._waiting.discard(model)
+            if self._owner == model:
+                self._owner = None
             self._condition.notify_all()
 
 
@@ -441,7 +447,7 @@ def open_microphone(address, rate=48000, channels=2):
         if feed is None:
             raise RuntimeError("This audio feed has ended: start the live session again")
         if feed.turn is not None:  # the model's GPU work from now on (its captions, references, chunks) never runs beside the program's
-            feed.turn.model_acquire()
+            feed.turn.model_acquire(feed)
         return feed
     return LiveMicrophone(address, rate, channels)
 
@@ -455,13 +461,17 @@ class LiveFeed(LiveMicrophone):
     GpuTurn the model holds from open_microphone() on, given back while read() waits for the pace. idle_reads: after that many reads of
     silence in a row with nothing pushed, read() waits for the next push instead of feeding silence (the model stops working: a player loops
     its last frames meanwhile), answering the generation's pause requests and abort; on_idle(first, last) is called when it starts waiting,
-    with the indexes of the reads of silence."""
+    with the indexes of the reads of silence, on_resume() before the model goes on with the speech pushed (on the model's thread). The model
+    may set model_waits(waiting): called on its thread with True before such a wait (its turn still held: what it keeps on the GPU for its
+    next chunk may leave meanwhile) and with False once it holds its turn again."""
 
     def __init__(self, address, rate=48000, channels=2, lead=0.25, turn=None, idle_reads=0, on_idle=None):
         self.address, self.rate, self.channels, self.lead, self.turn = address, rate, channels, lead, turn
         self._pending, self._kept, self._condition = [], [], threading.Condition()
         self._closed, self._clock, self.reads, self.stream, self.listener = False, None, 0, None, None
-        self.idle_reads, self.on_idle, self._silent = idle_reads, on_idle, 0
+        self.idle_reads, self.on_idle, self.on_resume, self.model_waits, self._silent, self._rest = idle_reads, on_idle, None, None, 0, False
+        self._work, self._returned, self._spoke = deque(maxlen=8), None, False  # the model's time for its last chunks of speech: from a read to the next
+        self.chunks_measured = 0
         with _feeds_lock:
             _feeds[address] = self
 
@@ -498,19 +508,48 @@ class LiveFeed(LiveMicrophone):
                 if self._closed:
                     return False
                 if self._pending:
-                    self._clock, self._silent = None, 0  # the pace starts again from now
-                    return True
+                    self._clock, self._silent, self._rest = None, 0, False  # the pace starts again from now
+                    break
                 self._condition.wait(0.1)
             control = current_control()
             if control is not None:
                 control.checkpoint()
                 if control.gen.get("abort"):
                     return False
+        if self.on_resume is not None:
+            self.on_resume()
+        return True
+
+    def rest(self):
+        """The model waits for speech from its next read on, without the reads of silence before (its GPU wanted elsewhere): with nothing
+        pushed meanwhile, its next read() waits as after idle_reads of them."""
+        with self._condition:
+            self._rest = True
+
+    def forget_chunks(self):
+        """Drops the chunk times measured so far (a warmup's, slowed by graph captures)."""
+        self._work.clear()
+
+    def last_chunk(self):
+        """The time of the last chunk of speech measured."""
+        return self._work[-1] if self._work else None
+
+    def chunk_seconds(self):
+        """The model's time to make a chunk of speech (a program feeding speech shares the GPU with it then: the chunks of silence are
+        faster): the mean of its last 8 but the slowest (the one that starts a line encodes its directions), None before 3 chunks."""
+        work = sorted(self._work)
+        return sum(work[:-1]) / (len(work) - 1) if len(work) >= 3 else None
 
     def read(self, samples, timeout=None):
+        if self._returned is not None and self._spoke:
+            self._work.append(time.perf_counter() - self._returned)
+            self.chunks_measured += 1
+        idle = self.idle_reads and (self._silent >= self.idle_reads or self._rest) and not self._pending
+        if idle and self.model_waits is not None:
+            self.model_waits(True)
         if self.turn is not None:
-            self.turn.model_release()
-        if self.idle_reads and self._silent >= self.idle_reads and not self._pending and not self._wait_speech():
+            self.turn.model_release(self)
+        if idle and not self._wait_speech():
             return None
         now = time.perf_counter()
         if self._clock is None or now - (self._clock + self.reads * samples / self.rate) > 0.5:
@@ -522,18 +561,21 @@ class LiveFeed(LiveMicrophone):
             if self._closed:
                 return None
             audio = np.concatenate(self._pending, axis=1) if self._pending else np.zeros((self.channels, 0), np.float32)
-            taken, rest = audio[:, :samples], audio[:, samples:]
+            taken, rest = np.ascontiguousarray(audio[:, :samples]), audio[:, samples:]  # contiguous: PyTorch copies a strided array with its CPU threads, which then spin
             self._pending = [rest] if rest.shape[1] else []
         speech = taken.shape[1]
-        self._silent = 0 if speech else self._silent + 1
+        self._silent, self._rest = (0, False) if speech else (self._silent + 1, self._rest)  # speech read: a rest() asked before it is over
         if speech < samples:
             taken = np.pad(taken, ((0, 0), (0, samples - speech)))
         self._kept.append(taken)
         index, self.reads = self.reads, self.reads + 1
         if self.listener is not None:
             self.listener(index, taken, speech)
+        self._returned, self._spoke = time.perf_counter(), speech > 0  # (its wait for the GPU turn below counts in its chunk's time)
         if self.turn is not None:
-            self.turn.model_acquire()
+            self.turn.model_acquire(self)
+        if idle and self.model_waits is not None:
+            self.model_waits(False)
         return taken
 
     def close(self):
@@ -541,7 +583,7 @@ class LiveFeed(LiveMicrophone):
             self._closed = True
             self._condition.notify_all()
         if self.turn is not None:
-            self.turn.close()
+            self.turn.close(self)
         with _feeds_lock:
             _feeds.pop(self.address, None)
 
@@ -1149,8 +1191,13 @@ class LiveStream:
     thread, which keeps only the last seconds of JPEG frames for the viewers. timed: the frames come with their own times (a camera, frame
     skipping), the recording and the viewers follow them."""
 
-    def __init__(self, fps, record=True, audio_source=None, timed=False, quality=85, buffer_seconds=4, stats=False, controls=None, references=(), listen=None):
+    def __init__(self, fps, record=True, audio_source=None, timed=False, quality=85, buffer_seconds=4, stats=False, controls=None, references=(), listen=None, duration=None):
         self.id, self.fps, self.record, self.audio_source, self.timed, self.quality = uuid.uuid4().hex, fps, record, audio_source, timed, quality
+        # duration: the video's length in seconds when known (made from a file): its viewers wait at their start for as long as playing it to
+        # its end at the model's pace needs (_paced), and its frames are kept until its end (a model faster than real time runs ahead of its
+        # viewers), within LIVE_BUFFER_BYTES; otherwise its last buffer_seconds
+        self.duration = duration
+        self.kept_seconds = buffer_seconds if duration is None else duration + 1.0
         # live instructions (model def "live_controls", declared by the model's handler): the panel the gallery shows under the stream, the
         # instructions its viewers send (take_instructions), and the reference images they can pick (those of the generation, then the
         # ones they add)
@@ -1161,8 +1208,9 @@ class LiveStream:
         self.stats = StreamStats(fps) if stats else None  # figures drawn on the streamed frames only
         self.url = f"{ROUTE}/{self.id}"
         self.gallery_file = os.path.join(tempfile.gettempdir(), "wangp_live", f"wangp_live_{self.id}.jpg")
-        self._jpegs, self._first_index = deque(maxlen=max(8, int(buffer_seconds * fps))), 0  # (time, JPEG, capture time or None)
-        self._published, self._ended, self._error = 0, False, None
+        self._jpegs, self._first_index, self._kept, self._bytes = deque(), 0, max(8, int(self.kept_seconds * fps)), 0  # (time, JPEG, capture time or None, when it was ready)
+        self._bursts = deque()  # (when its frames were ready, the video time they reach) of each publish in the last PACE_SECONDS: the model's pace
+        self._published, self._ended, self._error, self._viewers = 0, False, None, 0
         self._condition = threading.Condition()
         self._work = queue.Queue(maxsize=32)
         self._recorder = None
@@ -1193,10 +1241,16 @@ class LiveStream:
                     image.save(buffer, format="JPEG", quality=self.quality)
                     encoded.append(buffer.getvalue())
                 with self._condition:
+                    ready = time.perf_counter()
                     for jpeg, t, captured in zip(encoded, times, captures or [None] * len(encoded)):
-                        if len(self._jpegs) == self._jpegs.maxlen:
-                            self._first_index += 1
-                        self._jpegs.append((t, jpeg, captured))
+                        self._jpegs.append((t, jpeg, captured, ready))
+                        self._bytes += len(jpeg)
+                    self._bursts.append((ready, times[-1] + 1.0 / self.fps))
+                    while ready - self._bursts[0][0] > PACE_SECONDS:
+                        self._bursts.popleft()
+                    while len(self._jpegs) > self._kept or self._bytes > LIVE_BUFFER_BYTES and len(self._jpegs) > 8:
+                        self._bytes -= len(self._jpegs.popleft()[1])
+                        self._first_index += 1
                     self._condition.notify_all()
             except Exception as error:  # reported to the model at its next publish or at close
                 self._error = error
@@ -1249,29 +1303,45 @@ class LiveStream:
         with self._condition:
             return bool(self._instructions)
 
+    def pace(self):
+        """(when its frames were ready, the video time they reach) of the publishes of the last PACE_SECONDS."""
+        with self._condition:
+            return list(self._bursts)
+
     def preview(self):
         """The announcement of this stream (callback(latent=stream.preview())), once a frame is published: WanGP lists it in the video gallery."""
         return StreamPreview(self.first_image, b"", self.url, self.gallery_file)
 
     def frames(self, start=None):
-        """(time, JPEG, capture time or None) frames from index start (by default the newest: a viewer joins live; the oldest kept when start is behind), waiting for
-        new ones; ends with the stream."""
+        """(time, JPEG, capture time or None, when it was ready) frames from index start (by default the newest: a viewer joins live; the
+        first one of a video of known length, kept for its viewers; the oldest kept when start is behind), waiting for new ones; ends with
+        the stream."""
         with self._condition:
-            index = max(self._first_index, self._first_index + len(self._jpegs) - 1) if start is None else start
-        while True:
+            if start is None and self.duration is None:
+                start = max(self._first_index, self._first_index + len(self._jpegs) - 1)
+            index = start or 0
+            self._viewers += 1
+        try:
+            while True:
+                with self._condition:
+                    while index >= self._first_index + len(self._jpegs) and not self._ended:
+                        self._condition.wait(1.0)
+                    if index >= self._first_index + len(self._jpegs):
+                        return
+                    index = max(index, self._first_index)
+                    frame = self._jpegs[index - self._first_index]
+                yield frame
+                index += 1
+        finally:
             with self._condition:
-                while index >= self._first_index + len(self._jpegs) and not self._ended:
-                    self._condition.wait(1.0)
-                if index >= self._first_index + len(self._jpegs):
-                    return
-                index = max(index, self._first_index)
-                frame = self._jpegs[index - self._first_index]
-            yield frame
-            index += 1
+                self._viewers -= 1
+                self._condition.notify_all()
 
     def close(self, keep=True):
         """Ends the stream: the viewers get its last frames, the recording (with the source's soundtrack) is finished and its path returned
-        (None when keep is False or nothing was published). A kept recording takes the place of the stream's gallery item (gallery_file)."""
+        (None when keep is False or nothing was published). A kept recording takes the place of the stream's gallery item (gallery_file): a
+        video of known length waits for its viewers to show its last frames first (they play behind the model by their playout delay, and
+        further behind when the model is faster than real time), at most for its length."""
         self._work.put(None)
         self._worker.join()
         with self._condition:
@@ -1284,6 +1354,11 @@ class LiveStream:
             path = None if self._recorder is None else self._recorder.close(keep and self._error is None)
             if self._error is not None:
                 raise self._error
+            if path is not None and self.duration is not None:
+                deadline = time.perf_counter() + self.kept_seconds
+                with self._condition:
+                    while self._viewers and (left := deadline - time.perf_counter()) > 0:
+                        self._condition.wait(left)
         finally:
             if path is None and os.path.isfile(self.gallery_file):
                 os.remove(self.gallery_file)  # the gallery drops the item (its file is gone) at its next refresh
@@ -1297,6 +1372,11 @@ def gallery_file(recording):
     return _gallery_files.pop(recording, None) if recording is not None else None
 
 
+def is_gallery_item(path):
+    """Whether a gallery entry is a live stream's item (a placeholder the recording replaces at the end): workspaces never copy it."""
+    return isinstance(path, str) and _LIVE_NAME.search(path) is not None
+
+
 def forget_gallery_items(gallery):
     """Removes the live items of a gallery (file list, settings list): an edit aborted while it streamed leaves nothing in it."""
     file_list, settings_list = gallery
@@ -1305,24 +1385,65 @@ def forget_gallery_items(gallery):
             del file_list[index], settings_list[index]
 
 
+CATCH_UP = 0.25  # how much faster than real time a camera stream's viewer plays while it catches up with a delay that went down
+LEAD = 0.5  # the playout delay of a stream's viewer while the model's pace is not known yet: about one chunk of a model
+LATE = 0.25  # a frame due this long ago: the model stalled, the viewer waits for its playout delay again
+PACE_SECONDS = 4.0  # the model's pace is measured over its last seconds of frames
+LEAD_MARGIN = 0.1  # beyond what the pace needs: the jitter of a chunk's encoding and sending
+HORIZON = 3.0  # the video seconds a viewer's playout delay covers until the model's pace is steady (_playout_delay)
+STEADY = 0.2  # the model's pace is steady when it changed less than this between two stalls
+LIVE_BUFFER_BYTES = 768 << 20  # the JPEG frames a stream keeps for its viewers at most (a minute at 1080p)
+
+
+def _playout_delay(stream, t, previous_rate):
+    """(how long a viewer waits before playing on from frame time t, the model's pace) at a stream's start or after a stall: what the
+    model would fall behind the viewer over the coming video at the pace of its last publishes (stream.pace()), and their jitter (two chunks
+    at once, a slower chunk), plus LEAD_MARGIN; LEAD until three publishes give the pace. The coming video is HORIZON seconds, or the rest
+    of a video of known length once the pace is steady (about the one measured at the previous stall, previous_rate): the first chunks are
+    slower (warmup, graph capture), a delay for the whole video measured on them would wait far longer than needed. If making the rest, 10 s,
+    takes 15 s, the viewer waits 5 s and plays it without a stall. Capped by the frames kept."""
+    bursts = stream.pace()
+    if len(bursts) < 3:
+        return LEAD, None
+    (first_ready, first_end), (last_ready, last_end) = bursts[0], bursts[-1]
+    rate = (last_end - first_end) / max(last_ready - first_ready, 1e-3)  # video seconds made per second
+    lateness = [ready - first_ready - (end - first_end) / rate for ready, end in bursts]
+    steady = stream.duration is not None and previous_rate is not None and abs(rate / previous_rate - 1) < STEADY
+    end = stream.duration if steady else t + HORIZON if stream.duration is None else min(t + HORIZON, stream.duration)
+    behind = max(0.0, last_ready + (end - last_end) / rate - time.perf_counter() - (end - t))  # when the model reaches end, when the viewer would
+    return min(behind + max(lateness) - min(lateness) + LEAD_MARGIN, stream.kept_seconds - 1.0), rate
+
+
 def _paced(stream, times=False):
     """The JPEG frames of a stream for one viewer, paced by their times: frames published in bursts (a chunk at a time) are shown one after
-    the other, a viewer that falls behind jumps to the oldest frame kept (a file's frames keep their pace up to half a second late). A
-    camera's frames (capture times known) are only spread as far apart as their times (a chunk's frames resampled over the time it took),
-    never held to a pace: that would keep the delay of the first chunk, which takes seconds, for the whole edit."""
-    clock, sent, previous = None, 0.0, None
-    for t, jpeg, captured in stream.frames():
+    the other after a playout delay (_playout_delay), waited for again when the model stalls; a viewer that falls behind jumps to the oldest
+    frame kept. A camera's frames (capture times known) are sent at their time plus a playout delay: the largest lateness (when it was ready less its
+    time) of the frames ready in the second before it, so that a chunk's frames, ready at once, are spread over the time they cover. The
+    delay follows the stream down: after a slow chunk (the first ones take seconds) the viewer plays CATCH_UP faster until its frames are
+    as late as they come, and a jump in the times (frames skipped) is not waited for. Sending each frame a frame's time after the previous
+    one instead kept every delay for the rest of the edit (the sleeps' late wake-ups added up): seconds of lag, and fewer frames than
+    published at 60 fps."""
+    clock, offset, lateness, last, previous, rate = None, None, deque(), 0.0, None, None
+    for t, jpeg, captured, ready in stream.frames():
         now = time.perf_counter()
         if captured is not None:
-            delay = sent + min(t - previous, 0.5) - now if previous is not None else 0.0  # (a jump in the times is not waited for)
+            if previous is not None and t - previous > 0.5:  # a jump in the times (frames skipped): not waited for
+                offset -= t - previous
+                lateness.clear()
             previous = t
+            lateness.append((ready, ready - t))
+            while lateness[0][0] < ready - 1.0:
+                lateness.popleft()
+            target = max(late for _, late in lateness)
+            offset = target if offset is None or target > offset else max(target, offset - CATCH_UP * (now - last))
+            last, delay = now, t + offset - now
         else:
-            if clock is None or now - (clock + t) > 0.5:
-                clock = now - t
+            if clock is None or now - (clock + t) > LATE:
+                wait, rate = _playout_delay(stream, t, rate)
+                clock = now - t + wait
             delay = clock + t - now
         if delay > 0:
             time.sleep(delay)
-        sent = time.perf_counter()
         if captured is not None and stream.stats is not None:
             stream.stats.sent(captured)
         yield (t, jpeg) if times else jpeg

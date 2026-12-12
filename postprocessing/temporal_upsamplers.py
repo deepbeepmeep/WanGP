@@ -390,9 +390,10 @@ def temporal_help_id(method_choices) -> str:
     return f"temporal_upsampling_{hashlib.sha1(signature.encode('utf-8')).hexdigest()[:12]}"
 
 
-def dropdown_state(temporal_upsampling, *, late_postprocessing: bool = False, media_kind: str = MEDIA_VIDEO) -> dict[str, Any]:
+def dropdown_state(temporal_upsampling, *, late_postprocessing: bool = False, media_kind: str = MEDIA_VIDEO, allowed_methods=None) -> dict[str, Any]:
+    """allowed_methods: the only methods offered (a model running its own upsamplers, postprocessing.model_upsampling), None for all."""
     method, scale = split_temporal_upsampling_value(temporal_upsampling) or ("", 2.0)
-    method_choices = [("None", "")] + query_method_choices(enabled_only=not late_postprocessing, selected_method=method, media_kind=media_kind)
+    method_choices = [("None", "")] + [choice for choice in query_method_choices(enabled_only=not late_postprocessing, selected_method=method, media_kind=media_kind) if allowed_methods is None or choice[1] in allowed_methods]
     if method not in {value for _, value in method_choices}:
         method = ""
     multiplier_choices, scale, value = normalize_temporal_upsampling_state(method, scale)
@@ -406,11 +407,11 @@ def late_postprocessing_ui_state(temporal_upsampling, *, media_kind: str) -> dic
 
 
 def create_generation_temporal_ui(gr, temporal_upsampling, *, visible: bool = True, late_postprocessing: bool = False, elem_classes=None, update_form: bool = False, field_help=None,
-                                  media_kind: str = MEDIA_VIDEO, help_target_id: str | None = None) -> dict[str, Any]:
+                                  media_kind: str = MEDIA_VIDEO, help_target_id: str | None = None, allowed_methods=None) -> dict[str, Any]:
     """The temporal slot's selectors; its processors' parameters are in the shared inputs of parameter_ui. Its help (returned in
     extra_components, refreshed with the form) follows the media kind: Temporal Upsampler, or Texturer for 3D assets. So does the context
     of its choices, also in media_outputs for the late panel: the slot's events are bound once, for the first model."""
-    context = {"late_postprocessing": late_postprocessing, "media_kind": media_kind}
+    context = {"late_postprocessing": late_postprocessing, "media_kind": media_kind, "allowed_methods": None if allowed_methods is None else sorted(allowed_methods)}
     state = dropdown_state(temporal_upsampling if visible else "", **context)
     help_components = []
     with gr.Row():

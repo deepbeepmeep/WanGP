@@ -121,6 +121,18 @@ class DINOv3ViT(nn.Module):
             check_abort()
         return F.layer_norm(x, x.shape[-1:])
 
+    def forward_each(self, pixel_list):
+        """forward of each (1, 3, H, W) input of one size in one pass over the layers: every layer runs for each input in turn (the
+        streamed weights are loaded once), the results bit-identical to separate calls. Not a hooked entry point: the caller makes sure
+        the model's base weights are loaded (mmgp.runtime.ensure_loaded)."""
+        dtype = self.embeddings.patch_embeddings.weight.dtype
+        views = [self.embeddings(pixels.to(dtype)) for pixels in pixel_list]
+        cos, sin = rope_cos_sin(pixel_list[0].shape[2], pixel_list[0].shape[3], self.patch_size, self.head_dim, self.rope_theta, pixel_list[0].device)
+        for layer in self.layer:
+            views = [layer(x, cos, sin) for x in views]
+            check_abort()
+        return [F.layer_norm(x, x.shape[-1:]) for x in views]
+
 
 def image_to_pixels(image, size, device):
     """Upstream DinoV3FeatureExtractor preprocessing: Lanczos resize to size x size, [0, 1] RGB, ImageNet normalization on the device."""

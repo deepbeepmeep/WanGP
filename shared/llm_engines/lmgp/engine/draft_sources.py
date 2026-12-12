@@ -1,7 +1,11 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 # Drafts from repeated text and the choice of a verification window, for any model that verifies drafts, with ideas of Strata (MIT License, https://github.com/Niko1221/Strata).
 """When a text repeats (an edit of code, a quotation), what followed its earlier occurrence is a free draft: no weights, no GPU. A verification checks these drafts like those of a drafter, so
-the output does not depend on them. The measured time of a verification by rows and the measured acceptance decide whether a window pays."""
+the output does not depend on them. The measured time of a verification by rows and the measured acceptance decide whether a window pays.
+Where a text is copied word for word, the copy windows of the models that offer it (lm_engine_wide_rows) open past the drafter's widest, to WIDE_ROWS rows: TensorFold's
+widecopy (Apache License 2.0, https://github.com/aktor-lab/TensorFold) showed copies verified 127 drafts at a time decoding about twice as fast as 31 at a time."""
+import os
+
 import torch
 
 
@@ -15,7 +19,10 @@ TOKENS_WEIGHT = 0.05
 CONFIDENCE_FADE = 0.995  # the acceptance of a drafter's confidences fades slowly
 CONFIDENCE_BUCKETS = 8
 PASS_START, PASS_WEIGHT, PASS_SPIKE = 8, 0.1, 1.5  # the time of a pass: the fastest of its first measures, then a new one weighs this, counted for at most this many times the time known (other work on the GPU)
-
+WIDE_ROWS = (32, 64, 128) if "wide_copy" in os.environ.get("WGP_FN_ENABLE", "").split(",") else ()  # the rows of copy windows past the drafter's widest (few sizes: a graph each), until proven on the GPU
+WIDE_MATCH = 24  # where wide windows are on, a repeated text this long is copied within the drafter's sight too: what followed it follows again 98 % of the time (recorded Deepy sessions)
+WIDE_REACH = 4  # a wide window copies at most this many times the tokens that matched
+WIDE_STREAK = 1  # copy windows in a row accepted in full, each as wide as the drafter's widest at least, before a wider one
 
 class SuffixDrafter:
     """The tokens that followed the longest earlier occurrence of a text's last tokens. An index of the trigrams of the text gives their WAYS latest places; each is extended backwards up to max_match,
@@ -98,8 +105,11 @@ class PointDrafts:
 class WindowCosts:
     """What a verification window of each size costs on this machine and what the drafts bring, measured as they run: the expected tokens per millisecond of a window of lookup drafts against the
     drafter's windows."""
-    def __init__(self, max_rows, margin=0.1):
+    def __init__(self, max_rows, margin=0.1, wide_rows=()):
         self.max_rows, self.margin = max_rows, margin
+        self.wide_rows = tuple(wide_rows)  # the rows of copy windows past max_rows the model offers (WIDE_ROWS)
+        self.wide = {}  # rows of a wide window -> [windows, milliseconds]: the fastest of the first PASS_START (the first one records its graph), then a mean
+        self.full = 0  # copy windows in a row whose drafts were all accepted, each of max_rows rows at least
         self.cost = [0.0] * (max_rows + 1)  # milliseconds, by rows
         self.seen = [0] * (max_rows + 1)
         self.good, self.bad = [0.0] * 4, [0.0] * 4  # lookup drafts held and windows cut, by match bucket
@@ -130,8 +140,9 @@ class WindowCosts:
         bucket = self._bucket(match)
         return (self.good[bucket] + PRIOR_WEIGHT * PRIOR_RATE[bucket]) / (self.good[bucket] + self.bad[bucket] + PRIOR_WEIGHT)
 
-    def lookup_rows(self, available, match):
-        """The rows of the window of lookup drafts that pays best, 0 if the drafter's window pays more."""
+    def lookup_rows(self, available, match, wide=0):
+        """The rows of the window of lookup drafts that pays best, 0 if the drafter's window pays more. available: the copied drafts a window up to max_rows may take;
+        wide: those a wide window may take now (the copy, its KV page, the token budget), 0 for none."""
         rate, expected, chance, best, best_rows = self.rate(match), 1.0, 1.0, 0.0, 0
         for drafts in range(1, min(available, self.max_rows - 1) + 1):
             chance *= rate
@@ -140,7 +151,27 @@ class WindowCosts:
             if value > best:
                 best, best_rows = value, drafts + 1
         drafter = self.drafter_tokens / self.cost_of(min(self.max_rows, max(1, round(self.drafter_rows))))
-        return best_rows if best > drafter * (1 + self.margin) else 0
+        if best <= drafter * (1 + self.margin):
+            return 0
+        if best_rows == self.max_rows and self.full >= WIDE_STREAK and wide:  # the copy took all its drafts and they held: wider windows
+            return self._widen(rate, best, wide, match)
+        return best_rows
+
+    def _widen(self, rate, value, available, match):
+        """The rows of the copy window that pays best from max_rows (value: its tokens per millisecond) and the wide windows the copy's tokens and match allow, as they run: a size
+        not measured yet is tried once the narrower ones were (a size whose first window recorded its graph counts as not measured)."""
+        best_rows = self.max_rows
+        for rows in self.wide_rows:
+            drafts = rows - 1
+            if drafts > available or drafts > WIDE_REACH * match:
+                break
+            entry = self.wide.get(rows)
+            if entry is None or entry[0] < 2:
+                return rows
+            expected = (1 - rate ** (drafts + 1)) / (1 - rate)
+            if expected / entry[1] > value:
+                best_rows, value = rows, expected / entry[1]
+        return best_rows
 
     def _spent(self, rows):
         return self.cost_of(rows) + self.draft_ms * max(0, rows - 2)  # the first draft comes with the catch-up of the verified rows
@@ -183,8 +214,14 @@ class WindowCosts:
         self.draft_ms += COST_WEIGHT * (milliseconds - self.draft_ms) if self.draft_ms else milliseconds
 
     def observe(self, rows, milliseconds, accepted, lookup, match=0):
-        self.cost[rows] = (1 - COST_WEIGHT) * self.cost[rows] + COST_WEIGHT * milliseconds if self.seen[rows] else milliseconds
-        self.seen[rows] += 1
+        if rows > self.max_rows:  # a wide copy window
+            entry = self.wide.setdefault(rows, [0, milliseconds])
+            entry[0] += 1
+            entry[1] = min(entry[1], milliseconds) if entry[0] <= PASS_START else entry[1] + PASS_WEIGHT * (min(milliseconds, PASS_SPIKE * entry[1]) - entry[1])
+        else:
+            self.cost[rows] = (1 - COST_WEIGHT) * self.cost[rows] + COST_WEIGHT * milliseconds if self.seen[rows] else milliseconds
+            self.seen[rows] += 1
+        self.full = self.full + 1 if lookup and accepted == rows - 1 and rows >= self.max_rows else 0
         if lookup:
             bucket = self._bucket(match)
             self.good[bucket] = FADE * self.good[bucket] + accepted

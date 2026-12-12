@@ -57,6 +57,8 @@ class family_handler:
             "keep_frames_video_guide_not_supported": True,
             "skip_video_guide_preprocess": True,  # the model reads the Control Video itself, chunk after chunk (shared.utils.live_stream)
             "streaming_output": True,  # each edited chunk is shown live (a video gallery item playing the stream), the recording is the output
+            # DLSS applied by the model to each chunk it makes (the live view and the recording show it); the only upsamplers offered
+            "model_upsamplers": {"spatial": ["dlss5"], "temporal": ["dlssg"]},
             "camera_guide": True,
             "supports_early_stop": True,  # Early Stop ends the edit and keeps what was edited (Abort keeps nothing)  # the Control Video input offers the cameras of the machine (shared.gradio.camera_picker), read live by the model
             # a video file read on its own clock: frames skipped while the edit is slower than real time (cameras always give their newest frames)
@@ -78,12 +80,11 @@ class family_handler:
             "no_background_removal": True,
             "config_file": "models/vidu_s3/configs/vidu_s3_editing_mini.json",
             "text_encoder_folder": TEXT_ENCODER_FOLDER,
-            "text_encoder_URLs": [build_hf_url(VIDU_S3_REPO, TEXT_ENCODER_FOLDER, f"{TEXT_ENCODER_FOLDER}_bf16.safetensors")],
+            "text_encoder_URLs": [build_hf_url(VIDU_S3_REPO, TEXT_ENCODER_FOLDER, f"{TEXT_ENCODER_FOLDER}_{suffix}.safetensors") for suffix in ("bf16", "int8_convrot")],
             # the enhancer writes the six-section edit caption: it sees the Control Video's first frame (or the camera's picture) as its Control
-            # Image, to name who or what is edited, and the reference images
-            "prompt_enhancer_def": {"selection": ["T", "TI"], "labels": {"T": "An Edit Caption from the Instruction",
-                                                                         "TI": "An Edit Caption from the Instruction, the Video to Edit and the Reference Images"}, "default": ""},
-            "prompt_enhancer_control_video_frame": True,
+            # Image, to name who or what is edited, and the reference images; without the video it has nothing to name, so it requires it
+            "prompt_enhancer_def": {"selection": ["TI"], "labels": {"TI": "An Edit Caption from the Instruction, the Video to Edit and the Reference Images"}, "default": ""},
+            "prompt_enhancer_control_video_frame": True, "prompt_enhancer_requires_control_video": True,
             "text_prompt_enhancer_instructions": VIDU_S3_ENHANCER_PROMPT, "video_prompt_enhancer_instructions": VIDU_S3_ENHANCER_PROMPT,
             "text_prompt_enhancer_max_tokens": 1536, "video_prompt_enhancer_max_tokens": 1536,
             "image_prompt_enhancer_vision_instructions": VIDU_S3_VISION_PROMPT,
@@ -118,6 +119,8 @@ class family_handler:
             # the refiner's at small sizes only (avatar_model.REFINER_GRAPH_FRAME_TOKENS)
             "cuda_graphs": ["transformer", "transformer2"],
             "streaming_output": True,  # each 0.5 s chunk is shown live (a video gallery item playing the stream), the recording is the output
+            # DLSS applied by the model to each chunk it makes (the live view and the recording show it); the only upsamplers offered
+            "model_upsamplers": {"spatial": ["dlss5"], "temporal": ["dlssg"]},
             "supports_early_stop": True,
             "image_prompt_types_allowed": "S",  # the portrait: the first frame
             "any_audio_prompt": True,
@@ -135,15 +138,14 @@ class family_handler:
             "config_file": "models/vidu_s3/configs/vidu_s3_avatar_mini.json",
             # the enhancer writes the timeline of seven-section captions; it can see the portrait and references (I) and read a transcript of
             # the driving audio (W), to time gestures and expressions to what is said
-            "prompt_enhancer_def": {"selection": ["T", "TI", "TW", "TIW"], "default": "",
-                                    "labels": {"T": "Avatar Captions from the Direction", "TI": "Avatar Captions from the Direction, the Portrait and the Reference Images",
-                                               "TW": "Avatar Captions from the Direction and the Words Spoken",
+            "prompt_enhancer_def": {"selection": ["TI", "TIW"], "default": "",
+                                    "labels": {"TI": "Avatar Captions from the Direction, the Portrait and the Reference Images",
                                                "TIW": "Avatar Captions from the Direction, the Portrait, the Reference Images and the Words Spoken"}},
             "text_prompt_enhancer_instructions": VIDU_S3_AVATAR_ENHANCER_PROMPT, "video_prompt_enhancer_instructions": VIDU_S3_AVATAR_ENHANCER_PROMPT,
             "text_prompt_enhancer_max_tokens": 3072, "video_prompt_enhancer_max_tokens": 3072,
             "image_prompt_enhancer_vision_instructions": VIDU_S3_AVATAR_VISION_PROMPT,
             "text_encoder_folder": TEXT_ENCODER_FOLDER,
-            "text_encoder_URLs": [build_hf_url(VIDU_S3_REPO, TEXT_ENCODER_FOLDER, f"{TEXT_ENCODER_FOLDER}_bf16.safetensors")],
+            "text_encoder_URLs": [build_hf_url(VIDU_S3_REPO, TEXT_ENCODER_FOLDER, f"{TEXT_ENCODER_FOLDER}_{suffix}.safetensors") for suffix in ("bf16", "int8_convrot")],
             "video_decoder": "light",
             "system_configs": {"_name": "Video Decoder", "_default_label": "LightVAE (real time)", "_infos": VIDU_S3_DECODER_INFOS,
                                "full": {"name": "Wan 2.2 VAE (higher quality)", "video_decoder": "full"}},

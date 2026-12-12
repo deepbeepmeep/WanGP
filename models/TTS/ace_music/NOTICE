@@ -1,0 +1,9 @@
+ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved.
+
+Based on ACE Music v1 Flash by ACE Music (https://acemusic.ai).
+Model source https://huggingface.co/ACE-Music/ACE-Music-V1-Flash at 5d871e92f030e22ff9f2f8b1c61c78ffc7de6549
+Code source https://github.com/ACE-Music/ACE-Music-V1-Flash at 54cc0996633b726a1d01c7cec9e05816ef9b758e (Apache License 2.0).
+The language model derives from Qwen3.5-2B-Base (Apache License 2.0).
+The spectral decoder derives from EAR_VAE2 by Eps-Acoustic-Revolution-Lab at a0a2f6537037e86391c63e72915913c3d1c4d2ce (Apache License 2.0).
+WanGP adapts the inference code and repacks the weights with native tensor layouts, adjusted normalization weights, split query gates, BF16 storage and optional INT8 ConvRot quantization.
+See MODEL_LICENSE (LICENSE in the checkpoint package) and LICENSE-APACHE-2.0.txt.

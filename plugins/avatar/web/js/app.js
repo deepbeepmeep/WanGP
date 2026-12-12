@@ -1,0 +1,926 @@
+// Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+// Avatar page: the stage (one avatar, or a group of up to three), the conversation, the push-to-talk microphone and the cast editor.
+import { AvatarPlayer, audioContext } from './player.js';
+import { openMedia } from '../media_viewer.js';
+
+const params = new URLSearchParams(location.search);
+const state = {
+  embedded: params.has('embedded'), config: null, avatars: [], voices: [], resolutions: [], kvCaches: [], memoryProfiles: [], weightsChoices: [], upscalingChoices: [], memoryChoices: [], whileWorkingChoices: [], memory: { notes: [], deepy_shared: false }, maxGroup: 3, conversations: {}, groupConversations: [], status: { phase: 'idle', text: '' },
+  session: null, transcript: [], streams: {}, speaking: null, audible: new Set(), revealing: new Map(), lineSeconds: {}, seenLines: new Set(), table: {}, tableSeen: null, lag: null, stats: '', deepy: { text: '', progress: null }, clips: [], menu: null,
+  recording: null, editing: null, castDraft: null, error: '',
+};
+const players = {};  // avatar id -> AvatarPlayer
+const app = document.getElementById('app');
+const ICONS = {
+  logo: '<path d="M12 3a6 6 0 0 1 6 6v1a6 6 0 0 1-12 0V9a6 6 0 0 1 6-6Z"/><path d="M4 21a8 8 0 0 1 16 0"/><path d="M9.5 10.5a3 3 0 0 0 5 0"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+  send: '<path d="M4 12 20 4l-6 16-3-7-7-1Z"/>',
+  clip: '<path d="m21 12-8.5 8.5a5 5 0 0 1-7-7L14 5a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L15 8"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  replay: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M10 9v6l5-3-5-3Z"/>',
+  list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+  trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
+  play: '<path d="M7 4v16l13-8L7 4Z"/>',
+  keep: '<path d="M12 4v11M7 10l5 5 5-5"/><path d="M5 20h14"/>',
+  music: '<path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/>',
+  file: '<path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16v4Z"/>',
+  x: '<path d="M6 6l12 12M18 6 6 18"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  users: '<circle cx="9" cy="8" r="3.5"/><path d="M2 20a7 7 0 0 1 14 0"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 13.5a7 7 0 0 1 4 6.5"/>',
+};
+const icon = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[name]}</svg>`;
+const esc = (text) => String(text ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const avatarById = (id) => state.avatars.find(avatar => avatar.id === id);
+
+async function call(method, path, body) {
+  const options = { method, headers: {} };
+  if (body instanceof FormData) options.body = body;
+  else if (body !== undefined) { options.body = JSON.stringify(body); options.headers['Content-Type'] = 'application/json'; }
+  const response = await fetch(path, options);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.detail || `${response.status} ${response.statusText}`);
+  return data;
+}
+
+function toast(text, kind = '') {
+  const element = document.createElement('div');
+  element.className = `toast ${kind}`;
+  element.textContent = text;
+  document.getElementById('toasts').append(element);
+  setTimeout(() => element.remove(), kind === 'error' ? 8000 : 4000);
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------ theme
+
+function applyTheme() {
+  let theme = localStorage.getItem('av.theme');
+  if (!theme && state.embedded) {
+    try { theme = window.parent.document.body.classList.contains('dark') || window.parent.document.documentElement.classList.contains('dark') ? 'dark' : 'light'; } catch { theme = null; }
+  }
+  document.documentElement.dataset.theme = theme || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+}
+applyTheme();
+window.addEventListener('focus', applyTheme);
+
+// ------------------------------------------------------------------------------------------------------------------------------ state
+
+function applyState(data) {
+  if (data.config) state.config = data.config;
+  if (data.avatars) state.avatars = data.avatars;
+  if (data.voices) state.voices = data.voices;
+  if (data.resolutions) state.resolutions = data.resolutions;
+  if (data.kv_caches) state.kvCaches = data.kv_caches;
+  if (data.memory_profiles) state.memoryProfiles = data.memory_profiles;
+  if (data.memory_choices) state.memoryChoices = data.memory_choices;
+  if (data.while_working_choices) state.whileWorkingChoices = data.while_working_choices;
+  if (data.weights_choices) state.weightsChoices = data.weights_choices;
+  if (data.upscaling_choices) state.upscalingChoices = data.upscaling_choices;
+  if ('ram_advice' in data) state.ramAdvice = data.ram_advice;
+  if (data.max_group) state.maxGroup = data.max_group;
+  if (data.conversations) state.conversations = data.conversations;
+  if (data.group_conversations) state.groupConversations = data.group_conversations;
+  if (data.status) state.status = data.status;
+  if ('session' in data) state.ready = Boolean(data.session?.alive && data.session.ready);  // (each session's own: a new one loads again)
+  if ('session' in data) {
+    state.session = data.session;
+    if (!data.session?.alive) { state.revealing.clear(); state.ending = false; }  // (a line cut short by the session's end shows whole)
+    if (data.session) {
+      state.transcript = data.session.transcript || [];
+      state.streams = { ...data.session.streams };
+      state.speaking = data.session.speaking;
+      state.clips = data.session.clips || [];
+      state.table = data.session.table || {};
+      state.tableSeen ??= new Set(Object.values(state.table).flat().map(item => item.key));  // (what a page finds on opening is not put down again)
+    }
+  }
+}
+
+const live = () => Boolean(state.session && state.session.alive);
+// the start card stays while a session launches (the voice, Deepy and the avatar loading, the greeting prepared): nothing can be done yet
+const READY_PHASES = ['speaking', 'listening', 'hearing'];
+const castIds = () => live() ? state.session.cast : state.config.mode === 'group' ? state.config.group : [state.config.solo];
+
+// ------------------------------------------------------------------------------------------------------------------------------ render
+
+function render() {
+  const cast = castIds().map(avatarById).filter(Boolean);
+  const group = cast.length > 1;
+  app.innerHTML = `
+    <header class="topbar">
+      <div class="brand"><div class="brand-mark">${icon('logo')}</div><span>Avatar</span></div>
+      <div class="seg" id="mode">
+        <button data-mode="solo" class="${state.config.mode === 'solo' ? 'on' : ''}" title="Solo">${icon('user')} <span class="label">Solo</span></button>
+        <button data-mode="group" class="${state.config.mode === 'group' ? 'on' : ''}" title="Group">${icon('users')} <span class="label">Group</span></button>
+      </div>
+      ${state.config.mode === 'solo' ? `<div class="cast-strip" id="cast-strip">${state.avatars.map(a => `<button class="${castIds().includes(a.id) ? 'on' : ''}" data-switch="${esc(a.id)}" title="${live() ? `Talk with ${esc(a.name)}` : esc(a.name)}"><img src="${esc(a.portrait_url)}" alt=""></button>`).join('')}</div>` : ''}
+      <div class="grow"></div>
+      ${live() ? `<button class="btn small danger" id="end" title="End Session" ${state.ending ? 'disabled' : ''}>${icon('stop')}<span class="btn-text">${state.ending ? 'Ending…' : 'End Session'}</span></button>` : ''}
+      <button class="btn ghost icon" id="cast" title="Cast and avatars">${icon('users')}</button>
+      <button class="btn ghost icon" id="settings" title="Settings">${icon('gear')}</button>
+      <button class="btn ghost icon" id="theme" title="Light or dark">${icon('sun')}</button>
+    </header>
+    <div class="workspace">
+      <div class="stage-wrap">
+        ${statusBarHtml(cast)}
+        <div class="stage ${group ? 'group' : ''}" id="stage">${cast.map(seatHtml).join('')}</div>
+        ${live() && state.ready ? '' : startCardHtml(cast)}
+      </div>
+      <aside class="side">
+        <div class="side-head">Conversation<div class="grow"></div><span class="lag">${cast.map(a => esc(a.name)).join(' · ')}</span>
+          <button class="btn small ghost" id="conversations" title="${group ? 'Your group conversations' : `Your conversations with ${esc(cast.map(a => a.name).join(' & '))}`}">${icon('list')} Conversations</button></div>
+        ${state.menu === 'conversations' ? conversationsMenuHtml() : ''}
+        <div class="transcript" id="transcript">${transcriptHtml()}</div>
+        <div class="composer">
+          <button class="talk" id="talk" ${live() ? '' : 'disabled'}>${icon('mic')}<span id="talk-text">Hold to Talk</span></button>
+          <div class="row">
+            <button class="btn icon" id="upload" title="Share an image, a video or a sound" ${live() ? '' : 'disabled'}>${icon('clip')}</button>
+            <input class="input grow" id="text" placeholder="${live() ? 'Type a message…' : 'Start a session to talk'}" ${live() ? '' : 'disabled'} autocomplete="off">
+            <button class="btn primary icon" id="send" ${live() ? '' : 'disabled'}>${icon('send')}</button>
+          </div>
+          <div class="hint">Hold <span class="kbd">Space</span> or the button to speak · <span class="kbd">Enter</span> sends text</div>
+          <input type="file" id="file" class="hidden" accept="image/*,video/*,audio/*">
+        </div>
+      </aside>
+    </div>`;
+  bind();
+  bindTables();
+  attachPlayers(cast);
+  cast.forEach(avatar => tableItems(avatar.id).forEach(item => state.tableSeen?.add(item.key)));
+  const transcript = document.getElementById('transcript');
+  transcript.scrollTop = transcript.scrollHeight;
+  try { window.parent.WanGPAddonNavigation?.headerButton(window.frameElement, app.querySelector('.topbar'), 'btn ghost icon'); } catch { /* opened on its own */ }
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------ tables
+
+// A character's seat: its card, and below it the virtual table where it puts what it made for the user (avatar_table): opened in WanGP's
+// media viewer, kept in the user's WanGP gallery with the button shown on hover.
+function seatHtml(avatar) {
+  const items = tableItems(avatar.id);
+  return `<div class="seat ${items.length ? 'tabled' : ''}" data-seat="${esc(avatar.id)}">${tileHtml(avatar)}<div class="table" data-table="${esc(avatar.id)}">${tableHtml(items)}</div></div>`;
+}
+
+const tableItems = id => live() ? state.table[id] || [] : [];
+const tableUrl = item => `api/table/${encodeURIComponent(state.session.conversation)}/${encodeURIComponent(item.key)}`;
+
+function tableHtml(items) {
+  return items.map(item => {
+    const url = tableUrl(item), arriving = state.tableSeen && !state.tableSeen.has(item.key);
+    const thumb = item.kind === 'image' ? `<img src="${url}" alt="" draggable="false">`
+      : item.kind === 'video' ? `<video src="${url}#t=0.1" muted playsinline preload="metadata"></video><span class="table-play">${icon('play')}</span>`
+      : `<div class="table-file">${icon(item.kind === 'audio' ? 'music' : 'file')}<span>${esc(item.name)}</span></div>`;
+    return `<div class="table-item ${arriving ? 'arriving' : ''}" data-item="${esc(item.key)}" title="${esc(item.name)}" role="button" tabindex="0">${thumb}
+      <button class="keep" data-keep="${esc(item.key)}" title="Copy to my WanGP gallery" aria-label="Copy to my WanGP gallery">${icon('keep')}</button></div>`;
+  }).join('');
+}
+
+function refreshTable(id) {
+  const seat = document.querySelector(`.seat[data-seat="${CSS.escape(id)}"]`);
+  if (!seat) return;
+  const items = tableItems(id);
+  seat.classList.toggle('tabled', items.length > 0);
+  seat.querySelector('.table').innerHTML = tableHtml(items);
+  items.forEach(item => state.tableSeen?.add(item.key));
+}
+
+async function keepMedia(item, button) {
+  if (button) button.disabled = true;
+  try {
+    await call('POST', `${tableUrl(item)}/keep`);
+    toast(`${item.name} is in your WanGP gallery.`);
+  } catch (error) { toast(`Not copied: ${error.message}`, 'error'); }
+  finally { if (button) button.disabled = false; }
+}
+
+function bindTables() {
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+  const find = element => {
+    const seat = element.closest('.seat'), key = element.closest('[data-item]')?.dataset.item;
+    const items = seat ? tableItems(seat.dataset.seat) : [];
+    return { items, item: items.find(item => item.key === key) };
+  };
+  const open = element => {
+    const { items, item } = find(element);
+    if (!item) return;
+    openMedia({ ...item, url: tableUrl(item) }, { items: items.map(entry => ({ ...entry, url: tableUrl(entry) })), root: document.getElementById('overlay-root'),
+      actions: [{ label: 'Keep', title: 'Copy to my WanGP gallery', icon: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS.keep}</svg>`, run: (shown, button) => keepMedia(shown, button) }] });
+  };
+  stage.addEventListener('click', event => {
+    const keep = event.target.closest('[data-keep]');
+    if (keep) { event.stopPropagation(); const { item } = find(keep); if (item) keepMedia(item, keep); return; }
+    if (event.target.closest('[data-item]')) open(event.target);
+  });
+  stage.addEventListener('keydown', event => { if ((event.key === 'Enter' || event.key === ' ') && event.target.matches('[data-item]')) { event.preventDefault(); open(event.target); } });
+}
+
+function tileHtml(avatar) {
+  const clips = live() ? state.clips.filter(clip => clip.avatar === avatar.id) : [];
+  return `<div class="tile ${state.audible.has(avatar.id) ? 'speaking' : ''}" data-avatar="${esc(avatar.id)}">
+      <img src="${esc(avatar.portrait_url)}" alt=""><canvas></canvas>
+      <div class="name"><span class="live-dot"></span>${esc(avatar.name)}</div>
+      ${clips.length ? `<button class="replay-btn" data-replay="${esc(avatar.id)}" title="Replay what ${esc(avatar.name)} said">${icon('replay')}</button>` : ''}
+      ${state.menu === `replay:${avatar.id}` ? `<div class="replay-menu">${clips.slice().reverse().map(clip => `<button data-clip="${esc(clip.id)}"><span class="when">${clockText(clip.time)}</span><span class="what">${esc(clip.text)}</span></button>`).join('')}</div>` : ''}</div>`;
+}
+
+const clockText = (seconds) => new Date(seconds * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const dayText = (seconds) => new Date(seconds * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+function statusBarHtml(cast) {
+  return `<div class="statusbar">
+      <div class="status-row" id="status-avatar" data-phase="${state.status.phase}"><span class="dot"></span><span id="status-avatar-text">${esc(phaseText(cast))}</span>
+        <span class="dots">${['thinking', 'loading', 'waking', 'hearing'].includes(state.status.phase) ? '…' : ''}</span><div class="grow"></div><span class="lag" id="lag">${lagText()}</span></div>
+      <div class="status-row deepy" id="status-deepy">${deepyRowHtml()}</div></div>`;
+}
+
+function deepyRowHtml() {
+  const { text, progress } = state.deepy;
+  return `<span class="tag">Deepy</span><span class="deepy-text">${esc(text || (live() ? 'Waiting for its next turn' : 'Idle'))}</span>
+    ${progress == null ? '' : `<div class="progress"><div class="bar" style="width:${Math.max(0, Math.min(100, progress))}%"></div></div><span class="lag">${Math.round(progress)}%</span>`}
+    <div class="grow"></div><span class="lag" title="Deepy's speed">${esc(state.stats)}</span>`;
+}
+
+function conversationsMenuHtml() {
+  // solo: the character's conversations; group: those of every group (its characters' faces), resuming one brings its group back
+  const group = state.config.mode === 'group';
+  const items = group ? [...new Map([...state.groupConversations, ...(state.conversations.group || [])].map(item => [item.id, item])).values()].sort((a, b) => b.updated - a.updated)
+    : state.conversations.solo || [];  // (a group of one character keeps its conversations as that character's)
+  const current = live() ? state.session.conversation : null;
+  const faces = (item) => (item.cast || []).map(avatarById).filter(Boolean).map(a => `<img src="${esc(a.portrait_url)}" alt="" title="${esc(a.name)}">`).join('');
+  return `<div class="conversations-menu">
+      <button class="new" data-conversation="new">${icon('plus')} New Conversation</button>
+      ${items.map(item => `<div class="conversation ${item.id === current ? 'on' : ''}"><button data-conversation="${esc(item.id)}" ${group ? `data-cast="${esc(item.cast.join(','))}"` : ''}>
+          <span class="title-line">${group ? `<span class="faces">${faces(item)}</span>` : ''}<span class="what">${esc(item.title || 'Conversation')}</span></span>
+          <span class="when">${group ? `${esc(item.cast.map(id => avatarById(id)?.name || id).join(', '))} · ` : ''}${dayText(item.updated)} · ${item.lines} lines</span></button>
+        ${item.id === current ? '' : `<button class="btn small ghost icon" data-delete-conversation="${esc(item.id)}" title="Delete this conversation">${icon('trash')}</button>`}</div>`).join('')}
+      ${items.length ? '' : '<div class="empty-note">No conversation yet.</div>'}</div>`;
+}
+
+function startCardHtml(cast) {
+  const loading = live() || ['loading', 'ending'].includes(state.status.phase);
+  const latest = (state.conversations[state.config.mode] || [])[0];
+  const names = cast.map(a => a.name);
+  const title = names.length > 1 ? `${names.slice(0, -1).join(', ')} & ${names.at(-1)}` : names[0] || 'Your avatar';
+  return `<div class="start-card"><div class="start-inner">
+      <div class="cast-faces">${cast.map(a => `<img src="${esc(a.portrait_url)}" alt="">`).join('')}</div>
+      <h1>${esc(title)}</h1>
+      <p>${loading ? 'Getting everything ready: the first start loads the models, later ones are quick.' :
+        latest ? `Your last conversation (${esc(dayText(latest.updated))}) is kept: carry on where you left off, or start a new one. Earlier ones are under Conversations.` : 'Talk face to face: speak or type, and the answer comes aloud, animated live.'}</p>
+      ${!loading && state.ramAdvice ? `<div class="start-advice">${esc(state.ramAdvice)}</div>` : ''}
+      ${loading ? `<div class="loading-line"><span class="spinner"></span><span id="loading-text">${esc(state.status.text || 'Starting')}</span></div>
+      ${live() ? `<div class="start-actions"><button class="btn lg ghost" id="cancel-start">${icon('x')} Cancel</button></div>` : ''}` : `
+      ${pickerHtml()}
+      <div class="start-actions">
+        <button class="btn primary lg" id="start">${icon('play')} ${latest ? 'Resume Conversation' : 'Start Conversation'}</button>
+        ${latest ? '<button class="btn lg" id="fresh">New Conversation</button>' : ''}
+        <button class="btn lg ghost" id="choose">${icon('edit')} Change Cast</button>
+      </div>`}
+      ${state.error ? `<div class="loading-line" style="color:var(--red)">${esc(state.error)}</div>` : ''}
+    </div></div>`;
+}
+
+function pickerHtml() {
+  // every avatar, to choose who to talk with (solo: one; group: up to maxGroup)
+  const chosen = state.config.mode === 'group' ? state.config.group : [state.config.solo];
+  return `<div class="picker">${state.avatars.map(a => `<button class="pick ${chosen.includes(a.id) ? 'on' : ''}" data-pick="${esc(a.id)}" title="${esc(a.name)}">
+    <img src="${esc(a.portrait_url)}" alt=""><span>${esc(a.name)}</span></button>`).join('')}</div>`;
+}
+
+// a character's line shows from its first words heard, its text as they are heard (state.revealing: hidden, or the characters shown)
+const shownLines = () => state.transcript.filter(entry => !state.revealing.get(entry.id)?.hidden);
+const emptyNoteHtml = () => `<div class="empty-note">${live() ? 'Say hello: hold the button or type below.' : 'The conversation shows here.'}</div>`;
+const lineText = entry => { const reveal = state.revealing.get(entry.id); return reveal ? entry.text.slice(0, reveal.chars) : entry.text; };
+
+function messageHtml(entry) {  // a message rises in once: drawn again (the page redrawn), it is "seen" and stays still
+  const avatar = entry.avatar ? avatarById(entry.avatar) : null;
+  const seen = state.seenLines.has(entry.id);
+  state.seenLines.add(entry.id);
+  return `<div class="msg ${entry.role === 'user' ? 'user' : ''} ${seen ? 'seen' : ''}" data-id="${esc(entry.id)}">${avatar ? `<img src="${esc(avatar.portrait_url)}" alt="">` : ''}
+      <div><div class="who">${esc(entry.name)}</div><div class="bubble" data-line="${esc(entry.id)}">${esc(lineText(entry))}</div></div></div>`;
+}
+
+function transcriptHtml() {
+  const shown = shownLines();
+  return shown.length ? shown.map(messageHtml).join('') : emptyNoteHtml();
+}
+
+const SPEECH_CHARS_PER_SECOND = 15;  // the pace of a line's text while its speech's length is not known yet (never past REVEAL_GUESS of it)
+const REVEAL_GUESS = 0.9;
+let revealTimer = null;
+
+function lineHeard(line) {  // its first words are heard: the line shows, its text follows its speech
+  const reveal = state.revealing.get(line);
+  if (!reveal?.hidden) return;
+  reveal.hidden = false;
+  refreshTranscript();
+  if (!revealTimer) revealTimer = setInterval(revealLines, 50);
+}
+
+function revealLines() {
+  // each line shown so far: as many characters as the share of its speech heard (the last one with its last sound)
+  const transcript = document.getElementById('transcript');
+  const follow = transcript && transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 80;
+  for (const [line, reveal] of [...state.revealing]) {
+    if (reveal.hidden) continue;
+    const entry = state.transcript.find(item => item.id === line);
+    const player = players[reveal.avatar];
+    if (!entry || !player) { state.revealing.delete(line); continue; }
+    const played = player.linePlayed(line), seconds = state.lineSeconds[line], length = entry.text.length;
+    const chars = seconds != null ? (played >= seconds - 0.03 ? length : Math.floor(length * played / seconds))
+      : Math.min(Math.floor(played * SPEECH_CHARS_PER_SECOND), Math.floor(length * REVEAL_GUESS));
+    if (chars <= reveal.chars) continue;
+    reveal.chars = chars;
+    const bubble = document.querySelector(`.bubble[data-line="${CSS.escape(line)}"]`);
+    if (bubble) bubble.textContent = entry.text.slice(0, chars);
+    if (chars >= length) { state.revealing.delete(line); player.forgetLine(line); }
+  }
+  if (follow) transcript.scrollTop = transcript.scrollHeight;
+  if (![...state.revealing.values()].some(reveal => !reveal.hidden)) { clearInterval(revealTimer); revealTimer = null; }
+}
+
+function phaseText(cast = castIds().map(avatarById).filter(Boolean)) {
+  // what the avatar does: its name (the speaker's, else the cast's), then its action
+  const { phase, text } = state.status;
+  const who = cast.length > 1 ? cast.map(a => a.name).join(' & ') : cast[0]?.name || 'The avatar';
+  const be = cast.length > 1 ? 'are' : 'is';
+  const names = { idle: text === 'Session ended' ? `${who} left` : `${who} ${be} ready`, loading: `${who} ${be} getting ready: ${text || 'loading'}`, waking: `${who} ${be} waking up`, thinking: `${who} ${be} thinking`,
+                  hearing: `${who} ${be} listening to you`, speaking: `${text || who} is speaking`, listening: text ? `${who}: ${text}` : `${who} ${be} listening: your turn`,
+                  ending: `${who} ${be} leaving` };
+  return names[phase] || `${who}: ${text || phase}`;
+}
+
+function lagText() {
+  if (!state.lag) return '';
+  const parts = state.lag.parts || {};
+  const labels = { ears: 'hearing', mind: 'thinking', voice: 'voice', avatar: 'face' };
+  const detail = Object.entries(parts).map(([key, value]) => `${labels[key] || key} ${value.toFixed(1)}`).join(' · ');
+  return `Answered in <b>${(state.lag.total + state.lag.lead).toFixed(1)} s</b>${detail ? ` <span title="seconds">(${detail})</span>` : ''}`;
+}
+
+function refreshStatus() {
+  const row = document.getElementById('status-avatar');
+  if (!row) return;
+  row.dataset.phase = state.status.phase;
+  document.getElementById('status-avatar-text').textContent = phaseText();
+  row.querySelector('.dots').textContent = ['thinking', 'loading', 'waking', 'hearing'].includes(state.status.phase) ? '…' : '';
+  const loading = document.getElementById('loading-text');
+  if (loading) loading.textContent = state.status.text || phaseText() || 'Starting';
+  document.getElementById('lag').innerHTML = lagText();
+}
+
+function refreshDeepy() {
+  const row = document.getElementById('status-deepy');
+  if (row) row.innerHTML = deepyRowHtml();
+}
+
+function refreshReplayButtons() {
+  // a tile gets its replay button with its first clip (the page is not drawn again: the live canvas keeps its frame)
+  for (const tile of document.querySelectorAll('.tile')) {
+    if (tile.querySelector('.replay-btn') || !state.clips.some(clip => clip.avatar === tile.dataset.avatar)) continue;
+    tile.insertAdjacentHTML('beforeend', `<button class="replay-btn" data-replay="${esc(tile.dataset.avatar)}" title="Replay what was said">${icon('replay')}</button>`);
+    bindReplay(tile);
+  }
+}
+
+function bindReplay(root) {
+  root.querySelectorAll('[data-replay]').forEach(button => button.onclick = (event) => {
+    event.stopPropagation();
+    state.menu = state.menu === `replay:${button.dataset.replay}` ? null : `replay:${button.dataset.replay}`;
+    render();
+  });
+  root.querySelectorAll('[data-clip]').forEach(button => button.onclick = (event) => {
+    event.stopPropagation();
+    const tile = button.closest('.tile');
+    state.menu = null;
+    tile.querySelector('.replay-menu')?.remove();
+    playClip(tile, button.dataset.clip);
+  });
+}
+
+function playClip(tile, clipId) {
+  // the line plays over the live picture, with its sound; closing it (or its end) brings the live picture back
+  tile.querySelector('.replay')?.remove();
+  const box = document.createElement('div');
+  box.className = 'replay';
+  box.innerHTML = `<video src="api/clips/${encodeURIComponent(state.session.conversation)}/${encodeURIComponent(clipId)}" autoplay playsinline></video>
+    <div class="replay-label">${icon('replay')} Replay</div><button class="btn small icon replay-close" title="Back to live">${icon('x')}</button>`;
+  const video = box.querySelector('video');
+  const close = () => box.remove();
+  box.querySelector('.replay-close').onclick = (event) => { event.stopPropagation(); close(); };
+  video.onended = close;
+  video.onerror = () => { close(); toast('This line could not be replayed.', 'error'); };
+  tile.append(box);
+}
+
+function refreshTranscript() {
+  const transcript = document.getElementById('transcript');
+  if (!transcript) return;
+  const follow = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 80;
+  // in place: the messages shown stay (redrawn, they would all rise in again: the panel blinked white), new ones are added, changed texts
+  // updated, the ones gone removed
+  const shown = shownLines();
+  if (!shown.length) { transcript.innerHTML = emptyNoteHtml(); return; }
+  transcript.querySelector('.empty-note')?.remove();
+  const existing = new Map([...transcript.querySelectorAll('.msg[data-id]')].map(element => [element.dataset.id, element]));
+  let previous = null;
+  for (const entry of shown) {
+    let element = existing.get(entry.id);
+    if (element) {
+      existing.delete(entry.id);
+      const bubble = element.querySelector('.bubble'), text = lineText(entry);
+      if (bubble.textContent !== text) bubble.textContent = text;
+    } else {
+      const holder = document.createElement('div');
+      holder.innerHTML = messageHtml(entry);
+      element = holder.firstElementChild;
+    }
+    if (element.parentNode !== transcript || element.previousElementSibling !== previous) {
+      if (previous) previous.after(element); else transcript.prepend(element);
+    }
+    previous = element;
+  }
+  existing.forEach(element => element.remove());
+  if (follow) transcript.scrollTop = transcript.scrollHeight;
+}
+
+function refreshSpeaking() {  // the outline of the characters whose speech is heard (their players), not of the one the model makes speak
+  document.querySelectorAll('.tile').forEach(tile => tile.classList.toggle('speaking', state.audible.has(tile.dataset.avatar)));
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------ players
+
+function attachPlayers(cast) {
+  for (const avatar of cast) {
+    const tile = document.querySelector(`.tile[data-avatar="${CSS.escape(avatar.id)}"]`);
+    if (!tile) continue;
+    const canvas = tile.querySelector('canvas');
+    let player = players[avatar.id];
+    if (player) {  // the page drawn again: the last frame moves to the new canvas
+      if (player.canvas.width) { canvas.width = player.canvas.width; canvas.height = player.canvas.height; canvas.getContext('2d').drawImage(player.canvas, 0, 0); tile.classList.add('live'); }
+      player.canvas = canvas;
+      player.context2d = canvas.getContext('2d');
+      player.onFrame = () => tile.classList.add('live');
+    } else {
+      players[avatar.id] = player = new AvatarPlayer(canvas, () => tile.classList.add('live'));
+      player.onSpeaking = speaking => { if (speaking) state.audible.add(avatar.id); else state.audible.delete(avatar.id); refreshSpeaking(); };
+      player.onLine = lineHeard;
+    }
+    if (state.streams[avatar.id]) player.connect(state.streams[avatar.id]);
+  }
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------ events
+
+function listen() {
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  const socket = new WebSocket(`${scheme}://${location.host}${location.pathname.replace(/\/$/, '')}/api/events`);
+  socket.onmessage = (message) => {
+    const event = JSON.parse(message.data);
+    switch (event.type) {
+      case undefined: case 'snapshot': applyState(event); render(); break;
+      case 'status': {
+        state.status = { phase: event.phase, text: event.text || '' };
+        const ready = !state.ready && live() && READY_PHASES.includes(event.phase);  // the session is usable now: the start card goes
+        if (ready) state.ready = true;
+        if (event.phase === 'idle' || ready) refreshState(); else refreshStatus();
+        break;
+      }
+      case 'transcript': {  // a new line (a character's waits for its first words heard), or a line cut off by the user (what it said: whole)
+        const at = state.transcript.findIndex(entry => entry.id === event.id);
+        if (at >= 0) { state.transcript[at] = event; state.revealing.delete(event.id); } else state.transcript.push(event);
+        if (at < 0 && event.role === 'avatar' && live()) state.revealing.set(event.id, { hidden: true, chars: 0, avatar: event.avatar });
+        refreshTranscript(); break;
+      }
+      case 'line_audio': {  // the length of a line's speech: its text ends with it (none made: whole now; a line never heard shows after it)
+        state.lineSeconds[event.id] = event.seconds;
+        const show = () => { if (state.revealing.has(event.id)) { state.revealing.delete(event.id); refreshTranscript(); } };
+        if (event.seconds < 0.05) show(); else setTimeout(show, (event.seconds + 15) * 1000);
+        break;
+      }
+      case 'transcript_removed': state.transcript = state.transcript.filter(entry => entry.id !== event.id); refreshTranscript(); break;
+      case 'stream': state.streams[event.avatar] = event.stream; players[event.avatar]?.connect(event.stream); break;
+      case 'audio': players[event.avatar]?.play(event); break;
+      case 'lead': players[event.avatar]?.setLead(event); break;
+      case 'idle': players[event.avatar]?.idle(event); break;
+      case 'spare': players[event.avatar]?.captureSpare(event); break;
+      case 'refs': players[event.avatar]?.dropSpare(); break;
+      case 'speaking': state.speaking = event.avatar; break;
+      case 'timing': state.lag = event; refreshStatus(); break;
+      case 'deepy': state.deepy = { text: event.text || '', progress: event.progress ?? null }; refreshDeepy(); break;
+      case 'deepy_stats': state.stats = event.text || ''; refreshDeepy(); break;
+      case 'clip': state.clips.push(event); refreshReplayButtons(); break;
+      case 'table': state.table[event.avatar] = event.items; refreshTable(event.avatar); break;
+      case 'error': toast(event.text, 'error'); break;
+      case 'session': refreshState(); break;
+      default: break;
+    }
+  };
+  socket.onclose = () => setTimeout(listen, 2000);
+}
+
+async function refreshState() {
+  try { applyState(await call('GET', 'api/state')); render(); } catch (error) { toast(error.message, 'error'); }
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------ controls
+
+function bind() {
+  app.querySelectorAll('#mode button').forEach(button => button.onclick = async () => {
+    if (button.dataset.mode === state.config.mode) return;
+    if (live()) await endSession();  // another cast: the running session ends and its avatar unloads
+    updateConfig({ mode: button.dataset.mode });
+  });
+  app.querySelectorAll('[data-pick]').forEach(button => button.onclick = () => {
+    const id = button.dataset.pick;
+    if (state.config.mode === 'solo') updateConfig({ solo: id });
+    else {
+      const group = state.config.group.includes(id) ? state.config.group.filter(item => item !== id) : [...state.config.group, id];
+      if (!group.length) { toast('Pick at least one avatar for the group.'); return; }
+      if (group.length > state.maxGroup) { toast(`At most ${state.maxGroup} avatars in a group.`); return; }
+      updateConfig({ group });
+    }
+  });
+  app.querySelectorAll('[data-switch]').forEach(button => button.onclick = async () => {
+    const id = button.dataset.switch;
+    if (live() && state.session.cast.includes(id)) return;
+    await updateConfig({ solo: id });
+    if (live()) start(null);  // another avatar: its last conversation goes on (the models stay loaded)
+  });
+  document.getElementById('conversations').onclick = async (event) => {
+    event.stopPropagation();
+    if (state.menu === 'conversations') { state.menu = null; render(); return; }
+    try { applyState(await call('GET', 'api/state')); } catch (error) { toast(error.message, 'error'); }  // the list as it is now
+    state.menu = 'conversations';
+    render();
+  };
+  app.querySelectorAll('[data-conversation]').forEach(button => button.onclick = async () => {
+    state.menu = null;
+    const cast = button.dataset.cast?.split(',');
+    if (cast && [...cast].sort().join() !== [...state.config.group].sort().join()) await updateConfig({ group: cast });  // another group's: its characters first
+    start(button.dataset.conversation);
+  });
+  app.querySelectorAll('[data-delete-conversation]').forEach(button => button.onclick = async (event) => {
+    event.stopPropagation();
+    if (!confirm('Delete this conversation, its memory and its recordings?')) return;
+    try { applyState(await call('DELETE', `api/conversations/${encodeURIComponent(button.dataset.deleteConversation)}`)); render(); } catch (error) { toast(error.message, 'error'); }
+  });
+  bindReplay(app);
+  document.getElementById('cancel-start')?.addEventListener('click', endSession);  // (the dialogs' own Cancel buttons are id "cancel")
+  document.getElementById('theme').onclick = () => {
+    localStorage.setItem('av.theme', document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+    applyTheme();
+  };
+  document.getElementById('cast').onclick = openEditor;
+  document.getElementById('settings').onclick = openSettings;
+  document.getElementById('choose')?.addEventListener('click', openEditor);
+  document.getElementById('start')?.addEventListener('click', () => start(null));
+  document.getElementById('fresh')?.addEventListener('click', () => start('new'));
+  document.getElementById('end')?.addEventListener('click', endSession);
+  const text = document.getElementById('text');
+  const send = async () => {
+    const value = text.value.trim();
+    if (!value) return;
+    text.value = '';
+    interruptPlayback();
+    try { await call('POST', 'api/session/say', { text: value, started: Date.now() / 1000 }); } catch (error) { toast(error.message, 'error'); }
+  };
+  document.getElementById('send').onclick = send;
+  text.onkeydown = (event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); send(); } };
+  const talk = document.getElementById('talk');
+  talk.onpointerdown = (event) => { event.preventDefault(); talk.setPointerCapture(event.pointerId); startRecording(); };
+  talk.onpointerup = talk.onpointercancel = () => stopRecording();
+  document.getElementById('upload').onclick = () => document.getElementById('file').click();
+  document.getElementById('file').onchange = async (event) => {
+    const file = event.target.files[0];
+    event.target.value = '';
+    if (!file) return;
+    const form = new FormData();
+    form.append('file', file);
+    form.append('text', text.value.trim());
+    text.value = '';
+    try { await call('POST', 'api/session/media', form); toast(`Shared ${file.name}`); } catch (error) { toast(error.message, 'error'); }
+  };
+}
+
+function interruptPlayback() {
+  if (state.status.phase === 'speaking') Object.values(players).forEach(player => player.silence());
+}
+
+async function endSession() {
+  // at once: the button says so and takes no more clicks (the session then winds down for a few seconds before the page shows it ended)
+  if (state.ending) return;
+  state.ending = true;
+  const button = document.getElementById('end');
+  if (button) { button.disabled = true; button.querySelector('.btn-text').textContent = 'Ending…'; }
+  try { await call('POST', 'api/session/stop'); } catch (error) { state.ending = false; render(); toast(error.message, 'error'); }
+}
+
+async function updateConfig(fields) {
+  try { applyState(await call('POST', 'api/config', fields)); render(); } catch (error) { toast(error.message, 'error'); }
+}
+
+async function start(conversation) {
+  // conversation: an id of the cast's, 'new', or null for its latest; a running session gives way (switching keeps the models loaded)
+  audioContext();  // created on the click: the browser lets it play
+  state.error = '';
+  state.transcript = [];
+  state.clips = [];
+  state.lag = null;
+  try {
+    await navigator.mediaDevices?.getUserMedia({ audio: true }).then(stream => { microphone.stream = stream; }).catch(() => toast('No microphone: you can still type.'));
+    const cast = state.config.mode === 'group' ? state.config.group : [state.config.solo];
+    applyState(await call('POST', 'api/session/start', { mode: state.config.mode, cast, conversation }));
+    state.status = { phase: 'loading', text: 'Starting' };
+    state.ready = false;
+    render();
+  } catch (error) { state.error = error.message; render(); }
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------ microphone
+
+const microphone = { stream: null, recorder: null, chunks: [], startedAt: 0 };
+
+async function startRecording() {
+  if (!live() || microphone.recorder) return;
+  try {
+    microphone.stream = microphone.stream || await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  } catch {
+    toast(window.isSecureContext ? 'The microphone is not available: allow it in the browser, or type.'
+      : 'This browser lets a page use the microphone only over https (or on the computer running WanGP): type, or open WanGP through https.', 'error');
+    return;
+  }
+  interruptPlayback();
+  const type = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'].find(t => MediaRecorder.isTypeSupported(t)) || '';
+  const recorder = new MediaRecorder(microphone.stream, type ? { mimeType: type } : {});
+  microphone.chunks = [];
+  microphone.startedAt = performance.now();
+  recorder.ondataavailable = (event) => { if (event.data.size) microphone.chunks.push(event.data); };
+  recorder.onstop = upload;
+  recorder.start();
+  microphone.recorder = recorder;
+  document.getElementById('talk')?.classList.add('recording');
+  const label = document.getElementById('talk-text');
+  if (label) label.textContent = 'Listening… release to send';
+}
+
+function stopRecording() {
+  const recorder = microphone.recorder;
+  if (!recorder) return;
+  microphone.recorder = null;
+  microphone.released = Date.now() / 1000;
+  document.getElementById('talk')?.classList.remove('recording');
+  const label = document.getElementById('talk-text');
+  if (label) label.textContent = 'Hold to Talk';
+  recorder.stop();
+}
+
+async function upload() {
+  if (performance.now() - microphone.startedAt < 350) return;  // a tap, not speech
+  const type = microphone.chunks[0]?.type || 'audio/webm';
+  const blob = new Blob(microphone.chunks, { type });
+  const form = new FormData();
+  form.append('file', blob, `voice.${type.includes('ogg') ? 'ogg' : type.includes('mp4') ? 'm4a' : 'webm'}`);
+  form.append('started', String(microphone.released));
+  try {
+    const result = await call('POST', 'api/session/voice', form);
+    if (!result.text) toast('I did not catch that: try again.');
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+document.addEventListener('click', (event) => {  // a menu closes when the page is clicked elsewhere
+  if (state.menu && !event.target.closest('.replay-menu, .conversations-menu, [data-replay], #conversations')) { state.menu = null; render(); }
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.code !== 'Space' || event.repeat || ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) || document.querySelector('.modal-back')) return;
+  event.preventDefault();
+  startRecording();
+});
+document.addEventListener('keyup', (event) => { if (event.code === 'Space' && microphone.recorder) { event.preventDefault(); stopRecording(); } });
+
+// ------------------------------------------------------------------------------------------------------------------------------ cast editor
+
+function openEditor() {
+  state.castDraft = { mode: state.config.mode, solo: state.config.solo, group: [...state.config.group], user_name: state.config.user_name || '' };
+  state.editing = null;
+  renderEditor();
+}
+
+function closeEditor() {
+  document.getElementById('overlay-root').innerHTML = '';
+  state.editing = null;
+}
+
+async function openSettings() {
+  const config = state.config;
+  state.settingsDraft = { resolution: config.resolution, idle_animation: config.idle_animation, memory: config.memory, while_working: config.while_working,
+                          kv_cache: config.kv_cache, memory_profile: config.memory_profile, weights: config.weights, upscaling: config.upscaling };
+  state.openNote = null;
+  renderSettings();
+  try { state.memory = await call('GET', 'api/memory'); renderSettings(); } catch (error) { toast(error.message, 'error'); }
+}
+
+function renderSettings() {
+  const draft = state.settingsDraft;
+  const root = document.getElementById('overlay-root');
+  const hint = (text) => `<div class="muted" style="font-size:12px;margin-top:6px">${text}</div>`;
+  const memory = state.memoryChoices.find(choice => choice.value === draft.memory);
+  const notes = state.memory.notes;
+  root.innerHTML = `<div class="modal-back"><div class="modal">
+    <div class="modal-head"><h2>Settings</h2><div class="grow"></div><button class="btn ghost icon" id="close">${icon('x')}</button></div>
+    <div class="modal-body">
+      <div class="section-title">Video</div>
+      <div class="settings-row">
+        <div class="field"><div class="label">Video Quality</div><div class="seg" id="resolution">${state.resolutions.map(r => `<button data-res="${r}" class="${draft.resolution === r ? 'on' : ''}">${r}</button>`).join('')}</div>
+          ${hint('480p answers fastest; higher qualities can lag behind real time.')}</div>
+        <div class="field"><div class="label">Idle Animation</div><div class="seg" id="idle">${[['On', true], ['Off', false]].map(([label, value]) => `<button data-idle="${value}" class="${draft.idle_animation === value ? 'on' : ''}">${label}</button>`).join('')}</div>
+          ${hint('While you talk, the avatar keeps moving and blinking (On) or holds its last picture (Off).')}</div>
+      </div>
+      <div class="field"><div class="label">Upscaling</div>${choiceSelect('upscaling', state.upscalingChoices, draft.upscaling)}
+        ${hint(esc(choiceDetail(state.upscalingChoices, draft.upscaling)))}</div>
+      <div class="section-title">Conversation</div>
+      <div class="field"><div class="label">When You Speak While Deepy Works</div><div class="seg" id="while-working">${state.whileWorkingChoices.map(c => `<button data-working="${esc(c.value)}" class="${draft.while_working === c.value ? 'on' : ''}">${esc(c.label)}</button>`).join('')}</div>
+        ${hint(esc(state.whileWorkingChoices.find(choice => choice.value === draft.while_working)?.detail || ''))}</div>
+      <div class="section-title">Memory</div>
+      <div class="field"><div class="label">Between Conversations</div><div class="seg" id="memory">${state.memoryChoices.map(c => `<button data-memory="${esc(c.value)}" class="${draft.memory === c.value ? 'on' : ''}">${esc(c.label)}</button>`).join('')}</div>
+        ${hint(esc(memory?.detail || '') + (draft.memory === 'deepy' && !state.memory.deepy_shared ? ' <b>Shared memory is off there now: the characters remember nothing across conversations until you turn it on.</b>' : '')
+               + ' Each conversation keeps its own notes in any case. A change applies from Deepy\'s next request.')}</div>
+      <div class="field"><div class="label">Avatars' Notes</div>
+        ${notes.length ? `<div class="notes">${notes.map(note => `<div class="note"><button class="what" data-note="${esc(note.name)}">${esc(note.summary || note.name)}</button>
+            <button class="btn small ghost icon" data-forget="${esc(note.name)}" title="Forget this note">${icon('trash')}</button>
+            ${state.openNote?.name === note.name ? `<pre>${esc(state.openNote.text)}</pre>` : ''}</div>`).join('')}</div>
+          <div class="row" style="margin-top:8px"><button class="btn small danger" id="forget-all">${icon('trash')} Forget Everything</button><span class="muted" style="font-size:12px">Click a note to read it.</span></div>`
+          : hint('No notes yet: with Avatars\' Memory on, the characters write here what they learn about you.')}</div>
+      <div class="section-title">Performance</div>
+      <div class="settings-row">
+        <div class="field"><div class="label">KV Cache</div><div class="seg" id="kv-cache">${state.kvCaches.map(c => `<button data-kv="${esc(c.value)}" class="${draft.kv_cache === c.value ? 'on' : ''}">${esc(c.label.split(':')[0])}</button>`).join('')}</div>
+          ${hint(esc(labelDetail(state.kvCaches, draft.kv_cache)))}</div>
+        <div class="field"><div class="label">Avatar Memory Profile</div><select class="select" id="memory-profile">${state.memoryProfiles.map(p => `<option value="${p.value}" ${String(draft.memory_profile) === String(p.value) ? 'selected' : ''}>${esc(p.label.split(':')[0])}</option>`).join('')}</select>
+          ${hint(esc(labelDetail(state.memoryProfiles, draft.memory_profile).replace(/([^.])$/, '$1.')) + ' Changing it unloads the avatar, loaded again at its next line.')}</div>
+      </div>
+      <div class="field"><div class="label">Avatar Weights</div>${choiceSelect('weights', state.weightsChoices, draft.weights)}
+        ${hint(esc(choiceDetail(state.weightsChoices, draft.weights)) + ' Changing it unloads the avatar, loaded again at its next line (new weights download the first time).')}</div>
+    </div>
+    <div class="modal-foot"><button class="btn ghost" id="cancel">Cancel</button><button class="btn primary" id="save">Done</button></div>
+  </div></div>`;
+  root.querySelector('#close').onclick = root.querySelector('#cancel').onclick = closeEditor;
+  root.querySelectorAll('#resolution button').forEach(button => button.onclick = () => { draft.resolution = button.dataset.res; renderSettings(); });
+  root.querySelectorAll('#idle button').forEach(button => button.onclick = () => { draft.idle_animation = button.dataset.idle === 'true'; renderSettings(); });
+  root.querySelectorAll('#memory button').forEach(button => button.onclick = () => { draft.memory = button.dataset.memory; renderSettings(); });
+  root.querySelectorAll('#while-working button').forEach(button => button.onclick = () => { draft.while_working = button.dataset.working; renderSettings(); });
+  root.querySelectorAll('#kv-cache button').forEach(button => button.onclick = () => { draft.kv_cache = button.dataset.kv; renderSettings(); });
+  root.querySelector('#memory-profile').onchange = (event) => { draft.memory_profile = event.target.value === 'auto' ? 'auto' : Number(event.target.value); renderSettings(); };
+  for (const name of ['weights', 'upscaling']) root.querySelector(`#${name}`).onchange = (event) => { draft[name] = event.target.value; renderSettings(); };
+  root.querySelectorAll('[data-note]').forEach(button => button.onclick = async () => {
+    const name = button.dataset.note;
+    if (state.openNote?.name === name) { state.openNote = null; renderSettings(); return; }
+    try { state.openNote = await call('GET', `api/memory/${encodeURIComponent(name)}`); renderSettings(); } catch (error) { toast(error.message, 'error'); }
+  });
+  root.querySelectorAll('[data-forget]').forEach(button => button.onclick = async () => {
+    try { state.memory = await call('DELETE', `api/memory/${encodeURIComponent(button.dataset.forget)}`); renderSettings(); } catch (error) { toast(error.message, 'error'); }
+  });
+  root.querySelector('#forget-all')?.addEventListener('click', async () => {
+    if (!confirm('Forget everything the avatars noted about you?')) return;
+    try { state.memory = await call('DELETE', 'api/memory'); state.openNote = null; renderSettings(); } catch (error) { toast(error.message, 'error'); }
+  });
+  root.querySelector('#save').onclick = async () => { await updateConfig(draft); closeEditor(); };
+}
+
+function choiceSelect(id, choices, value) {
+  return `<select class="select" id="${id}">${choices.map(c => `<option value="${esc(c.value)}" ${c.value === value ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}</select>`;
+}
+
+function choiceDetail(choices, value) {
+  return choices.find(choice => choice.value === value)?.detail || '';
+}
+
+function labelDetail(choices, value) {
+  // a choice's label after its name (the part before its colon): its description
+  const label = choices.find(choice => String(choice.value) === String(value))?.label || '';
+  return label.includes(':') ? label.slice(label.indexOf(':') + 1).trim() : '';
+}
+
+function renderEditor() {
+  const draft = state.castDraft;
+  const root = document.getElementById('overlay-root');
+  if (state.editing) { renderAvatarForm(root); return; }
+  const chosen = draft.mode === 'group' ? draft.group : [draft.solo];
+  root.innerHTML = `<div class="modal-back"><div class="modal">
+    <div class="modal-head"><h2>Cast</h2><div class="grow"></div>
+      <div class="seg" id="draft-mode"><button data-mode="solo" class="${draft.mode === 'solo' ? 'on' : ''}">${icon('user')} Solo</button><button data-mode="group" class="${draft.mode === 'group' ? 'on' : ''}">${icon('users')} Group</button></div>
+      <button class="btn ghost icon" id="close">${icon('x')}</button></div>
+    <div class="modal-body">
+      <div class="muted">${draft.mode === 'group' ? `Pick up to ${state.maxGroup} avatars, in the order they sit on screen.` : 'Pick the avatar you will talk with.'} Edit one to change its name, personality, voice or portrait, or create your own.</div>
+      <div class="avatar-grid">${state.avatars.map(avatar => {
+        const order = chosen.indexOf(avatar.id);
+        const voice = state.voices.find(v => v.id === avatar.voice);
+        return `<div class="avatar-card ${order >= 0 ? 'chosen' : ''}" data-id="${esc(avatar.id)}">
+          ${order >= 0 && draft.mode === 'group' ? `<div class="order">${order + 1}</div>` : ''}
+          <button class="btn small icon edit" data-edit="${esc(avatar.id)}" title="Edit">${icon('edit')}</button>
+          <img src="${esc(avatar.portrait_url)}" alt=""><div class="meta"><b>${esc(avatar.name)}</b><span>${esc(voice ? voice.label : '')}${avatar.builtin ? '' : ' · yours'}</span></div></div>`;
+      }).join('')}<div class="avatar-card new" id="new-avatar"><div class="row" style="flex-direction:column">${icon('plus')}<span>New Avatar</span></div></div></div>
+      <div class="settings-row">
+        <div class="field"><div class="label">Your Name</div><input class="input" id="user-name" maxlength="40" placeholder="How the avatars call you" value="${esc(draft.user_name)}"></div>
+      </div>
+    </div>
+    <div class="modal-foot"><button class="btn ghost" id="cancel">Cancel</button><button class="btn primary" id="save">Done</button></div>
+  </div></div>`;
+  root.querySelector('#close').onclick = root.querySelector('#cancel').onclick = closeEditor;
+  root.querySelectorAll('#draft-mode button').forEach(button => button.onclick = () => { draft.mode = button.dataset.mode; renderEditor(); });
+  root.querySelector('#user-name').oninput = (event) => { draft.user_name = event.target.value; };
+  root.querySelectorAll('.avatar-card[data-id]').forEach(card => card.onclick = (event) => {
+    if (event.target.closest('[data-edit]')) return;
+    const id = card.dataset.id;
+    if (draft.mode === 'solo') draft.solo = id;
+    else if (draft.group.includes(id)) draft.group = draft.group.filter(item => item !== id);
+    else if (draft.group.length < state.maxGroup) draft.group.push(id);
+    else toast(`A group has ${state.maxGroup} avatars at most.`);
+    renderEditor();
+  });
+  root.querySelectorAll('[data-edit]').forEach(button => button.onclick = () => { state.editing = { ...avatarById(button.dataset.edit) }; renderEditor(); });
+  root.querySelector('#new-avatar').onclick = () => {
+    const first = state.avatars.find(a => a.builtin);
+    state.editing = { id: '', name: '', personality: '', look: '', voice: state.voices[0]?.id, portrait_source: first.id, portrait_url: first.portrait_url, builtin: false };
+    renderEditor();
+  };
+  root.querySelector('#save').onclick = async () => {
+    if (draft.mode === 'group' && !draft.group.length) { toast('Pick at least one avatar for the group.'); return; }
+    const chosen = draft.mode === 'group' ? draft.group : [draft.solo];
+    if (live() && (draft.mode !== state.session.mode || chosen.join() !== state.session.cast.join())) await endSession();  // another cast
+    await updateConfig(draft);
+    closeEditor();
+  };
+}
+
+function renderAvatarForm(root) {
+  const avatar = state.editing;
+  const builtins = state.avatars.filter(a => a.builtin);
+  root.innerHTML = `<div class="modal-back"><div class="modal">
+    <div class="modal-head"><h2>${avatar.id ? (avatar.builtin ? `Customize ${esc(avatar.name)}` : `Edit ${esc(avatar.name)}`) : 'New Avatar'}</h2><div class="grow"></div><button class="btn ghost icon" id="back">${icon('x')}</button></div>
+    <div class="modal-body"><div class="editor">
+      <div><div class="portrait"><img id="portrait-preview" src="${esc(avatar.portrait_url)}" alt=""></div>
+        <div class="portrait-picks">${builtins.map(b => `<img src="${esc(b.portrait_url)}" data-source="${esc(b.id)}" class="${avatar.portrait_source === b.id || (avatar.builtin && avatar.id === b.id && !avatar.portrait_source) ? 'on' : ''}" title="${esc(b.name)}'s portrait" alt="">`).join('')}
+          <label title="Your own image">${icon('plus')}<input type="file" id="portrait-file" accept="image/*" class="hidden"></label></div>
+        <div class="muted" style="font-size:12px;margin-top:8px">A portrait facing the camera, head and shoulders, works best (portrait orientation).</div></div>
+      <div style="display:flex;flex-direction:column;gap:14px">
+        <div class="field"><div class="label">Name</div><input class="input" id="name" maxlength="40" value="${esc(avatar.name)}"></div>
+        <div class="field"><div class="label">Personality</div><textarea class="textarea" id="personality" placeholder="Who they are, how they talk, what they care about…">${esc(avatar.personality)}</textarea></div>
+        <div class="field"><div class="label">Look (optional)</div><input class="input" id="look" maxlength="300" placeholder="A short description of the portrait, for the other characters" value="${esc(avatar.look)}"></div>
+        <div class="field"><div class="label">Voice</div><div class="voice-row">${state.voices.map(v => `<button data-voice="${v.id}" class="${avatar.voice === v.id ? 'on' : ''}">${icon('play')}${esc(v.label)}</button>`).join('')}</div></div>
+      </div></div>
+      ${avatar.builtin ? '<div class="muted">A built-in avatar is saved as a new avatar of yours.</div>' : ''}
+    </div>
+    <div class="modal-foot">${avatar.id && !avatar.builtin ? `<button class="btn danger" id="delete">Delete</button><div class="grow"></div>` : ''}<button class="btn ghost" id="cancel">Back</button><button class="btn primary" id="save">Save Avatar</button></div>
+  </div></div>`;
+  let portraitFile = null;
+  const back = () => { state.editing = null; renderEditor(); };
+  root.querySelector('#back').onclick = root.querySelector('#cancel').onclick = back;
+  root.querySelectorAll('[data-source]').forEach(img => img.onclick = () => {
+    avatar.portrait_source = img.dataset.source; portraitFile = null;
+    root.querySelector('#portrait-preview').src = img.src;
+    root.querySelectorAll('[data-source]').forEach(other => other.classList.toggle('on', other === img));
+  });
+  root.querySelector('#portrait-file').onchange = (event) => {
+    portraitFile = event.target.files[0] || null;
+    if (portraitFile) { root.querySelector('#portrait-preview').src = URL.createObjectURL(portraitFile); root.querySelectorAll('[data-source]').forEach(other => other.classList.remove('on')); }
+  };
+  root.querySelectorAll('[data-voice]').forEach(button => button.onclick = () => {
+    avatar.voice = button.dataset.voice;
+    root.querySelectorAll('[data-voice]').forEach(other => other.classList.toggle('on', other === button));
+    new Audio(`assets/voices/${button.dataset.voice}.mp3`).play().catch(() => {});
+  });
+  root.querySelector('#delete')?.addEventListener('click', async () => {
+    if (!confirm(`Delete ${avatar.name}?`)) return;
+    try { applyState(await call('DELETE', `api/avatars/${encodeURIComponent(avatar.id)}`)); state.castDraft.group = state.castDraft.group.filter(id => id !== avatar.id); back(); } catch (error) { toast(error.message, 'error'); }
+  });
+  root.querySelector('#save').onclick = async () => {
+    const data = { id: avatar.builtin ? '' : avatar.id, name: root.querySelector('#name').value, personality: root.querySelector('#personality').value, look: root.querySelector('#look').value,
+                   voice: avatar.voice, portrait_source: portraitFile ? 'upload' : (avatar.portrait_source || (avatar.builtin ? avatar.id : '')) };
+    const form = new FormData();
+    form.append('data', JSON.stringify(data));
+    if (portraitFile) form.append('portrait', portraitFile);
+    try {
+      const result = await call('POST', 'api/avatars', form);
+      applyState(result);
+      if (state.castDraft.mode === 'solo') state.castDraft.solo = result.avatar.id;
+      toast(`${result.avatar.name} saved`);
+      back();
+    } catch (error) { toast(error.message, 'error'); }
+  };
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------ boot
+
+window.addEventListener('message', (event) => {
+  if (event.source !== window.parent || event.origin !== location.origin || !event.data?.wangpWebView) return;
+  if (event.data.wangpWebView === 'shown') applyTheme();
+});
+
+(async () => {
+  try { applyState(await call('GET', 'api/state')); render(); listen(); }
+  catch (error) { app.innerHTML = `<div class="boot"><div class="boot-text">${esc(error.message)}</div></div>`; }
+})();

@@ -14,7 +14,7 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 | **Video** | **Wan 2.1/2.2** and derived models, **MiniMax H3** (including **pi-H3** and **Viggle**), **LTX-2/2.3/2.5**, **Hunyuan Video 1/1.5**, **LongCat Video / Avatar**, **Kandinsky 5/6**, **LTX Video**, **MAGI-2**, **MAGI-Human** |
 | **Image** | **Fibo 2.0**, **FLUX 1/2** and derived models, **FLUX.3 Klein**, **MOSS Image / Edit**, **Krea 2**, **Qwen Image / Edit / Layered**, **Qwen Image 2.1**, **Z-Image**, **SenseNova U1.5/U1.6**, **Ideogram 4 / 4.6**, **HiDream O1**, **Ming Image 0.1/0.2 Design / Design-Layer**, **MiniMax H3-Image / P-H3-Image** |
 | **Speech / TTS** | **Fish Audio Drama 3**, **MOSS-TTS v1.5**, **Qwen3 TTS**, **MiniMax H3 Voice Clone**, **OmniVoice**, **Index TTS 2/2.5**, **KugelAudio**, **Chatterbox**, **ZONOS3 Mini**, **AuK / AuK Flash**, **DramaBox Audio**, **Scenema Audio** |
-| **Music / sound effects** | **ACE-Step 1.0/1.5/XL**, **HeartMuLa**, **YuE2**, **MiniMax Music 3**, **Stable Audio 3** |
+| **Music / sound effects** | **[ACE Music](https://acemusic.ai) V1 Flash**, **ACE-Step 1.0/1.5/XL**, **HeartMuLa**, **YuE2**, **MiniMax Music 3**, **Stable Audio 3** |
 | **Transcription** | **Nemotron 3.5 Transcribe** |
 | **3D assets** | **Hunyuan3D 2.1**, **TRELLIS.2**, **TripoSG**, **TripoSplat / Idol**, **Pixal3D**, **PartCrafter**, **GeoSAM2**, **Hi3D**, **SUPRA-Tex**, **AnimateAnyMesh**, **Qwen3.5 GLB 3D Coder** |
 | **3D reconstruction** | **WorldMirror 2.0**, **LingBot-Map 2**, **MapAnything**, **Depth Anything 3 Points**, **MoGe-2** |
@@ -99,8 +99,22 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 
 
 ## 🔥 Latest Updates
+## 12th of December 2026: WanGP v21.20 - A Face for Deepy
+- **ACE Music V1 Flash**: **new Best Music Generator in town**. Compose directly or guide the performance with a **generated ABC score**, your own score, or music transcribed from audio. Control **tempo, key, meter and target duration**, and optionally save the **song plan, ABC notation and MIDI** alongside the audio.
 
-## 10th of December 2026: WanGP v21.10 - It's Real Time, Baby!
+- **Avatar App**: speak or type to an animated character powered by **Deepy Prime** & **Vidu S3**, with its own personality, portrait and voice. Chat one-to-one or bring together **up to three characters**, interrupt them naturally and resume conversations later. They can **search the internet** when Deepy's web access is enabled, and **create images, videos, music and sounds** for you to keep in your gallery. Runs from **16 GB of VRAM**, with a delay before each video reply at that size; **24 GB+ is recommended for real-time animation**. Open **Avatar** from the app bar. [Avatar guide](docs/AVATAR.md).
+
+- **Vidu S3 Avatar**: turn a **portrait and a voice recording or song** into a talking or singing character, with lip sync, expressions and gestures guided by your prompt. Add up to **three reference images** for outfits, props or backgrounds, or use **Live Microphone** to animate the character as you speak. Watch the video appear live in the gallery as it is generated.
+
+- **Vidu S3 Edit + Avatar — Live Upsampling**: refine and enlarge your videos with **DLSS 5 Neural Rendering**, with scaling from **1.5× to 3×**, and smooth motion with **DLSS Frame Generation** (**2×** doubles the frame rate). Both apply as the video is generated, improving the **live preview and saved video**, including live camera edits and microphone-driven avatars. Enable them in **Post Processing** on supported **RTX GPUs on Windows**. The extra GPU work can reduce real-time performance. [DLSS setup](docs/DLSS5.md).
+
+- **Ideogram v4.6**: generate and edit images in **2, 4 or 8 steps** with an experimental community adaptation of the TurboTime LoRA. Start with **TurboTime 4 Steps** for about **2× faster generation** than the native 12 steps, with comparable quality. **2 Steps** is about **4× faster**, with harsher contrast and less reliable fine details and text; **8 Steps** is the more conservative choice, with a smaller speed gain. Apply **Native 12 Steps (Reset)** to return to the original settings.
+
+- **Grog3D**: build a **complete 3D mesh of a room or place** from **one to sixteen photos**, video frames, or a mixture of both. Choose **Textured Mesh (PBR)** for a scene ready to explore in the 3D viewer, or **Geometry Only** for a faster result. Grog3D fills in unseen areas with plausible geometry and textures, so those parts are imagined. Use **Outdoor** for gardens, courtyards and other open scenes. Released for **non-commercial research use**.
+
+- **Kandinsky 6 Pro PDD**: generate **5-second videos with lip-synced speech, music and sound effects in 8 steps**. NVIDIA FastGen's distilled **30B Pro** runs slightly faster than Pro Distilled, with the same memory needs. **Text prompts only**; use Pro Distilled for a start image.
+
+## 10th of December 2026: WanGP v21.11 - It's Real Time, Baby!
 
 - **Vidu S3 Edit — Realtime Edits**: change your outfit or background **live**, at **30 fps at 480p on an RTX 5090**, or around **14 fps at 1376×768 with NVFP4** using *WanGP ultra optimized engine*. Guide the makeover with up to **two reference images**, or edit existing videos while preserving their motion and soundtrack.
 
@@ -108,7 +122,7 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 
 - **Ideogram v4.6**: generate and edit images in **12 steps**, about **3× faster than v4**, with **half the model memory**. Use **Magic Prompt** to build structured **JSON prompts**, or arrange elements visually with the **Prompt Helper**. No curly-brace wrestling required! **Snapback** preserves untouched areas of the main reference image; turn it off for a full restyle.
 
-- **H3 Reference Compression**: up to **2× faster Ref2VA generation** with control videos or reference images. Enable **Custom Settings > Compress Control Video and Reference Frames** to skip static and repeated content. Start with **On**; **Strong** can lose detail in busy scenes. Off by default; requires **Step Skipping > No Skipping**.
+- **H3 Reference Compression**: up to **2× faster Ref2VA generation** with control videos or reference images. Enable **Compress Control Video and Reference Frames** to skip static and repeated content. Start with **On**; **Strong** can lose detail in busy scenes. Off by default; requires **Step Skipping > No Skipping**.
 
 - **Qwen4 — Reads Faster**: **Deepy and Showrunner** read long contexts **about 2× faster**, with short follow-up reads **up to nearly 3× faster** once warmed up, when the model fits in VRAM. Gains depend on prompt length and available memory.
 

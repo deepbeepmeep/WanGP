@@ -287,7 +287,15 @@ class ModelRunner:
         self.mmgp = self.mmgp_graphs or bool(getattr(model_object, "_lm_engine_mmgp", False))
         if self.mmgp_graphs:  # only MMGP moves its weights: the weights key of a whole-model graph is checked in constant time
             model_object._mm_graph_placement_key = True
+            # its decoding graphs (the decode step, a verify step per window of drafts, the prompt sizes, the drafter's) are one setting: kept
+            # together while the model is suspended between turns (otherwise only the windows of the last turns stay and the others are
+            # captured again at their next use), up to 32 of them
+            model_object._mm_graph_keys = 32
+            for module in (model_object, getattr(model_object, "mtp", None)):
+                if isinstance(module, torch.nn.Module):
+                    module._mm_graph_pass = "decoding"
         self._max_speculative_draft_tokens = min(self._MAX_SPECULATIVE_DRAFT_TOKENS, max(1, int(getattr(self.model, "_prompt_enhancer_speculative_tokens", 2)), self._long_chain_tokens()))
+        self._wide_rows = tuple(getattr(self.model, "lm_engine_wide_rows", ()))  # the rows of the copy windows past the drafter's the model offers (draft_sources.WIDE_ROWS), ascending
         self.speculative_stats = self._new_speculative_stats()
         self._window_counts = [0, 0, 0]  # since the last report (suspend_runtime): decoding passes, those that verified drafts, tokens they gave
         self.sampler = Sampler()
@@ -563,10 +571,10 @@ class ModelRunner:
             return
         from mmgp import allocator, mapped
         device = self._get_runtime_device()
-        host, gpu = mapped.empty(64 * 8, device, "lm")
+        host, gpu = mapped.empty(max(64, 32 + max(self._wide_rows, default=0)) * 8, device, "lm")  # (load_verify_context: the overlay rows from word 32 on)
         self._verify_words, words = host.view(torch.int64).numpy(), gpu.view(torch.int64)
         with allocator.pool_allocations(self._state_pool):
-            drafts = torch.zeros(16, dtype=torch.int64, device=device)
+            drafts = torch.zeros(max(16, max(self._wide_rows, default=0)), dtype=torch.int64, device=device)
             for graph_vars in self.speculative_graph_vars.values():
                 if graph_vars.get("verify_logits") is None:
                     graph_vars["verify_logits"] = torch.empty_like(self.model.output(graph_vars["outputs"]))
@@ -689,14 +697,18 @@ class ModelRunner:
             self._sampling_generator.set_state(generator_state)
         self._register_graph_state()
 
+    def _widest_window(self) -> int:
+        """The rows of the widest verification window: the drafter's, or a wide copy window's."""
+        return max((self._max_speculative_draft_tokens + 1, *self._wide_rows))
+
     def _new_speculative_stats(self) -> dict:
         return {
             "drafted": 0,
             "accepted": 0,
             "target_passes": 0,
             "emitted_tokens": 0,
-            "drafted_by_position": [0] * self._max_speculative_draft_tokens,
-            "accepted_by_position": [0] * self._max_speculative_draft_tokens,
+            "drafted_by_position": [0] * (self._widest_window() - 1),
+            "accepted_by_position": [0] * (self._widest_window() - 1),
             "lookup_windows": 0,
             "lookup_drafted": 0,
             "lookup_accepted": 0,
@@ -810,7 +822,8 @@ class ModelRunner:
         if self.model is None:
             return
         runtime_device = self._get_runtime_device()
-        if self.model.__class__.__name__ in ("Qwen3_5ForCausalLM", "Qwen4ExpForCausalLM") and self.use_triton_sampling:
+        # Derived decoders use the same length-independent FLA kernels as their base model.
+        if self.use_triton_sampling and any(cls.__name__ in ("Qwen3_5ForCausalLM", "Qwen4ExpForCausalLM") for cls in type(self.model).__mro__):
             from ..models.qwen3_5 import configure_qwen35_fla_prefill_autotune
             configure_qwen35_fla_prefill_autotune(runtime_device)
         shared_state = {}  # immutable tables shared by modules in this preparation, never borrowed from a suspended pool
@@ -1133,7 +1146,7 @@ class ModelRunner:
         max_bs = self.config.max_num_seqs
         max_tokens = self.config.max_num_batched_tokens
         max_num_blocks = (self.config.max_model_len + self.block_size - 1) // self.block_size
-        drafts = self._max_speculative_draft_tokens + 1
+        drafts = self._widest_window()
         buffers = {  # name: (shape, dtype, initial value)
             # sampling
             "_cpu_temperatures": ((max_bs,), torch.float32, 0), "_cpu_cfg_scales": ((max_bs,), torch.float32, 0), "_cpu_top_ks": ((max_bs,), torch.int32, 0),
@@ -1966,6 +1979,9 @@ class ModelRunner:
             main.wait_stream(side)
 
     def _commit_speculative_target_state(self, processed_tokens: int, verified_tokens: int) -> None:
+        if verified_tokens > self._max_speculative_draft_tokens + 1:  # a wide copy window: the model takes its accepted rows into its states itself (_wide_ready)
+            self.model.lm_engine_commit_wide(int(processed_tokens), int(verified_tokens))
+            return
         if self._speculative_fold:
             self._fold_speculative_state(int(processed_tokens), int(verified_tokens))
         if processed_tokens == verified_tokens or not self._speculative_commit_destinations and not self._speculative_replay_modules:
@@ -2300,8 +2316,46 @@ class ModelRunner:
     def _draft_costs(self) -> WindowCosts:
         costs = getattr(self, "_window_costs", None)
         if costs is None:
-            costs = self._window_costs = WindowCosts(self._max_speculative_draft_tokens + 1)
+            costs = self._window_costs = WindowCosts(self._max_speculative_draft_tokens + 1, wide_rows=self._wide_rows)
         return costs
+
+    def _wide_ready(self) -> bool:
+        """Whether a copy window may be wider than the drafter's now: the model offers it, its verification runs eagerly or as MMGP graphs, the model's weights and experts in
+        VRAM (a wide window runs the rows of a prompt, which a graph cannot stream), its states committed by the model alone (lm_engine_commit_wide)."""
+        if not self._wide_rows or not (self.enforce_eager or self.mmgp_graphs) or self._speculative_commit_destinations or self._speculative_replay_modules:
+            return False
+        from mmgp import runtime
+        return runtime.weights_resident(self.model) and self.model.lm_engine_wide_ready()
+
+    def _prepare_wide(self, rows: int) -> None:
+        """Before a copy window's first verification of `rows` rows (a wide size): the model's buffers for the widest (lm_engine_prepare_wide) and, in MMGP mode, the buffers of a
+        verification of these rows as capture_graphs makes them for the drafter's windows (their outputs, logits and drafter features: views of one set for every wide size),
+        registered with the graphs' state. In the sequence state's pool: out of VRAM while the runtime is suspended."""
+        from mmgp import allocator
+        if not self.enforce_eager and rows in self.speculative_graph_vars:
+            return
+        device, widest = self._get_runtime_device(), self._wide_rows[-1]
+        shared = self.__dict__.get("_wide_buffers")
+        probe = None if self.enforce_eager or shared is not None else self.model.output(self._verify_outputs[:, :1])  # the logits of one row: their width and dtype (outside the pool)
+        with allocator.pool_allocations(self._state_pool):
+            self.model.lm_engine_prepare_wide(widest, device)  # (made once)
+            if self.enforce_eager:
+                return
+            if shared is None:
+                outputs = torch.zeros(1, widest, self._verify_outputs.shape[-1], dtype=self._verify_outputs.dtype, device=device)
+                shared = self._wide_buffers = dict(outputs=outputs, verify_logits=torch.empty((1, widest, probe.shape[-1]), dtype=probe.dtype, device=device))
+                if getattr(self.model, "_block_draft", False):
+                    shared["draft_features"] = torch.zeros((1, widest, len(self.model.mtp.target_layer_ids) * self.config.hf_config.hidden_size), dtype=self.dtype, device=device)
+            first, max_num_blocks = self.speculative_graph_vars[2], (self.config.max_model_len + self.block_size - 1) // self.block_size
+            graph_vars = dict(input_ids=torch.zeros(rows, dtype=torch.int64, device=device), positions=torch.arange(rows, dtype=torch.int64, device=device),
+                              slot_mapping=torch.zeros(rows, dtype=torch.int32, device=device), cu_seqlens_q=torch.tensor([0, rows], dtype=torch.int32, device=device),
+                              cu_seqlens_k=torch.tensor([0, rows], dtype=torch.int32, device=device), block_tables=torch.full((1, max_num_blocks), -1, dtype=torch.int32, device=device),
+                              overlay_mapping=torch.full((rows,), -1, dtype=torch.int32, device=device), overlay_base=torch.full((1,), -1, dtype=torch.int32, device=device),
+                              ring_start=torch.full((1,), 1 << 30, dtype=torch.int32, device=device), **{name: buffer[:, :rows] for name, buffer in shared.items()})
+            if "verify_words" in first:
+                graph_vars["verify_words"], graph_vars["verify_drafts"] = first["verify_words"], first["verify_drafts"]
+        self.speculative_graph_vars[rows] = graph_vars
+        self._register_graph_state()
 
     def _suffix_proposal(self, seq: Sequence, count: int) -> tuple[list[int], int]:
         state = getattr(self, "_suffix_state", None)
@@ -2682,6 +2736,7 @@ class ModelRunner:
         start_position = len(seq) - 1 + int(getattr(seq, "position_offset", 0) or 0)
         stage_started = pass_started = time.perf_counter()
         self._window_limit = min(long_drafts, remaining_tokens - 1, self.block_size - seq.last_block_num_tokens - 1)  # the most drafts this round may verify (drafts copied from the text take them whatever the drafter's count)
+        self._wide_limit = min(self._wide_rows[-1] - 1, remaining_tokens - 1, self.block_size - seq.last_block_num_tokens - 1) if self._wide_rows else 0  # those of a wide copy window (in its KV page too)
         draft_tokens, mtp_cache_length, draft_distributions = self._build_mtp_drafts(seq, sample_params, draft_count, start_position, profile=profile)
         self._mark_mtp_stage_profile(profile, 1, "draft", stage_started)
         if len(draft_tokens) > 1 and not self._window_lookup:
@@ -2713,6 +2768,9 @@ class ModelRunner:
             if torch.is_tensor(getattr(self, "_draft_valid_length", None)):
                 self._draft_valid_length = self._draft_valid_length.clamp(max=chosen)
         stage_started = window_started = time.perf_counter()
+        wide = len(draft_tokens) + 1 > self._max_speculative_draft_tokens + 1  # a wide copy window (BlockDraftRunner._copied_drafts)
+        if wide:
+            self._prepare_wide(len(draft_tokens) + 1)
         step = self._verify_now = self._verify_step_ready()
         input_ids, positions = self._prepare_speculative_verify(seq, draft_tokens)
         self._verify_now = False
@@ -2729,7 +2787,12 @@ class ModelRunner:
         self._mark_mtp_stage_profile(profile, 4, "output", stage_started)
         reset_context()
         self.speculative_stats["target_passes"] += 1
-        emitted, accepted_count = self._sample_verified_block(seq, logits, draft_tokens, draft_distributions, sample_params, profile)
+        if wide:  # its drafts copied from the text, each certain: their acceptance on the rows of the window alone (no acceptance graph of its size)
+            from .copy_acceptance import accept_copies
+            emitted, accepted_count = accept_copies(self, seq, logits, draft_tokens, sample_params)
+            self._commit_stream = None  # (no drafter pass launched ahead: the commit runs on the main stream)
+        else:
+            emitted, accepted_count = self._sample_verified_block(seq, logits, draft_tokens, draft_distributions, sample_params, profile)
         self._observe_window(len(draft_tokens) + 1, window_started, accepted_count)
         if window_confidences is not None:
             confident.observe(window_confidences, len(draft_tokens), accepted_count, seq.top_k != 1)

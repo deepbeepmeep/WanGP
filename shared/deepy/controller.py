@@ -53,7 +53,7 @@ from shared.deepy.config import (
 )
 from shared.deepy import PRIME_SYSTEM_PROMPT, ZERO_SYSTEM_PROMPT
 from shared.deepy import ui_settings as deepy_ui_settings
-from shared.deepy import media_registry, session_store
+from shared.deepy import media_registry, memory as deepy_memory, session_store
 from shared.deepy.debug_bootstrap import deepy_log_scope
 from shared.deepy.publication import DeepyPublicationQueue
 from shared.deepy.engine import (
@@ -769,6 +769,9 @@ class DeepyController:
             if active_session.prime_toolbox is not None and active_session.prime_toolbox.allow_async != allow_async:  # the tools' job options follow the engine
                 active_session.prime_toolbox.close()
                 active_session.prime_toolbox = None
+            if active_session.prime_toolbox is not None and active_session.prime_toolbox.file_access_policy.shared_memory != deepy_memory.shared_folder(active_session.shared_memory):
+                active_session.prime_toolbox.close()  # shared memory switched on or off, or a plugin job asking otherwise: @memory and the prompt follow
+                active_session.prime_toolbox = None
             if active_session.prime_toolbox is not None and self.workspace_host is not None:
                 from shared.deepy.filesystem import build_file_access_policy
                 workspace_id = self.workspace_host.deepy_workspace_id()
@@ -811,7 +814,7 @@ class DeepyController:
             scope = "Reading may extend outside these roots; writing does not." if tools.file_access_policy.read_everywhere else "Use authorized @alias paths from IO discovery."
             access = f"Filesystem access outside the session workspace is configured as {tools.file_access_policy.mode}. {scope}"
             job = f"\n\n{session.plugin_instructions}" if session.plugin_instructions else ""  # a plugin job's own instructions, for its session only
-            return f"{identity}{PRIME_SYSTEM_PROMPT}\n\n{tools.get_system_instructions()}\n\n{access}{job}", DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY
+            return f"{identity}{PRIME_SYSTEM_PROMPT}\n\n{tools.get_system_instructions()}\n\n{tools.get_memory_instructions()}\n\n{access}{job}", DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY
         from shared.deepy.filesystem import build_file_access_policy
         from shared.deepy.long_text import add_session_workspace, long_text_system_instructions, long_text_tools_active
 

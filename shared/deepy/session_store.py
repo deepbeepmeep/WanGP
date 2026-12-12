@@ -31,6 +31,7 @@ SESSION_SCHEMA_VERSION = 1
 CONTEXT_SCHEMA_VERSION = 1
 UI_JOURNAL_SCHEMA_VERSION = 1
 DEFAULT_SESSIONS_FOLDER = "deepy_sessions"
+SHARED_MEMORY_FOLDER = "_memory"  # Deepy Prime's notes kept across sessions (shared.deepy.memory), never a session's folder name
 MONO_SESSION_POINTER_FILENAME = ".mono-session"
 UI_JOURNAL_FILENAME = "cards.jsonl"
 GALLERY_MEDIA_LINK = "link"
@@ -187,7 +188,7 @@ def _new_session_directory(root: Path, title: str) -> Path:
     name = safe_name(title)
     if _MONO_SESSION_DIR_RE.fullmatch(name):
         name = '_' + name
-    reserved = ['_exports']
+    reserved = ['_exports', SHARED_MEMORY_FOLDER]
     for _directory, manifest in _session_manifests(root).values():
         reserved.extend(Path(path).name for path in manifest.get('previous_directories', []) if Path(path).parent == root)
     return available_path(root, name, reserved=reserved)
@@ -1547,12 +1548,12 @@ def reset_session_files(session) -> None:
     _UI_JOURNAL_STATES[str(directory.resolve())] = {"transcript": [], "sequence": 0}
     session.ui_replay_commands = []
     session.ui_replay_sequence = 0
-    for child_name in ("workspace", "media"):
+    for child_name in ("workspace", "memory", "media"):  # memory: the session's notes (shared.deepy.memory)
         child = (directory / child_name).resolve()
         child.relative_to(directory)
         if child.is_dir():
             shutil.rmtree(child)
-        if child_name == "workspace" or session.gallery_media_mode == GALLERY_MEDIA_COPY:
+        if child_name != "media" or session.gallery_media_mode == GALLERY_MEDIA_COPY:
             child.mkdir()
     session.safe_checkpoint_revision = int(session.safe_checkpoint_revision or 0) + 1
     flush_session(session)

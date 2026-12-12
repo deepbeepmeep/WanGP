@@ -41,6 +41,7 @@ Model links below select a model when this guide is opened inside WanGP. When re
 | PBR textures for a mesh you already have | [SUPRA-Tex Texture](modeltype:supratex_texture), [Pixal3D Texture](modeltype:pixal3d_texture), [Hunyuan3D 2.1 Paint](modeltype:hunyuan3d_21_paint), [TRELLIS.2 Texture](modeltype:trellis2_texture) | Give the mesh and a picture of the same object; the same texturers run on gallery meshes from the late **Post Processing** tab. Pixal3D Texture also accepts a four-view turnaround. |
 | An untextured mesh or separate object parts | [TripoSG](modeltype:triposg), [PartCrafter](modeltype:partcrafter) | TripoSG produces one detailed shape; PartCrafter generates separate part meshes from the same image. |
 | A 3D scene from photos or video | [WorldMirror 2.0](modeltype:worldmirror_2), [MapAnything](modeltype:mapanything), [Depth Anything 3 Points](modeltype:da3_points) | Use overlapping views of a static scene. Choose Gaussian splats for viewing or point clouds with camera information for further work. |
+| A complete 3D mesh of a room or place from a few photos | [Grog3D Scene Completion](modeltype:grog3d) | One to sixteen photos or a video become a closed, optionally textured mesh to walk through; the parts no photo shows are invented. Non-commercial license. |
 | Add fine detail to a coarse mesh | [Hi3D](modeltype:hi3d) | Refines a Hunyuan3D, TripoSG or TRELLIS.2 shape into high-resolution geometry from the same picture; texture it afterwards with Hunyuan3D or SUPRA-Tex, or chain all three in post-processing. |
 | Split or animate an existing mesh | [GeoSAM2](modeltype:geosam2), [AnimateAnyMesh](modeltype:animate_any_mesh) | GeoSAM2 separates parts; AnimateAnyMesh creates a short animation from a motion description without a rig. |
 
@@ -115,6 +116,8 @@ Names such as FusioniX, FastWan, Lightning and Self-Forcing identify particular 
 ### Kandinsky 6
 
 **[Kandinsky 6 Pro Distilled 30B](modeltype:k6_pro_distill)** and **[Lite Distilled 3B](modeltype:k6_lite_distill)** generate video and a synchronized mono soundtrack from text or a start image. Pro offers greater capacity for detailed prompts; Lite is the smaller option. Both use ten distilled steps, without guidance or a negative prompt.
+
+**[Kandinsky 6 Pro PDD 30B](modeltype:k6_pro_pdd)** is NVIDIA FastGen's distillation of the full Pro model into eight steps. It works from text only (no start image), runs a little faster than Pro Distilled and needs the same memory.
 
 Start with **five seconds at 832×480 and 24 fps**. Longer clips, up to ten seconds, are possible but can lose consistency. Describe the scene, action, camera and sound; the optional Prompt Enhancer can help with Kandinsky's speech and audio tags. There is no end-image, supplied-audio or continuation workflow. Kandinsky 5 remains available separately.
 
@@ -275,6 +278,7 @@ Use one whole, uncropped object on a plain or transparent background, preferably
 | **[MapAnything](modeltype:mapanything)** | Photos and/or video frames, producing a merged point cloud with estimated camera poses and metric scale. Useful for reconstructing a scene from multiple viewpoints. |
 | **[Depth Anything 3 Points](modeltype:da3_points)** | Photos and/or video frames, producing a point cloud and cameras at relative scale. A lighter depth-based reconstruction choice when metric scale is unnecessary. |
 | **[MoGe-2](modeltype:moge2)** | One photo, producing a metric point cloud or a textured GLB of its visible surface. It creates a depth relief, not a complete object with reconstructed hidden sides. |
+| **[Grog3D Scene Completion](modeltype:grog3d)** | One to sixteen photos and/or video frames, producing one closed mesh of the whole scene, textured (PBR) or geometry only. Unlike the reconstructors above, it fills in what the views miss with plausible geometry and texture, so the result can be walked through; those parts are guesses, not the real place. Choose **Outdoor** for open scenes. Non-commercial research license. |
 
 Sharp, overlapping views with a moving camera and a static scene work best. Moving subjects, reflections and textureless surfaces are harder to reconstruct. More views and higher working resolution increase memory use and processing time. The text field names the scene; it does not alter the reconstruction.
 

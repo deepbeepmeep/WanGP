@@ -180,7 +180,7 @@ _NVFP4_BACKEND = _normalize_nvfp4_backend(_NVFP4_BACKEND)
 
 def _nvfp4_backend_candidates():
     if _NVFP4_BACKEND == _NVFP4_BACKEND_AUTO:
-        return [_NVFP4_BACKEND_COMFY, _NVFP4_BACKEND_LIGHTX2V]
+        return [_NVFP4_BACKEND_LIGHTX2V, _NVFP4_BACKEND_COMFY]
     if _NVFP4_BACKEND in (_NVFP4_BACKEND_COMFY, _NVFP4_BACKEND_LIGHTX2V):
         return [_NVFP4_BACKEND]
     return []
@@ -241,10 +241,8 @@ def _nvfp4_note_fallback():
 def _nvfp4_note_reset():
     global _NVFP4_FALLBACK_LOGGED
     global _NVFP4_KERNEL_LOGGED
-    global _NVFP4_LOAD_LOGGED
     _NVFP4_KERNEL_LOGGED = False
     _NVFP4_FALLBACK_LOGGED = False
-    _NVFP4_LOAD_LOGGED = False
     _NVFP4_LOGGED_BACKENDS.clear()
 
 def _nvfp4_note_load_backend():
@@ -590,16 +588,9 @@ def _nvfp4_note_triton():
         print("NVFP4: Triton W4A16 kernels (weight-only, no FP4 tensor cores on this GPU)")
 
 
-_TRITON_W4A16_MAX_ROWS = 256  # measured crossover on an RTX 4090: above it, Kitchen's CUDA dequantization + cuBLAS BF16 is faster
-
-
-def _prefer_triton_w4a16(input, weight):
-    """The weight-only Triton kernel beats dequantize + matmul when the product is memory-bound (few rows), when Kitchen's CUDA
-    dequantization is unavailable (the PyTorch expansion is slow) or for the legacy layout it does not expand."""
-    if _NVFP4_BACKEND == _NVFP4_BACKEND_TRITON:
-        return True
-    rows = input.numel() // input.shape[-1]
-    return rows <= _TRITON_W4A16_MAX_ROWS or not _ck_cuda_available or weight._layout != _NVFP4_LAYOUT_TENSORCORE
+# GPUs without FP4 tensor cores: the weight-only Triton kernels take every call (nvfp4_w4a16_triton: few rows by _w4a16_kernel, more by
+# _w4a16_split_kernel, within 1.09-1.22x the time of cuBLAS on unpacked weights on an RTX 5090, and more precise); dequantization + matmul
+# (where Triton is missing) makes a 16-bit copy of each layer at each call, up to 180 MB, which a nearly full GPU pays for dearly.
 
 
 def _nvfp4_swiglu_linear(h, weight, bias, out):
@@ -657,8 +648,7 @@ def _nvfp4_linear(input, weight, bias=None, op=None):
     if _is_fake_tensor(input):
         return input.new_empty((*input.shape[:-1], weight.size(0)))
     triton_w4a16 = _triton_w4a16() if torch.is_tensor(input) and weight._pre_quant_scale is None else None
-    if (triton_w4a16 is not None and triton_w4a16.supported(weight, input) and weight._data.device == input.device
-            and _prefer_triton_w4a16(input, weight)):
+    if triton_w4a16 is not None and triton_w4a16.supported(weight, input) and weight._data.device == input.device:
         _nvfp4_note_triton()
         return triton_w4a16.linear(input, weight, bias)
     _nvfp4_note_fallback()
@@ -980,8 +970,7 @@ class _NVFP4RowProjection:
         backend = _NVFP4RowProjection.key(module)[1]
         if backend is None:
             triton_w4a16 = _triton_w4a16() if weight._pre_quant_scale is None else None
-            if (triton_w4a16 is not None and triton_w4a16.supported(weight, prepared) and (last - first) % 128 == 0
-                    and _prefer_triton_w4a16(prepared, weight)):
+            if triton_w4a16 is not None and triton_w4a16.supported(weight, prepared) and (last - first) % 128 == 0:
                 _nvfp4_note_triton()
                 out = triton_w4a16.linear(prepared, triton_w4a16.RowSlice(weight, first, last), bias)
             else:

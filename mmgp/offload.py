@@ -5496,6 +5496,7 @@ class offload:
                         }
         self.verboseLevel = 0
         self.blocks_of_modules = {}
+        self.lora_parents = {}  # weighted child -> projection whose LoRA travels with it
         self.blocks_of_modules_sizes = {}
         self.anyCompiledModule = False
         self.device_mem_capacity = torch.cuda.get_device_properties(0).total_memory
@@ -6278,6 +6279,8 @@ class offload:
             self.kept_buffers[entry_name] = [buffer, views[0], views[1]]
             self.kept_loaded.add(entry_name)
         # the numbers of the slots that follow change: their views are rebuilt when used
+        if diagnostics.enabled:
+            diagnostics.note(model_id, "slot adopted", f"{entry_name or 'an idle slot'} kept in VRAM: the views of the model's other slots rebuilt (their graphs relocated, or captured again)")
         self.slot_views = {key: views for key, views in self.slot_views.items() if not key[0].startswith(model_id + "/")}
         if not slots:
             del self.block_slots[model_id]  # made again, sized for the streamed blocks, if a later plan streams some
@@ -7052,10 +7055,19 @@ class offload:
                 return False
         return True
 
+    def _include_parent_loras(self, modules, data):
+        """Include a factorized projection's adapter when its declared child belongs to this block."""
+        for child in self.lora_parents.keys() & modules.keys():
+            parent = self.lora_parents[child]
+            if table := data.get(parent):
+                modules[parent] = table
+
     def _move_loras(self, loras_active_adapters, loras_modules, to_GPU, model=None, skip_idle=False, mapped=None):
         # skip_idle: a swapped block leaves out the adapters scaled to 0 for the current step; _ensure_loras completes it before it runs.
         # mapped: whether the factors still on their file's mapping are copied from it (their block's choice: _mapped; None: only where
         # buffered reads are not in use), else read through the file cache as the weights of their block are (the stager)
+        if self.lora_parents and model is not None:
+            self._include_parent_loras(loras_modules, model._loras_model_data)
         if mapped is None:
             mapped = read_ahead.warm_mapped() or not read_ahead.cached_reads()
         if not to_GPU:
@@ -7139,17 +7151,22 @@ class offload:
                     start += factor.shape[0]
                 lora_module["joined_GPU"] = [joined_input, _joined_copy(outputs), None, None, 1., {"type": "joined", "ranges": ranges}]
 
-    def _graph_weight_tensors(self, model, module):
+    def _graph_weight_tensors(self, model, module, named=False):
         """The CUDA tensors a block reads besides its arguments and LoRA copies: its parameters and buffers (their quantized parts and the
-        tensors cached on them, e.g. converted scales), and the placement's expert pointer tables."""
+        tensors cached on them, e.g. converted scales), and the placement's expert pointer tables. named: (name, tensor) pairs, the name the
+        same for the tensor of the same role wherever the block is loaded (graph relocation)."""
         from .experts import ExpertBank
-        for submodule in module.modules():
+        for path, submodule in module.named_modules():
             if isinstance(submodule, ExpertBank):
-                yield from submodule.graph_pointer_tables()
-        for tensor in builtins.list(module.parameters()) + builtins.list(module.buffers()):
+                for index, table in enumerate(submodule.graph_pointer_tables()):
+                    yield ((path, "experts", index), table) if named else table
+        for name, tensor in builtins.list(module.named_parameters()) + builtins.list(module.named_buffers()):
             subtensors = _get_quantized_subtensors(tensor)
-            yield from (t for _, t in subtensors) if subtensors else (tensor,)
-            yield from (_unwrap_quantized_tensor(value) for value in tensor.__dict__.values() if torch.is_tensor(value))
+            for sub, t in subtensors or ((None, tensor),):
+                yield ((name, sub), t) if named else t
+            for attribute, value in tensor.__dict__.items():
+                if torch.is_tensor(value):
+                    yield ((name, "." + attribute), _unwrap_quantized_tensor(value)) if named else _unwrap_quantized_tensor(value)
 
     def _graph_state(self, model, module):
         # per block, for its active adapters: the holders of its tensors (parameter and buffer dictionaries), the LoRA dictionaries with the
@@ -7232,10 +7249,6 @@ class offload:
         if self.parked:
             self.unpark(model_id)
         ready = (self.auto_preload is None or self.auto_preload.settled(model_id)) and (self.cpu_blocks.get(model_id) is None or _cuda_graphs().cpu_jobs_supported())
-        if os.environ.get("WANGP_AVATAR_TRACE") and getattr(self, "_trace_ready", {}).get(model_id) != ready:  # TEMP-TRACE
-            self._trace_ready = {**getattr(self, "_trace_ready", {}), model_id: ready}
-            plan = None if self.auto_preload is None else self.auto_preload.plans.get(model_id)
-            tqdm.write(f"[TEMP graph ready] {model_id}: {ready} (measuring={None if plan is None else plan.measuring})")
         return ready
 
     def _graph_lora_inputs(self, model, module):
@@ -8008,10 +8021,6 @@ class offload:
 
     def gpu_load_blocks(self, model_id, blocks_name, preload = False):
         # cl = clock.start()
-        if os.environ.get("WANGP_AVATAR_TRACE"):  # TEMP-TRACE: block loads per offload object and model, kept in VRAM or streamed
-            counts = shared_state.setdefault("_trace_loads", {})
-            key = (id(self), model_id, "preload" if preload else "kept" if blocks_name in self.preloaded_blocks_per_model.get(model_id, ()) else "streamed")
-            counts[key] = counts.get(key, 0) + 1
 
 
         if not preload and blocks_name is not None and blocks_name in self.deferred.get(model_id, ()):
@@ -8250,16 +8259,22 @@ class offload:
         model = self.models[model_id]
         self.active_models.append(model)
         self.active_models_ids.append(model_id)
-        runtime._load_resources(self, model_id)
-        if self.auto_preload is not None:
-            self.auto_preload.on_load(model_id)
-        self._plan_cached(model_id, ring) # once the blocks that come back to VRAM with it are known
-        blocks, load_started = [None, *self.preloaded_blocks_per_model[model_id]], time.perf_counter()
-        if self.verboseLevel >= 2:
-            self._staging_counts()
-        self._load_kept(model_id, blocks)
-        if self.in_place: # shared-memory GPU: VRAM first for this model, its overflow read in place from reserved RAM
-            self._fill_vram(model_id)
+        try:
+            runtime._load_resources(self, model_id)
+            if self.auto_preload is not None:
+                self.auto_preload.on_load(model_id)
+            self._plan_cached(model_id, ring) # once the blocks that come back to VRAM with it are known
+            blocks, load_started = [None, *self.preloaded_blocks_per_model[model_id]], time.perf_counter()
+            if self.verboseLevel >= 2:
+                self._staging_counts()
+            self._load_kept(model_id, blocks)
+            if self.in_place: # shared-memory GPU: VRAM first for this model, its overflow read in place from reserved RAM
+                self._fill_vram(model_id)
+        except BaseException:
+            # a load that failed (VRAM short: an out of memory error) leaves no model half loaded: what it moved goes back and the model is
+            # no longer active, so that its next call loads it again (it stayed active, its weights partly in RAM: every later call failed)
+            self._unload(keep=[other for other in self.active_models_ids if other != model_id])
+            raise
         if self.verboseLevel >= 2:
             self._trace(f"'{model_id}' loaded: {self._placement(model_id)} in {time.perf_counter() - load_started:0.2f} s{self._staging_counts()} (for {self._caller()})")
 
@@ -8882,6 +8897,9 @@ class offload:
         assert submodule_name not in loras_model_shortcuts 
         loras_model_shortcuts[submodule_name] = loras_data
         loras_model_data[submodule] = loras_data
+        residency_child = getattr(submodule, "_mm_lora_residency_child", None)
+        if residency_child is not None:
+            self.lora_parents[submodule.get_submodule(residency_child)] = submodule
         submodule._mm_lora_data = loras_data
         submodule.__dict__["_mm_lora_model"] = current_model # not registered as a submodule, which would put the whole model under each LoRA linear
         submodule._mm_lora_old_forward = old_forward
@@ -9547,6 +9565,7 @@ def {fname}(module, *args, **kwargs):
             del self.blocks_of_modules[k]
 
         self.blocks_of_modules = None
+        self.lora_parents.clear()
 
         for model_id, model in self.models.items():
             move_loras_to_device(model, "cpu")

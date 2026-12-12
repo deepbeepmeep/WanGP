@@ -23,6 +23,7 @@ from transformers.models.t5gemma import T5GemmaEncoderModel
 from models.wan.modules.vae2_2 import Wan2_2_VAE
 from shared.utils import files_locator as fl
 from shared.kernels import row_statistics
+from postprocessing.model_upsampling import ModelUpsampling
 from shared.utils import live_stream
 from shared.utils.layerwise_encoding import encode_together
 from shared.utils.phase_progress import generation_progress, set_phase_status
@@ -58,7 +59,7 @@ class ViduS3TextEncoder:
         self.dtype = dtype
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, local_files_only=True)
         self.model = offload.fast_load_transformers_model(checkpoint_path, writable_tensors=False, modelClass=T5GemmaEncoderModel, defaultConfigPath=os.path.join(tokenizer_path, "config.json"),
-                                                          modelPrefix="encoder" if "int8" in os.path.basename(checkpoint_path).lower() else "model.encoder",
+                                                          modelPrefix="encoder" if "quanto" in os.path.basename(checkpoint_path).lower() else "model.encoder",
                                                           configKwargs={"is_encoder_decoder": False}, default_dtype=dtype)
         self.model.eval().requires_grad_(False)
         runtime.lookup_on_cpu(self.model.get_input_embeddings())  # the 1.8 GB token table stays in RAM: mmgp looks up the prompt's rows on the CPU
@@ -246,7 +247,7 @@ class ViduS3EditingModel:
 
     @generation_progress
     def generate(self, input_prompt, video_guide=None, input_ref_images=None, height=None, width=None, frame_num=None, seed=None, callback=None, set_progress_status=None,
-                 VAE_tile_size=None, custom_settings=None, **kwargs):
+                 VAE_tile_size=None, custom_settings=None, model_upsampling=None, **kwargs):
         self._interrupt = self._early_stop = False
         if video_guide is None:
             raise ValueError("Vidu S3 Editing needs a Control Video to edit")
@@ -258,11 +259,11 @@ class ViduS3EditingModel:
         try:
             # the VAE Tiling setting applies to the full decoder (Wan2_2_VAE's measured costs); LightVAE frames always fit untiled
             return self._edit(source, input_prompt, input_ref_images or [], preset, seed, callback, (VAE_tile_size or 0) if self.full_decoder else 0,
-                              (custom_settings or {}).get("live_stats", "off") == "on", (custom_settings or {}).get("kv_cache", "bf16") == "int8")
+                              (custom_settings or {}).get("live_stats", "off") == "on", (custom_settings or {}).get("kv_cache", "bf16") == "int8", model_upsampling)
         finally:
             source.close()
 
-    def _edit(self, source, prompt, ref_images, preset, seed, callback, decode_tile, live_stats=False, q8=False):
+    def _edit(self, source, prompt, ref_images, preset, seed, callback, decode_tile, live_stats=False, q8=False, upsampling=None):
         lr_height, lr_width = model_resolution(*source.source_size, preset)
         source.set_size(lr_width, lr_height)
         set_phase_status("Encoding Text Prompt")
@@ -270,7 +271,13 @@ class ViduS3EditingModel:
         if self._interrupt:
             return None
         total_chunks = 1 + max(0, ((source.frame_count or 1) - 1) // 4)
-        stream = live_stream.LiveStream(source.rate, audio_source=source.soundtrack, timed=source.live, stats=live_stats)
+        # DLSS chosen in Post Processing: the edited frames go through it a chunk at a time, on a thread of its own, before they are shown
+        upsampler = None if upsampling is None else ModelUpsampling(upsampling, 2 * lr_width, 2 * lr_height, source.rate, None)
+        stream = live_stream.LiveStream(source.rate if upsampler is None else upsampler.fps_out, audio_source=source.soundtrack, timed=source.live, stats=live_stats,
+                                        duration=None if source.live or not source.frame_count else source.frame_count / source.rate)  # a file's length: the live view waits as long as the edit's pace needs
+        publish = stream.publish if upsampler is None else upsampler.publish
+        if upsampler is not None:
+            upsampler.sink = stream.publish
         keep, reader, writer, self._tables = False, None, None, {}
         try:
             set_phase_status("Encoding References")
@@ -317,7 +324,7 @@ class ViduS3EditingModel:
                 if chunk >= warmup:
                     pixels = output.float().add_(1).mul_(127.5).add_(0.5).clamp_(0, 255).to(torch.uint8).permute(1, 2, 3, 0).contiguous()
                     ram = torch.empty(pixels.shape, dtype=torch.uint8, device="cpu")
-                    writer.write(ram, pixels, lambda ram=ram, times=times, captures=captures: stream.publish(ram.numpy(), times, captures))
+                    writer.write(ram, pixels, lambda ram=ram, times=times, captures=captures: publish(ram.numpy(), times, captures))
                 output = pixels = None
                 chunk += 1
                 if callback is not None and (not previewed or time.perf_counter() - progressed >= PROGRESS_SECONDS):
@@ -330,10 +337,17 @@ class ViduS3EditingModel:
                     edited.synchronize()  # chunks ahead of it: the frames would wait in its queue (capture to screen 1.6 s instead of ~0.5)
                 read = following if not source.live else reader.read()
             keep = chunk > warmup and not self._interrupt  # Early Stop keeps what was edited (the recording replaces the live item), Abort nothing
+            if upsampler is not None and keep:
+                writer.close()  # (the last chunks handed to the upsampler)
+                reader.close()
+                writer = None
+                upsampler.close()  # (its last chunks published)
         finally:
             if writer is not None:
                 writer.close()
                 reader.close()
+            if upsampler is not None:
+                upsampler.close(abort=True)
             self.backbone.close_cache()  # (parks the chunk tables too)
             self._tables = {}
             path = stream.close(keep=keep)

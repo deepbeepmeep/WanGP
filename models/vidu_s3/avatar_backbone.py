@@ -78,35 +78,45 @@ def state_tensors(owner, name, build, device):
 class StepSet:
     """A chunk's buffers (Shared.sets): the RoPE tables of the chunk and of the cache, filled once per chunk, the rows its pass writes in the
     caches and its modulation rows, set for each step (prepare_step), with the video cache rows it keeps (write). Contents undefined until
-    then."""
+    then. Its tensors are views of one buffer (flat): a set is copied whole into another (Shared.select)."""
     def __init__(self, frame_rows, shape, empty):
-        table = lambda rows: empty((1, rows, 1, shape[1] // 2, 2), torch.float32)
-        self.video_table, self.history_table = table(BODY_FRAMES * frame_rows), table(CACHE_FRAMES * frame_rows)
-        self.audio_table, self.audio_history_table = table(BODY_AUDIO), table(AUDIO_CACHE)
-        self.video_write = empty((BODY_FRAMES * frame_rows,), torch.long)
-        self.audio_write = empty((BODY_AUDIO,), torch.long)
-        self.step_rows = empty((4,), torch.long)  # the video modulation rows of the step (scale, gate, mlp scale, mlp gate)
+        table = lambda rows: ((1, rows, 1, shape[1] // 2, 2), torch.float32)
+        # the video modulation rows of the step (step_rows: scale, gate, mlp scale, mlp gate); every view's bytes are a multiple of 8
+        layout = {"video_table": table(BODY_FRAMES * frame_rows), "history_table": table(CACHE_FRAMES * frame_rows), "audio_table": table(BODY_AUDIO),
+                  "audio_history_table": table(AUDIO_CACHE), "video_write": ((BODY_FRAMES * frame_rows,), torch.long),
+                  "audio_write": ((BODY_AUDIO,), torch.long), "step_rows": ((4,), torch.long)}
+        sizes = [math.prod(view_shape) * dtype.itemsize for view_shape, dtype in layout.values()]
+        self.flat, offset = empty((sum(sizes),), torch.uint8), 0
+        for (name, (view_shape, dtype)), size in zip(layout.items(), sizes):
+            setattr(self, name, self.flat[offset:offset + size].view(dtype).view(view_shape))
+            offset += size
         self.write = None
 
     def tensors(self):
-        return [self.video_table, self.history_table, self.audio_table, self.audio_history_table, self.video_write, self.audio_write, self.step_rows]
+        return [self.flat]
 
 
 class Shared:
     """The buffers the blocks share for a video, registered as the state of their CUDA graphs: the video and audio attention buffers, the
-    audio stream's tokens, two StepSets (chunks of even and odd index: a joint pass runs two chunks, block by block, each reading its own;
-    the blocks take the parity) and with an INT8 cache, q8: the chunk's raw keys and values quantized before they go to their rows."""
+    audio stream's tokens, two StepSets (chunks of even and odd index: a joint pass runs two chunks, block by block, each with its own) and
+    the one the blocks read (active: the step's set copied into it before each block call, select(), so that both parities replay the same
+    graphs: half the graphs to capture) and with an INT8 cache, q8: the chunk's raw keys and values quantized before they go to their rows."""
     def __init__(self, frame_rows, scratch_rows, audio_rows, hidden, shape, empty, q8=False, caption_rows=0):
         self.scratch = tuple(empty((scratch_rows, *shape), torch.bfloat16) for _ in range(2))
         self.caption_valid = empty((caption_rows,), torch.bool)  # PADDED_CAPTION: the caption's rows (the others are padding)
         self.audio_scratch = tuple(empty((audio_rows, *shape), torch.bfloat16) for _ in range(2))
         self.audio_x = empty((BODY_AUDIO, hidden), torch.bfloat16)  # the audio stream's tokens
         self.sets = (StepSet(frame_rows, shape, empty), StepSet(frame_rows, shape, empty))
+        self.active = StepSet(frame_rows, shape, empty)
         rows = BODY_FRAMES * frame_rows
         self.q8 = [] if not q8 else [empty((rows, *shape), torch.int8), empty((rows, shape[0], shape[1] // attention_kit.GROUP), torch.float16)]
 
     def tensors(self):
-        return [*self.scratch, *self.audio_scratch, self.audio_x, *self.sets[0].tensors(), *self.sets[1].tensors(), *self.q8, self.caption_valid]
+        return [*self.scratch, *self.audio_scratch, self.audio_x, *self.sets[0].tensors(), *self.sets[1].tensors(), *self.active.tensors(), *self.q8, self.caption_valid]
+
+    def select(self, parity):
+        """The blocks read the StepSet of the chunk of this parity (a copy of a few MB)."""
+        self.active.flat.copy_(self.sets[parity].flat)
 
 
 class VideoCache:
@@ -152,6 +162,44 @@ class VideoCache:
         else:
             self.ring.store(index, self.handles[index], current=True, rows=slice(0, self.written), skip=skip)
             self.stored.add(index)
+
+    def save(self, kept=None):
+        """The video's state (the rows written in the blocks stored) copied to RAM (into the RAM kept from its previous save, or new), for
+        another video to use the cache meanwhile: restore() writes it back."""
+        rows = slice(0, self.written)
+        if not self.stored:  # (put aside before its first chunk)
+            copy = None if kept is None else kept["copy"]
+        elif self.ring is not None:
+            copy = self.ring.save(None if kept is None else kept["copy"], rows)
+        else:
+            copy = kept["copy"] if kept is not None else [[torch.empty(shape, dtype=dtype, device="cpu") for shape, dtype in self.shapes] for _ in range(self.blocks)]
+            for index in self.stored:
+                for target, source in zip(copy[index], self.handles[index]):
+                    target[rows].copy_(source[rows])
+        return {"copy": copy, "stored": set(self.stored), "written": self.written}
+
+    def restore(self, kept):
+        """The state save() copied comes back (that of the video using the cache meanwhile replaced)."""
+        self.stored, self.written, self.write = set(kept["stored"]), kept["written"], None
+        if not self.stored:
+            return
+        if self.ring is not None:
+            self.ring.restore(kept["copy"], skip=slice(min(self.written, self.cache_rows), self.rows))
+            return
+        rows = slice(0, self.written)
+        for index in self.stored:
+            for target, source in zip(self.handles[index], kept["copy"][index]):
+                target[rows].copy_(source[rows])
+
+    def fresh(self):
+        """Another video uses the cache (the state of the one using it saved): nothing of it stored yet. The blocks keep the tensors they
+        read (the ring's, the ones CUDA graphs adopted)."""
+        self.stored, self.written, self.write = set(), 0, None
+
+    def drop(self, kept):
+        """The RAM of a state save() copied goes."""
+        if self.ring is not None and kept is not None and kept["copy"] is not None:
+            kept["copy"].release()
 
     def park(self):
         """The end of a video, the cache kept for the next one (the same sizes): the ring parked (its VRAM given back, its tensors and the
@@ -215,11 +263,11 @@ class AvatarAttention(nn.Module):
         rv = self._heads(self.v_proj, r)
         return self.x_proj(attend(rq, rk, rv).flatten(1)), KV(rk, rv)
 
-    def audio(self, a, tokens, history, captions, parity):
+    def audio(self, a, tokens, history, captions):
         """a: the modulated audio tokens of the chunk. They attend to the cached chunks' audio (history rows of this block's audio cache,
         rotated at their positions), to themselves and to the caption (captions rows); their rotated keys and values go to audio_kv for the
         video, their raw ones to the audio cache rows shared.audio_write (spare rows past the cache when the step keeps nothing). -> (output,)"""
-        shared, tables = self.shared, self.shared.sets[parity]
+        shared, tables = self.shared, self.shared.active
         keys, values = shared.audio_scratch
         if history:
             ops.rounded_norm_rope_(keys[None, :history], tables.audio_history_table[:, :history], source=self.audio_cache[0][None, :history])
@@ -238,12 +286,12 @@ class AvatarAttention(nn.Module):
         self.audio_cache[1].index_copy_(0, rows, v)
         return (out,)
 
-    def forward(self, x, references, history, audio_tokens, captions, cache, parity):
+    def forward(self, x, references, history, audio_tokens, captions, cache):
         """x: the modulated video tokens of the chunk. Its keys and values attend with those of the references, of the cached frames (history
         rows of this block's cache: its VideoCache tensors, rotated at their positions straight into the shared attention buffer), of the
         chunk's audio and of the caption; the chunk's raw keys and values go to the cache rows shared.video_write (spare rows past the cache
         when the step keeps nothing: one CUDA graph serves every step)."""
-        shared, tables = self.shared, self.shared.sets[parity]
+        shared, tables = self.shared, self.shared.active
         keys, values = shared.scratch
         tokens = len(x)
         table = tables.video_table[:, :tokens]
@@ -315,16 +363,16 @@ class AvatarBlock(nn.Module):
     def reference(self, r, table, ids):
         return r, self._stream(r, self.x_modulation_offset.rows(flat=True), self.self_attention.reference, self.x_mlp, table, ids)[0]
 
-    def forward(self, x, references, history, audio_tokens, audio_history, captions, audio, cache, parity):
+    def forward(self, x, references, history, audio_tokens, audio_history, captions, audio, cache):
         """One step of the chunk's video tokens x (updated in place); with audio (the chunk's first step), the audio stream of this block runs
         first on the shared audio tokens (the video attends to its keys). Integers, a flag and the block's video cache tensors (VideoCache)
         besides x, the step's modulation rows read through shared.step_rows and the cache rows written through shared.video_write: two CUDA
         graphs per block (with and without the audio stream) serve every step of a chunk."""
         shared = self.self_attention.shared
         if audio:
-            self._stream(shared.audio_x[:audio_tokens], self.a_modulation_offset.rows(), self.self_attention.audio, self.a_mlp, audio_tokens, audio_history, captions, parity)
-        table = tuple(rows.index_select(0, shared.sets[parity].step_rows) for rows in self.x_modulation_offset.rows(flat=True))
-        vx = self.self_attention(modulate(x, table_rows(table, 0)), references, history, audio_tokens, captions, cache, parity)
+            self._stream(shared.audio_x[:audio_tokens], self.a_modulation_offset.rows(), self.self_attention.audio, self.a_mlp, audio_tokens, audio_history, captions)
+        table = tuple(rows.index_select(0, shared.active.step_rows) for rows in self.x_modulation_offset.rows(flat=True))
+        vx = self.self_attention(modulate(x, table_rows(table, 0)), references, history, audio_tokens, captions, cache)
         modulate(vx, table_rows(table, 1), residual=x)
         vx = None
         modulate(self.x_mlp(modulated(x, table_rows(table, 2))), table_rows(table, 3), residual=x)
@@ -365,9 +413,14 @@ class ViduS3AvatarBackbone(nn.Module):
         self.a_embed = nn.Sequential(nn.Linear(config["dac_channels"] + config["speech_channels"], hidden, dtype=dtype), RMSNorm(hidden, dtype=dtype))
         self.c_embed = CaptionEmbedding(config["text_dim"], hidden, dtype)
         self.vidu_blocks = nn.ModuleList(AvatarBlock(hidden, heads, ffn, i == depth - 1, config["reference_embeddings"], dtype) for i in range(depth))
+        for block in self.vidu_blocks:  # a chunk's graphs (its steps with and without the audio stream, the last joined with the next chunk's
+            block._mm_graph_keys = 16  # first) for each place of the block's weights (a streamed block's two slots, its place when kept in VRAM)
         self.final_layer = FinalLayer(hidden, self.channels, dtype)
         self._interrupt_check = None
         self.shared = self.video_cache = None
+        # videos made in turns (open_cache(video=...), use()): video -> its state put aside in RAM (None before it is), and the video whose
+        # state the caches hold
+        self.videos, self.video = {}, None
         runtime.next_block(self.a_embed[0], self.patch_embed[0])  # the audio embedding, then the video's, then the tower
         runtime.next_block(self.patch_embed[0], self.vidu_blocks[0])
 
@@ -405,11 +458,22 @@ class ViduS3AvatarBackbone(nn.Module):
                 return None
         return len(tokens)
 
-    def open_cache(self, frame_rows, caption_rows, reference_rows, device, q8=False):
+    def open_cache(self, frame_rows, caption_rows, reference_rows, device, q8=False, video=None):
         """The state of a video: every block's caches (raw keys and values of CACHE_FRAMES frames of frame_rows tokens, in rows: the head, the
         first chunk, then a ring of WINDOW_CHUNKS chunks, a VideoCache, 16-bit or q8; and of their AUDIO_CACHE audio tokens, laid out alike),
         its chunk audio and caption (up to caption_rows tokens) and reference images' (up to reference_rows tokens) keys and values, and the
-        shared buffers, registered as the state of the blocks' CUDA graphs."""
+        shared buffers, registered as the state of the blocks' CUDA graphs. video: its key, when several videos are made in turns (a chunk
+        of one, then of another: use() before each chunk): they share these caches (the same sizes), the state of the one waiting put aside
+        in RAM."""
+        if self.videos:  # other videos are being made: this one takes the caches, the state of the one using them put aside
+            if (self.video_cache.frame_rows, self.video_cache.q8) != (frame_rows, q8):
+                raise ValueError("Vidu S3 Avatar videos made in turns share their caches: they need the same size and KV cache precision")
+            self._put_aside()
+            self.video_cache.fresh()
+            self.reserve(caption_rows, reference_rows)
+            self.videos[video], self.video = None, video
+            return
+        self.videos, self.video = {video: None}, video
         shape = (self.num_heads, self.head_dim)
         if self.video_cache is not None and (self.video_cache.frame_rows, self.video_cache.q8) != (frame_rows, q8):
             self.video_cache.release()  # the cache of another size: its graphs go
@@ -463,9 +527,44 @@ class ViduS3AvatarBackbone(nn.Module):
         shared.video_write.copy_(torch.arange(video_row, video_row + len(shared.video_write), device=shared.video_write.device))
         shared.audio_write.copy_(torch.arange(audio_row, audio_row + len(shared.audio_write), device=shared.audio_write.device))
 
-    def close_cache(self):
+    def _put_aside(self):
+        """The state of the video using the caches (its cache rows and audio cache rows) copied to RAM, into the RAM it had (or new), for
+        another video to use them."""
+        if self.video is None:
+            return
+        kept = self.videos[self.video] or {}
+        audio = kept.get("audio") or [tuple(torch.empty((AUDIO_CACHE, *tensor.shape[1:]), dtype=tensor.dtype, device="cpu") for tensor in block.self_attention.audio_cache)
+                                      for block in self.vidu_blocks]
+        for saved, block in zip(audio, self.vidu_blocks):
+            for target, source in zip(saved, block.self_attention.audio_cache):
+                target.copy_(source[:AUDIO_CACHE])
+        self.videos[self.video], self.video = {"cache": self.video_cache.save(kept.get("cache")), "audio": audio}, None
+
+    def use(self, video):
+        """Before a chunk of video (one of the videos made in turns): the caches hold its state. True when they held another video's (put
+        aside, the state of video written back): the caller encodes its caption and reference images again (their buffers are shared)."""
+        if video is self.video:
+            return False
+        self._put_aside()
+        kept = self.videos[video]
+        self.video_cache.restore(kept["cache"])
+        for saved, block in zip(kept["audio"], self.vidu_blocks):
+            for target, source in zip(block.self_attention.audio_cache, saved):
+                target[:AUDIO_CACHE].copy_(source)
+        self.video = video
+        return True
+
+    def close_cache(self, video=None):
         """The end of a video: the caches give their VRAM back, their tensors and the CUDA graphs reading them kept for the next video of the
-        same sizes (cuda_graphs.park_state, VideoCache.park)."""
+        same sizes (cuda_graphs.park_state, VideoCache.park). While other videos made in turns go on, they keep the caches (the RAM of its
+        state put aside goes)."""
+        kept = self.videos.pop(video, None)
+        if kept is not None:
+            self.video_cache.drop(kept["cache"])
+        if self.video is video:
+            self.video = None
+        if self.videos:
+            return
         cuda_graphs.park_state(self)
         for block in self.vidu_blocks:
             attention = block.self_attention
@@ -485,8 +584,8 @@ class ViduS3AvatarBackbone(nn.Module):
         """forward() of several steps [(video, step, rows, audio, parity)] of different chunks in one pass over the blocks (a joint pass across
         chunks: a chunk's last step, then the next chunk's first step, which reads the cache rows the first wrote in the same block): each
         block runs them in their order, as if they ran one after the other (the same calls in the same order for every block), its weights
-        loaded once; each step reads its chunk's StepSet (parity), set by prepare_step. At most one step runs the audio stream (the shared
-        audio tokens). Returns their velocities (FP32), None when interrupted."""
+        loaded once; each step reads its chunk's StepSet (parity), set by prepare_step and selected before each block call. At most one step
+        runs the audio stream (the shared audio tokens). Returns their velocities (FP32), None when interrupted."""
         cache, states = self.video_cache, []
         for audio in (item[3] for item in items if item[3] is not None):  # the audio first, then the video of every step: a fixed order of
             self.shared.audio_x[:len(audio)] = self.a_embed(audio.to(torch.bfloat16))  # blocks whatever the steps (runtime.next_block)
@@ -496,7 +595,8 @@ class ViduS3AvatarBackbone(nn.Module):
             for state in states:
                 x, _, rows, audio, parity = state
                 cache.begin(self.shared.sets[parity].write)
-                state[0] = block(x, rows.references, rows.history, rows.audio, rows.audio_history, rows.captions, audio, cache.block(index), parity)
+                self.shared.select(parity)
+                state[0] = block(x, rows.references, rows.history, rows.audio, rows.audio_history, rows.captions, audio, cache.block(index))
                 cache.commit(index)
             if self._interrupted():
                 return None

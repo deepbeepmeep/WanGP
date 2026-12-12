@@ -1,0 +1,39 @@
+{
+    "dit": {
+        "model_channels": 1536,
+        "cond_channels": 1024,
+        "num_blocks": 30,
+        "num_heads": 12,
+        "mlp_ratio": 5.3334,
+        "rope_freq": [1.0, 10000.0]
+    },
+    "point": {
+        "point_channels": 1024,
+        "point_heads": 16,
+        "point_perceiver_blocks": 4,
+        "point_query_frequencies": 16,
+        "point_residual_blocks": 1,
+        "point_conditioning_width": 1024,
+        "point_adapter_rank": 1024
+    },
+    "camera_channels": 2048,
+    "stages": {
+        "ss_flow": {"in_channels": 8, "out_channels": 8, "resolution": 16},
+        "geo_flow": {"in_channels": 32, "out_channels": 32, "resolution": 32},
+        "tex_flow": {"in_channels": 64, "out_channels": 32, "resolution": 32}
+    },
+    "sigma_min": 1e-05,
+    "samplers": {
+        "structure": {"guidance_strength": 7.5, "guidance_rescale": 0.7, "guidance_interval": [0.6, 1.0], "rescale_t": 5.0},
+        "geometry": {"guidance_strength": 7.5, "guidance_rescale": 0.5, "guidance_interval": [0.6, 1.0], "rescale_t": 3.0},
+        "texture": {"guidance_strength": 3.0, "guidance_rescale": 0.0, "guidance_interval": [0.6, 0.9], "rescale_t": 3.0}
+    },
+    "image_height": 512,
+    "geometry_resolution": 512,
+    "texture_resolution": 512,
+    "hole_perimeters": [0.03, 1.0],
+    "remesh_band": 1.0,
+    "min_component_area": 1e-05,
+    "texture_pad": 0.02,
+    "max_views": 16
+}

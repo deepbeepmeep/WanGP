@@ -1,0 +1,140 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+"""The avatar's model (Vidu S3 Avatar Mini) in an offload object of the plugin's own, beside the queue's model slot, and WanGP's GPU lock
+shared by the session's models."""
+import contextlib
+import threading
+
+import torch
+
+REGISTRY_NAME = "avatar_face"
+GUEST_PROFILE = 3.5  # the generations made during a session (Deepy's, the user's): Profile 3+, none of the reserved RAM keeping the session's models
+
+
+class GpuHolds:
+    """WanGP's GPU lock, held while any of the session's models works (the avatar's chunks, the voice's lines): Deepy and the queue's
+    generations wait for it, a running generation pausing at its next step when the avatar needs it. Given back when they are all done, the
+    avatar staying loaded: the next process taking the GPU calls make_room (Face.make_room: the avatar leaves VRAM, its weights kept in
+    reserved RAM)."""
+    PROCESS, NAME = "avatar", "Avatar"
+
+    def __init__(self, deepy, make_room):
+        self.deepy, self.make_room = deepy, make_room
+        self.users, self.held, self.lock = set(), False, threading.Lock()
+
+    def hold(self, user):
+        with self.lock:
+            self.users.add(user)
+            if not self.held:
+                self.deepy.acquire_gpu(self.PROCESS, self.NAME)
+                self.held = True
+
+    def free(self, user):
+        with self.lock:
+            self.users.discard(user)
+            if self.held and not self.users:
+                self.deepy.release_gpu(self.PROCESS, self.NAME, on_take=self.make_room)
+                self.held = False
+
+    @contextlib.contextmanager
+    def holding(self, user):
+        self.hold(user)
+        try:
+            yield
+        finally:
+            self.free(user)
+
+    def close(self):
+        with self.lock:
+            self.users.clear()
+            if self.held:
+                self.deepy.release_gpu(self.PROCESS, self.NAME)
+                self.held = False
+            else:
+                self.deepy.forget_gpu(self.PROCESS)
+
+
+class Face:
+    """Vidu S3 Avatar Mini, loaded by WanGP into an offload object of the plugin's own (registered for WanGP's unload tool) and kept from a
+    session's first run to its end: the queue's model slot stays free for generations, the runs of every character use it."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+        self.model = self.offloadobj = self.model_type = self.config = self.profile = None
+        self.lock = threading.Lock()
+
+    def load(self, model_type, config, profile):
+        """model_type: the Weights setting's model (one per format); config: its loading config. Its backbone loads in INT8 whatever WanGP's
+        Model Weights setting (the other models' files are 4-bit)."""
+        from shared.utils import offload_registry
+        with self.lock:
+            if self.model is not None and (self.model_type, self.config, self.profile) == (model_type, config, profile):
+                return
+            self._release()
+            self.model, self.offloadobj = self.plugin.load_models(model_type, override_profile=profile, output_type="video", config_id=config, track_as_main=False,
+                                                                  overrides={"transformer_quantization": "int8"})
+            self.model_type, self.config, self.profile = model_type, config, profile
+            offload_registry.register_offloadobj(REGISTRY_NAME, self.offloadobj, self.release)
+
+    def _fitted(self, portrait, resolution, model_type):
+        """The portrait fitted to the resolution as WanGP fits a Start Image: (image, height, width)."""
+        from PIL import Image, ImageOps
+        from shared.utils.utils import calculate_dimensions_and_resize_image
+        model_def = self.plugin.get_model_def(model_type)
+        width, height = (int(value) for value in resolution.split("x"))
+        fit_canvas = 2 if model_def.get("lock_resolutions", False) else self.plugin.server_config.get("fit_canvas", 0)
+        image = ImageOps.exif_transpose(Image.open(portrait)).convert("RGB")
+        return calculate_dimensions_and_resize_image(image, height, width, fit_canvas, fit_canvas == 2, block_size=model_def.get("vae_block_size", 16))
+
+    def size(self, portrait, resolution, model_type):
+        """The (height, width) of a run of portrait at resolution: runs of one size are made in turns (they share the model's caches)."""
+        return tuple(self._fitted(portrait, resolution, model_type)[1:])
+
+    def generate(self, portrait, audio, prompt, resolution, seed, frames, kv_cache, upscale):
+        """A run: returns when its audio (a LiveFeed's address) ends. The portrait is fitted to the resolution as WanGP fits a Start Image;
+        kv_cache: the model's KV Cache setting; upscale: the DLSS 5 upsampling value the model applies to its frames ("": none), its files
+        downloaded the first time."""
+        from postprocessing import spatial_upsamplers
+        from shared.attention import attention_shared_state
+        from shared.utils.default_device import call_with_default_device
+        from shared.utils.download import process_files_def
+        from shared.utils.utils import convert_image_to_tensor
+        model_def = self.plugin.get_model_def(self.model_type)
+        image, height, width = self._fitted(portrait, resolution, self.model_type)
+        if upscale:
+            spatial_upsamplers.download_for_value(upscale, process_files_def)
+        upsampling = {"spatial": upscale, "temporal": "", "spatial_parameters": {}, "temporal_parameters": {}} if upscale else None
+        with torch.no_grad(), attention_shared_state():
+            call_with_default_device(model_def, self.model_type, self.model.generate, input_prompt=prompt, image_start=convert_image_to_tensor(image), audio_guide=audio,
+                                     height=height, width=width, frame_num=frames, seed=seed, custom_settings={"live_audio": "off", "kv_cache": kv_cache},
+                                     model_upsampling=upsampling)
+
+    def encode_directions(self, captions):
+        """Encodes the captions of directions to come into the model's text encoder cache, in one pass: the chunk that takes each one finds
+        it there instead of running the text encoder on the voice's way. The caller holds the GPU (the session's turn)."""
+        from shared.attention import attention_shared_state
+        from shared.utils.default_device import call_with_default_device
+        model = self.model
+        with torch.no_grad(), attention_shared_state():
+            call_with_default_device(self.plugin.get_model_def(self.model_type), self.model_type, model.text_encoder_cache.encode, model.text_encoder.encode,
+                                     list(dict.fromkeys(captions)), device=model.device, parallel=True)
+
+    def make_room(self):
+        """Another process takes the GPU (Deepy, a generation): the avatar leaves VRAM at once (MMGP's suspend: its weights come back from
+        reserved RAM at its next chunk, its CUDA graphs kept). Parked instead, it kept its 22 GB until asked, and on a discrete GPU a
+        language model's experts are placed in the free VRAM alone (parked VRAM counts on shared-memory GPUs only): Deepy decoded with 1-4 %
+        of its experts in VRAM, at a third of its speed."""
+        if self.offloadobj is not None:
+            self.offloadobj.suspend()
+
+    def release(self):
+        with self.lock:
+            self._release()
+
+    def _release(self):
+        from mmgp import offload
+        from shared.utils import offload_registry
+        if self.offloadobj is not None:
+            offload_registry.unregister_offloadobj(REGISTRY_NAME, self.offloadobj)
+            self.offloadobj.release()
+            offload.flush_torch_caches()
+        self.model = self.offloadobj = self.model_type = self.config = self.profile = None

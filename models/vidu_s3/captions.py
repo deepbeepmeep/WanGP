@@ -38,23 +38,42 @@ AVATAR_HEADINGS = ("Multimodal Input Description", "Visual Style", "Static Descr
 _AVATAR_HEADING = re.compile(r"^\s*(?:#\s*)?(" + "|".join(map(re.escape, AVATAR_HEADINGS)) + r")\s*:?\s*$", re.IGNORECASE)
 
 
-def build_avatar_caption(prompt, reference_count=0, seconds=None, continuing=False):
+def build_avatar_caption(prompt, reference_count=0, seconds=None, continuing=False, references=None):
     """An Avatar segment's seven-section caption: its sections restored as headings (written bare in WanGP prompts, whose # lines are
     comments), or a plain direction placed in a generic caption of the seven sections: the person and setting of the first frame, or for a
-    part that continues the video (continuing: a live instruction) as they are now (a "first frame" caption brings back a setting changed since)."""
+    part that continues the video (continuing: a live instruction) as they are now (a "first frame" caption brings back a setting changed since).
+    references: what each reference image is, [{"description", "use": "prop" | "garment" | "background"}] for <Image1>...: each one is then
+    declared as Vidu S3 was trained (described, its own subject or scene, bound fully_preserved to its image), the direction naming it by that
+    label; without them, each image is used as the direction describes."""
     lines = prompt.replace("\r", "").strip().split("\n")
     if any(_AVATAR_HEADING.match(line) for line in lines):
         canonical = {name.lower(): name for name in AVATAR_HEADINGS}
         return "\n".join(f"# {canonical[match.group(1).lower()]}" if (match := _AVATAR_HEADING.match(line)) else line for line in lines)
     direction = " ".join(line.strip() for line in lines if line.strip())
-    images = [f"<Image{i}>: Reference image {i}, used as the direction describes." for i in range(1, reference_count + 1)] or ["None"]
-    retention = [f"<Image{i}>: partially_preserved, only for what the direction takes from reference image {i}." for i in range(1, reference_count + 1)] or ["None"]
     timing = f"At 0.0-{seconds:.1f} seconds, " if seconds else ""
     source = "the video so far" if continuing else "the first frame"
+    subjects, scenes = [f"<Subject1>: The person {'in' if continuing else 'from'} {source}, with the same identity, face, hair and clothing as now."], [f"<Scene1>: The current setting of {source}, which stays in place."]
+    if references:
+        labels, images, retention = {}, [], []
+        for number, reference in enumerate(references, 1):
+            entities = scenes if reference["use"] == "background" else subjects
+            label = f"<{'Scene' if entities is scenes else 'Subject'}{len(entities) + 1}>"
+            description = reference["description"].strip().rstrip(".")
+            labels[number] = label
+            entities.append(f"{label}: {description[:1].upper()}{description[1:]}, as in <Image{number}>.")
+            images.append(f"<Image{number}>: {description}.")
+            retention.append(f"{label}: <Image{number}> fully_preserved - {description}")
+        direction = re.sub(r"<Image(\d+)>", lambda match: labels.get(int(match.group(1)), match.group(0)), direction)
+        # a prop held at chest height leaves a head-and-shoulders frame through its lower edge: it is said where it is held
+        props = [labels[number] for number, reference in enumerate(references, 1) if reference["use"] == "prop" and labels[number] in direction]
+        if props:
+            direction += f" {' and '.join(props)} {'is' if len(props) == 1 else 'are'} held up beside <Subject1>'s face at shoulder height, fully inside the frame and facing the camera, without covering <Subject1>'s face."
+    else:
+        images = [f"<Image{i}>: Reference image {i}, used as the direction describes." for i in range(1, reference_count + 1)] or ["None"]
+        retention = [f"<Image{i}>: partially_preserved, only for what the direction takes from reference image {i}." for i in range(1, reference_count + 1)] or ["None"]
     return "\n".join(["# Multimodal Input Description", *images, "",
                       "# Visual Style", f"A photorealistic video keeping the look, lighting and atmosphere of {source}.", "",
-                      "# Static Description", f"<Subject1>: The person {'in' if continuing else 'from'} {source}, with the same identity, face, hair and clothing as now.",
-                      f"<Scene1>: The current setting of {source}, which stays in place.", "",
+                      "# Static Description", *subjects, *scenes, "",
                       "# Retention Analysis", *retention, "",
                       "# Shot Overview", f"In <Scene1>, <Subject1> speaks to the camera. {direction}".strip(), "",
                       "# Dynamic Description", f"{timing}the camera stays fixed in the current framing. {direction} While speaking, <Subject1>'s mouth and jaw "

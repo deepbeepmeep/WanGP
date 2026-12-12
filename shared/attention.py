@@ -751,8 +751,11 @@ def pay_attention(
         hnd = [t.transpose(1, 2) for t in qkv_list]
         qkv_list.clear()
         return sparge_core.attention(hnd, attention_mask, mode=mode, recycle_q=recycle_q).transpose(1, 2)
+    # Sage2's 256-wide kernel accepts explicit masks but has no native causal mode.
+    # Build causal rows in bounded chunks through the shared masked backend.
     if (attention_mask is not None or window_size != (-1, -1) and mode != "flash"
-            or causal and mode not in ("sage", "sage2", "sdpa", "flash")):
+            or causal and mode not in ("sage", "sage2", "sdpa", "flash")
+            or causal and mode == "sage2" and qkv_list[0].size(-1) == 256):
         return _constrained_attention(qkv_list, attention_mask, causal, window_size, q_lens, k_lens, softmax_scale, dropout_p, mode, deterministic)
     if mode == "sol3" or mode == "sol" and sol_tau is not None:
         q,k,v = qkv_list

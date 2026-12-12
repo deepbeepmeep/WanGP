@@ -39,6 +39,8 @@ def _dense(tensor):
 def copy_(dst, src, non_blocking=False):
     """dst.copy_(src) for tensors of the same shape, without a temporary above STAGING_BYTES."""
     size = dst.numel() * max(dst.element_size(), src.element_size())  # a temporary of either side (dtype conversions stage in the source's)
+    if dst.device.type == src.device.type == "cpu":
+        return ram_copy_(dst, src)  # (on this thread alone: PyTorch's CPU threads spin after a copy)
     if dst.device == src.device or size <= STAGING_BYTES or dst.stride() == src.stride() and dst.dtype == src.dtype and _dense(dst):
         return dst.copy_(src, non_blocking=non_blocking)  # no temporary, or one below STAGING_BYTES
     rows = dst.shape[0]

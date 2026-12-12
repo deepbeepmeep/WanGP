@@ -793,7 +793,9 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         identity = python_sandbox.apps.manifest_identity(target) if apps_on else None
         if apps_on and action == "write_text" and arguments.get("mode", "create") == "create" and (identity is not None or python_sandbox.apps.is_starter(target)):
             arguments["mode"] = "overwrite"  # a starter file nobody changed, or the app's manifest (its id and version are kept): replacing loses nothing
-        result = run_io(action, dict(arguments))
+        from shared.deepy.memory import checked_write
+        with checked_write(policy, action, arguments):  # a note of Deepy Prime's memory keeps its format
+            result = run_io(action, dict(arguments))
         if apps_on:
             python_sandbox.apps.restore_identity(target, identity)
             if identity is not None and (problem := python_sandbox.apps.manifest_problem(target)):

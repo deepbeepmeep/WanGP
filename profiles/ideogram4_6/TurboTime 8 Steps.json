@@ -1,0 +1,10 @@
+{
+    "activated_loras": [
+        "https://huggingface.co/DeepBeepMeep/Ideogram4/resolve/main/loras/ideogram_4_turbotime_v1.safetensors"
+    ],
+    "loras_multipliers": "1",
+    "num_inference_steps": 8,
+    "sample_solver": "euler",
+    "profile_priority": 20,
+    "help": "TurboTime at 8 steps: the most conservative choice, but only slightly faster than the native 12 steps (the LoRA makes each step a little slower). TurboTime is an experimental community transfer of the Ideogram 4 TurboTime LoRA to Ideogram 4.6."
+}

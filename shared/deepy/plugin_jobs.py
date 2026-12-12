@@ -28,7 +28,7 @@ from shared.utils.gallery_sources import GALLERY_SOURCES, MESH_IMPORT_EXTENSIONS
 from shared.utils.media_imports import persist_gallery_import
 from shared.utils.media_settings import peek_settings
 from shared.utils.mesh_outputs import import_mesh_file
-from shared.utils.workspace_storage import STORAGE_KEY, background_gallery
+from shared.utils.workspace_storage import STORAGE_KEY, background_gallery, background_workspace, recording_gallery
 from shared.utils.workspaces import load_gallery
 
 WORKSPACE_MODES = ("isolated", "temporary", "current")
@@ -86,10 +86,10 @@ def _progress_update(event) -> ProgressUpdate:
 class DeepyJob:
     """A plugin's Deepy request. Iterate events(), read result(), then close() it (or use it as a context manager)."""
 
-    def __init__(self, service, owner, prompt, paths, *, media_mode, session_dir, workspace, title, instructions="", assistant=None, thinking=True, beside_generation=False):
-        self.owner, self.prompt, self.media_mode, self.workspace, self.title = owner, prompt, media_mode, workspace, title
+    def __init__(self, service, owner, prompt, paths, *, media_mode, session_dir, workspace, title, instructions="", assistant=None, thinking=True, beside_generation=False, shared_memory=False, hold=False):
+        self.owner, self.prompt, self.media_mode, self.workspace, self.title, self.hold = owner, prompt, media_mode, workspace, title, hold
         self.instructions = instructions
-        self.assistant, self.thinking, self.beside_generation = assistant, thinking, beside_generation
+        self.assistant, self.thinking, self.beside_generation, self.shared_memory = assistant, thinking, beside_generation, shared_memory
         self.session_dir = session_dir
         self._service, self._paths = service, paths
         root = session_store.sessions_root() / ".plugin-jobs"
@@ -107,12 +107,14 @@ class DeepyJob:
         self._text, self._reply, self._tools, self._status, self._outputs = "", "", {}, None, {}
         self._thoughts, self._thought_due, self._stats, self._stats_due = {}, 0.0, None, 0.0
         self._known, self._steers = set(), 0
+        self._turn_steers, self._replies, self._turn_replies = -1, 0, 0  # (hold) the steering messages a reported turn end covered; replies seen in all, at that end
         self.chat_events = False  # a page showing Deepy's window sets it: "chat" events then bring what that window needs
         self._thread = threading.Thread(target=self._run, name=f"Deepy job ({owner})", daemon=True)
         self._thread.start()
 
     def events(self, timeout: float | None = None) -> Iterator[SessionEvent]:
-        """Events until the job ends: queued, started, status, text, thought, stats, tool, progress, output, chat when `chat_events` is set, then done, cancelled or error."""
+        """Events until the job ends: queued, started, status, text, thought, stats, tool, progress, output, chat when `chat_events` is set,
+        turn (a held job: Deepy ended a turn, {"reply": its last plain-text message or ""}), then done, cancelled or error."""
         while True:
             event = self._events.get(timeout=timeout)
             yield event
@@ -128,11 +130,13 @@ class DeepyJob:
         return self._done.is_set()
 
     def steer(self, text: str) -> None:
-        """Send Deepy a message while it works on this job; it applies it at its next step, as a message typed in the Deepy chat does."""
+        """Send Deepy a message while it works on this job; it applies it at its next step, as a message typed in the Deepy chat does. In a
+        held job whose turn ended, the message starts Deepy's next turn."""
         if self._phase != "started" or self._done.is_set():
             raise RuntimeError("This Deepy job is not running: send the message with a new run() on the same session_dir.")
-        self._steers += 1
-        self._service.submit(str(text), f"{self._submission_id}-steer-{self._steers}", steering=True, author=self.owner)
+        number = self._steers + 1
+        self._service.submit(str(text), f"{self._submission_id}-steer-{number}", steering=True, author=self.owner)
+        self._steers = number  # (once its request runs: a held job never reports the end of a turn not started yet)
 
     def cancel(self) -> None:
         """Stop waiting for Deepy, or interrupt the request once it runs."""
@@ -207,6 +211,13 @@ class DeepyJob:
                 if state["phase"] == "cancelled":
                     return True
                 if state["phase"] == "finished" and (not self._steers or service._plugin_idle(self)):
+                    if self.hold and not self._cancel.is_set():  # a held job reports the turn's end and waits for steer() or cancel()
+                        if self._turn_steers != self._steers:
+                            self._scan(session, known, final=True)
+                            self._turn_steers, reply = self._steers, self._reply if self._replies != self._turn_replies else ""
+                            self._turn_replies = self._replies
+                            self._emit("turn", {"reply": reply})
+                        continue
                     # Steering interrupts the turn to continue with the new message: that is not a stop, and the job follows that work until Deepy is done.
                     return self._cancel.is_set() if self._steers else bool(state["interrupted"])
                 if self._cancel.is_set() and not stopping:
@@ -231,7 +242,7 @@ class DeepyJob:
         said = [block["text"] for block in blocks if block.get("type") == "markdown" and block.get("text")]
         text = "\n\n".join(said)
         if said and text != self._text:  # a compaction can take the turn's earlier messages out of the transcript: what was said stays said
-            self._reply = said[-1]
+            self._reply, self._replies = said[-1], self._replies + 1
             self._emit("text", {"text": text, "delta": text[len(self._text):] if text.startswith(self._text) else text, "last": self._reply})
             self._text = text
         now = float("inf") if final else time.monotonic()  # the last pass holds nothing back
@@ -268,6 +279,33 @@ def _sweep_scratch(root: Path) -> None:
 
 class PluginJobSupport:
     """Service side of plugin jobs (mixed into DeepyService)."""
+
+    def plugin_add_to_user_gallery(self, path):
+        path = os.path.abspath(os.fspath(path))
+        if not os.path.isfile(path):
+            raise FileNotFoundError(path)
+        with self._mutation_lock:
+            parked = getattr(self, "_plugin_parked", None)
+            workspace_id = parked["workspace_id"] if self._plugin_job is not None and parked else self.workspace_id
+            if self.workspaces.media_dir(workspace_id) is not None:
+                copy = self.workspaces.adopt(workspace_id, [path])[0]
+            else:
+                save_path = self.workspace_output_config(workspace_id)["save_path"]
+                Path(save_path).mkdir(parents=True, exist_ok=True)
+                copy, _reused = persist_gallery_import(path, save_path)
+            if workspace_id == self.workspace_id:  # the gallery shown
+                media_registry.mark_media_access(self.gallery.add_path(str(copy))["record"], "read")
+        if workspace_id == self.workspace_id:
+            self.publish("gallery", self.gallery_snapshot())
+        else:  # the user's workspace waits under a plugin job's: its own lists, saved when done
+            with background_workspace(self, workspace_id):
+                with self._mutation_lock:
+                    gen = recording_gallery(self._state["gen"])
+                    source = source_for_kind(self.gallery._detect_media_type(str(copy)))
+                    if os.path.normcase(str(copy)) not in {os.path.normcase(item) for item in gen[source.files_key]}:
+                        gen[source.files_key].append(str(copy))
+                        gen[source.settings_key].append(None)
+        return {"path": str(copy), "workspace": workspace_id}
 
     def plugin_workspaces(self) -> list[dict[str, Any]]:
         with self._mutation_lock:
@@ -393,11 +431,13 @@ class PluginJobSupport:
         controller = self._deps.controller
         parked = controller.park_conversation(self._state, job._scratch / "parked")
         parked["workspace_id"] = self.workspace_id
+        self._plugin_parked = parked  # (the user's own workspace while the job runs: add_to_user_gallery)
         try:
             opened = controller.open_external_session(self._state, job._session_folder, job.title, job.title or session_store.automatic_title(job.prompt))
             session = self._session
             session.plugin_instructions = job.instructions  # Prime's system prompt carries them for this job only
             session.plugin_thinking = job.thinking
+            session.shared_memory = job.shared_memory
             if job.assistant is not None:  # the session's own name and personality, saved with it (a resumed session keeps its own otherwise)
                 session.assistant_name, session.assistant_persona = str(job.assistant.get("name", "") or "").strip(), str(job.assistant.get("persona", "") or "").strip()
             parked["lease"] = session.storage_session_id
@@ -474,6 +514,7 @@ class PluginJobSupport:
     def _plugin_unpark(self, parked):
         self._session.plugin_instructions = ""  # never into the user's conversation
         self._session.plugin_thinking = True
+        self._session.shared_memory = True
         if "lease" in parked and parked["lease"] in self.workspaces.session_workspaces:
             self.workspaces.end_lease(parked["lease"])
         restored = self._deps.controller.unpark_conversation(self._state, parked)
@@ -536,14 +577,25 @@ class DeepyClient:
         return self._service.plugin_selected()
 
     def run(self, prompt: str, media=(), *, media_mode: str = "copy", session_dir: str | os.PathLike | None = None, workspace: str | None = None, title: str | None = None,
-            instructions: str | None = None, assistant: dict | None = None, thinking: bool = True, beside_generation: bool = False) -> DeepyJob:
+            instructions: str | None = None, assistant: dict | None = None, thinking: bool = True, beside_generation: bool = False, shared_memory: bool | str | os.PathLike = False,
+            hold: bool = False) -> DeepyJob:
         """Send a request to Deepy in its own session and return the running job (see docs/PLUGINS.md). instructions: rules added to Deepy Prime's
         system prompt for this job's session only (they survive context compaction, unlike the request); Deepy Zero ignores them. assistant:
         {"name", "persona"}, the session's own name and personality, saved with it. thinking: False answers without thinking first.
-        beside_generation: the job starts and ends while a generation runs (Deepy suspends it when it needs the GPU)."""
+        beside_generation: the job starts and ends while a generation runs (Deepy suspends it when it needs the GPU). shared_memory: the notes
+        Prime keeps across sessions: True for the user's, when Shared Memory is enabled in Deepy's settings, or a folder of the plugin's own
+        (created if missing); the session's own notes are always on. hold: the job stays open when Deepy ends its turn (a "turn" event):
+        steer() starts its next turn in the same session, with no return to the user's own conversation in between, until cancel() or close()."""
         prompt = str(prompt or "").strip()
         if not prompt:
             raise ValueError("The Deepy request is empty.")
+        if isinstance(shared_memory, (str, os.PathLike)):
+            shared_memory = Path(shared_memory).expanduser().resolve()
+            if shared_memory.exists() and not shared_memory.is_dir():
+                raise ValueError(f"shared_memory must be a folder: {shared_memory} is a file.")
+            shared_memory = str(shared_memory)
+        else:
+            shared_memory = bool(shared_memory)
         if media_mode not in MEDIA_MODES:
             raise ValueError(f"media_mode must be one of {', '.join(MEDIA_MODES)}.")
         session_dir = None if session_dir is None else Path(session_dir).expanduser().resolve()
@@ -558,7 +610,8 @@ class DeepyClient:
             raise RuntimeError(self.unavailable_reason)
         paths = self._service.plugin_resolve_media(list(media))
         return DeepyJob(self._service, self.owner, prompt, paths, media_mode=media_mode, session_dir=session_dir, workspace=workspace, title=title,
-                        instructions=str(instructions or "").strip(), assistant=assistant, thinking=bool(thinking), beside_generation=bool(beside_generation))
+                        instructions=str(instructions or "").strip(), assistant=assistant, thinking=bool(thinking), beside_generation=bool(beside_generation), shared_memory=shared_memory,
+                        hold=bool(hold))
 
     def import_media(self, path) -> dict[str, Any]:
         """Adds a file to the gallery Deepy shows (a running job's workspace while it runs) and returns its entry: id (the Gallery media id a
@@ -568,6 +621,11 @@ class DeepyClient:
             record = media_registry.mark_media_access(service.gallery.add_path(str(path))["record"], "read")
         service.publish("gallery", service.gallery_snapshot())
         return {"id": record["settings"]["gallery_media_ids"][0], "path": str(path), "kind": record["media_type"], "name": record["label"]}
+
+    def add_to_user_gallery(self, path) -> dict[str, Any]:
+        """Copies a file into the user's own gallery: the workspace the WanGP gallery shows (while a plugin job runs, the one it will show
+        again), as an import of the file in the gallery would. Returns {"path": the copy, "workspace": its workspace id}."""
+        return self._service.plugin_add_to_user_gallery(path)
 
     def release_vram(self, timeout: float = 120.0, beside_generation: bool = False) -> bool:
         """Take Deepy's model out of VRAM (its conversation stays, and comes back at its next request) once Deepy is idle: no job, request
@@ -585,6 +643,23 @@ class DeepyClient:
                 return False
             service._deps.controller.release_vram(service._state)
         return True
+
+    def acquire_gpu(self, process_id: str, name: str) -> None:
+        """WanGP's GPU for models a plugin runs itself, outside the queue: waits while another process (Deepy) holds it; a generation running
+        pauses at its next step, its models parked. A process that kept its models loaded (release_gpu(on_take)) gives way first."""
+        from shared.utils.process_locks import acquire_GPU_ressources
+        acquire_GPU_ressources(self._service._state, process_id, name, parks=True)
+
+    def release_gpu(self, process_id: str, name: str, on_take=None) -> None:
+        """Gives back WanGP's GPU that acquire_gpu() took. on_take(): called once by the next process taking it (to park the plugin's models,
+        which stay loaded)."""
+        from shared.utils.process_locks import release_GPU_ressources
+        release_GPU_ressources(self._service._state, process_id, keep_resident=on_take is not None, process_name=name, release_vram_callback=on_take)
+
+    def forget_gpu(self, process_id: str) -> None:
+        """Drops the on_take() of the process' last release_gpu() (its models released meanwhile)."""
+        from shared.utils.process_locks import unregister_GPU_resident
+        unregister_GPU_resident(self._service._state, process_id)
 
     @contextlib.contextmanager
     def turn(self, cancelled=lambda: False):

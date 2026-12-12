@@ -33,7 +33,7 @@ from .hyperflow import LORA_ADALN_PREFIX, DroppedBlock, row_runs, two_time_rows
 from .interrupt import GenerationInterrupted
 from shared.kernels import ops as kernels
 from shared.utils.lora_mapping import convert_lora_keys
-from .pdd import MiniMaxH3ParallelHead
+from shared.utils.pdd import ParallelHead
 from shared.sol_core import Layout as SolLayout
 from mmgp import cuda_graphs, offload, runtime
 from .components.packing import (
@@ -494,8 +494,8 @@ class FinalLayer(nn.Module):
             self.video_out = nn.Linear(hidden, video_dim, bias=True, dtype=torch.float32, device=device)
             self.audio_out = nn.Linear(hidden, audio_dim, bias=True, dtype=torch.float32, device=device) if audio else None
         else:
-            self.video_out = MiniMaxH3ParallelHead(hidden, video_dim, pdd_num_steps, device=device)
-            self.audio_out = MiniMaxH3ParallelHead(hidden, audio_dim, pdd_num_steps, device=device) if audio else None
+            self.video_out = ParallelHead(hidden, video_dim, pdd_num_steps, device=device)
+            self.audio_out = ParallelHead(hidden, audio_dim, pdd_num_steps, device=device) if audio else None
 
     def _head(self, h_list, shift, scale, row, output):
         hidden = _take(h_list)
@@ -516,7 +516,7 @@ class FinalLayer(nn.Module):
         # PDD heads read a sampling plan changed by the scheduler outside this call: eager, on the idle memory of the graph pool, whose
         # chunks would otherwise stay beside the ordinary ones its temporaries take (the reserved VRAM would be their sum)
         with cuda_graphs.scope():
-            if isinstance(self.video_out, MiniMaxH3ParallelHead):
+            if isinstance(self.video_out, ParallelHead):
                 return cuda_graphs.pooled(self, self._forward, x_list, temb, video_segment, audio_segment)
             return cuda_graphs.run(self, x_list, temb, video_segment, audio_segment, method="_forward")
 

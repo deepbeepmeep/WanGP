@@ -47,6 +47,8 @@ Plain sentences work, but Ideogram 4.6 follows **JSON captions** best. Use **Mag
 
 The defaults are the official ones (12 steps, Scheduler Mu 1.25, Std 2.25, Alpha 0.25). Sizes from 256 pixels per side up to 4096x4096 pixels in total, aspect ratio up to 6:1.
 
+The **TurboTime** Accelerator Profiles add an experimental community LoRA for fewer steps: 4 steps is the recommended start (about twice as fast, with comparable quality), 8 steps is the most conservative but only slightly faster than the native 12 steps, 2 steps is about 4 times faster but gives harsher contrast and less reliable details and text. **Native 12 Steps (Reset)** removes it.
+
 ## License
 
 The weights are under the Ideogram 4.6 Non-Commercial license (commercial use allowed under US$1M annual revenue); it also covers what you may do with the generated images."""

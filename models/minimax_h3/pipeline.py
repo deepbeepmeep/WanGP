@@ -34,7 +34,7 @@ from .h3_image import (H3_IMAGE_MAX_IMAGES, H3_IMAGE_MODEL, H3_IMAGE_PICTURE_LAB
                        bound_short_edge, canvas_size, h3_image_head_plans, h3_image_sigmas)
 from .p_h3_image import p_h3_image_sigmas, reference_size, size_at_area
 from .hyperflow import HYPERFLOW_STEPS, HYPERFLOW_VIDEO_SHIFT, checkpoint_lora_offsets, grid_tail_sigmas, video_sigmas as hyperflow_video_sigmas
-from .pdd import pdd_sampling_plans, pdd_sampling_plans_for_sigmas
+from shared.utils.pdd import pdd_sampling_plans, pdd_sampling_plans_for_sigmas
 from shared.utils.anyflow2 import anyflow2_body_steps, raw_schedule
 from .dwd import pi_h3_sigmas
 from .pika import PIKA_SOLVER, PIKA_STEPS, PIKA_VIDEO_SHIFT, noise as pika_noise, renoise_ as pika_renoise_, sigma_schedule as pika_sigma_schedule

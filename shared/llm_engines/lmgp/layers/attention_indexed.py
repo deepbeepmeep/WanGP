@@ -13,6 +13,7 @@ from shared.kernels import kernel_policy
 
 from . import kv_formats as kvf
 from .attention import Attention, store_kvcache
+from ..engine.draft_sources import WIDE_ROWS
 from ..utils.context import get_context
 
 try:
@@ -20,7 +21,7 @@ try:
 except ImportError:  # no Triton: the PyTorch path
     fused_kernels = None
 
-TAIL_RING = 32  # the raw keys and rotary rows kept by position: the longest verification pass and the 3 tokens before it, at least
+TAIL_RING = 256 if WIDE_ROWS else 32  # the raw keys and rotary rows kept by position: the longest verification pass (a wide copy window's 128 rows) and the 3 tokens before it, at least
 ATTENTION_ROWS = 32  # queries of a pass attended together: their selected keys and values are read into VRAM while they run
 PROMPT_ROWS = 256  # from this many queries, each query is one program per KV head, in launches of LAUNCH_QUERIES: fewer launches and no partial softmaxes, the same scratch
 LAUNCH_QUERIES = 1024

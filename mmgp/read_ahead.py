@@ -3,6 +3,7 @@
 prefetch_ranges reads them with large requests, read_later on a thread of its own while other blocks are copied (ahead_bytes: how far).
 Then the reads of the weights from their checkpoint files themselves, by the drive (direct) or through the file cache (buffered), and the
 modes that choose between them. Windows and Linux each have their system calls behind the same functions."""
+import atexit
 import ctypes
 import itertools
 import json
@@ -919,6 +920,11 @@ def _direct_handle(path, buffered=False):
     key = (threading.get_ident(), path, buffered)
     handle = _handles.get(key)
     if handle is None:
+        if not (buffered or _LINUX):
+            # Windows drops a whole file from the file cache when a handle reading it through the cache is cleaned up while only unbuffered
+            # ones remain (the mapping's own, when its model is released: the next load read the drive again): a buffered handle stays open
+            # beside the unbuffered ones, closed after them (close_direct)
+            _direct_handle(path, True)
         if _LINUX:
             handle = os.open(path, os.O_RDONLY | os.O_CLOEXEC | (0 if buffered else os.O_DIRECT))  # through the page cache, or unbuffered
         else:
@@ -1185,5 +1191,8 @@ def close_direct(path=None):
     with _views_lock:
         if path is not None and any(view[2] == path for view in _views):
             return
-        for key in [key for key in _handles if path is None or key[1] == path]:
+        for key in sorted((key for key in _handles if path is None or key[1] == path), key=lambda key: key[2]):  # the unbuffered ones first (_direct_handle)
             close(_handles.pop(key))
+
+
+atexit.register(close_direct)  # in their order, before the mappings close: the system would close them in its own at the exit (_direct_handle)
