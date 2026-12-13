@@ -67,14 +67,15 @@ class Face:
     def load(self, model_type, config, profile):
         """model_type: the Weights setting's model (one per format); config: its loading config (the Text Encoder setting's 4-bit encoder).
         Its backbone loads in INT8 whatever WanGP's Model Weights setting (the other models' files are 4-bit), its text encoder in 8-bit
-        unless config takes the 4-bit one."""
+        unless config takes the 4-bit one. Its blocks always run as CUDA graphs, whatever WanGP's Compilation setting: a chunk is a few
+        hundred small kernels per pass, eagerly 2 to 8 times slower (a 15 s line made in 60 s on a 24 GB card)."""
         from shared.utils import offload_registry
         with self.lock:
             if self.model is not None and (self.model_type, self.config, self.profile) == (model_type, config, profile):
                 return
             self._release()
             self.model, self.offloadobj = self.plugin.load_models(model_type, override_profile=profile, output_type="video", config_id=config, track_as_main=False,
-                                                                  overrides={"transformer_quantization": "int8", "text_encoder_quantization": "int8"})
+                                                                  overrides={"transformer_quantization": "int8", "text_encoder_quantization": "int8", "compilation": "cudagraph"})
             self.model_type, self.config, self.profile = model_type, config, profile
             offload_registry.register_offloadobj(REGISTRY_NAME, self.offloadobj, self.release)
 
