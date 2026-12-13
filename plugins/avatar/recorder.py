@@ -2,7 +2,8 @@
 """The spoken lines of an avatar run kept for replay: the stream's frames (its JPEGs as published, with their times) and the speech the page
 plays, while a line is spoken. A line becomes a clip (the conversation's clips.jsonl) that clip_video turns into an MP4 when asked. The
 frames of the LISTEN_SECONDS after a line are kept too: the avatar listening, which the conversation's exported video loops back and forth
-while the user speaks (export.py), as the page does live."""
+while the user speaks (export.py), as the page does live; and the frames of the run's warmup (keep: its listening before its first line,
+which the page replays for a character without a listening loop of its own: in a group, a character rests as soon as another speaks)."""
 import json
 import os
 import subprocess
@@ -17,11 +18,12 @@ LISTEN_SECONDS = 2.0  # frames recorded after a line's clip (its tail, the avata
 
 
 class Recorder:
-    def __init__(self, folder, stream, rate):
+    def __init__(self, folder, stream, rate, keep=None):
         self.folder, self.rate = folder, rate
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "meta.json").write_text(json.dumps({"fps": stream.fps, "rate": rate}), encoding="utf-8")
         self.windows, self.lock = [], threading.Lock()  # a line: [first speech time, end of its speech so far, still open]
+        self.keep = keep or (0.0, 0.0)  # (start, end) stream times always recorded
         self._audio, self._audio_index = open(folder / "audio.bin", "ab"), open(folder / "audio.idx", "a", encoding="utf-8")
         threading.Thread(target=self._record, args=(stream,), name="Avatar recorder", daemon=True).start()
 
@@ -55,6 +57,8 @@ class Recorder:
             return window[0], window[1]
 
     def _wanted(self, t):
+        if self.keep[0] <= t < self.keep[1]:
+            return True
         with self.lock:
             return any(start <= t < end + (1.0 if open_ else LISTEN_SECONDS) for start, end, open_ in self.windows[-3:])
 

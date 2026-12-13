@@ -698,6 +698,7 @@ function bind() {
   document.getElementById('end')?.addEventListener('click', endSession);
   document.getElementById('pause')?.addEventListener('click', togglePause);
   const text = document.getElementById('text');
+  text.addEventListener('input', typing);
   const send = async () => {
     const value = text.value.trim();
     if (!value) return;
@@ -761,6 +762,14 @@ async function start(conversation) {
 
 const microphone = { stream: null, recorder: null, chunks: [], startedAt: 0 };
 
+// typing, or holding Talk: a group's silence (after which its characters talk on their own) starts again (at most every 2 s)
+let typedAt = 0;
+function typing() {
+  if (!live() || Date.now() - typedAt < 2000) return;
+  typedAt = Date.now();
+  call('POST', 'api/session/typing').catch(() => {});
+}
+
 async function startRecording() {
   if (!live() || microphone.recorder) return;
   try {
@@ -779,6 +788,8 @@ async function startRecording() {
   recorder.onstop = upload;
   recorder.start();
   microphone.recorder = recorder;
+  typing();
+  microphone.typing = setInterval(() => { typedAt = 0; typing(); }, 5000);  // (a long recording: the silence keeps starting again)
   document.getElementById('talk')?.classList.add('recording');
   const label = document.getElementById('talk-text');
   if (label) label.textContent = 'Listening… release to send';
@@ -788,6 +799,7 @@ function stopRecording() {
   const recorder = microphone.recorder;
   if (!recorder) return;
   microphone.recorder = null;
+  clearInterval(microphone.typing);
   microphone.released = Date.now() / 1000;
   document.getElementById('talk')?.classList.remove('recording');
   const label = document.getElementById('talk-text');

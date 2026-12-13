@@ -23,7 +23,7 @@ from shared.utils import live_stream
 from shared.utils.phase_progress import generation_progress, set_phase_status
 from shared.utils.text_encoder_cache import TextEncoderCache
 from .avatar_audio import AUDIO_RATE, CHUNK_SAMPLES, CHUNK_TOKENS, HEAD_SAMPLES, HEAD_TOKENS, AvatarAudio, DacEncoder, chunk_audio, live_audio_features, load_audio
-from .avatar_backbone import BODY_FRAMES, SINK_CHUNKS, SINK_FRAMES, TIMESTEPS, WINDOW_CHUNKS, Rows, ViduS3AvatarBackbone, audio_table, video_table
+from .avatar_backbone import BODY_FRAMES, CAPTION_BUCKET, SINK_CHUNKS, SINK_FRAMES, TIMESTEPS, WINDOW_CHUNKS, Rows, ViduS3AvatarBackbone, audio_table, video_table
 from .avatar_refiner import ViduS3AvatarRefiner
 from .captions import build_avatar_caption, parse_timeline
 from .vidu_s3_model import FPS, LIGHT_DECODER_FILE, PROGRESS_SECONDS, ViduS3EditingModel, ViduS3TextEncoder, backbone_preset, model_resolution
@@ -330,7 +330,10 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             tokens = [latent.shape[-2] * latent.shape[-1] for latent in latents]
             head = self._portrait_latent(portrait, lr_height, lr_width)
             frame = (lr_height // 16) * (lr_width // 16)
-            self.backbone.open_cache(frame, max(len(embedding) for embedding in embeddings.values()), max(sum(tokens[ref - 1] for ref in refs) for refs in segment_refs), self.device, q8, cache_key)
+            # live: room for two caption buckets from the start, so that a longer caption given later (an avatar's lines run 250-300 tokens)
+            # does not make new caption buffers, which drops the blocks' CUDA graphs (reserve)
+            caption_rows = max(max(len(embedding) for embedding in embeddings.values()), 2 * CAPTION_BUCKET if live else 0)
+            self.backbone.open_cache(frame, caption_rows, max(sum(tokens[ref - 1] for ref in refs) for refs in segment_refs), self.device, q8, cache_key)
             state["reference_rows"] = 0
             state["reference"] = self._portrait_latent(portrait, 2 * lr_height, 2 * lr_width)
             decode_stream = self.vae.decode_stream((2 * lr_height, 2 * lr_width), decode_tile)

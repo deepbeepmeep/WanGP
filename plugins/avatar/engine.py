@@ -264,8 +264,9 @@ class AvatarService:
                 self.publish({"type": "export", **self.export})
 
         try:
+            rate = {"libx264_lossless": 20e6, "prores_422": 20e6, "prores_4444": 30e6, "dnxhr_hq": 20e6, "libx264_10": 4e6, "libx264_8": 2.5e6, "libx265_8": 2.5e6}.get(video_codec, 1e6)  # (1080p)
             facts = build(self.store, conversation_id, target, lambda texts: self._voice_lines(conversation_id, texts, voice), get_video_encode_args(video_codec, container, size=(WIDTH, HEIGHT)),
-                          audio_args, progress, cancel.is_set)
+                          audio_args, progress, cancel.is_set, bytes_per_second=rate)
             if facts is None:
                 self.export = {"state": "cancelled", "conversation": conversation_id}
             else:
@@ -303,10 +304,14 @@ class AvatarService:
             turn = session.turn  # (the GPU turns of the characters' runs and the session's voice)
             with session.gpu.holding("export"):
                 for index, text in enumerate(texts):  # the voice rests after the last one, unless the session is speaking (its own last line rests it)
+                    if not session.alive:  # (it ended meanwhile: its voice is being released)
+                        raise RuntimeError("The session ended while its conversation was exported: export it again.")
                     parts = []
                     self.voice.speak(text, voice, parts.append, turn=turn, rest=index == len(texts) - 1 and session._speech_done.is_set(), sample=sample)
                     voiced.append(np.concatenate(parts) if parts else np.zeros(RATE // 2, np.float32))
             return voiced
+        if session is not None and not session.finished.wait(120):  # a session ending releases its models first: the export then loads the voice
+            raise RuntimeError("The session is still ending: export the conversation in a moment.")
         self._keep_voice()
         self.plugin.deepy.acquire_gpu("avatar_export", "Avatar Export")
         try:
@@ -449,12 +454,28 @@ def w4_kernels():
 # in real time at 480p, when the reserved RAM holds its weights too (a 64 GB PC's 26 GB do not: its models then go back and forth to the page
 # file between Deepy's turns and the avatar's lines, 30 s answers on an RTX 5090); smaller cards, or less reserved RAM, take the 4-bit weights,
 # smaller cards also make the avatar smaller for DLSS 5 to bring back up. Measured on an RTX 5090 emulating smaller cards
-# (specs/W4A8_WGPKERNELS_20261211.md): 24 GB, W4A8 at 480p held lines back 2-5 s, made at 2/3 with DLSS x1.5 0.3 s.
+# (specs/W4A8_WGPKERNELS_20261211.md): 24 GB, W4A8 at 480p held lines back 2-5 s, made at 2/3 with DLSS x1.5 0.3 s. Without WGPKernels' W4
+# GEMM the W4A8 weights run their slower Triton path, still far better than INT8 on a smaller card: a tester's RTX 4090 (WGPKernels < 1.8.0)
+# got INT8, 23 GB of weights: the refiner streamed (0-2 of its 34 blocks in VRAM), the voice at a tenth of its speed, 1-3 min answers.
 def auto_weights(server_config):
     gigabytes, rtx50 = gpu_class()
     if gigabytes >= 28 and reserved_ram_gb(server_config) >= AVATAR_RAM_GB["int8"] + AVATAR_EXTRA_RAM_GB + TEXT_ENCODER_RAM_GB["int8"]:
         return "int8"
-    return "w4a8" if w4_kernels() else "nvfp4" if rtx50 else "int8"
+    return "nvfp4" if rtx50 and not w4_kernels() else "w4a8"
+
+
+def w4_kernels_advice(config, server_config):
+    """The advice to update WGPKernels where the avatar runs 4-bit weights (its own or its text encoder's) without their kernels (WGPKernels
+    1.8.0's W4 GEMM, several times faster): empty otherwise."""
+    if w4_kernels():
+        return ""
+    rtx50 = gpu_class()[1]
+    weights = config["weights"] if rtx50 in WEIGHTS.get(config["weights"], ("", "", {}))[2] else auto_weights(server_config)
+    text_encoder = config["text_encoder"] if config["text_encoder"] in TEXT_ENCODER_RAM_GB else auto_text_encoder(config, server_config)
+    if "w4a8" not in (weights, text_encoder):
+        return ""
+    return ("The avatar's 4-bit weights run here without their fast kernels: update WGPKernels to 1.8.0 (choose Upgrade in WanGP's update "
+            "script, see the Installation guide) and the avatar runs several times faster.")
 
 
 def reserved_ram_gb(server_config):
@@ -536,8 +557,11 @@ def upscaling_choices():
 # kept in reserved RAM (its weights out of the expert banks, or all of them)
 AVATAR_RAM_GB = {"int8": 24.1, "nvfp4": 18.5, "w4a8": 13.7}
 TEXT_ENCODER_RAM_GB = {"int8": 8.3, "w4a8": 4.7}
-AVATAR_EXTRA_RAM_GB = 2.2
+AVATAR_EXTRA_RAM_GB = 4.0  # pinned beside the avatar's weights: the voice (1.7 GB) and the avatar's cache records (1.7 GB)
 DEEPY_BASE_RAM_GB, DEEPY_ALL_RAM_GB = 4, 22
+DEEPY_RAM_MARGIN = 1.15  # keeping Deepy in reserved RAM pays off only with room to spare (MMGP pins its vision tower, token table... too): a
+# 64 GB PC (25.6 GB of reserved RAM by default) is never told to; when it does not fit, Deepy's pins take the avatar's (a 64 GB tester: the
+# refiner and the text encoder left unpinned, Deepy's experts not even pinned, answers in 212 s)
 
 
 def auto_text_encoder(config, server_config):
@@ -558,18 +582,29 @@ def text_encoder_choices(config, server_config):
 
 
 def deepy_ram_advice(config, server_config):
-    """The advice to keep a local Deepy in reserved RAM when it is off and the reserved RAM budget holds the avatar's models and Deepy's too
-    (Deepy then comes back to VRAM at full speed after the avatar, instead of being read again): empty otherwise."""
-    from shared.deepy.config import DEEPY_RESERVED_RAM_KEY, DEEPY_RESERVED_RAM_OFF, deepy_reserved_ram, normalize_deepy_reserved_ram
-    if normalize_deepy_reserved_ram(server_config.get(DEEPY_RESERVED_RAM_KEY)) != DEEPY_RESERVED_RAM_OFF or deepy_reserved_ram({**server_config, DEEPY_RESERVED_RAM_KEY: "base"}) == DEEPY_RESERVED_RAM_OFF:
-        return ""  # (already kept, or no local Deepy)
+    """Keep Deepy in Reserved RAM: the advice to turn it on when the reserved RAM budget holds the avatar's models and Deepy's with room to
+    spare (Deepy then comes back to VRAM at full speed after the avatar, instead of being read again), or the warning to turn it off when it
+    is on and does not fit (its pins then take the avatar's, which loads slower). Empty otherwise, and without a local Deepy."""
+    from shared.deepy.config import DEEPY_RESERVED_RAM_BASE, DEEPY_RESERVED_RAM_EXPERTS, DEEPY_RESERVED_RAM_HOT, DEEPY_RESERVED_RAM_KEY, DEEPY_RESERVED_RAM_OFF, \
+        deepy_reserved_ram, normalize_deepy_reserved_ram
+    if deepy_reserved_ram({**server_config, DEEPY_RESERVED_RAM_KEY: DEEPY_RESERVED_RAM_BASE}) == DEEPY_RESERVED_RAM_OFF:
+        return ""  # (no local Deepy)
     budget = reserved_ram_gb(server_config)
     weights = config["weights"] if config["weights"] in AVATAR_RAM_GB else auto_weights(server_config)
     text_encoder = config["text_encoder"] if config["text_encoder"] in TEXT_ENCODER_RAM_GB else auto_text_encoder(config, server_config)
     avatar = AVATAR_RAM_GB[weights] + AVATAR_EXTRA_RAM_GB + TEXT_ENCODER_RAM_GB[text_encoder]
-    if budget < avatar + DEEPY_BASE_RAM_GB:
+    needed = lambda deepy: (avatar + deepy) * DEEPY_RAM_MARGIN
+    mode = normalize_deepy_reserved_ram(server_config.get(DEEPY_RESERVED_RAM_KEY))
+    if mode != DEEPY_RESERVED_RAM_OFF:
+        deepy = DEEPY_ALL_RAM_GB if mode == DEEPY_RESERVED_RAM_EXPERTS else DEEPY_BASE_RAM_GB + (int(mode.partition(":")[2] or 8) if mode.startswith(DEEPY_RESERVED_RAM_HOT) else 0)
+        if budget >= needed(deepy):
+            return ""
+        lighter = " (or Base Model)" if mode != DEEPY_RESERVED_RAM_BASE and budget >= needed(DEEPY_BASE_RAM_GB) else ""
+        return (f"Keep Deepy in Reserved RAM is on, but your Reserved RAM ({budget:.0f} GB) cannot hold Deepy beside the avatar's models (about "
+                f"{needed(deepy):.0f} GB needed): the avatar loads slower. Set it to Disabled{lighter} in Configuration > Deepy / Prompt Enhancer.")
+    if budget < needed(DEEPY_BASE_RAM_GB):
         return ""
-    choice = "Base Model and All Experts" if budget >= avatar + DEEPY_ALL_RAM_GB else "Base Model"
+    choice = "Base Model and All Experts" if budget >= needed(DEEPY_ALL_RAM_GB) else "Base Model"
     return (f"Your Reserved RAM ({budget:.0f} GB) can hold Deepy's model beside the avatar's: set Keep Deepy in Reserved RAM to {choice} in "
             f"Configuration > Deepy / Prompt Enhancer. Deepy then comes back to VRAM at full speed after the avatar speaks, so it answers sooner.")
 
@@ -652,7 +687,8 @@ class AvatarRun:
         while not self.ended.is_set():
             if self.feed.stream is not None:
                 self.stream_id = self.feed.stream.id
-                self.recorder = Recorder(self.session.session_dir / "recordings" / self.run_id, self.feed.stream, AVATAR_RATE)
+                self.recorder = Recorder(self.session.session_dir / "recordings" / self.run_id, self.feed.stream, AVATAR_RATE,
+                                         keep=(HEAD_SECONDS + CHUNK_SECONDS, HEAD_SECONDS + (WARMUP_READS - 1) * CHUNK_SECONDS))  # (its warmup's listening, as the page's spare loop)
                 self.feed.stream.on_publish = self._on_publish
                 if self.direction is not None:
                     self.instruct(*self.direction)
@@ -879,6 +915,7 @@ class LiveSession:
         self._silence = None  # (group) the timer of a silent user's request
         self.paused = False  # Pause: no line is said and a group does not talk on its own until resume() or the user's words; models stay loaded
         self._go_on = False  # (group) resumed: a listen waiting returns at once, the characters go on
+        self._typed_at = 0.0  # (group) when the user last typed or held Talk: the silence counts from then
         self._speech_done = threading.Event()
         self._speech_done.set()
         self._interrupt = threading.Event()
@@ -1175,6 +1212,12 @@ class LiveSession:
         timer = self._silence = threading.Timer(silence if delay is None else delay, go_on)
         timer.daemon = True
         timer.start()
+
+    def user_typing(self):
+        """The user types, or holds Talk: a group's silence (after which its characters talk on their own) starts again from now."""
+        self._typed_at = time.monotonic()
+        if self._silence is not None and not self._turn_running and not self.paused:
+            self._wait_silence()  # (a new timer: the pending one sees it is no longer the session's and does nothing)
 
     def pause(self):
         """Pause, which Deepy never sees: the line being said stops at once (said again from its start on resume), the lines and the listening
@@ -1500,7 +1543,7 @@ class LiveSession:
                 if self._go_on:  # (resumed: the group goes on at once)
                     self._go_on = False
                     return {"user": None, "note": f"The user said nothing for {int(silence)} seconds: let the characters talk to each other, briefly."}
-                if deadline is not None and time.monotonic() > deadline:
+                if deadline is not None and time.monotonic() > max(deadline, self._typed_at + silence):  # (typing starts the silence again)
                     return {"user": None, "note": f"The user said nothing for {int(silence)} seconds: let the characters talk to each other, briefly."}
                 continue
             if message is None:

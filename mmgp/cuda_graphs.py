@@ -1822,6 +1822,12 @@ class BlockGraphs:
             if entry is None or entry.graph._seeded or getattr(entry, "weights", None) is None:
                 continue
             current = self._weight_ranges(module, weights[1]) if current is None else current
+            missing = [name for name in entry.weights if name not in current]
+            # a tensor of the block when this graph was captured that this one does not read (a cache of the weights another call made: the
+            # FP32 scales of the caption projections, made when a caption is encoded, beside the graphs of the steps): no longer its concern
+            if missing and graph_relocate.references(entry.graph.raw_cuda_graph(), [entry.weights[name] for name in missing]) is False:
+                entry.weights = {name: span for name, span in entry.weights.items() if name not in missing}
+                entry.moved = {name: start for name, start in entry.moved.items() if name not in missing}
             if any(name not in current for name in entry.weights):
                 if after_call:  # (tensors its graph read that this block does not make)
                     entry.weights = None

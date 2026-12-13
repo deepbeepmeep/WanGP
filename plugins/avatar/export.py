@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import wave
@@ -164,11 +165,17 @@ class _Run:
         self.data.seek(offset)
         return self.data.read(size)
 
-    def tail(self, speech_end):
-        """The indexes of the frames after a line whose speech ended at speech_end: the character listening (recorder.LISTEN_SECONDS of them)."""
+    def tail(self, speech_end, limit=math.inf):
+        """The indexes of the frames after a line whose speech ended at speech_end, up to the run's next line (limit): the character listening
+        (recorder.LISTEN_SECONDS of them; none when its next line followed at once: in a group a character rests as soon as another speaks)."""
         first = bisect.bisect_left(self.times, speech_end + TAIL_AFTER)
-        last = bisect.bisect_left(self.times, speech_end + TAIL_SECONDS + LISTEN_SECONDS)
+        last = bisect.bisect_left(self.times, min(speech_end + TAIL_SECONDS + LISTEN_SECONDS, limit))
         return list(range(first, last))
+
+    def spare(self, first_line):
+        """The indexes of the frames before the run's first line (stream time first_line): its warmup's listening (recorder keep), the
+        character's loop when it has no tail of its own, as the page replays it."""
+        return list(range(bisect.bisect_left(self.times, first_line - 1e-3)))
 
     def speech(self, start, end):
         """The speech between stream times start and end: [(time, int16 samples)]."""
@@ -236,6 +243,13 @@ def plan(store, conversation_id):
             if segment["recording"] is None and not entry["text"].startswith("(shared "):
                 typed.append(segment)
             segments.append(segment)
+    # a line ends where its run's next line starts (a character resting between its lines goes on in its run's stream right away)
+    for run in runs.values():
+        own = sorted((segment for segment in segments if segment["kind"] == "line" and segment["run"] is run), key=lambda segment: segment["from"])
+        for segment, following in zip(own, own[1:] + [None]):
+            segment["next"] = following["from"] if following is not None else math.inf
+            segment["end"] = min(segment["to"], segment["next"])
+        run.first_line = own[0]["from"] if own else math.inf
     return segments, runs, typed
 
 
@@ -293,10 +307,10 @@ def _pixels(draw_shape, size):
     return np.nonzero(np.asarray(mask) > 127)
 
 
-def build(store, conversation_id, target, voice_lines, encode_args, audio_args, progress=lambda fraction, text: None, cancelled=lambda: False):
+def build(store, conversation_id, target, voice_lines, encode_args, audio_args, progress=lambda fraction, text: None, cancelled=lambda: False, bytes_per_second=2.5e6):
     """Writes the conversation's video to target. voice_lines(texts) -> [mono float32 at RATE]: the user's typed requests voiced. encode_args /
-    audio_args: ffmpeg's encoder arguments of the picture and the sound (WanGP's output settings). Returns its facts for the metadata, None if
-    cancelled."""
+    audio_args: ffmpeg's encoder arguments of the picture and the sound (WanGP's output settings); bytes_per_second: about what they write, for
+    the free space checked first. Returns its facts for the metadata, None if cancelled."""
     import cv2
     from PIL import Image, ImageDraw, ImageOps
     from shared.utils.video_decode import resolve_media_binary
@@ -315,7 +329,7 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
         levels = []
         for segment in segments:
             if segment["kind"] == "line":
-                parts = [samples for _, samples in segment["run"].speech(segment["from"], segment["to"])]
+                parts = [samples for _, samples in segment["run"].speech(segment["from"], segment["end"])]
                 speech = np.concatenate(parts).astype(np.float32) / 32768 if parts else np.zeros(1, np.float32)
                 loud = np.abs(speech) > 0.01
                 if loud.any():
@@ -330,9 +344,10 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
         t = LEAD
         for segment in segments:
             if segment["kind"] == "line":
-                segment["duration"] = segment["to"] - segment["from"]
-                segment["speaking"] = max(0.1, segment["duration"] - TAIL_SECONDS)
-                tail = segment["run"].tail(segment["to"] - TAIL_SECONDS)
+                speech_end = segment["to"] - TAIL_SECONDS
+                segment["duration"] = segment["end"] - segment["from"]
+                segment["speaking"] = max(0.1, min(segment["end"], speech_end) - segment["from"])
+                tail = segment["run"].tail(speech_end, segment["next"])
                 segment["tail"] = tail if len(tail) >= MIN_TAIL else None
             elif segment["kind"] == "user":
                 segment["speaking"] = len(segment["audio"]) / RATE if segment.get("audio") is not None else 1.0
@@ -343,11 +358,15 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
             t += segment["duration"] + GAP
         total = t - GAP + END
         frame_count = int(math.ceil(total * fps))
+        free, needed = shutil.disk_usage(Path(target).parent).free, total * bytes_per_second
+        if free < needed:
+            raise ValueError(f"Not enough free space for the video: about {needed / 2**20:.0f} MB needed, {free / 2**20:.0f} MB free on the drive of "
+                             f"{Path(target).parent}. Free some space (or choose a lighter video codec in Configuration > Outputs) and export again.")
         # the soundtrack
         soundtrack = np.zeros(int(total * RATE) + RATE, np.float32)
         for segment in segments:
             if segment["kind"] == "line":
-                for when, samples in segment["run"].speech(segment["from"], segment["to"]):
+                for when, samples in segment["run"].speech(segment["from"], segment["end"]):
                     position = int(round((segment["start"] + when - segment["from"]) * RATE))
                     part = samples.astype(np.float32)[:max(0, len(soundtrack) - position)] / 32768
                     soundtrack[position:position + len(part)] += part
@@ -359,7 +378,15 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
         avatars = {avatar["id"]: avatar for avatar in store.avatars()}
         cast = list(dict.fromkeys(segment["avatar"] for segment in segments if segment.get("avatar")))
         lines = {avatar_id: [segment for segment in segments if segment["kind"] == "line" and segment["avatar"] == avatar_id] for avatar_id in cast}
-        tails = {avatar_id: [segment for segment in lines[avatar_id] if segment["tail"]] for avatar_id in cast}
+        # its loops: each line's tail (from the line's end), and its warmup's listening (a run's spare: for a character without a tail)
+        loops = {avatar_id: [{"key": ("tail", segment["entry"]["id"]), "run": segment["run"], "frames": segment["tail"], "line": segment} for segment in lines[avatar_id] if segment["tail"]]
+                 for avatar_id in cast}
+        spares = {}
+        for avatar_id in cast:
+            for segment in lines[avatar_id]:
+                frames = segment["run"].spare(segment["run"].first_line)
+                if len(frames) >= MIN_TAIL and avatar_id not in spares:
+                    spares[avatar_id] = {"key": ("spare", segment["run"].folder.name), "run": segment["run"], "frames": frames, "line": None}
         aspects = []  # each character's video shape: its first recorded frame's, else its portrait's
         for avatar_id in cast:
             line = next(iter(lines[avatar_id]), None)
@@ -435,23 +462,29 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
                     if line is not None:  # speaking: its line's recording
                         speaker, run = avatar_id, line["run"]
                         source, frame_index = ("line", line["entry"]["id"]), run.frame_at(line["from"] + now - line["start"])
-                    else:  # listening: the tail of its last line back and forth (the first one before it spoke), else its portrait
-                        done = [segment for segment in tails[avatar_id] if segment["start"] + segment["duration"] <= now]
-                        tail = done[-1] if done else (tails[avatar_id][0] if tails[avatar_id] else None)
-                        source = ("tail", tail["entry"]["id"]) if tail else ("still",)
-                        if tail:
-                            run, frames = tail["run"], tail["tail"]
+                    else:  # listening: the latest tail it made back and forth, else its warmup's, else its first tail; else its line's end held
+                        done = [loop for loop in loops[avatar_id] if loop["line"]["start"] + loop["line"]["duration"] <= now]
+                        loop = done[-1] if done else spares.get(avatar_id) or next(iter(loops[avatar_id]), None)
+                        past = [segment for segment in lines[avatar_id] if segment["start"] + segment["duration"] <= now]
+                        if loop is not None:
+                            source, run, frames = loop["key"], loop["run"], loop["frames"]
                             if state["anchor"] is None or state["anchor"][0] != source:
                                 # its own line just ended: the tail goes on from where the line stopped (no fade), else from its start
-                                just_ended = state["source"] == ("line", tail["entry"]["id"])
-                                start = max(0, min(len(frames) - 1, run.frame_at(tail["to"]) - frames[0])) if just_ended else 0
+                                just_ended = loop["line"] is not None and state["source"] == ("line", loop["line"]["entry"]["id"])
+                                start = max(0, min(len(frames) - 1, run.frame_at(loop["line"]["end"]) - frames[0])) if just_ended else 0
                                 state["anchor"] = (source, index, start)
                             _, anchor, start = state["anchor"]
                             period = 2 * (len(frames) - 1)
                             position = (start + index - anchor) % period
                             frame_index = frames[position if position < len(frames) else period - position]
+                        elif past or lines[avatar_id]:  # (a conversation recorded without them: the end of its last line held, or its first frame)
+                            line = past[-1] if past else lines[avatar_id][0]
+                            source, run = ("hold", line["entry"]["id"]), line["run"]
+                            frame_index = run.frame_at(line["end"] - 0.05) if past else run.frame_at(line["from"])
+                        else:
+                            source = ("still",)
                     if source != state["source"]:
-                        continuous = source[0] == "tail" and state["source"] == ("line", source[1])
+                        continuous = source[0] in ("tail", "hold") and state["source"] == ("line", source[1])
                         if state["shown"] is not None and not continuous:
                             state["fade"], state["from"] = FADE, state["shown"]
                         if source[0] != "tail":
@@ -492,7 +525,11 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
                 if chat_key != shown_chat:
                     canvas[:, stage_w:] = chat.render(messages)
                     shown_chat = chat_key
-                process.stdin.write(canvas.data)
+                try:
+                    process.stdin.write(canvas.data)
+                except OSError:  # ffmpeg stopped (a full drive, a refused encoder): its own message says why
+                    process.wait()
+                    raise RuntimeError(f"The video could not be made: {process.stderr.read().decode(errors='replace').strip()[-300:] or 'ffmpeg stopped'}") from None
                 if index % fps == 0:
                     progress(0.05 + 0.95 * index / frame_count, "Making the video")
             process.stdin.close()

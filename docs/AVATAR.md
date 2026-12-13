@@ -149,19 +149,15 @@ answers come back faster. Everything shares one GPU, so other work running at th
 
 The Avatar's settings start on **Auto**: they read your GPU, VRAM and RAM and pick for you. These tips explain the choices and what to change when replies feel slow.
 
-1. **GPU speed sets the pace, VRAM sets what fits.** An **RTX 5090** animates the avatar in real time at full size. Slower or smaller GPUs keep up by making the avatar smaller and letting **DLSS 5** bring it back up: install it ([DLSS setup](DLSS5.md)), and Upscaling's Auto uses it. The start screen tells you when DLSS is missing.
-2. **With 16 GB of VRAM, expect a wait, not a stutter.** At that size the video is made slower than real time, so **Line Playback** on Auto prepares each line in full before playing it: it never stops midway. Choose **Live** only if your GPU keeps up.
-3. **On a low-end PC, use Bonsai 2.5 for Deepy.** In **Configuration > Deepy / Prompt Enhancer**, choose **Qwen3.8 27B** with the **Bonsai 2.5 PTQ1_0** version. It needs little RAM and VRAM (its weights take less than 6 GB), writes fast, and leaves room for the avatar.
-4. **Or let a cloud agent do the thinking.** Choose **Codex**, **Claude Code** or **OpenCode** as Deepy's **LLM Engine** (same page). No language model then takes your GPU or RAM: all of it goes to the avatar. Answers take a few seconds, depending on the service, and count against your subscription.
-5. **RAM decides the precision.** With **64 GB of RAM**, Auto picks the **4-bit** avatar weights and text encoder, which load faster and leave room for the rest. From **128 GB**, it keeps the more faithful **INT8**.
-6. **Keep Deepy in Reserved RAM when your RAM can hold both.** Deepy and the avatar take turns on the GPU. With **Keep Deepy in Reserved RAM** (**Configuration > Deepy / Prompt Enhancer**), Deepy's model waits in locked RAM while the avatar speaks, and comes back to the GPU at full speed, so it starts answering sooner. It pays off only when your **Reserved RAM** (**Configuration > RAM/VRAM Management**, 40% of your RAM by default on Windows) holds the avatar's models and Deepy's too:
-   - **Base Model**, which is all of a dense model such as Bonsai 2.5, needs a few GB more.
-   - **Base Model and All Experts**, for Qwen4, needs about 22 GB more.
-
-   The start screen suggests it, with the right choice, when yours has room. Otherwise leave it **Disabled**: the RAM it locks would be taken from the avatar's models, which then load slower. With a cloud agent it has no use.
+1. **GPU speed sets the pace, VRAM sets what fits.** An **RTX 5090** animates the avatar in real time at full size. Other GPUs keep up by making it smaller and letting **DLSS 5** bring it back up: install it ([DLSS setup](DLSS5.md)) and Upscaling's Auto uses it. The start screen tells you when DLSS is missing.
+2. **Below 20 GB of VRAM, expect a wait, not a stutter.** The video is then made slower than real time, so **Line Playback** on Auto prepares each line in full before playing it: it never stops midway. Choose **Live** only if your GPU keeps up.
+3. **With 64 GB of RAM or less, use Bonsai 2.5 for Deepy.** In **Configuration > Deepy / Prompt Enhancer**, choose **Qwen3.8 27B** with the **Bonsai 2.5 PTQ1_0** version: its weights take less than 6 GB, it writes fast and leaves the RAM and the VRAM to the avatar. Qwen4 thinks better but needs much more of both.
+4. **Or let a cloud agent do the thinking.** Choose **Codex**, **Claude Code** or **OpenCode** as Deepy's **LLM Engine** (same page): all of your GPU and RAM then go to the avatar. Answers take a few seconds, depending on the service, and count against your subscription.
+5. **RAM and VRAM set the precision.** Below 96 GB of RAM, Auto picks the **4-bit** avatar weights and text encoder: less RAM, faster loads. From 96 GB it takes the 8-bit text encoder; the more faithful **INT8** avatar weights need 96 GB of RAM and a 32 GB GPU.
+6. **Keep Deepy in Reserved RAM only if the start screen suggests it.** Deepy's model then waits in locked RAM while the avatar speaks, so it answers sooner. It needs about 30 GB of **Reserved RAM** for **Base Model** and about 55 GB for **Base Model and All Experts** (Qwen4): 96 GB of RAM or more, never 64 GB. Without that room it slows the avatar badly, so leave it **Disabled**. It does nothing with a cloud agent.
 7. **480p answers fastest.** Higher video qualities look sharper but can fall behind the voice on any GPU but the fastest.
-8. **Keep your kernels up to date.** **WGPKernels 1.8.0** makes the 4-bit (W4A8) avatar several times faster, and current **GGUF kernels** speed up Deepy. The console tells you when yours are outdated.
-9. **Give the Avatar the GPU.** Everything shares one GPU: a generation running in the background, a game or a browser playing video slows every reply. Leave the **Avatar Memory Profile** on Auto, which keeps the avatar in VRAM. The other profiles save memory but are much slower.
+8. **Keep your kernels up to date.** **WGPKernels 1.8.0** runs the 4-bit avatar several times faster: without it, it runs on a slower path, and the start screen tells you to update (choose **Upgrade** in WanGP's update script). Current **GGUF kernels** speed up Deepy.
+9. **Give the Avatar the GPU.** Everything shares one GPU: a generation running in the background, a game or a browser playing video slows every reply. Leave the **Avatar Memory Profile** on Auto, which keeps the avatar in VRAM: the other profiles save memory but are much slower.
 
 ## On a Phone
 

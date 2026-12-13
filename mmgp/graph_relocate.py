@@ -234,6 +234,22 @@ def relocated(graph, moves):
     return copy, count
 
 
+def references(graph, ranges):
+    """Whether the template graph (a cudaGraph_t handle, unchanged) reads an address in ranges [(start, bytes)]: kernel parameters,
+    memset and memcpy nodes, child and conditional graphs; None when it cannot be read whole."""
+    lib = _driver()
+    if not lib:
+        return None
+    spans = sorted((start, start + nbytes) for start, nbytes in ranges if nbytes)
+    starts = [start for start, _ in spans]
+
+    def remap(address):  # (the address itself: _collect only gathers patches, nothing is written)
+        index = bisect.bisect_right(starts, address) - 1
+        return address if index >= 0 and address < spans[index][1] else None
+    found = _collect(lib, graph, remap, [])
+    return None if found is None else found > 0
+
+
 def destroy(graph):
     """Destroys a graph made by relocated."""
     _driver().cuGraphDestroy(graph)

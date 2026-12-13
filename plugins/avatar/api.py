@@ -97,12 +97,13 @@ def create_app(service) -> FastAPI:
 
     def avatar_choices():
         """The choices of the avatar's settings, from their sources: its model's KV Cache setting and WanGP's memory profiles."""
-        from .engine import deepy_ram_advice, dlss_install_advice, face_model, playback_choices, text_encoder_choices, upscaling_choices, weights_choices
+        from .engine import deepy_ram_advice, dlss_install_advice, face_model, playback_choices, text_encoder_choices, upscaling_choices, w4_kernels_advice, weights_choices
         kv_cache = next(setting for setting in service.plugin.get_model_def(face_model(store.config(), service.plugin.server_config)[0])["custom_settings"] if setting["id"] == "kv_cache")
         return {"kv_caches": [{"label": label, "value": value} for label, value in kv_cache["choices"]],
                 "memory_profiles": [{"label": f"Auto: {auto_profile_text()}", "value": "auto"}, *({"label": label, "value": value} for label, value in service.plugin.memory_profile_choices)], "memory_choices": MEMORY_CHOICES,
                 "while_working_choices": WHILE_WORKING_CHOICES, "weights_choices": weights_choices(service.plugin.server_config), "text_encoder_choices": text_encoder_choices(store.config(), service.plugin.server_config), "upscaling_choices": upscaling_choices(), "playback_choices": playback_choices(),
-                "start_advice": [advice for advice in (dlss_install_advice(), deepy_ram_advice(store.config(), service.plugin.server_config)) if advice]}
+                "start_advice": [advice for advice in (w4_kernels_advice(store.config(), service.plugin.server_config), dlss_install_advice(),
+                                                       deepy_ram_advice(store.config(), service.plugin.server_config)) if advice]}
 
     def avatars():
         """Every avatar, with the shape of its video (width / height: the portrait fitted to the Video Quality, as its runs are made), which
@@ -291,9 +292,10 @@ def create_app(service) -> FastAPI:
         if found is None or not re.fullmatch(r"\w+", found["run"]):
             raise HTTPException(404)
         folder = store.conversation_dir(conversation_id) / "recordings" / found["run"]
-        target = folder / f"clip_{clip_id}.mp4"
-        if not target.is_file():
-            await run_in_threadpool(clip_video, folder, found["from"], found["to"], target)
+        target = folder / f"clip_{clip_id}.v2.mp4"
+        if not target.is_file():  # (up to the run's next line: a character resting between its lines goes on in its stream right away)
+            end = min([found["to"]] + [clip["from"] for clip in store.clips(conversation_id) if clip["run"] == found["run"] and clip["from"] > found["from"]])
+            await run_in_threadpool(clip_video, folder, found["from"], end, target)
         return FileResponse(target, media_type="video/mp4")
 
     def table_item(conversation_id, key):
@@ -324,6 +326,13 @@ def create_app(service) -> FastAPI:
         if session is None or not session.alive:
             raise RuntimeError("No session is running.")
         return session
+
+    @app.post("/api/session/typing")
+    def typing():
+        session = service.session
+        if session is not None and session.alive:
+            session.user_typing()
+        return {"ok": True}
 
     @app.post("/api/session/pause")
     async def pause():

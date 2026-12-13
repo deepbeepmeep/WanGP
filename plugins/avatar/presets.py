@@ -15,9 +15,10 @@ VOICES = {
 }
 DEFAULT_VOICE = "warm"
 # The user's own stock voices (About You), for the requests they typed in an exported conversation: two built-in voices moved by voice design
-# far from every avatar's voice (speaker-embedding cosine similarity at most 0.29 with the avatars' previews, which reach 0.36 between them)
+# away from every avatar's voice (speaker-embedding cosine similarity at most 0.40 / 0.25 with the avatars' previews, which reach 0.36 between
+# them). The male one is the liveliest tried (its pitch varies 7.7 semitones, a voice-designed Gaspard 2.6: dull)
 USER_VOICES = {
-    "you_male": {"label": "Male Voice", "voice": "Gaspard_fr_M_1", "controls": "accent:american=1.5, pitch=-0.5"},
+    "you_male": {"label": "Male Voice", "voice": "Lorenzo_it_M_1", "controls": "accent:american=1.5, range=1.5, lively=4, chatty=2"},
     "you_female": {"label": "Female Voice", "voice": "Liesel_de_F_1", "controls": "accent:american=1.5"},
 }
 

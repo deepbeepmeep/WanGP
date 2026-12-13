@@ -173,8 +173,9 @@ class Voice:
             self.speak("Hello.", "warm", lambda audio: None)
 
     def release(self):
+        """Unloads the voice, once the line being made (an export's, the session's) is done: its models never leave in the middle of one."""
         from shared.utils import offload_registry
-        with self.lock:
+        with self.speaking, self.lock:
             if self.offloadobj is not None:
                 offload_registry.unregister_offloadobj(REGISTRY_NAME, self.offloadobj)
                 self.offloadobj.release()

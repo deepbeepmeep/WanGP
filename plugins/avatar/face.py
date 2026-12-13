@@ -76,6 +76,7 @@ class Face:
             self._release()
             self.model, self.offloadobj = self.plugin.load_models(model_type, override_profile=profile, output_type="video", config_id=config, track_as_main=False,
                                                                   overrides={"transformer_quantization": "int8", "text_encoder_quantization": "int8", "compilation": "cudagraph"})
+            self.offloadobj.make_suspendable()  # before its first run: its CUDA graphs are kept when it makes room for Deepy (a first suspend drops those captured before)
             self.model_type, self.config, self.profile = model_type, config, profile
             offload_registry.register_offloadobj(REGISTRY_NAME, self.offloadobj, self.release)
 
