@@ -14,7 +14,7 @@
      --attention sdpa \
      --gpu 4,5 \
      --deepy-gpu 0 \
-     --auth --auth-password SP_PASS
+     --auth --auth-password 'your-password'
    ```
 
    The `--auth` password protects both Gradio and `/deepy/`; the bot signs in with the same password. If your server has no `--auth`, omit `WANGP_PASSWORD` and `--password`.
@@ -28,7 +28,7 @@ cd /data/Wan2GP
 TELEGRAM_BOT_TOKEN='123456:ABC...' \
 TELEGRAM_ALLOWED_USER_IDS='123456789' \
 WANGP_URL='http://127.0.0.1:7860' \
-WANGP_PASSWORD='SP_PASS' \
+WANGP_PASSWORD='your-password' \
 .venv/bin/python scripts/telegram_deepy_bot.py
 ```
 
@@ -45,6 +45,8 @@ Useful options:
 | `--timeout` | `WANGP_DEEPY_TIMEOUT` | Seconds to wait for a Deepy reply (default 14400 = 4 hours); `0` waits without a limit |
 | `--send-media` | `TELEGRAM_SEND_MEDIA` | `images` (default), `all`, or `none` |
 | `--telegram-api` | `TELEGRAM_API_BASE` | Telegram Bot API base, for a proxy |
+
+Keep real credentials out of this file and out of git: the examples use `your-password`, and the token comes from an environment file or the shell.
 
 ### Console log
 
@@ -91,7 +93,7 @@ TELEGRAM_SEND_MEDIA=all
 TELEGRAM_BOT_TOKEN=123456:ABC...
 TELEGRAM_ALLOWED_USER_IDS=123456789
 WANGP_URL=http://127.0.0.1:7860
-WANGP_PASSWORD=SP_PASS
+WANGP_PASSWORD=your-password
 WANGP_DEEPY_TIMEOUT=14400
 # Add HTTPS_PROXY, HTTP_PROXY and NO_PROXY here when Telegram needs a proxy.
 ```
