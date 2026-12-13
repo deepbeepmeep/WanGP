@@ -888,6 +888,7 @@ class Qwen35AssistantRuntime:
             f"tokens_per_pass={tokens_per_pass:.3f} sequence={current['sequence_tokens']} "
             f"mtp_cache={current['mtp_cache_tokens']} sync_delta={current['sync_delta']:+d} "
             f"pending={current['pending']} draft={current['draft']} pass_ms={current['pass_ms']} long_chain_rate={current['long_chain_rate']}"
+            + (f" copied={current['lookup_accepted'] - baseline.get('lookup_accepted', 0)}/{current['lookup_drafted'] - baseline.get('lookup_drafted', 0)} in {current['lookup_windows'] - baseline.get('lookup_windows', 0)} windows" if "lookup_windows" in current else "")
         )
         return current
 
@@ -992,11 +993,11 @@ class Qwen35AssistantRuntime:
             staging = self.model._linear_state_staging.get(starts[-1])
         if staging is None:
             for target, source in zip(saved, sources):
-                target.copy_(source)
+                transfer.ram_copy_(target, source)  # (on this thread alone for a state in RAM: PyTorch's CPU threads spin after a copy)
         else:
             views = [staging[start:start + source.numel() * source.element_size()].view(source.dtype).view(source.shape) for start, source in zip(starts, sources)]
             for view, source in zip(views, sources):
-                view.copy_(source, non_blocking=True)
+                view.copy_(source, non_blocking=True) if source.is_cuda else transfer.ram_copy_(view, source)  # (a state in RAM: on this thread alone)
             torch.cuda.current_stream(sources[0].device).synchronize()  # every transfer done before the snapshot is read or the source changes
             for target, view in zip(saved, views):
                 transfer.ram_copy_(target, view)

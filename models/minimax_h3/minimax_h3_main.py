@@ -15,7 +15,7 @@ from shared.utils import files_locator as fl
 from .convrot_layout import get_convrot_layout
 from .hyperflow import replace_low_rank_linears
 from .latent_upscaler import MiniMaxH3LatentUpscaler
-from .h3_image import H3_IMAGE_MODEL, H3_IMAGE_VAE_FILE
+from .h3_image import H3_IMAGE_MODEL, H3_IMAGE_OSTRIS_VAE_FILE, H3_IMAGE_VAE_FILE
 from .p_h3_image import P_H3_IMAGE_TEXT_ENCODER_FOLDER, P_H3_IMAGE_VAE_FILE, P_H3_IMAGE_VAE_INT8_FILE
 from .pipeline import MiniMaxH3Pipeline
 from .text_encoder import MiniMaxH3DistilledTextEncoder, MiniMaxH3TextEncoder, load_h3_qwen_config
@@ -305,6 +305,10 @@ def _load_video_vae(filename, qkv_splitting=True, upsampling=False, single_frame
     if split_map is not None:
         offload.split_linear_modules(vae, split_map)
     def preprocess(state_dict):
+        if image_decoder:  # files laid out for other loaders of the 2D decoder: a mask token it never reads, a 2D post_quant_conv (a view)
+            state_dict.pop("decoder.mask_token", None)
+            if state_dict["post_quant_conv.weight"].ndim == 4:
+                state_dict["post_quant_conv.weight"] = state_dict["post_quant_conv.weight"].unsqueeze(2)
         if split_map is not None and not in_place and not grouped:
             group_qkv_rows(state_dict, decoder_heads)
         for name in ("latents_mean", "latents_std"):
@@ -373,7 +377,7 @@ def model_factory(model_filename, text_encoder_filename, qkv_splitting, dtype=to
     h3_image = image_model == H3_IMAGE_MODEL
     if shared_h3_pipeline is None:
         text_encoder = _load_text_encoder(text_encoder_filename, dtype, distilled_text_encoder) if fixed_prompt_filename is None else None
-        video_vae_qkv_splitting = qkv_splitting and video_vae_filename in (VIDEO_VAE_FILE, VIDEO_VAE_LIGHT_FILE, X2_VAE_FILE, P_H3_IMAGE_VAE_FILE, H3_IMAGE_VAE_FILE) + (
+        video_vae_qkv_splitting = qkv_splitting and video_vae_filename in (VIDEO_VAE_FILE, VIDEO_VAE_LIGHT_FILE, X2_VAE_FILE, P_H3_IMAGE_VAE_FILE, H3_IMAGE_VAE_FILE, H3_IMAGE_OSTRIS_VAE_FILE) + (
             (VIDEO_VAE_INT8_FILE, VIDEO_VAE_LIGHT_INT8_FILE, X2_VAE_INT8_FILE, P_H3_IMAGE_VAE_INT8_FILE) if VIDEO_VAE_SPLIT_INT8 else ())
         video_vae = _load_video_vae(video_vae_filename, video_vae_qkv_splitting, upsampling=video_vae_filename in (X2_VAE_FILE, X2_VAE_INT8_FILE),
                                     single_frame=bool(image_model), image_decoder=h3_image)

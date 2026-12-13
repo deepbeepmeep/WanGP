@@ -60,7 +60,7 @@ from shared.deepy import DEFAULT_COMPACTION_PROMPT as ASSISTANT_COMPACTION_PROMP
 from shared.deepy.debug_bootstrap import capture_external_logs
 from shared import extra_settings
 from shared.deepy import advanced_transcription as deepy_advanced_transcription
-from shared.deepy import filesystem as deepy_filesystem, image_channels as deepy_image_channels, long_text as deepy_long_text, media_registry, session_store, tool_settings as deepy_tool_settings, transcription as deepy_transcription, ui_settings as deepy_ui_settings, video_tools as deepy_video_tools, vision as deepy_vision
+from shared.deepy import filesystem as deepy_filesystem, image_channels as deepy_image_channels, long_text as deepy_long_text, media_registry, memory as deepy_memory, session_store, tool_settings as deepy_tool_settings, transcription as deepy_transcription, ui_settings as deepy_ui_settings, video_tools as deepy_video_tools, vision as deepy_vision
 from shared.deepy.paged_files import list_directory_page
 from shared.deepy.tool_aliases import canonical_arguments
 from shared.deepy.zero_catalog import ZERO_DIRECT, ZERO_DIRECT_TEXT, ZERO_TOOL_PARAMETERS, ZERO_TOOLBOX_DESCRIPTION, ZERO_TOOLBOX_NOTES, ZERO_TOOLBOX_SUMMARIES, ZERO_TOOLBOX_SYNONYMS, check_zero_catalog
@@ -558,6 +558,10 @@ class AssistantSessionState:
     gallery_media_mode: str = "link"
     gallery_workspace_id: str = ""
     plugin_instructions: str = ""  # a plugin job's instructions, added to Deepy Prime's system prompt for the job only
+    plugin_thinking: bool = True  # a plugin job's requests think first (its run(thinking=...)); the user's always do
+    shared_memory: bool | str = True  # Prime's notes kept across sessions: the user's (True, when enabled), none, or a plugin job's own folder (its run(shared_memory=...))
+    assistant_name: str = ""  # the session's own name and personality (saved with it), instead of Deepy's: see controller._build_session_system_prompt
+    assistant_persona: str = ""
     session_environment: dict[str, Any] = field(default_factory=dict)
     active_skills: list[Any] = field(default_factory=list)
     session_lock_path: str = ""
@@ -1699,13 +1703,13 @@ class DeepyZeroTools:
             return None, None
 
     def _is_video_generation_tool(self, tool_name: str) -> bool:
-        return str(tool_name or "").strip() in {"gen_video", "gen_video_with_speech", "gen_video_with_refs", "swap_video", "edit_video"}
+        return str(tool_name or "").strip() in {"gen_video", "gen_video_with_speech", "gen_video_with_refs", "swap_video", "edit_video", "gen_video_from_mockup"}
 
     def _is_audio_generation_tool(self, tool_name: str) -> bool:
         return str(tool_name or "").strip() in {"gen_song", "gen_speech_from_description", "gen_speech_from_sample"}
 
     def _supports_inference_steps_override(self, tool_name: str) -> bool:
-        return str(tool_name or "").strip() in {"gen_image", "edit_image", "gen_video", "gen_video_with_speech", "gen_video_with_refs", "swap_video", "edit_video"}
+        return str(tool_name or "").strip() in {"gen_image", "edit_image", "gen_video", "gen_video_with_speech", "gen_video_with_refs", "swap_video", "edit_video", "gen_video_from_mockup"}
 
     def _compute_effective_video_fps(self, task: dict[str, Any]) -> int | None:
         force_fps = str(task.get("force_fps", "") or "").strip()
@@ -1981,7 +1985,7 @@ class DeepyZeroTools:
             result["multimedia_generation"] = bool(model_def.get("multimedia_generation", False))
         if lookup_name == "gen_video_with_refs":
             result["reference_videos"] = bool(model_def.get("reference_video_enabled", False))
-        if lookup_name in ("gen_video_with_refs", "swap_video", "edit_video"):
+        if lookup_name in ("gen_video_with_refs", "swap_video", "edit_video", "gen_video_from_mockup"):
             result["input_guidance"] = model_def.get("deepy_infos", model_def.get("infos", ""))
             result["prompt_guidance"] = model_def.get("deepy_prompt_infos", model_def.get("prompt_infos", ""))
         custom_guide = model_def.get("custom_guide")
@@ -2592,16 +2596,16 @@ class DeepyZeroTools:
         return {**task, "custom_guide": str(record["path"])}, None
 
     def _get_video_output_settings(self) -> tuple[str, str]:
-        server_config = self._server_config()
-        return str(server_config.get("video_output_codec", "libx264_8") or "libx264_8"), str(server_config.get("video_container", "mp4") or "mp4")
+        from shared.utils.video_codecs import video_output_settings
+        return video_output_settings(self._server_config())[:2]
 
     def _get_standalone_audio_output_codec(self) -> str:
         server_config = self._server_config()
         return str(server_config.get("audio_stand_alone_output_codec", "wav") or "wav")
 
     def _get_video_audio_output_codec(self) -> str:
-        server_config = self._server_config()
-        return str(server_config.get("audio_output_codec", "aac_128") or "aac_128")
+        from shared.utils.video_codecs import video_output_settings
+        return video_output_settings(self._server_config())[2]
 
     def _resolve_image_media(self, media_id: str, parameter_name: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         media_id = str(media_id or "").strip()
@@ -4447,6 +4451,107 @@ class DeepyZeroTools:
                   "duration_seconds": settings.get("duration_seconds"), "output_file": output_path, "error": ""}
         self._update_tool_progress("done", "Done", result)
         self._set_status("Turntable rendered.", kind="tool")
+        return result
+
+    @assistant_tool(
+        display_name="Render 3D Screenplay",
+        description=("Stage a 3D screenplay, whose format wangp://skills/3d-screenplay gives: its sets, cast and shots become mock-up clips (flat-coloured pawns and grey blocks), one per part of the film. "
+                     "Returns for each part the settings that film it (a prompt written from its shots, the mock-up as guide video, the cast's pictures and voices), a contact sheet of every shot and warnings "
+                     "about what the camera really shows. Pass the parts' settings to wangp_generate, then join the results with merge_videos."),
+        parameters={
+            "screenplay": {"type": "string", "description": 'The screenplay as JSON text, or the exact reference @file("@documents/screenplay.json") of the file holding it: change the file, then call again.'},
+            "parts": {"type": "array", "items": {"type": "integer", "minimum": 1}, "description": "Optional: render again only these parts, after a change to their shots.", "required": False},
+            "template": {"type": "string", "description": "Optional gen_video_from_mockup template that will film the parts; the configured one by default.", "required": False},
+        },
+        pause_runtime=False,
+    )
+    def render_3d_screenplay(self, screenplay: Any, parts: list[int] | None = None, template: str | None = None) -> dict[str, Any]:
+        from shared.mesh3d import screenplay as staging
+
+        task_id = "gen_video_from_mockup"
+        self._sync_recent_media()
+
+        def failed(message):
+            result = {"status": "error", "parts": [], "error": message}
+            self._update_tool_progress("error", "Error", result)
+            self._set_status(f"3D screenplay not staged: {message}", kind="error")
+            return result
+
+        try:
+            policy = self._file_access_policy()
+            source = deepy_long_text.resolve_prompt_file(screenplay, policy, read_only=True)
+            document = json.loads(source) if isinstance(source, str) else source
+            variant = deepy_tool_settings.resolve_tool_variant(task_id, template, default_variant=deepy_tool_settings.get_default_tool_variant(task_id))
+            preset = deepy_tool_settings.clone_tool_preset(task_id, variant)
+            model_type = preset["model_type"]
+            limits = _get_main_callable("get_model_def")(model_type).get("mockup_guide")
+            if limits is None:
+                raise ValueError(f"The model of template {variant} does not follow a mock-up clip: choose another {task_id} template.")
+            if isinstance(document, dict) and not document.get("size"):
+                document["size"] = [int(value) for value in str(preset["resolution"]).split("x")]
+            play = staging.parse(document)
+            media = {}
+            for owner, kind, value in [(f"cast {member.id}", key, getattr(member, key)) for member in play.cast.values() for key in ("picture", "voice")] + [(f"set {name}", "picture", scene["picture"]) for name, scene in play.sets.items()]:
+                if value:
+                    record = self._resolve_media_record_input(value)
+                    wanted_type = "image" if kind == "picture" else "audio"
+                    if record is None or record.get("media_type") != wanted_type:
+                        raise ValueError(f"{owner}: {kind} must be the media id of {'an image' if kind == 'picture' else 'an audio file'}, not {value!r}.")
+                    media[value] = value
+            planned = staging.plan_parts(play, limits["max_frames"], limits["frame_step"], limits["frame_offset"], limits["min_frames"], limits.get("best_frames"))
+            wanted = sorted({int(number) for number in parts}) if parts else None
+            if wanted is not None and (wanted[0] < 1 or wanted[-1] > len(planned)):
+                raise ValueError(f"parts are numbers from 1 to {len(planned)}.")
+        except (ValueError, OSError) as exc:
+            return failed(f"the screenplay is not valid JSON ({exc})." if isinstance(exc, json.JSONDecodeError) else str(exc))
+        handler, base_model_type = _get_main_callable("get_model_handler")(model_type), _get_main_callable("get_base_model_type")(model_type)
+        workspace = session_store.session_workspace(self.session)
+        mount = deepy_long_text.workspace_mount(policy)
+        stem = re.sub(r"[^a-z0-9]+", "_", play.title.lower()).strip("_")[:40] or "screenplay"
+        video_codec, video_container = self._get_video_output_settings()
+        self._set_status("Staging the 3D screenplay...", kind="tool")
+        last_report = [0.0]
+
+        def progress(done, total):
+            if time.time() - last_report[0] > 0.4 or done == total:
+                last_report[0] = time.time()
+                self._update_tool_progress("running", f"Rendering frame {done} of {total}", {"status": "running", "frames_done": done, "frames": total})
+
+        staged, warnings = [], []
+        try:
+            for number, shots, frames in staging.stage(play, planned, only_parts=wanted, progress=progress):
+                if frames is None:
+                    continue
+                output_path = self._render_output_path(f"{stem}_part{number}{deepy_video_tools.get_video_container_extension(video_container)}", False, workspace is None)
+                deepy_video_tools.encode_frames(frames, output_path, play.fps, video_codec=video_codec, video_container=video_container)
+                settings = self._build_deepy_settings("A 3D mock-up clip.", f'Mock-up of part {number} of the 3D screenplay "{play.title}" (shots {shots[0].index} to {shots[-1].index})')
+                self._update_video_metadata_fields(output_path, settings)
+                record = self._record_render(output_path, settings, False, f"Mock-up part {number}", workspace is None)
+                task = handler.mockup_guide_task(base_model_type, staging.part_brief(play, shots, limits["max_pictures"], limits["max_voices"]), preset)
+                guide = f"@{mount[0]}/renders/{Path(output_path).name}" if workspace is not None and mount is not None else output_path if record is None else record.get("media_id", "")
+                generation = {"template": task_id if template is None else f"{task_id}/{variant}", "prompt": task["prompt"], "video_guide": guide,
+                              "video_length": sum(shot.frames for shot in shots), "resolution": f"{play.size[0]}x{play.size[1]}", "video_prompt_type": task["video_prompt_type"], "audio_prompt_type": task["audio_prompt_type"]}
+                if task["image_refs"]:
+                    generation["image_refs"] = [media[value] for value in task["image_refs"]]
+                for key, value in zip(("audio_guide", "audio_guide2", "audio_guide3"), task["audio_guides"]):
+                    generation[key] = media[value]
+                if workspace is not None and mount is not None:  # the prompt in a file the settings name: read or change it there
+                    prompt_file = workspace / "screenplays" / f"{stem}_part{number}.txt"
+                    prompt_file.parent.mkdir(parents=True, exist_ok=True)
+                    prompt_file.write_text(task["prompt"], encoding="utf-8")
+                    generation["prompt"] = f'@file("@{mount[0]}/screenplays/{prompt_file.name}")'
+                staged.append({"part": number, "shots": [shot.index for shot in shots], "seconds": round(generation["video_length"] / play.fps, 2), "settings": generation})
+                warnings += [f"shot {shot.index}: {warning}" for shot in shots for warning in shot.notes["warnings"]]
+            sheet_path = self._render_output_path(f"{stem}_shots.png", True, workspace is None)
+            sheet = staging.contact_sheet(play, planned)
+            sheet.save(sheet_path)
+            sheet_record = self._record_render(sheet_path, self._build_direct_image_settings(f'Shots of the 3D screenplay "{play.title}": start, middle and end of each', sheet.width, sheet.height, prompt="Contact sheet of a 3D screenplay."), True, "Screenplay shots", workspace is None)
+        except ValueError as exc:
+            return failed(str(exc))
+        result = {"status": "done", "title": play.title, "parts": staged, "contact_sheet_media_id": "" if sheet_record is None else sheet_record.get("media_id", ""), "warnings": warnings,
+                  "next": "Fix what the warnings name and stage again." if warnings else "No warning: wangp_generate(settings=[every part's settings, unchanged]), then merge_videos.", "error": ""}
+        self._update_tool_progress("done", "Done", result)
+        self._set_status("3D screenplay staged.", kind="tool")
         return result
 
     @assistant_tool(
@@ -6551,7 +6656,7 @@ class DeepyZeroTools:
             result.update({
                 "media_id": media_record.get("media_id", ""), "start_frame_no": start_frame, "end_frame_no": end_frame,
                 "start_s": start_time_seconds, "end_s": sampled_end_seconds,
-                "requested_end_s": end_time_seconds, "sample_count": sample_count,
+                "requested_end_s": end_time_seconds if math.isfinite(end_time_seconds) else sampled_end_seconds, "sample_count": sample_count,
                 "max_pixels_per_image": max_image_edge * max_image_edge, "mid_res_sampling": mid_res_sampling,
                 "min_gap_frames": min_frames_between_samples, "min_gap_s": min_seconds_between_samples,
             })
@@ -8436,7 +8541,7 @@ class AssistantEngine:
             corrective_prompts.append(_COMPACTION_EMPTY_SUMMARY_RETRY)
         if corrective_too_long:
             corrective_prompts.append(_COMPACTION_TOO_LONG_RETRY)
-        compaction_prompt = "\n\n".join([ASSISTANT_COMPACTION_PROMPT, *corrective_prompts, *_compaction_budget_note(max_new_tokens)])
+        compaction_prompt = "\n\n".join([ASSISTANT_COMPACTION_PROMPT, *deepy_memory.compaction_note(self.session.file_access_policy), *corrective_prompts, *_compaction_budget_note(max_new_tokens)])
         self._compaction_thinking_enabled = normalize_deepy_compaction_thinking(get_deepy_config_value(DEEPY_COMPACTION_THINKING_KEY, DEEPY_COMPACTION_THINKING_DEFAULT))
         try:
             instruction_suffix = render_text_user_turn_suffix(self.runtime.tokenizer, compaction_prompt, thinking_enabled=self._compaction_thinking_enabled)
@@ -8481,7 +8586,7 @@ class AssistantEngine:
             active_prompt = f"{active_prompt}\n\n{_COMPACTION_EMPTY_SUMMARY_RETRY}"
         if corrective_too_long:
             active_prompt = f"{active_prompt}\n\n{_COMPACTION_TOO_LONG_RETRY}"
-        active_prompt = "\n\n".join([active_prompt, *([_COMPACTION_REQUEST_KEPT_NOTE] if request_kept else []), *_compaction_budget_note(max_new_tokens)])
+        active_prompt = "\n\n".join([active_prompt, *deepy_memory.compaction_note(self.session.file_access_policy), *([_COMPACTION_REQUEST_KEPT_NOTE] if request_kept else []), *_compaction_budget_note(max_new_tokens)])
         self._compaction_thinking_enabled = normalize_deepy_compaction_thinking(get_deepy_config_value(DEEPY_COMPACTION_THINKING_KEY, DEEPY_COMPACTION_THINKING_DEFAULT))
         try:
             source_tokens = (
@@ -8653,6 +8758,7 @@ class AssistantEngine:
                     "This summary is the authoritative working state: preserve its important findings, continue from its remaining work, and do not repeat completed actions unless they are marked failed or uncertain, their result is unavailable, a later step requires rerunning them, or the user explicitly asks; do not try a listed dead end again the same way unless the user asks.\n\n"
                     f"{str(summary or '').strip()}\n"
                     "</deepy_conversation_summary>"
+                    f"{deepy_memory.compaction_block(self.session.file_access_policy)}"  # the memory notes, listed again once the context is compacted
                 ),
             },
         ]
@@ -9556,6 +9662,9 @@ class AssistantEngine:
             tool_policy = self.tool_box.get_tool_policy(tool_name, arguments)
             self._set_status("Python" if tool_name == "wangp_python" else tool_label.rstrip(".…") + "...", kind="tool")  # a script's title stays on its card, its progress follows "Python"; a shortened label already ends with an ellipsis
             if tool_policy.get("pause_runtime", True):
+                if tool_policy.get("pause_reason") == "light_job" and not self._gpu_acquired:
+                    self._acquire_runtime()  # written with an earlier call that sent Deepy out of VRAM: back first, then parked while the job runs, as
+                    # when the calls come one by one (Deepy loaded to write the second one): the next request finds it in VRAM
                 self._pause_runtime(pause_reason=tool_policy.get("pause_reason", "tool"))
             self._active_tool_context = (message_id, tool_id)
             result = self.tool_box.call(tool_name, arguments)

@@ -31,6 +31,7 @@ SESSION_SCHEMA_VERSION = 1
 CONTEXT_SCHEMA_VERSION = 1
 UI_JOURNAL_SCHEMA_VERSION = 1
 DEFAULT_SESSIONS_FOLDER = "deepy_sessions"
+SHARED_MEMORY_FOLDER = "_memory"  # Deepy Prime's notes kept across sessions (shared.deepy.memory), never a session's folder name
 MONO_SESSION_POINTER_FILENAME = ".mono-session"
 UI_JOURNAL_FILENAME = "cards.jsonl"
 GALLERY_MEDIA_LINK = "link"
@@ -187,7 +188,7 @@ def _new_session_directory(root: Path, title: str) -> Path:
     name = safe_name(title)
     if _MONO_SESSION_DIR_RE.fullmatch(name):
         name = '_' + name
-    reserved = ['_exports']
+    reserved = ['_exports', SHARED_MEMORY_FOLDER]
     for _directory, manifest in _session_manifests(root).values():
         reserved.extend(Path(path).name for path in manifest.get('previous_directories', []) if Path(path).parent == root)
     return available_path(root, name, reserved=reserved)
@@ -846,6 +847,7 @@ def session_metadata(session) -> dict[str, Any]:
         "updated_at": str(session.storage_updated_at or ""),
         "gallery_media_mode": normalize_gallery_media_mode(session.gallery_media_mode),
         **({"gallery_workspace_id": session.gallery_workspace_id} if session.gallery_workspace_id else {}),
+        **({"assistant": {"name": session.assistant_name, "persona": session.assistant_persona}} if session.assistant_name or session.assistant_persona else {}),
     }
 
 
@@ -1045,6 +1047,7 @@ def _write_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         "updated_at": updated_at,
         "gallery_media_mode": mode,
         **({"gallery_workspace_id": metadata["gallery_workspace_id"]} if metadata.get("gallery_workspace_id") else {}),
+        **({"assistant": metadata["assistant"]} if metadata.get("assistant") else {}),
         "context_revision": int(snapshot["revision"]),
         "message_count": len(context["chat"]["messages"]),
         "card_count": card_count,
@@ -1284,6 +1287,8 @@ def load_session(session, storage_id: str, deepy_type: str) -> dict[str, Any]:
     session.storage_updated_at = str(manifest.get("updated_at", "") or "")
     session.gallery_media_mode = normalize_gallery_media_mode(manifest.get("gallery_media_mode"))
     session.gallery_workspace_id = str(manifest.get("gallery_workspace_id", "") or "")
+    assistant = manifest.get("assistant") if isinstance(manifest.get("assistant"), dict) else {}  # a session's own name and personality
+    session.assistant_name, session.assistant_persona = str(assistant.get("name", "") or ""), str(assistant.get("persona", "") or "")
     session.session_environment = _json_safe(context.get("environment", {}))
     session.chat_session_id = storage_id
     session.messages = _tool_arguments_as_mappings(list(chat.get("messages", []) or []))
@@ -1517,6 +1522,7 @@ def start_new_session(session, *, save_current: bool = True) -> None:
     session.storage_created_at = ""
     session.storage_updated_at = ""
     session.gallery_workspace_id = ""  # a new conversation takes the workspace shown at its first request
+    session.assistant_name = session.assistant_persona = ""
     session.session_environment = {}
     session.model_selection_runtime_signature = ""
     session.safe_checkpoint_revision = 0
@@ -1542,12 +1548,12 @@ def reset_session_files(session) -> None:
     _UI_JOURNAL_STATES[str(directory.resolve())] = {"transcript": [], "sequence": 0}
     session.ui_replay_commands = []
     session.ui_replay_sequence = 0
-    for child_name in ("workspace", "media"):
+    for child_name in ("workspace", "memory", "media"):  # memory: the session's notes (shared.deepy.memory)
         child = (directory / child_name).resolve()
         child.relative_to(directory)
         if child.is_dir():
             shutil.rmtree(child)
-        if child_name == "workspace" or session.gallery_media_mode == GALLERY_MEDIA_COPY:
+        if child_name != "media" or session.gallery_media_mode == GALLERY_MEDIA_COPY:
             child.mkdir()
     session.safe_checkpoint_revision = int(session.safe_checkpoint_revision or 0) + 1
     flush_session(session)

@@ -56,8 +56,8 @@ class family_handler:
             "group": "tts", "audio_only": True, "image_outputs": False, "sliding_window": False,
             "device_explicit": True, "dtype": "bf16", "auto_quantize": False,
             "no_negative_prompt": True, "inference_steps": False, "guidance_max_phases": 0,
-            "temperature": True, "compile": False, "cuda_graphs": True, "supports_early_stop": True,
-            "profiles_dir": [ARCHITECTURE], "preset_profiles_dir": [PRESETS], "lm_decoder": True, "pause_between_sentences": True,
+            "temperature": True, "compile": False, "cuda_graphs": ["transformer"], "supports_early_stop": True,
+            "profiles_dir": [ARCHITECTURE], "preset_profiles_dir": [PRESETS], "lm_decoder": True, "pause_between_sentences": True, "no_model_swap": True,
             "image_prompt_types_allowed": "", "any_audio_prompt": True, "audio_prompt_choices": True,
             "audio_prompt_type_sources": {"selection": ["", "A", "AB", "ABD"], "default": "", "letters_filter": "ABD",
                 "labels": {"": "Built-in Voice", "A": "Voice Reference", "AB": "Voice References for Speakers 1 and 2", "ABD": "Voice References for Speakers 1, 2 and 3"}},
@@ -89,8 +89,12 @@ class family_handler:
             save_quantized_model(pipeline.transformer, model_type, lm_file, torch.bfloat16, str(Path(__file__).with_name("zonos3_mini.json")), convrot_prefixes=("",))
         # The LM runs once per 1/15 s of speech: streamed to the GPU at every frame it decoded 9.5 frames/s (measured with the dynamic
         # preload of profile 3), slower than real time. It stays whole in VRAM (1.7 GB) with every profile.
-        offload_def = {"pipe": {"transformer": pipeline.transformer, "vae": pipeline.vae, "speaker_encoder": pipeline.speaker_encoder}, "cudaGraphs": lm_features.graphs,
-                       "budgets": {"transformer": 0}}
+        # The decoder (355 MB) and the speaker encoder stay beside the LM: generate(audio_stream=...) decodes the speech while the LM
+        # generates it, and a generation calls no other model (no_model_swap). Graphs for the LM only: the decoder runs eagerly (its
+        # stream changes shapes at every call).
+        offload_def = {"pipe": {"transformer": pipeline.transformer, "vae": pipeline.vae, "speaker_encoder": pipeline.speaker_encoder},
+                       "cudaGraphs": ["transformer"] if lm_features.graphs else False, "budgets": {"transformer": 0},
+                       "coTenantsMap": {"transformer": ["vae", "speaker_encoder"], "vae": ["transformer", "speaker_encoder"], "speaker_encoder": ["transformer", "vae"]}}
         return pipeline, offload_def
 
     @staticmethod

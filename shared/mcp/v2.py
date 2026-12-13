@@ -72,6 +72,7 @@ MEDIA_DISCOVERY_DESCRIPTIONS = {
     "check_video_edit": "Measure an edited take against its source: cuts moved, dropped or added, black bands at its edges: media_id, source_id, optional source_start, own_start, own_end, cuts.",
     "merge_videos": "Join up to 32 videos end to end (media_ids), with optional transitions between them.",
     "render_3d_views": "Render views of a 3D asset at one shared scale (named views or angles, animation frame, zoom, focus) as Gallery images, or a 360-degree turntable video with turntable_s.",
+    "render_3d_screenplay": "Stage a 3D screenplay (sets, cast, shots with blocking and camera) as mock-up clips with the settings that film each part: screenplay, optional parts, template.",
     "draw_svg": "Draw a Gallery image or animated clip from SVG markup (shapes, text, gradients, filters; Gallery images or authorized files embedded), or exact on-screen text and graphics burned over a video (video_id; never subtitles).",
     "remux_media": "Copy video, combine audio, and add selectable subtitle tracks.",
     "transcribe_media": "Transcribe speech with timestamps: media_id (timestamp_type word for word timings); subtitles_path writes an SRT timed to that media.",
@@ -792,7 +793,9 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         identity = python_sandbox.apps.manifest_identity(target) if apps_on else None
         if apps_on and action == "write_text" and arguments.get("mode", "create") == "create" and (identity is not None or python_sandbox.apps.is_starter(target)):
             arguments["mode"] = "overwrite"  # a starter file nobody changed, or the app's manifest (its id and version are kept): replacing loses nothing
-        result = run_io(action, dict(arguments))
+        from shared.deepy.memory import checked_write
+        with checked_write(policy, action, arguments):  # a note of Deepy Prime's memory keeps its format
+            result = run_io(action, dict(arguments))
         if apps_on:
             python_sandbox.apps.restore_identity(target, identity)
             if identity is not None and (problem := python_sandbox.apps.manifest_problem(target)):

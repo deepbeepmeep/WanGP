@@ -14,13 +14,35 @@ lip-sync, all from one prompt.
 
 Pro (30B parameters) and Lite (3B) are distilled for 10 steps: no guidance and no negative prompt. Pro has the best quality and follows
 long, detailed prompts better; Lite is about ten times smaller and fits small GPUs.
+"""
 
+_K6_DURATION_INFOS = """
 ## Duration and Resolution
 
 The models were trained on 5-second clips (121 frames at 24 fps): keep this duration for the best results. Clips up to 10 seconds
 (241 frames) work but follow the prompt less and tend to drift back toward the opening shot. They generate around 864x480 natively:
 832x480 is the recommended resolution, larger sizes are slower and less tested. Width and height must be multiples of 16.
 """
+
+K6_PDD_INFOS = """
+# Kandinsky 6 Video Pro PDD
+
+Kandinsky 6 generates a video together with its synchronized soundtrack (44.1 kHz mono): ambient sound, music, effects and speech with
+lip-sync, all from one prompt.
+
+## Inputs
+
+- **Text Prompt** only: the whole clip is generated from the description. This model has no Start Image, end frame, video continuation
+  or audio input: use Pro Distilled to start from an image.
+
+## 8-Step Model
+
+Pro PDD is the full Kandinsky 6 Pro model (30B parameters, normally 50 steps with guidance) distilled by NVIDIA FastGen into 8 steps.
+The step count is fixed at 8, with no guidance and no negative prompt. It is a little faster than Pro Distilled (10 steps) and needs
+the same memory.
+""" + _K6_DURATION_INFOS
+
+K6_INFOS += _K6_DURATION_INFOS
 
 K6_PROMPT_INFOS = """
 # Kandinsky 6 Prompts
@@ -55,7 +77,9 @@ The Prompt Enhancer writes prompts in this format from a short request.
 
 K6_DEEPY_INFOS = """Generate a video with its synchronized soundtrack (44.1 kHz mono, speech with lip-sync, music, effects) from `prompt`. `image_prompt_type`: empty = text only; `S` = `image_start` becomes the first frame. No end frame, continuation or audio input. Distilled: 10 steps, no guidance or negative prompt. Trained on 121 frames (5 s at 24 fps) around 864x480; use 832x480 and 121 frames (up to 241 frames possible, less consistent)."""
 
-K6_DEEPY_PROMPT_INFOS = """One detailed paragraph (150-300 words, English or Russian): shot and setting, one camera sentence ("The camera is static."), appearance, actions in order over 5 s, light and style. Spoken lines: `<S>exact words<E>` at the moment they are said, after the speaker and a speech verb; no speech tags when nobody speaks. End with the soundtrack inside `<AUDCAP>...<ENDAUDCAP>` (sources, music, voices), with sounds only there. Example: `... looks up and says: <S>Fresh out of the oven!<E> ... <AUDCAP>Loudly, a cheerful female voice; quietly, a tray scraping on metal.<ENDAUDCAP>`"""
+K6_PDD_DEEPY_INFOS = """Generate a video with its synchronized soundtrack (44.1 kHz mono, speech with lip-sync, music, effects) from `prompt` only: no `image_start`, end frame, continuation or audio input (use Pro Distilled for a start image). 8-step PDD distillation of the full Pro model: `num_inference_steps` is locked to 8, no guidance or negative prompt; a little faster than Pro Distilled, same memory. Trained on 121 frames (5 s at 24 fps) around 864x480; use 832x480 and 121 frames (up to 241 frames possible, less consistent)."""
+
+K6_DEEPY_PROMPT_INFOS ="""One detailed paragraph (150-300 words, English or Russian): shot and setting, one camera sentence ("The camera is static."), appearance, actions in order over 5 s, light and style. Spoken lines: `<S>exact words<E>` at the moment they are said, after the speaker and a speech verb; no speech tags when nobody speaks. End with the soundtrack inside `<AUDCAP>...<ENDAUDCAP>` (sources, music, voices), with sounds only there. Example: `... looks up and says: <S>Fresh out of the oven!<E> ... <AUDCAP>Loudly, a cheerful female voice; quietly, a tray scraping on metal.<ENDAUDCAP>`"""
 
 _ENHANCER_RULES = """Keep everything the request says: every named object, person, clothing item, number, location and stated visual style. Do not
 invent a new plot. Drop technical tags (masterpiece, 4k, best quality, --ar, negative prompts).

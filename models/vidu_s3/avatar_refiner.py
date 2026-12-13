@@ -1,0 +1,106 @@
+# Adapted from Vidu S3 (https://github.com/shengshu-ai/Vidu-S3), Copyright (c) 2026 Shengshu Vidu S team, Vidu S3 Community Model License Agreement (see models/vidu_s3/LICENSE)
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+"""Vidu S3 Avatar refiner: the Editing refiner's 2x latent upscaler and t = 0.5 refinement step over a chunk's frames (the previous output
+frame, re-encoded, as a clean prefix frame), with the chunk's DAC audio tokens as a second stream joined in the same attention."""
+import torch
+from torch import nn
+
+from shared import attention_kit
+from shared.kernels import ops
+
+from .editing_backbone import GatedMLP, ModulationTable, modulate as modulate_rows, modulated as modulated_rows
+from .editing_refiner import FinalLayer, LatentUpscaler, RMSNorm
+
+
+class AvatarRefinerAttention(nn.Module):
+    def __init__(self, hidden, heads):
+        super().__init__()
+        self.heads, self.head_dim = heads, hidden // heads
+        linear = lambda: nn.Linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
+        self.q_proj, self.k_proj, self.v_proj, self.x_proj = linear(), linear(), linear(), linear()
+        self.a_q_proj, self.a_k_proj, self.a_v_proj, self.a_proj = linear(), linear(), linear(), linear()
+        self.q_layernorm, self.k_layernorm = RMSNorm(self.head_dim), RMSNorm(self.head_dim)
+        self.a_q_layernorm, self.a_k_layernorm = RMSNorm(self.head_dim), RMSNorm(self.head_dim)
+
+    def forward(self, x_list, a_list, rope):
+        """Attention of the video tokens x (tokens, dim) and audio tokens a joined, each handed off in its list, rope the joined
+        (1, video + audio tokens, 1, pairs, 2) split-half table: per-head RMSNorm of each stream and rotation in FP32, rounded once, in
+        place (fused with the attention's INT8 quantization where it runs). The video and audio outputs, each projected."""
+        tokens, total = x_list[0].shape[0], x_list[0].shape[0] + a_list[0].shape[0]
+        streams = [(x_list, (self.q_proj, self.k_proj, self.v_proj)), (a_list, (self.a_q_proj, self.a_k_proj, self.a_v_proj))]
+        norms = ((self.q_layernorm, self.a_q_layernorm), (self.k_layernorm, self.a_k_layernorm))
+
+        def norm_rope(query, key, group):
+            for tensor, (video_norm, audio_norm) in zip((query, key), norms):
+                if tensor is not None:
+                    ops.split_half_norm_rope_(tensor[:, :tokens], None, rope[:, :tokens], None, video_norm, video_norm)
+                    ops.split_half_norm_rope_(tensor[:, tokens:], None, rope[:, tokens:], None, audio_norm, audio_norm)
+
+        segments = lambda video_norm, audio_norm: [(0, tokens, video_norm), (tokens, total, audio_norm)]
+        fused = lambda query, key, group, core, settings: ops.split_half_norm_rope_quant_(query, key, rope, segments(*norms[0]), segments(*norms[1]), core, settings)
+        out = attention_kit.joint_qkv_attention(streams, self.heads, self.head_dim, norm_rope, fused_quant=fused)[0]
+        return self.x_proj(out[:tokens].flatten(1)), self.a_proj(out[tokens:].flatten(1))
+
+
+class AvatarRefinerBlock(nn.Module):
+    def __init__(self, hidden, heads, ffn):
+        super().__init__()
+        self.self_attention = AvatarRefinerAttention(hidden, heads)
+        self.x_mlp, self.a_mlp = GatedMLP(hidden, ffn), GatedMLP(hidden, ffn)
+        self.x_modulation_offset = ModulationTable(2, 4, hidden)
+        self.a_modulation_offset = ModulationTable(4, hidden)
+
+    def forward(self, video, audio, span, times, rope):
+        """video (rows, dim) and audio (tokens, dim) updated in place; frames of span tokens, times the modulation row of each frame (0: the
+        prefix frame at t = 0, 1: the new frames at t = 0.5)."""
+        shifts, scales = self.x_modulation_offset.rows()  # (2, 4, dim): t = 0, t = 0.5; (scale, gate, mlp scale, mlp gate)
+        rows = lambda k: (shifts[times, k], scales[times, k])  # (frames, dim)
+        a_table = self.a_modulation_offset.rows()
+        a_row = lambda k: tuple(t[k:k + 1] for t in a_table)
+        vx, ax = self.self_attention([modulate_rows(video, rows(0), span)], [modulate_rows(audio, a_row(0))], rope)
+        modulate_rows(vx, rows(1), span, residual=video)
+        vx = None
+        modulate_rows(self.x_mlp(modulated_rows(video, rows(2), span)), rows(3), span, residual=video)
+        modulate_rows(ax, a_row(1), residual=audio)
+        ax = None
+        modulate_rows(self.a_mlp(modulated_rows(audio, a_row(2))), a_row(3), residual=audio)
+        return video, audio
+
+
+class ViduS3AvatarRefiner(nn.Module):
+    _offload_hooks = ["upscale"]
+    _lock_dtype = torch.float32  # holds no weights itself: keeps MMGP from rounding the FP32 latents it receives to BF16
+
+    def __init__(self, config):
+        super().__init__()
+        hidden, heads, depth, ffn, channels = config["hidden_size"], config["num_attention_heads"], config["num_layers"], config["ffn_hidden_size"], config["video_channels"]
+        self.num_heads, self.head_dim, self.channels = heads, hidden // heads, channels
+        self.audio_interpolation = config["rope_interpolate_factor"]
+        self.patch_embed = nn.Sequential(nn.Linear(channels, hidden, dtype=torch.bfloat16), RMSNorm(hidden))
+        self.a_embed = nn.Sequential(nn.Linear(config["dac_channels"], hidden, dtype=torch.bfloat16), RMSNorm(hidden))
+        self.vidu_blocks = nn.ModuleList(AvatarRefinerBlock(hidden, heads, ffn) for _ in range(depth))
+        self.final_layer = FinalLayer(hidden, channels)
+        self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
+        for module in self.upscaler.modules():  # the upscaler runs in FP32, as released
+            module._lock_dtype = torch.float32
+        self._interrupt_check = None
+
+    def upscale(self, window):
+        with torch.autocast(window.device.type, enabled=False):
+            return self.upscaler(window.float())
+
+    def forward(self, state, prefix, rope, audio, audio_rope):
+        """Velocity (FP32, [1, channels, frames, height, width]) of state (FP32): its first frame (prefix tokens, the previous output frame) at
+        t = 0, the others at t = 0.5; audio [tokens, dac channels] (FP32) the chunk's DAC latents."""
+        _, _, frames, height, width = state.shape
+        times = torch.tensor([0] + [1] * (frames - 1), device=state.device)
+        video = self.patch_embed(state[0].permute(1, 2, 3, 0).flatten(0, 2).to(torch.bfloat16))
+        audio = self.a_embed(audio.to(torch.bfloat16))
+        rope = torch.cat((rope, audio_rope), dim=1)  # the joined attention's table: video tokens, then audio tokens
+        for block in self.vidu_blocks:
+            video, audio = block(video, audio, prefix, times, rope)
+            if self._interrupt_check is not None and self._interrupt_check():
+                return None
+        shifts, scales = self.final_layer.scale_offset.rows()
+        velocity = self.final_layer.linear(modulate_rows(video, (shifts[times], scales[times]), prefix))
+        return velocity.reshape(frames, height, width, -1).permute(3, 0, 1, 2).unsqueeze(0).float()

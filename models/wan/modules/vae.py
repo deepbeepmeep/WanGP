@@ -36,11 +36,14 @@ def _use_fast(x):
 def _causal_input(x, conv, feat_cache, feat_idx, norm=None):
     """Fast path: the padded channels-last input of causal conv, silu(norm(x)) (norm called as a module, for the offload and abort hooks)
     or x, after the cached last frames of the previous chunk; caches its own last CACHE_T frames for the next chunk."""
+    cache = None if feat_cache is None else feat_cache[feat_idx[0]]
+    pad = conv._padding
+    if cache is None and x.shape[2] == 1:  # a first frame without history: no zero frames before it (the convolution drops their taps)
+        pad = (*pad[:4], 0, 0)
     if feat_cache is None:
-        return _kernels.causal_pad(x, conv._padding) if norm is None else norm(x, pad=conv._padding)
+        return _kernels.causal_pad(x, pad) if norm is None else norm(x, pad=pad)
     idx = feat_idx[0]
-    cache = feat_cache[idx]
-    x, feat_cache[idx] = _kernels.causal_pad(x, conv._padding, cache, keep=CACHE_T) if norm is None else norm(x, pad=conv._padding, cache=cache, keep=CACHE_T)
+    x, feat_cache[idx] = _kernels.causal_pad(x, pad, cache, keep=CACHE_T) if norm is None else norm(x, pad=pad, cache=cache, keep=CACHE_T)
     feat_idx[0] += 1
     return x
 
@@ -88,18 +91,20 @@ def _resample_fast(module, x, feat_cache, feat_idx):
 
 def _attention_fast(block, x):
     """AttentionBlock on channels-last activations, as tokens (a view): keys and values of the frame, then the queries, attention,
-    projection and residual for ~4096 tokens at a time, instead of the frame's q / k / v / output copies. Every query is computed alone
-    (the 1x1 convolutions as matrix products round in another order)."""
+    projection and residual by equal blocks of at most 4096 queries (a short last block is as slow as a full one), instead of the frame's
+    q / k / v / output copies. Every query is computed alone (the 1x1 convolutions as matrix products round in another order)."""
     b, c, t, h, w = x.shape
     tokens = x.permute(0, 2, 3, 4, 1).reshape(b * t, h * w, c)
     normed = F.normalize(tokens, dim=-1).mul_(block.norm.scale).mul_(block.norm.gamma.view(c))  # RMS_norm, its bias is 0
     weight, bias = block.to_qkv.weight.view(3 * c, c), block.to_qkv.bias
-    k, v = (F.linear(normed, weight[i * c:(i + 1) * c], bias[i * c:(i + 1) * c]).unsqueeze(1) for i in (1, 2))
+    k, v = (F.linear(normed, weight[i * c:(i + 1) * c], bias[i * c:(i + 1) * c]) for i in (1, 2))
     out = torch.empty_like(x)
     out_tokens = out.permute(0, 2, 3, 4, 1).reshape(b * t, h * w, c)
-    for start in range(0, h * w, 4096):
-        stop = min(h * w, start + 4096)
-        y = F.scaled_dot_product_attention(F.linear(normed[:, start:stop], weight[:c], bias[:c]).unsqueeze(1), k, v).squeeze(1)
+    rows = -(-h * w // -(-h * w // 4096))
+    for start in range(0, h * w, rows):
+        stop = min(h * w, start + rows)
+        q = F.linear(normed[:, start:stop], weight[:c], bias[:c])
+        y = F.scaled_dot_product_attention(q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1)).squeeze(1)
         out_tokens[:, start:stop] = F.linear(y, block.proj.weight.view(c, c), block.proj.bias).add_(tokens[:, start:stop])
     return out
 
@@ -411,9 +416,11 @@ class CausalConv3d(nn.Conv3d):
 
     def forward(self, x, cache_x=None, padded=False, residual=None):
         if padded:  # fast path: x is already the padded channels-last input; residual is added to the output
-            if _kernels.conv_eligible(x, self):
-                return _kernels.conv(x, self.weight, self.bias, residual)
-            x = F.conv3d(x, _kernels.channels_last_weight(self.weight), self.bias, self.stride)  # cuDNN, without PyTorch's slower weight layout copy
+            # an input shorter than the kernel in time had zero frames before it (a first frame without history): their taps add nothing
+            weight = self.weight if x.shape[2] >= self.kernel_size[0] else self.weight[:, :, self.kernel_size[0] - x.shape[2]:]
+            if _kernels.conv_eligible(x, self, weight=weight):
+                return _kernels.conv(x, weight, self.bias, residual)
+            x = F.conv3d(x, _kernels.channels_last_weight(weight), self.bias, self.stride)  # cuDNN, without PyTorch's slower weight layout copy
             return x if residual is None else x.add_(residual)
         padding = list(self._padding)
         if cache_x is not None and self._padding[4] > 0:

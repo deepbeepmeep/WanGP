@@ -2,7 +2,6 @@
 """Unit tests for optional kernel packages (shared/kernels/expert_gguf_triton.py)."""
 from __future__ import annotations
 
-import importlib
 import unittest
 from unittest import mock
 
@@ -16,19 +15,32 @@ requires_triton = unittest.skipUnless(expert_gguf_triton is not None, "PyTorch a
 
 @requires_triton
 class NativeExpertsTests(unittest.TestCase):
-    def test_a_missing_parent_package_gives_none(self):
-        with mock.patch.object(importlib.util, "find_spec", side_effect=ModuleNotFoundError("No module named 'wgpkernels'")):
-            self.assertIsNone(expert_gguf_triton.native_experts_module())
+    def setUp(self):
+        expert_gguf_triton.native_experts.cache_clear()
 
-    def test_an_absent_submodule_gives_none(self):
-        with mock.patch.object(importlib.util, "find_spec", return_value=None):
-            self.assertIsNone(expert_gguf_triton.native_experts_module())
+    def tearDown(self):
+        expert_gguf_triton.native_experts.cache_clear()
+
+    def test_a_missing_parent_package_gives_none(self):
+        error = ModuleNotFoundError("No module named 'wgpkernels'", name="wgpkernels")
+        with mock.patch.object(expert_gguf_triton.importlib, "import_module", side_effect=error):
+            self.assertIsNone(expert_gguf_triton.native_experts())
+
+    def test_a_missing_submodule_gives_none(self):
+        error = ModuleNotFoundError("No module named 'wgpkernels.experts'", name="wgpkernels.experts")
+        with mock.patch.object(expert_gguf_triton.importlib, "import_module", side_effect=error):
+            self.assertIsNone(expert_gguf_triton.native_experts())
+
+    def test_another_missing_module_is_not_hidden(self):
+        error = ModuleNotFoundError("No module named 'other'", name="other")
+        with mock.patch.object(expert_gguf_triton.importlib, "import_module", side_effect=error):
+            with self.assertRaises(ModuleNotFoundError):
+                expert_gguf_triton.native_experts()
 
     def test_an_installed_submodule_is_imported(self):
         installed = object()
-        with mock.patch.object(importlib.util, "find_spec", return_value=object()), \
-             mock.patch.object(importlib, "import_module", return_value=installed) as import_module:
-            self.assertIs(expert_gguf_triton.native_experts_module(), installed)
+        with mock.patch.object(expert_gguf_triton.importlib, "import_module", return_value=installed) as import_module:
+            self.assertIs(expert_gguf_triton.native_experts(), installed)
         import_module.assert_called_once_with("wgpkernels.experts")
 
 

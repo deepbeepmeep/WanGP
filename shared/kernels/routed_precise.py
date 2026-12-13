@@ -11,6 +11,7 @@ import torch
 from tqdm import tqdm
 
 VERSION = 2  # bumped when the kernels, the candidates or the benchmark change
+MAX_PAIRS = 65535  # the precise gate/up launch uses one CUDA grid row per (token, expert slot)
 CANDIDATES = ((4, 1), (8, 1), (4, 2), (8, 2), (16, 1))  # (gate / up warps, down rows): RTX 5090, Qwen4: 13.6-14.1 us at one row, (16, 4) 16.2
 # (gate / up warps, -down rows per warp) where the library has the multi-row down kernel: RTX 5090, Qwen4 from VRAM: the same at one row, 6-10 % less at 2-4 rows
 MANY_CANDIDATES = ((4, -2), (4, -4), (8, -4), (4, -8))

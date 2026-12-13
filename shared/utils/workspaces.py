@@ -13,6 +13,7 @@ from shared.utils.gallery_sources import GALLERY_SOURCES, SOURCES
 from shared.utils.media_settings import MediaSettings
 from shared.utils.workspace_storage import MODES, bundle_files, copy_bundle, owned_path
 from shared.utils.readable_paths import available_path, safe_name
+from shared.utils.live_stream import is_gallery_item
 
 
 ARCHIVE_AFTER_DAYS_KEY = 'workspace_archive_after_days'
@@ -308,6 +309,13 @@ class WorkspaceStore:
             created = []
             try:
                 gallery = copy.deepcopy(gallery)
+                for source in GALLERY_SOURCES:  # a live stream's item is not saved: its recording takes its place at the end of the stream
+                    paths = gallery.get(source.files_key, [])
+                    if any(map(is_gallery_item, paths)):
+                        selected = gallery.get(source.selected_key, -1)
+                        if selected >= 0:
+                            gallery[source.selected_key] = selected - sum(map(is_gallery_item, paths[:selected + 1]))
+                        gallery[source.files_key] = [path for path in paths if not is_gallery_item(path)]
                 kept, folders = {}, {}  # the entries of each gallery less the purged ones; folder -> reachable
                 if retain_missing:
                     # Opening/saving a filtered gallery must not erase media that may come back: their entries stay, at

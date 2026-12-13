@@ -5,7 +5,7 @@ import torch
 
 from mmgp import cuda_graphs
 
-from .draft_sources import CompactDrafts
+from .draft_sources import CompactDrafts, PointDrafts
 from shared.kernels import lm_parts
 
 _COMPACT = "compact_accept" in os.environ.get("WGP_FN_ENABLE", "").split(",")  # the acceptance on the target's top-k support (compact_acceptance), until validated
@@ -107,9 +107,10 @@ def sample_verified_block(runner, seq, logits, draft_tokens, draft_distributions
     state = graphs.pop(key, None)
     if state is None:
         # Confidence exits and KV page boundaries can exercise every supported
-        # draft length in one request. Keep those eight shapes resident, or
-        # short blocks repeatedly evict and recapture the common full block.
-        if len(graphs) >= 8:
+        # draft length in one request, for the drafter's drafts and for those
+        # copied from the text. Keep those shapes resident, or short blocks
+        # repeatedly evict and recapture the common full block.
+        if len(graphs) >= 16:
             graphs.pop(next(iter(graphs)))
         def mask(ids):
             value = torch.zeros(vocab, dtype=torch.bool, device=logits.device)
@@ -168,6 +169,8 @@ def sample_verified_block(runner, seq, logits, draft_tokens, draft_distributions
         device_acceptance.prepare(self, seq, state, draft_distributions)
     elif compact:
         draft_distributions.load()
+    elif isinstance(draft_distributions, PointDrafts):
+        draft_distributions.fill(state["q"])
     elif draft_distributions is not None:
         if all(q.numel() == vocab for q in draft_distributions):
             torch.stack(draft_distributions, out=state["q"])

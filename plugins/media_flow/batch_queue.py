@@ -12,7 +12,7 @@ from pathlib import Path
 
 import gradio as gr
 
-from shared.gradio.local_file_picker import IMAGE_FILE_EXTENSIONS, VIDEO_FILE_EXTENSIONS
+from shared.gradio.local_file_picker import IMAGE_FILE_EXTENSIONS, VIDEO_FILE_EXTENSIONS, files_in_folder
 
 from . import constants
 
@@ -82,12 +82,7 @@ def _expand_source_line(line: str, media_kind: str) -> list[tuple[str, tuple[str
     media_label = _media_label(media_kind)
     if not _has_wildcards(pattern):
         if os.path.isdir(pattern):
-            paths = [
-                _normalize_local_path(str(path))
-                for path in Path(pattern).iterdir()
-                if path.is_file() and _is_supported_source(str(path), media_kind)
-            ]
-            paths = sorted(dict.fromkeys(paths), key=str.casefold)
+            paths = files_in_folder(pattern, _extensions_for_media(media_kind))
             if len(paths) == 0:
                 supported_text = ", ".join(sorted(_extensions_for_media(media_kind)))
                 raise gr.Error(f"Source folder contains no supported {media_label}s ({supported_text}): {pattern}")

@@ -6,7 +6,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from accelerate import init_empty_weights
-from mmgp import cuda_graphs, offload, runtime
+from mmgp import allocator, cuda_graphs, offload, runtime
 from PIL import Image
 from tqdm import tqdm
 
@@ -98,6 +98,7 @@ class Magi2Model:
         self.refiner_only = bool(model_def.get("magi2_refiner", False))  # the refiner alone, on a preview video
         self.text_encoder._interrupt = False
         self._refiner_sigmas = _ZeroSNRDDPMDiscretization()(1000, do_append_zero=False, flip=True)
+        self._refiner_sequences = {}  # CFG branch -> (sizes, its token layout kept between generations: _refine)
         self.text_encoder_cache = TextEncoderCache()
         self.vae = MagiVAE(vae_pth=fl.locate_file("Wan2.2_VAE.safetensors"), dtype=VAE_dtype, device="cpu")
         self.vae.device = self.device
@@ -291,15 +292,28 @@ class Magi2Model:
         scheduler.set_timesteps(steps, device=self.device, shift=shift)
         # each branch's token layout once: its tensors are read in place by the layers' CUDA graphs
         seqs = [refiner_sequence(self.refiner, size, 0, text.shape[0], latent.device) for text in texts]
-        for seq in seqs:  # one residual shape for both branches: their graphs share one static buffer instead of one per text length
-            seq.rows = max(s.rows for s in seqs)
-        for i, seq in enumerate(seqs):
-            cuda_graphs.register_state(self.refiner, f"sequence{i}", seq.tensors(), holders=(seq,))
+        rows = max(s.rows for s in seqs)
+        for i, fresh in enumerate(seqs):
+            fresh.rows = rows  # one residual shape for both branches: their graphs share one static buffer instead of one per text length
+            # the branch's layout of the previous generation with the same sizes: the same objects and addresses (held buffers, given back
+            # between generations), so that the graphs kept by MMGP's graph cache replay instead of being captured again
+            key = (size, fresh.sizes, rows, str(latent.device))
+            kept = self._refiner_sequences.get(i)
+            if kept is not None and kept[0] == key and cuda_graphs.unpark_object(kept[1], fresh):
+                seqs[i] = kept[1]
+            else:
+                self._refiner_sequences[i] = (key, cuda_graphs.hold_object(fresh))
+            cuda_graphs.register_state(self.refiner, f"sequence{i}", seqs[i].tensors(), holders=(seqs[i],))
         try:
             return self._refine_steps(latent, texts, seqs, scheduler, callback, steps, scale, pass_no)
         finally:
-            for i in range(len(seqs)):
-                cuda_graphs.release_state(self.refiner, f"sequence{i}")
+            if allocator.active == "vmm":
+                for seq in seqs:  # their VRAM given back, the graphs and their state kept for the next generation
+                    cuda_graphs.park_object(seq)
+            else:  # (without held buffers they would stay in VRAM)
+                self._refiner_sequences = {}
+                for i in range(len(seqs)):
+                    cuda_graphs.release_state(self.refiner, f"sequence{i}")
 
     def _refine_steps(self, latent, texts, seqs, scheduler, callback, steps, scale, pass_no):
         if callback is not None:

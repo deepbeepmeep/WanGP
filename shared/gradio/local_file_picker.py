@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import itertools
 import json
+import stat
 from pathlib import Path
 
 import gradio as gr
@@ -28,6 +29,27 @@ def configure_last_directory_store(server_config: dict | None) -> None:
 
 def _normalize_extensions(file_extensions: set[str] | list[str] | tuple[str, ...] | None) -> set[str]:
     return {f".{str(ext).strip().lower().lstrip('.')}" for ext in (file_extensions or []) if str(ext).strip()}
+
+
+def _linked_directory(path: str) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return True
+    return stat.S_ISLNK(info.st_mode) or (os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT)
+
+
+def files_in_folder(folder: str, extensions: set[str]) -> list[str]:
+    files = []
+    for parent, directories, names in os.walk(folder):
+        if os.name == "nt":
+            # Python 3.11's os.walk skips directory symlinks but follows junctions.
+            directories[:] = [name for name in directories if not _linked_directory(os.path.join(parent, name))]
+        for name in names:
+            path = os.path.join(parent, name)
+            if (not extensions or Path(name).suffix.lower() in extensions) and os.path.isfile(path):
+                files.append(path)
+    return sorted(files, key=lambda path: (path.casefold(), path))
 
 
 def _available_roots() -> list[tuple[str, str]]:
@@ -95,8 +117,10 @@ class _FilteredFileExplorer(gr.FileExplorer):
         render: bool = True,
         key: int | str | None = None,
         file_extensions: set[str] | list[str] | tuple[str, ...] | None = None,
+        recursive_folders: bool = False,
     ) -> None:
         self.file_extensions = _normalize_extensions(file_extensions)
+        self.recursive_folders = recursive_folders
         super().__init__(glob=glob, value=value, file_count=file_count, root_dir=root_dir, ignore_glob=ignore_glob, label=label, every=every, inputs=inputs, show_label=show_label, container=container, scale=scale, min_width=min_width, height=height, max_height=max_height, min_height=min_height, interactive=interactive, visible=visible, elem_id=elem_id, elem_classes=elem_classes, render=render, key=key)
 
     @classmethod
@@ -112,6 +136,7 @@ class _FilteredFileExplorer(gr.FileExplorer):
     def get_config(self):
         config = super().get_config()
         config.pop("file_extensions", None)
+        config.pop("recursive_folders", None)
         return config
 
     def _strip_root(self, path: str) -> str:
@@ -140,8 +165,8 @@ class _FilteredFileExplorer(gr.FileExplorer):
             if os.path.isfile(full_path):
                 if not self.file_extensions or Path(full_path).suffix.lower() in self.file_extensions:
                     files.append({"name": item, "type": "file", "valid": True})
-            else:
-                folders.append({"name": item, "type": "folder", "valid": False})
+            elif not self.recursive_folders or not _linked_directory(full_path):
+                folders.append({"name": item, "type": "folder", "valid": self.recursive_folders})
         return folders + files
 
 
@@ -156,6 +181,7 @@ class LocalFilePickerTextbox:
         value: str = "",
         file_extensions: set[str] | list[str] | tuple[str, ...] | None = None,
         multiselect: bool = False,
+        recursive_folders: bool = False,
         popup_title: str = "Browse Local Files",
         browse_label: str = "\U0001F4C2",
         browse_tooltip: str | None = None,
@@ -173,6 +199,7 @@ class LocalFilePickerTextbox:
         self.value = value
         self.file_extensions = _normalize_extensions(file_extensions)
         self.multiselect = bool(multiselect)
+        self.recursive_folders = self.multiselect and recursive_folders
         self.popup_title = popup_title
         self.browse_label = browse_label
         self.browse_tooltip = browse_tooltip or ("Browse local files" if self.multiselect else "Browse local file")
@@ -227,7 +254,7 @@ class LocalFilePickerTextbox:
                         self.drive = gr.Dropdown(self.roots, value=self.default_root, show_label=False, container=False, scale=1, min_width=90, elem_classes=["wangp-local-file-picker-drive"])
                         self.current_dir = gr.Text(show_label=False, value=self._display_dir(self.default_root, self.default_dir), placeholder="Folder", interactive=True, container=False, scale=8, min_width=240, elem_classes=["wangp-local-file-picker-folder-input"])
                         self.up_button = gr.Button("Up", min_width=58, elem_classes=["wangp-local-file-picker-up-btn"])
-                    self.browser = _FilteredFileExplorer(value=self._browser_value(self.default_dir, self._parse_text(self.value, self.static_compress_root)), file_extensions=self.file_extensions, glob="**/*.*", show_label=False, root_dir=self.default_dir, file_count="multiple" if self.multiselect else "single", height=self.browser_height, interactive=True)
+                    self.browser = _FilteredFileExplorer(value=self._browser_value(self.default_dir, self._parse_text(self.value, self.static_compress_root)), file_extensions=self.file_extensions, recursive_folders=self.recursive_folders, glob="**/*.*", show_label=False, root_dir=self.default_dir, file_count="multiple" if self.multiselect else "single", height=self.browser_height, interactive=True)
                     self.exit_button = gr.Button("Exit", visible=self.multiselect, elem_classes=["wangp-local-file-picker-exit-btn"], min_width=72)
 
     def _wire_events(self) -> None:
@@ -248,7 +275,9 @@ class LocalFilePickerTextbox:
         self.up_button.click(fn=self._go_up, inputs=self._event_inputs([self.drive, self.current_dir, self.textbox], compress_root=True), outputs=[self.drive, self.current_dir, self.browser], queue=False, show_progress="hidden")
         self.close_button.click(fn=lambda: gr.update(visible=False), outputs=[self.popup], queue=False, show_progress="hidden")
         self.exit_button.click(fn=lambda: gr.update(visible=False), outputs=[self.popup], queue=False, show_progress="hidden")
-        self.browser.change(fn=self._select_files, inputs=self._event_inputs([self.browser, self.textbox, self.drive, self.current_dir], compress_root=True), outputs=[self.textbox, self.popup], queue=False, show_progress="hidden")
+        select = self._select_batch_files if self.recursive_folders else self._select_files
+        outputs = [self.textbox, self.popup, self.browser] if self.recursive_folders else [self.textbox, self.popup]
+        self.browser.change(fn=select, inputs=self._event_inputs([self.browser, self.textbox, self.drive, self.current_dir], compress_root=True), outputs=outputs, queue=False, show_progress="hidden")
 
     def _event_inputs(self, inputs: list, *, default_dir: bool = False, compress_root: bool = False) -> list:
         result = list(inputs)
@@ -292,6 +321,22 @@ class LocalFilePickerTextbox:
         selected_root = self._root_for_directory(parent_dir) or self.default_root
         self._remember_dir(parent_dir)
         return gr.update(value=selected_root), gr.update(value=self._display_dir(selected_root, parent_dir)), self._browser_update(parent_dir, self._parse_text(current_text, compress_root))
+
+    def _select_batch_files(self, selected_paths, current_text: str, selected_root: str, displayed_dir: str, compress_root=None):
+        # Gradio includes "." for a checked selectable folder, even when its children have never been opened.
+        selected = selected_paths or []
+        folders = {Path(path) for path in selected if os.path.isdir(path)}
+        browser_update = gr.skip()
+        if folders:
+            current_dir = self._resolve_dir_for_root(selected_root, displayed_dir)
+            files = [path for path in selected if Path(path) not in folders]
+            for folder in folders:
+                if _is_under_root(str(folder), current_dir) and folders.isdisjoint(folder.parents):
+                    files.extend(files_in_folder(str(folder), self.file_extensions))
+            selected = sorted(set(files), key=str.casefold)
+            browser_update = gr.update(value=selected)
+        text, popup = self._select_files(selected, current_text, selected_root, displayed_dir, compress_root)
+        return text, popup, browser_update
 
     def _select_files(self, selected_paths, current_text: str, selected_root: str, displayed_dir: str, compress_root=None):
         compress_root = self._active_compress_root(compress_root)

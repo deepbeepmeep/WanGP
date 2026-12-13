@@ -1,0 +1,19 @@
+{
+  "name": "Avatar",
+  "author": "DeepBeepMeep",
+  "version": "0.1.0",
+  "description": "Talk live with an animated character: Deepy Prime is its mind, ZONOS3 Mini its voice and Vidu S3 Avatar its face. Solo or with up to three characters at once.",
+  "type": "app",
+  "date": "",
+  "wan2gp_version": "",
+  "uninstallable": true,
+  "info_card": {
+    "tagline": "Talk Face to Face with a Live Character",
+    "description": "Pick a character or create your own, then speak or type: it answers aloud, animated in real time. Bring up to three characters together.",
+    "details": "Requires Deepy Prime · 16 GB of VRAM or more · Voice and avatar models download at first use",
+    "image": "icons/apps/avatar.webp",
+    "image_alt": "Avatar with three characters in a group conversation, the robot speaking"
+  },
+  "app_url": "/avatar",
+  "fullscreen": true
+}

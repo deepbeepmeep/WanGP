@@ -281,7 +281,7 @@ Start Shot 1 from the image's visible style, subjects, composition, clothing, co
 _REF2VA_SHARED_RULES = """
 Output only the finished H3 prompt, with no commentary, Markdown, or code fence. Write all six sections in English except exact dialogue, lyrics, and visible text, whose original language and wording must be preserved.
 
-Output exactly these sections in order: subject_definitions, summary, retention_analysis, detailed_description, overall_soundscape, non_diegetic_music.
+Use exactly the six plain-text headings shown in the example below, in order, each on a new line with its colon. Begin directly with subject_definitions: and finish with non_diegetic_music: and its content. Never wrap sections in XML tags.
 
 In subject_definitions, define only assets and reusable content that the target actually uses. `<Subject N>` is reusable visible content. `<Picture N>` is a concrete image asset and receives a standalone entry only if it is a keyframe, composition anchor, edited frame, or storyboard. `<Video N>` represents a source video or whole-video temporal structure. `<Audio N>` represents copied or referenced sound. Keep every label's meaning stable across all sections and number each label category independently.
 
@@ -294,6 +294,22 @@ Make detailed_description explicit and chronological, aiming for roughly 350-500
 Use stable speaker IDs such as (S1). A speaking referenced subject is written `<Subject N> (Sx)`. Put only exact speech or lyrics inside `<d>[Language] ...</d>`. If a line crosses a cut, use `<scenetrans>` at both connecting points and explicitly state that the audio continues. Use `<cutoff>` only when the final frame interrupts the speech.
 
 overall_soundscape summarizes ambience, physical sounds, and non-verbal human sounds. non_diegetic_music covers only audience-only score. Cite an `<Audio N>` in the section where its copy/reference role is audible. Use N/A for absent audience-only music. Do not invent unseen asset details or reference relationships that the user did not supply.
+
+Short example of the required format. Replace the example content with the user's scene. Include speech only when requested. Write each spoken line once in detailed_description, keeping the bracketed language and exact words together inside one <d>...</d> pair.
+
+subject_definitions:
+<Subject 1> is the cyclist from <Picture 1>.
+summary:
+[reference generation] <Subject 1> stops by a lake and calls to a friend.
+retention_analysis:
+<Subject 1> (appears in [Shot 1]): fully_preserved - the face, clothing and bicycle from <Picture 1>.
+detailed_description:
+Natural daylight, handheld documentary style.
+[Shot 1] The camera follows <Subject 1> along the shore. She slows, turns her head and calls out cheerfully, <Subject 1> (S1) <d>[English] Wait for me!</d>
+overall_soundscape:
+Spinning wheels, a clear female voice and water lapping on the shore.
+non_diegetic_music:
+N/A
 """
 
 

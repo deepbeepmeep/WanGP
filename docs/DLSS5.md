@@ -188,7 +188,7 @@ Recorded videos do not contain the depth and motion information normally supplie
 
 Open **Config > Extensions > Spatial Upsamplers / Visual Refiners** to configure both DLSS 5 paths:
 
-- **DLSS 5 Depth Resolution Precision**: `Full Res`, `Half Res` (default), or `Quarter Res`. Lower resolutions reduce depth-estimation time and memory use, at a possible cost to fine depth detail.
+- **DLSS 5 Depth Resolution Precision**: `Full Res`, `Half Res` (default), or `Quarter Res`. Lower resolutions reduce depth-estimation time and memory use, at a possible cost to fine depth detail. Models that run DLSS 5 on the video they stream live (Vidu S3, the Avatar app) estimate no depth: this keeps their video in real time and their VRAM free, and changes their pictures only along the edges of moving outlines.
 - **DLSS 5 Motion Vector**: `Original` (default, faster) or `RAFT` (slower, generally better quality). This choice applies to both Neural Rendering and Frame Generation.
 
 The Postprocessing, Late Postprocessing, and Media Flow controls expose **DLSS 5 NR Intensity** from `0.0` through `2.0`, with a default of `1.0`.

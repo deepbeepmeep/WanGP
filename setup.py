@@ -20,7 +20,7 @@ _PY_PATH = f'"{os.path.join("{dir}", "Scripts", "python.exe")}"' if IS_WIN else 
 
 ENV_TEMPLATES = {
     "uv": {
-        "create": "uv venv --seed --python {ver} \"{dir}\"",
+        "create": "uv venv --allow-existing --seed --python {ver} \"{dir}\"",
         "run": _PY_PATH,
         "install": f"uv pip install --index-strategy unsafe-best-match --python {_PY_PATH}"
     },

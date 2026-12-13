@@ -568,19 +568,10 @@ input[type=range].range::-webkit-slider-thumb { -webkit-appearance: none; width:
 .bin-item .bin-play { position: absolute; inset: 0; display: grid; place-items: center; color: #fff; opacity: 0; background: rgba(0, 0, 0, .25); transition: opacity .15s; pointer-events: none; }
 .bin-item .bin-play svg { width: 26px; height: 26px; filter: drop-shadow(0 1px 3px rgba(0, 0, 0, .7)); }
 .bin-item:hover .bin-play { opacity: 1; }
-.modal.bin-viewer { width: min(900px, calc(100% - 32px)); max-height: calc(100% - 32px); overflow: auto; display: flex; flex-direction: column; gap: 10px; }
 .bin-item .bin-remove { position: absolute; right: 4px; top: 4px; z-index: 2; width: 22px; height: 22px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 50%; background: rgba(0, 0, 0, .65); color: #fff; cursor: pointer; opacity: 0; transition: opacity .15s; }
 .bin-item .bin-remove svg { width: 13px; height: 13px; }
 .bin-item:hover .bin-remove, .bin-item .bin-remove:focus-visible { opacity: 1; }
 .bin-item .bin-remove:hover { background: var(--red); }
-.bin-viewer video { width: 100%; max-height: calc(100vh - 150px); object-fit: contain; border-radius: 10px; background: #000; display: block; }
-.bin-viewer audio { width: 100%; }
-.bin-viewer .bin-image { position: relative; width: 100%; border-radius: 10px; background: #000; overflow: hidden; }
-.bin-viewer .bin-image img { display: block; width: 100%; max-height: calc(100vh - 150px); object-fit: contain; }
-.bin-viewer .wangp-image-zoom-controls { top: 10px; right: 10px; gap: 4px; }
-.bin-viewer .wangp-image-zoom-controls button { width: 30px; height: 30px; padding: 0; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--text); }
-.bin-viewer .wangp-image-zoom-controls button:hover { background: var(--surface-hover); }
-.bin-viewer .wangp-image-zoom-controls button > div { width: 16px; height: 16px; }
 .bin-item .bin-name { position: absolute; left: 0; right: 0; bottom: 0; padding: 14px 6px 4px; font-size: 10.5px; color: #fff; background: linear-gradient(transparent, rgba(0, 0, 0, .7)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bin-drop { flex: none; width: 120px; border-radius: 10px; border: 1.5px dashed var(--line-strong); display: grid; place-items: center; color: var(--muted); cursor: pointer; font-size: 11.5px; text-align: center; padding: 8px; }
 .bin-drop:hover, .bin-drop.over { border-color: var(--accent); color: var(--text); }

@@ -361,7 +361,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             plugin for plugin in plugins_info
             if not plugin.get('system') and plugin.get('id') not in enabled_user_plugins and (plugin_type is None or plugin_type in normalize_plugin_types(plugin.get('type')))
         ]
-        local_plugins.sort(key=lambda p: (not p.get('important'), (p.get('name') or p.get('id') or '').lower()))
+        local_plugins.sort(key=lambda p: (not (p.get('important') or p.get('id') in FEATURED_APPS), (p.get('name') or p.get('id') or '').lower()))
         if not local_plugins:
             return f"<p style='text-align:center; color: var(--text-color-secondary);'>{self._empty_local_available_message(plugin_type)}</p>"
 
@@ -386,7 +386,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
                     </div>
                 </div>
             """
-            item_class = ("plugin-item incompatible" if incompatible else "plugin-item") + (" plugin-important" if plugin.get('important') else "")
+            item_class = ("plugin-item incompatible" if incompatible else "plugin-item") + (" plugin-important" if plugin.get('important') or plugin.get('id') in FEATURED_APPS else "")
             items_html += f"""
             <div class="{item_class}" data-plugin-id="{plugin_id}">
                 {discovery.card_header(plugin, bundled_badge_html + type_badges_html + incompat_html)}

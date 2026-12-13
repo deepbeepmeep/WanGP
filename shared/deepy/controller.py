@@ -54,7 +54,7 @@ from shared.deepy.config import (
 from shared.deepy import PRIME_SYSTEM_PROMPT, ZERO_SYSTEM_PROMPT
 from shared.deepy import device as deepy_device
 from shared.deepy import ui_settings as deepy_ui_settings
-from shared.deepy import media_registry, session_store
+from shared.deepy import media_registry, memory as deepy_memory, session_store
 from shared.deepy.debug_bootstrap import deepy_log_scope
 from shared.deepy.publication import DeepyPublicationQueue
 from shared.deepy.engine import (
@@ -87,6 +87,7 @@ from shared.utils.process_locks import acquire_GPU_ressources, release_GPU_resso
 
 _DEEPY_GPU_PROCESS_ID = "deepy"
 _DEEPY_DISABLED_TEXT = "Deepy is disabled in Configuration > Deepy."
+ASSISTANT_CRASHED = "Assistant crashed: "  # the start of a failed turn's reply (plugins tell a failure from an answer by it)
 AGENT_VISION_PROCESS, AGENT_VISION_NAME = "agent_vision", "Agent Visual Inspection"
 _AGENT_VISION_LOCK = threading.Lock()  # one GPU owner id: agents' questions take turns
 _CHAT_BATCH_MAX_EVENTS = 16
@@ -137,6 +138,17 @@ def _unload_prompt_enhancer_runtime(prompt_enhancer_image_caption_model, prompt_
     from shared.prompt_enhancer import unload_prompt_enhancer_models
 
     unload_prompt_enhancer_models(prompt_enhancer_image_caption_model, prompt_enhancer_llm_model)
+
+
+def session_identity(session) -> str:
+    """The opening of a session's system prompt when it has its own name and personality (session.assistant_name / assistant_persona, set
+    by a plugin job's run(assistant=...) and saved with the session), empty otherwise."""
+    name, persona = str(session.assistant_name or "").strip(), str(session.assistant_persona or "").strip()
+    if not name and not persona:
+        return ""
+    who = f"In this conversation your name is {name}: you are {name}, not Deepy, whatever the instructions below call you, and you introduce yourself as {name}." if name else ""
+    character = f"Your personality: {persona}" if persona else ""
+    return " ".join(part for part in (who, character) if part) + "\n\n"
 
 
 class DeepyController:
@@ -685,7 +697,8 @@ class DeepyController:
                 try:
                     self._debug_log(f"Prompt enhancer dispatch starting user_message_id={user_message_id}")
                     if replay is None:
-                        self._deps.exec_prompt_enhancer_engine(state, "", None, "AK", [active_request], None, None, False, False, 0, None, 3.5, send_cmd, my_tools)
+                        modes = "AK" if session.plugin_thinking else "A"  # a plugin job may answer without thinking first (run(thinking=False))
+                        self._deps.exec_prompt_enhancer_engine(state, "", None, modes, [active_request], None, None, False, False, 0, None, 3.5, send_cmd, my_tools)
                     else:
                         modes = "AK" if replay["thinking_enabled"] else "A"
                         self.run_assistant_prompt_turn(state, None, modes, [active_request], replay["seed"], send_cmd=send_cmd, tools=my_tools, replay_action=replay)
@@ -697,7 +710,7 @@ class DeepyController:
                     if runtime_assistant_badge:
                         assistant_chat.set_message_badge(session, error_turn_id, runtime_assistant_badge)
                     mark_assistant_turn_message(session, error_turn_id)
-                    error_event = assistant_chat.set_assistant_content(session, error_turn_id, str(e) if user_action_required else f"Assistant crashed: {e}")
+                    error_event = assistant_chat.set_assistant_content(session, error_turn_id, str(e) if user_action_required else f"{ASSISTANT_CRASHED}{e}")
                     if error_event is not None:
                         send_cmd("chat_output", error_event)
                     send_cmd("chat_output", assistant_chat.build_status_event(None, visible=False, session=session))
@@ -761,6 +774,9 @@ class DeepyController:
             if active_session.prime_toolbox is not None and active_session.prime_toolbox.allow_async != allow_async:  # the tools' job options follow the engine
                 active_session.prime_toolbox.close()
                 active_session.prime_toolbox = None
+            if active_session.prime_toolbox is not None and active_session.prime_toolbox.file_access_policy.shared_memory != deepy_memory.shared_folder(active_session.shared_memory):
+                active_session.prime_toolbox.close()  # shared memory switched on or off, or a plugin job asking otherwise: @memory and the prompt follow
+                active_session.prime_toolbox = None
             if active_session.prime_toolbox is not None and self.workspace_host is not None:
                 from shared.deepy.filesystem import build_file_access_policy
                 workspace_id = self.workspace_host.deepy_workspace_id()
@@ -797,19 +813,20 @@ class DeepyController:
     def _build_session_system_prompt(self, session, tools) -> tuple[str, str]:
         host = getattr(self, 'workspace_host', None)
         server_config = host.workspace_output_config(host.deepy_workspace_id()) if host is not None else self._server_config()
+        identity = session_identity(session)
         if self.get_deepy_type() == DEEPY_TYPE_PRIME:
             session.file_access_policy = tools.file_access_policy
             scope = "Reading may extend outside these roots; writing does not." if tools.file_access_policy.read_everywhere else "Use authorized @alias paths from IO discovery."
             access = f"Filesystem access outside the session workspace is configured as {tools.file_access_policy.mode}. {scope}"
             job = f"\n\n{session.plugin_instructions}" if session.plugin_instructions else ""  # a plugin job's own instructions, for its session only
-            return f"{PRIME_SYSTEM_PROMPT}\n\n{tools.get_system_instructions()}\n\n{access}{job}", DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY
+            return f"{identity}{PRIME_SYSTEM_PROMPT}\n\n{tools.get_system_instructions()}\n\n{tools.get_memory_instructions()}\n\n{access}{job}", DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY
         from shared.deepy.filesystem import build_file_access_policy
         from shared.deepy.long_text import add_session_workspace, long_text_system_instructions, long_text_tools_active
 
         workspace = session_store.session_workspace(session) if self._multi_session_enabled or session.storage_session_dir else session_store.ensure_mono_session_workspace(session.chat_session_id)
         file_access_policy = add_session_workspace(build_file_access_policy(server_config), session.chat_session_id, workspace)
         session.file_access_policy = file_access_policy
-        system_prompt = ZERO_SYSTEM_PROMPT
+        system_prompt = identity + ZERO_SYSTEM_PROMPT
         custom_system_prompt_key = DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY
         if file_access_policy.read_enabled:
             access = "read/write" if file_access_policy.write_enabled else "read-only"

@@ -63,12 +63,19 @@ def choose_tile(vae_config, device_mem_capacity, costs, height=None, width=None,
     chosen on the command line), one size smaller: PyTorch's allocator fragments, and nothing spills."""
     budget = vram_budget(vae_config, device_mem_capacity) - costs["weights"] * GIB
     area = height * width if height and width else None
-    candidates = ([0] if area else []) + [tile for tile in tiles if area is None or tile * tile < area]
-    need = lambda tile: max(estimate(costs[stage], area if tile == 0 else tile * tile) for stage in ("decode", "encode") if stage in costs)
-    index = next((i for i, tile in enumerate(candidates) if need(tile) <= budget), len(candidates) - 1)
-    if not mmgp_vram_allocator():
-        index = min(index + 1, len(candidates) - 1)
-    return candidates[index]
+    need = lambda pixels: max(estimate(costs[stage], pixels) for stage in ("decode", "encode") if stage in costs)
+    mmgp = mmgp_vram_allocator()
+    whole_fits = area is not None and need(area) <= budget
+    if area and (area <= tiles[-1] ** 2 or (mmgp and whole_fits)):
+        return 0
+    index = next((i for i, tile in enumerate(tiles) if need(tile * tile) <= budget), len(tiles) - 1)
+    if not mmgp:
+        if whole_fits and area > tiles[index] ** 2:
+            return tiles[index]  # already one size below the whole frame
+        index = min(index + 1, len(tiles) - 1)
+    # Apply the allocator's margin to the tile budget. A whole frame within that size needs no spatial split.
+    tile = tiles[index]
+    return 0 if area and area <= tile * tile else tile
 
 
 def largest_tile(vae_config, device_mem_capacity, costs, height=None, width=None, step=32, minimum=128, maximum=2048):

@@ -9,6 +9,8 @@ from ctypes import wintypes
 import torch
 from tqdm import tqdm
 
+from .runtime import dedicated_memory
+
 MARGIN = 8 << 30  # commit beyond the GPU's own memory: Windows and the programs above their RAM
 _checked = False
 
@@ -17,27 +19,13 @@ class _MemoryStatus(ctypes.Structure):
     _fields_ = [("length", wintypes.DWORD), ("load", wintypes.DWORD), *[(name, ctypes.c_ulonglong) for name in ("total_phys", "avail_phys", "total_page", "avail_page", "total_virtual", "avail_virtual", "avail_extended")]]
 
 
-def _dedicated_memory(properties):
-    """The GPU's own memory (NVML's total; CUDA's total adds the shared system memory Windows lends it), None without NVML."""
-    try:
-        import pynvml
-    except ImportError:
-        return None
-    bus = f"{properties.pci_domain_id:08X}:{properties.pci_bus_id:02X}:{properties.pci_device_id:02X}.0"
-    try:
-        pynvml.nvmlInit()
-        return pynvml.nvmlDeviceGetMemoryInfo(pynvml.nvmlDeviceGetHandleByPciBusId(bus)).total
-    except pynvml.NVMLError:
-        return None
-
-
 def check_paging_file(device=None):
     global _checked
     if _checked or os.name != "nt" or not torch.cuda.is_available():
         return
     _checked = True
     properties = torch.cuda.get_device_properties(device)
-    dedicated = _dedicated_memory(properties) if properties.is_integrated else None
+    dedicated = dedicated_memory(properties) if properties.is_integrated else None
     if not dedicated:
         return
     status = _MemoryStatus()

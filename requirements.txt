@@ -8,6 +8,8 @@ comfy-kitchen==0.2.35
 diffusers==0.36.0
 transformers==4.54.0 #4.53.1
 tokenizers>=0.20.3
+py3langid==0.4.0
+PyYAML
 accelerate>=1.1.1
 tqdm
 imageio

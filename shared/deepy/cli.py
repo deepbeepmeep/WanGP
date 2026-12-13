@@ -82,6 +82,8 @@ _TOOL_ALIASES = {
     "video_swap": "swap_video",
     "edit_video": "edit_video",
     "video_edit": "edit_video",
+    "gen_video_from_mockup": "gen_video_from_mockup",
+    "mockup_video": "gen_video_from_mockup",
 }
 
 

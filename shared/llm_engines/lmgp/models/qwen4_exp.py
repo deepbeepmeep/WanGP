@@ -23,6 +23,7 @@ from ..layers.layernorm import RMSNorm
 from ..layers.linear import ColumnParallelLinear, RowParallelLinear
 from ..layers.moe import routed_experts, softmax_topk
 from ..layers.ngram_table import QUEUED_ROWS
+from ..engine.draft_sources import WIDE_ROWS
 from ..utils.context import get_context
 from . import gdn_ref
 from .base import LMEngineModel, OutputStage, last_rows
@@ -43,12 +44,20 @@ except ImportError:
 DRAFT = "draft" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the drafter's norm of the target's streams, one per stream
 SHARED_BESIDE = "shared_beside" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the shared expert of a decoding pass computed while the CPU computes the routed experts out of VRAM, until the switches go
 FUSED_HC = hc_kernels is not None and "hc" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # validated: a switch for the comparisons of the other work under way
-STATE_RING = 32  # the token ids and convolution inputs of the n-gram layer, by position: a verification pass and its history
+STATE_RING = 256 if WIDE_ROWS else 32  # the token ids and convolution inputs of the n-gram layer, by position: a verification pass and its history (a wide copy window's 128 rows and 9 before them)
 PLE_SLOT = 2  # the side stream of the n-gram layer's rows queued ahead (layers.branches: the layers' own branches use the first ones)
 PROMPT_CHUNKS = (32768, 24576, 16384, 12288, 8192, 6144, 4096, 3072, 2048, 1024)  # the prompt chunks to choose from
 PROMPT_BYTES_PER_TOKEN = 340 << 10  # VRAM of a prompt pass per token: streams, activations, the routed experts' rows
 PROMPT_VRAM_MARGIN = 256 << 20  # left free by a prompt pass
+PROMPT_GRAPH_ROWS = (32, 64, 128, 256)  # the padded sizes of the short prompt passes the engine replays as graphs (lm_engine_prompt_graph_rows)
+PROMPT_GRAPHS = False  # short prompt passes replayed as padded graphs: 20-45 ms saved a read of up to 256 tokens, for the graphs' VRAM; off, eager
 UNCENSORED = os.environ.get("WGP_QWEN4_UNCENSORED", "1") != "0"  # the refusal edit of the spec's refusal file applied at load (install_refusal_edit); 0: the stock model, for comparisons
+
+
+def _last_rows(tokens, count, device):
+    """The rows of a pass whose state its last count positions keep: its last rows, or in a padded prompt pass its last real ones (the first repeated where they are fewer)."""
+    real = get_context().real_rows
+    return slice(tokens - count, None) if real is None else (real.long() - count + torch.arange(count, device=device)).clamp_min(0)
 
 
 def _rotary_tables(rotary, positions):
@@ -440,8 +449,8 @@ class Qwen4ExpPLE(nn.Module):
         before = self.context_length
         previous = self.id_ring[(sequence[0] - before + torch.arange(before, device=ids.device)) % STATE_RING]
         window = torch.cat((previous, ids.to(torch.int32)))
-        written = min(tokens, STATE_RING)
-        self.id_ring[sequence[-written:] % STATE_RING] = ids[-written:].to(torch.int32)
+        last = _last_rows(tokens, min(tokens, STATE_RING), ids.device)
+        self.id_ring[sequence[last] % STATE_RING] = ids[last].to(torch.int32)
         columns, cut = [window[before:]], torch.zeros(tokens, dtype=torch.bool, device=ids.device)
         for back in range(1, before + 1):
             token = window[before - back:before - back + tokens]
@@ -452,7 +461,8 @@ class Qwen4ExpPLE(nn.Module):
     def _key_value(self, ids, sequence, tokens, device):
         """The key and value projections of the tokens' n-gram rows. Nothing of the streams is read: a short pass queues them beside the layers before this one (ahead)."""
         context = self._token_context(ids, sequence)
-        rows = self.table.queue_embed(context) if tokens <= QUEUED_ROWS and device.type == "cuda" else self.table.embed(context, device)
+        engine = get_context()
+        rows = self.table.queue_embed(context) if (tokens <= QUEUED_ROWS or engine.real_rows is not None or engine.speculative_verify) and device.type == "cuda" else self.table.embed(context, device)  # (a padded pass, a wide copy window: a graph)
         rows = rows.to(torch.bfloat16 if self.key is None else self.key.weight.dtype).contiguous()
         tensors = lm_parts.registered(self, ("key_codes", "key_scales", "value_codes", "value_scales")) if (lm_parts.serves(rows) or lm_parts.serves_rows(rows)) and rows.dtype == torch.bfloat16 else None
         if tensors is not None:  # its key and value projections on the LM decoding parts (BF16 outputs)
@@ -503,8 +513,8 @@ class Qwen4ExpPLE(nn.Module):
         else:
             previous = self.conv_ring[(sequence[0] - history + torch.arange(history, device=ids.device)) % STATE_RING]
         padded = torch.cat((previous, normalized))
-        written = min(tokens, STATE_RING)
-        self.conv_ring[sequence[-written:] % STATE_RING] = normalized[-written:]
+        last = _last_rows(tokens, min(tokens, STATE_RING), normalized.device)
+        self.conv_ring[sequence[last] % STATE_RING] = normalized[last]
         output = gated
         tapped = None
         for tap in range(self.kernel):
@@ -831,6 +841,7 @@ class Qwen4ExpForCausalLM(LMEngineModel):
     _lm_engine_prefill_block_tables = True  # its attention reads the cache in every pass
     _lm_engine_ids_with_embeds = True  # its n-gram layer reads the token ids of embedded prompts too
     _lm_engine_adaptive_experts = True  # its routing follows the topic of the text: its GPU experts follow the routing
+    _lm_engine_ring_rows = True  # its indexed attention starts each row's exact keys at the row's own position: rows of a verification window read what plain decoding reads
 
     def __init__(self, config, use_triton=False):
         super().__init__()
@@ -899,8 +910,43 @@ class Qwen4ExpForCausalLM(LMEngineModel):
                     block.ple.read_ahead(torch.cat((torch.full((max(0, before - start),), block.ple.eos, dtype=torch.int32, device="cpu"), ids)))
 
     def lm_engine_prefill_chunk(self, tokens):
-        """The tokens of a prompt read together: a whole prompt if it fits in the free VRAM, or else the longest chunk that does. Longer chunks read each expert out of VRAM once for more tokens."""
+        """The tokens of a prompt read together (expert_placement.prompt_chunk): equal passes of about 8K tokens that fit in the free VRAM while every expert is in VRAM;
+        while experts are out of it, which each pass reads once, the whole prompt or the longest chunk that fits with what the experts may lend."""
         return expert_placement.prompt_chunk(self, tokens, PROMPT_CHUNKS, self._prompt_bytes_per_token, PROMPT_VRAM_MARGIN) if expert_stream.ENABLED else self._prefill_chunk_tokens
+
+    @property
+    def lm_engine_prompt_graph_rows(self):
+        """The padded sizes of the short prompt passes the engine may replay as graphs: on the LM decoding parts and the fused attention kernels."""
+        return PROMPT_GRAPH_ROWS if PROMPT_GRAPHS and self._lm_engine_parts and fused_kernels is not None else ()
+
+    def lm_engine_prompt_graph_ready(self):
+        """Whether a short prompt pass may replay its graph now: every expert in VRAM (a graph streams nothing)."""
+        return all(bool(block.moe.experts.resident_flags.all()) for block in self.blk)
+
+    @property
+    def lm_engine_wide_rows(self):
+        """The rows of the copy windows wider than the drafter's it verifies (draft_sources.WIDE_ROWS): on the LM decoding parts and the fused attention kernels, every
+        Gated DeltaNet layer on the reference's kernels (gdn_ref keeps and replays a wide window's states)."""
+        return WIDE_ROWS if self._lm_engine_parts and fused_kernels is not None and all(block._gdn_ref for block in self.blk if block.layer_type != "full_attention") else ()
+
+    def lm_engine_wide_ready(self):
+        """Whether a wide copy window may run now: every expert in VRAM, as for a prompt graph (it runs the rows of a prompt)."""
+        return self.lm_engine_prompt_graph_ready()
+
+    def lm_engine_prepare_wide(self, rows, device):
+        gdn_ref.prepare_wide(self, rows, device)
+
+    def lm_engine_commit_wide(self, processed, rows):
+        gdn_ref.commit_wide(self, processed, rows)
+
+    def lm_engine_prompt_forward(self, input_ids, positions, outputs, real, draft_features=None):
+        """A padded short prompt pass (a cuda_graphs.run stage of ModelRunner._prompt_graph_pass): its streams into outputs, a block drafter's features of its rows
+        into draft_features. Its rows after the real ones (real, get_context().real_rows) write no state: KV slots of -1 from the engine, the n-gram and indexer
+        rings and the Gated DeltaNet states from the real rows only. Its positions come from the context (the engine's position buffer is not filled)."""
+        state = self(input_ids=input_ids, positions=self._sequence_positions(input_ids.numel(), input_ids.device))
+        outputs.copy_(state.view(outputs.shape))
+        if draft_features is not None:
+            draft_features.copy_(self._draft_features.view(draft_features.shape))
 
     def forward(self, input_ids=None, positions=None, inputs_embeds=None, **_kwargs):
         if input_ids is not None and input_ids.ndim == 1:
@@ -917,7 +963,7 @@ class Qwen4ExpForCausalLM(LMEngineModel):
             with pdl.rows(tokens):
                 return self._forward_with_taps(carry[0], cos[0], sin[0], sequence, None if input_ids is None else input_ids[0])
         # MMGP: inside a graph scope, each run of blocks kept in VRAM is one graph, the streamed blocks go through their hooks
-        if tokens <= QUEUED_ROWS or torch.cuda.is_current_stream_capturing():
+        if tokens <= QUEUED_ROWS or torch.cuda.is_current_stream_capturing() or get_context().speculative_verify:  # (a wide copy window: experts in VRAM, no prompt progress)
             with pdl.rows(tokens):
                 (state,) = cuda_graphs.run_blocks(self, self.blk, self._run_block, carry, cos[0], sin[0], sequence, None if input_ids is None else input_ids[0])
         else:
@@ -930,7 +976,7 @@ class Qwen4ExpForCausalLM(LMEngineModel):
         convention: target layer L is the input of layer L + 1; measured on Qwen4's DFlash2: 4.7-5.0 tokens per pass against 3.2-4.0 for the streams' mean)."""
         tokens, taps = state.shape[1], []
         tapped = {layer + 1 for layer in self.mtp.target_layer_ids}
-        streaming = tokens > QUEUED_ROWS and not torch.cuda.is_current_stream_capturing()
+        streaming = tokens > QUEUED_ROWS and not torch.cuda.is_current_stream_capturing() and not get_context().speculative_verify
         for block in self.blk[1:]:  # (a first layer's n-gram rows have no layer to run beside)
             if block.ple is not None:
                 block.ple.ahead(block._owner, state, ids, sequence)

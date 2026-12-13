@@ -1,0 +1,11 @@
+{
+    "image_mode": 0,
+    "num_inference_steps": 8,
+    "video_length": 121,
+    "resolution": "832x480",
+    "guidance_scale": 1.0,
+    "type": "Kandinsky 6 Pro PDD 8 Steps",
+    "settings_version": 2.84,
+    "model_type": "k6_pro_pdd",
+    "prompt_enhancer": "T"
+}

@@ -13,6 +13,8 @@ from mmgp import cuda_graphs
 
 from shared import attention_kit
 from shared.kernels import kernel_policy, ops
+from shared.utils.lora_mapping import convert_lora_keys
+from shared.utils.pdd import ParallelHead
 from shared.utils.phase_progress import check_abort
 
 try:
@@ -220,16 +222,32 @@ class MultiheadCrossAttention(nn.Module):
         return self.out_layer(attention_kit.kv_first_attention(qkv_list).flatten(2))
 
 
+def _output_projection(in_features, out_features, pdd_num_steps):
+    return nn.Linear(in_features, out_features) if pdd_num_steps is None else ParallelHead(in_features, out_features, pdd_num_steps)
+
+
+def _project(layer, x):
+    """The output projection. PDD heads (FP32, fused per step) read the BF16 normalized stream by chunks of tokens: no FP32 copy of the
+    whole stream."""
+    if not isinstance(layer, ParallelHead):
+        return layer(x)
+    delta = layer.fused_delta()
+    out = x.new_empty((*x.shape[:-1], layer.out_features), dtype=torch.float32)
+    for start, stop in _row_ranges(x):
+        out[:, start:stop] = layer(x[:, start:stop].float(), delta)
+    return out
+
+
 class OutLayer(nn.Module):
-    def __init__(self, model_dim, time_dim, visual_dim, patch_size):
+    def __init__(self, model_dim, time_dim, visual_dim, patch_size, pdd_num_steps=None):
         super().__init__()
         self.patch_size = tuple(patch_size)
         self.modulation = Modulation(time_dim, model_dim, 2)
-        self.out_layer = nn.Linear(model_dim, math.prod(patch_size) * visual_dim)
+        self.out_layer = _output_projection(model_dim, math.prod(patch_size) * visual_dim, pdd_num_steps)
 
     def forward(self, x, grid_shape, time_embed):
         shift, scale = self.modulation(time_embed).chunk(2, dim=-1)
-        x = self.out_layer(scale_shift_norm(x, scale, shift))
+        x = _project(self.out_layer, scale_shift_norm(x, scale, shift))
         frames, height, width = grid_shape
         pT, pH, pW = self.patch_size
         x = x.view(x.shape[0], frames, height, width, -1, pT, pH, pW).permute(0, 1, 5, 2, 6, 3, 7, 4)
@@ -237,15 +255,15 @@ class OutLayer(nn.Module):
 
 
 class OutLayerAudio(nn.Module):
-    def __init__(self, model_dim, time_dim, audio_dim):
+    def __init__(self, model_dim, time_dim, audio_dim, pdd_num_steps=None):
         super().__init__()
         self.modulation = Modulation(time_dim, model_dim, 2)
-        self.out_layer = nn.Linear(model_dim, audio_dim)
+        self.out_layer = _output_projection(model_dim, audio_dim, pdd_num_steps)
 
     def forward(self, x, time_embed):
         shift, scale = self.modulation(time_embed).chunk(2, dim=-1)
         x = scale_shift_norm(x, scale, shift)
-        return self.out_layer(F.layer_norm(x, x.shape[-1:]))  # second norm of the reference training code
+        return _project(self.out_layer, F.layer_norm(x, x.shape[-1:]))  # second norm of the reference training code
 
 
 class TransformerEncoderBlock(nn.Module):
@@ -320,11 +338,12 @@ class FusedTransformerDecoderBlock(nn.Module):
 
 
 class Kandinsky6Transformer(nn.Module):
-    """Kandinsky 6 multimodal DiT with the PiFlow grid output head of the distilled checkpoints."""
+    """Kandinsky 6 multimodal DiT with the PiFlow grid output head of the distilled checkpoints, or the parallel heads of a PDD student
+    (pdd_num_steps heads fused into one velocity per step, n_grid 1)."""
 
     def __init__(self, model_dim, model_dim_a, time_dim, time_dim_a, ff_dim, ff_dim_a, axes_dims, axes_dims_a, num_text_blocks,
                  num_visual_blocks, in_visual_dim, in_audio_dim, in_text_dim, in_text_dim2, patch_size, audio_freqs_scaling,
-                 visual_token_type_num_embeddings, n_grid, out_visual_dim, out_audio_dim):
+                 visual_token_type_num_embeddings, n_grid, out_visual_dim, out_audio_dim, pdd_num_steps=None):
         super().__init__()
         self.patch_size = tuple(patch_size)
         self.axes_dims, self.axes_dims_a = tuple(axes_dims), tuple(axes_dims_a)
@@ -335,8 +354,9 @@ class Kandinsky6Transformer(nn.Module):
         self.visual_embeddings = VisualEmbeddings(2 * in_visual_dim + 1, model_dim, patch_size)
         self.visual_token_type_embeddings = nn.Embedding(visual_token_type_num_embeddings, model_dim)
         self.audio_embeddings = TextEmbeddings(in_audio_dim, model_dim_a)
-        self.out_layer = OutLayer(model_dim, time_dim, out_visual_dim * n_grid, patch_size)
-        self.audio_out_layer = OutLayerAudio(model_dim_a, time_dim_a, out_audio_dim * n_grid)
+        self.pdd_num_steps = pdd_num_steps
+        self.out_layer = OutLayer(model_dim, time_dim, out_visual_dim * n_grid, patch_size, pdd_num_steps)
+        self.audio_out_layer = OutLayerAudio(model_dim_a, time_dim_a, out_audio_dim * n_grid, pdd_num_steps)
         for prefix, dim, t_dim, f_dim, h_dim in (("video", model_dim, time_dim, ff_dim, self.head_dim), ("audio", model_dim_a, time_dim_a, ff_dim_a, self.head_dim_a)):
             setattr(self, f"{prefix}_time_embeddings", TimeEmbeddings(dim, t_dim))
             setattr(self, f"{prefix}_text_embeddings", TextEmbeddings(in_text_dim, dim))
@@ -356,8 +376,15 @@ class Kandinsky6Transformer(nn.Module):
                 embeddings = getattr(self, f"{prefix}_{name}")
                 modules += [embeddings.in_layer, embeddings.norm]
         modules += [module for module in self.modules() if isinstance(module, nn.RMSNorm)]
+        for head in (module for module in self.modules() if isinstance(module, ParallelHead)):  # PDD heads: stored and run in FP32
+            modules += [head, head.linear]
         for module in modules:
             module._lock_dtype = torch.float32
+
+    def preprocess_loras(self, model_type, state_dict):
+        """LoRAs of the base model: their output-projection changes go to head 0 of PDD heads, hence to every fused head."""
+        aliases = {} if self.pdd_num_steps is None else {name: name + ".linear" for name in ("out_layer.out_layer", "audio_out_layer.out_layer")}
+        return convert_lora_keys(state_dict, dict(self.named_modules()), module_aliases=aliases)
 
     def rope_tables(self, frames, height, width, text_tokens, audio_tokens, scale_factor, device, reference_frame=False):
         """RoPE (cos, sin, cos / sin pairs) tables of shapes (tokens, 1, head_dim / 2) and (1, tokens, 1, head_dim / 2, 2) (the layout of
