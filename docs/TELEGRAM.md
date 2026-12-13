@@ -84,28 +84,57 @@ Any other text is sent to Deepy. A photo (or an image document) is uploaded to t
 
 ## Keep it running
 
-A minimal `systemd` unit (adjust paths, user and secrets):
+Keep the secrets in an environment file, not in the unit. Create `~/.config/telegram-deepy-bot.env`, make it readable only by you (`chmod 600`), and put the values used by `bot.sh` there:
+
+```ini
+TELEGRAM_SEND_MEDIA=all
+TELEGRAM_BOT_TOKEN=123456:ABC...
+TELEGRAM_ALLOWED_USER_IDS=123456789
+WANGP_URL=http://127.0.0.1:7860
+WANGP_PASSWORD=SP_PASS
+WANGP_DEEPY_TIMEOUT=14400
+# Add HTTPS_PROXY, HTTP_PROXY and NO_PROXY here when Telegram needs a proxy.
+```
+
+Then create the user unit `~/.config/systemd/user/telegram-deepy-bot.service`:
 
 ```ini
 [Unit]
 Description=WanGP Deepy Telegram bot
-After=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
+Type=simple
 WorkingDirectory=/data/Wan2GP
-Environment=TELEGRAM_BOT_TOKEN=123456:ABC...
-Environment=TELEGRAM_ALLOWED_USER_IDS=123456789
-Environment=WANGP_URL=http://127.0.0.1:7860
-Environment=WANGP_PASSWORD=SP_PASS
+EnvironmentFile=%h/.config/telegram-deepy-bot.env
+Environment=PYTHONUNBUFFERED=1
 ExecStart=/data/Wan2GP/.venv/bin/python /data/Wan2GP/scripts/telegram_deepy_bot.py
 Restart=on-failure
 RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+SyslogIdentifier=telegram-deepy-bot
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target
 ```
 
-Do not put the real token in a world-readable unit file.
+Enable and start it:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now telegram-deepy-bot.service
+systemctl --user status telegram-deepy-bot.service
+journalctl --user -u telegram-deepy-bot.service -f
+```
+
+A user service starts when that user logs in. To keep it running after logout and at boot, enable lingering once (needs root):
+
+```bash
+sudo loginctl enable-linger bwizard
+```
+
+The bot logs message text to the journal. Restrict journal access to trusted users, remove the old `bot.sh` if it contains the token, or at least `chmod 600 bot.sh`. If the token was shared anywhere, revoke it with BotFather and replace `TELEGRAM_BOT_TOKEN` in the environment file.
 
 ## Limitations
 
