@@ -122,7 +122,7 @@ class RecordingPreparation:
             raise InterruptedError("Voice recording cancelled.")
 
     def run(self):
-        from shared.deepy.assets import whisper_model_name
+        from shared.deepy.assets import whisper_backend, whisper_model_name
         from shared.deepy.transcription import load_whisper
         import torch
         try:
@@ -130,7 +130,8 @@ class RecordingPreparation:
                 self.check_cancelled()
             try:
                 self.check_cancelled()
-                self.model.append(load_whisper(whisper_model_name(), torch.device("cpu"), check_cancelled=self.check_cancelled))
+                if whisper_backend() != "faster-whisper":
+                    self.model.append(load_whisper(whisper_model_name(), torch.device("cpu"), check_cancelled=self.check_cancelled))
                 self.status = "ready"
                 self.ready.set()
             finally:
@@ -167,13 +168,19 @@ def mount_voice_routes(app, *, get_service, dependencies=None, language=None):
 
     @app.get("/deepy_api/voice", dependencies=dependencies or [])
     def voice_status():
-        from shared.deepy.transcription import _whisper_medium_files_present
-        from shared.deepy.assets import whisper_download_def, whisper_model_name
+        from shared.deepy.transcription import _faster_whisper_files_present, _whisper_medium_files_present
+        from shared.deepy.assets import whisper_backend, whisper_download_def, whisper_model_name
         from shared.utils import files_locator
 
-        model = whisper_model_name(get_service()._deps.get_server_config())
-        directory = files_locator.locate_folder(whisper_download_def(model)["sourceFolderList"][0], error_if_none=False)
-        return {"download_required": not _whisper_medium_files_present(Path(directory) if directory else None), "model": model, "language": recording_language(), "mode": voice_mode(get_service()._deps.get_server_config())}
+        config = get_service()._deps.get_server_config()
+        backend = whisper_backend(config)
+        model = whisper_model_name(config)
+        directory = files_locator.locate_folder(whisper_download_def(model, backend)["sourceFolderList"][0], error_if_none=False)
+        if backend == "faster-whisper":
+            present = _faster_whisper_files_present(Path(directory) if directory else None, model)
+        else:
+            present = _whisper_medium_files_present(Path(directory) if directory else None)
+        return {"download_required": not present, "model": model, "backend": backend, "language": recording_language(), "mode": voice_mode(config)}
 
     @app.post("/deepy_api/voice/{recording_id}/prepare", dependencies=dependencies or [])
     async def prepare(recording_id: uuid.UUID, request: Request):

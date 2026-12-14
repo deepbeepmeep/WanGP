@@ -28,6 +28,7 @@ zyphra-textnorm==0.2.0  # ZONOS3 text normalization (Rust ports of the NeMo gram
 moviepy==1.0.3
 av
 ffmpeg-python
+faster-whisper  # optional CTranslate2 Whisper backend (much faster than the Python decoder)
 pygame>=2.1.0
 sounddevice>=0.4.0
 soundfile

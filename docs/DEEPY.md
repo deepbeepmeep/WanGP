@@ -421,6 +421,8 @@ In **Configuration > General**, choose the microphone transcription mode:
 
 Choose **Voice transcription language** to improve short recordings, or leave it on **Auto**. You can override the language for one launch with `--deepy-voice-language es`, `en`, or `auto`. Whisper files download on first use.
 
+**Whisper Backend** under **Configuration > Extensions > Speech Recognition** chooses the decoder. **Auto** uses Faster-Whisper (CTranslate2) when its package and model are installed and downloaded, and falls back to OpenAI Whisper otherwise. Faster-Whisper keeps the GPU much busier and transcribes long recordings far faster; its **Large-v3** model is about 2.9 GB and downloads on first use when selected. OpenAI Whisper remains the fallback, especially on CPU.
+
 Dictating a request is different from asking Deepy to transcribe an existing audio or video file. For media transcription, select or attach the file and ask for segment timestamps, word timestamps, or a particular audio track.
 
 ## CLI mode
