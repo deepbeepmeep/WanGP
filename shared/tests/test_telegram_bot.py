@@ -7,6 +7,7 @@ import io
 import json
 import unittest
 import urllib.error
+from pathlib import Path
 from types import SimpleNamespace
 
 from shared.deepy import telegram_bot
@@ -124,6 +125,14 @@ class DownloadTests(unittest.TestCase):
 
     def test_downloads_bypass_the_telegram_proxy_by_default(self):
         self.assertEqual(telegram_bot.BotConfig(token="token").download_proxy, "")
+
+    def test_downloads_default_to_the_wangp_outputs_folder(self):
+        self.assertEqual(Path(telegram_bot.DEFAULT_DOWNLOAD_DIR).parts[-2:], ("outputs", "telegram"))
+
+    def test_public_file_url_quotes_the_path(self):
+        url = telegram_bot.public_file_url("https://wangp.example.com/", "/data/Wan2GP/outputs/telegram/a b.mp4")
+        self.assertTrue(url.startswith("https://wangp.example.com/gradio_api/file="))
+        self.assertTrue(url.endswith("%20b.mp4"))
 
 
 class ReconnectTests(unittest.TestCase):

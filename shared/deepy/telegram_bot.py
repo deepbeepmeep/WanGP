@@ -46,7 +46,8 @@ DEFAULT_POLL_INTERVAL = 2.0
 MAX_TELEGRAM_DOWNLOAD = 20 * 1024 * 1024  # Bot API getFile limit
 MAX_TELEGRAM_UPLOAD = 50 * 1024 * 1024  # sendDocument/sendVideo limit
 DEFAULT_DOWNLOAD_FORMAT = "bv*[height<=720]+ba/b[height<=720]/b"
-DEFAULT_DOWNLOAD_DIR = str(Path.home() / "Downloads" / "WanGP-Telegram")
+WANGP_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DOWNLOAD_DIR = str(WANGP_ROOT / "outputs" / "telegram")
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 DOWNLOAD_WORDS = re.compile(r"\b(скачай|скачать|закачай|закачать|загрузи|загрузить|download|yt-dlp|dl)\b", re.IGNORECASE)
 VIDEO_SUFFIXES = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi"}
@@ -323,6 +324,12 @@ def download_request(text: str) -> str | None:
     if not without_url or DOWNLOAD_WORDS.search(value) or value == url:
         return url
     return None
+
+
+def public_file_url(root_url: str, path: str | Path) -> str:
+    """The WanGP/Gradio HTTP URL of a file under an allowed output path."""
+    root = str(root_url or "").rstrip("/")
+    return f"{root}/gradio_api/file=" + urllib.parse.quote(str(Path(path).resolve()), safe="")
 
 
 def find_ffmpeg() -> str | None:
@@ -673,6 +680,7 @@ class BotConfig:
     poll_interval: float = DEFAULT_POLL_INTERVAL
     send_media: str = "images"  # images, all, or none
     telegram_api: str = DEFAULT_TELEGRAM_API
+    public_url: str = ""  # the browser-facing WanGP URL used in download links
     download_dir: str = DEFAULT_DOWNLOAD_DIR
     download_format: str = DEFAULT_DOWNLOAD_FORMAT
     download_proxy: str | None = ""  # empty = direct, ignoring HTTPS_PROXY; None = inherit the environment
@@ -857,9 +865,10 @@ class DeepyTelegramBot:
         if isinstance(duration, (int, float)) and duration > 0:
             caption += f"\n{int(duration // 60)}:{int(duration % 60):02d}"
         caption += f"\n{url}"
+        link = public_file_url(self.config.public_url, path)
         log_message("yt-dlp", chat_id, f"saved {path} ({size} bytes)", kind="done")
         if size > MAX_TELEGRAM_UPLOAD:
-            self._reply(chat_id, f"Видео скачано, но {size // 1048576} MB больше лимита Telegram 50 MB.\nФайл: {path}")
+            self._reply(chat_id, f"Видео скачано, но {size // 1048576} MB больше лимита Telegram 50 MB.\nФайл: {path}\nСкачать через WanGP: {link}")
             return
         data = path.read_bytes()
         content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -871,6 +880,7 @@ class DeepyTelegramBot:
                 self.telegram.send_document(chat_id, data, path.name, content_type, caption)
         except Exception as exc:
             self._reply(chat_id, f"Видео скачано в {path}, но отправить в Telegram не удалось: {human_error(exc)}")
+        self._reply(chat_id, f"Скачать через WanGP: {link}")
 
     def _handle_command(self, chat_id: int, user_id: int, text: str) -> None:
         command = text.split(None, 1)[0].split("@", 1)[0].lower()
@@ -1004,6 +1014,7 @@ def build_config(args) -> BotConfig:
     if not token:
         raise ValueError("Set TELEGRAM_BOT_TOKEN or pass --token.")
     wangp_url = args.wangp_url or _env("WANGP_URL") or _env("WANGP_DEEPY_URL") or DEFAULT_WANGP_URL
+    public_url = args.public_url or _env("WANGP_PUBLIC_URL") or _env("TELEGRAM_PUBLIC_URL") or wangp_url
     password = args.password if args.password is not None else (_env("WANGP_PASSWORD") or _env("WANGP_DEEPY_PASSWORD"))
     allowed_users = parse_id_set(args.allowed_users if args.allowed_users is not None else _env("TELEGRAM_ALLOWED_USER_IDS"))
     allowed_chats = parse_id_set(args.allowed_chats if args.allowed_chats is not None else _env("TELEGRAM_ALLOWED_CHAT_IDS"))
@@ -1022,6 +1033,7 @@ def build_config(args) -> BotConfig:
         poll_interval=float(args.poll_interval),
         send_media=send_media,
         telegram_api=args.telegram_api or _env("TELEGRAM_API_BASE") or DEFAULT_TELEGRAM_API,
+        public_url=normalise_base_url(public_url),
         download_dir=args.download_dir or _env("TELEGRAM_DOWNLOAD_DIR") or DEFAULT_DOWNLOAD_DIR,
         download_format=args.download_format or _env("TELEGRAM_YTDLP_FORMAT") or DEFAULT_DOWNLOAD_FORMAT,
         download_proxy=args.download_proxy if args.download_proxy is not None else _env("TELEGRAM_DOWNLOAD_PROXY", ""),
@@ -1032,6 +1044,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Forward Telegram messages to WanGP Deepy.")
     parser.add_argument("--token", help="Telegram bot token (TELEGRAM_BOT_TOKEN)")
     parser.add_argument("--wangp-url", help="WanGP web root (WANGP_URL), for example http://127.0.0.1:7860")
+    parser.add_argument("--public-url", help="Browser-facing WanGP URL for download links (WANGP_PUBLIC_URL)")
     parser.add_argument("--password", help="WanGP web password when --auth is enabled (WANGP_PASSWORD)")
     parser.add_argument("--allowed-users", help="Comma-separated Telegram user ids (TELEGRAM_ALLOWED_USER_IDS)")
     parser.add_argument("--allowed-chats", help="Comma-separated Telegram chat ids (TELEGRAM_ALLOWED_CHAT_IDS)")

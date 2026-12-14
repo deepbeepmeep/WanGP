@@ -39,12 +39,13 @@ Useful options:
 | `--token` | `TELEGRAM_BOT_TOKEN` | Bot token from BotFather (required) |
 | `--wangp-url` | `WANGP_URL` | WanGP root, for example `http://127.0.0.1:7860` (a trailing `/deepy` is accepted) |
 | `--password` | `WANGP_PASSWORD` | WanGP `--auth` password; omit when auth is off |
+| `--public-url` | `WANGP_PUBLIC_URL` | Browser-facing WanGP URL used in download links, for example `https://wangp.example.com` |
 | `--allowed-users` | `TELEGRAM_ALLOWED_USER_IDS` | Comma-separated Telegram user ids allowed to use Deepy |
 | `--allowed-chats` | `TELEGRAM_ALLOWED_CHAT_IDS` | Comma-separated chat ids allowed to use Deepy |
 | `--allow-anyone` | `TELEGRAM_ALLOW_ANYONE=1` | Allow every Telegram user (not recommended) |
 | `--timeout` | `WANGP_DEEPY_TIMEOUT` | Seconds to wait for a Deepy reply (default 14400 = 4 hours); `0` waits without a limit |
 | `--send-media` | `TELEGRAM_SEND_MEDIA` | `images` (default), `all`, or `none` |
-| `--download-dir` | `TELEGRAM_DOWNLOAD_DIR` | Where yt-dlp keeps downloaded videos (default `~/Downloads/WanGP-Telegram`) |
+| `--download-dir` | `TELEGRAM_DOWNLOAD_DIR` | Where yt-dlp keeps downloaded videos (default `<WanGP>/outputs/telegram`) |
 | `--download-format` | `TELEGRAM_YTDLP_FORMAT` | yt-dlp format selector (default 720p MP4 when ffmpeg is available) |
 | `--download-proxy` | `TELEGRAM_DOWNLOAD_PROXY` | Proxy for yt-dlp; empty (default) downloads directly, ignoring `HTTPS_PROXY` |
 | `--telegram-api` | `TELEGRAM_API_BASE` | Telegram Bot API base, for a proxy |
@@ -106,8 +107,9 @@ Send a supported link by itself, or write `скачай <url>`, `загрузи 
 - yt-dlp supports YouTube, Vimeo and the other sites its extractors cover.
 - The default is the best video up to 720p merged into MP4; ffmpeg is found through `imageio-ffmpeg` or `PATH`.
 - `TELEGRAM_YTDLP_FORMAT` (or `--download-format`) changes the yt-dlp format selector.
-- Files are kept under `~/Downloads/WanGP-Telegram` unless `TELEGRAM_DOWNLOAD_DIR` or `--download-dir` says otherwise.
-- Telegram accepts up to 50 MB; a larger download stays on disk and the bot replies with its path instead of uploading it.
+- Files are kept in `<WanGP>/outputs/telegram` unless `TELEGRAM_DOWNLOAD_DIR` or `--download-dir` says otherwise. That folder is under WanGP's output directory, so Gradio serves it over HTTP.
+- After a download the bot sends a link like `https://wangp.example.com/gradio_api/file=<path>`. Set `WANGP_PUBLIC_URL` to the address you open WanGP from; the link needs the normal WanGP login. Without it the bot uses `WANGP_URL`, which is usually `127.0.0.1` and only works on the server itself.
+- Telegram accepts up to 50 MB; a larger download stays on disk and the bot replies with its path and the HTTP link instead of uploading it.
 - Downloads bypass the Telegram proxy by default: the bot sets yt-dlp's proxy to empty instead of using `HTTPS_PROXY`. Set `TELEGRAM_DOWNLOAD_PROXY` (or `--download-proxy`) only when yt-dlp itself must use a proxy.
 - Install yt-dlp in the WanGP environment if it is missing:
   ```bash
@@ -123,6 +125,7 @@ TELEGRAM_SEND_MEDIA=all
 TELEGRAM_BOT_TOKEN=123456:ABC...
 TELEGRAM_ALLOWED_USER_IDS=123456789
 WANGP_URL=http://127.0.0.1:7860
+WANGP_PUBLIC_URL=https://wangp.example.com
 WANGP_PASSWORD=your-password
 WANGP_DEEPY_TIMEOUT=14400
 # Add HTTPS_PROXY, HTTP_PROXY and NO_PROXY here when Telegram needs a proxy.
