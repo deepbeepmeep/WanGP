@@ -16,6 +16,7 @@ password; the bot signs in once and reuses the session cookie.
 from __future__ import annotations
 
 import argparse
+import http.client
 import http.cookiejar
 import json
 import mimetypes
@@ -258,6 +259,25 @@ def turn_finished(state: dict[str, Any]) -> bool:
 def human_error(error: Exception) -> str:
     text = str(error).strip()
     return text or error.__class__.__name__
+
+
+def is_transient_telegram_error(error: BaseException) -> bool:
+    """A dropped connection, timeout, proxy hiccup or temporary Telegram failure: worth reconnecting."""
+    if isinstance(error, TelegramError):
+        text = str(error)
+        if "Cannot reach Telegram" in text:
+            return True
+        match = re.search(r"HTTP (\d{3})", text)
+        if match:
+            code = int(match.group(1))
+            return code in (409, 429) or code >= 500
+        return False
+    return isinstance(error, (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException, json.JSONDecodeError))
+
+
+def reconnect_delay(failures: int) -> float:
+    """1, 2, 4, ... seconds, capped at one minute."""
+    return min(60.0, 2.0 ** min(max(0, int(failures) - 1), 6))
 
 
 _LOG_LOCK = threading.Lock()
@@ -589,22 +609,53 @@ class DeepyTelegramBot:
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="deepy-telegram")
         self._closing = False
 
+    def _wait(self, seconds: float) -> None:
+        """Sleep in short steps so a service stop is not delayed by a long reconnect backoff."""
+        end = time.monotonic() + max(0.0, seconds)
+        while not self._closing and time.monotonic() < end:
+            time.sleep(min(1.0, max(0.0, end - time.monotonic())))
+
+    def _connect(self) -> dict[str, Any]:
+        failures = 0
+        while not self._closing:
+            try:
+                me = self.telegram.get_me()
+                self.telegram.delete_webhook()
+                if failures:
+                    print(f"[telegram] reconnected after {failures} failed attempt(s)", flush=True)
+                return me
+            except Exception as exc:
+                if not is_transient_telegram_error(exc):
+                    raise
+                failures += 1
+                delay = reconnect_delay(failures)
+                print(f"[telegram] connect failed: {human_error(exc)}; retrying in {delay:.0f}s", file=sys.stderr, flush=True)
+                self._wait(delay)
+        raise TelegramError("Stopped while connecting to Telegram.")
+
     def run(self) -> None:
-        me = self.telegram.get_me()
-        self.telegram.delete_webhook()
+        me = self._connect()
         username = me.get("username") or me.get("first_name") or "bot"
         print(f"[telegram] @{username} is polling; Deepy at {self.deepy.root}", flush=True)
         if not self.config.allow_anyone and not self.config.allowed_users and not self.config.allowed_chats:
             print("[telegram] WARNING: no allowlist is configured; all messages are rejected. Set TELEGRAM_ALLOWED_USER_IDS.", flush=True)
         offset = None
+        failures = 0
         try:
             while not self._closing:
                 try:
                     updates = self.telegram.get_updates(offset, timeout=25)
-                except TelegramError as exc:
-                    print(f"[telegram] getUpdates failed: {exc}", file=sys.stderr, flush=True)
-                    time.sleep(3)
+                except Exception as exc:
+                    if not is_transient_telegram_error(exc):
+                        raise
+                    failures += 1
+                    delay = reconnect_delay(failures)
+                    print(f"[telegram] connection lost: {human_error(exc)}; reconnecting in {delay:.0f}s", file=sys.stderr, flush=True)
+                    self._wait(delay)
                     continue
+                if failures:
+                    print(f"[telegram] reconnected after {failures} failed attempt(s)", flush=True)
+                    failures = 0
                 for update in updates:
                     offset = int(update.get("update_id", 0)) + 1
                     self._executor.submit(self._handle_update, update)
@@ -617,10 +668,17 @@ class DeepyTelegramBot:
 
     def _reply(self, chat_id: int, text: str):
         log_message("telegram out", chat_id, text)
-        try:
-            self.telegram.send_message(chat_id, text)
-        except Exception as exc:
-            print(f"[telegram] sendMessage failed: {exc}", file=sys.stderr, flush=True)
+        for attempt in range(1, 5):
+            try:
+                self.telegram.send_message(chat_id, text)
+                return
+            except Exception as exc:
+                if not is_transient_telegram_error(exc) or attempt == 4:
+                    print(f"[telegram] sendMessage failed: {exc}", file=sys.stderr, flush=True)
+                    return
+                delay = min(10.0, 2.0 ** (attempt - 1))
+                print(f"[telegram] send failed: {human_error(exc)}; retrying in {delay:.0f}s", file=sys.stderr, flush=True)
+                time.sleep(delay)
 
     def _handle_update(self, update: dict[str, Any]) -> None:
         message = update.get("message")

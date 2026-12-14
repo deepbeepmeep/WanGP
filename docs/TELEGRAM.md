@@ -64,6 +64,17 @@ Long messages are shortened to 2000 characters in the log. The bot token and the
 
 While Deepy works, the bot prints a `[deepy wait]` line every minute with the elapsed time and Deepy's current status. A long video can run for hours: the default wait is 4 hours, and `--timeout 0` (or `WANGP_DEEPY_TIMEOUT=0`) waits without a limit.
 
+### Reconnects
+
+The bot does not exit when Telegram is briefly unreachable. It retries the initial connection and the long poll with exponential backoff from 1 to 60 seconds, and logs:
+
+```text
+[telegram] connection lost: ...; reconnecting in 8s
+[telegram] reconnected after 3 failed attempt(s)
+```
+
+Dropped connections, timeouts, proxy errors, JSON errors, HTTP 409/429 and 5xx responses are retried; an invalid token or a bad request is reported as a fatal error. Outgoing replies are retried up to four times over about 15 seconds if Telegram is down; a reply that still cannot be delivered is logged as `sendMessage failed`. The systemd unit keeps `Restart=on-failure` for fatal errors.
+
 ### Find your Telegram id
 
 Start the bot without an allowlist, send it any message, and read the denial reply: it prints both the `user_id` and the `chat_id`. Add the `user_id` to `TELEGRAM_ALLOWED_USER_IDS` and restart. Delete the denial message if you prefer.

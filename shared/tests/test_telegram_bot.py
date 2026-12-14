@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import unittest
+import urllib.error
 from types import SimpleNamespace
 
 from shared.deepy import telegram_bot
@@ -101,6 +102,24 @@ class StateTests(unittest.TestCase):
             bot._executor.shutdown(wait=False)
         self.assertIs(returned, state)
         self.assertEqual(telegram_bot.html_to_text(reply["html"]), "answer")
+
+
+class ReconnectTests(unittest.TestCase):
+    def test_network_and_temporary_telegram_errors_are_transient(self):
+        self.assertTrue(telegram_bot.is_transient_telegram_error(urllib.error.URLError("network down")))
+        self.assertTrue(telegram_bot.is_transient_telegram_error(TimeoutError("timeout")))
+        self.assertTrue(telegram_bot.is_transient_telegram_error(ConnectionResetError("reset")))
+        self.assertTrue(telegram_bot.is_transient_telegram_error(json.JSONDecodeError("bad", "x", 0)))
+        self.assertTrue(telegram_bot.is_transient_telegram_error(telegram_bot.TelegramError("Cannot reach Telegram: timeout")))
+        self.assertTrue(telegram_bot.is_transient_telegram_error(telegram_bot.TelegramError("Telegram returned HTTP 502: bad gateway")))
+        self.assertTrue(telegram_bot.is_transient_telegram_error(telegram_bot.TelegramError("Telegram returned HTTP 409: conflict")))
+
+    def test_authentication_and_request_errors_are_not_transient(self):
+        self.assertFalse(telegram_bot.is_transient_telegram_error(telegram_bot.TelegramError("Telegram returned HTTP 401: unauthorized")))
+        self.assertFalse(telegram_bot.is_transient_telegram_error(telegram_bot.TelegramError("Bad Request: chat not found")))
+
+    def test_reconnect_delay_grows_to_one_minute(self):
+        self.assertEqual([telegram_bot.reconnect_delay(n) for n in (1, 2, 3, 4, 8, 20)], [1, 2, 4, 8, 60, 60])
 
 
 class ConfigTests(unittest.TestCase):
