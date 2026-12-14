@@ -522,7 +522,7 @@ def _down_row_any(Mid, IDs, Probs, PTR, GRID, NIBBLES, Out, H: tl.constexpr, I: 
         if address != 0:
             start = address.to(tl.pointer_type(tl.uint8)) + row * ROW_BYTES
             mid = Mid + pair * I
-            if TYPE == 8 or TYPE == 12 or TYPE == 13 or TYPE == 14 or TYPE == 17:
+            if (TYPE == 8 or TYPE == 12) or ((TYPE == 13 or TYPE == 14) or TYPE == 17):
                 value = _row_partial(start, mid, GRID, I, TYPE)
             else:
                 value = tl.zeros((32,), tl.float32)

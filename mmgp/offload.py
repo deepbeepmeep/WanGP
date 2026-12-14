@@ -5499,7 +5499,8 @@ class offload:
         self.lora_parents = {}  # weighted child -> projection whose LoRA travels with it
         self.blocks_of_modules_sizes = {}
         self.anyCompiledModule = False
-        self.device_mem_capacity = torch.cuda.get_device_properties(0).total_memory
+        # the manager can serve a model on a device other than cuda:0 (e.g. Deepy's local LLM on --deepy-gpu): plan within the device current when it is created
+        self.device_mem_capacity = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
         self.last_reserved_mem_check =0
         self.loaded_blocks = {}
         self.prev_blocks_names = {}

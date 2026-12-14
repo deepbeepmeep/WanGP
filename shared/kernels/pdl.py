@@ -21,6 +21,21 @@ try:
 except ImportError:  # a Triton without grid dependency control (or without its NVIDIA backend)
     _SUPPORTED = False
 
+if not _SUPPORTED:
+    # Triton 3.3 has the grid dependency calls but not the launch_pdl launch option. The call sites pass it unconditionally (with
+    # PDL=False), so a launch would otherwise fail with "Keyword argument launch_pdl was specified but unrecognised".
+    import triton.runtime.jit as _triton_jit
+
+    _original_jit_run = _triton_jit.JITFunction.run
+
+    def _jit_run_without_launch_pdl(self, *args, **kwargs):
+        if "launch_pdl" in kwargs:
+            kwargs = dict(kwargs)
+            kwargs.pop("launch_pdl", None)
+        return _original_jit_run(self, *args, **kwargs)
+
+    _triton_jit.JITFunction.run = _jit_run_without_launch_pdl
+
 _flags = {}
 MAX_ROWS = 4  # the widest pass whose kernels launch with it, where a model declares its passes' rows (rows)
 _rows = None

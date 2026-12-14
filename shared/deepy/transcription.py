@@ -26,6 +26,10 @@ from shared.deepy.assets import (
     WHISPER_MEDIUM_WEIGHTS_FILENAME,
     WHISPER_LARGE_V3_DOWNLOAD_DEF,
     WHISPER_LARGE_V3_FOLDER,
+    WHISPER_FASTER_DOWNLOAD_DEFS,
+    WHISPER_FASTER_FOLDERS,
+    WHISPER_FASTER_REQUIRED_FILES,
+    whisper_backend,
     whisper_model_name,
 )
 from shared.ffmpeg_setup import download_ffmpeg
@@ -81,9 +85,49 @@ def _whisper_medium_dir(gen=None) -> Path:
     )
 
 
-def load_whisper(model_name: str, device: torch.device, **kwargs) -> whisper.Whisper:
-    """A Whisper model by name (whisper_model_name() gives the configured one); kwargs: check_cancelled, gen."""
+def load_whisper(model_name: str, device: torch.device, **kwargs) -> Any:
+    """A Whisper model by name and backend (whisper_model_name() / whisper_backend()); kwargs: check_cancelled, gen."""
+    if whisper_backend() == "faster-whisper":
+        return _load_faster_whisper(model_name, device, **kwargs)
     return (_load_whisper_medium if model_name == "medium" else _load_whisper_large_v3)(device, **kwargs)
+
+
+def _faster_whisper_files_present(folder: Path | None, model_name: str) -> bool:
+    required = WHISPER_FASTER_REQUIRED_FILES.get(model_name)
+    if folder is None or not Path(folder).is_dir() or required is None:
+        return False
+    return all((Path(folder) / filename).is_file() for filename in required)
+
+
+def _load_faster_whisper(model_name: str, device: torch.device, *, check_cancelled=lambda: None, gen=None):
+    """A CTranslate2 Whisper model; its decoding runs in C++ and keeps the GPU much busier than OpenAI's Python loop."""
+    from faster_whisper import WhisperModel
+    from shared.utils.download import process_files_def
+
+    folder_name = WHISPER_FASTER_FOLDERS.get(model_name)
+    definition = WHISPER_FASTER_DOWNLOAD_DEFS.get(model_name)
+    if folder_name is None or definition is None:
+        raise ValueError(f"Faster-Whisper has no model named {model_name!r}.")
+    check_cancelled()
+    folder = fl.locate_folder(folder_name, error_if_none=False)
+    if not _faster_whisper_files_present(Path(folder) if folder else None, model_name):
+        process_files_def(**definition, gen=gen)
+        folder = fl.locate_folder(folder_name, error_if_none=False)
+    check_cancelled()
+    if folder is None or not _faster_whisper_files_present(Path(folder), model_name):
+        raise FileNotFoundError(f"Unable to locate the Faster-Whisper folder '{folder_name}' in the configured checkpoints paths.")
+    device_index = 0
+    if device.type == "cuda":
+        device_index = torch.cuda.current_device() if device.index is None else int(device.index)
+    model = WhisperModel(str(folder), device=device.type, device_index=device_index, compute_type="float16" if device.type == "cuda" else "int8", num_workers=1)
+    model._wangp_faster_whisper = True
+    model._wangp_device_index = device_index
+    check_cancelled()
+    return model
+
+
+def _is_faster_whisper(model) -> bool:
+    return bool(getattr(model, "_wangp_faster_whisper", False)) or model.__class__.__module__.split(".", 1)[0] == "faster_whisper"
 
 
 def _load_whisper_medium(device: torch.device, *, check_cancelled=lambda: None, gen=None) -> whisper.Whisper:
@@ -234,6 +278,34 @@ def _serialize_segments(segments: list[dict[str, Any]], timestamp_type: str | No
     return serialized
 
 
+def _transcribe_faster(model, audio_path: str, *, language: str | None, word_timestamps: bool, condition_on_previous_text: bool, check_cancelled) -> dict[str, Any]:
+    segments_iter, info = model.transcribe(
+        audio_path,
+        language=language,
+        task="transcribe",
+        beam_size=5,
+        best_of=5,
+        word_timestamps=word_timestamps,
+        condition_on_previous_text=condition_on_previous_text,
+        vad_filter=False,
+    )
+    segments = []
+    for segment in segments_iter:
+        check_cancelled()
+        item = {"start": segment.start, "end": segment.end, "text": segment.text}
+        if word_timestamps and segment.words:
+            item["words"] = [
+                {"word": word.word, "start": word.start, "end": word.end, "probability": word.probability}
+                for word in segment.words
+            ]
+        segments.append(item)
+    return {
+        "text": "".join(str(segment.get("text", "")) for segment in segments).strip(),
+        "language": str(getattr(info, "language", "") or language or "").strip(),
+        "segments": segments,
+    }
+
+
 def transcribe_media(source_path: str, *, timestamp_type: str | None = None, audio_track_no: int | None = None, device: str | None = None, model_name: str | None = None, language: str | None = None, prepared_model: list | None = None, check_cancelled=lambda: None, duration_seconds: float | None = None, condition_on_previous_text: bool = True) -> dict[str, Any]:
     normalized_timestamp_type = normalize_timestamp_type(timestamp_type)
     source_path = str(source_path or "").strip()
@@ -248,28 +320,47 @@ def transcribe_media(source_path: str, *, timestamp_type: str | None = None, aud
     cancellation_hooks = []
     try:
         check_cancelled()
-        if prepared_model is None:
+        if not prepared_model:
             model = load_whisper(model_name, device)
         else:
             model = prepared_model.pop()
             check_cancelled()
-        model = _whisper_on(model, device)
+            if _is_faster_whisper(model):
+                target_index = torch.cuda.current_device() if device.type == "cuda" and device.index is None else device.index
+                if device.type == "cuda" and getattr(model, "_wangp_device_index", None) != target_index:
+                    del model
+                    model = load_whisper(model_name, device)
+        faster = _is_faster_whisper(model)
+        if not faster:
+            model = _whisper_on(model, device)
         check_cancelled()
-        if prepared_model is not None:
+        if prepared_model and not faster:
             # Check at encoder/decoder boundaries, including each decoded token.
             # Hooks belong only to this recording's model, never to TTS models.
             for module in (model.encoder, model.decoder):
                 cancellation_hooks.append(module.register_forward_pre_hook(lambda module, inputs: check_cancelled()))
         loaded = time.perf_counter()
-        print(f"[Whisper {model_name}] Loaded on {model.device}; transcribing...", flush=True)
-        raw_result = model.transcribe(
-            audio_path,
-            verbose=None,
-            fp16=device.type == "cuda",
-            word_timestamps=normalized_timestamp_type == "word",
-            language=language,
-            condition_on_previous_text=condition_on_previous_text,
-        )
+        loaded_device = device if faster else model.device
+        backend_name = "faster-whisper" if faster else "openai"
+        print(f"[Whisper {model_name}][{backend_name}] Loaded on {loaded_device}; transcribing...", flush=True)
+        if faster:
+            raw_result = _transcribe_faster(
+                model,
+                audio_path,
+                language=language,
+                word_timestamps=normalized_timestamp_type == "word",
+                condition_on_previous_text=condition_on_previous_text,
+                check_cancelled=check_cancelled,
+            )
+        else:
+            raw_result = model.transcribe(
+                audio_path,
+                verbose=None,
+                fp16=device.type == "cuda",
+                word_timestamps=normalized_timestamp_type == "word",
+                language=language,
+                condition_on_previous_text=condition_on_previous_text,
+            )
         check_cancelled()
         speech = speech_intervals(audio_path) if normalized_timestamp_type is not None else []
         transcribed = time.perf_counter()

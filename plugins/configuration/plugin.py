@@ -21,7 +21,7 @@ from shared.gradio.form_sync import GradioForm
 from shared.gradio.app_icons import icon as app_icon
 from shared.utils.form_sync import Saved
 from shared.deepy.config import DEEPY_VOICE_LANGUAGE_KEY, deepy_voice_language_choices, normalize_deepy_voice_language
-from shared.deepy.assets import WHISPER_MODEL_CHOICES, WHISPER_MODEL_KEY
+from shared.deepy.assets import WHISPER_BACKEND_CHOICES, WHISPER_BACKEND_KEY, WHISPER_MODEL_CHOICES, WHISPER_MODEL_KEY
 from shared.deepy.voice import VOICE_MODE_KEY, VOICE_MODE_CHOICES, voice_mode
 from shared.deepy.engine import get_or_create_assistant_session
 from shared.gradio import assistant_chat, gradio_queue_focus_patch, media_cache, model_output_filter, ui_studio
@@ -639,6 +639,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
                     with gr.Group():
                         self.whisper_model_choice = gr.Dropdown(choices=WHISPER_MODEL_CHOICES, value=self.server_config.get(WHISPER_MODEL_KEY, "auto"), interactive=not self.args.lock_config,
                             label="Whisper Model (Deepy Voice Input and Transcriptions, Prompt Enhancer, Reference Transcripts and Speech Alignment of Audio Models)")
+                        self.whisper_backend_choice = gr.Dropdown(choices=WHISPER_BACKEND_CHOICES, value=self.server_config.get(WHISPER_BACKEND_KEY, "auto"), interactive=not self.args.lock_config,
+                            label="Whisper Backend", info="Auto uses Faster-Whisper only when its package and model files are installed; OpenAI Whisper is the current Python decoder.")
 
 
                 with gr.Tab("Deepy / Prompt Enhancer"):
@@ -1224,7 +1226,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             *self.opencode_config_ui.save_components,
             self.enhancer_enabled_choice, self.enhancer_quantization_choice, self.enhancer_speculative_decoding_choice, self.enhancer_speculative_tokens_choice, self.enhancer_mode_choice,
             self.prompt_enhancer_temperature_choice, self.prompt_enhancer_top_p_choice, self.prompt_enhancer_randomize_seed_choice,
-            self.matanyone_version_choice, self.whisper_model_choice, self.background_removal_model_choice,
+            self.matanyone_version_choice, self.whisper_model_choice, self.whisper_backend_choice, self.background_removal_model_choice,
             self.deepy_type_choice, self.deepy_vram_mode_choice, self.deepy_reserved_ram_choice, self.deepy_voice_language_choice, self.voice_mode_choice, self.deepy_allow_read_file_system_choice, self.deepy_file_system_paths_choice, self.deepy_read_everywhere_choice,
             self.deepy_context_tokens_choice, self.deepy_kv_cache_quantization_choice, self.deepy_kv_cache_exact_choice, self.deepy_compaction_type_choice, self.deepy_repetition_penalty_choice, self.deepy_kept_kv_caches_choice, self.deepy_route_tail_skip_choice, self.deepy_fast_cpu_experts_choice, self.deepy_qwen4_uncensored_choice, self.deepy_fast_context_reading_choice, self.deepy_zero_custom_system_prompt_choice, self.deepy_prime_custom_system_prompt_choice, self.deepy_prime_mcp_servers_choice, self.deepy_mcp_auto_discover_paths_choice, self.deepy_python_sandbox_choice, self.python_apps_choice, self.deepy_web_search_choice, self.deepy_shared_memory_choice, self.deepy_advanced_transcription_choice, self.deepy_transcription_terms_choice, self.civitai_api_key_choice, self.civitai_api_key_secure_choice, self.huggingface_token_choice, self.huggingface_token_secure_choice,
             self.video_container_choice, self.video_output_codec_choice, self.video_hardware_encoding_choice, self.background_video_save_choice, self.rgba_video_output_choice, self.hdr_video_crf_choice, self.image_output_codec_choice, self.audio_output_codec_choice, self.audio_stand_alone_output_codec_choice,
@@ -1352,7 +1354,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             opencode_executable_choice, opencode_base_url_choice, opencode_provider_choice, opencode_model_choice, opencode_reasoning_effort_choice, opencode_config_choice,
             enhancer_enabled_choice, enhancer_quantization_choice, enhancer_speculative_decoding_choice, enhancer_speculative_tokens_choice, enhancer_mode_choice,
             prompt_enhancer_temperature_choice, prompt_enhancer_top_p_choice, prompt_enhancer_randomize_seed_choice,
-            matanyone_version_choice, whisper_model_choice, background_removal_model_choice,
+            matanyone_version_choice, whisper_model_choice, whisper_backend_choice, background_removal_model_choice,
             deepy_type_choice, deepy_vram_mode_choice, deepy_reserved_ram_choice, deepy_voice_language_choice, voice_mode_choice, deepy_allow_read_file_system_choice, deepy_file_system_paths_choice, deepy_read_everywhere_choice,
             deepy_context_tokens_choice, deepy_kv_cache_quantization_choice, deepy_kv_cache_exact_choice, deepy_compaction_type_choice, deepy_repetition_penalty_choice, deepy_kept_kv_caches_choice, deepy_route_tail_skip_choice, deepy_fast_cpu_experts_choice, deepy_qwen4_uncensored_choice, deepy_fast_context_reading_choice, deepy_zero_custom_system_prompt_choice, deepy_prime_custom_system_prompt_choice, deepy_prime_mcp_servers_choice, deepy_mcp_auto_discover_paths_choice, deepy_python_sandbox_choice, python_apps_choice, deepy_web_search_choice, deepy_shared_memory_choice, deepy_advanced_transcription_choice, deepy_transcription_terms_choice, civitai_api_key_choice, civitai_api_key_secure_choice, huggingface_token_choice, huggingface_token_secure_choice,
             video_container_choice, video_output_codec_choice, video_hardware_encoding_choice, background_video_save_choice, rgba_video_output_choice, hdr_video_crf_choice, image_output_codec_choice, audio_output_codec_choice, audio_stand_alone_output_codec_choice,
@@ -1505,6 +1507,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             "matanyone_version": matanyone_version_choice,
             REMBG_MODEL_KEY: background_removal_model_choice,
             WHISPER_MODEL_KEY: whisper_model_choice,
+            WHISPER_BACKEND_KEY: whisper_backend_choice,
             DEEPY_ENABLED_KEY: normalize_deepy_enabled(deepy_enabled_choice),
             DEEPY_TYPE_KEY: normalize_deepy_type(deepy_type_choice),
             DEEPY_VOICE_LANGUAGE_KEY: normalize_deepy_voice_language(deepy_voice_language_choice),

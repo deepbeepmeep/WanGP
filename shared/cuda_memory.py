@@ -84,7 +84,25 @@ def _apply_compute_cache(argv, config_filename):
     print(f"[CUDA] Compute Cache: {path}")
 
 
+def multi_gpu_requested(argv):
+    """Whether this launch splits a Wan transformer over several GPUs (before argparse: the VRAM allocator is chosen this early)."""
+    if "--no-multi-gpu" in argv:
+        return False
+    if "--multi-gpu" in argv:
+        return True
+    if os.environ.get("WANGP_MULTI_GPU", "").strip().lower() in ("1", "true", "yes", "on", "auto"):
+        return True
+    gpu = _argv_value(argv, "--gpu") or ""
+    return "," in gpu
+
+
 def requested_vram_allocator(argv, config_filename):
+    if multi_gpu_requested(argv):
+        # the MMGP VRAM allocator's virtual allocations cannot be copied between devices: multi-GPU transfers need PyTorch's allocator
+        requested = _requested(argv, config_filename, "--vram-allocator", VRAM_ALLOCATOR_KEY)
+        if requested not in (None, "default"):
+            print(f"[MultiGPU] The MMGP VRAM allocator ({requested}) cannot copy tensors between GPUs: using PyTorch's allocator instead.")
+        return "default"
     return _requested(argv, config_filename, "--vram-allocator", VRAM_ALLOCATOR_KEY) or "vmm_spill"
 
 

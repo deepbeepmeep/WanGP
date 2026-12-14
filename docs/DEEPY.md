@@ -32,6 +32,14 @@ Supported local choices are:
 
 For a remote Prime engine, see [Remote LLMs](REMOTE_LLMS.md). Once Deepy is enabled, **Ask Deepy** appears in the Gradio left dock. The CLI and standalone Web app use the same saved configuration.
 
+A local Deepy model normally runs on the media GPU. Give it another card with `--deepy-gpu`, for example:
+
+```bash
+python wgp.py --gpu 4,5 --deepy-gpu 0
+```
+
+Media generation uses CUDA devices 4 and 5; the local Deepy / Prompt Enhancer model loads on device 0 and is left out of multi-GPU media work. A Deepy card that `--gpu` does not list is added to the visible devices automatically. Both options use global CUDA indices (the order `torch.cuda` uses; `nvidia-smi` may number the cards differently). CUDA device 0 remains the media base device when it is in `--gpu`; selecting it lets Deepy share that card. Remote engines ignore this option.
+
 ## Choose an interface
 
 | Interface | Launch | Best for |
@@ -388,6 +396,10 @@ The Web app has tabs for **Chat**, **Image/video**, **Audio**, and **Settings**.
 
 For an app-like view on iPhone, open the Deepy address in Safari and choose **Share > Add to Home Screen**. On Android, use **Install app** or **Add to home screen**. The connection overlay tells you when the phone loses contact with WanGP and disappears after reconnection.
 
+### Telegram
+
+A standalone Telegram bot can forward text and images to this Deepy conversation and send the replies back: see [Telegram bot for Deepy](TELEGRAM.md). It uses the same web password and shares the active conversation with the Web app.
+
 ### Protect network access
 
 See [Authentication, HTTPS, and Reverse Proxies](AUTHENTICATION.md) for the shared Gradio/Deepy password login, session behavior, and network protection.
@@ -408,6 +420,8 @@ In **Configuration > General**, choose the microphone transcription mode:
 - **Disabled** hides the microphone controls.
 
 Choose **Voice transcription language** to improve short recordings, or leave it on **Auto**. You can override the language for one launch with `--deepy-voice-language es`, `en`, or `auto`. Whisper files download on first use.
+
+**Whisper Backend** under **Configuration > Extensions > Speech Recognition** chooses the decoder. **Auto** uses Faster-Whisper (CTranslate2) when its package and model are installed and downloaded, and falls back to OpenAI Whisper otherwise. Faster-Whisper keeps the GPU much busier and transcribes long recordings far faster; its **Large-v3** model is about 2.9 GB and downloads on first use when selected. OpenAI Whisper remains the fallback, especially on CPU.
 
 Dictating a request is different from asking Deepy to transcribe an existing audio or video file. For media transcription, select or attach the file and ask for segment timestamps, word timestamps, or a particular audio track.
 

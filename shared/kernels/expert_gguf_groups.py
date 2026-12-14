@@ -304,7 +304,7 @@ def decode_rows(raw, type, rows, columns, dtype):
 @triton.jit
 def _any_unit(row, unit, GRID, VALUES, TYPE: tl.constexpr, ROWS: tl.constexpr, UNIT: tl.constexpr):
     """Unit of UNIT columns of ROWS rows (pointers to their blocks): float32 integer weights [ROWS, UNIT], scale and offset [ROWS] (value = scale * weight - offset)."""
-    if TYPE == 8 or TYPE == 12 or TYPE == 13 or TYPE == 14:
+    if (TYPE == 8 or TYPE == 12) or (TYPE == 13 or TYPE == 14):
         w = gguf_rows.codes(row[:, None], (unit * UNIT + tl.arange(0, UNIT))[None, :], TYPE).to(tl.float32)
         scale, offset = gguf_rows.scales(row, unit * UNIT, TYPE)
     else:

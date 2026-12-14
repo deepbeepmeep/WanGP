@@ -28,6 +28,7 @@ zyphra-textnorm==0.2.0  # ZONOS3 text normalization (Rust ports of the NeMo gram
 moviepy==1.0.3
 av
 ffmpeg-python
+faster-whisper  # optional CTranslate2 Whisper backend (much faster than the Python decoder)
 pygame>=2.1.0
 sounddevice>=0.4.0
 soundfile
@@ -122,6 +123,9 @@ wetext==0.1.2
 markdown
 apprise==1.12.0
 keyring==25.7.0
+# Telegram bot downloads (scripts/telegram_deepy_bot.py)
+yt-dlp
+
 # Optional / commented out
 # transformers==4.46.3  # for llamallava pre-patch
 huggingface_hub[hf_xet]

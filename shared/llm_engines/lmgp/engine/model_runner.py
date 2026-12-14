@@ -213,7 +213,9 @@ class ModelRunner:
         self.enforce_eager = config.enforce_eager
         self.world_size, self.rank = 1, 0  # one process on one GPU
         if torch.cuda.is_available():
-            torch.cuda.set_device(0)
+            # Keep the caller's device: the Deepy context selects --deepy-gpu, while Nemotron and the other LM models
+            # run as media generations on the media GPU. Forcing 0 here broke Deepy; forcing the Deepy card broke Nemotron.
+            torch.cuda.set_device(torch.cuda.current_device())
         default_dtype = torch.get_default_dtype()
         # Use dtype instead of deprecated torch_dtype
         config_dtype = getattr(hf_config, 'dtype', getattr(hf_config, 'torch_dtype', None))

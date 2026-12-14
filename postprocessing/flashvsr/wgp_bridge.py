@@ -30,6 +30,7 @@ class FlashVSRBridge:
     UPSAMPLING_PLUS_TWO_PASS_VALUE_PREFIX = "flashvsrplus2pass"
     UPSAMPLING_RATIOS = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0)
     MODE_CHOICES = [
+        ("Off (disable FlashVSR)", MODE_OFF),
         ("Tiny Decoder (Slightly Lower Quality, Faster Decoding, Needs Less RAM)", MODE_TINY),
         ("Full Wan VAE Decoder (Best Quality, Slower Decoding, Needs More RAM)", MODE_FULL),
     ]

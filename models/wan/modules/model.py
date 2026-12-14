@@ -11,7 +11,7 @@ import numpy as np
 from typing import Union,Optional
 from mmgp import offload
 from mmgp.offload import get_cache, clear_caches
-from shared import attention_kit
+from shared import attention_kit, multi_gpu as _multi_gpu
 from shared.kernels import ops as kernels
 from shared.attention import pay_attention
 from torch.backends.cuda import sdp_kernel
@@ -2141,7 +2141,11 @@ class WanModel(ModelMixin, ConfigMixin):
 
                     uni3c_block = block.uni3c if uni3c_x is not None and block_idx < self.uni3c_layers else None
                     if uni3c_block is not None: # shared by all the guidance branches: the ControlNet does not see the text
-                        uni3c_x = uni3c_block(uni3c_x, e, uni3c_condition["freqs"])
+                        uni3c_device = next(uni3c_block.parameters()).device
+                        uni3c_x = _multi_gpu._move_tree(uni3c_x, uni3c_device)
+                        uni3c_e = _multi_gpu._move_tree(e, uni3c_device)
+                        uni3c_freqs = _multi_gpu._move_tree(uni3c_condition["freqs"], uni3c_device)
+                        uni3c_x = uni3c_block(uni3c_x, uni3c_e, uni3c_freqs)
 
                     if animate2_enabled:
                         animate2_generation = {
@@ -2187,7 +2191,7 @@ class WanModel(ModelMixin, ConfigMixin):
                     if uni3c_block is not None:
                         uni3c_hint = uni3c_block.proj_out(uni3c_x)
                         for i, should_calc in enumerate(x_should_calc):
-                            if should_calc: x_list[i] += uni3c_hint
+                            if should_calc: x_list[i] += uni3c_hint.to(x_list[i].device)
                         uni3c_hint = None
 
         if animate2_enabled:
