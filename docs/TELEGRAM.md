@@ -44,6 +44,8 @@ Useful options:
 | `--allow-anyone` | `TELEGRAM_ALLOW_ANYONE=1` | Allow every Telegram user (not recommended) |
 | `--timeout` | `WANGP_DEEPY_TIMEOUT` | Seconds to wait for a Deepy reply (default 14400 = 4 hours); `0` waits without a limit |
 | `--send-media` | `TELEGRAM_SEND_MEDIA` | `images` (default), `all`, or `none` |
+| `--download-dir` | `TELEGRAM_DOWNLOAD_DIR` | Where yt-dlp keeps downloaded videos (default `~/Downloads/WanGP-Telegram`) |
+| `--download-format` | `TELEGRAM_YTDLP_FORMAT` | yt-dlp format selector (default 720p MP4 when ffmpeg is available) |
 | `--telegram-api` | `TELEGRAM_API_BASE` | Telegram Bot API base, for a proxy |
 
 Keep real credentials out of this file and out of git: the examples use `your-password`, and the token comes from an environment file or the shell.
@@ -88,12 +90,28 @@ Deepy is an agent with WanGP's tools: it can generate media, read authorised fol
 ## Commands
 
 - `/start`, `/help` — usage.
+- `/download <url>` (or `/dl <url>`) — download a video with yt-dlp.
 - `/new` — reset the Deepy conversation (this also resets it in the Web app).
 - `/stop` — stop the current Deepy reply or its running tools.
 - `/status` — show whether Deepy is busy, the active session, and the message count.
 - `/id` — show the Telegram user and chat ids.
 
 Any other text is sent to Deepy. A photo (or an image document) is uploaded to the current Deepy conversation first, then the caption is used as the request; without a caption the bot asks Deepy to describe the image. New images generated during the turn are sent back as Telegram photos; with `--send-media all`, videos and other files are sent as documents too when they fit Telegram's limits.
+
+## Video downloads
+
+Send a supported link by itself, or write `скачай <url>`, `загрузи <url>`, `download <url>`, or use `/download <url>`. The bot runs yt-dlp and sends the resulting video back to Telegram.
+
+- yt-dlp supports YouTube, Vimeo and the other sites its extractors cover.
+- The default is the best video up to 720p merged into MP4; ffmpeg is found through `imageio-ffmpeg` or `PATH`.
+- `TELEGRAM_YTDLP_FORMAT` (or `--download-format`) changes the yt-dlp format selector.
+- Files are kept under `~/Downloads/WanGP-Telegram` unless `TELEGRAM_DOWNLOAD_DIR` or `--download-dir` says otherwise.
+- Telegram accepts up to 50 MB; a larger download stays on disk and the bot replies with its path instead of uploading it.
+- The bot inherits `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, so yt-dlp uses the same proxy as Telegram.
+- Install yt-dlp in the WanGP environment if it is missing:
+  ```bash
+  uv pip install --python .venv/bin/python yt-dlp
+  ```
 
 ## Keep it running
 
@@ -152,7 +170,7 @@ The bot logs message text to the journal. Restrict journal access to trusted use
 ## Limitations
 
 - The bot shares the one active Deepy conversation with the `/deepy/` Web app. `/new` affects both. Multi-session mode and per-Telegram-user conversations are not implemented.
-- Text and image input are supported. Voice, video and arbitrary files are not uploaded yet.
+- Text and image input are supported, and video links can be downloaded with yt-dlp. Voice messages and arbitrary Telegram files are not uploaded to Deepy yet.
 - The bot polls Deepy every two seconds. Very long Deepy turns keep the Telegram typing indicator alive and print a `[deepy wait]` heartbeat; the default four-hour limit can be raised or disabled with `--timeout`.
 - If Deepy runs on a different GPU, start WanGP with the intended `--deepy-gpu`; the bot does not choose GPUs.
 

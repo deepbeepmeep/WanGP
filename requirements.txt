@@ -122,6 +122,9 @@ wetext==0.1.2
 markdown
 apprise==1.12.0
 keyring==25.7.0
+# Telegram bot downloads (scripts/telegram_deepy_bot.py)
+yt-dlp
+
 # Optional / commented out
 # transformers==4.46.3  # for llamallava pre-patch
 huggingface_hub[hf_xet]

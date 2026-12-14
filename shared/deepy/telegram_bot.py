@@ -22,7 +22,9 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -43,6 +45,11 @@ DEFAULT_REQUEST_TIMEOUT = 4 * 60 * 60.0  # long video generations can run for ho
 DEFAULT_POLL_INTERVAL = 2.0
 MAX_TELEGRAM_DOWNLOAD = 20 * 1024 * 1024  # Bot API getFile limit
 MAX_TELEGRAM_UPLOAD = 50 * 1024 * 1024  # sendDocument/sendVideo limit
+DEFAULT_DOWNLOAD_FORMAT = "bv*[height<=720]+ba/b[height<=720]/b"
+DEFAULT_DOWNLOAD_DIR = str(Path.home() / "Downloads" / "WanGP-Telegram")
+URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+DOWNLOAD_WORDS = re.compile(r"\b(скачай|скачать|закачай|закачать|загрузи|загрузить|download|yt-dlp|dl)\b", re.IGNORECASE)
+VIDEO_SUFFIXES = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi"}
 
 
 class BotError(RuntimeError):
@@ -300,6 +307,77 @@ def log_message(flow: str, chat_id: int, text: str, *, user_id: int | None = Non
         print(f"{time.strftime('%H:%M:%S')} {target} {kind}: {body}", flush=True)
 
 
+def find_download_url(text: str) -> str | None:
+    """The first http(s) URL in a message, without trailing punctuation."""
+    match = URL_RE.search(str(text or ""))
+    return match.group(0).rstrip(".,;:!?)]}>'\"") if match else None
+
+
+def download_request(text: str) -> str | None:
+    """A URL to download: a bare link or a link with a download word such as 'скачай' or 'загрузи'."""
+    value = str(text or "").strip()
+    url = find_download_url(value)
+    if not url:
+        return None
+    without_url = URL_RE.sub(" ", value).strip(" \t\r\n.,;:!?()[]{}")
+    if not without_url or DOWNLOAD_WORDS.search(value) or value == url:
+        return url
+    return None
+
+
+def find_ffmpeg() -> str | None:
+    """A usable ffmpeg for yt-dlp merging, preferring the one bundled with imageio."""
+    try:
+        import imageio_ffmpeg
+        path = imageio_ffmpeg.get_ffmpeg_exe()
+        if path and Path(path).is_file():
+            return path
+    except Exception:
+        pass
+    path = shutil.which("ffmpeg")
+    if path:
+        return path
+    bundled = Path(__file__).resolve().parents[2] / "ffmpeg_bins" / "ffmpeg"
+    return str(bundled) if bundled.is_file() else None
+
+
+def download_with_ytdlp(url: str, target_dir: str, format_selector: str, progress=None) -> tuple[Path, dict[str, Any]]:
+    """Download one video with yt-dlp and return its local path and metadata."""
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise BotError("yt-dlp не установлен. Выполни: .venv/bin/pip install yt-dlp") from exc
+    target = Path(target_dir).expanduser()
+    target.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="yt-", dir=target))
+    ffmpeg = find_ffmpeg()
+    options = {
+        "outtmpl": str(work / "%(title).120B [%(id)s].%(ext)s"),
+        "format": format_selector if ffmpeg else "b[height<=720]/b",
+        "noplaylist": True,
+        "playlist_items": "1",
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "retries": 5,
+        "fragment_retries": 5,
+        "socket_timeout": 30,
+        "concurrent_fragment_downloads": 4,
+        "overwrites": False,
+    }
+    if ffmpeg:
+        options["ffmpeg_location"] = ffmpeg
+        options["merge_output_format"] = "mp4"
+    if progress is not None:
+        options["progress_hooks"] = [progress]
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(url, download=True) or {}
+    files = [path for path in work.iterdir() if path.is_file() and path.suffix.lower() in VIDEO_SUFFIXES]
+    if not files:
+        raise BotError("yt-dlp завершился, но видеофайл не найден.")
+    return max(files, key=lambda path: path.stat().st_size), info if isinstance(info, dict) else {}
+
+
 def _encode_multipart(fields: dict[str, str], files: list[tuple[str, str, str, bytes]]) -> tuple[bytes, str]:
     boundary = "----WanGPTelegram" + uuid.uuid4().hex
     parts: list[bytes] = []
@@ -555,22 +633,23 @@ class TelegramClient:
 
 
 class TypingIndicator:
-    def __init__(self, telegram: TelegramClient, chat_id: int):
+    def __init__(self, telegram: TelegramClient, chat_id: int, action: str = "typing"):
         self.telegram = telegram
         self.chat_id = chat_id
+        self.action = action
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="deepy-telegram-typing", daemon=True)
 
     def _run(self):
         while not self._stop.wait(4.0):
             try:
-                self.telegram.send_chat_action(self.chat_id, "typing")
+                self.telegram.send_chat_action(self.chat_id, self.action)
             except Exception:
                 return
 
     def __enter__(self):
         try:
-            self.telegram.send_chat_action(self.chat_id, "typing")
+            self.telegram.send_chat_action(self.chat_id, self.action)
         except Exception:
             pass
         self._thread.start()
@@ -593,6 +672,8 @@ class BotConfig:
     poll_interval: float = DEFAULT_POLL_INTERVAL
     send_media: str = "images"  # images, all, or none
     telegram_api: str = DEFAULT_TELEGRAM_API
+    download_dir: str = DEFAULT_DOWNLOAD_DIR
+    download_format: str = DEFAULT_DOWNLOAD_FORMAT
 
     def authorised(self, user_id: int, chat_id: int) -> bool:
         if self.allow_anyone:
@@ -728,8 +809,13 @@ class DeepyTelegramBot:
                 self._reply(chat_id, "Пока поддерживаются только изображения (фото или файл с image/*).")
                 return
             if not text:
-                self._reply(chat_id, "Отправь текст, фото или изображение файлом.")
+                self._reply(chat_id, "Отправь текст, фото, изображение файлом или ссылку.")
                 return
+            if not photo and not document:
+                download_url = download_request(text)
+                if download_url:
+                    self._download_video(chat_id, download_url)
+                    return
             self._ask_deepy(chat_id, text)
         except (BotError, ValueError) as exc:
             self._reply(chat_id, f"Ошибка: {human_error(exc)}")
@@ -737,14 +823,70 @@ class DeepyTelegramBot:
             print(f"[telegram] update failed: {exc}", file=sys.stderr, flush=True)
             self._reply(chat_id, f"Внутренняя ошибка бота: {human_error(exc)}")
 
+    def _download_video(self, chat_id: int, url: str) -> None:
+        log_message("yt-dlp", chat_id, url, kind="download")
+        self._reply(chat_id, f"Скачиваю: {url}")
+        state = {"time": 0.0, "percent": -10}
+
+        def progress(data):
+            if data.get("status") == "downloading":
+                downloaded = int(data.get("downloaded_bytes") or 0)
+                total = data.get("total_bytes") or data.get("total_bytes_estimate")
+                if total:
+                    percent = int(downloaded * 100 / int(total))
+                    now = time.monotonic()
+                    if percent >= state["percent"] + 10 or now - state["time"] >= 15:
+                        log_message("yt-dlp", chat_id, f"{percent}% ({downloaded // 1048576} / {int(total) // 1048576} MB)", kind="progress")
+                        state["percent"], state["time"] = percent, now
+            elif data.get("status") == "finished":
+                log_message("yt-dlp", chat_id, "download finished; post-processing", kind="progress")
+
+        try:
+            with TypingIndicator(self.telegram, chat_id, action="upload_video"):
+                path, info = download_with_ytdlp(url, self.config.download_dir, self.config.download_format, progress)
+        except Exception as exc:
+            log_message("yt-dlp", chat_id, f"failed: {human_error(exc)}", kind="error")
+            self._reply(chat_id, f"Не удалось скачать: {human_error(exc)}")
+            return
+        size = path.stat().st_size
+        title = str(info.get("title") or path.stem).strip()
+        caption = title
+        duration = info.get("duration")
+        if isinstance(duration, (int, float)) and duration > 0:
+            caption += f"\n{int(duration // 60)}:{int(duration % 60):02d}"
+        caption += f"\n{url}"
+        log_message("yt-dlp", chat_id, f"saved {path} ({size} bytes)", kind="done")
+        if size > MAX_TELEGRAM_UPLOAD:
+            self._reply(chat_id, f"Видео скачано, но {size // 1048576} MB больше лимита Telegram 50 MB.\nФайл: {path}")
+            return
+        data = path.read_bytes()
+        content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        log_message("telegram out", chat_id, f"{path.name} ({size} bytes)", kind="video")
+        try:
+            if path.suffix.lower() in {".mp4", ".m4v", ".mov"}:
+                self.telegram.send_video(chat_id, data, path.name, content_type, caption)
+            else:
+                self.telegram.send_document(chat_id, data, path.name, content_type, caption)
+        except Exception as exc:
+            self._reply(chat_id, f"Видео скачано в {path}, но отправить в Telegram не удалось: {human_error(exc)}")
+
     def _handle_command(self, chat_id: int, user_id: int, text: str) -> None:
         command = text.split(None, 1)[0].split("@", 1)[0].lower()
+        if command in {"/download", "/dl"}:
+            url = find_download_url(text.partition(" ")[2])
+            if not url:
+                self._reply(chat_id, "Использование: /download <url>")
+            else:
+                self._download_video(chat_id, url)
+            return
         if command in {"/start", "/help"}:
             self._reply(
                 chat_id,
                 "Я пересылаю сообщения в Deepy на WanGP.\n\n"
-                "Напиши обычный текст или пришли изображение — Deepy ответит здесь.\n\n"
+                "Напиши обычный текст или пришли изображение — Deepy ответит здесь.\n"
+                "Пришли ссылку или напиши «скачай <url>» — бот скачает видео через yt-dlp.\n\n"
                 "Команды:\n"
+                "/download <url> — скачать видео через yt-dlp\n"
                 "/new — начать новый диалог Deepy (сбросит общий диалог)\n"
                 "/stop — остановить текущий ответ\n"
                 "/status — состояние Deepy\n"
@@ -878,6 +1020,8 @@ def build_config(args) -> BotConfig:
         poll_interval=float(args.poll_interval),
         send_media=send_media,
         telegram_api=args.telegram_api or _env("TELEGRAM_API_BASE") or DEFAULT_TELEGRAM_API,
+        download_dir=args.download_dir or _env("TELEGRAM_DOWNLOAD_DIR") or DEFAULT_DOWNLOAD_DIR,
+        download_format=args.download_format or _env("TELEGRAM_YTDLP_FORMAT") or DEFAULT_DOWNLOAD_FORMAT,
     )
 
 
@@ -892,6 +1036,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=float, default=float(_env("WANGP_DEEPY_TIMEOUT", DEFAULT_REQUEST_TIMEOUT)), help="Seconds to wait for Deepy; 0 waits without a limit")
     parser.add_argument("--poll-interval", type=float, default=float(_env("WANGP_DEEPY_POLL_INTERVAL", DEFAULT_POLL_INTERVAL)), help="Seconds between Deepy state polls")
     parser.add_argument("--send-media", choices=("images", "all", "none"), help="Send generated media back to Telegram")
+    parser.add_argument("--download-dir", help="Where yt-dlp keeps downloaded videos (TELEGRAM_DOWNLOAD_DIR)")
+    parser.add_argument("--download-format", help="yt-dlp format selector (TELEGRAM_YTDLP_FORMAT)")
     parser.add_argument("--telegram-api", help="Telegram Bot API base (TELEGRAM_API_BASE)")
     args = parser.parse_args(argv)
     try:

@@ -104,6 +104,25 @@ class StateTests(unittest.TestCase):
         self.assertEqual(telegram_bot.html_to_text(reply["html"]), "answer")
 
 
+class DownloadTests(unittest.TestCase):
+    def test_a_bare_url_is_a_download_request(self):
+        self.assertEqual(telegram_bot.download_request("https://youtu.be/abc?t=10"), "https://youtu.be/abc?t=10")
+
+    def test_download_words_trigger_a_download(self):
+        for text in ("скачай https://example.com/video", "загрузи: https://example.com/video", "download https://example.com/video", "yt-dlp https://example.com/video"):
+            self.assertEqual(telegram_bot.download_request(text), "https://example.com/video")
+
+    def test_trailing_punctuation_is_removed(self):
+        self.assertEqual(telegram_bot.download_request("скачай https://example.com/video."), "https://example.com/video")
+
+    def test_a_url_in_an_ordinary_question_is_not_downloaded(self):
+        self.assertIsNone(telegram_bot.download_request("посмотри https://example.com и скажи, что там"))
+
+    def test_no_url_gives_none(self):
+        self.assertIsNone(telegram_bot.find_download_url("скачай видео"))
+        self.assertIsNone(telegram_bot.download_request(""))
+
+
 class ReconnectTests(unittest.TestCase):
     def test_network_and_temporary_telegram_errors_are_transient(self):
         self.assertTrue(telegram_bot.is_transient_telegram_error(urllib.error.URLError("network down")))
