@@ -46,6 +46,7 @@ Useful options:
 | `--send-media` | `TELEGRAM_SEND_MEDIA` | `images` (default), `all`, or `none` |
 | `--download-dir` | `TELEGRAM_DOWNLOAD_DIR` | Where yt-dlp keeps downloaded videos (default `~/Downloads/WanGP-Telegram`) |
 | `--download-format` | `TELEGRAM_YTDLP_FORMAT` | yt-dlp format selector (default 720p MP4 when ffmpeg is available) |
+| `--download-proxy` | `TELEGRAM_DOWNLOAD_PROXY` | Proxy for yt-dlp; empty (default) downloads directly, ignoring `HTTPS_PROXY` |
 | `--telegram-api` | `TELEGRAM_API_BASE` | Telegram Bot API base, for a proxy |
 
 Keep real credentials out of this file and out of git: the examples use `your-password`, and the token comes from an environment file or the shell.
@@ -107,7 +108,7 @@ Send a supported link by itself, or write `скачай <url>`, `загрузи 
 - `TELEGRAM_YTDLP_FORMAT` (or `--download-format`) changes the yt-dlp format selector.
 - Files are kept under `~/Downloads/WanGP-Telegram` unless `TELEGRAM_DOWNLOAD_DIR` or `--download-dir` says otherwise.
 - Telegram accepts up to 50 MB; a larger download stays on disk and the bot replies with its path instead of uploading it.
-- The bot inherits `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, so yt-dlp uses the same proxy as Telegram.
+- Downloads bypass the Telegram proxy by default: the bot sets yt-dlp's proxy to empty instead of using `HTTPS_PROXY`. Set `TELEGRAM_DOWNLOAD_PROXY` (or `--download-proxy`) only when yt-dlp itself must use a proxy.
 - Install yt-dlp in the WanGP environment if it is missing:
   ```bash
   uv pip install --python .venv/bin/python yt-dlp

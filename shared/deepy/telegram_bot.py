@@ -341,8 +341,8 @@ def find_ffmpeg() -> str | None:
     return str(bundled) if bundled.is_file() else None
 
 
-def download_with_ytdlp(url: str, target_dir: str, format_selector: str, progress=None) -> tuple[Path, dict[str, Any]]:
-    """Download one video with yt-dlp and return its local path and metadata."""
+def download_with_ytdlp(url: str, target_dir: str, format_selector: str, progress=None, proxy: str | None = "") -> tuple[Path, dict[str, Any]]:
+    """Download one video with yt-dlp and return its local path and metadata. An empty proxy bypasses the environment proxy."""
     try:
         import yt_dlp
     except ImportError as exc:
@@ -364,6 +364,7 @@ def download_with_ytdlp(url: str, target_dir: str, format_selector: str, progres
         "socket_timeout": 30,
         "concurrent_fragment_downloads": 4,
         "overwrites": False,
+        "proxy": proxy,
     }
     if ffmpeg:
         options["ffmpeg_location"] = ffmpeg
@@ -674,6 +675,7 @@ class BotConfig:
     telegram_api: str = DEFAULT_TELEGRAM_API
     download_dir: str = DEFAULT_DOWNLOAD_DIR
     download_format: str = DEFAULT_DOWNLOAD_FORMAT
+    download_proxy: str | None = ""  # empty = direct, ignoring HTTPS_PROXY; None = inherit the environment
 
     def authorised(self, user_id: int, chat_id: int) -> bool:
         if self.allow_anyone:
@@ -843,7 +845,7 @@ class DeepyTelegramBot:
 
         try:
             with TypingIndicator(self.telegram, chat_id, action="upload_video"):
-                path, info = download_with_ytdlp(url, self.config.download_dir, self.config.download_format, progress)
+                path, info = download_with_ytdlp(url, self.config.download_dir, self.config.download_format, progress, proxy=self.config.download_proxy)
         except Exception as exc:
             log_message("yt-dlp", chat_id, f"failed: {human_error(exc)}", kind="error")
             self._reply(chat_id, f"Не удалось скачать: {human_error(exc)}")
@@ -1022,6 +1024,7 @@ def build_config(args) -> BotConfig:
         telegram_api=args.telegram_api or _env("TELEGRAM_API_BASE") or DEFAULT_TELEGRAM_API,
         download_dir=args.download_dir or _env("TELEGRAM_DOWNLOAD_DIR") or DEFAULT_DOWNLOAD_DIR,
         download_format=args.download_format or _env("TELEGRAM_YTDLP_FORMAT") or DEFAULT_DOWNLOAD_FORMAT,
+        download_proxy=args.download_proxy if args.download_proxy is not None else _env("TELEGRAM_DOWNLOAD_PROXY", ""),
     )
 
 
@@ -1038,6 +1041,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--send-media", choices=("images", "all", "none"), help="Send generated media back to Telegram")
     parser.add_argument("--download-dir", help="Where yt-dlp keeps downloaded videos (TELEGRAM_DOWNLOAD_DIR)")
     parser.add_argument("--download-format", help="yt-dlp format selector (TELEGRAM_YTDLP_FORMAT)")
+    parser.add_argument("--download-proxy", help="Proxy for yt-dlp; empty (default) downloads directly, ignoring HTTPS_PROXY (TELEGRAM_DOWNLOAD_PROXY)")
     parser.add_argument("--telegram-api", help="Telegram Bot API base (TELEGRAM_API_BASE)")
     args = parser.parse_args(argv)
     try:

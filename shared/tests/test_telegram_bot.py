@@ -122,6 +122,9 @@ class DownloadTests(unittest.TestCase):
         self.assertIsNone(telegram_bot.find_download_url("скачай видео"))
         self.assertIsNone(telegram_bot.download_request(""))
 
+    def test_downloads_bypass_the_telegram_proxy_by_default(self):
+        self.assertEqual(telegram_bot.BotConfig(token="token").download_proxy, "")
+
 
 class ReconnectTests(unittest.TestCase):
     def test_network_and_temporary_telegram_errors_are_transient(self):
