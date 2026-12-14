@@ -601,6 +601,12 @@ class TelegramClient:
         )
         return self._result(self._open(request, timeout))
 
+    def upload_timeout(self, size: int, timeout: float | None = None) -> float:
+        """A generous timeout for large uploads, about 0.5 MB/s plus startup."""
+        if timeout is not None:
+            return float(timeout)
+        return max(300.0, 120.0 + max(0, int(size)) / (512 * 1024))
+
     def call_multipart(self, method: str, fields: dict[str, str], files: list[tuple[str, str, str, bytes]], timeout: float | None = None) -> Any:
         body, content_type = _encode_multipart(fields, files)
         request = urllib.request.Request(
@@ -609,7 +615,7 @@ class TelegramClient:
             method="POST",
             headers={"Content-Type": content_type, "Accept": "application/json"},
         )
-        return self._result(self._open(request, timeout))
+        return self._result(self._open(request, timeout or self.upload_timeout(len(body))))
 
     def call_multipart_file(self, method: str, fields: dict[str, str], field_name: str, path: str | Path, content_type: str | None = None, timeout: float | None = None) -> Any:
         """Stream one file from disk instead of building the whole multipart body in memory."""
@@ -628,7 +634,7 @@ class TelegramClient:
         size = file_path.stat().st_size
         parsed = urllib.parse.urlsplit(f"{self.api}/{method}")
         connection_class = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-        connection = connection_class(parsed.hostname, parsed.port, timeout=timeout or self.timeout)
+        connection = connection_class(parsed.hostname, parsed.port, timeout=self.upload_timeout(size, timeout))
         try:
             connection.putrequest("POST", parsed.path)
             connection.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")

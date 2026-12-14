@@ -112,6 +112,7 @@ Send a supported link by itself, or write `скачай <url>`, `загрузи 
 - Filenames are cleaned: spaces and path-hostile characters become `_`, Cyrillic is kept, and the video id is appended, for example `A_red_fox_jumps_abc123.mp4`.
 - After a download the bot sends a link like `https://wangp.example.com/gradio_api/file=<path>`. Set `WANGP_PUBLIC_URL` to the address you open WanGP from; the link needs the normal WanGP login. Without it the bot uses `WANGP_URL`, which is usually `127.0.0.1` and only works on the server itself.
 - The public Bot API accepts up to 50 MB. A local Bot API server started with `--local` (for example on port 8088) accepts up to 2000 MB; set `TELEGRAM_API_BASE=http://127.0.0.1:8088` and `TELEGRAM_MAX_UPLOAD_MB=2000`. Larger files are streamed from disk, not loaded into memory.
+- The upload timeout grows with the file size (about 0.5 MB/s plus startup), so a large video is not aborted after one minute.
 - A download over the configured upload limit stays on disk and the bot replies with its path and the HTTP link instead of uploading it.
 - Downloads bypass the Telegram proxy by default: the bot sets yt-dlp's proxy to empty instead of using `HTTPS_PROXY`. Set `TELEGRAM_DOWNLOAD_PROXY` (or `--download-proxy`) only when yt-dlp itself must use a proxy.
 - Install yt-dlp in the WanGP environment if it is missing:
