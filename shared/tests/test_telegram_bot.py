@@ -126,6 +126,10 @@ class DownloadTests(unittest.TestCase):
     def test_downloads_bypass_the_telegram_proxy_by_default(self):
         self.assertEqual(telegram_bot.BotConfig(token="token").download_proxy, "")
 
+    def test_the_upload_limit_is_configurable(self):
+        self.assertEqual(telegram_bot.BotConfig(token="token").max_upload_bytes, 50 * 1024 * 1024)
+        self.assertEqual(telegram_bot.BotConfig(token="token", max_upload_mb=2000).max_upload_bytes, 2000 * 1024 * 1024)
+
     def test_downloads_default_to_the_wangp_outputs_folder(self):
         self.assertEqual(Path(telegram_bot.DEFAULT_DOWNLOAD_DIR).parts[-2:], ("outputs", "telegram"))
 

@@ -43,8 +43,9 @@ MAX_TELEGRAM_TEXT = 4000  # Telegram rejects more than 4096 UTF-16 code units
 MAX_CAPTION = 1000
 DEFAULT_REQUEST_TIMEOUT = 4 * 60 * 60.0  # long video generations can run for hours
 DEFAULT_POLL_INTERVAL = 2.0
-MAX_TELEGRAM_DOWNLOAD = 20 * 1024 * 1024  # Bot API getFile limit
-MAX_TELEGRAM_UPLOAD = 50 * 1024 * 1024  # sendDocument/sendVideo limit
+MAX_TELEGRAM_DOWNLOAD = 20 * 1024 * 1024  # public Bot API getFile limit
+DEFAULT_MAX_UPLOAD_MB = 50  # public Bot API limit; a local Bot API server with --local allows 2000
+MAX_TELEGRAM_UPLOAD = 50 * 1024 * 1024
 DEFAULT_DOWNLOAD_FORMAT = "bv*[height<=720]+ba/b[height<=720]/b"
 WANGP_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DOWNLOAD_DIR = str(WANGP_ROOT / "outputs" / "telegram")
@@ -610,6 +611,50 @@ class TelegramClient:
         )
         return self._result(self._open(request, timeout))
 
+    def call_multipart_file(self, method: str, fields: dict[str, str], field_name: str, path: str | Path, content_type: str | None = None, timeout: float | None = None) -> Any:
+        """Stream one file from disk instead of building the whole multipart body in memory."""
+        file_path = Path(path)
+        boundary = "----WanGPTelegram" + uuid.uuid4().hex
+        head_parts = [
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode("utf-8")
+            for name, value in fields.items()
+        ]
+        filename = file_path.name.replace('"', "_")
+        head = b"".join(head_parts) + (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\n"
+            f"Content-Type: {content_type or 'application/octet-stream'}\r\n\r\n"
+        ).encode("utf-8")
+        tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+        size = file_path.stat().st_size
+        parsed = urllib.parse.urlsplit(f"{self.api}/{method}")
+        connection_class = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        connection = connection_class(parsed.hostname, parsed.port, timeout=timeout or self.timeout)
+        try:
+            connection.putrequest("POST", parsed.path)
+            connection.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+            connection.putheader("Content-Length", str(len(head) + size + len(tail)))
+            connection.putheader("Accept", "application/json")
+            connection.endheaders()
+            connection.send(head)
+            with file_path.open("rb") as reader:
+                while chunk := reader.read(1024 * 1024):
+                    connection.send(chunk)
+            connection.send(tail)
+            response = connection.getresponse()
+            status = response.status
+            body = response.read()
+        finally:
+            connection.close()
+        if status >= 400:
+            raise TelegramError(f"Telegram returned HTTP {status}: {body[:4096].decode('utf-8', 'replace')}")
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise TelegramError("Telegram returned a non-JSON upload response.") from exc
+        if not payload.get("ok"):
+            raise TelegramError(str(payload.get("description") or "Telegram upload failed."))
+        return payload.get("result")
+
     def get_me(self) -> dict[str, Any]:
         return self.call("getMe") or {}
 
@@ -647,6 +692,18 @@ class TelegramClient:
         if caption:
             fields["caption"] = caption[:MAX_CAPTION]
         self.call_multipart("sendVideo", fields, [("video", filename, content_type or "video/mp4", data)])
+
+    def send_video_file(self, chat_id: int, path: str | Path, content_type: str | None = None, caption: str | None = None) -> None:
+        fields = {"chat_id": str(chat_id), "supports_streaming": "true"}
+        if caption:
+            fields["caption"] = caption[:MAX_CAPTION]
+        self.call_multipart_file("sendVideo", fields, "video", path, content_type or "video/mp4")
+
+    def send_document_file(self, chat_id: int, path: str | Path, content_type: str | None = None, caption: str | None = None) -> None:
+        fields = {"chat_id": str(chat_id)}
+        if caption:
+            fields["caption"] = caption[:MAX_CAPTION]
+        self.call_multipart_file("sendDocument", fields, "document", path, content_type or "application/octet-stream")
 
     def get_file_path(self, file_id: str) -> str:
         result = self.call("getFile", {"file_id": file_id}) or {}
@@ -704,10 +761,15 @@ class BotConfig:
     poll_interval: float = DEFAULT_POLL_INTERVAL
     send_media: str = "images"  # images, all, or none
     telegram_api: str = DEFAULT_TELEGRAM_API
+    max_upload_mb: int = DEFAULT_MAX_UPLOAD_MB
     public_url: str = ""  # the browser-facing WanGP URL used in download links
     download_dir: str = DEFAULT_DOWNLOAD_DIR
     download_format: str = DEFAULT_DOWNLOAD_FORMAT
     download_proxy: str | None = ""  # empty = direct, ignoring HTTPS_PROXY; None = inherit the environment
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return max(1, int(self.max_upload_mb)) * 1024 * 1024
 
     def authorised(self, user_id: int, chat_id: int) -> bool:
         if self.allow_anyone:
@@ -890,18 +952,18 @@ class DeepyTelegramBot:
             caption += f"\n{int(duration // 60)}:{int(duration % 60):02d}"
         caption += f"\n{url}"
         link = public_file_url(self.config.public_url, path)
+        limit = self.config.max_upload_bytes
         log_message("yt-dlp", chat_id, f"saved {path} ({size} bytes)", kind="done")
-        if size > MAX_TELEGRAM_UPLOAD:
-            self._reply(chat_id, f"Видео скачано, но {size // 1048576} MB больше лимита Telegram 50 MB.\nФайл: {path}\nСкачать через WanGP: {link}")
+        if size > limit:
+            self._reply(chat_id, f"Видео скачано, но {size // 1048576} MB больше лимита Telegram {self.config.max_upload_mb} MB.\nФайл: {path}\nСкачать через WanGP: {link}")
             return
-        data = path.read_bytes()
         content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         log_message("telegram out", chat_id, f"{path.name} ({size} bytes)", kind="video")
         try:
             if path.suffix.lower() in {".mp4", ".m4v", ".mov"}:
-                self.telegram.send_video(chat_id, data, path.name, content_type, caption)
+                self.telegram.send_video_file(chat_id, path, content_type, caption)
             else:
-                self.telegram.send_document(chat_id, data, path.name, content_type, caption)
+                self.telegram.send_document_file(chat_id, path, content_type, caption)
         except Exception as exc:
             self._reply(chat_id, f"Видео скачано в {path}, но отправить в Telegram не удалось: {human_error(exc)}")
         self._reply(chat_id, f"Скачать через WanGP: {link}")
@@ -1010,15 +1072,16 @@ class DeepyTelegramBot:
                 data, content_type = self.deepy.download_media(item)
                 if not data:
                     continue
+                limit = self.config.max_upload_bytes
                 if kind == "image" or content_type.startswith("image/"):
                     filename = name if Path(name).suffix else name + ".jpg"
                     log_message("telegram out", chat_id, f"{filename} ({len(data)} bytes)", kind="photo")
                     self.telegram.send_photo(chat_id, data, filename, content_type)
-                elif len(data) <= MAX_TELEGRAM_UPLOAD and content_type.startswith("video/"):
+                elif len(data) <= limit and content_type.startswith("video/"):
                     filename = name if Path(name).suffix else name + ".mp4"
                     log_message("telegram out", chat_id, f"{filename} ({len(data)} bytes)", kind="video")
                     self.telegram.send_video(chat_id, data, filename, content_type)
-                elif len(data) <= MAX_TELEGRAM_UPLOAD:
+                elif len(data) <= limit:
                     log_message("telegram out", chat_id, f"{name} ({len(data)} bytes)", kind="document")
                     self.telegram.send_document(chat_id, data, name, content_type)
                 else:
@@ -1057,6 +1120,7 @@ def build_config(args) -> BotConfig:
         poll_interval=float(args.poll_interval),
         send_media=send_media,
         telegram_api=args.telegram_api or _env("TELEGRAM_API_BASE") or DEFAULT_TELEGRAM_API,
+        max_upload_mb=int(args.max_upload_mb),
         public_url=normalise_base_url(public_url),
         download_dir=args.download_dir or _env("TELEGRAM_DOWNLOAD_DIR") or DEFAULT_DOWNLOAD_DIR,
         download_format=args.download_format or _env("TELEGRAM_YTDLP_FORMAT") or DEFAULT_DOWNLOAD_FORMAT,
@@ -1079,7 +1143,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--download-dir", help="Where yt-dlp keeps downloaded videos (TELEGRAM_DOWNLOAD_DIR)")
     parser.add_argument("--download-format", help="yt-dlp format selector (TELEGRAM_YTDLP_FORMAT)")
     parser.add_argument("--download-proxy", help="Proxy for yt-dlp; empty (default) downloads directly, ignoring HTTPS_PROXY (TELEGRAM_DOWNLOAD_PROXY)")
-    parser.add_argument("--telegram-api", help="Telegram Bot API base (TELEGRAM_API_BASE)")
+    parser.add_argument("--telegram-api", help="Telegram Bot API base (TELEGRAM_API_BASE); a local Bot API server uses http://127.0.0.1:8088")
+    parser.add_argument("--max-upload-mb", type=int, default=int(_env("TELEGRAM_MAX_UPLOAD_MB", DEFAULT_MAX_UPLOAD_MB)), help="Largest Telegram upload in MB (50 for the public API, up to 2000 for a local Bot API server)")
     args = parser.parse_args(argv)
     try:
         config = build_config(args)
