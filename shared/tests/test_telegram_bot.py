@@ -134,6 +134,15 @@ class DownloadTests(unittest.TestCase):
         self.assertTrue(url.startswith("https://wangp.example.com/gradio_api/file="))
         self.assertTrue(url.endswith("%20b.mp4"))
 
+    def test_safe_media_filename_has_no_spaces_or_separators(self):
+        self.assertEqual(
+            telegram_bot.safe_media_filename("A red fox / jumps!", "abc123", ".mp4"),
+            "A_red_fox_jumps_abc123.mp4",
+        )
+        self.assertEqual(telegram_bot.safe_media_filename("Привет мир", "xyz", ".mp4"), "Привет_мир_xyz.mp4")
+        self.assertEqual(telegram_bot.safe_media_filename("", "", ".mp4"), "video.mp4")
+        self.assertEqual(telegram_bot.safe_media_filename("abc", "abc", ".mp4"), "abc.mp4")
+
 
 class ReconnectTests(unittest.TestCase):
     def test_network_and_temporary_telegram_errors_are_transient(self):

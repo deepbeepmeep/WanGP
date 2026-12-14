@@ -332,6 +332,19 @@ def public_file_url(root_url: str, path: str | Path) -> str:
     return f"{root}/gradio_api/file=" + urllib.parse.quote(str(Path(path).resolve()), safe="")
 
 
+def safe_media_filename(title: str, video_id: str | None, suffix: str) -> str:
+    """A filename without spaces or path separators, keeping Unicode letters and adding the video id."""
+    def slug(value: str | None) -> str:
+        text = re.sub(r"[^\w.-]+", "_", str(value or "").strip(), flags=re.UNICODE)
+        return re.sub(r"_+", "_", text).strip("._-")[:100]
+
+    base = slug(title) or "video"
+    identifier = slug(video_id)
+    if identifier and identifier.casefold() not in base.casefold():
+        base = f"{base}_{identifier}"[:120]
+    return f"{base}{suffix}"
+
+
 def find_ffmpeg() -> str | None:
     """A usable ffmpeg for yt-dlp merging, preferring the one bundled with imageio."""
     try:
@@ -383,7 +396,18 @@ def download_with_ytdlp(url: str, target_dir: str, format_selector: str, progres
     files = [path for path in work.iterdir() if path.is_file() and path.suffix.lower() in VIDEO_SUFFIXES]
     if not files:
         raise BotError("yt-dlp завершился, но видеофайл не найден.")
-    return max(files, key=lambda path: path.stat().st_size), info if isinstance(info, dict) else {}
+    path = max(files, key=lambda candidate: candidate.stat().st_size)
+    metadata = info if isinstance(info, dict) else {}
+    target_name = safe_media_filename(str(metadata.get("title") or path.stem), str(metadata.get("id") or ""), path.suffix)
+    if target_name != path.name:
+        renamed = path.with_name(target_name)
+        index = 2
+        while renamed.exists():
+            renamed = path.with_name(f"{Path(target_name).stem}_{index}{path.suffix}")
+            index += 1
+        path.rename(renamed)
+        path = renamed
+    return path, metadata
 
 
 def _encode_multipart(fields: dict[str, str], files: list[tuple[str, str, str, bytes]]) -> tuple[bytes, str]:

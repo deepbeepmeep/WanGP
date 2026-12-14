@@ -108,6 +108,7 @@ Send a supported link by itself, or write `скачай <url>`, `загрузи 
 - The default is the best video up to 720p merged into MP4; ffmpeg is found through `imageio-ffmpeg` or `PATH`.
 - `TELEGRAM_YTDLP_FORMAT` (or `--download-format`) changes the yt-dlp format selector.
 - Files are kept in `<WanGP>/outputs/telegram` unless `TELEGRAM_DOWNLOAD_DIR` or `--download-dir` says otherwise. That folder is under WanGP's output directory, so Gradio serves it over HTTP.
+- Filenames are cleaned: spaces and path-hostile characters become `_`, Cyrillic is kept, and the video id is appended, for example `A_red_fox_jumps_abc123.mp4`.
 - After a download the bot sends a link like `https://wangp.example.com/gradio_api/file=<path>`. Set `WANGP_PUBLIC_URL` to the address you open WanGP from; the link needs the normal WanGP login. Without it the bot uses `WANGP_URL`, which is usually `127.0.0.1` and only works on the server itself.
 - Telegram accepts up to 50 MB; a larger download stays on disk and the bot replies with its path and the HTTP link instead of uploading it.
 - Downloads bypass the Telegram proxy by default: the bot sets yt-dlp's proxy to empty instead of using `HTTPS_PROXY`. Set `TELEGRAM_DOWNLOAD_PROXY` (or `--download-proxy`) only when yt-dlp itself must use a proxy.
