@@ -69,27 +69,34 @@ class RenderMode(NamedTuple):
     scale: float | None = None
 
     def with_upscaler(self, name):
-        return self._replace(label=self.label.format(upscaler=name), detail=self.detail.format(upscaler=name))
+        return self._replace(detail=self.detail.format(upscaler=name))
+
+    @property
+    def menu_label(self):
+        scale = f" ×{self.scale:g}" if self.scale else ""
+        return f"{self.label} ({self.share:.0%}{scale})"
 
     def size(self, resolution):
         return tuple(round(int(value) * self.share / 16) * 16 for value in RESOLUTIONS[resolution].split("x"))
 
 
 UPSCALERS = {"auto": "Auto", "dlss5": "DLSS", "fsrcnn": "FSRCNN"}
+# Keep the stored IDs of existing presets. The Upscaler setting selects the processor even for the old "dlss2" preset.
 UPSCALING = {
-    "quality": RenderMode("Quality", "Runs the full refiner at the selected video size for the most detail.", "full", 1),
+    "dlss2": RenderMode("Ultra", "Runs the refiner at the selected size. {upscaler} ×2 doubles the output width and height.", "full", 1, 2),
+    "quality": RenderMode("Quality", "Runs the refiner at the selected size without upscaling.", "full", 1),
+    "two_thirds": RenderMode("Balanced +", "Runs the refiner at two thirds of the selected size. {upscaler} ×1.5 restores the selected size.", "full", 2 / 3, 1.5),
     "balanced": RenderMode("Balanced", "Runs the refiner at half size. {upscaler} ×2 restores the selected size.", "full", 0.5, 2),
-    "fast": RenderMode("Fast", "Skips the refiner and uses {upscaler} ×2 to restore the selected size. Less detail, shorter waits when streaming weights.", "direct", 1, 2),
-    "maximum_speed": RenderMode("Maximum Speed", "Skips the refiner and upscaler. The browser enlarges a quarter-size video. Fine details look softer.", "direct", 0.5),
+    "fast": RenderMode("Fast", "Skips the refiner. {upscaler} ×2 restores the selected size.", "direct", 1, 2),
+    "direct_two_thirds_x2": RenderMode("Faster", "Generates at two thirds of the selected size and skips the refiner. {upscaler} ×2 gives about 67% of the selected width and height.", "direct", 2 / 3, 2),
+    "direct_two_thirds": RenderMode("Faster", "Generates at two thirds of the selected size and skips the refiner. {upscaler} ×1.5 delivers half-size video.", "direct", 2 / 3, 1.5),
+    "direct_half": RenderMode("Very Fast", "Generates at half size and skips the refiner. {upscaler} ×2 delivers half-size video.", "direct", 0.5, 2),
+    "maximum_speed": RenderMode("Maximum Speed", "Generates at half size and skips the refiner and upscaler. The browser enlarges a quarter-size video.", "direct", 0.5),
 }
-# Keep exact manual combinations saved by earlier versions without adding all of them to the new menu.
+# Preserve the two older combinations without upscaling only while selected.
 SAVED_UPSCALING = {
-    "two_thirds": RenderMode("Balanced (⅔ + {upscaler} ×1.5)", "Runs the refiner at two thirds of the selected size and enlarges the video with {upscaler} ×1.5.", "full", 2 / 3, 1.5),
-    "dlss2": RenderMode("Quality + {upscaler} ×2", "Runs the full refiner and doubles the selected video size with {upscaler}.", "full", 1, 2),
     "half_native": RenderMode("Half Size Without Upscaling", "Runs the refiner at half size and lets the browser enlarge the result.", "full", 0.5),
     "direct": RenderMode("Direct Decode Without Upscaling", "Skips the refiner and produces a half-size video without upscaling.", "direct", 1),
-    "direct_two_thirds": RenderMode("Direct Decode (⅔ + {upscaler} ×1.5)", "Skips the refiner and uses {upscaler} ×1.5 for a half-size video.", "direct", 2 / 3, 1.5),
-    "direct_half": RenderMode("Direct Decode (½ + {upscaler} ×2)", "Skips the refiner and uses {upscaler} ×2 for a half-size video.", "direct", 0.5, 2),
 }
 RENDER_MODES = {**UPSCALING, **SAVED_UPSCALING}
 

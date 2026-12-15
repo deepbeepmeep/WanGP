@@ -189,14 +189,13 @@ The gear icon opens **Settings**. Switch tabs to review your choices, then selec
 
 - **Video Quality**: the size of the video. 480p answers fastest; 540p and 720p look sharper but may not keep up with real time on
   every GPU, so the character can lag behind its own voice.
-- **Rendering** combines refinement and upscaling. The **Auto** label shows what Avatar will use and updates when you change the memory profile or weights.
+- **Rendering** groups presets by whether the refiner runs. The percentage is the generation size relative to **Video Quality**. The multiplier is applied to the decoded frames. Skipping the refiner halves their width and height before upscaling.
   - **Auto** gives **Fast** priority when the PC has up to 32 GiB of RAM and Avatar expects to stream weights. Otherwise Auto keeps the full refiner.
-    - At **720p**, Auto uses **×1.5** on an RTX 5090 or equivalent and **×2** on an RTX 4090 and other GPUs below that tier.
-    - At **480p and 540p**, the RTX 5090 tier uses native size. Other GPUs use ×1.5 with at least 20 GiB of VRAM and ×2 below that.
-  - **Quality** runs the full refiner at the selected size for the most detail.
-  - **Balanced** runs the full refiner at half size and restores the selected size with the chosen upscaler at ×2.
-  - **Fast** skips the refiner and applies the selected upscaler at ×2 directly to the decoded frames. It avoids transferring refiner weights for each chunk.
-  - **Maximum Speed** skips both refinement and upscaling. The video has about a quarter of the selected width and height. The browser enlarges it for display.
+    - At **720p**, Auto uses **Balanced + (67% ×1.5)** on an RTX 5090 or equivalent and **Balanced (50% ×2)** on an RTX 4090 and other GPUs below that tier.
+    - At **480p and 540p**, the RTX 5090 tier uses **Quality**. Other GPUs use **Balanced + (67% ×1.5)** with at least 20 GiB of VRAM and **Balanced (50% ×2)** below that.
+  - **With Refiner** gives more detail. **Ultra** doubles the selected dimensions. **Quality**, **Balanced +** and **Balanced** deliver approximately the selected size.
+  - **Without Refiner** saves memory and avoids transferring refiner weights. **Fast** restores the selected size. **Faster (67% ×2)** gives about 67%. **Faster (67% ×1.5)** and **Very Fast** give about half size. **Maximum Speed** leaves the browser to enlarge a quarter-size video.
+  - The percentages apply to both width and height. Exact dimensions depend on the portrait and model rounding.
   - A saved combination from an earlier version can appear as an extra choice.
   - All modes keep the three denoising steps, text encoder, free-form directions and image references.
 - **Upscaler** chooses how Rendering enlarges frames. **Quality** and **Maximum Speed** skip this step.
@@ -352,7 +351,7 @@ The Avatar's settings start on **Auto**: they read your GPU, VRAM and RAM and pi
 6. **Keep Deepy in Reserved RAM only if the start screen suggests it.** Deepy's model then waits in locked RAM while the avatar speaks, so it answers sooner. It needs about 30 GB of **Reserved RAM** for **Base Model** and about 55 GB for **Base Model and All Experts** (Qwen4): 96 GB of RAM or more, never 64 GB. Without that room it slows the avatar badly, so leave it **Disabled**. It does nothing with a cloud agent.
 7. **480p answers fastest.** Higher video qualities can fall behind the voice even on fast GPUs.
 8. **Keep your kernels up to date.** **WGPKernels 1.8.0** runs the 4-bit avatar several times faster: without it, it runs on a slower path, and the start screen tells you to update (choose **Upgrade** in WanGP's update script). Current **GGUF kernels** speed up Deepy.
-9. **Give the Avatar the GPU.** A generation running in the background, a game or a browser playing video slows every reply. Leave the **Avatar Memory Profile** on Auto. Below 12 GB of VRAM with **Fast** or **Maximum Speed**, the automatic memory profile streams weights with Profile 4.
+9. **Give the Avatar the GPU.** A generation running in the background, a game or a browser playing video slows every reply. Leave the **Avatar Memory Profile** on Auto. Below 12 GB of VRAM, all modes in **Without Refiner** use Profile 4 for weight streaming.
 
 If **Directions and avatar setup** takes seconds on every change of action, check **Configuration > RAM/VRAM Management > Direct Checkpoint Reads**.
 **Auto - Cache First** lets Windows keep the text encoder in the file cache when RAM permits. **Always** reuses cached pages but reads
@@ -362,8 +361,9 @@ another read from disk.
 **Keeping custom actions and image references on smaller GPUs**
 
 Clothing changes, backgrounds and specific gestures are always available. The model loads the caption layers
-when the direction needs encoding and reuses their result across video steps. To skip the refiner, try **Fast**
-or **Maximum Speed**. Both retain custom directions. For low system RAM, use **Bonsai 2.5** for Deepy.
+when the direction needs encoding and reuses their result across video steps. All modes retain custom directions.
+If **Maximum Speed** looks too soft, try **Very Fast**. It uses the same generation size and adds ×2 upscaling.
+For low system RAM, use **Bonsai 2.5** for Deepy.
 For a first memory test, choose **Video KV Cache → Q4** and leave the idle settings on **Auto** with profile 4.
 If you want to test the same behavior on a larger card with another profile, select **RAM (16-bit, Exact)** for
 each cache and **Release VRAM** for the temporary buffers. Try Q4 for individual idle caches if RAM is tight.

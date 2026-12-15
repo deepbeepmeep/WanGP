@@ -1430,7 +1430,16 @@ function renderSettings() {
 }
 
 function choiceSelect(id, choices, value) {
-  return `<select class="select" id="${id}">${choices.map(c => `<option value="${esc(c.value)}" ${c.disabled ? 'disabled' : ''} ${c.value === value ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}</select>`;
+  const groups = new Map();
+  for (const choice of choices) {
+    if (!groups.has(choice.group)) groups.set(choice.group, []);
+    groups.get(choice.group).push(choice);
+  }
+  const options = Array.from(groups, ([group, items]) => {
+    const html = items.map(c => `<option value="${esc(c.value)}" ${c.disabled ? 'disabled' : ''} ${c.value === value ? 'selected' : ''}>${esc(c.label)}</option>`).join('');
+    return group ? `<optgroup label="${esc(group)}">${html}</optgroup>` : html;
+  }).join('');
+  return `<select class="select" id="${id}">${options}</select>`;
 }
 
 function choiceDetail(choices, value) {

@@ -174,7 +174,7 @@ def _test(run, service):
     spec = face_spec(config, server)
     run.record("Avatar", Model=spec[0], Profile=spec[2], Rendering=spec[3]["refinement"], Resolution=render_plan(config, server)[0],
                **{"Requested resolution": config["resolution"], "Rendering setting": config["upscaling"], "Deepy engine setting": config["deepy_engine"],
-                  "Effective mode": render_mode(config, server).label, "DLSS available": not bool(dlss_reason()),
+                  "Effective mode": render_mode(config, server).menu_label, "DLSS available": not bool(dlss_reason()),
                   "Upscaler setting": config["upscaler"],
                   "Video KV setting": config["kv_cache"], "Video KV": video_kv_cache(config, server), "Text encoder": spec[1] or "INT8",
                   "Voice": voice_weights(config, service.plugin.server_config), "Upsampling": render_plan(config, server)[1] or "Off"})

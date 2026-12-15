@@ -712,12 +712,13 @@ def upscaling_choices(config, server_config=None):
     detail = f"{auto.label} on this PC ({psutil.virtual_memory().total / 2**30:.0f} GB RAM, {gpu_class()[0]:.0f} GB VRAM). {auto.detail}"
     if auto.refinement == "direct":
         detail += " Auto selects Fast with up to 32 GB RAM when the full model would stream weights."
-    label = auto.label
-    if config.get("resolution") == "720p" and key in UPSCALING and auto.scale:
-        label += f" ({name} ×{auto.scale:g})"
-    modes = {k: mode.with_upscaler(name) for k, mode in RENDER_MODES.items() if k in UPSCALING or k == config["upscaling"]}
-    return [{"value": "auto", "label": f"Auto · {label}", "detail": detail},
-            *({"value": k, "label": mode.label, "detail": mode.detail} for k, mode in modes.items())]
+    choices = [{"value": "auto", "label": f"Auto · {auto.menu_label}", "detail": detail}]
+    for key, mode in RENDER_MODES.items():
+        if key not in UPSCALING and key != config["upscaling"]:
+            continue
+        choices.append({"value": key, "label": mode.menu_label, "detail": mode.with_upscaler(name).detail,
+                        "group": "With Refiner" if mode.refinement == "full" else "Without Refiner"})
+    return choices
 
 
 # A gross estimate of the reserved RAM a session's models take once pinned (GB): the avatar's backbone and refiner per Weights choice, its
