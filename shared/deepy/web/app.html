@@ -2,6 +2,7 @@
 <!-- Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) -->
 <html lang="en">
 <head>
+  <script defer src="diagnostics/panel.js"></script>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="theme-color" content="#0c4b69">
@@ -73,7 +74,7 @@
       <section id="mesh-details" class="gallery-details" aria-label="Selected 3D asset information"><h2>Media information</h2><iframe id="mesh-info" title="Selected 3D asset details" sandbox></iframe></section>
     </section>
     <section id="settings-view" class="view settings-view" aria-label="Deepy settings" hidden>
-      <header class="settings-header"><h1>Settings</h1><p>Choose defaults and existing settings templates for Deepy.</p></header>
+      <header class="settings-header"><h1>Settings</h1><p>Choose defaults and existing settings templates for Deepy.</p><button type="button" data-performance-diagnostics="Deepy">Performance Diagnostics</button></header>
       <div class="settings-tabs" role="tablist" aria-label="Settings categories">
         <button id="properties-tab" type="button" role="tab" data-settings-tab="properties" aria-controls="properties-settings" aria-selected="true">Default properties</button>
         <button id="templates-tab" type="button" role="tab" data-settings-tab="templates" aria-controls="templates-settings" aria-selected="false" tabindex="-1">Settings templates</button>

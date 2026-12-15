@@ -94,6 +94,8 @@ class Say(BaseModel):
 
 def create_app(service) -> FastAPI:
     app = FastAPI(title="Avatar", docs_url=None, redoc_url=None, openapi_url=None)
+    from . import diagnostics
+    diagnostics.install(app, service)
     store = service.store
     # A tab survives a server restart and reconnects with its original JS modules.
     player_version = hashlib.sha256((WEB / "js/app.js").read_bytes() + (WEB / "js/player.js").read_bytes()).hexdigest()[:16]

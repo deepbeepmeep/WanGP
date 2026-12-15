@@ -1,9 +1,9 @@
 # Adapted from Vidu S3 (https://github.com/shengshu-ai/Vidu-S3), Copyright (c) 2026 Shengshu Vidu S team, Vidu S3 Community Model License Agreement (see models/vidu_s3/LICENSE)
 # Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Vidu S3 Editing: the source video is edited one latent frame (4 frames) at a time, as it is read, and each edited chunk is shown live
-and recorded (shared.utils.live_stream). Per chunk: the source frames are encoded by the Wan2.2 encoder (a stream), the backbone denoises
+and recorded (shared.utils.live_stream). Per chunk: the streaming encoder reads the source frames, the backbone denoises
 the edited latent at the backbone size (2 Euler steps, KV cache of the previous edited frames), the refiner upscales it 2x and refines it
-in one step with the previous output frame as prefix, and the LightVAE decoder (a stream) gives the output frames, whose last one is
+in one step with the previous output frame as prefix, and the streaming decoder gives the output frames, whose last one is
 encoded again as the next chunk's prefix."""
 import hashlib
 import json
@@ -19,7 +19,8 @@ from PIL import Image
 from transformers import AutoTokenizer
 from transformers.models.t5gemma import T5GemmaEncoderModel
 
-from models.wan.modules.vae2_2 import Wan2_2_VAE
+from models.wan.modules.streaming_vae import StreamingVAE
+from shared.tinyvae.encoder import EncoderStream
 from shared.utils import files_locator as fl
 from shared.kernels import row_statistics
 from shared.utils import live_edit, live_stream
@@ -37,7 +38,6 @@ FPS = 24
 WARMUP_CHUNKS = WINDOW_FRAMES + 2
 PROGRESS_SECONDS = 0.33  # the progress bar's updates during an edit: at most three a second
 MAX_PRESET = 512  # backbone area (MAX_PRESET ** 2 pixels) the checkpoints were trained at
-LIGHT_DECODER_FILE = "vidu_s3/vidu_s3_lightvae_decoder_bf16.safetensors"
 
 
 def model_resolution(width, height, preset):
@@ -92,11 +92,8 @@ class ViduS3EditingModel:
         folder = model_def["text_encoder_folder"]
         self.text_encoder = ViduS3TextEncoder(text_encoder_filename, fl.locate_folder(folder), torch.bfloat16)
         self.text_encoder_cache = TextEncoderCache()
-        # the Wan2.2 encoder (source frames, references, the output frames fed back to the refiner) with the LightVAE decoder (pruned to 64
-        # channels, real time), or the VAE's own full decoder (model def video_decoder "full": higher quality, ~13x slower)
         self.full_decoder = model_def["video_decoder"] == "full"
-        light = {} if self.full_decoder else {"decoder_path": fl.locate_file(LIGHT_DECODER_FILE), "dec_dim": 64}
-        self.vae = Wan2_2_VAE(vae_pth=fl.locate_file("Wan2.2_VAE.safetensors"), dtype=VAE_dtype, device="cpu", **light)
+        self.vae = StreamingVAE(model_def, VAE_dtype)
         self.vae.device = self.device
 
     # ---------------------------------------------------------------------------------------------------------------- generation
@@ -106,6 +103,11 @@ class ViduS3EditingModel:
         if self._vae_scale is None:  # once: a copy at each call would wait for the GPU
             self._vae_scale = [u.to(self.device) for u in self.vae.scale]
         return self.vae.model.encode(pixels.to(self.device, self.VAE_dtype)[None, :, None], self._vae_scale).float()
+
+    def _feedback(self, pixels, tile_size):
+        if self.vae.tiny_feedback:
+            return self.vae.encode_feedback(pixels, tile_size)
+        return self._encode_image(pixels)
 
     def _reference_latent(self, image, preset):
         """A reference image fitted to the backbone area with its own aspect ratio (bilinear, as released)."""
@@ -252,13 +254,12 @@ class ViduS3EditingModel:
         preset = backbone_preset(width, height)
         source = live_edit.open_source(video_guide, fps, frame_num, custom_settings)
         try:
-            # the VAE Tiling setting applies to the full decoder (Wan2_2_VAE's measured costs); LightVAE frames always fit untiled
-            return self._edit(source, input_prompt, input_ref_images or [], preset, seed, callback, (VAE_tile_size or 0) if self.full_decoder else 0,
+            return self._edit(source, input_prompt, input_ref_images or [], preset, seed, callback, VAE_tile_size or 0,
                               (custom_settings or {}).get("live_stats", "off") == "on", (custom_settings or {}).get("kv_cache", "bf16") == "int8", model_upsampling)
         finally:
             source.close()
 
-    def _edit(self, source, prompt, ref_images, preset, seed, callback, decode_tile, live_stats=False, q8=False, upsampling=None):
+    def _edit(self, source, prompt, ref_images, preset, seed, callback, tile_size, live_stats=False, q8=False, upsampling=None):
         lr_height, lr_width = model_resolution(*source.source_size, preset)
         source.set_size(lr_width, lr_height)
         set_phase_status("Encoding Text Prompt")
@@ -271,7 +272,10 @@ class ViduS3EditingModel:
         try:
             set_phase_status("Encoding References")
             references = [self._reference_latent(image, preset) for image in ref_images[:2]]
-            encode_stream, decode_stream = self.vae.encode_stream((lr_height, lr_width)), self.vae.decode_stream((2 * lr_height, 2 * lr_width), decode_tile)
+            encode_stream = (EncoderStream(tile_size, provisional=True) if self.vae.tiny_source
+                             else self.vae.encode_stream((lr_height, lr_width)))
+            decode_tile = tile_size if self.full_decoder or self.vae.tiny_decoder else 0
+            decode_stream = self.vae.decode_stream((2 * lr_height, 2 * lr_width), decode_tile)
             state = {"chunk": 0, "prefilled": False, "generator": torch.Generator(device="cpu").manual_seed(seed), "previous_lr": None, "reference": None,
                      "latent_start": 0, "seed": seed}
             edit.start()
@@ -285,6 +289,8 @@ class ViduS3EditingModel:
                 # Pad only its input. The recording uses the real timestamps.
                 if not first and len(frames) < 4:
                     frames = np.pad(frames, ((0, 4 - len(frames)), (0, 0), (0, 0), (0, 0)), mode="edge")
+                if self.vae.tiny_source:
+                    return self.vae.encode_input(frames, encode_stream).float()
                 return self.vae.stream_encode(live_edit.video_tensor(frames, self.device), encode_stream)
 
             while read is not None and not self._early_stop:
@@ -311,7 +317,7 @@ class ViduS3EditingModel:
                     edit.mark_edited(self.device)
                 output = self.vae.stream_decode(refined[0], decode_stream)  # (3, T, H, W) in [-1, 1]
                 output = output[:, :len(times)]
-                state["reference"] = self._encode_image(output[:, -1])
+                state["reference"] = self._feedback(output[:, -1], tile_size)
                 if chunk < warmup and source.max_time is not None and times[-1] + source.min_step > source.max_time + 1e-6:
                     warmup = chunk  # a slow edit reached the session limit during warmup
                 if chunk >= warmup:

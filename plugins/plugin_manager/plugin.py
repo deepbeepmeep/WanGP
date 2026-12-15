@@ -3,6 +3,7 @@ from shared.gradio.progress import WangpProgress
 import json
 import os
 import traceback
+from html import escape
 from shared.utils.config_store import config_lock, write_config, update_config
 from shared.utils.plugins import INSTALLED_REMOTE_PLUGINS_KEY, WAN2GPPlugin, compare_release_metadata, is_wangp_compatible, normalize_plugin_types, plugin_id_from_url
 from . import discovery
@@ -278,11 +279,11 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         required_version = required_version.strip() if isinstance(required_version, str) else str(required_version).strip()
         if not required_version or is_wangp_compatible(required_version, self.WanGP_version):
             return required_version, False, ""
-        text = f"Need WanGP v{required_version}"
+        text = f"Need WanGP v{escape(required_version)}"
         return required_version, True, f"<span class='plugin-incompatible-badge' title='{text}'>{text}</span>"
 
     def _requirement_actions_html(self, required_version):
-        return f"<div class='plugin-item-actions'><span class='plugin-requirements-not-met'>Need WanGP v{required_version}</span></div>"
+        return f"<div class='plugin-item-actions'><span class='plugin-requirements-not-met'>Need WanGP v{escape(required_version)}</span></div>"
 
     def _empty_community_message(self, plugin_type):
         if plugin_type is None:
@@ -310,9 +311,6 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         items_html = ""
         for plugin in community_plugins:
             name = plugin.get('name')
-            author = plugin.get('author') or "Unknown"
-            version = plugin.get('version', 'N/A')
-            description = plugin.get('description') or "No description provided."
             type_badges_html = self._build_type_badges_html(plugin)
             url = plugin.get('url')
 
@@ -321,12 +319,11 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             if not name:
                 name = plugin_id_from_url(url) or "Unknown Plugin"
             
-            safe_url = url.replace("'", "\\'")
             required_version, incompatible, incompat_html = self._wan2gp_requirement_html(plugin)
             actions_container_html = self._requirement_actions_html(required_version) if incompatible else f"""
                 <div class="plugin-item-actions">
                     <div class="plugin-action-row">
-                        <button class="plugin-action-btn" onclick="handleStoreInstall(this, '{safe_url}')">Download</button>
+                        <button class="plugin-action-btn" data-plugin-url="{escape(url)}" onclick="handleStoreInstall(this, this.dataset.pluginUrl)">Download</button>
                     </div>
                 </div>
             """
@@ -334,10 +331,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             items_html += f"""
             <div class="plugin-item{' plugin-important' if plugin.get('important') else ''}">
                 {discovery.card_header(dict(plugin, name=name), type_badges_html + incompat_html)}
-                <div class="plugin-item-info">
-                    <span class="version">version {version} by {author}</span>
-                    <span class="description">{description}</span>
-                </div>
+                {discovery.card_metadata(plugin)}
                 {actions_container_html}
             </div>
             """
@@ -368,7 +362,6 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         items_html = ""
         for plugin in local_plugins:
             plugin_id = plugin['id']
-            author = plugin.get('author') or "Unknown"
             type_badges_html = self._build_type_badges_html(plugin)
             is_bundled = not plugin.get('uninstallable', True)
             bundled_badge_html = '<span class="plugin-bundled-badge" title="Included with WanGP, cannot be uninstalled">Included</span>' if is_bundled else ''
@@ -388,12 +381,9 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             """
             item_class = ("plugin-item incompatible" if incompatible else "plugin-item") + (" plugin-important" if plugin.get('important') or plugin.get('id') in FEATURED_APPS else "")
             items_html += f"""
-            <div class="{item_class}" data-plugin-id="{plugin_id}">
+            <div class="{item_class}" data-plugin-id="{escape(plugin_id)}">
                 {discovery.card_header(plugin, bundled_badge_html + type_badges_html + incompat_html)}
-                <div class="plugin-item-info">
-                    <span class="version">version {plugin['version']} by {author}</span>
-                    <span class="description">{plugin.get('description', 'No description provided.')}</span>
-                </div>
+                {discovery.card_metadata(plugin)}
                 {actions_container_html}
             </div>
             """
@@ -502,7 +492,6 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             for plugin in user_plugins:
                 plugin_id = plugin['id']
                 uninstallable = plugin.get('uninstallable', True)
-                author = plugin.get('author') or "Unknown"
                 type_badges_html = self._build_type_badges_html(plugin)
                 
                 update_notice_html = ''
@@ -512,7 +501,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
                     if compare_release_metadata(remote_entry, plugin) > 0:
                         remote_version = remote_entry.get('version') or remote_entry.get('date') or "unknown"
                         update_notice_html = (
-                            f'<span class="update-available-notice">New version {remote_version} is available !</span>'
+                            f'<span class="update-available-notice">New version {escape(str(remote_version))} is available !</span>'
                         )
                         item_classes.append('update-available')
 
@@ -541,12 +530,9 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
                     actions_container_html = f'<div class="plugin-item-actions">{actions_html}</div>'
                 
                 user_items_html += f"""
-                <div class="plugin-item {' '.join(item_classes)}" data-plugin-id="{plugin_id}" draggable="true">
+                <div class="plugin-item {' '.join(item_classes)}" data-plugin-id="{escape(plugin_id)}" draggable="true">
                     {discovery.card_header(plugin, bundled_badge_html + type_badges_html + update_notice_html + incompat_html)}
-                    <div class="plugin-item-info">
-                        <span class="version">version {plugin['version']} by {author}</span>
-                        <span class="description">{plugin.get('description', 'No description provided.')}</span>
-                    </div>
+                    {discovery.card_metadata(plugin)}
                     {actions_container_html}
                 </div>
                 """

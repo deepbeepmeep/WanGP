@@ -16,7 +16,7 @@ from mmgp import cuda_graphs, offload, runtime
 from PIL import Image
 from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2Model
 
-from models.wan.modules.vae2_2 import Wan2_2_VAE
+from models.wan.modules.streaming_vae import StreamingVAE
 from shared.utils import files_locator as fl
 from postprocessing.model_upsampling import ModelUpsampling
 from shared.utils import live_stream
@@ -26,7 +26,7 @@ from .avatar_audio import AUDIO_RATE, CHUNK_SAMPLES, CHUNK_TOKENS, HEAD_SAMPLES,
 from .avatar_backbone import BODY_FRAMES, CAPTION_BUCKET, SINK_CHUNKS, SINK_FRAMES, TIMESTEPS, WINDOW_CHUNKS, Rows, ViduS3AvatarBackbone, audio_table, video_table
 from .avatar_refiner import ViduS3AvatarRefiner
 from .captions import build_avatar_caption, parse_timeline
-from .vidu_s3_model import FPS, LIGHT_DECODER_FILE, PROGRESS_SECONDS, ViduS3EditingModel, ViduS3TextEncoder, backbone_preset, model_resolution
+from .vidu_s3_model import FPS, PROGRESS_SECONDS, ViduS3EditingModel, ViduS3TextEncoder, backbone_preset, model_resolution
 
 DAC_ENCODER_FILE = "vidu_s3/vidu_s3_dac_encoder_fp32.safetensors"  # FP32: its latents drift in BF16
 MAX_REFERENCES = 3
@@ -99,8 +99,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         self.text_encoder = ViduS3TextEncoder(text_encoder_filename, fl.locate_folder(model_def["text_encoder_folder"]), torch.bfloat16)
         self.text_encoder_cache = TextEncoderCache()
         self.full_decoder = model_def["video_decoder"] == "full"
-        light = {} if self.full_decoder else {"decoder_path": fl.locate_file(LIGHT_DECODER_FILE), "dec_dim": 64}
-        self.vae = Wan2_2_VAE(vae_pth=fl.locate_file("Wan2.2_VAE.safetensors"), dtype=VAE_dtype, device="cpu", **light)
+        self.vae = StreamingVAE(model_def, VAE_dtype)
         self.vae.device = self.device
 
     # ---------------------------------------------------------------------------------------------------------------- generation
@@ -328,10 +327,10 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         listen = (custom_settings or {}).get("live_audio", "off") == "on"
         precision = (custom_settings or {}).get("kv_cache", "bf16")
         idle_modes = (custom_settings or {}).get("idle_kv")
-        return self._animate(portrait, audio, chunks, input_prompt, input_ref_images or [], preset, seed, callback, (VAE_tile_size or 0) if self.full_decoder else 0,
+        return self._animate(portrait, audio, chunks, input_prompt, input_ref_images or [], preset, seed, callback, VAE_tile_size or 0,
                              listen, precision, model_upsampling, idle_modes)
 
-    def _animate(self, portrait, audio, chunks, prompt, ref_images, preset, seed, callback, decode_tile, listen=False, precision="bf16", model_upsampling=None, idle_modes=None):
+    def _animate(self, portrait, audio, chunks, prompt, ref_images, preset, seed, callback, tile_size, listen=False, precision="bf16", model_upsampling=None, idle_modes=None):
         lr_height, lr_width = model_resolution(portrait.width, portrait.height, preset)
         duration = chunks / 2
         segments = parse_timeline(prompt, duration)
@@ -411,6 +410,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             state["reference_rows"] = 0
             if self.refiner is not None:
                 state["reference"] = self._portrait_latent(portrait, 2 * lr_height, 2 * lr_width)
+            decode_tile = tile_size if self.full_decoder or self.vae.tiny_decoder else 0
             decode_stream = self.vae.decode_stream((scale * lr_height, scale * lr_width), decode_tile)
             if isinstance(audio, live_stream.LiveFeed):  # waiting for speech: its decoder's causal state leaves the VRAM meanwhile
                 audio.model_waits = lambda waiting: self._wait_stream(decode_stream, waiting, cache_key)
@@ -545,7 +545,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                         if timing is not None:
                             timing.mark("decode")
                         if self.refinement == "full":
-                            state["reference"] = self._encode_image(frames[:, -1])
+                            state["reference"] = self._feedback(frames[:, -1], tile_size)
                             if timing is not None:
                                 timing.mark("referenceFrame")
                     pixels = frames.float().add_(1).mul_(127.5).add_(0.5).clamp_(0, 255).to(torch.uint8).permute(1, 2, 3, 0).cpu().numpy()

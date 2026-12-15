@@ -4,9 +4,9 @@ import torch
 from models.help_shared import merge_help
 from shared.config_groups import is_legacy_selection
 from shared.utils.hf import build_hf_url
-from shared.utils.live_edit import DECODER_RESIDENCY, edit_co_tenants, editing_options, kv_cache_setting, prepare_fps
+from shared.utils.live_edit import edit_co_tenants, editing_options, kv_cache_setting, prepare_fps, vae_files, video_decoder_configs
 from .enhancer import VIDU_S3_AVATAR_ENHANCER_PROMPT, VIDU_S3_AVATAR_VISION_PROMPT, VIDU_S3_ENHANCER_PROMPT, VIDU_S3_VISION_PROMPT
-from .infos import VIDU_S3_AVATAR_HELP, VIDU_S3_DECODER_INFOS, VIDU_S3_EDITING_HELP, VIDU_S3_TEXT_ENCODER_INFOS
+from .infos import VIDU_S3_AVATAR_HELP, VIDU_S3_EDITING_HELP, VIDU_S3_TEXT_ENCODER_INFOS
 
 VIDU_S3_REPO = "DeepBeepMeep/Vidu-S3"
 EDITING_MINI = "vidu_s3_editing_mini"
@@ -20,9 +20,29 @@ def text_encoder_url(suffix):
 
 
 def text_encoder_configs():
-    """The Text Encoder choice (the first config group, the Video Decoder the second): Auto follows the Text Encoder Quantization setting."""
+    """Auto follows the Text Encoder Quantization setting."""
     return {"_id": "text_encoder", "_name": "Text Encoder", "_default_label": "Auto (Text Encoder Quantization)", "_infos": VIDU_S3_TEXT_ENCODER_INFOS,
             TEXT_ENCODER_W4A8: {"name": "T5Gemma W4A8 (4-bit)", "text_encoder_URLs": [text_encoder_url("w4a8")]}}
+
+
+def video_configs(*, avatar=False):
+    encoder = {"_id": "video_encoder", "_name": "Video Encoder", "_default_label": "Wan 2.2 (Original)"}
+    if avatar:
+        encoder.update({
+            "_infos": "With full refinement the last frame guides the next half-second of motion. Tiny VAE encodes that frame faster. "
+                      "Portrait and reference images always use Wan 2.2. Direct mode skips feedback.",
+            "tiny": {"name": "Tiny VAE (Feedback)", "video_encoder": "tiny"},
+        })
+    else:
+        encoder.update({
+            "_infos": "Each update encodes the input video and the last edited frame that guides the next update (feedback). "
+                      "Tiny VAE speeds up either or both. It can change motion or fine detail. Reference images always use Wan 2.2.",
+            "tiny": {"name": "Tiny VAE (Input and Feedback)", "video_encoder": "tiny"},
+            "tiny_source": {"name": "Tiny VAE (Input Only)", "video_encoder": "tiny_source"},
+            "tiny_feedback": {"name": "Tiny VAE (Feedback Only)", "video_encoder": "tiny_feedback"},
+        })
+    return {"video_encoder": "wan", "video_decoder": "light", "system_configs": text_encoder_configs(),
+            "system_configs2": encoder, "system_configs3": video_decoder_configs(avatar=avatar)}
 
 
 class family_handler:
@@ -87,10 +107,7 @@ class family_handler:
             "text_prompt_enhancer_instructions": VIDU_S3_ENHANCER_PROMPT, "video_prompt_enhancer_instructions": VIDU_S3_ENHANCER_PROMPT,
             "text_prompt_enhancer_max_tokens": 1536, "video_prompt_enhancer_max_tokens": 1536,
             "image_prompt_enhancer_vision_instructions": VIDU_S3_VISION_PROMPT,
-            "video_decoder": "light",
-            "system_configs": text_encoder_configs(),
-            "system_configs2": {"_id": "video_decoder", "_name": "Video Decoder", "_default_label": "LightVAE (real time)", "_infos": VIDU_S3_DECODER_INFOS + "\n\n" + DECODER_RESIDENCY,
-                                "full": {"name": "Wan 2.2 VAE (higher quality)", "video_decoder": "full"}},
+            **video_configs(),
         }
         extra_model_def.update(model_def)
         return merge_help(extra_model_def, VIDU_S3_EDITING_HELP)
@@ -146,10 +163,7 @@ class family_handler:
             "image_prompt_enhancer_vision_instructions": VIDU_S3_AVATAR_VISION_PROMPT,
             "text_encoder_folder": TEXT_ENCODER_FOLDER,
             "text_encoder_URLs": [text_encoder_url(suffix) for suffix in ("bf16", "int8_convrot")],
-            "video_decoder": "light",
-            "system_configs": text_encoder_configs(),
-            "system_configs2": {"_id": "video_decoder", "_name": "Video Decoder", "_default_label": "LightVAE (real time)", "_infos": VIDU_S3_DECODER_INFOS,
-                                "full": {"name": "Wan 2.2 VAE (higher quality)", "video_decoder": "full"}},
+            **video_configs(avatar=True),
         }
         extra_model_def.update(model_def)
         return merge_help(extra_model_def, VIDU_S3_AVATAR_HELP)
@@ -161,7 +175,7 @@ class family_handler:
 
     @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
-        light = model_def["video_decoder"] == "light"  # the LightVAE decoder only when chosen (the full one is in the Wan 2.2 VAE file)
+        model_def = model_def or {}
         avatar = base_model_type == AVATAR_MINI
         return [
             *([{"repoId": VIDU_S3_REPO, "sourceFolderList": ["vidu_s3"], "fileList": [["vidu_s3_dac_encoder_fp32.safetensors"]]},
@@ -169,7 +183,7 @@ class family_handler:
                 "preprocessor_config.json", "special_tokens_map.json", "tokenizer_config.json", "vocab.json"]]}] if avatar else []),
             {"repoId": VIDU_S3_REPO, "sourceFolderList": [TEXT_ENCODER_FOLDER],
                 "fileList": [["config.json", "generation_config.json", "special_tokens_map.json", "tokenizer.json", "tokenizer.model", "tokenizer_config.json"]]},
-            *([{"repoId": VIDU_S3_REPO, "sourceFolderList": ["vidu_s3"], "fileList": [["vidu_s3_lightvae_decoder_bf16.safetensors"]]}] if light else []),
+            *vae_files(model_def),
             {"repoId": "DeepBeepMeep/Wan2.2", "sourceFolderList": [""], "fileList": [["Wan2.2_VAE.safetensors"]]},
         ]
 
@@ -207,9 +221,14 @@ class family_handler:
 
     @staticmethod
     def fix_settings(base_model_type, settings_version, model_def, ui_defaults):
-        if settings_version < 2.85 and is_legacy_selection(ui_defaults.get("config")):  # Text Encoder and Video Decoder swapped slots
-            decoder, encoder, third, user = (str(ui_defaults.get("config", "")).split(",") + [""] * 4)[:4]
-            ui_defaults["config"] = ",".join((encoder, decoder, third, user)).rstrip(",")
+        if is_legacy_selection(ui_defaults.get("config")):
+            # Positional saves predate Video Encoder. Before 2.85 Video Decoder was first.
+            text, video, decoder, user = (str(ui_defaults["config"]).split(",") + [""] * 4)[:4]
+            if settings_version < 2.85 and (text == "full" or video == TEXT_ENCODER_W4A8):
+                text, video = video, text
+            if video == "full" and not decoder:
+                video, decoder = "", video
+            ui_defaults["config"] = ",".join((text, video, decoder, user)).rstrip(",")
         if base_model_type == EDITING_MINI:
             settings = ui_defaults.get("custom_settings") or {}
             # Imported jobs can inherit the current version before this hook runs.

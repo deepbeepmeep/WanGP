@@ -99,7 +99,7 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 
 
 ## 🔥 Latest Updates
-## 14th of December 2026: WanGP v21.30 - This aint't Real?
+## 14th of December 2026: WanGP v21.30 - This ain't Real?
 
 - **pi-H3 Everywhere**: H3 finetunes and many more H3 variants get the DWD treatment: generate frames directly, skipping video VAE decoding. Select *pi-H3 DWD* in your model's configuration options for 2- or 4-step generation, with both 1.5 and 1.0 available. Supported Ref2VA models also offer *DWD UltraFrame*, with *2+1 Fast* and *3+1 Cinema* modes. Select *One Phase* and clear any accelerator profile; DWD loads its own acceleration and sets the sampling schedule automatically.
 

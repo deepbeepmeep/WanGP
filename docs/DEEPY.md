@@ -733,6 +733,18 @@ Generate a master image of a robot dancing beside a horse in a nightclub. Create
 Create a portrait for an introduction video, generate a short speech explaining WanGP's capabilities, then combine the portrait and speech into a talking video.
 ```
 
+## Performance diagnostics
+
+In the Deepy web app open **Settings → Performance Diagnostics**. These local Deepy Prime tests also run inside Avatar diagnostics with the engine selected for Avatar.
+
+- **Quick Diagnosis** uses a temporary session and a fixed prompt. It measures the first and warm passes, separates prefill setup from prompt processing, then pauses for a simulated tool, reacquires the GPU, restores the context and decodes again. It runs no generated tools.
+- **Full Diagnosis** also tests a longer prompt, repeats the short prompt and compares warm decoding with speculation disabled if the selected engine uses it. Results depend on the prompt. A high acceptance rate alone does not establish a speedup.
+- **Diagnose Next Reply** traces an actual local turn. Send a message after arming it. The exclusive times count each interval once. The timeline shows nested calls and should not be added up. The storage check can include restoring model weights. A long storage check alone does not establish graph recapture.
+
+Run isolated tests when idle. They can load checkpoints and release models, but leave your saved settings and chat intact. Cancel stops an isolated test at a safe boundary. Cancelling a live trace leaves the reply running.
+
+Choose **Download Report (.txt)** for a file you can attach to a support request. **Copy Report** and **Download JSON** are also available. Reports include the configuration and measurements without prompts, replies, media or paths. Save the report before starting the next test. No report is sent automatically.
+
 ## Practical tips
 
 - State the final goal, the source media to reuse, and any details that must not change.

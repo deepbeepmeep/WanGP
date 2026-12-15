@@ -17,6 +17,18 @@ def card_header(plugin, badges=""):
     return f'<div class="plugin-header"><div class="plugin-title-line"><span class="name">{name}</span>{badges}<span class="plugin-identity"><span>(id: {pid})</span>{details}</span></div>{featured}</div>'
 
 
+def card_metadata(plugin):
+    version = escape(str(plugin.get("version", "N/A")))
+    author = escape(str(plugin.get("author") or "Unknown"))
+    description = escape(str(plugin.get("description") or "No description provided."))
+    return (
+        '<div class="plugin-item-info">'
+        f'<span class="version">version {version} by {author}</span>'
+        f'<span class="description">{description}</span>'
+        '</div>'
+    )
+
+
 def _image_url(plugin, image):
     if not image:
         return ""

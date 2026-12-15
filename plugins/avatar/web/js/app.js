@@ -604,6 +604,10 @@ async function playbackMargins(event, margins) {
     }
   } catch { /* arrival and display times use only the browser clock */ }
   if (lag !== state.lag) return;
+  if (lag.diagnostic_id) {
+    const {wait, held, tightest, delivery} = margins;
+    call('POST', 'api/diagnostic-playback', {id: lag.diagnostic_id, displayed: lag.displayed, wait, held, tightest, delivery}).catch(() => {});
+  }
   lag.margins = margins;
   refreshStatus();
 }
@@ -1194,7 +1198,7 @@ document.addEventListener('click', (event) => {  // a menu closes when the page 
 });
 
 document.addEventListener('keydown', (event) => {
-  if (event.code !== 'Space' || event.repeat || event.target.closest?.('.wangp-app-player, [data-keep], .lag-copy') || ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) || document.querySelector('.modal-back, .wangp-confirm-backdrop, #avatar-switch[open]')) return;
+  if (event.code !== 'Space' || event.repeat || event.target.closest?.('.wangp-app-player, [data-keep], .lag-copy') || ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) || document.querySelector('.modal-back, .wangp-confirm-backdrop, #avatar-switch[open], #performance-test[open]')) return;
   event.preventDefault();
   startRecording();
 });
@@ -1336,6 +1340,7 @@ function renderSettings() {
             : hint('No notes yet: with Avatars\' Memory on, the characters write here what they learn about you.')}</div>
       </section>
       <section role="tabpanel" id="panel-Performance" aria-labelledby="tab-Performance" ${selected === 'Performance' ? '' : 'hidden'}>
+        <button type="button" data-performance-diagnostics="Avatar">Performance Diagnostics</button>
         <div class="section-title">Video</div>
         <div class="settings-row">
           <div class="field"><div class="label">Video Quality</div><div class="seg" id="resolution">${state.resolutions.map(r => `<button data-res="${r}" class="${draft.resolution === r ? 'on' : ''}">${r}</button>`).join('')}</div>

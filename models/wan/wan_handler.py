@@ -1172,6 +1172,11 @@ class family_handler():
     @staticmethod
     def fix_settings(base_model_type, settings_version, model_def, ui_defaults):
         if base_model_type == "wearact":
+            # Only "full" in the first slot unambiguously identifies the old decoder-first order.
+            selection = str(ui_defaults.get("config", ""))
+            if selection.partition(",")[0] == "full":
+                first, second, third, user = (selection.split(",") + [""] * 4)[:4]
+                ui_defaults["config"] = ",".join((second, first, third, user)).rstrip(",")
             return
         if ui_defaults.get("sample_solver", "") == "": 
             ui_defaults["sample_solver"] = "unipc"

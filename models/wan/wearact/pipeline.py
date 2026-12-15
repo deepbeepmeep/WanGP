@@ -7,18 +7,17 @@ from time import monotonic
 import numpy as np
 import torch
 from accelerate import init_empty_weights
-from mmgp import offload, runtime, transfer
+from mmgp import offload, runtime
 from PIL import Image, ImageOps
 from tqdm import tqdm
 
-from shared.tinyvae.encoder import EncoderStream, load_video_encoder
+from shared.tinyvae.encoder import EncoderStream
 from shared.utils import files_locator as fl, live_edit, live_stream
 from shared.utils.media_control import checkpoint_modules
 from shared.utils.phase_progress import PhaseProgress, check_abort, generation_progress, set_phase_status
 from shared.utils.text_encoder_cache import TextEncoderCache
 from ..modules.t5 import T5EncoderModel
-from ..modules.vae2_2 import Wan2_2_VAE
-from . import LIGHT_DECODER, TINY_ENCODER
+from ..modules.streaming_vae import StreamingVAE
 from .transformer import WearActTransformer
 
 # Shift 5 on the released 1000, 750, 500, 250 grid. Keep the FP32 scheduler
@@ -38,13 +37,9 @@ def load(filename, model_type, model_def, text_filename, vae_dtype, save_quantiz
         save_quantized_model(transformer, model_type, filename, torch.bfloat16, config_path, convrot_prefixes=("model.blocks.",))
     text = T5EncoderModel(transformer.text_len, torch.bfloat16, torch.device("cpu"), text_filename, fl.locate_folder("umt5-xxl"))
     light = model_def.get("video_decoder", "light") == "light"
-    options = dict(decoder_path=fl.locate_file("vidu_s3/" + LIGHT_DECODER), dec_dim=64) if light else {}
-    vae = Wan2_2_VAE(vae_pth=fl.locate_file("Wan2.2_VAE.safetensors"), device="cpu",
-                      dtype=torch.bfloat16 if vae_dtype == torch.bfloat16 else torch.float16, **options)
-    if model_def.get("video_encoder") == "tiny":
-        vae.model.tiny_encoder = load_video_encoder(TINY_ENCODER)
+    vae = StreamingVAE(model_def, torch.bfloat16 if vae_dtype == torch.bfloat16 else torch.float16)
     pipe = {"transformer": transformer, "text_encoder": text.model, "vae": vae.model}
-    co_tenants = live_edit.edit_co_tenants(pipe, light, profile, vram_preload)
+    co_tenants = live_edit.edit_co_tenants(pipe, light or vae.tiny_decoder, profile, vram_preload)
     return WearAct(transformer, text, vae, light, "vae" in co_tenants), {"pipe": pipe, "coTenantsMap": co_tenants}
 
 
@@ -170,14 +165,12 @@ class WearAct:
 
     def _encode(self, pixels, encoder, device):
         if isinstance(encoder, EncoderStream):
-            runtime.ensure_loaded(self.vae.model)
             net = self.vae.model.tiny_encoder
-            frames = transfer.move(torch.from_numpy(pixels), self.vae.device, non_blocking=True).permute(0, 3, 1, 2)
             count = encoder.tile_count(pixels.shape)
             with stream_tiles(net.progress_layer(count), encoder, count, "VAE Encoding"):
-                latent = net(frames, encoder)
+                latent = self.vae.encode_input(pixels, encoder)
             check_abort()
-            return latent.transpose(0, 1)[None].to(device, torch.bfloat16)
+            return latent[None].to(device, torch.bfloat16)
         frames = live_edit.video_tensor(pixels, self.vae.device)
         parts = (frames,) if len(pixels) <= 4 else (frames[:, :-4], frames[:, -4:])
         with stream_tiles(self.vae.model.encoder, encoder, len(parts), "VAE Encoding"):

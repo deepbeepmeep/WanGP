@@ -52,7 +52,9 @@ def create_app(service, *, token=None, auth=None, voice_language=None, https_por
         yield
         service.close()
 
+    from shared.deepy import diagnostics
     app = FastAPI(title="Deepy", lifespan=lifespan)
+    diagnostics.install(app, service)
     auth = auth if auth is not None else WebAuthentication(token)
     app.add_middleware(WebAuthMiddleware, auth=auth)
     if https_port is not None:

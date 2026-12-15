@@ -314,6 +314,20 @@ After the first spoken line of the reply finishes playing, **Playback** shows it
   A large positive value suggests the line could have started sooner. A negative value means at least one frame was late.
   An early last frame alone can hide a delay in the middle of the line.
 
+## Sharing a Performance Report
+
+Open **Avatar → Settings → Performance → Performance Diagnostics**. Use **Download Report (.txt)** to attach a readable file to a support request or Discord message. **Copy Report** copies the same text. **Download JSON** saves the measurements for comparison. Nothing is sent automatically.
+
+- **Diagnose Next Reply** measures the next message you send in an active session. Close Settings, send the message and let the first speaker finish. Open **View diagnostics** to see how long it took to start playback and where the time went. For a group this covers the first speaking line. If you interrupt, close the page or change speakers, the browser timing may be missing.
+- **Quick Diagnosis** runs separate tests with the saved settings. End the session first and let any export finish. The tests use a temporary Deepy context, preset voice, built-in portrait and fixed audio for video. This separates voice speed from video production. A new stream includes portrait setup, so its first picture usually costs more than a reply in a running conversation.
+- **Full Diagnosis** also varies context length, tests speculation off when available, compares automatic batching with single reads, runs 15 seconds of video, skips DLSS for a comparison when enabled and changes the portrait. The same audio and seed are used for each paired video test. One comparison can be noisy. Repeat it before changing settings.
+
+The isolated tests can load checkpoints and release tested models afterward. They do not change saved settings or add to the conversation. The first run may include disk reads, compilation and graph capture. The checkpoint read test leaves the file cache alone. A fast read with little system disk activity may have come from RAM.
+
+Each chunk represents 500 ms of speech. **Average gap** measures publication speed after the first picture. **Minimum server buffer** is the worst cumulative lateness compared with publishing a chunk every 500 ms. A fast average can still require buffering when several chunks arrive together. **Tightest margin** includes browser decoding. A negative margin means at least one frame missed its deadline.
+
+For a reproducible issue, share both the live report and the isolated report. Save each before starting another test. The server keeps only the latest report for each app in memory. Reports include hardware, software versions, model settings and measurements. They omit messages, generated text, media, names of characters and local file paths.
+
 ## Getting the Best Speed from Your PC
 
 The Avatar's settings start on **Auto**: they read your GPU, VRAM and RAM and pick for you. These tips explain the choices and what to change when replies feel slow.

@@ -15,6 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from shared.utils.files_locator import is_safe_filename
 from shared.utils.video_decode import resolve_media_binary
 
 DEFAULT_RESERVED_VIDEO_METADATA_BYTES = 50 * 1024
@@ -789,63 +790,36 @@ def _extract_mp4_cover_art(video_path, output_dir = None):
         if metadata_data:
             # Deserialize metadata and extract with original filenames
             image_metadata = json.loads(metadata_data[0].decode('utf-8'))
-            extracted_files = {}
-            
-            for tag, tag_images in image_metadata.items():
-                extracted_files[tag] = []
-                
-                for img_info in tag_images:
-                    cover_idx = img_info['index']
-                    
-                    if cover_idx >= len(cover_art):
-                        continue
-                    if output_dir is None: output_dir = _create_temp_dir()
-                    os.makedirs(output_dir, exist_ok=True)
-
-                    cover = cover_art[cover_idx]
-                    
-                    # Use original filename
-                    filename = img_info['filename']
-                    output_file = os.path.join(output_dir, filename)
-                    
-                    # Handle duplicate filenames by adding suffix
-                    if os.path.exists(output_file):
-                        base, ext = os.path.splitext(filename)
-                        counter = 1
-                        while os.path.exists(output_file):
-                            filename = f"{base}_{counter}{ext}"
-                            output_file = os.path.join(output_dir, filename)
-                            counter += 1
-
-
-                    # Write cover art to file
-                    with open(output_file, 'wb') as f:
-                        f.write(cover)
-                    
-                    if os.path.exists(output_file):
-                        extracted_files[tag].append(output_file)
-            
-            return extracted_files
-        
         else:
-            # Fallback: Extract all images with generic naming
             print(f"Warning: No IMAGE_METADATA found in {video_path}, using generic extraction")
-            extracted_files = {'unknown': []}
-            
-            for i, cover in enumerate(cover_art):
-                if output_dir is None: output_dir = _create_temp_dir()
+            image_metadata = {'unknown': [{'index': i, 'filename': f"cover_art_{i}.jpg"} for i in range(len(cover_art))]}
+
+        extracted_files = {}
+        for tag, tag_images in image_metadata.items():
+            extracted_files[tag] = []
+            for img_info in tag_images:
+                filename = img_info.get('filename')
+                cover_idx = img_info.get('index')
+                if not is_safe_filename(filename) or not isinstance(cover_idx, int) or not 0 <= cover_idx < len(cover_art):
+                    continue
+                if output_dir is None:
+                    output_dir = _create_temp_dir()
                 os.makedirs(output_dir, exist_ok=True)
 
-                filename = f"cover_art_{i}.jpg"
+                # Claim a new file without following an existing link or overwriting another cover.
+                base, ext = os.path.splitext(filename)
                 output_file = os.path.join(output_dir, filename)
-                
-                with open(output_file, 'wb') as f:
-                    f.write(cover)
-                
-                if os.path.exists(output_file):
-                    extracted_files['unknown'].append(output_file)
-            
-            return extracted_files
+                counter = 0
+                while True:
+                    try:
+                        with open(output_file, 'xb') as f:
+                            f.write(cover_art[cover_idx])
+                        break
+                    except FileExistsError:
+                        counter += 1
+                        output_file = os.path.join(output_dir, f"{base}_{counter}{ext}")
+                extracted_files[tag].append(output_file)
+        return extracted_files
         
     except Exception as e:
         print(f"Error extracting cover art from MP4: {e}")

@@ -5,11 +5,6 @@ LICENSE_NOTE = ("**License:** Vidu S3 is released under the Vidu S3 Community Mo
                 "use in the **European Union, the United Kingdom, the United States or the Republic of Korea** without a separate written authorization "
                 "from Shengshu, and it forbids using the outputs to train other AI models. See `models/vidu_s3/LICENSE`.")
 
-VIDU_S3_DECODER_INFOS = """Which decoder turns the edited video into frames.
-- **LightVAE** (default): the light decoder Vidu S3 was released with, a quarter of the Wan 2.2 decoder's width. It keeps the edit live: about 30 ms per 4 frames at the 1080p choices on an RTX 5090.
-- **Wan 2.2 VAE (higher quality)**: the full decoder of the same VAE: sharper textures and fine detail, but about 13 times slower (about 0.4 s per 4 frames at the 1080p choices) and about 4 GB more VRAM, so the edit runs well below real time. For edits of video files you watch afterwards. The VAE Tiling setting applies to it.
-Encoding always uses the Wan 2.2 VAE encoder."""
-
 VIDU_S3_TEXT_ENCODER_INFOS = """How much RAM the text encoder (T5Gemma 9B) takes to read the prompt.
 - **Auto** (default): the 16-bit or 8-bit encoder, as the Text Encoder Quantization setting picks (about 18.5 or 10 GB).
 - **T5Gemma W4A8 (4-bit)**: 4-bit weights computed with 8-bit activations: about 6.5 GB (4.5 GB of Reserved RAM instead of 8 GB in 8-bit), so it loads faster and leaves more RAM to the rest. It reads prompts slightly less exactly, though avatar videos made with it matched those of the 8-bit encoder."""
@@ -29,7 +24,7 @@ The **NVFP4** version (RTX 50 GPUs) keeps its feed-forward layers in 4-bit and t
 
 The **W4A8** version, optimized for RTX 30 and RTX 40 GPUs with 16 to 24 GB of VRAM, keeps its main layers in 4-bit: the smallest download (about 8 GB against 14.5 GB in INT8). Its edits are slightly less precise than the NVFP4 version's.
 
-The **Video Decoder** choice (next to the model's loading options) trades this speed for detail: the full Wan 2.2 decoder gives sharper frames for edits watched afterwards, at about half these speeds at the 1080p choices.
+**Video Encoder** selects Wan 2.2 or Tiny VAE for the video input and the last edited frame that guides the next update (feedback). Tiny VAE can speed up either step or both. Reference images always use Wan 2.2. **Video Decoder** selects LightVAE by default, Tiny VAE for speed or full Wan 2.2 for finer detail.
 
 The first second of video is slower while the model prepares. Without VRAM preload, profiles 2 and 4 read the model's weights from RAM at every pass instead: several times slower (0.31x at 800x448 with the NVFP4 model), for cards or PCs that lack the memory.
 
@@ -114,6 +109,8 @@ add a pirate hat to the man
 VIDU_S3_EDITING_HELP["specialities"] = specialities("video editing")
 
 VIDU_S3_AVATAR_HELP = help_text("Vidu S3 Avatar", f'''Animate a **portrait** (the Start Image) so that the person talks, sings or moves to a **driving audio**, following your directions; up to three **Reference Images** can bring in clothes, props or a background.
+
+**Video Encoder** controls the last frame used for feedback during full refinement. Tiny VAE speeds up this step. The portrait and references always use Wan 2.2. Direct mode skips feedback. **Video Decoder** selects LightVAE by default, Tiny VAE for speed or full Wan 2.2 for finer detail.
 
 ### Inputs
 

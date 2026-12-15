@@ -211,6 +211,7 @@ class AvatarService:
     def __init__(self, plugin, store):
         self.plugin, self.store = plugin, store
         self.bus = EventBus()
+        self.diagnosing = False
         self.run_lock = threading.RLock()  # a settings update and the retirement of the runs using the old settings are one operation
         self.voice, self.ears, self.face = Voice(plugin), Transcriber(), Face(plugin)
         self.session = None
@@ -238,6 +239,8 @@ class AvatarService:
         if not folder.is_dir():
             raise ValueError("This conversation does not exist.")
         with self._lock:
+            if self.diagnosing:
+                raise RuntimeError("Wait for Avatar diagnostics or cancel the test.")
             if self.export is not None and self.export["state"] == "running":
                 raise RuntimeError("A conversation is being exported: wait for it to end.")
             self._export_cancel = threading.Event()
@@ -371,6 +374,8 @@ class AvatarService:
         self.end(wait=60, keep_models=True)
         self._keep_voice()
         with self._lock:
+            if self.diagnosing:
+                raise RuntimeError("Wait for Avatar diagnostics or cancel the test.")
             if self.session is not None and not self.session.finished.is_set():
                 raise RuntimeError("The previous session is still ending: try again in a moment.")
             from shared.deepy.config import engine_scope
@@ -1107,6 +1112,10 @@ class AvatarRun:
             if (self.line_from is None and marks is self.session.marks and marks and "voiced" in marks
                     and "input" in marks and "chunk_timing" not in marks and "first_chunk" not in marks):
                 self.feed.chunk_timing = marks["chunk_timing"] = {"read": time.perf_counter()}
+            probe = marks and marks.get("diagnostic")
+            if probe and probe.status == "running" and "timed_end" not in marks:
+                from .diagnostics import track
+                track(self.feed, probe.chunks, index)
             if self.line is not None:
                 if self.line_from is None:
                     self.line_from = HEAD_SECONDS + index * CHUNK_SECONDS
@@ -1156,6 +1165,9 @@ class AvatarRun:
                 else:
                     self._first_publish = now
                 self._last_publish = now, stamp
+                probe = self.line_marks and self.line_marks.get("diagnostic")
+                if probe and probe.status == "running":
+                    probe.publications.append(now)
                 self._send_lead(stamp - self.line_from, now - self._first_publish)
             self.published_at = now
             self.published_until = times[-1]
@@ -1182,7 +1194,7 @@ class AvatarRun:
                 or not self.line_duration or self.spoken + 1e-6 < self.line_duration):
             return
         marks["timed_end"] = True
-        self._timed_end = self.line_from, self.line_to, self.line_duration
+        self._timed_end = self.line_from, self.line_to, self.line_duration, marks
         self._report_end()
 
     def _report_end(self):
@@ -1190,10 +1202,13 @@ class AvatarRun:
         if pending is None or self.published_until < pending[1] - 1.5 / FPS:
             return
         self._timed_end = None
-        start, end, seconds = pending
+        start, end, seconds, marks = pending
         if self.published_until < end:
             self.session.service.publish({"type": "speech_end", "stream": self.stream_id, "from": start, "to": end,
                                           "seconds": seconds, "published": self.published_at})
+        if marks.get("diagnostic"):
+            from .diagnostics import complete
+            complete(marks)
 
     def _lead_seconds(self, remaining, chunk):
         # A long greeting can fall far behind. When we have more history than the reply needs,
@@ -1813,6 +1828,8 @@ class LiveSession:
         self._interrupt.set()
 
     def _shutdown(self):
+        from shared import diagnostics
+        diagnostics.end_session("Avatar", self.plugin.deepy._service._session)
         self.alive = False
         self.status("ending", "Ending the session")
         with self._job_lock:
@@ -1983,6 +2000,7 @@ class LiveSession:
                                                                                ("prepare", "said", "synthesis"), ("voice", voice_start, "voiced"),
                                                                                ("avatar", "voiced", "first_chunk")) if start in marks and end in marks}
             self.service.publish({"type": "timing", "parts": parts, "face_parts": _face_parts(marks), "thinking_parts": marks.get("thinking_parts", {}),
+                                  "diagnostic_id": getattr(marks.get("diagnostic"), "id", None),
                                   "total": elapsed, "lead": lead,
                                   "avatar_stream": stream, "from": start, "client_started": marks.get("client_started"),
                                   "first_chunk": elapsed})
@@ -2004,6 +2022,8 @@ class LiveSession:
         if self.paused:  # the user's words resume a paused conversation
             self.paused = False
             self.service.publish({"type": "paused", "paused": False})
+        if previous := self.marks.get("diagnostic"):
+            previous.finish("cancelled", "Interrupted by a new message")
         self.marks = {"input": started if started is not None else time.perf_counter(), "client_started": client_started}
         _TRACE["t0"] = time.perf_counter()
         _trace_encoder()
@@ -2011,6 +2031,8 @@ class LiveSession:
         self.last_user_text = text
         self.media.update({item["id"]: item["path"] for item in media})
         self.marks["heard"] = time.perf_counter()
+        from .diagnostics import begin
+        begin(self, self.marks)
         if source != "replay":
             self.say_line("user", self.store.config().get("user_name") or "You", text, recording=recording, media=media)
         images = [item["id"] for item in media if item["kind"] == "image"]

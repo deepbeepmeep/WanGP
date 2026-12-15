@@ -57,6 +57,7 @@ from shared.deepy import ui_settings as deepy_ui_settings
 from shared.deepy import media_registry, memory as deepy_memory, session_store
 from shared.deepy.debug_bootstrap import deepy_log_scope
 from shared.deepy.publication import DeepyPublicationQueue
+from shared.deepy.diagnostics import observe_turn
 from shared.deepy.engine import (
     AssistantEngine,
     AssistantRuntimeHooks,
@@ -868,6 +869,7 @@ class DeepyController:
             custom_system_prompt_key=custom_system_prompt_key,
         )
 
+    @observe_turn
     def run_assistant_prompt_turn(self, state, model_def, prompt_enhancer_modes, original_prompts, seed, override_profile=-1, send_cmd=None, tools=None, replay_action: dict[str, Any] | None = None) -> None:
         debug_enabled = self._sync_debug_enabled()
         server_config = engine_config(self._server_config())

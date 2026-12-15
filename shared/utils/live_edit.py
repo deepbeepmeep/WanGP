@@ -6,8 +6,32 @@ from the decoder to the live view and recording on the source's media clock.
 """
 from time import monotonic
 
-DECODER_RESIDENCY = ("LightVAE can share VRAM with the transformer on profiles 1, 3 and 3+, "
+TINY_VIDEO_VAE = "taew2_2"
+LIGHT_DECODER = "vidu_s3_lightvae_decoder_bf16.safetensors"
+DECODER_RESIDENCY = ("LightVAE and Tiny VAE can share VRAM with the transformer on profiles 1, 3 and 3+, "
                      "or on any profile with active VRAM preload. The full VAE runs separately.")
+
+
+def video_decoder_configs(*, avatar=False):
+    help_text = ("LightVAE balances speed and detail. Tiny VAE is fastest and can soften textures. "
+                 "The full Wan 2.2 VAE keeps finer details and takes longer. VAE Tiling applies to Tiny and full decoding.")
+    if not avatar:
+        help_text += "\n\n" + DECODER_RESIDENCY
+    return {"_id": "video_decoder", "_name": "Video Decoder", "_default_label": "LightVAE (Real Time)", "_infos": help_text,
+            "tiny": {"name": "Tiny VAE (Fastest)", "video_decoder": "tiny"},
+            "full": {"name": "Wan 2.2 VAE (Higher Quality)", "video_decoder": "full"}}
+
+
+def vae_files(model_def):
+    files = []
+    decoder = model_def.get("video_decoder", "light")
+    if decoder == "light":
+        files.append({"repoId": "DeepBeepMeep/Vidu-S3", "sourceFolderList": ["vidu_s3"], "fileList": [[LIGHT_DECODER]]})
+    if decoder == "tiny" or model_def.get("video_encoder", "wan") != "wan":
+        from shared.tinyvae.decoder import REGISTRY
+        checkpoint = REGISTRY["decoders"][TINY_VIDEO_VAE]
+        files.append({"repoId": checkpoint["repo"], "sourceFolderList": ["preview_decoders"], "fileList": [[checkpoint["filename"]]]})
+    return files
 
 
 def kv_cache_setting(q4=False):
@@ -32,7 +56,7 @@ def editing_options(q4=False):
 
 
 def edit_co_tenants(pipe, light, profile, vram_preload):
-    """Keep the edit stages together. Only a preloaded transformer shares VRAM with LightVAE."""
+    """Keep the edit stages together. A preloaded transformer can share VRAM with either small decoder."""
     stages = [name for name in pipe if name.startswith("transformer")]
     if light and (profile in (1, 3, 3.5) or vram_preload):
         stages.append("vae")

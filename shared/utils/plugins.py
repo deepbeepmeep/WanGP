@@ -17,6 +17,7 @@ import shutil
 import stat
 import json
 from shared.utils.config_store import config_lock, write_config
+from shared.utils.files_locator import is_safe_filename
 import requests
 from tqdm import tqdm
 from shared.extra_settings import _CUSTOM_SETTINGS_MAX as CUSTOM_SETTINGS_MAX
@@ -787,14 +788,23 @@ class PluginManager:
         except Exception:
             return False
 
+    def _plugin_action_dir(self, plugin_id: str) -> Optional[str]:
+        """Only manage a named child of the plugins folder, never a link or junction."""
+        if not is_safe_filename(plugin_id) or plugin_id != plugin_id.strip():
+            return None
+        target = os.path.join(self.plugins_dir, plugin_id)
+        if os.path.realpath(target) != os.path.join(os.path.realpath(self.plugins_dir), plugin_id):
+            return None
+        return target
+
     def cleanup_pending_deletions(self) -> None:
         pending = self._get_pending_deletions()
         if not pending:
             return
         remaining = []
         for plugin_id in pending:
-            plugin_dir = os.path.join(self.plugins_dir, plugin_id)
-            if not os.path.isdir(plugin_dir):
+            plugin_dir = self._plugin_action_dir(plugin_id)
+            if not plugin_dir or plugin_id in SYSTEM_PLUGINS or plugin_id in BUNDLED_PLUGINS or not os.path.isdir(plugin_dir):
                 continue
             if self._is_cleanup_candidate(plugin_dir):
                 try:
@@ -1511,13 +1521,15 @@ class PluginManager:
     def uninstall_plugin(self, plugin_id: str):
         if not plugin_id:
             return "[Error] No plugin selected for uninstallation."
-        
+        target_dir = self._plugin_action_dir(plugin_id)
+        if not target_dir:
+            return "[Error] Invalid plugin folder."
+
         if plugin_id in SYSTEM_PLUGINS:
             return f"[Error] Cannot uninstall system plugin '{plugin_id}'."
         if not self._is_plugin_uninstallable(plugin_id):
             return f"[Error] Cannot uninstall protected plugin '{plugin_id}'."
 
-        target_dir = os.path.join(self.plugins_dir, plugin_id)
         if not os.path.isdir(target_dir):
             return f"[Error] Plugin '{plugin_id}' directory not found."
         self._add_pending_deletion(plugin_id)
@@ -1532,8 +1544,9 @@ class PluginManager:
     def update_plugin(self, plugin_id: str, progress=None):
         if not plugin_id:
             return "[Error] No plugin selected for update."
-            
-        target_dir = os.path.join(self.plugins_dir, plugin_id)
+        target_dir = self._plugin_action_dir(plugin_id)
+        if not target_dir:
+            return "[Error] Invalid plugin folder."
         if not os.path.isdir(os.path.join(target_dir, '.git')):
             return f"[Error] '{plugin_id}' is not a git repository and cannot be updated automatically."
 
@@ -1587,8 +1600,9 @@ class PluginManager:
     def reinstall_plugin(self, plugin_id: str, progress=None):
         if not plugin_id:
             return "[Error] No plugin selected for reinstallation."
-
-        target_dir = os.path.join(self.plugins_dir, plugin_id)
+        target_dir = self._plugin_action_dir(plugin_id)
+        if not target_dir:
+            return "[Error] Invalid plugin folder."
         if not os.path.isdir(target_dir):
             return f"[Error] Plugin '{plugin_id}' not found."
 
@@ -1599,10 +1613,11 @@ class PluginManager:
         return f"[Error] Reinstallation failed from local folder: {install_msg}"
 
     def install_local_plugin(self, plugin_id: str, progress=None):
-        plugin_id = str(plugin_id or "").strip()
         if not plugin_id:
             return "[Error] No plugin selected for installation."
-        target_dir = os.path.join(self.plugins_dir, plugin_id)
+        target_dir = self._plugin_action_dir(plugin_id)
+        if not target_dir:
+            return "[Error] Invalid plugin folder."
         if not os.path.isdir(target_dir):
             return f"[Error] Plugin '{plugin_id}' directory not found."
         try:
@@ -1659,9 +1674,9 @@ class PluginManager:
 
         try:
             repo_name = plugin_id_from_url(cleaned_url)
-            if not repo_name:
+            target_dir = self._plugin_action_dir(repo_name)
+            if not target_dir:
                 return "[Error] Invalid URL."
-            target_dir = os.path.join(self.plugins_dir, repo_name)
 
             if os.path.exists(target_dir):
                 return f"[Warning] Plugin '{repo_name}' already exists. Please remove it manually to reinstall."

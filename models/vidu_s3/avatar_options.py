@@ -22,6 +22,7 @@ def resolve_files(model_def):
         return model_def
     selected = dict(model_def, avatar_options=options)
     if options["refinement"] == "direct":
+        selected["video_encoder"] = "wan"  # Direct mode never encodes feedback.
         selected.pop("URLs2", None)
         selected["cuda_graphs"] = ["transformer"]
     return selected

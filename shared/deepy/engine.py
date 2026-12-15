@@ -24,6 +24,7 @@ from typing import Any, Callable
 
 from PIL import Image, ImageColor, ImageDraw
 
+from shared import diagnostics
 from shared.utils.svg_files import open_image
 from shared.llm_io import known_token_ids, llm_io_enabled, log_llm_io, media_descriptor, token_id_descriptor
 from shared.utils.audio_video import extract_audio_tracks
@@ -7106,6 +7107,9 @@ class AssistantEngine:
         if self.session.plugin_timings is not None:
             end = time.perf_counter()
             self.session.plugin_timings.append(("prefill", end - elapsed, end, tokens))
+        if probe := diagnostics.active(self.session):
+            stop = time.perf_counter()
+            probe.add("Prompt processing", stop - elapsed, stop, tokens)
         self.session.prefill_speed_window.add(tokens, elapsed)
 
     def _record_generation_metrics(self, token_count: int, elapsed_seconds: float) -> None:
@@ -7134,6 +7138,7 @@ class AssistantEngine:
         self._segment_metrics_checkpoint_at = now
         self._segment_metrics_recorded_tokens = current_tokens
 
+    @diagnostics.stage("Prefill setup")
     def _run_prefill_call(self, token_count: int, callback: Callable[[], Any], *, record_if: bool | Callable[[Any], bool] = True, rebuilds_conversation: bool = False) -> Any:
         tokens = max(0, int(token_count or 0))
         if tokens > 0:
@@ -7996,12 +8001,13 @@ class AssistantEngine:
         self.session.file_access_policy = policy
         return policy.virtualize_result(result)
 
+    @diagnostics.stage("Runtime preparation")
     def _acquire_runtime(self) -> Qwen35AssistantRuntime:
         acquired_here = False
         if not self._gpu_acquired:
-            self.runtime_hooks.clear_gpu_resident()
+            diagnostics.timed(self.session, "Clear GPU registration", self.runtime_hooks.clear_gpu_resident)
             self.session.release_vram_callback = None
-            self.runtime_hooks.acquire_gpu()
+            diagnostics.timed(self.session, "Wait for GPU", self.runtime_hooks.acquire_gpu)
             self._gpu_acquired = True
             acquired_here = True
         try:
@@ -8012,20 +8018,22 @@ class AssistantEngine:
             loading = self.runtime_hooks.get_offload_manager() is None
             if loading:
                 self._set_status("Loading Deepy...", kind="loading")
-            model, _tokenizer = self.runtime_hooks.ensure_loaded()
+            model, _tokenizer = diagnostics.timed(self.session, "Load or resume weights", self.runtime_hooks.ensure_loaded)
             manager = self.runtime_hooks.get_offload_manager()
             if manager is not None:  # before its first turn: its graphs are kept when it unloads (_unload_weights suspends it), replayed when it comes back
-                manager.make_suspendable()
-            model._prompt_enhancer_min_model_len_hint = self._get_context_window_tokens()
+                diagnostics.timed(self.session, "Prepare suspension", manager.make_suspendable)
+            model._prompt_enhancer_min_model_len_hint = diagnostics.timed(self.session, "Resolve context size", self._get_context_window_tokens)
             engine = getattr(model, "_prompt_enhancer_vllm_engine", None)
             llm = None if engine is None else getattr(engine, "_llm", None)
             runner = None if llm is None else getattr(llm, "model_runner", None)
             # Storage can change while another GPU owner runs, not between our CPU-only actions.
             if runner is not None and (acquired_here or self.runtime is None or self.runtime.model is not model):
-                runner.invalidate_graphs_if_model_storage_changed()
+                changed = diagnostics.timed(self.session, "Restore model and check CUDA graph storage", runner.invalidate_graphs_if_model_storage_changed)
+                if probe := diagnostics.active(self.session):
+                    probe.record("Deepy context", **{"Last graph storage check": "Invalidated" if changed else "Unchanged"})
             if self.runtime is None or self.runtime.model is not model:
-                self.runtime = Qwen35AssistantRuntime(model, debug_enabled=self.debug_enabled)
-                self._chat_format = self.runtime.chat_format
+                self.runtime = diagnostics.timed(self.session, "Create runtime", Qwen35AssistantRuntime, model, debug_enabled=self.debug_enabled)
+                self._chat_format = diagnostics.timed(self.session, "Resolve chat format", getattr, self.runtime, "chat_format")
             if not self._action_budget_logged:
                 context_window_tokens = self._get_context_window_tokens()
                 action_budget_tokens = assistant_action_budget_tokens(context_window_tokens)
@@ -8054,7 +8062,7 @@ class AssistantEngine:
         if not self._gpu_acquired:
             self.runtime_hooks.clear_gpu_resident()
             self.session.release_vram_callback = None
-            self.runtime_hooks.acquire_gpu()
+            diagnostics.timed(self.session, "Wait for GPU", self.runtime_hooks.acquire_gpu)
             self._gpu_acquired = True
         media_records = list(media_record) if isinstance(media_record, list) else [media_record]
         images = [None] * len(media_records)
@@ -8115,7 +8123,7 @@ class AssistantEngine:
                 if resident:
                     unload_vision()
                 else:
-                    self.runtime_hooks.unload_weights()
+                    diagnostics.timed(self.session, "Suspend weights", self.runtime_hooks.unload_weights)
                 del caption_model, caption_processor
             if self.debug_enabled:
                 prompt_embeds_shape = None if prompt_embeds is None else tuple(int(x) for x in prompt_embeds.shape)
@@ -8173,6 +8181,7 @@ class AssistantEngine:
             result.update(inspected_media[0])
         return result
 
+    @diagnostics.stage("Park models")
     def _park_models(self) -> bool:
         """Deepy's models stay loaded, parked (MMGP offload.park): what another model or a tool allocates takes their preloaded blocks as it
         needs them, the least recently used first, then the KV cache (its context saved to RAM first, restored at the next segment); their
@@ -8189,6 +8198,7 @@ class AssistantEngine:
         manager = self.runtime_hooks.get_offload_manager()
         return allocator.active == "vmm" and manager is not None and len(manager.active_models_ids) > 0
 
+    @diagnostics.stage("Unpark models")
     def _unpark_models(self) -> None:
         manager = self.runtime_hooks.get_offload_manager()
         if manager is not None:
@@ -8209,13 +8219,14 @@ class AssistantEngine:
         except Exception as exc:
             self._log(f"Resident snapshot before VRAM release failed: {exc}")
         try:
-            self.runtime_hooks.unload_runtime()
+            diagnostics.timed(self.session, "Release runtime", self.runtime_hooks.unload_runtime)
         finally:
-            self.runtime_hooks.unload_weights()
+            diagnostics.timed(self.session, "Suspend weights", self.runtime_hooks.unload_weights)
             self.runtime = None
             self.session.release_vram_callback = None
             self.session.discard_runtime_snapshot_on_release = False
 
+    @diagnostics.stage("Save KV context")
     def _snapshot_synchronized_live_context(self) -> bool:
         if self.runtime is None or not self.session.rendered_token_ids:
             return self.session.runtime_snapshot is not None
@@ -8238,6 +8249,7 @@ class AssistantEngine:
             clear_assistant_session(self.session)
         self.session.drop_state_requested = False
 
+    @diagnostics.stage("Pause and handoff")
     def _pause_runtime(self, pause_reason: str = "idle", preserve_session_snapshot: bool = False) -> None:
         # a light tool (little VRAM, fast: an inspection, a transcription), in every VRAM mode: Deepy keeps the GPU and its models, parked,
         # which give the tool only the VRAM it needs; without parking, an inspection may still lend the KV cache's memory to the vision tower
@@ -8275,16 +8287,16 @@ class AssistantEngine:
         finally:
             try:
                 if not keep_loaded:
-                    self.runtime_hooks.unload_runtime()
+                    diagnostics.timed(self.session, "Release runtime", self.runtime_hooks.unload_runtime)
             finally:
                 try:
                     if not keep_loaded:
-                        self.runtime_hooks.unload_weights()
+                        diagnostics.timed(self.session, "Suspend weights", self.runtime_hooks.unload_weights)
                         self.runtime = None
                 finally:
                     if keep_loaded and (light_job or self.vram_mode == DEEPY_VRAM_MODE_ALWAYS_LOADED):
                         self._park_models()  # kept in VRAM as far as the next GPU owner leaves it: it takes only the blocks it needs
-                    self.runtime_hooks.release_gpu(
+                    diagnostics.timed(self.session, "Release GPU", self.runtime_hooks.release_gpu,
                         keep_resident=allow_force_release,
                         release_vram_callback=release_callback,
                         force_release_on_acquire=allow_force_release,
@@ -8323,6 +8335,7 @@ class AssistantEngine:
             return self._restore_paused_runtime()
         return True
 
+    @diagnostics.stage("Resume interrupted decode")
     def _restore_paused_runtime(self) -> bool:
         snapshot = self.session.paused_runtime_snapshot
         if snapshot is None:
@@ -8449,6 +8462,7 @@ class AssistantEngine:
             rebuilds_conversation=True,
         )
 
+    @diagnostics.stage("Check live context")
     def _restore_or_replay_session(self, context_label: str = "Session context") -> str:
         if self.runtime is None:
             raise RuntimeError("Assistant runtime is not available for restore.")
@@ -8465,20 +8479,20 @@ class AssistantEngine:
             live_token_ids = [int(token_id) for token_id in live_seq.token_ids]
             snapshot_seq = None if self.session.runtime_snapshot is None else self.session.runtime_snapshot.get("sequence", {})
             snapshot_token_ids = [] if not isinstance(snapshot_seq, dict) else [int(token_id) for token_id in snapshot_seq.get("token_ids", []) or []]
-            if len(snapshot_token_ids) > 0 and snapshot_token_ids == live_token_ids:
-                self._log(f"{context_label} reused live runtime. [no prefill redone]")
-                self.session.pending_replay_reason = ""
-                return "reused"
-            if fallback_tokens[: len(live_token_ids)] == live_token_ids:
+            if (snapshot_token_ids and snapshot_token_ids == live_token_ids) or fallback_tokens[: len(live_token_ids)] == live_token_ids:
+                if probe := diagnostics.active(self.session):
+                    probe.record("Deepy context", **{"Resume path": "reused", "Context tokens": len(live_token_ids)})
                 self._log(f"{context_label} reused live runtime. [no prefill redone]")
                 self.session.pending_replay_reason = ""
                 return "reused"
         mode, runtime_replay_reason = self._run_prefill_call(
             len(fallback_tokens),
-            lambda: runtime.restore_or_replay(self.session.runtime_snapshot, fallback_tokens),
+            lambda: diagnostics.timed(self.session, "Restore or replay context", runtime.restore_or_replay, self.session.runtime_snapshot, fallback_tokens),
             record_if=lambda result: isinstance(result, tuple) and len(result) > 0 and result[0] == "prefilled",
             rebuilds_conversation=True,  # moves only if it has to prefill: a restore from RAM reports nothing
         )
+        if probe := diagnostics.active(self.session):
+            probe.record("Deepy context", **{"Resume path": mode, "Context tokens": len(fallback_tokens)})
         pending_replay_reason = str(self.session.pending_replay_reason or "").strip()
         runtime_replay_reason = str(runtime_replay_reason or "").strip()
         if len(pending_replay_reason) > 0 and runtime_replay_reason == "no exact runtime snapshot was available":
@@ -8986,6 +9000,7 @@ class AssistantEngine:
         print(f"[Deepy] Context compacted: {mode}, {int(before_tokens):,} -> {int(after_tokens):,} tokens, {str(detail or '').strip()}")
 
     @_defer_steering_during_compaction
+    @diagnostics.stage("History compaction")
     def _maybe_summarize_context(self, generation_reserve_tokens: int, force: bool = False) -> bool:
         if self._get_compaction_type() != DEEPY_COMPACTION_TYPE_SUMMARIZE:
             return False
@@ -9135,6 +9150,7 @@ class AssistantEngine:
         return f"{len(self.session.messages)}:{hashlib.sha1(last.encode('utf-8')).hexdigest()[:16]}"
 
     @_defer_steering_during_compaction
+    @diagnostics.stage("Turn compaction")
     def _maybe_summarize_active_turn(self, generation_reserve_tokens: int, force: bool = False, target_token_count: int | None = None) -> bool:
         if self.session.interrupt_requested:
             return False
@@ -9316,6 +9332,7 @@ class AssistantEngine:
         self._mark_history_trimmed_trace()
         return target_tokens, True
 
+    @diagnostics.stage("Prepare and sync prompt")
     def _sync_generation_context(self, generation_reserve_tokens: int | None = None) -> None:
         runtime = self._acquire_runtime()
         generation_reserve_tokens = self._segment_generation_reserve_tokens() if generation_reserve_tokens is None else max(0, int(generation_reserve_tokens))
@@ -9645,6 +9662,7 @@ class AssistantEngine:
         self._emit_chat_event(assistant_chat.update_tool_call(self.session, self._stream_tool_message_id, self._stream_tool_id, status="error", status_text="Interrupted", result=result, request_pending=False))
         self._clear_stream_tool_request()
 
+    @diagnostics.stage("Tool execution")
     def _execute_tool(self, tool_call: dict[str, Any], refusal: str = "") -> dict[str, Any]:
         """refusal: why the call is answered with an error instead of being run (the repeated-call guard)."""
         tool_name = str(tool_call.get("name", "")).strip()
@@ -10403,6 +10421,8 @@ class AssistantEngine:
                             remaining_action_tokens=remaining_action_tokens,
                             resume_action=resume_action,
                         )
+                        if probe := diagnostics.active(self.session):
+                            probe.add("Generate " + action_phase, action_started, time.perf_counter(), result.token_count)
                         if self.session.plugin_timings is not None:
                             self.session.plugin_timings.append((action_phase, action_started, time.perf_counter(), result.token_count))
                     finally:

@@ -1225,7 +1225,7 @@ class WanVAE_(nn.Module):
         self._enc_feat_map = [None] * self._enc_conv_num
 
 
-def _video_vae(pretrained_path=None, z_dim=16, dim=160, device="cpu", *, dtype, decoder_path=None, **kwargs):
+def _video_vae(pretrained_path=None, z_dim=16, dim=160, device="cpu", *, dtype, decoder_path=None, encoder_only=False, **kwargs):
     # params
     cfg = dict(
         dim=dim,
@@ -1251,7 +1251,13 @@ def _video_vae(pretrained_path=None, z_dim=16, dim=160, device="cpu", *, dtype, 
     # model.to(torch.bfloat16)
     # offload.save_model(model, "Wan_vae_2_2_bf16.safetensors")
     preprocess_sd = None
-    if decoder_path is not None:  # this VAE's encoder with another decoder (a distilled one: its own decoder and conv2 weights)
+    if encoder_only:
+        # A separate streaming decoder consumes normalized latents directly.
+        model.decoder = nn.Identity()
+        model.conv2 = None
+        def preprocess_sd(state_dict):
+            return {k: v for k, v in state_dict.items() if not k.startswith(("decoder.", "conv2."))}
+    elif decoder_path is not None:  # this VAE's encoder with another decoder (a distilled one: its own decoder and conv2 weights)
         def preprocess_sd(state_dict):
             from safetensors.torch import load_file
             return {**{k: v for k, v in state_dict.items() if not k.startswith(("decoder.", "conv2."))}, **load_file(decoder_path)}
@@ -1274,6 +1280,7 @@ class Wan2_2_VAE:
         device="cuda",
         decoder_path=None,
         dec_dim=256,
+        encoder_only=False,
     ):
 
         self.dtype = dtype
@@ -1400,6 +1407,7 @@ class Wan2_2_VAE:
                 temperal_downsample=temperal_downsample,
                 decoder_path=decoder_path,
                 dec_dim=dec_dim,
+                encoder_only=encoder_only,
             ).eval().requires_grad_(False).to(device))
         
         self.model._model_dtype = dtype
