@@ -46,7 +46,7 @@ def editing_options(q4=False):
     return {
         "keep_frames_video_guide_not_supported": True, "skip_video_guide_preprocess": True,
         "streaming_output": True, "camera_guide": True, "supports_early_stop": True,
-        "model_upsamplers": {"spatial": ["dlss5"], "temporal": ["dlssg"]},
+        "model_upsamplers": {"spatial": "realtime", "temporal": "realtime"},
         "custom_settings": [
             {"id": "live_stats", "name": "Stats Overlay", "label": "Live Stats (FPS, Time per Chunk, Speed and Skipped Frames)",
              "type": "dropdown", "default": "off", "choices": [("Off", "off"), ("On", "on")]},
@@ -85,7 +85,7 @@ def video_tensor(pixels, device):
 
 
 class EditOutput:
-    """One edit. Drain the RAM writer and optional DLSS worker before closing
+    """One edit. Drain the RAM writer and optional upsampling worker before closing
     the recorder. On cancellation or failure discard any unfinished output.
     """
     def __init__(self, source, width, height, upsampling, stats, callback, total):
@@ -137,7 +137,7 @@ class EditOutput:
         self.writer.write(ram, pixels, lambda: self.publish(ram.numpy(), times, captures))
 
     def progress(self, index):
-        """Progress is in input chunks even when DLSS inserts frames. Announce
+        """Progress is in input chunks even when a temporal upsampler inserts frames. Announce
         the gallery stream once its first processed frame has arrived."""
         if self.event is not None:
             self.event.synchronize()

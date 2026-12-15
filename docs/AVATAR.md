@@ -190,13 +190,19 @@ The gear icon opens **Settings**. Switch tabs to review your choices, then selec
 - **Video Quality**: the size of the video. 480p answers fastest; 540p and 720p look sharper but may not keep up with real time on
   every GPU, so the character can lag behind its own voice.
 - **Rendering** combines refinement and upscaling. The **Auto** label shows what Avatar will use and updates when you change the memory profile or weights.
-  - **Auto** selects **Fast** when the PC has up to 32 GiB of RAM, Avatar expects to stream weights and DLSS 5 is available. Otherwise it keeps the full refiner. It uses native size on fast GPUs and when DLSS is unavailable. On other GPUs it uses DLSS from two thirds of the selected size with at least 20 GiB of VRAM, or from half size below that.
+  - **Auto** gives **Fast** priority when the PC has up to 32 GiB of RAM and Avatar expects to stream weights. Otherwise Auto keeps the full refiner.
+    - At **720p**, Auto uses **×1.5** on an RTX 5090 or equivalent and **×2** on an RTX 4090 and other GPUs below that tier.
+    - At **480p and 540p**, the RTX 5090 tier uses native size. Other GPUs use ×1.5 with at least 20 GiB of VRAM and ×2 below that.
   - **Quality** runs the full refiner at the selected size for the most detail.
-  - **Balanced** runs the full refiner at half size and restores the selected size with DLSS ×2.
-  - **Fast** skips the refiner and uses DLSS ×2 directly on the decoded frames. It avoids transferring refiner weights for each chunk.
-  - **Maximum Speed** skips the refiner and DLSS. The video has about a quarter of the selected width and height. The browser enlarges it for display.
-  - DLSS choices appear only when DLSS is available. A saved combination from an earlier version can appear as an extra choice.
+  - **Balanced** runs the full refiner at half size and restores the selected size with the chosen upscaler at ×2.
+  - **Fast** skips the refiner and applies the selected upscaler at ×2 directly to the decoded frames. It avoids transferring refiner weights for each chunk.
+  - **Maximum Speed** skips both refinement and upscaling. The video has about a quarter of the selected width and height. The browser enlarges it for display.
+  - A saved combination from an earlier version can appear as an extra choice.
   - All modes keep the three denoising steps, text encoder, free-form directions and image references.
+- **Upscaler** chooses how Rendering enlarges frames. **Quality** and **Maximum Speed** skip this step.
+  - **Auto** shows the method it will use. It prefers **DLSS** when available and falls back to **FSRCNN**.
+  - **DLSS** uses NVIDIA DLSS 5 Neural Rendering. It requires a compatible installation.
+  - **FSRCNN** runs a small neural network on each frame. It downloads about 19 KB on first use and works without DLSS. It can sharpen edges but cannot recover all the detail lost when you skip refinement.
 - Avatar starts the first video chunk as soon as the voice supplies enough speech. After that, Vidu can
   share weight transfers across up to four half-second chunks of speech already available. MMGP decides
   separately for audio and video as the amount of each model in VRAM changes. This works with every memory profile.
@@ -320,11 +326,17 @@ Open **Avatar → Settings → Performance → Performance Diagnostics**. Use **
 
 - **Diagnose Next Reply** measures the next message you send in an active session. Close Settings, send the message and let the first speaker finish. Open **View diagnostics** to see how long it took to start playback and where the time went. For a group this covers the first speaking line. If you interrupt, close the page or change speakers, the browser timing may be missing.
 - **Quick Diagnosis** runs separate tests with the saved settings. End the session first and let any export finish. The tests use a temporary Deepy context, preset voice, built-in portrait and fixed audio for video. This separates voice speed from video production. A new stream includes portrait setup, so its first picture usually costs more than a reply in a running conversation.
-- **Full Diagnosis** also varies context length, tests speculation off when available, compares automatic batching with single reads, runs 15 seconds of video, skips DLSS for a comparison when enabled and changes the portrait. The same audio and seed are used for each paired video test. One comparison can be noisy. Repeat it before changing settings.
+- **Full Diagnosis** also varies context length, tests speculation off when available, compares automatic batching with single reads, runs 15 seconds of video, compares the enabled upscaler with no upscaling at the same generation size and changes the portrait. The same audio and seed are used for each paired video test. One comparison can be noisy. Repeat it before changing settings.
+
+The report includes the Avatar **Deepy engine setting** and the [Deepy model and runtime settings](DEEPY.md) used for that test. For example, a conversation can use Bonsai 2.5 with MTP even when the main Deepy chat uses Qwen4 with DFlash2. Inspect **Loaded speculation** and **Loaded KV cache** when comparing two Auto configurations.
+
+Compare **Decoded pixels before upscaling** when testing rendering modes. Maximum Speed reduces the backbone size and skips the refiner. With the VMM allocator, **Allocator recoveries during video** counts only recoveries during that particular video test. The process counter includes earlier work.
 
 The isolated tests can load checkpoints and release tested models afterward. They do not change saved settings or add to the conversation. The first run may include disk reads, compilation and graph capture. The checkpoint read test leaves the file cache alone. A fast read with little system disk activity may have come from RAM.
 
-Each chunk represents 500 ms of speech. **Average gap** measures publication speed after the first picture. **Minimum server buffer** is the worst cumulative lateness compared with publishing a chunk every 500 ms. A fast average can still require buffering when several chunks arrive together. **Tightest margin** includes browser decoding. A negative margin means at least one frame missed its deadline.
+Each chunk represents 500 ms of speech. **Average gap** measures publication speed after the first picture. **Minimum server buffer** is the worst cumulative lateness compared with publishing a chunk every 500 ms. The report shows which chunk set that minimum. For example, chunk 30 is due 14.5 seconds after the first. If it arrives at 27.4 seconds, playback needs at least 12.9 seconds of buffering. A fast average can still require buffering when several chunks arrive together. **Tightest margin** includes browser decoding. A negative margin means at least one frame missed its deadline.
+
+The Deepy tests show the wait for the first output separately from the speed of the remaining tokens. Full Diagnosis also measures the cost of reading new input after resuming. In a live conversation, Deepy can do this while the last part of the speech plays. Use **Diagnose Next Reply** to check how much of that work is still needed when you speak.
 
 For a reproducible issue, share both the live report and the isolated report. Save each before starting another test. The server keeps only the latest report for each app in memory. Reports include hardware, software versions, model settings and measurements. They omit messages, generated text, media, names of characters and local file paths.
 
@@ -332,13 +344,13 @@ For a reproducible issue, share both the live report and the isolated report. Sa
 
 The Avatar's settings start on **Auto**: they read your GPU, VRAM and RAM and pick for you. These tips explain the choices and what to change when replies feel slow.
 
-1. **GPU speed sets the pace, VRAM sets what fits.** An **RTX 5090** animates the avatar in real time at full size. Other GPUs keep up by making it smaller and letting **DLSS 5** bring it back up: install it ([DLSS setup](DLSS5.md)) and set **Rendering** to **Auto**. The start screen tells you when DLSS is missing.
+1. **GPU speed sets the pace, VRAM sets what fits.** Even an RTX 5090 can need several seconds of buffering at native 720p. Set **Rendering** and **Upscaler** to **Auto** to reduce this delay. On Windows and WSL, you can [install DLSS 5](DLSS5.md). Where only DLSS Frame Generation is available, Auto uses FSRCNN for spatial upscaling.
 2. **Check the response breakdown.** Face measures the first video chunk. Delivery and playback wait includes the time spent buffering enough video for smooth playback.
 3. **With 64 GiB of RAM or less, leave Deepy Engine on Auto.** Avatar selects Bonsai 2.5 for its conversations. You can also select it explicitly to free memory on a larger PC.
 4. **To use a cloud agent**, choose **Codex**, **Claude Code** or **OpenCode** under **Configuration > Deepy / Prompt Enhancer**, then **Use Current Deepy Engine** in Avatar. Answers count against your subscription.
 5. **Auto selects the avatar weights and text encoder separately.** It can pair 4-bit avatar weights with the 8-bit text encoder when Reserved RAM allows.
 6. **Keep Deepy in Reserved RAM only if the start screen suggests it.** Deepy's model then waits in locked RAM while the avatar speaks, so it answers sooner. It needs about 30 GB of **Reserved RAM** for **Base Model** and about 55 GB for **Base Model and All Experts** (Qwen4): 96 GB of RAM or more, never 64 GB. Without that room it slows the avatar badly, so leave it **Disabled**. It does nothing with a cloud agent.
-7. **480p answers fastest.** Higher video qualities look sharper but can fall behind the voice on any GPU but the fastest.
+7. **480p answers fastest.** Higher video qualities can fall behind the voice even on fast GPUs.
 8. **Keep your kernels up to date.** **WGPKernels 1.8.0** runs the 4-bit avatar several times faster: without it, it runs on a slower path, and the start screen tells you to update (choose **Upgrade** in WanGP's update script). Current **GGUF kernels** speed up Deepy.
 9. **Give the Avatar the GPU.** A generation running in the background, a game or a browser playing video slows every reply. Leave the **Avatar Memory Profile** on Auto. Below 12 GB of VRAM with **Fast** or **Maximum Speed**, the automatic memory profile streams weights with Profile 4.
 

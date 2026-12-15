@@ -5,7 +5,7 @@ import { openMedia } from '../media_viewer.js';
 
 const params = new URLSearchParams(location.search);
 const state = {
-  embedded: params.has('embedded'), config: null, avatars: [], voices: [], resolutions: [], kvCaches: [], memoryProfiles: [], weightsChoices: [], textEncoderChoices: [], upscalingChoices: [], memoryChoices: [], whileWorkingChoices: [], memory: { notes: [], deepy_shared: false }, maxGroup: 3, conversations: {}, groupConversations: [], status: { phase: 'idle', text: '' },
+  embedded: params.has('embedded'), config: null, avatars: [], voices: [], resolutions: [], kvCaches: [], memoryProfiles: [], weightsChoices: [], textEncoderChoices: [], upscalingChoices: [], upscalerChoices: [], memoryChoices: [], whileWorkingChoices: [], memory: { notes: [], deepy_shared: false }, maxGroup: 3, conversations: {}, groupConversations: [], status: { phase: 'idle', text: '' },
   session: null, transcript: [], streams: {}, speaking: null, audible: new Set(), revealing: new Map(), lineSeconds: {}, seenLines: new Set(), table: {}, tableSeen: null, lag: null, stats: '', deepy: { text: '', progress: null }, clips: [], menu: null,
   recording: null, editing: null, castDraft: null, error: '',
 };
@@ -110,6 +110,7 @@ function applyState(data) {
   if (data.memory_choices) state.memoryChoices = data.memory_choices;
   if (data.while_working_choices) state.whileWorkingChoices = data.while_working_choices;
   if (data.weights_choices) state.weightsChoices = data.weights_choices;
+  if (data.upscaler_choices) state.upscalerChoices = data.upscaler_choices;
   if (data.upscaling_choices) state.upscalingChoices = data.upscaling_choices;
   if (data.text_encoder_choices) state.textEncoderChoices = data.text_encoder_choices;
   if ('start_advice' in data) state.startAdvice = data.start_advice;
@@ -1281,7 +1282,7 @@ async function openSettings() {
   state.settingsScroll = {};
   const config = state.config;
   const draft = state.settingsDraft = { resolution: config.resolution, idle_animation: config.idle_animation, memory: config.memory, while_working: config.while_working,
-                          kv_cache: config.kv_cache, memory_profile: config.memory_profile, weights: config.weights, text_encoder: config.text_encoder, upscaling: config.upscaling,
+                          kv_cache: config.kv_cache, memory_profile: config.memory_profile, weights: config.weights, text_encoder: config.text_encoder, upscaling: config.upscaling, upscaler: config.upscaler,
                           deepy_engine: config.deepy_engine, voice_weights: config.voice_weights };
   for (const {name} of state.idleChoices) draft[name] = config[name];
   state.idlePreset = idlePresets.find(p => p.kv && Object.entries(idleSettings(p)).every(([key, value]) => draft[key] === value))?.value || 'custom';
@@ -1307,6 +1308,7 @@ function renderSettings() {
   const preview = state.settingsPreview;
   const kvCaches = preview?.kv_caches ?? state.kvCaches;
   const profiles = preview?.memory_profiles ?? state.memoryProfiles;
+  const upscalers = preview?.upscaler_choices ?? state.upscalerChoices;
   const upscaling = preview?.upscaling_choices ?? state.upscalingChoices;
   const encoders = preview?.text_encoder_choices ?? state.textEncoderChoices;
   const idleChoices = preview?.idle_choices ?? state.idleChoices;
@@ -1347,6 +1349,8 @@ function renderSettings() {
             ${hint('480p answers fastest. Higher resolutions can fall behind real time.')}</div>
           <div class="field"><label class="label" for="upscaling">Rendering</label>${choiceSelect('upscaling', upscaling, draft.upscaling)}
             ${hint(esc(choiceDetail(upscaling, draft.upscaling)))}</div>
+          <div class="field"><label class="label" for="upscaler">Upscaler</label>${choiceSelect('upscaler', upscalers, draft.upscaler)}
+            ${hint(esc(choiceDetail(upscalers, draft.upscaler)))}</div>
         </div>
         <div class="section-title">Models</div>
         <div class="settings-row">
@@ -1409,7 +1413,7 @@ function renderSettings() {
   }
   root.querySelector('#memory-profile').onchange = (event) => { draft.memory_profile = event.target.value === 'auto' ? 'auto' : Number(event.target.value); previewSettings(); };
   root.querySelector('#voice_weights').onchange = event => { draft.voice_weights = event.target.value; renderSettings(); };
-  for (const name of ['weights', 'text_encoder', 'upscaling', 'deepy_engine']) root.querySelector(`#${name}`).onchange = (event) => { draft[name] = event.target.value; previewSettings(); };
+  for (const name of ['weights', 'text_encoder', 'upscaling', 'upscaler', 'deepy_engine']) root.querySelector(`#${name}`).onchange = (event) => { draft[name] = event.target.value; previewSettings(); };
   root.querySelectorAll('[data-note]').forEach(button => button.onclick = async () => {
     const name = button.dataset.note;
     if (state.openNote?.name === name) { state.openNote = null; renderSettings(); return; }
@@ -1426,7 +1430,7 @@ function renderSettings() {
 }
 
 function choiceSelect(id, choices, value) {
-  return `<select class="select" id="${id}">${choices.map(c => `<option value="${esc(c.value)}" ${c.value === value ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}</select>`;
+  return `<select class="select" id="${id}">${choices.map(c => `<option value="${esc(c.value)}" ${c.disabled ? 'disabled' : ''} ${c.value === value ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}</select>`;
 }
 
 function choiceDetail(choices, value) {

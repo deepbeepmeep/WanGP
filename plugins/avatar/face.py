@@ -124,7 +124,7 @@ class Face:
 
     def generate(self, portrait, audio, prompt, resolution, seed, frames, kv_cache, upscale, idle_kv=None, size=None, references=(), spatial_handoff=None):
         """A run: returns when its audio (a LiveFeed's address) ends. The portrait is fitted to the resolution as WanGP fits a Start Image,
-        or cropped to size (height, width); kv_cache: the model's KV Cache setting; upscale: the DLSS 5 upsampling value the model applies to
+        or cropped to size (height, width); kv_cache: the model's KV Cache setting; upscale: the spatial upsampling value the model applies to
         its frames ("": none), its files downloaded the first time; references: the stream's first reference images (PIL), <Image1>... of
         prompt."""
         from postprocessing import spatial_upsamplers

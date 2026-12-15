@@ -30,7 +30,7 @@ from .face import GUEST_PROFILE, REGISTRY_NAME as FACE_REGISTRY, Face, GpuHolds
 from .presets import CAST_VIDEO_GUIDANCE, INSTRUCTIONS, LISTENING, LISTENING_BLINK, LISTENING_SILENT, LISTENING_STILL, MEMORY_RULES, SPEAKING, USER_VOICES, VIDEO_DURATION_GUIDANCE, VOICES, cast_brief
 from .recorder import Recorder
 from .playback import Playback
-from .store import DEEPY_ENGINES, RENDER_MODES, RESOLUTIONS, TEXT_ENCODERS, UPSCALING, VOICE_WEIGHTS, WEIGHTS
+from .store import DEEPY_ENGINES, RENDER_MODES, RESOLUTIONS, TEXT_ENCODERS, UPSCALERS, UPSCALING, VOICE_WEIGHTS, WEIGHTS
 from .tts import AVATAR_RATE, REGISTRY_NAME as VOICE_REGISTRY, Transcriber, Voice, voice_cues
 
 FPS = 24
@@ -464,7 +464,7 @@ class AvatarService:
 LOW_RAM_GB = 32
 FULL_VRAM_GB = 20
 INT8_VRAM_GB = 28
-AUTO_PROFILES = ((28, 1, "every model kept in VRAM"), (FULL_VRAM_GB, 1, "most blocks kept in VRAM, in real time"),
+AUTO_PROFILES = ((28, 1, "every model kept in VRAM"), (FULL_VRAM_GB, 1, "most blocks kept in VRAM"),
                  (0, 1, "keeping as many blocks in VRAM as fit and streaming the rest"))
 
 
@@ -589,11 +589,11 @@ def reserved_ram_gb(server_config):
     return share * psutil.virtual_memory().total / 2**30
 
 
-FAST_GPU_SMS = 170  # an RTX 5090's streaming multiprocessors: with 28 GB and more, the GPUs that make the avatar in real time at full size
+FAST_GPU_SMS = 170  # an RTX 5090's streaming multiprocessors
 
 
 def fast_gpu():
-    """Whether the GPU computes as fast as an RTX 5090 (an RTX PRO 6000 too) and holds the avatar: the others need DLSS 5 to keep up."""
+    """The RTX 5090 performance tier, including the RTX PRO 6000 when enough VRAM is available."""
     import torch
     return gpu_class()[0] >= 28 and torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count >= FAST_GPU_SMS
 
@@ -638,14 +638,30 @@ def video_kv_choices(config, server_config, choices):
             *({"value": key, "label": label, "detail": details[key]} for key, label in labels.items())]
 
 
+def selected_upscaler(config):
+    """Keep the rendering mode when a saved DLSS choice moves to another PC."""
+    return "fsrcnn" if config.get("upscaler") == "fsrcnn" or dlss_reason() else "dlss5"
+
+
+def upscaler_choices(config, server_config=None):
+    reason = dlss_reason()
+    auto = UPSCALERS[selected_upscaler({})]
+    mode = render_mode(config, server_config)
+    usage = f"Rendering uses ×{mode.scale:g}." if mode.scale else f"{mode.label} skips upscaling."
+    return [{"value": "auto", "label": f"Auto · {auto}", "detail": f"Uses DLSS when available, otherwise FSRCNN. {usage}"},
+            {"value": "dlss5", "label": "DLSS", "disabled": bool(reason), "detail": f"Uses NVIDIA DLSS 5 Neural Rendering. {usage}"},
+            {"value": "fsrcnn", "label": "FSRCNN", "detail": f"A small network sharpens each frame independently. {usage}"}]
+
+
 def auto_upscaling(config=None, server_config=None):
-    """Select a complete rendering mode, independent of the currently loaded avatar and free VRAM."""
+    """Select a rendering mode independently of the upscaler and current free VRAM."""
     import psutil
-    if dlss_reason():
-        return "quality"
+    config, server_config = config or {}, server_config or {}
     gigabytes = gpu_class()[0]
-    if psutil.virtual_memory().total <= LOW_RAM_GB * 2**30 and _streams_full_avatar(config or {}, server_config or {}, gigabytes):
+    if psutil.virtual_memory().total <= LOW_RAM_GB * 2**30 and _streams_full_avatar(config, server_config, gigabytes):
         return "fast"
+    if config.get("resolution") == "720p":
+        return "two_thirds" if fast_gpu() else "balanced"
     if fast_gpu():
         return "quality"
     return "two_thirds" if gigabytes >= FULL_VRAM_GB else "balanced"
@@ -653,23 +669,27 @@ def auto_upscaling(config=None, server_config=None):
 
 def render_mode(config, server_config=None):
     key = config.get("upscaling", "auto")
-    if key == "auto" or RENDER_MODES[key].dlss and dlss_reason():
+    if key == "auto":
         key = auto_upscaling(config, server_config)
-    return RENDER_MODES[key]
+    return RENDER_MODES[key].with_upscaler(UPSCALERS[selected_upscaler(config)])
 
 
-def dlss_install_advice():
-    """The advice to install DLSS 5 where Auto would make the avatar smaller with it (a GPU slower than an RTX 5090, RTX 30 or newer, on
-    Windows or WSL) and its runtime is missing: empty otherwise."""
+def dlss_install_advice(config, server_config):
+    """Mention the optional DLSS upgrade only when Auto actually uses FSRCNN."""
     import platform
     import torch
+    if config.get("upscaler") == "fsrcnn":
+        return ""
     reason = dlss_reason()
-    if not (reason == "not installed" or reason.startswith("missing")) or fast_gpu() or not (os.name == "nt" or "microsoft" in platform.release().lower()):
+    if not (reason == "not installed" or reason.startswith("missing")) or not (os.name == "nt" or "microsoft" in platform.release().lower()):
         return ""
-    if "RTX" not in torch.cuda.get_device_name() or torch.cuda.get_device_capability() < (8, 6):  # (DLSS 5 Neural Rendering: RTX 30 and newer)
+    if not torch.cuda.is_available() or "RTX" not in torch.cuda.get_device_name() or torch.cuda.get_device_capability() < (8, 6):
         return ""
-    return ("Install DLSS 5 (docs/DLSS5.md in WanGP's folder, then restart WanGP): on this GPU the avatar keeps up with its voice far better "
-            "when it is made at a smaller size that DLSS 5 brings back up, which Rendering's Auto then picks.")
+    scale = render_mode(config, server_config).scale
+    if not scale:
+        return ""
+    return (f"Auto uses FSRCNN ×{scale:g} at {config['resolution']}. For DLSS ×{scale:g} instead, "
+            "follow docs/DLSS5.md to install DLSS 5, then restart WanGP.")
 
 
 def weights_choices(server_config):
@@ -686,16 +706,18 @@ def weights_choices(server_config):
 def upscaling_choices(config, server_config=None):
     """Use the same decision for the Auto label, settings preview and model loader."""
     import psutil
-    reason = dlss_reason()
-    auto = RENDER_MODES[auto_upscaling(config, server_config)]
+    name = UPSCALERS[selected_upscaler(config)]
+    key = auto_upscaling(config, server_config)
+    auto = RENDER_MODES[key].with_upscaler(name)
     detail = f"{auto.label} on this PC ({psutil.virtual_memory().total / 2**30:.0f} GB RAM, {gpu_class()[0]:.0f} GB VRAM). {auto.detail}"
-    if reason:
-        detail += f" DLSS is unavailable ({reason})."
-    elif auto.refinement == "direct":
+    if auto.refinement == "direct":
         detail += " Auto selects Fast with up to 32 GB RAM when the full model would stream weights."
-    return [{"value": "auto", "label": f"Auto · {auto.label}", "detail": detail},
-            *({"value": key, "label": mode.label, "detail": mode.detail} for key, mode in RENDER_MODES.items()
-              if (key in UPSCALING or key == config["upscaling"]) and (not mode.dlss or not reason))]
+    label = auto.label
+    if config.get("resolution") == "720p" and key in UPSCALING and auto.scale:
+        label += f" ({name} ×{auto.scale:g})"
+    modes = {k: mode.with_upscaler(name) for k, mode in RENDER_MODES.items() if k in UPSCALING or k == config["upscaling"]}
+    return [{"value": "auto", "label": f"Auto · {label}", "detail": detail},
+            *({"value": k, "label": mode.label, "detail": mode.detail} for k, mode in modes.items())]
 
 
 # A gross estimate of the reserved RAM a session's models take once pinned (GB): the avatar's backbone and refiner per Weights choice, its
@@ -775,11 +797,11 @@ def face_model(config, server_config):
 
 
 def render_plan(config, server_config=None):
-    """Return the requested model size and the post-decode DLSS setting for this rendering mode."""
+    """Return the requested model size and post-decode spatial upscaling value."""
     from postprocessing import spatial_upsamplers
     mode = render_mode(config, server_config)
     width, height = mode.size(config["resolution"])
-    return f"{width}x{height}", "" if mode.dlss is None else spatial_upsamplers.build_upsampling_value("dlss5", mode.dlss)
+    return f"{width}x{height}", "" if mode.scale is None else spatial_upsamplers.build_upsampling_value(selected_upscaler(config), mode.scale)
 
 
 def face_spec(config, server_config):
@@ -915,7 +937,7 @@ class _BatchPace:
     groups separately, so a change in group size or a partial tail cannot multiply that first gap."""
 
     def __init__(self):
-        self.groups = {}  # speech interval -> (first interval, group size), independent of DLSS publication
+        self.groups = {}  # speech interval -> (first interval, group size), independent of upscaling
 
     def following(self, index, offset):
         first = index - offset
@@ -956,7 +978,7 @@ class AvatarRun:
 
     def __init__(self, session, avatar, shape, resolution, look=(), resume=None):
         from shared.utils import live_stream
-        # shape: its video's (height, width), KV cache and DLSS 5 upsampling, which the runs made in turns share (the model's caches); resolution:
+        # shape: its video's (height, width), KV cache and spatial upsampling, which the runs made in turns share (the model's caches); resolution:
         # the size it is made at ('WxH', the Video Quality's or a share of it); look: the character's garments and background [(path, description,
         # use)], its stream's first references, which its video starts with
         self.session, self.avatar, self.shape, self.resolution, self.look = session, avatar, shape, resolution, look
@@ -1143,7 +1165,7 @@ class AvatarRun:
         """Measure the first speaking picture and update the playback deadline on each following chunk."""
         if times:
             now = time.perf_counter()
-            # DLSS publishes a chunk in pieces on another thread. Measure first picture to first
+            # The upscaler publishes a chunk in pieces on another thread. Measure first picture to first
             # picture in media time, never piece to piece or from a read of the following chunk.
             index = (round(times[-1] * FPS) - 1) // CHUNK_FRAMES  # one portrait frame before the audio
             stamp = HEAD_SECONDS + index * CHUNK_SECONDS
@@ -1188,7 +1210,7 @@ class AvatarRun:
 
     def _track_end(self):
         # Zonos can finish before or after the final audio read. Use the actual padded
-        # video boundary and retain it across the asynchronous DLSS publications.
+        # video boundary and retain it across asynchronous frame delivery.
         marks = self.line_marks
         if (marks is None or "input" not in marks or "timed_end" in marks or self.line_from is None
                 or not self.line_duration or self.spoken + 1e-6 < self.line_duration):
@@ -1393,7 +1415,9 @@ class LiveSession:
         self.resumed = (self.deepy_dir / "session.json").is_file()
         from shared.deepy.config import get_deepy_runtime_config
         from shared.remote_llm.config import is_remote_engine, resolve_role_engine
-        self.engine = avatar_engine(self.store.config())
+        config = self.store.config()
+        self.engine_setting = config["deepy_engine"]
+        self.engine = avatar_engine(config)
         self.remote = self.engine is None and is_remote_engine(resolve_role_engine(get_deepy_runtime_config(), "deepy"))
         self.keep_models = False  # normal End Session and switching keep the models, failures release them
         self.unload_video = False
@@ -1535,6 +1559,7 @@ class LiveSession:
         return {"started": datetime.datetime.now().isoformat(timespec="seconds"), "avatar_model": model_type, "refinement": options["refinement"],
                 "text_encoder": TEXT_ENCODERS["w4a8" if encoder else "int8"][0], "voice_weights": voice_weights(config, self.plugin.server_config),
                 "memory_profile": profile, "video_quality": RESOLUTIONS[config["resolution"]], "made_at": made, "upsampling": upsampling or None,
+                "upscaler": config["upscaler"], "rendering": config["upscaling"],
                 "kv_cache": video_kv_cache(config, self.service.render_config), "idle_kv": idle_cache_modes(config, self.service.render_config),
                 "idle_animation": config["idle_animation"],
                 "deepy": resolve_role_engine(deepy, "deepy"), **({} if self.remote else {"deepy_quantization": deepy.get("prompt_enhancer_quantization"),

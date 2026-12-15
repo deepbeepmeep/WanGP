@@ -22,10 +22,10 @@ from starlette.concurrency import run_in_threadpool
 from shared.utils.app_outputs import extract_thumbnail, preview_path
 from shared.utils.gallery_sources import APP_EXTENSIONS
 
-from .engine import auto_profile_text, deepy_engine_choice, face_spec
+from .engine import auto_profile_text, deepy_engine_choice, face_spec, render_plan
 from .presets import USER_VOICES, VOICES
 from .recorder import clip_video
-from .store import IDLE_SETTINGS, MAX_GROUP, MEMORY_CHOICES, RENDER_MODES, RESOLUTIONS, WEB, WHILE_WORKING_CHOICES, saved_upscaling
+from .store import IDLE_SETTINGS, MAX_GROUP, MEMORY_CHOICES, RENDER_MODES, RESOLUTIONS, UPSCALERS, WEB, WHILE_WORKING_CHOICES, saved_upscaling
 
 GALLERY = Path(__file__).resolve().parents[2] / "shared" / "gradio"
 GUIDE = Path(__file__).resolve().parents[2] / "docs" / "AVATAR.md"
@@ -55,6 +55,7 @@ class ConfigUpdate(BaseModel):
     voice_weights: str | None = None
     text_encoder: str | None = None
     upscaling: str | None = None
+    upscaler: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -139,7 +140,7 @@ def create_app(service) -> FastAPI:
 
     def avatar_choices(config=None):
         """The choices of the avatar's settings, from their sources: its model's KV Cache setting and WanGP's memory profiles."""
-        from .engine import deepy_engine_choices, deepy_ram_advice, dlss_install_advice, face_model, idle_cache_modes, text_encoder_choices, upscaling_choices, video_kv_choices, voice_choices, w4_kernels_advice, weights_choices
+        from .engine import deepy_engine_choices, deepy_ram_advice, dlss_install_advice, face_model, idle_cache_modes, text_encoder_choices, upscaler_choices, upscaling_choices, video_kv_choices, voice_choices, w4_kernels_advice, weights_choices
         config = config or store.config()
         server_config = service.render_config
         idle = idle_cache_modes({**config, **dict.fromkeys(IDLE_SETTINGS, "auto")}, server_config)
@@ -152,11 +153,12 @@ def create_app(service) -> FastAPI:
         return {"kv_caches": video_kv_choices(config, server_config, kv_cache["choices"]),
                 "deepy_engine_choices": deepy_engine_choices(),
                 "voice_choices": voice_choices(server_config),
+                "upscaler_choices": upscaler_choices(config, server_config),
                 "idle_auto": idle["audio"],
                 "idle_choices": idle_choices,
                 "memory_profiles": [{"label": f"Auto: {auto_profile_text(config, server_config)}", "value": "auto"}, *({"label": label, "value": value} for label, value in service.plugin.memory_profile_choices)], "memory_choices": MEMORY_CHOICES,
                 "while_working_choices": WHILE_WORKING_CHOICES, "weights_choices": weights_choices(server_config), "text_encoder_choices": text_encoder_choices(config, server_config), "upscaling_choices": upscaling_choices(config, server_config),
-                "start_advice": [advice for advice in (w4_kernels_advice(config, server_config), dlss_install_advice(),
+                "start_advice": [advice for advice in (w4_kernels_advice(config, server_config), dlss_install_advice(config, server_config),
                                                        deepy_ram_advice(config, server_config)) if advice]}
 
     @app.post("/api/settings-preview")
@@ -165,7 +167,11 @@ def create_app(service) -> FastAPI:
         draft = store.config()
         if update.upscaling not in (None, "auto") and update.upscaling not in RENDER_MODES:
             raise ValueError(f"Unknown rendering mode: {update.upscaling}")
-        for key in ("memory_profile", "upscaling", "weights", "resolution", "deepy_engine"):
+        if update.upscaler is not None and update.upscaler not in UPSCALERS:
+            raise ValueError(f"Unknown upscaler: {update.upscaler}")
+        if update.resolution is not None and update.resolution not in RESOLUTIONS:
+            raise ValueError(f"Unknown resolution: {update.resolution}")
+        for key in ("memory_profile", "upscaling", "upscaler", "weights", "resolution", "deepy_engine"):
             value = getattr(update, key)
             if value is not None:
                 draft[key] = value
@@ -174,7 +180,7 @@ def create_app(service) -> FastAPI:
     def avatars():
         """Every avatar, with the shape of its video (width / height: the portrait fitted to the Video Quality, as its runs are made), which
         the page's card takes."""
-        from .engine import face_model, render_plan
+        from .engine import face_model
         config = store.config()
         server_config = service.render_config
         resolution, model_type = render_plan(config, server_config)[0], face_model(config, server_config)[0]
@@ -188,8 +194,8 @@ def create_app(service) -> FastAPI:
         if config["deepy_engine"] == "bonsai":
             config["deepy_engine"] = deepy_engine_choice("bonsai")
         choices = avatar_choices(config)
-        if config["upscaling"] not in {option["value"] for option in choices["upscaling_choices"]}:
-            config["upscaling"] = "auto"  # a DLSS mode saved on a different PC
+        if any(c.get("disabled") and c["value"] == config["upscaler"] for c in choices["upscaler_choices"]):
+            config["upscaler"] = "auto"  # A DLSS preference saved on a different PC.
         casts = {"solo": [config["solo"]], "group": config["group"]}
         return {"config": config, "avatars": avatars(), "voices": [{"id": key, **value} for key, value in VOICES.items()], "resolutions": list(RESOLUTIONS),
                 "you": store.you(), "user_voices": [{"id": key, "label": value["label"]} for key, value in USER_VOICES.items()],
@@ -223,16 +229,17 @@ def create_app(service) -> FastAPI:
             if name in fields and fields[name] not in options:
                 raise ValueError(f"Unknown {name.replace('_', ' ')}: {fields[name]}")
         for name, key in (("kv_cache", "kv_caches"), ("memory_profile", "memory_profiles"), ("memory", "memory_choices"), ("while_working", "while_working_choices"),
-                          ("deepy_engine", "deepy_engine_choices"), ("voice_weights", "voice_choices"),
+                          ("deepy_engine", "deepy_engine_choices"), ("voice_weights", "voice_choices"), ("upscaler", "upscaler_choices"),
                           ("weights", "weights_choices"), ("text_encoder", "text_encoder_choices"), ("upscaling", "upscaling_choices")):
-            if name in fields and fields[name] not in [choice["value"] for choice in choices[key]]:
+            if name in fields and fields[name] not in [choice["value"] for choice in choices[key] if not choice.get("disabled")]:
                 raise ValueError(f"Unknown {name.replace('_', ' ')}: {fields[name]}")
         with service.run_lock:
             before = store.config()
             after = store.update(**fields)
             server_config = service.render_config
             reload_model = face_spec(before, server_config) != face_spec(after, server_config)
-            if reload_model or any(before[key] != after[key] for key in ("kv_cache", "upscaling", "resolution", "memory_profile", *IDLE_SETTINGS)):
+            if reload_model or render_plan(before, server_config) != render_plan(after, server_config) or any(
+                    before[key] != after[key] for key in ("kv_cache", "upscaling", "resolution", "memory_profile", *IDLE_SETTINGS)):
                 service.avatar_settings_changed(unload=reload_model)
             if before != after and service.session is not None:
                 service.session.reset_pacing()

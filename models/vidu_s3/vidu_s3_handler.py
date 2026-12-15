@@ -136,8 +136,8 @@ class family_handler:
             # the refiner's at small sizes only (avatar_model.REFINER_GRAPH_FRAME_TOKENS)
             "cuda_graphs": ["transformer", "transformer2"],
             "streaming_output": True,  # each 0.5 s chunk is shown live (a video gallery item playing the stream), the recording is the output
-            # DLSS applied by the model to each chunk it makes (the live view and the recording show it); the only upsamplers offered
-            "model_upsamplers": {"spatial": ["dlss5"], "temporal": ["dlssg"]},
+            # Applied as each chunk is made, for both live view and the recording.
+            "model_upsamplers": {"spatial": "realtime", "temporal": "realtime"},
             "supports_early_stop": True,
             "image_prompt_types_allowed": "S",  # the portrait: the first frame
             "any_audio_prompt": True,

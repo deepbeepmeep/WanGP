@@ -738,8 +738,16 @@ Create a portrait for an introduction video, generate a short speech explaining 
 In the Deepy web app open **Settings → Performance Diagnostics**. These local Deepy Prime tests also run inside Avatar diagnostics with the engine selected for Avatar.
 
 - **Quick Diagnosis** uses a temporary session and a fixed prompt. It measures the first and warm passes, separates prefill setup from prompt processing, then pauses for a simulated tool, reacquires the GPU, restores the context and decodes again. It runs no generated tools.
-- **Full Diagnosis** also tests a longer prompt, repeats the short prompt and compares warm decoding with speculation disabled if the selected engine uses it. Results depend on the prompt. A high acceptance rate alone does not establish a speedup.
+- **Full Diagnosis** also tests a longer prompt, repeats the short prompt and compares warm decoding with speculation disabled if the selected engine uses it. It compares resuming straight into generation with reading 64 new tokens first, as happens after a tool returns a result. Both tests end with the same prompt. Results depend on the prompt. A high acceptance rate alone does not establish a speedup.
 - **Diagnose Next Reply** traces an actual local turn. Send a message after arming it. The exclusive times count each interval once. The timeline shows nested calls and should not be added up. The storage check can include restoring model weights. A long storage check alone does not establish graph recapture.
+
+Compare **First output ms** with **Remaining tokens/s** to see whether a slow start accounts for a low average. The first output can contain several tokens with speculative decoding. For mixture-of-experts models, **GPU experts %** shows the percentage of experts with a copy in VRAM at each stage. The live test reports this for the first action of the reply.
+
+Check **Deepy model** before comparing machines. The **Deepy** section lists both the selected settings and the values loaded for that run. **Loaded speculation** identifies native MTP, a separate drafter such as DFlash2, or disabled. Draft counts are limits and individual passes can use fewer tokens. **Loaded weights**, **Loaded KV cache**, context, thinking, compaction, CUDA graphs, memory policy and model-specific options are included. A separate **Without speculation** test leaves the main configuration intact.
+
+Bonsai 2.5 is a dense model and has no expert placement phase. Its smaller checkpoint leaves more room for the operating system to keep weights in RAM. On a mixture-of-experts model, weights can return to VRAM during the first prompt processing or decode after the context has been restored.
+
+In the isolated tests, **System disk reads MiB** covers model acquisition. **Suffix system disk reads MiB** and **Decode system disk reads MiB** cover the new prompt tokens and generation separately. A value near zero during a reload suggests the weights were already in memory. These counters include other programs and appear only when available. **Process reads MiB** can include data served from memory.
 
 Run isolated tests when idle. They can load checkpoints and release models, but leave your saved settings and chat intact. Cancel stops an isolated test at a safe boundary. Cancelling a live trace leaves the reply running.
 

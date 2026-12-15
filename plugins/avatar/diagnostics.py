@@ -9,8 +9,9 @@ import numpy as np
 from shared import diagnostics
 from shared.diagnostics import probes, ms
 from shared.deepy import diagnostics as deepy
-from .engine import (AVATAR_RATE, CHUNK_FRAMES, CHUNK_SECONDS, FPS, SPEAKING, avatar_engine,
-                     face_spec, idle_cache_modes, render_plan, video_kv_cache, voice_weights)
+from .engine import (AVATAR_RATE, CHUNK_FRAMES, CHUNK_SECONDS, FPS, SPEAKING, avatar_engine, dlss_reason,
+                     face_spec, idle_cache_modes, render_mode, render_plan, selected_upscaler, video_kv_cache, voice_weights)
+from .store import UPSCALERS
 
 STAGES = {"audio": "Audio features", "speaker": "Speaker and KV", "directions": "Directions",
           "backboneLoad": "Transformer preload", "caption": "Caption", "references": "References",
@@ -35,13 +36,15 @@ def analyze(run, name, chunks, published, start, explain=True):
     times = [ms(p - published[0]) for p in published]
     gaps = [round(b - a, 2) for a, b in zip(times, times[1:])]
     budget = ms(CHUNK_SECONDS)
-    debt = max(t - i * budget for i, t in enumerate(times))
+    worst = max(range(len(times)), key=lambda i: times[i] - i * budget)
+    debt = times[worst] - worst * budget
     mean = round(times[-1] / len(gaps), 2) if gaps else None
     first = ms(published[0] - start)
     run.record(name, **{"Chunks": len(times), "First picture ms": first,
                        "Average gap ms": mean, "Median gap ms": round(median(gaps), 2) if gaps else None,
                        "P95 gap ms": sorted(gaps)[math.ceil(.95 * len(gaps))-1] if gaps else None,
                        "Published after first ms": times, "Minimum server buffer ms": round(debt, 1),
+                       "Tightest chunk (1-based)": worst + 1, "Due after first ms": worst * budget,
                        "Chunks per GPU turn": [c["size"] for c in chunks]})
     if chunks:
         run.record(name, **{"Before first audio read ms": ms(chunks[0]["read"] - start)})
@@ -63,9 +66,11 @@ def analyze(run, name, chunks, published, start, explain=True):
                        **{k: ms(v / samples[k]) for k, v in totals.items()})
     if explain and gaps:
         pace = "Keeps up on average" if mean <= budget else "Above budget on this sample"
+        where = (f"Chunk {worst + 1} of {len(times)} arrived {times[worst]:,.0f} ms after the first and was due at "
+                 f"{worst * budget:,.0f} ms. " if debt else "")
         run.finding(name + " · " + pace,
-                    f"{mean:,.0f} ms per {budget:.0f} ms of video after the first picture. "
-                    f"The worst cumulative delay required {debt:,.0f} ms of buffer before delivery.",
+                    f"{mean:,.0f} ms per {budget:.0f} ms of video after the first picture. {where}"
+                    f"Minimum server buffer {debt:,.0f} ms.",
                     f"The longest gap was {max(gaps):,.0f} ms. " + ("Frames arrived in batches." if any(c['size'] > 1 for c in chunks)
                     else "Video ran one chunk at a time."))
     return mean
@@ -99,8 +104,10 @@ def _voice(run, service, config):
 
 def _video(run, service, config, wave, name, count, joint=True, character="bruno", skip_upscale=False):
     from shared.utils import live_stream
+    from models.vidu_s3.avatar_model import REFINER_GRAPH_FRAME_TOKENS
     from models.vidu_s3.captions import build_avatar_caption
-    from mmgp import runtime
+    from models.vidu_s3.vidu_s3_model import backbone_preset, model_resolution
+    from mmgp import allocator, runtime
     run.progress("Testing Video · " + name)
     face, server = service.face, service.render_config
     portrait = service.store.avatar(character)["portrait"]
@@ -108,6 +115,16 @@ def _video(run, service, config, wave, name, count, joint=True, character="bruno
     if skip_upscale:
         upscale = ""
     size = face.size(portrait, resolution, face.model_type)
+    # The fitted portrait and Vidu's rounding determine the work, even at the same requested resolution.
+    height, width = size
+    h, w = model_resolution(width, height, backbone_preset(width, height))
+    tokens = (h // 16) * (w // 16)
+    scale = 2 if face.model.refiner is not None else 1
+    run.record(name, **{"Backbone pixels": f"{w}x{h}", "Backbone tokens per latent frame": tokens,
+                        "Decoded pixels before upscaling": f"{scale*w}x{scale*h}"})
+    if face.model.refiner is not None:
+        run.record(name, **{"Refiner tokens per latent frame": 4 * tokens,
+                            "Fits refiner graph size limit": 4 * tokens <= REFINER_GRAPH_FRAME_TOKENS})
     prompt = build_avatar_caption(SPEAKING, seconds=count * CHUNK_SECONDS)
     feed, placeholder = live_stream.create_feed(rate=AVATAR_RATE, channels=2, lead=None)
     chunks, published = [], []
@@ -136,6 +153,7 @@ def _video(run, service, config, wave, name, count, joint=True, character="bruno
         feed.listener = listener
         feed.push(np.resize(wave, round(count * CHUNK_SECONDS * AVATAR_RATE)), line=object() if joint else None)
         before = probes.io_counters()
+        recoveries = allocator.stats()["recoveries"] if allocator.active == "vmm" else None
         start = time.perf_counter()
         face.generate(portrait, placeholder, prompt, resolution, 42, 1 + count * CHUNK_FRAMES, video_kv_cache(config, server),
                       upscale, idle_kv=idle_cache_modes(config, server), size=size)
@@ -143,6 +161,8 @@ def _video(run, service, config, wave, name, count, joint=True, character="bruno
         if len(published) != count:
             raise RuntimeError(f"Expected {count} video chunks, got {len(published)}")
         run.record(name, **probes.io_delta(before))
+        if recoveries is not None:
+            run.record(name, **{"Allocator recoveries during video": allocator.stats()["recoveries"] - recoveries})
         return analyze(run, name, chunks, published, start, name in ("Warm video", "Long video"))
     finally:
         feed.close()
@@ -153,7 +173,10 @@ def _test(run, service):
     config, server = service.store.config(), service.render_config
     spec = face_spec(config, server)
     run.record("Avatar", Model=spec[0], Profile=spec[2], Rendering=spec[3]["refinement"], Resolution=render_plan(config, server)[0],
-               **{"Video KV": video_kv_cache(config, server), "Text encoder": spec[1] or "INT8",
+               **{"Requested resolution": config["resolution"], "Rendering setting": config["upscaling"], "Deepy engine setting": config["deepy_engine"],
+                  "Effective mode": render_mode(config, server).label, "DLSS available": not bool(dlss_reason()),
+                  "Upscaler setting": config["upscaler"],
+                  "Video KV setting": config["kv_cache"], "Video KV": video_kv_cache(config, server), "Text encoder": spec[1] or "INT8",
                   "Voice": voice_weights(config, service.plugin.server_config), "Upsampling": render_plan(config, server)[1] or "Off"})
     client = service.plugin.deepy
     probes.describe(run)
@@ -190,8 +213,9 @@ def _test(run, service):
                     run.finding("No joint passes observed", "The automatic run used single reads. The repeat measures normal run-to-run variation.")
                 _video(run, service, config, wave, "Long video", 30)
                 if render_plan(config, server)[1]:
-                    plain = _video(run, service, config, wave, "Without DLSS", 8, skip_upscale=True)
-                    run.finding("Upscaling comparison", f"Same generation size. With DLSS {warm:.0f} ms per chunk, without {plain:.0f} ms. "
+                    name = UPSCALERS[selected_upscaler(config)]
+                    plain = _video(run, service, config, wave, f"Without {name}", 8, skip_upscale=True)
+                    run.finding("Upscaling comparison", f"Same generation size. With {name} {warm:.0f} ms per chunk, without {plain:.0f} ms. "
                                 "The unscaled output is smaller.")
                 _video(run, service, config, wave, "Different portrait", 8, character="gizmo")
         finally:
@@ -212,8 +236,9 @@ def begin(session, marks):
             config = get_deepy_runtime_config()
             deepy.settings(run, session.engine.apply(config) if session.engine else config)
             settings = session._settings()
+            run.record("Avatar", **{"Deepy engine setting": session.engine_setting})
             run.record("Avatar", **{k: settings[k] for k in ("avatar_model", "refinement", "text_encoder", "voice_weights", "memory_profile",
-                                                              "made_at", "upsampling", "kv_cache", "idle_kv")})
+                                                              "video_quality", "rendering", "made_at", "upscaler", "upsampling", "kv_cache", "idle_kv")})
         except Exception:
             run.finish("error", "Could not read the current settings")
 

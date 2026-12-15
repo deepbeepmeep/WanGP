@@ -74,7 +74,7 @@ class Recorder:
                 start <= t < end + (1.0 if open_ else LISTEN_SECONDS) for start, end, open_ in self.windows[-3:])
 
     def after_clip(self, end, callback):
-        """The clip ends just before end. DLSS and JPEG encoding can still be finishing on other threads."""
+        """The clip ends just before end. Upscaling and JPEG encoding can still be finishing on other threads."""
         stamp = (math.ceil(end * self.fps - 1e-6) - 1) / self.fps
         with self.lock:
             if self._written + .0001 < stamp and not self._audio.closed:

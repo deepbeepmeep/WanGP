@@ -1268,6 +1268,8 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
                 if parameter.get("required"):  # as catalog.normalize_parameters enforces it, a UI default (an empty image list) included
                     required.append(name)
             actions[process["id"]] = action_def(process["description"], properties, required)
+            if "realtime" in process:
+                actions[process["id"]]["realtime"] = process["realtime"]
             actions[process["id"]]["limitations"] = f"Execute with the concrete media ID or authorized path as the top-level media, beside action and arguments; job controls ({', '.join(postprocess_controls)}) go at the top level too. " + wait_help
             if dimensions and process["type"] == catalog.PROCESS_TYPE_SPATIAL_UPSAMPLING and "enum" in properties.get("multiplier", {}):
                 actions[process["id"]]["approximate_output_dimensions"] = {f"{multiplier:g}": f"{round(dimensions[0] * multiplier)}x{round(dimensions[1] * multiplier)}" for multiplier in properties["multiplier"]["enum"]}
@@ -1280,6 +1282,8 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         response = invocation(actions, action, arguments, signatures=signatures, seen=contracts_seen)
         if response is not None:
             response["media_type"] = kind
+            if kind == "video" and response["status"] == "discovery":
+                response["realtime"] = [name for name, definition in actions.items() if definition.get("realtime")]
             return response
         if not concrete:
             raise ValueError("Execution requires a concrete Gallery media ID or authorized path as the top-level media, not a media type.")

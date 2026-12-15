@@ -20,8 +20,7 @@ RESOLUTIONS = {"480p": "480x832", "540p": "544x960", "720p": "720x1280"}
 SAMPLE_SECONDS, SAMPLE_MIN_SECONDS = 60, 3  # a custom voice sample: kept up to the speaker encoder's 60 s; shorter than 3 s, refused
 # kv_cache: Auto or a precision from the model definition; memory_profile: the avatar's MMGP memory profile
 # (WanGP's choices), Profile 1 by default: its blocks kept in VRAM by the dynamic preload, every model of a chunk loaded beside the others
-# weights / text_encoder / upscaling: the avatar's Weights, Text Encoder, Rendering settings (WEIGHTS,
-# TEXT_ENCODERS, UPSCALING), Auto by default (engine.auto_weights / auto_text_encoder / auto_upscaling)
+# Rendering chooses refinement and scale. Upscaler chooses the spatial processor when that mode enlarges the video.
 # user_name / user_about / user_voice: About You (the user's name and few words about them for the characters, and the voice of the requests
 # they typed in an exported conversation: a stock voice of USER_VOICES or "sample", their own voice sample)
 IDLE_KV = {"auto": "Auto", "keep": "Keep in VRAM", "bf16": "RAM (16-bit, Exact)", "int8": "RAM (INT8, Lossy)", "q4": "RAM (Q4, Lossy)"}
@@ -32,7 +31,7 @@ DEEPY_ENGINES = {"auto": "Auto", "current": "Use Current Deepy Engine",
                  "bonsai_no_mtp": "Qwen3.8 Bonsai 2.5 without MTP (64 / 8 GB)"}
 DEFAULTS = {"mode": "solo", "solo": "zoe", "group": ["zoe", "jack", "gizmo"], "resolution": "480p", "custom": [], "user_name": "", "user_about": "", "user_voice": "you_male", "idle_animation": True,
             "kv_cache": "auto", "memory_profile": "auto", "memory": "off", "while_working": "finish", "weights": "auto", "text_encoder": "auto",
-            "upscaling": "auto", "deepy_engine": "auto", "voice_weights": "auto", **dict.fromkeys(IDLE_SETTINGS, "auto")}
+            "upscaling": "auto", "upscaler": "auto", "deepy_engine": "auto", "voice_weights": "auto", **dict.fromkeys(IDLE_SETTINGS, "auto")}
 VOICE_WEIGHTS = {"bf16": "Original (BF16)", "nvfp4": "NVFP4 + Q4 Residual", "w4a8": "W4A8 + Q4 Residual"}
 
 
@@ -67,26 +66,30 @@ class RenderMode(NamedTuple):
     detail: str
     refinement: str
     share: float  # fraction of the requested size before Direct Decode halves both dimensions
-    dlss: float | None = None
+    scale: float | None = None
+
+    def with_upscaler(self, name):
+        return self._replace(label=self.label.format(upscaler=name), detail=self.detail.format(upscaler=name))
 
     def size(self, resolution):
         return tuple(round(int(value) * self.share / 16) * 16 for value in RESOLUTIONS[resolution].split("x"))
 
 
+UPSCALERS = {"auto": "Auto", "dlss5": "DLSS", "fsrcnn": "FSRCNN"}
 UPSCALING = {
     "quality": RenderMode("Quality", "Runs the full refiner at the selected video size for the most detail.", "full", 1),
-    "balanced": RenderMode("Balanced", "Runs the refiner at half size. DLSS ×2 restores the selected size.", "full", 0.5, 2),
-    "fast": RenderMode("Fast", "Skips the refiner and uses DLSS ×2 to restore the selected size. Less detail, shorter waits when streaming weights.", "direct", 1, 2),
-    "maximum_speed": RenderMode("Maximum Speed", "Skips the refiner and DLSS. The browser enlarges a quarter-size video. Fine details look softer.", "direct", 0.5),
+    "balanced": RenderMode("Balanced", "Runs the refiner at half size. {upscaler} ×2 restores the selected size.", "full", 0.5, 2),
+    "fast": RenderMode("Fast", "Skips the refiner and uses {upscaler} ×2 to restore the selected size. Less detail, shorter waits when streaming weights.", "direct", 1, 2),
+    "maximum_speed": RenderMode("Maximum Speed", "Skips the refiner and upscaler. The browser enlarges a quarter-size video. Fine details look softer.", "direct", 0.5),
 }
 # Keep exact manual combinations saved by earlier versions without adding all of them to the new menu.
 SAVED_UPSCALING = {
-    "two_thirds": RenderMode("Balanced (⅔ + DLSS ×1.5)", "Runs the refiner at two thirds of the selected size and enlarges the video with DLSS ×1.5.", "full", 2 / 3, 1.5),
-    "dlss2": RenderMode("Quality + DLSS ×2", "Runs the full refiner and doubles the selected video size with DLSS.", "full", 1, 2),
-    "half_native": RenderMode("Half Size Without DLSS", "Runs the refiner at half size and lets the browser enlarge the result.", "full", 0.5),
-    "direct": RenderMode("Direct Decode Without DLSS", "Skips the refiner and produces a half-size video without DLSS.", "direct", 1),
-    "direct_two_thirds": RenderMode("Direct Decode (⅔ + DLSS ×1.5)", "Skips the refiner and uses DLSS ×1.5 for a half-size video.", "direct", 2 / 3, 1.5),
-    "direct_half": RenderMode("Direct Decode (½ + DLSS ×2)", "Skips the refiner and uses DLSS ×2 for a half-size video.", "direct", 0.5, 2),
+    "two_thirds": RenderMode("Balanced (⅔ + {upscaler} ×1.5)", "Runs the refiner at two thirds of the selected size and enlarges the video with {upscaler} ×1.5.", "full", 2 / 3, 1.5),
+    "dlss2": RenderMode("Quality + {upscaler} ×2", "Runs the full refiner and doubles the selected video size with {upscaler}.", "full", 1, 2),
+    "half_native": RenderMode("Half Size Without Upscaling", "Runs the refiner at half size and lets the browser enlarge the result.", "full", 0.5),
+    "direct": RenderMode("Direct Decode Without Upscaling", "Skips the refiner and produces a half-size video without upscaling.", "direct", 1),
+    "direct_two_thirds": RenderMode("Direct Decode (⅔ + {upscaler} ×1.5)", "Skips the refiner and uses {upscaler} ×1.5 for a half-size video.", "direct", 2 / 3, 1.5),
+    "direct_half": RenderMode("Direct Decode (½ + {upscaler} ×2)", "Skips the refiner and uses {upscaler} ×2 for a half-size video.", "direct", 0.5, 2),
 }
 RENDER_MODES = {**UPSCALING, **SAVED_UPSCALING}
 
@@ -163,6 +166,8 @@ class AvatarStore:
         config["weights"] = config["weights"] if config["weights"] in WEIGHTS else "auto"
         config["text_encoder"] = config["text_encoder"] if config["text_encoder"] in TEXT_ENCODERS else "auto"
         config["upscaling"] = saved_upscaling(data)
+        if not isinstance(config["upscaler"], str) or config["upscaler"] not in UPSCALERS:
+            config["upscaler"] = "auto"
         if config["voice_weights"] != "auto" and config["voice_weights"] not in VOICE_WEIGHTS:
             config["voice_weights"] = DEFAULTS["voice_weights"]
         if config["deepy_engine"] not in DEEPY_ENGINES and config["deepy_engine"] != "bonsai":  # legacy GPU-dependent choice

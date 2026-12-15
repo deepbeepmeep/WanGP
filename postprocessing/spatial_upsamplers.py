@@ -131,6 +131,7 @@ MULTIPLIER_SEPARATOR = "*"
 
 spatial_upsampler_handlers = [
     "postprocessing.lanczos.wgp_bridge.LanczosUpsampler",
+    "postprocessing.fsrcnn.wgp_bridge.FSRCNNUpsampler",
     "postprocessing.dlss5.spatial_upsampler.DLSS5SpatialUpsampler",
     "postprocessing.flashvsr.wgp_bridge.FlashVSRBridge",
     "postprocessing.relayvsr.wgp_bridge.RelayVSRBridge",

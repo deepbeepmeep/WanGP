@@ -58,6 +58,7 @@ class DLSSGTemporalUpsampler(api.SimpleScaleSuffixMixin):
         label = "DLSS Frame Generation" + (f" ({reason})" if reason else "")
         return {
             "name": "DLSS Frame Generation",
+            "realtime": True,
             "config_key": "dlssg",
             "pos": 10_000,
             "method_pos": {self.METHOD: 10_000},

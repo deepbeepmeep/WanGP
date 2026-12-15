@@ -1,5 +1,5 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
-"""Upsamplers a model applies itself to the frames it makes, model def "model_upsamplers": {"spatial": [methods], "temporal": [methods]}.
+"""Upsamplers a model applies itself to the frames it makes. Each model_upsamplers slot accepts "realtime" or explicit method IDs.
 WanGP offers only these methods in the model's Post Processing tab (Late Post Processing keeps all of them), passes the chosen values to
 generate() as model_upsampling and does not run them afterwards. The model opens a ModelUpsampling, which asks each chosen upsampler's
 handler for a stream of frames (open_stream), and hands it its frames a chunk at a time: a model that streams its output (a live view)
@@ -13,13 +13,28 @@ import threading
 import numpy as np
 import torch
 
+from .processor_status import handler_method_available, handler_realtime
+
 SLOTS = ("spatial", "temporal")
 
 
 def allowed_methods(model_def, slot: str) -> set[str] | None:
-    """The methods the model runs for a slot (None: the model runs none, WanGP offers all of them)."""
+    """Resolve at menu or validation time so extensions registered after model discovery participate."""
     methods = model_def.get("model_upsamplers", {}).get(slot)
-    return None if methods is None else set(methods)
+    if methods != "realtime":
+        return None if methods is None else set(methods)
+    if slot == "spatial":
+        from . import spatial_upsamplers as spatial
+        handlers = spatial.upsampler_handlers(spatial.UPSAMPLER_TYPE_POSTPROCESSING)
+    else:
+        from . import temporal_upsamplers as temporal
+        handlers = temporal.registered_temporal_upsamplers()
+    allowed = set()
+    for handler in handlers:
+        definition = handler.query_upsampler_def() if slot == "spatial" else handler.query_temporal_upsampler_def()
+        if handler_realtime(handler, definition):
+            allowed.update(method for _, method in definition["methods"] if handler_method_available(handler, method))
+    return allowed
 
 
 def _split(value, slot: str):

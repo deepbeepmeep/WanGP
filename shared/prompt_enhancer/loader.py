@@ -232,6 +232,9 @@ def load_prompt_enhancer_runtime(process_files_def, enhancer_enabled: int, qwen_
         runtime.image_caption_model.eval()
         runtime.pipe_models["vision_tower_model"] = vision_tower_model
         runtime.pipe_models["embedding_model"] = caption_embedding_model
+        # Keep the resolved variant and weight format for diagnostics, without the checkpoint path.
+        runtime.llm_model._prompt_enhancer_variant = qwen35_variant
+        runtime.llm_model._prompt_enhancer_quantization = quantization
         runtime.llm_model._mm_pinned_pool = True  # the prompt enhancer's and Deepy Prime's language model decodes token by token: its blocks enter MMGP's pinned pool
         # Deepy's Keep in Reserved RAM: pinned for good and never given back to other models' RAM needs ("experts": its expert banks too)
         from shared.deepy.config import deepy_reserved_ram, deepy_reserved_ram_attributes, get_deepy_runtime_config

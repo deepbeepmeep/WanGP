@@ -74,6 +74,7 @@ class DLSS5SpatialUpsampler(api.SimpleScaleSuffixMixin):
         label = "DLSS 5 Neural Rendering" + (f" ({reason})" if reason else "")
         return {
             "name": "DLSS 5 Neural Rendering",
+            "realtime": True,
             "upsampler_types": (api.UPSAMPLER_TYPE_POSTPROCESSING,),
             "media": ("video", "image"),
             "profile": api.UPSAMPLER_PROFILE_VIDEO,

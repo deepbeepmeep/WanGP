@@ -6,6 +6,26 @@ registered in `postprocessing/spatial_upsamplers.py`. Each upsampler declares it
 capabilities through a handler object; the registry owns dropdown state, value
 parsing, validation helpers, config nesting, downloads and dispatch.
 
+## Real-time video
+
+Vidu S3 Avatar, Vidu S3 Edit and WearAct use `"model_upsamplers": {"spatial": "realtime", "temporal": "realtime"}`.
+The live menus and generation validation resolve these slots from the registered handlers. Late Post Processing keeps the full list.
+A slot can still specify an explicit list of method IDs.
+
+For a real-time video processor, declare `"realtime": true` in `query_upsampler_def()` or `query_temporal_upsampler_def()`
+and implement `open_stream(value, width, height, fps, parameter_values)`. The stream exposes `output_width`, `output_height`,
+`frame_multiplier`, `warmup()`, `process_frames(frames, emit=None)` and `release()`. Consume contiguous chunks of RGB byte
+frames in order. Return the processed frames or publish each piece through `emit` and return the frame count. Maintain any
+history across calls. An optional `restart()` resets history when Avatar hands off a matching spatial stream to another turn.
+
+Deepy's `wangp_postprocess(media="video")` lists available live method IDs under `realtime`. The action contract and the
+processor catalog report a boolean for each upsampler. Installation status is separate. A real-time processor supports
+streaming, though its speed on a given GPU depends on frame size and the workload alongside it.
+
+**FSRCNN** supports ×1.5 and ×2 for images and video. It runs the [original FSRCNN network](https://github.com/Saafke/FSRCNN_Tensorflow)
+at ×2 on luminance, resizes that result for ×1.5 and interpolates color and alpha at the output size. The
+[converted FP16 weights and license](https://huggingface.co/DeepBeepMeep/Wan2.1/tree/main/FSRCNN) download on demand.
+
 ## Upsampler types
 
 **MiniMax H3 VAE** is available in Spatial Upsampling during H3 video or image

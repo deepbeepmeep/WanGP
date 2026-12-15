@@ -15,7 +15,7 @@ Use **Reference Image** for one clear photo of the garment. The person and their
 - **Use Selected Resolution** keeps your chosen width and height. Match them to the video to minimize cropping.
 - **Match Garment Photo Aspect Ratio** uses the photo's shape within WanGP's resolution budget or outer box. A square photo can produce a square video. The global fixed **Output Resolution** setting overrides this choice.
 
-Use 480 × 832 for portrait, 640 × 640 for square or 832 × 480 for landscape. The 480p checkpoint can produce severe edge artifacts at larger native sizes. For larger output on supported hardware, use DLSS 5 Neural Rendering at 1.5× in Post Processing.
+Use 480 × 832 for portrait, 640 × 640 for square or 832 × 480 for landscape. The 480p checkpoint can produce severe edge artifacts at larger native sizes. For larger output, try FSRCNN at 1.5× or DLSS 5 Neural Rendering on supported hardware in Post Processing.
 
 **Video Encoder** defaults to **Wan 2.2**. Choose **Tiny VAE** for faster camera and video edits. Cameras use the newest captured frame immediately. Files read three frames ahead to keep the edit aligned with the video. Fast motion and fine details can change. **VAE Tiling** limits the encoder's working memory. Both encoders work with all three **Video Decoder** choices and use Wan 2.2 for the garment photo.
 
@@ -28,14 +28,14 @@ Select **Start a Realtime Session** in the empty video input, choose a camera an
 - **Presets → Live Low Latency** selects Profile 3/3+ or 1 with CUDA graphs, four frames per update and the newest preview frame. It keeps your FPS choice.
 - **Frames per Update** defaults to **Auto**. Cameras use four frames and files use eight. Four is experimental and can change motion or skip more input frames on slower hardware.
 - **Live Preview** normally plays each batch smoothly. **Latest Frame** immediately shows the newest result once per update. It lowers delay at the cost of fewer preview frames. The recording still includes every generated frame.
-- **Live Stats** shows the interval between completed updates and the median delay from capture to transmission. For low latency, start with Profile 1 or 3 (dynamic preload), CUDA graphs, LightVAE at 480p and DLSS off. **Early Stop** saves the edited part. **Abort** discards it.
+- **Live Stats** shows the interval between completed updates and the median delay from capture to transmission. For low latency, start with Profile 1 or 3 (dynamic preload), CUDA graphs, LightVAE at 480p and upsampling off. **Early Stop** saves the edited part. **Abort** discards it.
 - **KV Cache** controls how previous frames are stored. BF16 preserves the original detail. INT8 uses about half the space for those frames and Q4 uses 28%. Lower precision can change motion or fine details. The garment and text keep their original precision.
 
-### DLSS in Post Processing
+### Real-time Upsampling in Post Processing
 
-On supported hardware, choose **DLSS 5 Neural Rendering** to refine or enlarge the picture, **DLSS Frame Generation** to add frames between edits, or both. For example, 2× frame generation turns a 22 fps file edit into a 44 fps video. The live view and recording both show the result.
+Choose **FSRCNN** to enlarge the picture by ×1.5 or ×2. On supported hardware, choose **DLSS 5 Neural Rendering** to refine or enlarge the picture, **DLSS Frame Generation** to add frames between edits, or both. For example, 2× frame generation turns a 22 fps file edit into a 44 fps video. The live view and recording both show the result.
 
-DLSS takes extra GPU time. A live camera may skip more input frames. For other upsamplers, use **Late Post Processing** on the saved video.
+Upsampling takes extra GPU time. A live camera may skip more input frames. For other upsamplers, use **Late Post Processing** on the saved video.
 
 [WearAct-480p weights](https://huggingface.co/TaobaoTmall-AlgorithmProducts/WearAct-480p) by Taobao & Tmall Algorithm Team, CC BY-NC-ND 4.0."""
 
@@ -99,7 +99,7 @@ def definition(model_def):
                        "Temporal upsampling acts on the edited frames. Model Default selects 22 fps. "
                        "Set `custom_settings.live_stats` to `on` for preview-only stats. `custom_settings.kv_cache` selects "
                        "`bf16` (default), `int8` or `q4` for previous video frames. Lower precision trades detail for memory. "
-                       "Optional DLSS applies to the live view and recording. Use `spatial_upsampling` (e.g. `dlss5*2`) to enlarge "
+                       "For live view and recording choose realtime upsamplers from video post-processing discovery. Use `spatial_upsampling` (e.g. `fsrcnn*2`) to enlarge "
                        "the picture and/or `temporal_upsampling` (e.g. `dlssg*2`) to interpolate frames on supported hardware. "
                        "Count `video_length` at the selected FPS before upsampling. Other upsamplers require Late Post Processing.",
         **model_def,

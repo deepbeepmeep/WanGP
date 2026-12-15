@@ -9,15 +9,67 @@ from shared.diagnostics import ms, probes
 
 
 def settings(run, config):
-    from .config import engine_key
-    from shared.remote_llm.config import is_remote_engine
-    engine, _, weights, context, kv, (method, tokens) = engine_key(config)
+    """Only export inference settings. The complete server configuration can contain credentials and prompts."""
+    from . import config as cfg
+    from shared.prompt_enhancer.assets import BONSAI_MODELS
+    from shared.remote_llm.config import (DEEPY_ENGINE_CHOICES, ENGINE_INKLING2_MINI, ENGINE_QWEN38_27B,
+                                          ENGINE_QWEN38_FLASH_NEXT, ENGINE_QWEN4_35B_A3B, is_remote_engine)
+    engine, _, weights, context, kv, (method, tokens) = cfg.engine_key(config)
     if is_remote_engine(engine):
-        run.record("Deepy", Engine="Remote")
+        run.record("Deepy", Engine="Remote", Provider=engine)
         return engine
-    run.record("Deepy", Engine=engine, Weights=weights, **{"Context limit": context, "KV cache": kv, "Speculation": method,
-                                                        "Draft length": tokens if tokens is not None else "Auto"})
+    model = next((label.partition(" (")[0] for label, key in DEEPY_ENGINE_CHOICES if key == engine), engine)
+    if engine == ENGINE_QWEN38_27B:
+        model = BONSAI_MODELS.get(weights, model)
+    keep = cfg.deepy_reserved_ram(config)
+    options = {
+        "KV caches kept": cfg.normalize_deepy_kept_kv_caches(config.get(cfg.DEEPY_KEPT_KV_CACHES_KEY)),
+        "Fast context reading": bool(config.get(cfg.DEEPY_FAST_CONTEXT_READING_KEY, False)),
+        "Compaction": cfg.normalize_deepy_compaction_type(config.get(cfg.DEEPY_COMPACTION_TYPE_KEY)),
+        "Compaction thinking": cfg.normalize_deepy_compaction_thinking(config.get(cfg.DEEPY_COMPACTION_THINKING_KEY)),
+        "Repetition penalty": cfg.normalize_deepy_repetition_penalty(config.get(cfg.DEEPY_REPETITION_PENALTY_KEY, cfg.DEEPY_REPETITION_PENALTY_DEFAULT)),
+    }
+    if engine in (ENGINE_QWEN38_FLASH_NEXT, ENGINE_QWEN4_35B_A3B):
+        options["Faster CPU experts"] = bool(config.get(cfg.DEEPY_FAST_CPU_EXPERTS_KEY, False))
+        options["Route tail skip"] = bool(config.get(cfg.DEEPY_ROUTE_TAIL_SKIP_KEY, False))
+    if engine == ENGINE_QWEN4_35B_A3B:
+        options["Qwen4 uncensored"] = bool(config.get(cfg.DEEPY_QWEN4_UNCENSORED_KEY, True))
+    if engine == ENGINE_INKLING2_MINI:
+        options["Loop contrast"] = bool(config.get(cfg.DEEPY_LOOP_CONTRAST_KEY, False))
+    run.record("Deepy", Model=model, Engine=engine, Weights=weights,
+               **{"Keep in Reserved RAM": keep, "Context limit": context, "KV cache": kv or "BF16", "Speculation": method,
+                  "Draft length": tokens if tokens is not None else "Auto"}, **options)
     return engine
+
+
+def loaded_settings(run, engine, model, section="Deepy"):
+    """Read resolved Auto decisions once per engine, including a separate non-speculative comparison."""
+    if "Loaded speculation" in run.details.get(section, {}):
+        return
+    enabled = bool(getattr(model, "_prompt_enhancer_speculative_decoding", False))
+    method = "mtp" if enabled else "disabled"
+    if enabled and getattr(model, "_block_draft", False):
+        method = getattr(getattr(model, "mtp", None), "method", "block draft")
+    values = {"VRAM policy": engine.vram_mode, "Thinking enabled": engine.thinking_enabled,
+              "Speculation loaded": enabled, "Loaded speculation": method}
+    for label, attr in (("Loaded variant", "_prompt_enhancer_variant"), ("Loaded weights", "_prompt_enhancer_quantization"),
+                        ("CUDA graphs enabled", "_prompt_enhancer_enable_cudagraph"), ("Triton enabled", "_prompt_enhancer_allow_vllm_kernels"),
+                        ("Dense prefill", "_prompt_enhancer_dense_prefill"), ("Context window", "_prompt_enhancer_min_model_len_hint")):
+        if (value := getattr(model, attr, None)) is not None:
+            values[label] = value
+    if hasattr(model, "_deepy_kv_cache_layout"):
+        values["Loaded KV cache"] = model._deepy_kv_cache_layout or "BF16"
+    if enabled:
+        values["Draft tokens"] = getattr(model, "_prompt_enhancer_speculative_tokens", None)
+        values["Draft tokens for sampling"] = getattr(model, "_prompt_enhancer_speculative_sampling_tokens", None)
+        values["Long draft tokens"] = getattr(model, "_prompt_enhancer_speculative_long_tokens", 0)
+        values["Adaptive draft count"] = bool(getattr(model, "_lm_engine_measured_drafts", False))
+    run.record(section, **values)
+    if section == "Deepy" and "Model" in run.details[section]:
+        row = run.details[section]
+        drafts = f" ({row['Draft tokens']} draft tokens)" if row.get("Draft tokens") else ""
+        run.finding("Deepy model", f"{row['Model']} · {row.get('Loaded weights', row['Weights'])} · {row['Context limit']:,} tokens · "
+                    f"KV {row.get('Loaded KV cache', row['KV cache'])} · speculation {method}{drafts} · keep in Reserved RAM {row['Keep in Reserved RAM']}")
 
 
 def counts(model):
@@ -122,16 +174,60 @@ def isolated(service):
         yield
 
 
+def experts(model, when):
+    """Share by expert count at this instant. No GPU work, placement or synchronization."""
+    from mmgp import runtime
+    share = runtime.resident_experts(model)
+    return {} if share is None else {"GPU experts % " + when: round(100 * share, 2)}
+
+
+def live_experts(run, model, when):
+    """Keep the first action of a traced turn. Later tools may change placement again."""
+    section = "Deepy · First action"
+    if run.mode == "next" and "GPU experts % " + when not in run.details.get(section, {}):
+        if values := experts(model, when):
+            run.record(section, **values)
+
+
+def _disk_delta(stage, before):
+    # Expert placement may wait until the first prefill or decode after acquisition.
+    # Report even a zero delta so cached reads can be distinguished from missing counters.
+    after = probes.disk_reads()
+    if before is None or after is None or after < before:
+        return {}
+    return {f"{stage} system disk reads MiB": round((after - before) / probes.MiB, 2)}
+
+
 def _decode(run, runtime, name):
     before = counts(runtime.model)
+    report = experts(runtime.model, "before decode")
+    first = None
+
+    def emitted(*, token_count, **_):
+        nonlocal first
+        if first is None and token_count:
+            first = time.perf_counter(), token_count
+            report.update(experts(runtime.model, "at first output"))
+
+    disk = probes.disk_reads()
     start = time.perf_counter()
     result = runtime.generate_action(phase="statement", seed=42, do_sample=False, temperature=0., top_p=1., top_k=1,
-                                     thinking_enabled=False, remaining_action_tokens=96, stop_requested=run.stop.is_set)
-    elapsed = time.perf_counter() - start
+                                     thinking_enabled=False, remaining_action_tokens=96, stop_requested=run.stop.is_set,
+                                     stream_callback=emitted, stream_interval_seconds=float("inf"))
+    end = time.perf_counter()
+    report.update(_disk_delta("Decode", disk))
+    elapsed = end - start
     run.check()
     rate = round(result.token_count / elapsed, 1)
     delta = {k: v - before[k] for k, v in counts(runtime.model).items()}
-    report = {"Decode ms": ms(elapsed), "Generated tokens": result.token_count, "Tokens/s": rate}
+    report.update({"Decode ms": ms(elapsed), "Generated tokens": result.token_count, "Tokens/s": rate})
+    report.update(experts(runtime.model, "after decode"))
+    if first:
+        # A speculative pass can deliver several tokens together. Exclude that whole group from the remaining rate.
+        arrived, tokens = first
+        report.update({"First output ms": ms(arrived - start), "First output tokens": tokens})
+        if result.token_count > tokens and end > arrived:
+            report["Remaining tokens/s"] = round((result.token_count - tokens) / (end - arrived), 1)
     if delta["target_passes"] > 0:
         report["Target passes"] = delta["target_passes"]
         report["Tokens/pass"] = round(result.token_count / delta["target_passes"], 2)
@@ -163,11 +259,12 @@ def _workload(run, service, label, full, hardware):
         before = probes.io_counters()
         start = time.perf_counter()
         rt = engine._acquire_runtime()
-        run.record(name, **{"GPU and model acquisition ms": ms(time.perf_counter()-start)}, **probes.io_delta(before))
+        run.record(name, **{"GPU and model acquisition ms": ms(time.perf_counter()-start)}, **probes.io_delta(before),
+                   **experts(rt.model, "after acquisition"))
         return rt
     try:
         runtime = acquire(label)
-        run.record(label, **{"VRAM policy": engine.vram_mode, "Speculation loaded": bool(getattr(runtime.model, "_prompt_enhancer_speculative_decoding", False))})
+        loaded_settings(run, engine, runtime.model, label)
         def trial(case, repeats):
             name = label + " · " + case
             run.progress(name)
@@ -200,30 +297,70 @@ def _workload(run, service, label, full, hardware):
             trial("Warm repeat", 12)
             run.finding(label + " · Context length", f"Decode at {len(ids)} tokens ran at {rate} tokens/s, at {len(long_ids)} tokens at {long_rate} tokens/s.")
             ids = long_ids
+        def handoff(name, prefix):
+            nonlocal runtime
+            scratch.rendered_token_ids = list(prefix)
+            run.record(name, **experts(runtime.model, "before pause"))
+            handoff_start = time.perf_counter()
+            engine._pause_runtime(pause_reason="tool")
+            pause = ms(time.perf_counter() - handoff_start)
+            runtime = None
+            runtime = acquire(name)
+            start = time.perf_counter()
+            mode = engine._restore_or_replay_session()
+            end = time.perf_counter()
+            run.record(name, **{"Pause ms": pause, "Context recovery ms": ms(end-start), "Recovery path": mode, "Context tokens": len(prefix),
+                                "Graph storage check": run.details.get("Deepy context", {}).get("Last graph storage check", "Not needed")},
+                       **experts(runtime.model, "after context recovery"))
+            return run.breakdown(handoff_start, end)
+
         run.progress(label + " · Testing Handoff")
-        # Save exactly the same prefix before measuring a decode after a tool pause.
         runtime.prime_context(ids, seed=42)
-        scratch.rendered_token_ids = list(ids)
-        handoff_start = start = time.perf_counter()
-        engine._pause_runtime(pause_reason="tool")
-        pause = ms(time.perf_counter() - start)
-        del runtime
         name = label + " · After tool pause"
-        runtime = acquire(name)
-        start = time.perf_counter()
-        mode = engine._restore_or_replay_session()
-        resume = ms(time.perf_counter() - start)
-        run.record(name, **{"Pause ms": pause, "Context recovery ms": resume, "Recovery path": mode, "Context tokens": len(ids),
-                            "Graph storage check": run.details.get("Deepy context", {}).get("Last graph storage check", "Not needed")})
+        breakdown = handoff(name, ids)
         resumed = _decode(run, runtime, name)
-        load = run.details[name]["GPU and model acquisition ms"]
-        breakdown = run.breakdown(handoff_start, start + resume / 1000)
+        row = run.details[name]
         major = max(breakdown, key=breakdown.get)
-        run.finding(label + " · GPU handoff", f"Pause {pause:,.0f} ms, acquire {load:,.0f} ms, context {mode} ({len(ids)} tokens) in {resume:,.0f} ms. "
+        onset = ""
+        if "Remaining tokens/s" in row:
+            onset = f" First output after {row['First output ms']:,.0f} ms, then {row['Remaining tokens/s']} tokens/s."
+        if "GPU experts % before decode" in row and "GPU experts % at first output" in row:
+            onset += (f" GPU experts at decode start and first output {row['GPU experts % before decode']:g}% "
+                      f"and {row['GPU experts % at first output']:g}%.")
+        run.finding(label + " · GPU handoff", f"Pause {row['Pause ms']:,.0f} ms, acquire {row['GPU and model acquisition ms']:,.0f} ms, "
+                    f"context {row['Recovery path']} ({len(ids)} tokens) in {row['Context recovery ms']:,.0f} ms. "
                     f"Largest interval · {major} ({breakdown[major]:,.0f} ms). "
-                    f"Warm {long_rate if full else rate} tokens/s, resumed {resumed} tokens/s.",
+                    f"Warm {long_rate if full else rate} tokens/s, resumed directly into decoding {resumed} tokens/s.{onset}",
                     "Compare the live reply's save, wait and resume intervals with these isolated costs.")
         run.record(label + " · Handoff (ms)", **breakdown)
+        if full and len(ids) > 64:
+            # A real tool returns new tokens. Keep the final prompt identical to the direct-resume trial.
+            prefix, suffix = ids[:-64], ids[-64:]
+            cases = []
+            for paused, title in ((False, "Warm suffix"), (True, "Resumed suffix")):
+                name = label + " · " + title
+                run.progress(name)
+                runtime.prime_context(prefix, seed=42)
+                if paused:
+                    handoff(name, prefix)
+                run.check()
+                before = experts(runtime.model, "before suffix")
+                disk = probes.disk_reads()
+                start = time.perf_counter()
+                runtime.append_suffix(suffix)
+                run.record(name, **{"Suffix tokens": len(suffix), "Suffix prefill ms": ms(time.perf_counter()-start)}, **before,
+                           **_disk_delta("Suffix", disk))
+                _decode(run, runtime, name)
+                cases.append(run.details[name])
+            warm_suffix, restored = cases
+            evidence = (f"Same final prompt, last {len(suffix)} tokens appended as after a tool. "
+                        f"Warm vs resumed prefill {warm_suffix['Suffix prefill ms']:,.0f} vs {restored['Suffix prefill ms']:,.0f} ms, "
+                        f"decode {warm_suffix['Tokens/s']} vs {restored['Tokens/s']} tokens/s.")
+            if "GPU experts % before suffix" in restored and "GPU experts % before decode" in restored:
+                evidence += (f" GPU experts before and after the resumed prefill {restored['GPU experts % before suffix']:g}% "
+                             f"and {restored['GPU experts % before decode']:g}%.")
+            run.finding(label + " · Resume with new input", evidence,
+                        "A longer first output can lower the average. Compare the remaining tokens per second in the report.")
         return rate
     finally:
         run.session = None

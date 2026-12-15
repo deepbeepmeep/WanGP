@@ -26,17 +26,25 @@ def memory():
     return data
 
 
+def disk_reads():
+    """System-wide bytes read from storage, including memory-mapped faults, when available."""
+    import psutil
+    disk = psutil.disk_io_counters()
+    return disk.read_bytes if disk else None
+
+
 def io_counters():
     import psutil
     process = psutil.Process()
-    disk = psutil.disk_io_counters()
-    return {"System disk reads MiB": (disk.read_bytes if disk else 0) // MiB,
+    disk = disk_reads()
+    return {"System disk reads MiB": disk / MiB if disk is not None else None,
             "Process reads MiB": process.io_counters().read_bytes // MiB,
             "Page faults (all kinds)": getattr(process.memory_info(), "num_page_faults", 0)}
 
 
 def io_delta(before):
-    return {k: v - before[k] for k, v in io_counters().items() if v != before[k]}
+    return {k: round(v - before[k], 2) for k, v in io_counters().items()
+            if v is not None and before[k] is not None and v >= before[k] and (v != before[k] or k == "System disk reads MiB")}
 
 
 def describe(run, snapshot="Before tests"):
@@ -78,20 +86,19 @@ def transfers(run, checkpoint=None):
 
     rates = {"RAM copy GB/s": speed(lambda: np.copyto(output, page.numpy()))}
     if checkpoint:
-        import psutil
         from pathlib import Path
         if Path(checkpoint).is_file() and Path(checkpoint).stat().st_size >= n:
             with open(checkpoint, "rb", buffering=0) as f:
                 # Read twice without flushing the user's file cache. A first read may already be cached.
                 for label in ("First read", "Repeat read"):
-                    io = psutil.disk_io_counters()
+                    io = disk_reads()
                     f.seek(0)
                     start = time.perf_counter()
                     size = f.readinto(output)
                     rates[label + " GB/s"] = round(size / (time.perf_counter() - start) / 1e9, 2)
-                    after = psutil.disk_io_counters()
-                    if io and after:
-                        rates[label + " system disk MiB"] = (after.read_bytes - io.read_bytes) // MiB
+                    after = disk_reads()
+                    if io is not None and after is not None:
+                        rates[label + " system disk MiB"] = (after - io) // MiB
     if "First read GB/s" not in rates:
         run.finding("Checkpoint read skipped", "No suitable local checkpoint file was identified.")
     if torch.cuda.is_available():

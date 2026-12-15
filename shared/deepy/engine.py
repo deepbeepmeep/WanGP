@@ -62,6 +62,7 @@ from shared.deepy import DEFAULT_COMPACTION_PROMPT as ASSISTANT_COMPACTION_PROMP
 from shared.deepy.debug_bootstrap import capture_external_logs
 from shared import extra_settings
 from shared.deepy import advanced_transcription as deepy_advanced_transcription
+from shared.deepy import diagnostics as deepy_diagnostics
 from shared.deepy import filesystem as deepy_filesystem, image_channels as deepy_image_channels, long_text as deepy_long_text, media_registry, memory as deepy_memory, session_store, tool_settings as deepy_tool_settings, transcription as deepy_transcription, ui_settings as deepy_ui_settings, video_tools as deepy_video_tools, vision as deepy_vision
 from shared.deepy.paged_files import list_directory_page
 from shared.deepy.tool_aliases import canonical_arguments
@@ -8040,6 +8041,8 @@ class AssistantEngine:
                 print(f"[AssistantRuntime] Deepy action maximum: thought={action_budget_tokens:,}, statement={action_budget_tokens:,}, tool={action_budget_tokens:,} tokens (context_window={context_window_tokens:,}).")
                 self._action_budget_logged = True
             self._log_runtime_info(model)
+            if (probe := diagnostics.active(self.session)) and probe.mode == "next":
+                deepy_diagnostics.loaded_settings(probe, self, model)
             if loading:
                 self._set_status(previous_status["text"] if previous_status else None, kind=previous_status["kind"] if previous_status else "thinking")
             return self.runtime
@@ -9335,6 +9338,8 @@ class AssistantEngine:
     @diagnostics.stage("Prepare and sync prompt")
     def _sync_generation_context(self, generation_reserve_tokens: int | None = None) -> None:
         runtime = self._acquire_runtime()
+        if probe := diagnostics.active(self.session):
+            deepy_diagnostics.live_experts(probe, runtime.model, "after acquisition")
         generation_reserve_tokens = self._segment_generation_reserve_tokens() if generation_reserve_tokens is None else max(0, int(generation_reserve_tokens))
         context_window_tokens = self._get_context_window_tokens()
         context_changed = self.session.rendered_context_window_tokens != context_window_tokens
@@ -10403,6 +10408,8 @@ class AssistantEngine:
                                     "resume_action": resume_action,
                                 },
                             }, pass_number=model_passes + 1)
+                        if probe := diagnostics.active(self.session):
+                            deepy_diagnostics.live_experts(probe, self.runtime.model, "before decode")
                         action_started = time.perf_counter()
                         result = self.runtime.generate_action(
                             phase=action_phase,
@@ -10423,6 +10430,7 @@ class AssistantEngine:
                         )
                         if probe := diagnostics.active(self.session):
                             probe.add("Generate " + action_phase, action_started, time.perf_counter(), result.token_count)
+                            deepy_diagnostics.live_experts(probe, self.runtime.model, "after decode")
                         if self.session.plugin_timings is not None:
                             self.session.plugin_timings.append((action_phase, action_started, time.perf_counter(), result.token_count))
                     finally:
