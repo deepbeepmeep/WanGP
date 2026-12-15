@@ -7,7 +7,7 @@ from time import monotonic
 import numpy as np
 import torch
 from accelerate import init_empty_weights
-from mmgp import offload, runtime
+from mmgp import offload, runtime, transfer
 from PIL import Image, ImageOps
 from tqdm import tqdm
 
@@ -172,8 +172,9 @@ class WearAct:
         if isinstance(encoder, EncoderStream):
             runtime.ensure_loaded(self.vae.model)
             net = self.vae.model.tiny_encoder
-            frames = torch.from_numpy(pixels).to(self.vae.device).permute(0, 3, 1, 2)
-            with stream_tiles(net, encoder, 1, "VAE Encoding"):
+            frames = transfer.move(torch.from_numpy(pixels), self.vae.device, non_blocking=True).permute(0, 3, 1, 2)
+            count = encoder.tile_count(pixels.shape)
+            with stream_tiles(net.progress_layer(count), encoder, count, "VAE Encoding"):
                 latent = net(frames, encoder)
             check_abort()
             return latent.transpose(0, 1)[None].to(device, torch.bfloat16)
@@ -228,9 +229,10 @@ class WearAct:
         step_rng = torch.Generator(device=device).manual_seed(seed + 1)
         try:
             self._condition(input_prompt, refs[0], (width, height), tile, device, settings.get("kv_cache", "bf16"), step)
-            # A camera would have to wait three extra frames for the tiny encoder.
-            tiny = camera is None and hasattr(self.vae.model, "tiny_encoder")
-            encoder = EncoderStream() if tiny else self.vae.encode_stream((height, width), tile_size=tile)
+            if hasattr(self.vae.model, "tiny_encoder"):
+                encoder = EncoderStream(tile, provisional=camera is not None, graphs=self.vae_co_tenant)
+            else:
+                encoder = self.vae.encode_stream((height, width), tile_size=tile)
             decoder = self.vae.decode_stream((height, width), tile_size=0 if self.light else tile)
             check_abort()
             set_phase_status("Reading Video Input")
@@ -251,7 +253,7 @@ class WearAct:
             if source.live:
                 output.stream.camera_preview = settings.get("live_preview", "smooth")
             with closing(chunks(source, width, height, step)) as reader, tqdm(total=total, desc="Virtual Try-On", unit="chunks") as bar:
-                batches = tiny_chunks(reader) if isinstance(encoder, EncoderStream) else reader
+                batches = tiny_chunks(reader) if isinstance(encoder, EncoderStream) and not encoder.provisional else reader
                 for chunk, (pixels, times, captures) in enumerate(batches):
                     if self._early_stop:
                         break

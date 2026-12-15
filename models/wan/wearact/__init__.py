@@ -19,7 +19,7 @@ Use **Reference Image** for one clear photo of the garment. The person and their
 
 Use 480 × 832 for portrait, 640 × 640 for square or 832 × 480 for landscape. The 480p checkpoint can produce severe edge artifacts at larger native sizes. For larger output on supported hardware, use DLSS 5 Neural Rendering at 1.5× in Post Processing.
 
-**Video Encoder** defaults to **Wan 2.2**. For recorded videos, **Tiny VAE** speeds up each update and can change motion or fine detail. It reads three frames ahead to align the edit with the video. Cameras and garment photos always use Wan 2.2. Either encoder works with either **Video Decoder**.
+**Video Encoder** defaults to **Wan 2.2**. Choose **Tiny VAE** for faster camera and video edits. Cameras use the newest captured frame immediately. Files read three frames ahead to keep the edit aligned with the video. Fast motion and fine details can change. **VAE Tiling** limits the encoder's working memory. Both encoders work with either **Video Decoder** and use Wan 2.2 for the garment photo.
 
 ### Live editing
 
@@ -96,9 +96,10 @@ def definition(model_def):
                            "full": {"name": "Wan 2.2 VAE (Higher Quality)", "video_decoder": "full"}},
         "video_encoder": "wan",
         "system_configs2": {"_id": "video_encoder", "_name": "Video Encoder", "_default_label": "Wan 2.2 (Original)",
-                            "_infos": "Tiny VAE reads three frames ahead to speed up recorded video edits. Fine details and motion may change. "
-                                      "Cameras and garment photos always use Wan 2.2.",
-                            "tiny": {"name": "Tiny VAE (Faster, Files Only)", "video_encoder": "tiny"}},
+                            "_infos": "Tiny VAE speeds up video and camera input. It never waits for future camera frames. "
+                                      "Choose Wan 2.2 for the most accurate details and motion. Garment photos always use Wan 2.2.",
+                            "tiny": {"name": "Tiny VAE (Faster)", "video_encoder": "tiny",
+                                     "cuda_graphs": ["transformer", "vae"]}},
         "specialities": [{"name": "Virtual try-on", "aliases": ["garment transfer"],
                           "description": "Dress a person in a video or live camera feed using one garment photo."}],
         "infos": HELP, "prompt_infos": PROMPT, "deepy_prompt_infos": PROMPT,
@@ -106,7 +107,7 @@ def definition(model_def):
                        "Both framing modes use the full garment. `UVI` keeps `resolution` and center-crops the video. "
                        "`UVKI` fits the garment photo's aspect ratio unless global Output Resolution is fixed. "
                        "Prefer 480x832 or 832x480. Larger native sizes can cause severe edge artifacts. Use spatial upsampling for larger output. "
-                       "For faster file edits, select `video_encoder=tiny` in `config`. Fine detail and motion may change. Cameras and garment photos use Wan 2.2. "
+                       "For faster camera and file edits, select `video_encoder=tiny` in `config`. Fine detail and motion may change. Garment photos use Wan 2.2. "
                        "After five initial frames, `custom_settings.frames_per_update` selects `auto` (4 live, 8 offline), `8` (standard) or `4` (experimental lower latency, may change motion). "
                        "`custom_settings.live_preview` selects `smooth` or `latest` (one fresh preview per update, recording unchanged). "
                        "The default `force_fps=control` preserves each file frame or follows the webcam rate. "

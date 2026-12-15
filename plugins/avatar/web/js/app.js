@@ -45,6 +45,7 @@ const ICONS = {
   chip: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
   music: '<path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/>',
   file: '<path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/>',
+  copy: '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h1"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   edit: '<path d="M4 20h4L19 9l-4-4L4 16v4Z"/>',
   x: '<path d="M6 6l12 12M18 6 6 18"/>',
@@ -637,15 +638,50 @@ function lagText() {
   const chunk = (state.lag.first_chunk ?? state.lag.total).toFixed(1);
   const shown = state.lag.displayed;
   const text = shown == null ? `First video chunk in <b>${chunk} s</b> · buffering` : `Answered in <b>${shown.toFixed(1)} s</b> · first chunk ${chunk} s`;
-  return `<span class="lag-summary" tabindex="0" aria-describedby="lag-detail">${text}</span>
-    <span class="lag-detail" id="lag-detail" role="tooltip">
-      <strong>Response time · Live</strong>${breakdown}
+  return `<span class="lag-summary" tabindex="0" aria-controls="lag-detail">${text}</span>
+    <span class="lag-detail" id="lag-detail" role="group" aria-labelledby="lag-title">
+      <span class="lag-header"><strong id="lag-title">Response time · Live</strong>
+        <button type="button" class="btn small lag-copy" aria-label="Copy response stats">${icon('copy')} Copy</button>
+      </span>${breakdown}
       ${shown == null ? '' : row('Delivery and playback wait', Math.max(0, shown - state.lag.total))}
       ${state.lag.lead == null ? '' : `<span class="lag-estimate">${row('Initial buffer estimate', state.lag.lead)}</span>`}
       ${playback}
       ${thinking ? `<strong>Thinking breakdown</strong>${thinking}` : ''}
       ${detail ? `<strong>Face breakdown</strong>${detail}` : ''}
     </span>`;
+}
+
+async function copyLag(event) {
+  const button = event.target.closest('.lag-copy');
+  if (!button) return;
+  // Copy the same snapshot the user sees, including rows below the fold.
+  const lag = event.currentTarget;
+  const lines = [lag.querySelector('.lag-summary').textContent];
+  for (const item of lag.querySelectorAll('strong, .lag-row')) {
+    if (item.matches('strong')) lines.push('', item.textContent);
+    else lines.push(`  ${item.firstElementChild.textContent} — ${item.lastElementChild.textContent}`);
+  }
+  const text = lines.join('\n').replace(/[\u00a0\u202f]/g, ' ');
+  if (event.detail) button.blur();  // A mouse click shouldn't keep the popup open after the pointer leaves.
+  try {
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+    else {  // HTTP on a LAN has no Clipboard API.
+      const field = document.createElement('textarea');
+      field.value = text;
+      field.style.cssText = 'position:fixed;left:-10000px;top:0';
+      lag.append(field);
+      try {
+        field.select();
+        if (!document.execCommand('copy')) throw new Error();
+      } finally {
+        if (!event.detail) button.focus({ preventScroll: true });
+        field.remove();
+      }
+    }
+    toast('Response stats copied.');
+  } catch {
+    toast('Could not copy the stats. Check clipboard permissions in your browser.', 'error');
+  }
 }
 
 function refreshStatus() {
@@ -661,9 +697,11 @@ function refreshStatus() {
   if (markup !== lag.lastMarkup) {
     const scroll = lag.querySelector('.lag-detail')?.scrollTop;
     const focused = lag.contains(document.activeElement);
+    const copyFocused = focused && document.activeElement.matches('.lag-copy');
     lag.innerHTML = markup;
     lag.lastMarkup = markup;
     if (focused) lag.querySelector('.lag-summary')?.focus({ preventScroll: true });
+    if (copyFocused) lag.querySelector('.lag-copy')?.focus({ preventScroll: true });
     if (scroll && lag.querySelector('.lag-detail')) lag.querySelector('.lag-detail').scrollTop = scroll;
   }
 }
@@ -861,6 +899,7 @@ async function refreshState() {
 // ------------------------------------------------------------------------------------------------------------------------------ controls
 
 function bind() {
+  document.getElementById('lag')?.addEventListener('click', copyLag);
   app.querySelectorAll('#mode button').forEach(button => button.onclick = async () => {
     if (button.dataset.mode === state.config.mode) return;
     if (live()) await endSession();
@@ -1155,7 +1194,7 @@ document.addEventListener('click', (event) => {  // a menu closes when the page 
 });
 
 document.addEventListener('keydown', (event) => {
-  if (event.code !== 'Space' || event.repeat || event.target.closest?.('.wangp-app-player, [data-keep]') || ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) || document.querySelector('.modal-back, .wangp-confirm-backdrop, #avatar-switch[open]')) return;
+  if (event.code !== 'Space' || event.repeat || event.target.closest?.('.wangp-app-player, [data-keep], .lag-copy') || ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) || document.querySelector('.modal-back, .wangp-confirm-backdrop, #avatar-switch[open]')) return;
   event.preventDefault();
   startRecording();
 });

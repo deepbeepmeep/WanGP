@@ -2636,14 +2636,29 @@ class GgufExperts(ExpertFormat):
             routed_iq = None
         return kernel_policy.allow_approximate() and not (expert_compute.EXACT_PAIRS and getattr(routed_iq, "supports_precise_stages", lambda: False)())
 
+    @staticmethod
+    def _prefers_precise_pass(types):
+        from shared.kernels import expert_gguf_groups
+        return expert_gguf_groups.IQ2_XS in types or not expert_gguf_groups.decodes(types)
+
+    def prepare_kernel_plans(self, bank, topk, device):
+        types = tuple(map(int, bank.blocks))
+        if bank.caps or not self._precise_rows(types):
+            return
+        from shared.kernels import routed_precise
+        routed_precise.warps(types, bank.hidden, bank.intermediate, topk, device)
+        if topk != 1 and self._prefers_precise_pass(types):
+            # PrecisePass streams one slot at a time. Its timing graph must finish before prompt processing starts.
+            routed_precise.warps(types, bank.hidden, bank.intermediate, 1, device)
+
     def gpu_pass(self, bank, x, host_ids, probabilities, order, zero=False):
         if bank.caps:
             from llamacpp_gguf_cuda import routed_iq
             return routed_iq.GroupedPass(x, host_ids, probabilities, bank.intermediate, bank.blocks, bank.caps, order, zero=zero)
-        from shared.kernels import expert_gguf_groups
         types = tuple(bank.blocks)
-        if (expert_gguf_groups.IQ2_XS in types or not expert_gguf_groups.decodes(types)) and self._precise_rows(types):  # preserve the native precise pass for UD-IQ2_XS
+        if self._prefers_precise_pass(types) and self._precise_rows(types):
             return PrecisePass(bank, x, host_ids, probabilities, order)
+        from shared.kernels import expert_gguf_groups
         return expert_gguf_groups.prompt_pass(x, host_ids, probabilities, bank.intermediate, bank.blocks, order, zero)
 
     @staticmethod

@@ -890,15 +890,14 @@ class Qwen4ExpForCausalLM(LMEngineModel):
                 weights = (hc.down.weight, hc.up.weight) + (() if hc.inject is None else (hc.inject.weight,))
                 if all(hc_kernels.gguf_rows.ggml_type(weight) in hc_kernels.gguf_rows.TYPES for weight in weights) and triton_dtype_supported(device, hc.down.weight.dtype):
                     hc_kernels.launch_plan(hc.down.weight, hc.up.weight, None if hc.inject is None else hc.inject.weight, hc.streams, hc.hidden, device)
-        from shared.qtypes import gguf
         for moe in (module for module in self.modules() if isinstance(module, Qwen4ExpMoE)):
             if FUSED_HC and device.type == "cuda" and moe.router is not None and moe.router.weight.dtype in (torch.float32, torch.bfloat16, torch.float16):
                 hc_kernels.router_plan(moe.router.weight, device)
             experts = moe.experts
-            types = tuple(int(t) for t in experts.blocks) if experts.blocks is not None and experts.format.name == "gguf" else None  # set once the bank's GGUF tensors are loaded
-            if device.type == "cuda" and types is not None and gguf.GgufExperts._precise_rows(types):
-                from shared.kernels import routed_precise
-                routed_precise.warps(types, experts.hidden, experts.intermediate, moe.top_k, device)
+            if device.type == "cuda" and experts.blocks is not None:
+                prepare = getattr(experts.format, "prepare_kernel_plans", None)
+                if prepare is not None:
+                    prepare(experts, moe.top_k, device)
 
     def lm_engine_read_ahead(self, token_ids, start, stop):
         """The tokens [start, stop) of token_ids are the next pass of a prompt: what a layer reads from a drive for them is read now."""

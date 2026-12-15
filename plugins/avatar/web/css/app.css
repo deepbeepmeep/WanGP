@@ -123,7 +123,13 @@ svg { width: 16px; height: 16px; flex: none; }
   background: var(--surface); color: var(--text-2); box-shadow: var(--shadow-lg); text-align: left; font-size: 13px; line-height: 1.65;
 }
 #lag:hover .lag-detail, #lag:focus-within .lag-detail { display: block; }
+.lag-header {
+  position: sticky; top: -12px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin-top: -12px; padding: 10px 0 6px; background: var(--surface);
+}
 .lag-detail strong { display: block; color: var(--text); font-size: 14px; margin-bottom: 4px; }
+.lag-header strong { margin: 0; }
+.lag-copy svg { width: 14px; height: 14px; }
 .lag-detail strong:not(:first-child) { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 8px; }
 .lag-row { display: flex; justify-content: space-between; gap: 12px; }
 .lag-row b { flex: none; color: var(--text); }
