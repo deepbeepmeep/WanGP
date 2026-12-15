@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from postprocessing import spatial_upsamplers as spatial_api
 from postprocessing import temporal_upsamplers as api
-from .runtime import DLSSG_LINUX, DLSSG_MULTIPLIERS, DLSSG_NATIVE_METHOD, DLSSG_UPSTREAM, DlssgVariant, dlssg_capabilities, dlssg_variants, format_multiplier_range, frame_generate, is_rtx_50_series, multiplier_range, multipliers_for, nominal_multiplier_range, release_flow_model, unavailable_reason
+from .runtime import DLSSG_LINUX, DLSSG_MULTIPLIERS, DLSSG_NATIVE_METHOD, DLSSG_UPSTREAM, DlssgVariant, FrameGenerationStream, dlssg_capabilities, dlssg_variants, format_multiplier_range, frame_generate, is_rtx_50_series, multiplier_range, multipliers_for, nominal_multiplier_range, release_flow_model, unavailable_reason
 from .spatial_upsampler import DLSS5SpatialUpsampler
 
 
@@ -157,6 +157,7 @@ class DLSSGTemporalUpsampler(api.SimpleScaleSuffixMixin):
             method_descriptions[variant.method] = self._method_description(variant)
         return {
             "name": "DLSS Frame Generation",
+            "realtime": True,
             "config_key": "dlssg",
             "pos": 10_000,
             "method_pos": method_pos,
@@ -206,6 +207,13 @@ class DLSSGTemporalUpsampler(api.SimpleScaleSuffixMixin):
             raise RuntimeError(error)
         method, scale = self.split_value(temporal_upsampling)
         return frame_generate(sample, previous_last_frame, fps, int(scale), motion_vector=self.config()["motion_vector"], abort_callback=abort_callback, progress_callback=progress_callback, variant=self._variant(method))
+
+    def open_stream(self, temporal_upsampling, width, height, fps, parameter_values=None):
+        """A stream of frames a model interpolates through DLSS Frame Generation itself, a chunk at a time (postprocessing.model_upsampling)."""
+        error = self.validate_upsampling(temporal_upsampling)
+        if error:
+            raise RuntimeError(error)
+        return FrameGenerationStream(width, height, fps, int(self.split_value(temporal_upsampling)[1]), motion_vector=self.config()["motion_vector"])
 
     def release_vram(self):
         release_flow_model()

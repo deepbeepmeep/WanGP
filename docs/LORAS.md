@@ -171,7 +171,8 @@ A Lora Preset is a text file of only of few kilobytes and can be easily shared b
 ### Creating Presets
 1. Configure your loras and multipliers
 2. Write a prompt with comments lines starting with # that contains instructions
-3. Save as a preset with `.lset` extension by clicking the *Save* button at the top, select *Save Only Loras & Full Prompt* and finally click *Go Ahead Save it!*
+3. Click the *User Settings* icon at the left of the *Settings* Dropdown box at the top (it is only displayed if the model has *Accelerators* or *Presets*) and enter a name in the Dropdown box
+4. Save as a preset with `.lset` extension by clicking the *Save* button at the top, select *Save Only Loras & Full Prompt* and finally click *Go Ahead Save it!*
 
 ### Example Lora Preset Prompt
 ```
@@ -185,6 +186,14 @@ Using a macro (see the [Prompts guide](PROMPTS.md#macro-system)), the user will 
 This {Person} is cleaning his {Object}.
 ```
 
+
+### Choosing what the Settings List Shows
+When a model has *Accelerators* or *Presets*, icons at the left of the *Settings* Dropdown box choose which files it lists:
+- *User Settings*: your own *Settings* and *Lset* files. This is the only list where you can enter a new name, *Save* and *Delete*.
+- *Accelerators*: the Loras Accelerators profiles of the model
+- *Presets*: the ready to use settings of the model
+
+Each list remembers your last choice. The current list is remembered for each model, use *Set Settings as Default* to keep it when WanGP is restarted.
 
 ### Managing Loras Presets (.lset Files)
 - Edit, save, or delete presets directly from the web interface
@@ -229,13 +238,19 @@ https://huggingface.co/DeepBeepMeep/Wan2.2/tree/main/loras_accelerators
 https://huggingface.co/DeepBeepMeep/Qwen_image/tree/main/loras_accelerators
 
 
+### AnyFlow 2.0
+
+Select **AnyFlow 2.0** in **Accelerators** and click **Apply** on the matching model. The 33B and Pruned 20B editions share the same adapters within each H3 family. **MiniMax H3 FL2VA** uses the T2VA profile for text-to-video with stereo audio. **MiniMax H3 Ref2VA** uses the Ref2VA profile for reference-conditioned video and stereo audio. **Flux 3 Klein Base** uses the Klein Base profile for text-to-image.
+
+The profile loads five files together. The body stays active for all four steps, and one output head is active at each step. Keep their multiplier schedules together when adding a style LoRA. H3 uses a single Euler phase with flow shift 12 and empty Custom Sigmas. Flux 3 Klein Base uses guidance 1.
+
 ### Setup Instructions
 There are three ways to setup Loras accelerators:
 1) **Finetune with Embedded Loras Accelerators**
 Some models Finetunes such as *Vace FusioniX* or *Vace Coctail* have the Loras Accelerators already set up in their own definition and you won't have to do anything as they will be downloaded with the Finetune.
 
 2) **Accelerators Profiles**
-Predefined *Accelerator Profiles* can be selected using the *Settings* Dropdown box at the top. The choices of Accelerators will depend on the models. No accelerator will be offered if the finetune / model is already accelerated. Just click *Apply* and the Accelerators Loras will be setup in the Loras tab at the bottom. Any missing Lora will be downloaded automatically the first time you try to generate a Video. Be aware that when applying an *Accelerator Profile*, inputs such as *Activated Loras*, *Number of Inference Steps*, ... will be updated. However if you have already existing Loras set up (that are non Loras Accelerators) they will be preserved so that you can easily switch between Accelerators Profiles. 
+Predefined *Accelerator Profiles* can be selected using the *Settings* Dropdown box at the top: click the *Accelerators* icon at its left first. The choices of Accelerators will depend on the models. No accelerator will be offered if the finetune / model is already accelerated. Just click *Apply* and the Accelerators Loras will be setup in the Loras tab at the bottom. Any missing Lora will be downloaded automatically the first time you try to generate a Video. Be aware that when applying an *Accelerator Profile*, inputs such as *Activated Loras*, *Number of Inference Steps*, ... will be updated. However if you have already existing Loras set up (that are non Loras Accelerators) they will be preserved so that you can easily switch between Accelerators Profiles.
 
 You will see the "|" character at the end of the Multipliers text input associated to Loras Accelerators. It plays the same role than the Space character to separate Multipliers except it tells WanGP where the Loras Accelerators multipliers end so that it can merge Loras Accelerators with Non Loras Accelerators.
 

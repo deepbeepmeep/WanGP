@@ -2,13 +2,14 @@
     "model": {
         "name": "MiniMax H3 FL2VA Pruned pi-H3 DWD 2-Step 20B",
         "architecture": "minimax_h3_fl2va_pruned",
-        "description": "Video with synchronized audio from text and optional first/last frames in only 2 steps on the lighter 20B model, for less VRAM and faster steps: no guidance pass, and the last step delivers the frames directly, so there is no video decoding to wait for. Pick it when speed matters most (previews, prompt tests); expect less fine detail than the 4-step model.",
+        "description": "Video with synchronized audio from text and optional first/last frames in only 2 steps on the lighter 20B model, for less VRAM and faster steps: no guidance pass, and the last step delivers the frames directly, so there is no video decoding to wait for. Pick it when speed matters most (previews, prompt tests); expect less fine detail than the 4-step model. It stays close to the start image and works best with a detailed prompt; pi-H3 1.0 remains available in the pi-H3 Release choice for short prompts.",
         "URLs": "minimax_h3_fl2va_pruned",
         "modules": [
             "minimax_h3_fl2va_pi_dwd_2step"
         ],
-        "loras": "minimax_h3_fl2va_pi_dwd_2step",
-        "loras_multipliers": "minimax_h3_fl2va_pi_dwd_2step",
+        "preload_URLs": [
+            "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/loras/minimax_h3_fl2va_pi_1_5_2step_dwd_lora_bf16.safetensors|%lora_dir"
+        ],
         "dwd": 2
     },
     "num_inference_steps": 2,

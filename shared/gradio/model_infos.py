@@ -3,6 +3,7 @@ import html
 import json
 import re
 from functools import lru_cache
+from pathlib import Path
 
 import markdown as markdown_module
 from markdown.extensions import Extension
@@ -400,188 +401,12 @@ def get_css() -> str:
     opacity: 0.72;
     font-style: italic;
 }
-.wangp-confirm-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 5000;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 18px;
-    background: rgba(7, 27, 38, 0.34);
-    backdrop-filter: blur(2px);
-}
-.wangp-confirm-backdrop[hidden] {
-    display: none !important;
-}
-.wangp-confirm-card {
-    width: min(520px, 100%);
-    border: 1px solid var(--border-color-primary, rgba(17, 84, 118, 0.18));
-    border-radius: 8px;
-    background: var(--background-fill-primary, #fff);
-    box-shadow: 0 18px 48px rgba(8, 34, 48, 0.28);
-    color: var(--body-text-color, #174a67);
-    overflow: hidden;
-}
-.wangp-confirm-title {
-    padding: 15px 16px 5px;
-    font-size: 1rem;
-    font-weight: 800;
-}
-.wangp-confirm-message {
-    padding: 0 16px 14px;
-    color: var(--body-text-color-subdued, #5d7787);
-    font-size: 0.86rem;
-    line-height: 1.35;
-    white-space: pre-line;
-}
-.wangp-confirm-actions {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: 8px;
-    padding: 12px 16px;
-    border-top: 1px solid var(--border-color-primary, rgba(17, 84, 118, 0.12));
-    background: var(--background-fill-secondary, #f4f9fc);
-}
-.wangp-confirm-fields { display: grid; gap: 12px; padding: 0 16px 16px; }
-.wangp-confirm-fields:empty { display: none; }
-.wangp-confirm-fields label { display: grid; gap: 5px; font-size: 0.86rem; }
-.wangp-confirm-fields :is(input, textarea) {
-    box-sizing: border-box;
-    width: 100%;
-    padding: 8px 10px;
-    border: 1px solid var(--input-border-color);
-    border-radius: 5px;
-    background: var(--input-background-fill);
-    color: var(--body-text-color);
-    font: inherit;
-}
-.wangp-confirm-fields textarea { resize: vertical; }
-.wangp-confirm-fields small { color: var(--body-text-color-subdued); }
-.wangp-confirm-actions button {
-    min-width: 78px;
-    height: 30px;
-    padding: 0 12px;
-    border: 1px solid var(--border-color-primary, rgba(17, 84, 118, 0.18));
-    border-radius: 6px;
-    background: var(--button-secondary-background-fill, #fff);
-    color: var(--button-secondary-text-color, #174a67);
-    cursor: pointer;
-    font: inherit;
-    font-weight: 700;
-}
-.wangp-confirm-actions button.primary {
-    border-color: rgba(21, 96, 130, 0.34);
-    background: #156082;
-    color: #fff;
-}
-.wangp-confirm-actions button.danger {
-    border-color: rgba(180, 35, 24, 0.34);
-    background: #b42318;
-    color: #fff;
-}
-"""
+""" + Path(__file__).with_name("confirm.css").read_text(encoding="utf-8")
 
 
 def get_javascript() -> str:
-    return """
+    return Path(__file__).with_name("confirm.js").read_text(encoding="utf-8") + """
     window.wangpModelInfo = window.wangpModelInfo || {};
-    window.wangpConfirm = function(options) {
-        const opts = typeof options === "string" ? { message: options } : (options || {});
-        return new Promise((resolve) => {
-            const previousFocus = document.activeElement;
-            const backdrop = document.createElement("div");
-            backdrop.className = "wangp-confirm-backdrop";
-            backdrop.setAttribute("role", "dialog");
-            backdrop.setAttribute("aria-modal", "true");
-            backdrop.setAttribute("aria-label", opts.title || "Confirm");
-            const buttonDefs = Array.isArray(opts.buttons) && opts.buttons.length ? opts.buttons : [
-                { text: opts.cancelText || "Cancel", value: false, cancel: true },
-                { text: opts.confirmText || "OK", value: true, primary: true, danger: !!opts.danger }
-            ];
-            backdrop.innerHTML = `
-                <div class="wangp-confirm-card">
-                    <div class="wangp-confirm-title"></div>
-                    <div class="wangp-confirm-message"></div>
-                    <form class="wangp-confirm-fields"></form>
-                    <div class="wangp-confirm-actions"></div>
-                </div>`;
-            const title = backdrop.querySelector(".wangp-confirm-title");
-            const message = backdrop.querySelector(".wangp-confirm-message");
-            const actions = backdrop.querySelector(".wangp-confirm-actions");
-            const form = backdrop.querySelector(".wangp-confirm-fields");
-            const fields = (opts.fields || []).map(def => {
-                const label = document.createElement("label");
-                const input = document.createElement(def.multiline ? "textarea" : "input");
-                label.textContent = def.label;
-                input.name = def.name;
-                input.value = def.value || "";
-                input.required = !!def.required;
-                if (def.pattern) input.pattern = def.pattern;
-                if (def.maxLength) input.maxLength = def.maxLength;
-                if (def.multiline) input.rows = 3;
-                label.appendChild(input);
-                if (def.help) {
-                    const help = document.createElement("small");
-                    help.textContent = def.help;
-                    label.appendChild(help);
-                }
-                form.appendChild(label);
-                return input;
-            });
-            title.textContent = opts.title || "Confirm";
-            message.textContent = opts.message || "";
-            let defaultButton = null;
-            function finish(value) {
-                document.removeEventListener("keydown", onKeyDown, true);
-                backdrop.remove();
-                if (previousFocus && document.contains(previousFocus)) previousFocus.focus();
-                resolve(value);
-            }
-            function buttonValue(def) {
-                return Object.prototype.hasOwnProperty.call(def, "value") ? def.value : def.text;
-            }
-            async function choose(def, event) {
-                if (!def.cancel && fields.length && !form.reportValidity()) return;
-                if (typeof def.action === "function") {
-                    const result = await def.action(buttonValue(def), event);
-                    if (result === false) return;
-                }
-                finish(!def.cancel && fields.length ? {value: buttonValue(def), fields: Object.fromEntries(fields.map(input => [input.name, input.value]))} : buttonValue(def));
-            }
-            function onKeyDown(event) {
-                if (event.key === "Escape") {
-                    event.preventDefault();
-                    const cancelDef = buttonDefs.find((def) => def.cancel) || { value: false };
-                    finish(buttonValue(cancelDef));
-                } else if (event.key === "Enter" && fields.includes(event.target) && event.target.tagName !== "TEXTAREA") {
-                    event.preventDefault();
-                    defaultButton?.click();
-                }
-            }
-            form.addEventListener("submit", event => { event.preventDefault(); defaultButton?.click(); });
-            buttonDefs.forEach((def, index) => {
-                const button = document.createElement("button");
-                button.type = "button";
-                button.textContent = def.text || def.label || String(buttonValue(def));
-                button.className = def.className || "";
-                button.classList.toggle("primary", !!def.primary);
-                button.classList.toggle("danger", !!def.danger);
-                button.addEventListener("click", (event) => choose(def, event));
-                actions.appendChild(button);
-                if (def.autofocus || (!defaultButton && !def.cancel && index === buttonDefs.length - 1)) defaultButton = button;
-            });
-            backdrop.addEventListener("click", (event) => {
-                if (event.target !== backdrop || opts.closeOnBackdrop === false) return;
-                const cancelDef = buttonDefs.find((def) => def.cancel) || { value: false };
-                finish(buttonValue(cancelDef));
-            });
-            document.addEventListener("keydown", onKeyDown, true);
-            document.body.appendChild(backdrop);
-            (fields[0] || defaultButton || actions.querySelector("button"))?.focus();
-        });
-    };
     window.wangpModelInfo.hydrate = function(popup) {
         const content = popup?.querySelector("[data-wangp-model-info-content]");
         if (!content || content.dataset.wangpHydrated === "1") return;

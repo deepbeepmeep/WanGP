@@ -401,7 +401,7 @@
 #assistant_chat_request[aria-busy=true] textarea { outline: 2px solid #2785ad; outline-offset: 2px; }
 #assistant_chat_microphone.is-transcribing { opacity: 1; }
 #assistant_chat_microphone.is-transcribing svg { display: none; }
-#assistant_chat_microphone.is-transcribing::after { content: ''; width: 17px; height: 17px; border: 2px solid #b7d4e0; border-top-color: #155778; border-radius: 50%; animation: deepy-voice-spin .8s linear infinite; }
+#assistant_chat_microphone.is-transcribing::after { content: ''; width: 17px; height: 17px; border: 2px solid #b7d4e0; border-top-color: #155778; border-radius: 50%; animation: deepy-voice-spin var(--wangp-spin-time, 2.4s) steps(8) infinite; }  /* by steps, as the status dots: see wangp-assistant-chat-pulse */
 @keyframes deepy-voice-spin { to { transform: rotate(360deg); } }
 #assistant_chat_shell_block,
 #assistant_chat_stats_block,
@@ -2072,15 +2072,15 @@
     height: 7px;
     border-radius: 50%;
     background: rgba(255, 255, 255, 0.9);
-    animation: wangp-assistant-chat-pulse 1.18s infinite ease-in-out;
+    animation: var(--wangp-dots-animation, wangp-assistant-chat-pulse) 1.2s infinite var(--wangp-dots-steps, step-end);
 }
 
 .chat__status-dots span:nth-child(2) {
-    animation-delay: 0.15s;
+    animation-delay: -0.8s;
 }
 
 .chat__status-dots span:nth-child(3) {
-    animation-delay: 0.3s;
+    animation-delay: -0.4s;
 }
 
 .chat__status-pause,
@@ -2726,9 +2726,26 @@
     color: #ecf4f9 !important;
 }
 
+/* Held values that the three dots change at the same instants (their delays are steps of the cycle): 2.5 new pictures a second.
+   A dot that moves at every frame makes the browser present, and the desktop recompose, at every screen refresh for as long as
+   Deepy works: on a 4K 240 Hz screen that took a third of the GPU's time from the generation Deepy was waiting for. */
 @keyframes wangp-assistant-chat-pulse {
-    0%, 80%, 100% { transform: scale(0.66); opacity: 0.46; }
-    40% { transform: scale(1); opacity: 1; }
+    0% { transform: scale(1); opacity: 1; }
+    33.3333% { transform: scale(0.82); opacity: 0.72; }
+    66.6667%, 100% { transform: scale(0.66); opacity: 0.46; }
+}
+
+/* A page the browser draws with a GPU (page_gpu.js): a picture costs four times less there, so a wave of 10 pictures a second.
+   Custom properties carry the choice: Gradio rewrites this file's selectors, and a rule under :root would lose to the rewritten ones. */
+@keyframes wangp-assistant-chat-wave {
+    0%, 66.6667%, 100% { transform: scale(0.66); opacity: 0.46; }
+    33.3333% { transform: scale(1); opacity: 1; }
+}
+
+:root.wangp-gpu-page {
+    --wangp-dots-animation: wangp-assistant-chat-wave;
+    --wangp-dots-steps: steps(4, end);
+    --wangp-spin-time: 0.8s;
 }
 
 @media (max-width: 900px) {

@@ -177,12 +177,18 @@ def prepare_prism_gdn_layout(model, metadata):
     Prism's grouped SSM output basis cancels the GGUF head permutation. Move
     the remaining row permutations to loading so all recurrent math can stay
     grouped, including its convolution and speculative state snapshots.
+    A checkpoint marked gdn_rows_grouped stores these rows in execution order
+    already (the WanGP files): its tensors are used as they are, in the file.
     """
     if not metadata.get("prism.hadamard.gdn_v_grouped", False):
         return
+    stored = metadata.get("prism.hadamard.gdn_rows_grouped", False)
 
     def reorder_parameter(module, name, rows):
         weight = module._parameters[name]
+        if stored:  # its rows are in this order in the file: the same parameter, without a copy
+            module._parameters[name] = torch.nn.Parameter(weight, requires_grad=False)
+            return
         rows = rows.to(weight.device)
         if isinstance(weight, GGUFWeightTensor):
             raw = weight._data.reshape(weight.shape[0], -1).index_select(0, rows)

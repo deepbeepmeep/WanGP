@@ -98,20 +98,19 @@ class IrisWorld:
                 tqdm.write(f"Iris VAE Decoding - {VAE_MODES[mode]} ({room / 2**30:.1f} GiB available)")
         self.decoder_state = DecoderState(mode)
 
-    def _text(self, prompt, length):
-        def encode(prompts):
-            ids, mask = self.text_encoder.tokenizer(prompts, return_mask=True, add_special_tokens=True, max_length=length)
+    def _texts(self, items):
+        def encode(items):
             device = runtime.execution_device(self.text_encoder.model)
-            ids, mask = ids.to(device), mask.to(device)
-            with text_encoding_progress(self.text_encoder.model.blocks, prompt_count=len(prompts)):
-                text = self.text_encoder.model(ids, mask)
-            return list(text.masked_fill_(~mask.bool().unsqueeze(-1), 0).unbind(0))
-        return self.text_cache.encode(encode, [prompt], cache_keys=[(prompt, length)], device="cpu")[0]
+            inputs = [[tensor.to(device) for tensor in self.text_encoder.tokenizer([prompt], return_mask=True, add_special_tokens=True, max_length=length)] for prompt, length in items]
+            with text_encoding_progress(self.text_encoder.model.blocks, prompt_count=len(items), calls=len(items)):
+                texts = self.text_encoder.model([ids for ids, _ in inputs], [mask for _, mask in inputs])
+            return [text[0].masked_fill_(~mask[0].bool().unsqueeze(-1), 0) for text, (_, mask) in zip(texts, inputs)]
+        return self.text_cache.encode(encode, items, cache_keys=items, device="cpu", parallel=True)
 
     def _context(self, description, local):
         pair = (description, local)
         if pair not in self.contexts:
-            self.contexts[pair] = torch.cat([self._text(description, 384), self._text(local, 128)]).unsqueeze(0)
+            self.contexts[pair] = torch.cat(self._texts([(description, 384), (local, 128)])).unsqueeze(0)
         return self.contexts[pair]
 
     def _reset_history(self):

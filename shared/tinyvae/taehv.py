@@ -108,7 +108,7 @@ def _kernel_layers(model, sample):
 SEQUENTIAL_PIECE_ELEMENTS = 2**23  # sequential decoding: frames created by the TGrow layers run the following layers in pieces of at most this many elements
 
 
-def _apply(model, x, parallel, output_indices=None, abort_check=None, output_transform=None):
+def _apply(model, x, parallel, output_indices=None, abort_check=None, output_transform=None, *, stream=None):
     if parallel:
         n, t, c, h, w = x.shape
         flat = x.reshape(n * t, c, h, w)
@@ -127,7 +127,8 @@ def _apply(model, x, parallel, output_indices=None, abort_check=None, output_tra
     # layers together, in pieces of at most SEQUENTIAL_PIECE_ELEMENTS. Each MemBlock gets every frame's predecessor at its own input, and
     # the layers after the last temporal one, which work frame by frame, only run on the frames to output.
     last_temporal = max((index for index, block in enumerate(model) if isinstance(block, (MemBlock, TGrow))), default=len(model) - 1)
-    memory = [None] * len(model)
+    memory = [None] * len(model) if stream is None else stream.cache
+    band_bytes = BAND_BYTES if stream is None else stream.band_bytes
     output = []
     output_no = 0
     kernel_layers = _kernel_layers(model, x)
@@ -144,7 +145,7 @@ def _apply(model, x, parallel, output_indices=None, abort_check=None, output_tra
         nonlocal output_no
         scale = int(model[tail].scale_factor)
         frames, _, height, width = value.shape
-        rows = max(1, BAND_BYTES // (frames * max(conv.out_channels for conv in tail_convs) * scale * scale * width * value.element_size()))
+        rows = max(1, band_bytes // (frames * max(conv.out_channels for conv in tail_convs) * scale * scale * width * value.element_size()))
         if rows >= height:
             return False
         grown = frames * math.prod(block.stride for block in model[tail:] if isinstance(block, TGrow))
@@ -183,7 +184,7 @@ def _apply(model, x, parallel, output_indices=None, abort_check=None, output_tra
         frames, _, height, width = value.shape
         convs = [conv for block in model[first:last] if not isinstance(block, TGrow) for conv in block.modules() if isinstance(conv, nn.Conv2d)]
         grow = math.prod(block.stride for block in model[first:last] if isinstance(block, TGrow))
-        rows = max(1, BAND_BYTES // (frames * grow * max(max(conv.in_channels, conv.out_channels) for conv in convs) * scale * scale * width * value.element_size()))
+        rows = max(1, band_bytes // (frames * grow * max(max(conv.in_channels, conv.out_channels) for conv in convs) * scale * scale * width * value.element_size()))
         if rows >= height:
             return None
         halo = math.ceil(sum(conv.kernel_size == (3, 3) for conv in convs) / scale)
@@ -220,13 +221,13 @@ def _apply(model, x, parallel, output_indices=None, abort_check=None, output_tra
     def run(value, start):
         nonlocal output_no
         for index in range(start, len(model)):
-            if value.shape[0] > 1 and value.numel() > SEQUENTIAL_PIECE_ELEMENTS:
+            if band_bytes and value.shape[0] > 1 and value.numel() > SEQUENTIAL_PIECE_ELEMENTS:
                 for piece in value.split(max(1, SEQUENTIAL_PIECE_ELEMENTS // value[0].numel())):
                     run(piece, index)
                 return
-            if index == tail and run_tail(value):
+            if band_bytes and index == tail and run_tail(value):
                 return
-            if index in stage_ends:
+            if band_bytes and index in stage_ends:
                 staged = run_stage(value, index)
                 if staged is not None:
                     run(staged, stage_ends[index])
@@ -252,6 +253,8 @@ def _apply(model, x, parallel, output_indices=None, abort_check=None, output_tra
         if abort_check is not None and abort_check():
             return None
         run(value, 0)
+    if stream is not None:
+        return torch.cat(output, 1)
     if output[0].device.type == "cpu":  # preview frames moved to RAM: joined by NumPy, PyTorch's CPU copies would wake its spinning pool of threads
         return torch.from_numpy(np.concatenate([frame.numpy() for frame in output], 1))
     return torch.cat(output, 1)
@@ -306,12 +309,13 @@ class TAEHV(nn.Module):
             x = F.pixel_shuffle(x, self.patch_size)
         return x.clamp_(0, 1)
 
-    def decode_video(self, x, parallel=True, show_progress_bar=False, output_indices=None, abort_check=None, output_transform=None):
+    def decode_video(self, x, parallel=True, show_progress_bar=False, output_indices=None, abort_check=None, output_transform=None, *, stream=None):
         selected = None if output_indices is None else {i + self.frames_to_trim for i in output_indices}
         transform = None if output_transform is None else lambda frame: output_transform(self.postprocess_output_frames(frame))
-        decoded = _apply(self.decoder, x, parallel, selected, abort_check, transform)
+        decoded = _apply(self.decoder, x, parallel, selected, abort_check, transform, stream=stream)
         if decoded is None:
             return None
         if output_transform is None:
             decoded = self.postprocess_output_frames(decoded)
-        return decoded[:, self.frames_to_trim :] if output_indices is None else decoded
+        trim = self.frames_to_trim if stream is None or stream.first else 0
+        return decoded[:, trim:] if output_indices is None else decoded

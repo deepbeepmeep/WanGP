@@ -144,7 +144,8 @@ h1 { font-size: 23px; margin: 0 0 7px; letter-spacing: -.6px; }
 #generation-bar::-webkit-progress-value { background: #0c6e9b; border-radius: 8px; transition: width .2s; }
 #generation-bar[hidden] { display: none; }
 #generation-progress.status-only .generation-caption { margin-bottom: 0; }
-#generation-bar:not([value]) { appearance: none; background: #c4d9e5 linear-gradient(90deg, transparent, #0c6e9b, transparent) -60% 0 / 35% 100% no-repeat; animation: generation-pulse 6s linear infinite; }
+#generation-bar:not([value]) { appearance: none; background: #c4d9e5 linear-gradient(90deg, transparent, #0c6e9b, transparent) -60% 0 / 35% 100% no-repeat; animation: generation-pulse 6s var(--wangp-progress-steps, steps(15)) infinite; }  /* by steps: a bar that moves at every frame takes GPU time from the generation it reports */
+:root.wangp-gpu-page { --wangp-progress-steps: steps(60); }  /* a page drawn with a GPU (page_gpu.js): a picture costs less */
 #generation-bar:not([value])::-webkit-progress-bar { background: transparent; }
 #generation-bar:not([value])::-moz-progress-bar { background: transparent; }
 @keyframes generation-pulse { to { background-position: 160% 0; } }

@@ -2266,3 +2266,7 @@ void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
         _mm256_storeu_si256((__m256i *)y[i].qs, i0);
     }
 }
+
+// WanGP: the grid tables for the precise expert decoders of linear.cpp (experts_exact.inc), which is another translation unit.
+const uint64_t * wgp_iq_grid64(int type) { return type == 16 ? iq2xxs_grid : type == 17 ? iq2xs_grid : type == 22 ? iq2s_grid : 0; }
+const uint32_t * wgp_iq_grid32(int type) { return type == 18 ? iq3xxs_grid : type == 21 ? iq3s_grid : 0; }

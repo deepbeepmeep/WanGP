@@ -137,8 +137,29 @@ class DenseFFN(nn.Module):
 class Experts(nn.Module):
     def __init__(self, c):
         super().__init__()
+        self.hidden = c["moe_hidden"]
         self.gate_up_proj = nn.Parameter(torch.empty(c["n_experts"], 2 * c["moe_hidden"], c["moe_routed_dim"], dtype=BF16))  # gate | up rows
         self.down_proj = nn.Parameter(torch.empty(c["n_experts"], c["moe_routed_dim"], c["moe_hidden"], dtype=BF16))
+
+    def forward(self, ids, rows):
+        if len(ids) > 32:
+            return self._grouped(ids, rows)
+        gate, up = torch.bmm(self.gate_up_proj[ids], rows[:, :, None])[..., 0].chunk(2, dim=-1)
+        return torch.bmm(self.down_proj[ids], (F.silu(gate) * up)[:, :, None])[..., 0]
+
+    def _grouped(self, ids, rows):
+        """Rows grouped by expert, each expert's projection run once over its rows (prompt processing)."""
+        order = ids.argsort(stable=True)
+        counts = torch.bincount(ids, minlength=self.gate_up_proj.shape[0]).tolist()
+        ordered, out, start = rows[order], torch.empty_like(rows), 0
+        for expert, count in enumerate(counts):
+            if count:
+                part = ordered[start:start + count]
+                gate_up = F.linear(part, self.gate_up_proj[expert])
+                ordered[start:start + count] = F.linear(F.silu(gate_up[:, :self.hidden]) * gate_up[:, self.hidden:], self.down_proj[expert])
+                start += count
+        out[order] = ordered
+        return out
 
 
 class Router(nn.Module):
@@ -154,11 +175,10 @@ class Router(nn.Module):
 class LatentMoE(nn.Module):
     """Top-k of n SwiGLU experts in a narrower latent space (latent_down / latent_up around them). Experts are chosen on the router
     logits minus the balancing biases, weighted by the softmax of their raw logits."""
-    GATHER_PAIRS = 32  # up to this many (row, expert) pairs, the chosen experts are gathered (graph-safe); above, rows are grouped by expert
 
     def __init__(self, c, eps):
         super().__init__()
-        self.topk, self.hidden, self.eps = c["moe_topk"], c["moe_hidden"], eps
+        self.topk, self.eps = c["moe_topk"], eps
         self.experts = Experts(c)
         self.latent_down = nn.Linear(c["dim"], c["moe_routed_dim"], bias=False, dtype=BF16)
         self.latent_up = nn.Linear(c["moe_routed_dim"], c["dim"], bias=False, dtype=BF16)
@@ -175,27 +195,9 @@ class LatentMoE(nn.Module):
         del x, flat, logits
         ids = choices.reshape(-1)
         rows = latent.repeat_interleave(self.topk, 0) if self.topk > 1 else latent
-        if len(ids) <= self.GATHER_PAIRS:
-            gate_up = torch.bmm(self.experts.gate_up_proj[ids], rows[:, :, None])[..., 0]
-            routed = torch.bmm(self.experts.down_proj[ids], (F.silu(gate_up[:, :self.hidden]) * gate_up[:, self.hidden:])[:, :, None])[..., 0]
-        else:
-            routed = self._grouped(ids, rows)
+        routed = self.experts(ids, rows)
         routed = (routed.float() * weights.reshape(-1, 1)).to(latent.dtype).view(-1, self.topk, latent.shape[-1]).sum(1)
         return self.latent_up(routed)
-
-    def _grouped(self, ids, rows):
-        """Rows grouped by expert, each expert's projection run once over its rows (prompt processing)."""
-        order = ids.argsort(stable=True)
-        counts = torch.bincount(ids, minlength=self.experts.gate_up_proj.shape[0]).tolist()
-        ordered, out, start = rows[order], torch.empty_like(rows), 0
-        for expert, count in enumerate(counts):
-            if count:
-                part = ordered[start:start + count]
-                gate_up = F.linear(part, self.experts.gate_up_proj[expert])
-                ordered[start:start + count] = F.linear(F.silu(gate_up[:, :self.hidden]) * gate_up[:, self.hidden:], self.experts.down_proj[expert])
-                start += count
-        out[order] = ordered
-        return out
 
 
 class Layer(nn.Module):

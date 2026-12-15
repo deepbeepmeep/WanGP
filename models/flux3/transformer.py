@@ -4,7 +4,7 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import nn
-from mmgp import cuda_graphs, runtime
+from mmgp import cuda_graphs, offload, runtime
 from shared import attention_kit
 from shared.kernels import ops as kernels
 from shared.utils.phase_progress import GenerationAborted
@@ -142,7 +142,7 @@ class DiT(nn.Module):
         if self._interrupt:
             raise GenerationAborted
 
-    def forward(self, image, texts, reference, frequencies, timestep, target_timestep=None):
+    def forward(self, image, texts, reference, frequencies, timestep, target_timestep=None, output_lora_step=None):
         branches = len(texts)
         modes = ['image'] + (['image_cond'] if reference is not None else []) + ['text']
         dtype = texts[0].dtype
@@ -182,4 +182,6 @@ class DiT(nn.Module):
             for block in self.single_blocks:
                 combined = block(combined, frequencies['single'], mods)
                 self.check_abort()
+        if output_lora_step is not None:
+            offload.set_step_no_for_lora(self, output_lora_step)
         return [self.final_layer['image'](item[:image.shape[0]], vec['image']) for item in combined]

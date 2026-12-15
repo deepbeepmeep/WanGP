@@ -29,7 +29,7 @@ Short English requests work well. Name the subject, silhouette, parts and materi
 - **With a reference.** Keep the watchtower’s square footprint and red roof from the picture. Add a wooden ladder on the left.
 - **Animated prop.** A cream windmill with four blue sails. The sails turn together around the hub once every four seconds in a seamless loop. Keep the tower still."""
 
-DEEPY_INFOS = """- Generate a low-poly GLB in the 3D gallery from `prompt` with `image_mode=1`. Plain text needs no media. For one reference image, use `config=",vision"`, `video_prompt_type="I"` and one item in `image_refs`.
+DEEPY_INFOS = """- Generate a low-poly GLB in the 3D gallery from `prompt` with `image_mode=1`. Plain text needs no media. For one reference image, use `config="input=vision"`, `video_prompt_type="I"` and one item in `image_refs`.
 - Request motion in `prompt`. Verify the exported animation with `render_3d_views` at different `frame_no` values. Failed scene exports get a syntax check and one model repair attempt. Set `custom_settings.save_source=1` for the successful HTML side file (a ZIP for batches). It defaults to 0.
 - `custom_settings.kv_cache_layout` accepts `int8` (default), `q6_q4` or `q4`. `custom_settings.kv_cache_size` covers prompt, reference and output together. The default is 64000 tokens, with a range of 1024 to 262144."""
 DEEPY_PROMPT_INFOS = """Use a short asset brief in `prompt`, preferably in English. Specify visible parts, colours, materials and their placement. With `image_refs`, name the features to keep.

@@ -18,6 +18,7 @@ from shared.utils.config_store import config_lock, write_config
 
 from shared.deepy.onboarding import deepy_performance_warning
 from shared.deepy.config import (
+    engine_config, engine_key, engine_scope,
     DEEPY_KEPT_KV_CACHES_DEFAULT,
     DEEPY_KEPT_KV_CACHES_KEY,
     normalize_deepy_kept_kv_caches,
@@ -53,9 +54,10 @@ from shared.deepy.config import (
 )
 from shared.deepy import PRIME_SYSTEM_PROMPT, ZERO_SYSTEM_PROMPT
 from shared.deepy import ui_settings as deepy_ui_settings
-from shared.deepy import media_registry, session_store
+from shared.deepy import media_registry, memory as deepy_memory, session_store
 from shared.deepy.debug_bootstrap import deepy_log_scope
 from shared.deepy.publication import DeepyPublicationQueue
+from shared.deepy.diagnostics import observe_turn
 from shared.deepy.engine import (
     AssistantEngine,
     AssistantRuntimeHooks,
@@ -86,6 +88,7 @@ from shared.utils.process_locks import acquire_GPU_ressources, release_GPU_resso
 
 _DEEPY_GPU_PROCESS_ID = "deepy"
 _DEEPY_DISABLED_TEXT = "Deepy is disabled in Configuration > Deepy."
+ASSISTANT_CRASHED = "Assistant crashed: "  # the start of a failed turn's reply (plugins tell a failure from an answer by it)
 AGENT_VISION_PROCESS, AGENT_VISION_NAME = "agent_vision", "Agent Visual Inspection"
 _AGENT_VISION_LOCK = threading.Lock()  # one GPU owner id: agents' questions take turns
 _CHAT_BATCH_MAX_EVENTS = 16
@@ -136,6 +139,17 @@ def _unload_prompt_enhancer_runtime(prompt_enhancer_image_caption_model, prompt_
     from shared.prompt_enhancer import unload_prompt_enhancer_models
 
     unload_prompt_enhancer_models(prompt_enhancer_image_caption_model, prompt_enhancer_llm_model)
+
+
+def session_identity(session) -> str:
+    """The opening of a session's system prompt when it has its own name and personality (session.assistant_name / assistant_persona, set
+    by a plugin job's run(assistant=...) and saved with the session), empty otherwise."""
+    name, persona = str(session.assistant_name or "").strip(), str(session.assistant_persona or "").strip()
+    if not name and not persona:
+        return ""
+    who = f"In this conversation your name is {name}: you are {name}, not Deepy, whatever the instructions below call you, and you introduce yourself as {name}." if name else ""
+    character = f"Your personality: {persona}" if persona else ""
+    return " ".join(part for part in (who, character) if part) + "\n\n"
 
 
 class DeepyController:
@@ -360,10 +374,10 @@ class DeepyController:
             return ""
 
     def is_available(self) -> bool:
-        return deepy_available(self._server_config())
+        return deepy_available(engine_config(self._server_config()))
 
     def requirement_error_text(self) -> str:
-        server_config = self._server_config()
+        server_config = engine_config(self._server_config())
         if not normalize_deepy_enabled(server_config.get(DEEPY_ENABLED_KEY, 0)):
             return _DEEPY_DISABLED_TEXT
         if not deepy_requirement_met(server_config):
@@ -371,7 +385,7 @@ class DeepyController:
         return ""
 
     def get_vram_mode(self) -> str:
-        server_config = self._server_config()
+        server_config = engine_config(self._server_config())
         if not normalize_deepy_enabled(server_config.get(DEEPY_ENABLED_KEY, 0)) or is_remote_engine(resolve_role_engine(server_config, "deepy")):
             return DEEPY_VRAM_MODE_UNLOAD
         if mmgp_runtime.shared_memory():  # VRAM and RAM are one memory: Deepy stays, in VRAM or parked in reserved RAM (no reload after a tool)
@@ -607,8 +621,9 @@ class DeepyController:
             self._debug_log(f"Request enqueued user_message_id={user_message_id} queued={bool(queued)} queued_jobs={int(session.queued_job_count or 0)}")
             session_store.schedule_autosave(session)
 
+        requested_engine = session.plugin_engine
         def queue_worker_func():
-            with deepy_log_scope(start_if_needed=True):
+            with engine_scope(requested_engine), deepy_log_scope(start_if_needed=True):
                 started_turn = False
                 active_request = ask_request if replay is None else str(replay["user_text"])
                 runtime_assistant_badge = "" if replay is None else str(replay["assistant_badge"])
@@ -681,7 +696,8 @@ class DeepyController:
                 try:
                     self._debug_log(f"Prompt enhancer dispatch starting user_message_id={user_message_id}")
                     if replay is None:
-                        self._deps.exec_prompt_enhancer_engine(state, "", None, "AK", [active_request], None, None, False, False, 0, None, 3.5, send_cmd, my_tools)
+                        modes = "AK" if session.plugin_thinking else "A"  # a plugin job may answer without thinking first (run(thinking=False))
+                        self._deps.exec_prompt_enhancer_engine(state, "", None, modes, [active_request], None, None, False, False, 0, None, 3.5, send_cmd, my_tools)
                     else:
                         modes = "AK" if replay["thinking_enabled"] else "A"
                         self.run_assistant_prompt_turn(state, None, modes, [active_request], replay["seed"], send_cmd=send_cmd, tools=my_tools, replay_action=replay)
@@ -693,7 +709,7 @@ class DeepyController:
                     if runtime_assistant_badge:
                         assistant_chat.set_message_badge(session, error_turn_id, runtime_assistant_badge)
                     mark_assistant_turn_message(session, error_turn_id)
-                    error_event = assistant_chat.set_assistant_content(session, error_turn_id, str(e) if user_action_required else f"Assistant crashed: {e}")
+                    error_event = assistant_chat.set_assistant_content(session, error_turn_id, str(e) if user_action_required else f"{ASSISTANT_CRASHED}{e}")
                     if error_event is not None:
                         send_cmd("chat_output", error_event)
                     send_cmd("chat_output", assistant_chat.build_status_event(None, visible=False, session=session))
@@ -753,9 +769,12 @@ class DeepyController:
         if self.get_deepy_type() == DEEPY_TYPE_PRIME:
             from shared.deepy.prime_tools import DeepyPrimeTools
 
-            allow_async = is_remote_engine(resolve_role_engine(self._server_config(), "deepy"))
+            allow_async = is_remote_engine(resolve_role_engine(engine_config(self._server_config()), "deepy"))
             if active_session.prime_toolbox is not None and active_session.prime_toolbox.allow_async != allow_async:  # the tools' job options follow the engine
                 active_session.prime_toolbox.close()
+                active_session.prime_toolbox = None
+            if active_session.prime_toolbox is not None and active_session.prime_toolbox.file_access_policy.shared_memory != deepy_memory.shared_folder(active_session.shared_memory):
+                active_session.prime_toolbox.close()  # shared memory switched on or off, or a plugin job asking otherwise: @memory and the prompt follow
                 active_session.prime_toolbox = None
             if active_session.prime_toolbox is not None and self.workspace_host is not None:
                 from shared.deepy.filesystem import build_file_access_policy
@@ -793,19 +812,20 @@ class DeepyController:
     def _build_session_system_prompt(self, session, tools) -> tuple[str, str]:
         host = getattr(self, 'workspace_host', None)
         server_config = host.workspace_output_config(host.deepy_workspace_id()) if host is not None else self._server_config()
+        identity = session_identity(session)
         if self.get_deepy_type() == DEEPY_TYPE_PRIME:
             session.file_access_policy = tools.file_access_policy
             scope = "Reading may extend outside these roots; writing does not." if tools.file_access_policy.read_everywhere else "Use authorized @alias paths from IO discovery."
             access = f"Filesystem access outside the session workspace is configured as {tools.file_access_policy.mode}. {scope}"
             job = f"\n\n{session.plugin_instructions}" if session.plugin_instructions else ""  # a plugin job's own instructions, for its session only
-            return f"{PRIME_SYSTEM_PROMPT}\n\n{tools.get_system_instructions()}\n\n{access}{job}", DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY
+            return f"{identity}{PRIME_SYSTEM_PROMPT}\n\n{tools.get_system_instructions()}\n\n{tools.get_memory_instructions()}\n\n{access}{job}", DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY
         from shared.deepy.filesystem import build_file_access_policy
         from shared.deepy.long_text import add_session_workspace, long_text_system_instructions, long_text_tools_active
 
         workspace = session_store.session_workspace(session) if self._multi_session_enabled or session.storage_session_dir else session_store.ensure_mono_session_workspace(session.chat_session_id)
         file_access_policy = add_session_workspace(build_file_access_policy(server_config), session.chat_session_id, workspace)
         session.file_access_policy = file_access_policy
-        system_prompt = ZERO_SYSTEM_PROMPT
+        system_prompt = identity + ZERO_SYSTEM_PROMPT
         custom_system_prompt_key = DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY
         if file_access_policy.read_enabled:
             access = "read/write" if file_access_policy.write_enabled else "read-only"
@@ -849,9 +869,10 @@ class DeepyController:
             custom_system_prompt_key=custom_system_prompt_key,
         )
 
+    @observe_turn
     def run_assistant_prompt_turn(self, state, model_def, prompt_enhancer_modes, original_prompts, seed, override_profile=-1, send_cmd=None, tools=None, replay_action: dict[str, Any] | None = None) -> None:
         debug_enabled = self._sync_debug_enabled()
-        server_config = self._server_config()
+        server_config = engine_config(self._server_config())
         if not normalize_deepy_enabled(server_config.get(DEEPY_ENABLED_KEY, 0)):
             raise gr.Error(_DEEPY_DISABLED_TEXT)
         if not deepy_requirement_met(server_config):
@@ -1166,14 +1187,14 @@ class DeepyController:
         """A conversation set aside (a plugin job that ends, the user's chat during a job) leaves its KV cache in RAM: when it comes back it goes on from it, without a prefill."""
         self._kept_contexts.pop(owner, None)
         if session.runtime_snapshot is not None and session.rendered_token_ids and session.pending_action_replay is None:
-            self._kept_contexts[owner] = {"runtime_snapshot": session.runtime_snapshot, "rendered_token_ids": list(session.rendered_token_ids), "rendered_messages_len": session.rendered_messages_len,
+            self._kept_contexts[owner] = {"engine_key": engine_key(engine_config(self._server_config())), "runtime_snapshot": session.runtime_snapshot, "rendered_token_ids": list(session.rendered_token_ids), "rendered_messages_len": session.rendered_messages_len,
                                           "rendered_system_prompt_signature": session.rendered_system_prompt_signature, "rendered_context_window_tokens": session.rendered_context_window_tokens}
 
     def _take_kept_context(self, session, owner: str | None, live: bool = False) -> None:
         """The conversation now current, once loaded, takes its KV cache back: it reaches the GPU with its next request, and what no longer matches token for token prefills as usual.
         The oldest others make way so that at most the configured number stays, the current one's included (live: it is about to have one)."""
         kept = self._kept_contexts.pop(owner, None)
-        if kept is not None:
+        if kept is not None and kept.pop("engine_key") == engine_key(engine_config(self._server_config())):
             for name, value in kept.items():
                 setattr(session, name, value)
             session.pending_replay_reason = ""
@@ -1207,7 +1228,9 @@ class DeepyController:
         session = get_or_create_assistant_session(state)
         with session.turn_lock:
             plugin_id = session.storage_session_id
-            self._keep_context(session, plugin_id)
+            with engine_scope(session.plugin_engine):
+                self._keep_context(session, plugin_id)
+            session.plugin_engine = None
             session_store.start_new_session(session)
             session_store.close_external_session(plugin_id)
             self.release_vram(state, True, discard_runtime_snapshot=True, preserve_reset_base=True)

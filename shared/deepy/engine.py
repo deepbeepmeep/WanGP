@@ -24,13 +24,16 @@ from typing import Any, Callable
 
 from PIL import Image, ImageColor, ImageDraw
 
+from shared import diagnostics
 from shared.utils.svg_files import open_image
 from shared.llm_io import known_token_ids, llm_io_enabled, log_llm_io, media_descriptor, token_id_descriptor
 from shared.utils.audio_video import extract_audio_tracks
 from shared.utils.gallery_sources import GALLERY_SOURCES, gallery_source, source_for_kind
 from shared.utils.utils import get_video_info
+from shared.utils.media_settings import read_media_settings
 from shared.utils.virtual_media import VIEW_FOLDER, parse_virtual_media_path, read_view, write_view
 from shared.deepy.config import (
+    LocalEngine,
     DEEPY_AUTO_CANCEL_QUEUE_TASKS_DEFAULT,
     DEEPY_AUTO_CANCEL_QUEUE_TASKS_KEY,
     DEEPY_COMPACTION_SUMMARIZE_MIN_TOKENS,
@@ -59,7 +62,8 @@ from shared.deepy import DEFAULT_COMPACTION_PROMPT as ASSISTANT_COMPACTION_PROMP
 from shared.deepy.debug_bootstrap import capture_external_logs
 from shared import extra_settings
 from shared.deepy import advanced_transcription as deepy_advanced_transcription
-from shared.deepy import filesystem as deepy_filesystem, image_channels as deepy_image_channels, long_text as deepy_long_text, media_registry, session_store, tool_settings as deepy_tool_settings, transcription as deepy_transcription, ui_settings as deepy_ui_settings, video_tools as deepy_video_tools, vision as deepy_vision
+from shared.deepy import diagnostics as deepy_diagnostics
+from shared.deepy import filesystem as deepy_filesystem, image_channels as deepy_image_channels, long_text as deepy_long_text, media_registry, memory as deepy_memory, session_store, tool_settings as deepy_tool_settings, transcription as deepy_transcription, ui_settings as deepy_ui_settings, video_tools as deepy_video_tools, vision as deepy_vision
 from shared.deepy.paged_files import list_directory_page
 from shared.deepy.tool_aliases import canonical_arguments
 from shared.deepy.zero_catalog import ZERO_DIRECT, ZERO_DIRECT_TEXT, ZERO_TOOL_PARAMETERS, ZERO_TOOLBOX_DESCRIPTION, ZERO_TOOLBOX_NOTES, ZERO_TOOLBOX_SUMMARIES, ZERO_TOOLBOX_SYNONYMS, check_zero_catalog
@@ -557,6 +561,12 @@ class AssistantSessionState:
     gallery_media_mode: str = "link"
     gallery_workspace_id: str = ""
     plugin_instructions: str = ""  # a plugin job's instructions, added to Deepy Prime's system prompt for the job only
+    plugin_thinking: bool = True  # a plugin job's requests think first (its run(thinking=...)); the user's always do
+    plugin_engine: LocalEngine | None = None  # transient, never a saved session or server preference
+    plugin_timings: Any = field(default=None, repr=False)  # the active job's bounded timing history, never text or token IDs
+    shared_memory: bool | str = True  # Prime's notes kept across sessions: the user's (True, when enabled), none, or a plugin job's own folder (its run(shared_memory=...))
+    assistant_name: str = ""  # the session's own name and personality (saved with it), instead of Deepy's: see controller._build_session_system_prompt
+    assistant_persona: str = ""
     session_environment: dict[str, Any] = field(default_factory=dict)
     active_skills: list[Any] = field(default_factory=list)
     session_lock_path: str = ""
@@ -1698,13 +1708,13 @@ class DeepyZeroTools:
             return None, None
 
     def _is_video_generation_tool(self, tool_name: str) -> bool:
-        return str(tool_name or "").strip() in {"gen_video", "gen_video_with_speech", "gen_video_with_refs", "swap_video", "edit_video"}
+        return str(tool_name or "").strip() in {"gen_video", "gen_video_with_speech", "gen_video_with_refs", "swap_video", "edit_video", "gen_video_from_mockup"}
 
     def _is_audio_generation_tool(self, tool_name: str) -> bool:
         return str(tool_name or "").strip() in {"gen_song", "gen_speech_from_description", "gen_speech_from_sample"}
 
     def _supports_inference_steps_override(self, tool_name: str) -> bool:
-        return str(tool_name or "").strip() in {"gen_image", "edit_image", "gen_video", "gen_video_with_speech", "gen_video_with_refs", "swap_video", "edit_video"}
+        return str(tool_name or "").strip() in {"gen_image", "edit_image", "gen_video", "gen_video_with_speech", "gen_video_with_refs", "swap_video", "edit_video", "gen_video_from_mockup"}
 
     def _compute_effective_video_fps(self, task: dict[str, Any]) -> int | None:
         force_fps = str(task.get("force_fps", "") or "").strip()
@@ -1980,7 +1990,7 @@ class DeepyZeroTools:
             result["multimedia_generation"] = bool(model_def.get("multimedia_generation", False))
         if lookup_name == "gen_video_with_refs":
             result["reference_videos"] = bool(model_def.get("reference_video_enabled", False))
-        if lookup_name in ("gen_video_with_refs", "swap_video", "edit_video"):
+        if lookup_name in ("gen_video_with_refs", "swap_video", "edit_video", "gen_video_from_mockup"):
             result["input_guidance"] = model_def.get("deepy_infos", model_def.get("infos", ""))
             result["prompt_guidance"] = model_def.get("deepy_prompt_infos", model_def.get("prompt_infos", ""))
         custom_guide = model_def.get("custom_guide")
@@ -2466,33 +2476,7 @@ class DeepyZeroTools:
 
     @staticmethod
     def _read_media_settings(path: str, media_type: str) -> dict[str, Any]:
-        try:
-            if media_type == "image":
-                from shared.utils.audio_video import read_image_metadata
-
-                settings = read_image_metadata(path)
-            elif media_type == "video":
-                from shared.utils.video_metadata import read_metadata_from_video
-
-                settings = read_metadata_from_video(path)
-            elif media_type == "3d":
-                from shared.utils.mesh_outputs import read_mesh_metadata
-
-                settings = read_mesh_metadata(path)
-            elif media_type == "world":
-                from shared.utils.world_outputs import read_world_metadata
-
-                settings = read_world_metadata(path)
-            elif media_type == "app":
-                from shared.utils.app_outputs import read_app_metadata
-
-                settings = read_app_metadata(path)
-            else:
-                from shared.utils.audio_metadata import read_audio_metadata
-
-                settings = read_audio_metadata(path)
-        except (OSError, TypeError, ValueError):
-            settings = None
+        settings = read_media_settings(path, media_type)
         return dict(settings) if isinstance(settings, dict) else {}
 
     def _server_config(self) -> dict[str, Any]:
@@ -2617,16 +2601,16 @@ class DeepyZeroTools:
         return {**task, "custom_guide": str(record["path"])}, None
 
     def _get_video_output_settings(self) -> tuple[str, str]:
-        server_config = self._server_config()
-        return str(server_config.get("video_output_codec", "libx264_8") or "libx264_8"), str(server_config.get("video_container", "mp4") or "mp4")
+        from shared.utils.video_codecs import video_output_settings
+        return video_output_settings(self._server_config())[:2]
 
     def _get_standalone_audio_output_codec(self) -> str:
         server_config = self._server_config()
         return str(server_config.get("audio_stand_alone_output_codec", "wav") or "wav")
 
     def _get_video_audio_output_codec(self) -> str:
-        server_config = self._server_config()
-        return str(server_config.get("audio_output_codec", "aac_128") or "aac_128")
+        from shared.utils.video_codecs import video_output_settings
+        return video_output_settings(self._server_config())[2]
 
     def _resolve_image_media(self, media_id: str, parameter_name: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         media_id = str(media_id or "").strip()
@@ -4472,6 +4456,107 @@ class DeepyZeroTools:
                   "duration_seconds": settings.get("duration_seconds"), "output_file": output_path, "error": ""}
         self._update_tool_progress("done", "Done", result)
         self._set_status("Turntable rendered.", kind="tool")
+        return result
+
+    @assistant_tool(
+        display_name="Render 3D Screenplay",
+        description=("Stage a 3D screenplay, whose format wangp://skills/3d-screenplay gives: its sets, cast and shots become mock-up clips (flat-coloured pawns and grey blocks), one per part of the film. "
+                     "Returns for each part the settings that film it (a prompt written from its shots, the mock-up as guide video, the cast's pictures and voices), a contact sheet of every shot and warnings "
+                     "about what the camera really shows. Pass the parts' settings to wangp_generate, then join the results with merge_videos."),
+        parameters={
+            "screenplay": {"type": "string", "description": 'The screenplay as JSON text, or the exact reference @file("@documents/screenplay.json") of the file holding it: change the file, then call again.'},
+            "parts": {"type": "array", "items": {"type": "integer", "minimum": 1}, "description": "Optional: render again only these parts, after a change to their shots.", "required": False},
+            "template": {"type": "string", "description": "Optional gen_video_from_mockup template that will film the parts; the configured one by default.", "required": False},
+        },
+        pause_runtime=False,
+    )
+    def render_3d_screenplay(self, screenplay: Any, parts: list[int] | None = None, template: str | None = None) -> dict[str, Any]:
+        from shared.mesh3d import screenplay as staging
+
+        task_id = "gen_video_from_mockup"
+        self._sync_recent_media()
+
+        def failed(message):
+            result = {"status": "error", "parts": [], "error": message}
+            self._update_tool_progress("error", "Error", result)
+            self._set_status(f"3D screenplay not staged: {message}", kind="error")
+            return result
+
+        try:
+            policy = self._file_access_policy()
+            source = deepy_long_text.resolve_prompt_file(screenplay, policy, read_only=True)
+            document = json.loads(source) if isinstance(source, str) else source
+            variant = deepy_tool_settings.resolve_tool_variant(task_id, template, default_variant=deepy_tool_settings.get_default_tool_variant(task_id))
+            preset = deepy_tool_settings.clone_tool_preset(task_id, variant)
+            model_type = preset["model_type"]
+            limits = _get_main_callable("get_model_def")(model_type).get("mockup_guide")
+            if limits is None:
+                raise ValueError(f"The model of template {variant} does not follow a mock-up clip: choose another {task_id} template.")
+            if isinstance(document, dict) and not document.get("size"):
+                document["size"] = [int(value) for value in str(preset["resolution"]).split("x")]
+            play = staging.parse(document)
+            media = {}
+            for owner, kind, value in [(f"cast {member.id}", key, getattr(member, key)) for member in play.cast.values() for key in ("picture", "voice")] + [(f"set {name}", "picture", scene["picture"]) for name, scene in play.sets.items()]:
+                if value:
+                    record = self._resolve_media_record_input(value)
+                    wanted_type = "image" if kind == "picture" else "audio"
+                    if record is None or record.get("media_type") != wanted_type:
+                        raise ValueError(f"{owner}: {kind} must be the media id of {'an image' if kind == 'picture' else 'an audio file'}, not {value!r}.")
+                    media[value] = value
+            planned = staging.plan_parts(play, limits["max_frames"], limits["frame_step"], limits["frame_offset"], limits["min_frames"], limits.get("best_frames"))
+            wanted = sorted({int(number) for number in parts}) if parts else None
+            if wanted is not None and (wanted[0] < 1 or wanted[-1] > len(planned)):
+                raise ValueError(f"parts are numbers from 1 to {len(planned)}.")
+        except (ValueError, OSError) as exc:
+            return failed(f"the screenplay is not valid JSON ({exc})." if isinstance(exc, json.JSONDecodeError) else str(exc))
+        handler, base_model_type = _get_main_callable("get_model_handler")(model_type), _get_main_callable("get_base_model_type")(model_type)
+        workspace = session_store.session_workspace(self.session)
+        mount = deepy_long_text.workspace_mount(policy)
+        stem = re.sub(r"[^a-z0-9]+", "_", play.title.lower()).strip("_")[:40] or "screenplay"
+        video_codec, video_container = self._get_video_output_settings()
+        self._set_status("Staging the 3D screenplay...", kind="tool")
+        last_report = [0.0]
+
+        def progress(done, total):
+            if time.time() - last_report[0] > 0.4 or done == total:
+                last_report[0] = time.time()
+                self._update_tool_progress("running", f"Rendering frame {done} of {total}", {"status": "running", "frames_done": done, "frames": total})
+
+        staged, warnings = [], []
+        try:
+            for number, shots, frames in staging.stage(play, planned, only_parts=wanted, progress=progress):
+                if frames is None:
+                    continue
+                output_path = self._render_output_path(f"{stem}_part{number}{deepy_video_tools.get_video_container_extension(video_container)}", False, workspace is None)
+                deepy_video_tools.encode_frames(frames, output_path, play.fps, video_codec=video_codec, video_container=video_container)
+                settings = self._build_deepy_settings("A 3D mock-up clip.", f'Mock-up of part {number} of the 3D screenplay "{play.title}" (shots {shots[0].index} to {shots[-1].index})')
+                self._update_video_metadata_fields(output_path, settings)
+                record = self._record_render(output_path, settings, False, f"Mock-up part {number}", workspace is None)
+                task = handler.mockup_guide_task(base_model_type, staging.part_brief(play, shots, limits["max_pictures"], limits["max_voices"]), preset)
+                guide = f"@{mount[0]}/renders/{Path(output_path).name}" if workspace is not None and mount is not None else output_path if record is None else record.get("media_id", "")
+                generation = {"template": task_id if template is None else f"{task_id}/{variant}", "prompt": task["prompt"], "video_guide": guide,
+                              "video_length": sum(shot.frames for shot in shots), "resolution": f"{play.size[0]}x{play.size[1]}", "video_prompt_type": task["video_prompt_type"], "audio_prompt_type": task["audio_prompt_type"]}
+                if task["image_refs"]:
+                    generation["image_refs"] = [media[value] for value in task["image_refs"]]
+                for key, value in zip(("audio_guide", "audio_guide2", "audio_guide3"), task["audio_guides"]):
+                    generation[key] = media[value]
+                if workspace is not None and mount is not None:  # the prompt in a file the settings name: read or change it there
+                    prompt_file = workspace / "screenplays" / f"{stem}_part{number}.txt"
+                    prompt_file.parent.mkdir(parents=True, exist_ok=True)
+                    prompt_file.write_text(task["prompt"], encoding="utf-8")
+                    generation["prompt"] = f'@file("@{mount[0]}/screenplays/{prompt_file.name}")'
+                staged.append({"part": number, "shots": [shot.index for shot in shots], "seconds": round(generation["video_length"] / play.fps, 2), "settings": generation})
+                warnings += [f"shot {shot.index}: {warning}" for shot in shots for warning in shot.notes["warnings"]]
+            sheet_path = self._render_output_path(f"{stem}_shots.png", True, workspace is None)
+            sheet = staging.contact_sheet(play, planned)
+            sheet.save(sheet_path)
+            sheet_record = self._record_render(sheet_path, self._build_direct_image_settings(f'Shots of the 3D screenplay "{play.title}": start, middle and end of each', sheet.width, sheet.height, prompt="Contact sheet of a 3D screenplay."), True, "Screenplay shots", workspace is None)
+        except ValueError as exc:
+            return failed(str(exc))
+        result = {"status": "done", "title": play.title, "parts": staged, "contact_sheet_media_id": "" if sheet_record is None else sheet_record.get("media_id", ""), "warnings": warnings,
+                  "next": "Fix what the warnings name and stage again." if warnings else "No warning: wangp_generate(settings=[every part's settings, unchanged]), then merge_videos.", "error": ""}
+        self._update_tool_progress("done", "Done", result)
+        self._set_status("3D screenplay staged.", kind="tool")
         return result
 
     @assistant_tool(
@@ -6576,7 +6661,7 @@ class DeepyZeroTools:
             result.update({
                 "media_id": media_record.get("media_id", ""), "start_frame_no": start_frame, "end_frame_no": end_frame,
                 "start_s": start_time_seconds, "end_s": sampled_end_seconds,
-                "requested_end_s": end_time_seconds, "sample_count": sample_count,
+                "requested_end_s": end_time_seconds if math.isfinite(end_time_seconds) else sampled_end_seconds, "sample_count": sample_count,
                 "max_pixels_per_image": max_image_edge * max_image_edge, "mid_res_sampling": mid_res_sampling,
                 "min_gap_frames": min_frames_between_samples, "min_gap_s": min_seconds_between_samples,
             })
@@ -7020,6 +7105,12 @@ class AssistantEngine:
         elapsed = max(0.0, float(elapsed_seconds or 0.0))
         if tokens <= 0 or elapsed <= 0.0:
             return
+        if self.session.plugin_timings is not None:
+            end = time.perf_counter()
+            self.session.plugin_timings.append(("prefill", end - elapsed, end, tokens))
+        if probe := diagnostics.active(self.session):
+            stop = time.perf_counter()
+            probe.add("Prompt processing", stop - elapsed, stop, tokens)
         self.session.prefill_speed_window.add(tokens, elapsed)
 
     def _record_generation_metrics(self, token_count: int, elapsed_seconds: float) -> None:
@@ -7048,6 +7139,7 @@ class AssistantEngine:
         self._segment_metrics_checkpoint_at = now
         self._segment_metrics_recorded_tokens = current_tokens
 
+    @diagnostics.stage("Prefill setup")
     def _run_prefill_call(self, token_count: int, callback: Callable[[], Any], *, record_if: bool | Callable[[Any], bool] = True, rebuilds_conversation: bool = False) -> Any:
         tokens = max(0, int(token_count or 0))
         if tokens > 0:
@@ -7910,12 +8002,13 @@ class AssistantEngine:
         self.session.file_access_policy = policy
         return policy.virtualize_result(result)
 
+    @diagnostics.stage("Runtime preparation")
     def _acquire_runtime(self) -> Qwen35AssistantRuntime:
         acquired_here = False
         if not self._gpu_acquired:
-            self.runtime_hooks.clear_gpu_resident()
+            diagnostics.timed(self.session, "Clear GPU registration", self.runtime_hooks.clear_gpu_resident)
             self.session.release_vram_callback = None
-            self.runtime_hooks.acquire_gpu()
+            diagnostics.timed(self.session, "Wait for GPU", self.runtime_hooks.acquire_gpu)
             self._gpu_acquired = True
             acquired_here = True
         try:
@@ -7926,26 +8019,30 @@ class AssistantEngine:
             loading = self.runtime_hooks.get_offload_manager() is None
             if loading:
                 self._set_status("Loading Deepy...", kind="loading")
-            model, _tokenizer = self.runtime_hooks.ensure_loaded()
+            model, _tokenizer = diagnostics.timed(self.session, "Load or resume weights", self.runtime_hooks.ensure_loaded)
             manager = self.runtime_hooks.get_offload_manager()
             if manager is not None:  # before its first turn: its graphs are kept when it unloads (_unload_weights suspends it), replayed when it comes back
-                manager.make_suspendable()
-            model._prompt_enhancer_min_model_len_hint = self._get_context_window_tokens()
+                diagnostics.timed(self.session, "Prepare suspension", manager.make_suspendable)
+            model._prompt_enhancer_min_model_len_hint = diagnostics.timed(self.session, "Resolve context size", self._get_context_window_tokens)
             engine = getattr(model, "_prompt_enhancer_vllm_engine", None)
             llm = None if engine is None else getattr(engine, "_llm", None)
             runner = None if llm is None else getattr(llm, "model_runner", None)
             # Storage can change while another GPU owner runs, not between our CPU-only actions.
             if runner is not None and (acquired_here or self.runtime is None or self.runtime.model is not model):
-                runner.invalidate_graphs_if_model_storage_changed()
+                changed = diagnostics.timed(self.session, "Restore model and check CUDA graph storage", runner.invalidate_graphs_if_model_storage_changed)
+                if probe := diagnostics.active(self.session):
+                    probe.record("Deepy context", **{"Last graph storage check": "Invalidated" if changed else "Unchanged"})
             if self.runtime is None or self.runtime.model is not model:
-                self.runtime = Qwen35AssistantRuntime(model, debug_enabled=self.debug_enabled)
-                self._chat_format = self.runtime.chat_format
+                self.runtime = diagnostics.timed(self.session, "Create runtime", Qwen35AssistantRuntime, model, debug_enabled=self.debug_enabled)
+                self._chat_format = diagnostics.timed(self.session, "Resolve chat format", getattr, self.runtime, "chat_format")
             if not self._action_budget_logged:
                 context_window_tokens = self._get_context_window_tokens()
                 action_budget_tokens = assistant_action_budget_tokens(context_window_tokens)
                 print(f"[AssistantRuntime] Deepy action maximum: thought={action_budget_tokens:,}, statement={action_budget_tokens:,}, tool={action_budget_tokens:,} tokens (context_window={context_window_tokens:,}).")
                 self._action_budget_logged = True
             self._log_runtime_info(model)
+            if (probe := diagnostics.active(self.session)) and probe.mode == "next":
+                deepy_diagnostics.loaded_settings(probe, self, model)
             if loading:
                 self._set_status(previous_status["text"] if previous_status else None, kind=previous_status["kind"] if previous_status else "thinking")
             return self.runtime
@@ -7968,7 +8065,7 @@ class AssistantEngine:
         if not self._gpu_acquired:
             self.runtime_hooks.clear_gpu_resident()
             self.session.release_vram_callback = None
-            self.runtime_hooks.acquire_gpu()
+            diagnostics.timed(self.session, "Wait for GPU", self.runtime_hooks.acquire_gpu)
             self._gpu_acquired = True
         media_records = list(media_record) if isinstance(media_record, list) else [media_record]
         images = [None] * len(media_records)
@@ -8029,7 +8126,7 @@ class AssistantEngine:
                 if resident:
                     unload_vision()
                 else:
-                    self.runtime_hooks.unload_weights()
+                    diagnostics.timed(self.session, "Suspend weights", self.runtime_hooks.unload_weights)
                 del caption_model, caption_processor
             if self.debug_enabled:
                 prompt_embeds_shape = None if prompt_embeds is None else tuple(int(x) for x in prompt_embeds.shape)
@@ -8087,6 +8184,7 @@ class AssistantEngine:
             result.update(inspected_media[0])
         return result
 
+    @diagnostics.stage("Park models")
     def _park_models(self) -> bool:
         """Deepy's models stay loaded, parked (MMGP offload.park): what another model or a tool allocates takes their preloaded blocks as it
         needs them, the least recently used first, then the KV cache (its context saved to RAM first, restored at the next segment); their
@@ -8103,6 +8201,7 @@ class AssistantEngine:
         manager = self.runtime_hooks.get_offload_manager()
         return allocator.active == "vmm" and manager is not None and len(manager.active_models_ids) > 0
 
+    @diagnostics.stage("Unpark models")
     def _unpark_models(self) -> None:
         manager = self.runtime_hooks.get_offload_manager()
         if manager is not None:
@@ -8123,13 +8222,14 @@ class AssistantEngine:
         except Exception as exc:
             self._log(f"Resident snapshot before VRAM release failed: {exc}")
         try:
-            self.runtime_hooks.unload_runtime()
+            diagnostics.timed(self.session, "Release runtime", self.runtime_hooks.unload_runtime)
         finally:
-            self.runtime_hooks.unload_weights()
+            diagnostics.timed(self.session, "Suspend weights", self.runtime_hooks.unload_weights)
             self.runtime = None
             self.session.release_vram_callback = None
             self.session.discard_runtime_snapshot_on_release = False
 
+    @diagnostics.stage("Save KV context")
     def _snapshot_synchronized_live_context(self) -> bool:
         if self.runtime is None or not self.session.rendered_token_ids:
             return self.session.runtime_snapshot is not None
@@ -8152,6 +8252,7 @@ class AssistantEngine:
             clear_assistant_session(self.session)
         self.session.drop_state_requested = False
 
+    @diagnostics.stage("Pause and handoff")
     def _pause_runtime(self, pause_reason: str = "idle", preserve_session_snapshot: bool = False) -> None:
         # a light tool (little VRAM, fast: an inspection, a transcription), in every VRAM mode: Deepy keeps the GPU and its models, parked,
         # which give the tool only the VRAM it needs; without parking, an inspection may still lend the KV cache's memory to the vision tower
@@ -8189,16 +8290,16 @@ class AssistantEngine:
         finally:
             try:
                 if not keep_loaded:
-                    self.runtime_hooks.unload_runtime()
+                    diagnostics.timed(self.session, "Release runtime", self.runtime_hooks.unload_runtime)
             finally:
                 try:
                     if not keep_loaded:
-                        self.runtime_hooks.unload_weights()
+                        diagnostics.timed(self.session, "Suspend weights", self.runtime_hooks.unload_weights)
                         self.runtime = None
                 finally:
                     if keep_loaded and (light_job or self.vram_mode == DEEPY_VRAM_MODE_ALWAYS_LOADED):
                         self._park_models()  # kept in VRAM as far as the next GPU owner leaves it: it takes only the blocks it needs
-                    self.runtime_hooks.release_gpu(
+                    diagnostics.timed(self.session, "Release GPU", self.runtime_hooks.release_gpu,
                         keep_resident=allow_force_release,
                         release_vram_callback=release_callback,
                         force_release_on_acquire=allow_force_release,
@@ -8237,6 +8338,7 @@ class AssistantEngine:
             return self._restore_paused_runtime()
         return True
 
+    @diagnostics.stage("Resume interrupted decode")
     def _restore_paused_runtime(self) -> bool:
         snapshot = self.session.paused_runtime_snapshot
         if snapshot is None:
@@ -8363,6 +8465,7 @@ class AssistantEngine:
             rebuilds_conversation=True,
         )
 
+    @diagnostics.stage("Check live context")
     def _restore_or_replay_session(self, context_label: str = "Session context") -> str:
         if self.runtime is None:
             raise RuntimeError("Assistant runtime is not available for restore.")
@@ -8379,20 +8482,20 @@ class AssistantEngine:
             live_token_ids = [int(token_id) for token_id in live_seq.token_ids]
             snapshot_seq = None if self.session.runtime_snapshot is None else self.session.runtime_snapshot.get("sequence", {})
             snapshot_token_ids = [] if not isinstance(snapshot_seq, dict) else [int(token_id) for token_id in snapshot_seq.get("token_ids", []) or []]
-            if len(snapshot_token_ids) > 0 and snapshot_token_ids == live_token_ids:
-                self._log(f"{context_label} reused live runtime. [no prefill redone]")
-                self.session.pending_replay_reason = ""
-                return "reused"
-            if fallback_tokens[: len(live_token_ids)] == live_token_ids:
+            if (snapshot_token_ids and snapshot_token_ids == live_token_ids) or fallback_tokens[: len(live_token_ids)] == live_token_ids:
+                if probe := diagnostics.active(self.session):
+                    probe.record("Deepy context", **{"Resume path": "reused", "Context tokens": len(live_token_ids)})
                 self._log(f"{context_label} reused live runtime. [no prefill redone]")
                 self.session.pending_replay_reason = ""
                 return "reused"
         mode, runtime_replay_reason = self._run_prefill_call(
             len(fallback_tokens),
-            lambda: runtime.restore_or_replay(self.session.runtime_snapshot, fallback_tokens),
+            lambda: diagnostics.timed(self.session, "Restore or replay context", runtime.restore_or_replay, self.session.runtime_snapshot, fallback_tokens),
             record_if=lambda result: isinstance(result, tuple) and len(result) > 0 and result[0] == "prefilled",
             rebuilds_conversation=True,  # moves only if it has to prefill: a restore from RAM reports nothing
         )
+        if probe := diagnostics.active(self.session):
+            probe.record("Deepy context", **{"Resume path": mode, "Context tokens": len(fallback_tokens)})
         pending_replay_reason = str(self.session.pending_replay_reason or "").strip()
         runtime_replay_reason = str(runtime_replay_reason or "").strip()
         if len(pending_replay_reason) > 0 and runtime_replay_reason == "no exact runtime snapshot was available":
@@ -8461,7 +8564,7 @@ class AssistantEngine:
             corrective_prompts.append(_COMPACTION_EMPTY_SUMMARY_RETRY)
         if corrective_too_long:
             corrective_prompts.append(_COMPACTION_TOO_LONG_RETRY)
-        compaction_prompt = "\n\n".join([ASSISTANT_COMPACTION_PROMPT, *corrective_prompts, *_compaction_budget_note(max_new_tokens)])
+        compaction_prompt = "\n\n".join([ASSISTANT_COMPACTION_PROMPT, *deepy_memory.compaction_note(self.session.file_access_policy), *corrective_prompts, *_compaction_budget_note(max_new_tokens)])
         self._compaction_thinking_enabled = normalize_deepy_compaction_thinking(get_deepy_config_value(DEEPY_COMPACTION_THINKING_KEY, DEEPY_COMPACTION_THINKING_DEFAULT))
         try:
             instruction_suffix = render_text_user_turn_suffix(self.runtime.tokenizer, compaction_prompt, thinking_enabled=self._compaction_thinking_enabled)
@@ -8506,7 +8609,7 @@ class AssistantEngine:
             active_prompt = f"{active_prompt}\n\n{_COMPACTION_EMPTY_SUMMARY_RETRY}"
         if corrective_too_long:
             active_prompt = f"{active_prompt}\n\n{_COMPACTION_TOO_LONG_RETRY}"
-        active_prompt = "\n\n".join([active_prompt, *([_COMPACTION_REQUEST_KEPT_NOTE] if request_kept else []), *_compaction_budget_note(max_new_tokens)])
+        active_prompt = "\n\n".join([active_prompt, *deepy_memory.compaction_note(self.session.file_access_policy), *([_COMPACTION_REQUEST_KEPT_NOTE] if request_kept else []), *_compaction_budget_note(max_new_tokens)])
         self._compaction_thinking_enabled = normalize_deepy_compaction_thinking(get_deepy_config_value(DEEPY_COMPACTION_THINKING_KEY, DEEPY_COMPACTION_THINKING_DEFAULT))
         try:
             source_tokens = (
@@ -8678,6 +8781,7 @@ class AssistantEngine:
                     "This summary is the authoritative working state: preserve its important findings, continue from its remaining work, and do not repeat completed actions unless they are marked failed or uncertain, their result is unavailable, a later step requires rerunning them, or the user explicitly asks; do not try a listed dead end again the same way unless the user asks.\n\n"
                     f"{str(summary or '').strip()}\n"
                     "</deepy_conversation_summary>"
+                    f"{deepy_memory.compaction_block(self.session.file_access_policy)}"  # the memory notes, listed again once the context is compacted
                 ),
             },
         ]
@@ -8899,6 +9003,7 @@ class AssistantEngine:
         print(f"[Deepy] Context compacted: {mode}, {int(before_tokens):,} -> {int(after_tokens):,} tokens, {str(detail or '').strip()}")
 
     @_defer_steering_during_compaction
+    @diagnostics.stage("History compaction")
     def _maybe_summarize_context(self, generation_reserve_tokens: int, force: bool = False) -> bool:
         if self._get_compaction_type() != DEEPY_COMPACTION_TYPE_SUMMARIZE:
             return False
@@ -9048,6 +9153,7 @@ class AssistantEngine:
         return f"{len(self.session.messages)}:{hashlib.sha1(last.encode('utf-8')).hexdigest()[:16]}"
 
     @_defer_steering_during_compaction
+    @diagnostics.stage("Turn compaction")
     def _maybe_summarize_active_turn(self, generation_reserve_tokens: int, force: bool = False, target_token_count: int | None = None) -> bool:
         if self.session.interrupt_requested:
             return False
@@ -9229,8 +9335,11 @@ class AssistantEngine:
         self._mark_history_trimmed_trace()
         return target_tokens, True
 
+    @diagnostics.stage("Prepare and sync prompt")
     def _sync_generation_context(self, generation_reserve_tokens: int | None = None) -> None:
         runtime = self._acquire_runtime()
+        if probe := diagnostics.active(self.session):
+            deepy_diagnostics.live_experts(probe, runtime.model, "after acquisition")
         generation_reserve_tokens = self._segment_generation_reserve_tokens() if generation_reserve_tokens is None else max(0, int(generation_reserve_tokens))
         context_window_tokens = self._get_context_window_tokens()
         context_changed = self.session.rendered_context_window_tokens != context_window_tokens
@@ -9558,6 +9667,7 @@ class AssistantEngine:
         self._emit_chat_event(assistant_chat.update_tool_call(self.session, self._stream_tool_message_id, self._stream_tool_id, status="error", status_text="Interrupted", result=result, request_pending=False))
         self._clear_stream_tool_request()
 
+    @diagnostics.stage("Tool execution")
     def _execute_tool(self, tool_call: dict[str, Any], refusal: str = "") -> dict[str, Any]:
         """refusal: why the call is answered with an error instead of being run (the repeated-call guard)."""
         tool_name = str(tool_call.get("name", "")).strip()
@@ -9581,6 +9691,9 @@ class AssistantEngine:
             tool_policy = self.tool_box.get_tool_policy(tool_name, arguments)
             self._set_status("Python" if tool_name == "wangp_python" else tool_label.rstrip(".…") + "...", kind="tool")  # a script's title stays on its card, its progress follows "Python"; a shortened label already ends with an ellipsis
             if tool_policy.get("pause_runtime", True):
+                if tool_policy.get("pause_reason") == "light_job" and not self._gpu_acquired:
+                    self._acquire_runtime()  # written with an earlier call that sent Deepy out of VRAM: back first, then parked while the job runs, as
+                    # when the calls come one by one (Deepy loaded to write the second one): the next request finds it in VRAM
                 self._pause_runtime(pause_reason=tool_policy.get("pause_reason", "tool"))
             self._active_tool_context = (message_id, tool_id)
             result = self.tool_box.call(tool_name, arguments)
@@ -10295,6 +10408,9 @@ class AssistantEngine:
                                     "resume_action": resume_action,
                                 },
                             }, pass_number=model_passes + 1)
+                        if probe := diagnostics.active(self.session):
+                            deepy_diagnostics.live_experts(probe, self.runtime.model, "before decode")
+                        action_started = time.perf_counter()
                         result = self.runtime.generate_action(
                             phase=action_phase,
                             seed=current_seed,
@@ -10312,6 +10428,11 @@ class AssistantEngine:
                             remaining_action_tokens=remaining_action_tokens,
                             resume_action=resume_action,
                         )
+                        if probe := diagnostics.active(self.session):
+                            probe.add("Generate " + action_phase, action_started, time.perf_counter(), result.token_count)
+                            deepy_diagnostics.live_experts(probe, self.runtime.model, "after decode")
+                        if self.session.plugin_timings is not None:
+                            self.session.plugin_timings.append((action_phase, action_started, time.perf_counter(), result.token_count))
                     finally:
                         finish_assistant_thought(self.session)
                         self._finish_stream_pass(None if result is None else result.token_count)
@@ -10402,7 +10523,9 @@ class AssistantEngine:
                     self._append_tool_message({"status": "error", "error_type": "answer_repetition", "error": "Your answer kept repeating the same text: it was cut after one copy.",
                                                "runtime_update": "Do not write that text again. Continue the user's task from where it stands, in plain words."})
                     checkpoint_assistant_turn(self.session)
-                    self._canonicalize_context(sync_runtime="record_only")
+                    # The live sequence still contains the discarded repetitions. Rewind the cache and keep the
+                    # shortened answer and warning pending, even on a first turn with no saved prefix.
+                    self._restore_turn_start_snapshot(preserve_current_turn_messages=True)
                     self._append_loop_runtime_update("The answer kept repeating the same text: it was cut, and Deepy goes on with the task.")
                     self._reset_action_stream_state()
                     action_phase = "thought" if self.thinking_enabled else "statement"

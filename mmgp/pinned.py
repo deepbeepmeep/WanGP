@@ -80,7 +80,8 @@ class Registration:
                 self.error = str(error)
                 self.failures[self.pointer] = self # retain RAM and its accounting until process exit
                 try:
-                    print(f"[mmgp] Unable to release {self.size / 2**20:.2f} MB of registered RAM: {error}. Memory retained for safety; restart the process before further loading.", file=sys.stderr)
+                    if not self.is_finalizing(): # the process ends: the system takes its RAM back
+                        print(f"[mmgp] Unable to release {self.size / 2**20:.2f} MB of registered RAM: {error}. Memory retained for safety; restart the process before further loading.", file=sys.stderr)
                 except Exception:
                     pass # the output stream may already be closed during interpreter shutdown
                 return False
@@ -151,9 +152,20 @@ def section_of(address):
     return _sections.get(address)
 
 
-def fits(nbytes, cap=0):
-    """Whether nbytes more stay within cap (the reserved RAM budget, 0: none) and under the total at which a lock was refused."""
-    return not (cap > 0 and total_bytes + nbytes > cap or 0 < limit_bytes < total_bytes + nbytes)
+promised = lambda: 0 # the reserved RAM promised to buffers that are locked later, in bytes: no byte of it is locked yet, and the budget counts
+                     # it as taken (fits(), room()). Set by the module that makes such promises (offload: the buffers of a model pinned for
+                     # good are filled and locked when their block first runs)
+
+
+def room(cap):
+    """What cap (the reserved RAM budget) leaves once the locked bytes and the promises have theirs."""
+    return cap - total_bytes - promised()
+
+
+def fits(nbytes, cap=0, ahead=None):
+    """Whether nbytes more stay within cap (the reserved RAM budget, 0: none) and under the total at which a lock was refused. ahead: the
+    promised bytes this lock must leave room for (None: all of them; a lock that keeps a promise passes the others it gives way to)."""
+    return not (cap > 0 and total_bytes + (promised() if ahead is None else ahead) + nbytes > cap or 0 < limit_bytes < total_bytes + nbytes)
 
 
 def refused(nbytes=0):

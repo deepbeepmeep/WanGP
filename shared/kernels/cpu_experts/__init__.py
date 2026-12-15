@@ -144,10 +144,18 @@ class RowScaledExpertFormat(NativeExpertFormat):
         from shared.kernels import expert_rows_triton
         expert_rows_triton.count_pairs(ids, counts)
 
-    def gpu_forward(self, bank, x, ids, probabilities, pointers, out=None, mid=None):
+    def fused_pass(self, bank, device, tokens, topk):
+        from shared.kernels import expert_rows_triton
+        return (self.kind == expert_rows_triton.NVFP4 and bank.gated and bank.caps is None and not bank.rotation
+                and expert_rows_triton.window_moe(device, bank.hidden, bank.intermediate, topk, tokens) and expert_rows_triton.staged(device, tokens))
+
+    def gpu_forward(self, bank, x, ids, probabilities, pointers, out=None, mid=None, counts=None, fused=None):
+        """counts, fused (a pass fused_pass() accepts): see expert_rows_triton.window_experts."""
         from shared.kernels import expert_rows_triton
         if bank.rotation:
             raise NotImplementedError(f"The GPU kernels of the {self.name} experts require unrotated weights")
+        if self.kind == expert_rows_triton.NVFP4 and bank.gated and bank.caps is None and expert_rows_triton.window_moe(x.device, bank.hidden, bank.intermediate, ids.shape[-1], x.shape[0]):
+            return expert_rows_triton.window_experts(x, ids, probabilities, pointers, bank.intermediate, out=out, counts=counts, fused=fused)
         return expert_rows_triton.forward(self.kind, x, ids, probabilities, pointers, bank.intermediate, bank.caps, out=out, mid=mid, gated=bank.gated)
 
     def gpu_pass_supported(self, device):

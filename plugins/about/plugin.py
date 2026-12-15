@@ -65,6 +65,7 @@ Already have WanGP? In Manager, choose **Install / Add → Use existing installa
         gr.Markdown("- <B>HeartMuLa Team</B> for the open music generation models (https://github.com/HeartMuLa/heartlib)")
         gr.Markdown("- <B>Multimodal Art Projection (MAP) Team and collaborators</B> for YuE2\\* song generation, SheetSage2\\* music transcription and the MERT2\\* music encoder (https://github.com/multimodal-art-projection/YuE, https://huggingface.co/m-a-p/SheetSage2, https://huggingface.co/m-a-p/MERT-v2-FullSong)")
         gr.Markdown("- **Mothersuperior** for the [YuE2 Hum-to-Song adapter](https://huggingface.co/Mothersuperior/YuE2-hum-to-song)\\*, hum-conditioning workflow and [real-audio acoustic LoRA](https://huggingface.co/Mothersuperior/yue2-mothersuperior-realaudio-tokenizer-v4)\\* used by this contribution.")
+        gr.Markdown("- **[ACE Music](https://acemusic.ai)** for [ACE Music V1 Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash), its song generation model and inference code.")
         gr.Markdown("- <B>ACE-Step Team</B> for the ACE-Step music generation model (https://github.com/ace-step/ACE-Step) & ACE-Step 1.5 (https://github.com/ace-step/ACE-Step-1.5)")
         gr.Markdown("- <B>Stability AI</B> for Stable Audio 3\\* (https://github.com/Stability-AI/stable-audio-3)")
         gr.Markdown("- <B>Alibaba Qwen Team</B> for Qwen 3 TTS (https://github.com/QwenLM/Qwen3-TTS)")
@@ -105,6 +106,7 @@ Already have WanGP? In Manager, choose **Install / Add → Use existing installa
         gr.Markdown("- <B>InsightFace</B>\\*: face detection, landmarks, and identity embeddings used by the face refiners and Lynx (https://github.com/deepinsight/insightface); its buffalo_l models are for non-commercial research only")
         gr.Markdown("- <B>facexlib</B>: ArcFace identity embedding used by Lynx (https://github.com/xinntao/facexlib)")
         gr.Markdown("- <B>Merserk</B> and <B>DLSS5-Feeder</B>: foundations for the DLSS 5 video-processing integration (https://github.com/Merserk/dlss5-visual-enhancer, https://github.com/jlrouzies-fr/DLSS5-Feeder)")
+        gr.Markdown("- <B>satellitedown</B>: qwengine, the Qwen4-35B-A3B inference engine whose kernels give Deepy its fastest Qwen4 path on RTX 50 and RTX 40 GPUs, derived in part from fngine, ingine, Cinference and <B>Neroued</B>'s NInfer (Apache 2.0) (https://github.com/satellitedown/qwengine, https://github.com/Neroued/ninfer)")
 
         gr.Markdown("<BR>Special thanks to the following people for their Contributions & Support:")
         gr.Markdown("- <B>Tophness</B> : Designed & developped the Queuing Framework, Edit Mode, Windows Installation scripts and WanGP PlugIns System")

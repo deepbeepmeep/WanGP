@@ -565,6 +565,7 @@ CPU_LINEAR_API int cpu_linear_server_job(void * data) {
     return 1;
 }
 
+#include "experts_exact.inc"
 #include "experts_gguf.inc"
 
 static const int8_t kvalues_iq4nl_port[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};  // ggml's kvalues_iq4nl

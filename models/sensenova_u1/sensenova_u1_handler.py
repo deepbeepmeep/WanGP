@@ -10,7 +10,8 @@ from .prompt_enhancers import SENSENOVA_GENERIC_PROMPT, SENSENOVA_GENERIC_REFERE
 
 _VERSIONS = {"sensenova_u1_5_8b_mot": "1.5", "sensenova_u1_6_8b_mot": "1.6"}
 _PROJECT_REPO = "DeepBeepMeep/SenseNova"
-_PROJECT_FOLDER = "sensenova_u1_5"  # tokenizer and config files, identical for U1.6
+_PROJECT_FOLDER = "sensenova_u1_5"  # U1.5: tokenizer and config files
+_U16_FOLDER = "sensenova_u1_6"  # U1.6: its text encoder, with the same tokenizer and config files
 _LORA_FOLDER = "sensenova_u1_5_8b_mot"  # shared by U1.5 and U1.6 (same weight structure)
 
 SENSENOVA_INFOS = """## SenseNova-U{version}
@@ -102,8 +103,7 @@ class family_handler:
         return {
             "image_outputs": True,
             "device_explicit": True,
-            "no_model_swap": True,  # one managed model: kept loaded between samples and queued tasks of the same model
-            "cuda_graphs": ["transformer"],
+            "cuda_graphs": ["transformer", "text_encoder"],  # the text encoder's: the tokens written by self-correction
             "dtype": "bf16",
             "no_negative_prompt": True,
             "no_background_removal": True,
@@ -160,6 +160,9 @@ class family_handler:
             "vae_block_size": 32,
             "vision_rope_cpu_tables": version == "1.6",  # upstream 925e7addc7: patch RoPE tables built on the CPU like the checkpoint's training; U1.5 keeps its outputs
             **({"custom_settings": [SELF_CORRECTION_SETTING]} if version == "1.6" else {}),
+            # U1.6 ships its text encoder apart; a native single file (U1.5, finetunes) holds both
+            **({"text_encoder_folder": _U16_FOLDER,
+                "text_encoder_URLs": [build_hf_url(_PROJECT_REPO, _U16_FOLDER, f"SenseNova_U1.6_8B_MoT_text_encoder_{fmt}.safetensors") for fmt in ("bf16", "int8_convrot")]} if version == "1.6" else {}),
         }
 
     @staticmethod
@@ -202,13 +205,14 @@ class family_handler:
     def query_retired_files(model_type):
         """Checkpoints that earlier releases of a model type downloaded and its current definition no longer names (Models Manager
         lists them with the model, to delete them)."""
-        return {"sensenova_u1_5_8b_mot": ["SenseNova_U1.5_8B_MoT_int8_convrot.safetensors"]}.get(model_type, [])
+        return {"sensenova_u1_5_8b_mot": ["SenseNova_U1.5_8B_MoT_int8_convrot.safetensors"],
+                "sensenova_u1_6_8b_mot": ["SenseNova_U1.6_8B_MoT_bf16.safetensors", "SenseNova_U1.6_8B_MoT_int8_convrot.safetensors"]}.get(model_type, [])
 
     @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
         return [{
             "repoId": _PROJECT_REPO,
-            "sourceFolderList": [_PROJECT_FOLDER],
+            "sourceFolderList": [_U16_FOLDER if _VERSIONS[base_model_type] == "1.6" else _PROJECT_FOLDER],
             "fileList": [[
                 "added_tokens.json",
                 "config.json",
@@ -244,8 +248,10 @@ class family_handler:
             dtype=dtype,
             save_quantized=save_quantized,
             vision_rope_cpu_tables=model_def.get("vision_rope_cpu_tables", False),
+            text_encoder_filename=text_encoder_filename,
+            tokenizer_folder=model_def.get("text_encoder_folder", _PROJECT_FOLDER),
         )
-        return processor, {"transformer": processor.transformer}
+        return processor, {"transformer": processor.transformer, "text_encoder": processor.text_encoder}
 
     @staticmethod
     def update_default_settings(base_model_type, model_def, ui_defaults):

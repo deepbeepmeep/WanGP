@@ -9,6 +9,7 @@ ICONS = {
     "edit": '<path d="m4 16 12-12 4 4L8 20H4Zm10-10 4 4"/>',
     "media_flow": '<path d="m9 5 10 7-10 7Z"/><path d="M4 5v14"/>',
     "showrunner": '<path d="M3 9h18v12H3ZM3 9l-1-5 18-3 1 5ZM7 3l3 5m4-6 3 5"/>',
+    "avatar": '<path d="M9 3a4.5 4.5 0 0 1 4.5 4.5v1a4.5 4.5 0 0 1-9 0v-1A4.5 4.5 0 0 1 9 3Z"/><path d="M2.5 21a6.5 6.5 0 0 1 13 0M17 7.5a3.5 3.5 0 0 1 0 5m2.5-7.5a7 7 0 0 1 0 10"/>',
     "models_manager": '<path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/>',
     "video_mask_creator": '<path d="M3 4h18v8a9 9 0 0 1-18 0Z"/><path d="M7 9h2m6 0h2m-9 6c2 2 6 2 8 0"/>',
     "motion_designer": '<path d="M3 19c6 0 4-14 11-14h6m-5-4 5 4-5 4"/><circle cx="4" cy="19" r="2"/>',

@@ -66,14 +66,17 @@ class TextEncoderCache:
 
         results = [None] * len(prompts_list)
         missing_prompts: list[str] = []
-        missing_indices: list[int] = []
+        missing_indices: list[list[int]] = []
         missing_keys: list[Hashable] = []
 
         for idx, (prompt, cache_key) in enumerate(zip(prompts_list, keys_list)):
             cached = self._entries.get(cache_key)
             if cached is None:
+                if cache_key in missing_keys:  # a prompt given twice is encoded once
+                    missing_indices[missing_keys.index(cache_key)].append(idx)
+                    continue
                 missing_prompts.append(prompt)
-                missing_indices.append(idx)
+                missing_indices.append([idx])
                 missing_keys.append(cache_key)
                 continue
             self._entries.move_to_end(cache_key)
@@ -86,8 +89,10 @@ class TextEncoderCache:
                 encoded_batch = list(encoded_batch)
             if len(encoded_batch) != len(missing_prompts):
                 raise ValueError("encode_fn returned unexpected number of embeddings.")
-            for cache_key, idx, encoded in zip(missing_keys, missing_indices, encoded_batch):
-                results[idx] = self._store(cache_key, encoded, device)
+            for cache_key, indices, encoded in zip(missing_keys, missing_indices, encoded_batch):
+                value = self._store(cache_key, encoded, device)
+                for idx in indices:
+                    results[idx] = value
 
         return results
 

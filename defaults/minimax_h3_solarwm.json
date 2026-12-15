@@ -1,0 +1,20 @@
+{
+    "model": {
+        "name": "MiniMax H3 Worlds SolarWM 20B",
+        "architecture": "minimax_h3_solarwm",
+        "group": "minimax_h3_world",
+        "description": "An explorable world started from your image and a description of the place: each move adds 0.7 s of video whose camera follows the keys held (walk, step sideways, turn, tilt) at fixed speeds, as one continuous shot. It remembers the last 3.5 s and brings back older places when the camera returns to them. No sound, no text events; about 7x slower than playback at 832x480 on an RTX 5090.",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/MiniMax-H3-FL2VA-SolarWM-pruned_rank8_int8_convrot.safetensors"
+        ],
+        "world_outputs": true
+    },
+    "num_inference_steps": 4,
+    "guidance_scale": 1.0,
+    "guidance_phases": 1,
+    "video_length": 170,
+    "resolution": "832x480",
+    "image_prompt_type": "S",
+    "multi_prompts_gen_type": "FG",
+    "prompt": "A snow-covered village square surrounded by timber houses with steep roofs, stone foundations, fenced paths, stacked firewood and a small covered well. Packed snow tracks lead toward a frozen lake bordered by dark conifers. Pale overcast winter light, warm window glow. The houses, fences, well and paths stay fixed.\n[Forward 2s]\n[Forward+Look_Right 1.5s]\n[Forward 1.5s]\n[Look_Left 2s]"
+}

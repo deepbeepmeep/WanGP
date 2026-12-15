@@ -7,6 +7,7 @@ Every AdaLN reads temb(t, r) = emb_t(t) + gate * (emb_r(r) - emb_t(t)), r being 
 rows step to r; text rows follow the video; conditioning rows (keyframes, references, known audio) and rows pinned at their own noise
 level go nowhere: r = t."""
 
+from bisect import bisect_left
 import functools
 import math
 import os
@@ -133,6 +134,7 @@ class LowRankLinear(nn.Linear):
     (offload.linear_rows), so a base-model LoRA of the projection applies unchanged. The parameters are its down and up layers
     (down INT8 ConvRot in WanGP's checkpoints, up BF16)."""
     _mm_requires_native_linear_forward = True  # LoRA forwards call forward(), not F.linear on the weight
+    _mm_lora_residency_child = "up"  # the full projection's adapter travels with this weighted child
 
     def __init__(self, in_features, out_features, rank, dtype=None, device=None):
         nn.Module.__init__(self)
@@ -200,13 +202,17 @@ def replace_low_rank_linears(model, ranks, dtype):
         setattr(owner, attr, LowRankLinear(dense.in_features, dense.out_features, rank, dtype=dtype, device="meta"))
 
 
-def two_time_rows(layout, timestep, timestep_indices, endpoints, condition_video_timestep, keyframe_timesteps, pinned=()):
+def two_time_rows(layout, timestep, timestep_indices, endpoints, condition_video_timestep, keyframe_timesteps, pinned=(), *, row_starts=None):
     """(timestep, endpoint, indices): the distinct (t, r) pairs of the rows and each row's pair. timestep / timestep_indices are the
     rows' times of the base layout; pinned (start, stop, t) gives rows their own noise level (fixed or anchored video rows), with r = t.
+    With row_starts, timestep_indices samples just the start of each constant run, including the edges of pinned intervals.
     endpoints: (video r, audio r) of the step. Pairs are distinct as pairs: video and audio can share t and land on different r."""
     rows_t = timestep[timestep_indices]
     video_r, audio_r = endpoints
     end, end_indices = build_row_timesteps(layout, video_r, audio_r, condition_video_timestep, 1.0, keyframe_timesteps=keyframe_timesteps)
+    if row_starts is not None:
+        end_indices = end_indices[row_starts]
+        pinned = [(bisect_left(row_starts, start), bisect_left(row_starts, stop), value) for start, stop, value in pinned]
     rows_r = end.to(rows_t.device)[end_indices.to(rows_t.device)]
     for start, stop, value in pinned:
         rows_t[start:stop] = value
@@ -218,9 +224,9 @@ def two_time_rows(layout, timestep, timestep_indices, endpoints, condition_video
 def row_runs(indices, start, stop):
     """Runs (first, last, value) of equal values of indices[start:stop], relative to start."""
     part = indices[start:stop]
-    changes = torch.cat((part.new_ones(1, dtype=torch.bool), part[1:] != part[:-1], part.new_ones(1, dtype=torch.bool))).nonzero().flatten().tolist()
-    values = part[changes[:-1]].tolist()
-    return [(first, last, value) for first, last, value in zip(changes[:-1], changes[1:], values)]
+    values, counts = torch.unique_consecutive(part, return_counts=True)
+    bounds = [0, *counts.cumsum(0).tolist()]
+    return list(zip(bounds, bounds[1:], values.tolist()))
 
 
 def _cpu_embedding(embedder, timesteps):

@@ -1,5 +1,7 @@
 # Adapted from: https://github.com/huggingface/diffusers/blob/main/src/diffusers/pipelines/pixart_alpha/pipeline_pixart_alpha.py
-from shared.utils.phase_progress import control_video_encoding, text_encoding_prompts, text_encoding_progress
+from functools import partial
+from shared.utils.layerwise_encoding import encode_together
+from shared.utils.phase_progress import control_video_encoding, text_encoding_prompts
 import copy
 import inspect
 import math
@@ -460,18 +462,23 @@ class LTXVideoPipeline(DiffusionPipeline):
                 prompt_attention_mask = text_inputs.attention_mask
                 prompt_attention_mask = prompt_attention_mask.to(text_enc_device)
                 prompt_attention_mask = prompt_attention_mask.to(device)
-                with text_encoding_progress(self.text_encoder.encoder.block, prompt_count=len(prompts)):
-                    prompt_embeds = self.text_encoder(text_input_ids.to(text_enc_device), attention_mask=prompt_attention_mask)[0]
+                text_input_ids = text_input_ids.to(text_enc_device)
+
+                def encode(row):
+                    return self.text_encoder(text_input_ids[row:row + 1], attention_mask=prompt_attention_mask[row:row + 1])[0][0]
+
+                prompt_embeds = encode_together([partial(encode, row) for row in range(len(prompts))], self.text_encoder.encoder.block)
                 return list(zip(prompt_embeds, prompt_attention_mask))
             if prompt_embeds is None:
                 assert (
                     self.text_encoder is not None
                 ), "You should provide either prompt_embeds or self.text_encoder should not be None,"
                 prompt_list = self._text_preprocessing(prompt)
-                cache_keys = [(max_length, p) for p in prompt_list]
+                pending = prompt_list + (self._text_preprocessing(negative_prompt) if do_classifier_free_guidance and negative_prompt_embeds is None else [])
+                # the negative prompt in the same pass: the call below reads the cache
                 prompt_contexts = self.text_encoder_cache.encode(
-                    encode_fn, prompt_list, device=device, cache_keys=cache_keys
-                )
+                    encode_fn, pending, device=device, cache_keys=[(max_length, p) for p in pending], parallel=True
+                )[:len(prompt_list)]
                 prompt_embeds = torch.stack([ctx[0] for ctx in prompt_contexts], dim=0)
                 prompt_attention_mask = torch.stack([ctx[1] for ctx in prompt_contexts], dim=0)
 

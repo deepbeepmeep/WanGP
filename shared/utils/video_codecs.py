@@ -57,6 +57,12 @@ def normalize_video_audio_codec(codec_key: str | None) -> str:
     return str(codec_key or "aac_128").strip().lower() or "aac_128"
 
 
+def video_output_settings(server_config: dict) -> tuple[str, str, str]:
+    """The video codec, container and soundtrack codec keys WanGP saves videos with (Configuration > Outputs)."""
+    return (normalize_video_codec(server_config.get("video_output_codec")), normalize_video_container(server_config.get("video_container")),
+            normalize_video_audio_codec(server_config.get("audio_output_codec")))
+
+
 def get_video_container_extension(container: str | None) -> str:
     container = normalize_video_container(container)
     return f".{container}" if container in SUPPORTED_VIDEO_CONTAINERS else ".mp4"

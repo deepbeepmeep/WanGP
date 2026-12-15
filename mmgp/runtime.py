@@ -179,6 +179,22 @@ def unused(*modules):
         module._mm_unused = True
 
 
+def prefer_towers(model, *names):
+    """Prefer repeatedly used towers over occasional ones when keeping blocks in VRAM. Pass ModuleList paths in decreasing
+    order of reuse before profiling. A pass of the first tower is the unit of measurement for dynamic preload."""
+    model._preload_towers = tuple(name + "." for name in names)
+
+
+def restore_towers(model, *names):
+    """Restore the resident blocks of these ModuleLists progressively on a measured dynamic reload.
+
+    Declare before profiling. Each block must be reached through its own MMGP hooks, in ascending order
+    within a tower. Do not opt in blocks read directly by another block or by a graph spanning blocks.
+    This is execution order within a tower, independent of the residency priority in prefer_towers.
+    """
+    model._mm_restore_towers = tuple(name + "." for name in names)
+
+
 def next_block(block, following):
     """The block MMGP loads ahead while `block` runs, when the model's order of blocks is known better than MMGP's guess: `following`, a
     block of the same model, or None for none (the last block of a generation). Without it MMGP takes the next block of `block`'s tower,
@@ -199,6 +215,18 @@ def ensure_loaded(module):
     if owner is not None:
         manager, model_id = owner
         manager.ensure_model_loaded(model_id)
+
+
+def prefetch(*modules):
+    """Load managed models on a helper thread ahead of their next call (offload.prefetch_models), for a caller that knows they run soon:
+    their transfers hide behind other work. Their next call waits for the prefetch. Unmanaged modules are ignored."""
+    by_manager = {}
+    for module in modules:
+        owner = _owner(module)
+        if owner is not None:
+            by_manager.setdefault(owner[0], []).append(owner[1])
+    for manager, model_ids in by_manager.items():
+        manager.prefetch_models(model_ids)
 
 
 def unload(module):
@@ -271,12 +299,20 @@ def weights_resident(module):
     return all(name in preloaded for name in blocks)
 
 
-def pass_weight_bytes(module):
+def _running():
+    # the managed model used last among those loaded (the one running), as (offload object, model id)
+    from . import offload
+    used = [(manager.used.get(model_id, 0), id(manager), manager, model_id) for manager in list(offload._managers) if manager.models is not None and not manager.parked
+            for model_id in manager.active_models_ids]
+    return max(used)[2:] if used else None
+
+
+def pass_weight_bytes(module=None):
     """Bytes a pass over the blocks of a managed model's towers adds, at the least, to the VRAM allocated now for their weights: the slots
-    of its streamed blocks not allocated yet (the prefetch window + 1 of its largest block), less its preloaded blocks, which the VRAM
-    pressure releases (an automatic or a manual preload). Negative when releasing them leaves room. 0 for an unmanaged module or a model
-    whose towers are loaded whole."""
-    owner = _owner(module)
+    of its streamed blocks not allocated yet (the prefetch window + 1 of its largest block), less its blocks kept in VRAM, which the VRAM
+    pressure releases (an automatic or a manual preload): the model as if it streamed every block. Negative when releasing them leaves room.
+    0 for an unmanaged module or a model whose towers are loaded whole. module None: the model running (the one used last)."""
+    owner = _running() if module is None else _owner(module)
     if owner is None:
         return 0
     manager, model_id = owner
@@ -284,9 +320,8 @@ def pass_weight_bytes(module):
     sizes = [size for name, size in manager.blocks_of_modules_sizes.items() if size and name.startswith(towers)] if towers else []
     if not sizes:
         return 0
-    slots = manager.block_slots.get(model_id) or ()
-    allocated = sum(slot[2] for slot in slots if slot[0] is not None)
-    preloaded = sum(size for name, size in manager.preloaded_blocks_per_model[model_id].items() if (model_id + "/" + name).startswith(towers))
+    allocated = manager.slot_bytes(model_id)
+    preloaded = sum(size for name, size in manager.preloaded_blocks_per_model[model_id].items() if (model_id + "/" + name).startswith(towers) and manager.block_in_vram(model_id, name))
     return (manager.model_prefetch_window(model_id) + 1) * max(sizes) - allocated - preloaded
 
 
@@ -294,7 +329,7 @@ _block_names = weakref.WeakKeyDictionary()  # an offload manager -> (model id, i
 _tower_entries = weakref.WeakKeyDictionary()  # a tower (ModuleList) -> (model id, the entry name of each of its blocks)
 JOINT_PASS_COMPUTE_SHARE = 0.5  # of one prediction's compute estimated at the probed BF16 rate: the transfers above which a joint pass saves time (INT8 GEMMs run about twice as fast)
 _compute_rates = {}  # device name -> multiply-adds per second of a large BF16 GEMM (probed once)
-_tower_params = weakref.WeakKeyDictionary()  # an offload manager -> model id -> (blocks of its towers, their parameters)
+_tower_params = weakref.WeakKeyDictionary()  # offload manager -> (model id, tower) -> (blocks, parameter count)
 _joint_notices = set()
 
 
@@ -334,7 +369,7 @@ def _compute_rate(device):
     return rate
 
 
-def joint_pass_useful(module, tokens, features, predictions=2):
+def joint_pass_useful(module, tokens, features, predictions=2, *, tower=None):
     """Whether computing the predictions of a step together, in one pass over the blocks of a managed model (WanGP's Boost: each
     block loaded once for all of them, their activations held together, a few GB at a hundred thousand tokens), still saves time with
     the model's current residency. It saves the transfers of the blocks streamed at each pass (not preloaded, not kept by its
@@ -345,18 +380,21 @@ def joint_pass_useful(module, tokens, features, predictions=2):
     attention at a probed BF16 rate; the joint pass is kept while the transfers exceed JOINT_PASS_COMPUTE_SHARE of that compute.
     Expert banks (mmgp.experts) are left out of both: each bank call streams the experts it does not hold in VRAM, whatever the joint
     pass (models that call a bank once per prediction transfer its experts once per prediction). Unmanaged modules, or a single
-    prediction: False."""
+    prediction: False. For a backbone split into independently executed towers, pass the ModuleList path
+    in tower. Count its blocks only, with their current placement, even when other towers are fully streamed."""
     owner = _owner(module)
     if owner is None or predictions < 2:
         return False
     manager, model_id = owner
     from .offload import _pcie_rate
     per_model = _tower_params.setdefault(manager, {})
-    towers = per_model.get(model_id)
+    cache_key = (model_id, tower)
+    towers = per_model.get(cache_key)
     if towers is None:  # the blocks MMGP streams (entries model_id/name) and their parameters, tied ones and buffers once
-        names = [name[len(model_id) + 1:] for name, size in manager.blocks_of_modules_sizes.items() if size and name.startswith(model_id + "/")]
+        prefix = model_id + "/" + (tower + "." if tower else "")
+        names = [name[len(model_id) + 1:] for name, size in manager.blocks_of_modules_sizes.items() if size and name.startswith(prefix)]
         params = sum(p.numel() for name in names for _, _, p, is_buffer, tied in manager.blocks_of_modules[model_id + "/" + name] if not is_buffer and tied is None)
-        towers = per_model[model_id] = (names, params)
+        towers = per_model[cache_key] = (names, params)
     names, params = towers
     preloaded, plan = manager.preloaded_blocks_per_model[model_id], None if manager.auto_preload is None else manager.auto_preload.plans.get(model_id)
     streamed = sum(manager.blocks_of_modules_sizes[model_id + "/" + name] for name in names
@@ -368,11 +406,12 @@ def joint_pass_useful(module, tokens, features, predictions=2):
         compute_s = (tokens * params + 2 * tokens * tokens * features * len(names)) / _compute_rate(device)  # multiply-adds
         transfer_s = streamed / _pcie_rate()
         useful = transfer_s > JOINT_PASS_COMPUTE_SHARE * compute_s
-    key = (model_id, tokens, predictions, useful)
+    label = model_id if tower is None else model_id + "/" + tower
+    key = (label, tokens, predictions, useful)
     if not useful and key not in _joint_notices:
         _joint_notices.add(key)
         from tqdm import tqdm
-        tqdm.write(f"[mmgp] Boost off for '{model_id}' ({tokens} tokens, {predictions} predictions): "
+        tqdm.write(f"[mmgp] Boost off for '{label}' ({tokens} tokens, {predictions} predictions): "
                    + ("its blocks stay in VRAM, nothing to save." if streamed == 0 else "its transfers hide behind the compute; the predictions run one after the other, with less VRAM."))
     return useful
 
@@ -398,6 +437,9 @@ def resident_runs(module, blocks):
     preloaded = manager.preloaded_blocks_per_model[model_id]
     flags = [name is None or name in preloaded for name in names]
     plan = None if manager.auto_preload is None else manager.auto_preload.plans.get(model_id)
+    if plan is not None:
+        from .auto_preload import LM_AHEAD
+        plan.stages, plan.ahead = True, plan.ahead and LM_AHEAD  # stages of several blocks, whose graphs follow the blocks in VRAM: they wait for a settled plan
     if plan is not None and names and plan.first == names[0]:
         flags[0] = False
     runs, start = [], 0
@@ -455,6 +497,35 @@ def shared_memory(device=None):
     return _shared_memory[index]
 
 
+def dedicated_memory(properties):
+    """The GPU's own memory (NVML's total; CUDA's total adds the shared system memory Windows lends it), None without NVML."""
+    try:
+        import pynvml
+    except ImportError:
+        return None
+    bus = f"{properties.pci_domain_id:08X}:{properties.pci_bus_id:02X}:{properties.pci_device_id:02X}.0"
+    try:
+        pynvml.nvmlInit()
+        return pynvml.nvmlDeviceGetMemoryInfo(pynvml.nvmlDeviceGetHandleByPciBusId(bus)).total
+    except pynvml.NVMLError:
+        return None
+
+
+_vram_capacity = {}
+
+
+def vram_capacity(device=None):
+    """The GPU's VRAM in bytes: CUDA's total, except on a shared-memory GPU, where CUDA's total adds the system memory Windows lends it
+    (RTX Spark: 110 GiB for its own 62.5): its own memory there, an emulated card (--max-vram) being the smaller."""
+    index = torch.cuda._utils._get_device_index(device, optional=True)
+    properties = torch.cuda.get_device_properties(index)
+    if not shared_memory(index):
+        return properties.total_memory
+    if index not in _vram_capacity:
+        _vram_capacity[index] = dedicated_memory(properties)
+    return properties.total_memory if _vram_capacity[index] is None else min(properties.total_memory, _vram_capacity[index])
+
+
 def free_vram():
     """VRAM free now on the current GPU, in bytes: what an allocation can still take without pressure on a model running, the VRAM of parked
     models included (offload.park: they give it back first, as allocations need it)."""
@@ -465,11 +536,35 @@ def free_vram():
     return torch.cuda.mem_get_info()[0]
 
 
+def reclaimable_vram():
+    """VRAM allocated now that new allocations get back as they need it, in bytes: that of parked models (offload.park).
+    To add to a reading of the free VRAM that counts it as used (free_vram() has it)."""
+    from . import allocator, memory_pressure
+    return memory_pressure.reclaimable() if allocator.active == "vmm" else 0
+
+
 def lendable_experts(module):
     """VRAM of the GPU expert copies that a prompt pass may take over for its duration, in bytes: those of a placement that follows the routing, which gives them back in place while decoding."""
     owner = _owner(module)
     residency = None if owner is None else owner[0].expert_residency.get(owner[1])
     return residency.nbytes if residency is not None and residency.elastic else 0
+
+
+def streamed_experts(module):
+    """Bytes of the experts of a managed model that have no GPU copy now: what each of its passes of many tokens reads through its stream (stream_experts)."""
+    owner = _owner(module)
+    residency = None if owner is None else owner[0].expert_residency.get(owner[1])
+    return 0 if residency is None else residency.streamed_bytes()
+
+
+def resident_experts(module):
+    """The share of the experts of a managed model that have a GPU copy now (0 to 1: the count "Experts on GPU" reports); None for a model
+    without experts. Cheap enough for each pass. (Not nbytes: an elastic placement counts there its slabs, which stay when experts leave them.)"""
+    owner = _owner(module)
+    residency = None if owner is None else owner[0].expert_residency.get(owner[1])
+    if residency is None:
+        return None
+    return len(residency.loaded) / len(residency.ranking) if residency.ranking else 1.0
 
 
 def stream_experts(module, banks, tokens, nbytes=0, ring_bytes=None):
@@ -480,6 +575,14 @@ def stream_experts(module, banks, tokens, nbytes=0, ring_bytes=None):
     owner = _owner(module)
     residency = None if owner is None else owner[0].expert_residency.get(owner[1])
     return nullcontext() if residency is None or not expert_stream.ENABLED else residency.streaming(banks, tokens, nbytes, ring_bytes)
+
+
+def placement_generation():
+    """A number that changes whenever MMGP installs a tensor in a managed module (a block loaded, released or moved). CUDA graphs a model records itself
+    read its weights where they are: it compares this number with the one of their capture and records them again when it changed (MMGP's own graphs,
+    cuda_graphs.run, follow the weights by themselves)."""
+    from . import offload
+    return offload._placement_generation
 
 
 def dynamic_preload(module):

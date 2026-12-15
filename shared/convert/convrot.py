@@ -50,17 +50,31 @@ def quantize_weight(weight, group_size, device):
     return qweight.cpu(), scale.cpu()
 
 
-def save_convrot_model(model, source_file, output_file, layout=None, verboseLevel=1, prefixes=None):
-    """Stream a ConvRot checkpoint, optionally applying model-specific tensor layout transforms."""
+def tower_selection(model, prefixes=None):
+    """Block-tower prefixes whose linear weights a quantized checkpoint replaces, and the modules inside them kept as they are."""
     tower_prefixes = tuple(prefixes) if prefixes is not None else tuple(f"{name}." for name, module in model.named_modules() if isinstance(module, torch.nn.ModuleList) and len(module) >= 5)
     if not tower_prefixes:
-        raise RuntimeError("ConvRot save requires a model with a repeated block tower")
+        raise RuntimeError("A quantized checkpoint needs a model with a repeated block tower")
     # Embedding lookups do not apply the inverse activation rotation used by
     # ConvRot Linear layers. Preserve their original weights, including relative
     # attention biases inside otherwise quantized transformer blocks.
     # A lock on a module holding no weights directly only keeps MMGP from converting its arguments: it says nothing about weights.
     locked_modules = tuple(name for name, module in model.named_modules() if isinstance(module, torch.nn.Embedding)
                            or getattr(module, "_lock_dtype", None) is not None and any(True for _ in module.parameters(recurse=False)))
+    return tower_prefixes, locked_modules
+
+
+def selected_weight(key, shape, dtype, tower_prefixes, locked_modules):
+    """Whether a checkpoint tensor is a 16-bit linear weight of the block towers (tower_selection)."""
+    if not key.endswith(".weight") or len(shape) != 2 or dtype not in ("BF16", "F16"):
+        return False
+    module_name = key[:-len(".weight")]
+    return _module_matches(module_name, tower_prefixes) and not any(module_name == name or module_name.endswith(f".{name}") for name in locked_modules)
+
+
+def save_convrot_model(model, source_file, output_file, layout=None, verboseLevel=1, prefixes=None):
+    """Stream a ConvRot checkpoint, optionally applying model-specific tensor layout transforms."""
+    tower_prefixes, locked_modules = tower_selection(model, prefixes)
     if layout is None:
         layout = {}
     source_file, output_file = os.path.abspath(source_file), os.path.abspath(output_file)
@@ -89,11 +103,8 @@ def save_convrot_model(model, source_file, output_file, layout=None, verboseLeve
                 expert_weights[f"{name}.{key}"] = (f"{name}.{target}", shapes[key], group)
         for key in source_keys:
             tensor_slice = reader.get_slice(key)
-            shape, dtype = tuple(tensor_slice.get_shape()), tensor_slice.get_dtype()
-            if not key.endswith(".weight") or len(shape) != 2 or dtype not in ("BF16", "F16"):
-                continue
-            module_name = key[:-len(".weight")]
-            if not _module_matches(module_name, tower_prefixes) or any(module_name == name or module_name.endswith(f".{name}") for name in locked_modules):
+            shape = tuple(tensor_slice.get_shape())
+            if not selected_weight(key, shape, tensor_slice.get_dtype(), tower_prefixes, locked_modules):
                 continue
             if group_size := _group_size(shape[1]):
                 quantized[key] = group_size

@@ -1,6 +1,7 @@
 # Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from __future__ import annotations
 from functools import lru_cache
+import ntpath
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Iterable, List, Optional, Union
@@ -100,6 +101,16 @@ def _is_relative_down_path_cached(path: str) -> bool:
     if ".." in windows_path.parts or ".." in posix_path.parts:
         return False
     return any(part not in ("", ".") for part in path.replace("\\", "/").split("/"))
+
+def is_safe_filename(name: str) -> bool:
+    """A single file or folder name, safe to join on both Windows and POSIX."""
+    if not isinstance(name, str) or not name or name.endswith((" ", ".")):
+        return False
+    if any(char in '/\\:*?"<>|' or char < ' ' for char in name):
+        return False
+    # Python 3.13 moved the Windows device-name check from pathlib to ntpath.
+    return not (ntpath.isreserved(name) if hasattr(ntpath, "isreserved") else PureWindowsPath(name).is_reserved())
+
 
 def is_relative_down_path(path: Union[str, os.PathLike]) -> bool:
     """Return True for relative paths that cannot escape a base folder."""

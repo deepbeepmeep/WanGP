@@ -8,11 +8,10 @@ from copy import deepcopy
 from functools import lru_cache
 from typing import Any
 
-from shared.utils.audio_video import read_image_metadata
 from shared.utils.gallery_media import gallery_media_ids
 from shared.mesh3d.glb import MESH_EXTENSIONS as MESH_FILE_EXTENSIONS
 from shared.utils.gallery_sources import APP_EXTENSIONS, GALLERY_SOURCES, WORLD_EXTENSIONS, source_for_kind
-from shared.utils.media_settings import peek_settings
+from shared.utils.media_settings import media_settings_stamp, peek_settings, read_media_settings
 
 
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".pjpeg", ".svg"}
@@ -118,7 +117,7 @@ def register_media(
         return None
     resolved_settings = _resolve_settings(path, settings)
     prompt = str((resolved_settings or {}).get("prompt", "") or "").strip()
-    prompt_summary = summarize_prompt(prompt, detected_type)
+    prompt_summary = (resolved_settings or {}).get("gallery_title") or summarize_prompt(prompt, detected_type)
     path_key = _normalize_path_key(path)
     existing = None
     for record in session.media_registry:
@@ -368,12 +367,10 @@ def resolve_media_reference(session, reference: str, media_type: str = "any", li
 
 
 @lru_cache(maxsize=512)
-def _file_settings(path: str, mtime_ns: int, size: int, ctime_ns: int):
+def _file_settings(path: str, stamp):
     # Cache absent metadata too; a new conversation must not reprobe the same files.
-    from shared.utils.video_metadata import read_metadata_from_video
-
-    reader = {"image": read_image_metadata, "video": read_metadata_from_video}.get(_detect_media_type(path))
-    return reader(path) if reader is not None else None
+    kind = _detect_media_type(path)
+    return read_media_settings(path, kind) if kind in ("image", "video") else None
 
 
 def _resolve_settings(path: str, settings: dict[str, Any] | None) -> dict[str, Any]:
@@ -381,8 +378,7 @@ def _resolve_settings(path: str, settings: dict[str, Any] | None) -> dict[str, A
     if isinstance(settings, dict) and settings.keys() - {"gallery_media_ids", "deepy_session_id", "deepy_media_id", "deepy_media_fingerprint", "client_id"}:
         return settings
     if os.path.isfile(path):
-        stat = os.stat(path)
-        metadata = _file_settings(os.path.normcase(os.path.abspath(path)), stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns)
+        metadata = _file_settings(os.path.normcase(os.path.abspath(path)), media_settings_stamp(path))
         if isinstance(metadata, dict):
             return {**deepcopy(metadata), **(settings or {})}
     return settings or {}
@@ -511,6 +507,8 @@ def _resolve_source(settings: dict[str, Any] | None) -> str:
 def _label_from_settings(settings: dict[str, Any] | None, path: str) -> str | None:
     if not isinstance(settings, dict):
         return None
+    if settings.get("gallery_title"):
+        return settings["gallery_title"]
     prompt = str(settings.get("prompt", "") or "").strip()
     media_type = _detect_media_type(path)
     if len(prompt) == 0:

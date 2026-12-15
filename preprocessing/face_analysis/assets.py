@@ -6,9 +6,10 @@ from shared.utils.download_progress import check_download_cancelled, resolve_dow
 
 REPO = "DeepBeepMeep/Wan2.1"
 FOLDER = "face_analysis"
-FILES = {"detection": "scrfd_10g_bf16.safetensors", "landmark_2d_106": "landmark_2d106_bf16.safetensors",
+FILES = {"detection": "scrfd_10g_fp16.safetensors", "landmark_2d_106": "landmark_2d106_fp16.safetensors",
          "recognition": "arcface_w600k_r50_bf16.safetensors", "recognition_ir_se50": "arcface_ir_se50_bf16.safetensors"}
 RETIRED_FILES = ["buffalo_l/det_10g.onnx", "buffalo_l/2d106det.onnx", "buffalo_l/w600k_r50.onnx"]
+RETIRED_BF16 = [f"{FOLDER}/scrfd_10g_bf16.safetensors", f"{FOLDER}/landmark_2d106_bf16.safetensors"]
 
 
 def query_download_def(tasks=tuple(FILES)):
@@ -17,6 +18,7 @@ def query_download_def(tasks=tuple(FILES)):
 
 def query_checkpoint_inventory():
     return [{"name": "Face Analysis", "download_defs": [query_download_def()]},
+            {"name": "Face Analysis", "variant": "Older Releases (BF16)", "files": RETIRED_BF16},
             {"name": "Face Analysis", "variant": "Older Releases (ONNX)", "files": RETIRED_FILES}]
 
 

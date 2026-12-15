@@ -49,15 +49,25 @@ class GemmaTextEncoderModelBase(torch.nn.Module):
             self.feature_extractor_linear = None
 
     def encode_raw(self, text: str, padding_side: str = "left") -> "RawTextEmbeddings":
-        token_pairs = self.tokenizer.tokenize_with_weights(text)["gemma"]
-        input_ids = torch.tensor([[t[0] for t in token_pairs]], device=self.model.device)
-        attention_mask = torch.tensor([[w[1] for w in token_pairs]], device=self.model.device)
+        return self.encode_raws([text], padding_side)[0]
+
+    def encode_raws(self, texts: list[str], padding_side: str = "left") -> list["RawTextEmbeddings"]:
+        """The raw embeddings of each text, in one pass over the text encoder."""
+        from shared.utils.layerwise_encoding import encode_together
         language_model = self.model.model if hasattr(self.model, "model") else self.model
-        from shared.utils.phase_progress import text_encoding_progress
         layers = self.model.get_decoder().layers if isinstance(self.model, Gemma3ForConditionalGeneration) else language_model.layers
-        with text_encoding_progress(layers, next_status="Processing Text Embeddings"):
-            outputs = language_model(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True, use_cache=False)
-        return RawTextEmbeddings(outputs.hidden_states, attention_mask, padding_side)
+        inputs = []
+        for text in texts:
+            token_pairs = self.tokenizer.tokenize_with_weights(text)["gemma"]
+            input_ids = torch.tensor([[t[0] for t in token_pairs]], device=self.model.device)
+            inputs.append((input_ids, torch.tensor([[w[1] for w in token_pairs]], device=self.model.device)))
+
+        def encode(input_ids, attention_mask):
+            return language_model(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True, use_cache=False).hidden_states
+
+        # the projection reads every hidden state
+        hidden_states = encode_together([functools.partial(encode, *values) for values in inputs], layers, hidden_states=range(1, len(layers) + 1), next_status="Processing Text Embeddings")
+        return [RawTextEmbeddings(states, attention_mask, padding_side) for states, (_, attention_mask) in zip(hidden_states, inputs)]
 
     def _run_feature_extractor(
         self, hidden_states: torch.Tensor, attention_mask: torch.Tensor, padding_side: str = "right"
@@ -209,6 +219,7 @@ def _apply_connectors(
     attention_mask_out = (encoded_connector_attention_mask < 0.000001).to(torch.int64)
     attention_mask_out = attention_mask_out.reshape([encoded.shape[0], encoded.shape[1], 1])
     encoded = encoded * attention_mask_out
+    yield  # the audio connector after the video connector of every prompt
     encoded_for_audio, encoded_audio_connector_attention_mask = audio_embeddings_connector(
         encoded_video_input if encoded_audio_input is None else encoded_audio_input,
         connector_attention_mask,
@@ -520,10 +531,7 @@ def encode_text(text_encoder: GemmaTextEncoderModelBase, prompts: list[str]) -> 
     """
     Encode prompts with the Gemma text encoder, returning raw embeddings for later post-processing.
     """
-    result = []
-    for prompt in prompts:
-        result.append(text_encoder.encode_raw(prompt))
-    return result
+    return text_encoder.encode_raws(prompts)
 
 
 def postprocess_text_embeddings(
@@ -546,15 +554,10 @@ def postprocess_text_embeddings(
             feature_extractor_linear,
         )
         projected.append((encoded_video_input, encoded_audio_input, attention_mask))
+    from shared.utils.layerwise_encoding import run_together
     results = []
-    for encoded_video_input, encoded_audio_input, attention_mask in projected:
-        video_ctx, audio_ctx, video_attention_mask_out, audio_attention_mask_out = _apply_connectors(
-            encoded_video_input,
-            encoded_audio_input,
-            attention_mask,
-            embeddings_connector,
-            audio_embeddings_connector,
-        )
+    connected = run_together(_apply_connectors(*values, embeddings_connector, audio_embeddings_connector) for values in projected)
+    for video_ctx, audio_ctx, video_attention_mask_out, audio_attention_mask_out in connected:
         if return_attention_masks:
             results.append((video_ctx, audio_ctx, video_attention_mask_out, audio_attention_mask_out))
         else:

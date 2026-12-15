@@ -13,7 +13,26 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, Q2_0 = 18, 20, 21, 22, 23, 42  # ggml types (literal in the kernels)
+IQ2_XS, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, Q2_0 = 17, 18, 20, 21, 22, 23, 42  # ggml types (literal in the kernels)
+
+
+@triton.jit
+def _iq2_xs_codes(block, column, grid):
+    # Each word holds a 9-bit grid index and seven sign bits. The eighth sign completes even parity.
+    word = tl.load((block + 2).to(tl.pointer_type(tl.uint16)) + column // 8).to(tl.int32)
+    signs = word >> 9
+    parity = signs ^ (signs >> 4)
+    parity ^= parity >> 2
+    signs |= ((parity ^ (parity >> 1)) & 1) << 7
+    lane = column % 8
+    magnitude = ((tl.load(grid + (word & 511)) >> (lane * 8)) & 255).to(tl.int32)
+    return magnitude * (1 - 2 * ((signs >> lane) & 1))
+
+
+@triton.jit
+def _iq2_xs_scale(block, column):
+    nibble = (tl.load(block + 66 + column // 32).to(tl.int32) >> (4 * ((column // 16) % 2))) & 15
+    return tl.load(block.to(tl.pointer_type(tl.float16))).to(tl.float32) * (nibble + 0.5) * 0.25
 
 
 @triton.jit
@@ -454,22 +473,95 @@ def _gate_up_group(X, IDs, Packed, PTR, GRID, NIBBLES, Mid, N, STRIDE, H: tl.con
                 _members_row(X, Mid, gate_row, up_row, packed, row, GRID, NIBBLES, H, I, K, TYPE, COLUMNS, WIDTH, HALVES, 4)
 
 
+# The K-quants and Q8_0 (gguf_rows decodes their blocks in place) for any projection, and the 256-column IQ formats for the output projection: a program is one warp and one row,
+# a lane takes columns l, l + 32, ... of each 256 (adjacent lanes, adjacent columns), its float32 partial sum reduced once at the end of the row.
+
+
+@triton.jit
+def _row_partial(row, X, GRID, COLUMN_COUNT: tl.constexpr, TYPE: tl.constexpr):
+    """The 32 partial sums of a row (a uint8 pointer to its blocks) times X (float32 or BF16), over COLUMN_COUNT columns."""
+    lanes = tl.arange(0, 32)
+    total = tl.zeros((32,), tl.float32)
+    for step in range(COLUMN_COUNT // 256):
+        for part in tl.static_range(8):
+            column = step * 256 + part * 32 + lanes
+            if TYPE == 17:
+                block = row + step * 74
+                weights = _iq2_xs_codes(block, part * 32 + lanes, GRID) * _iq2_xs_scale(block, part * 32 + lanes)
+            else:
+                weights = gguf_rows.values(row, column, TYPE)
+            total += weights * tl.load(X + column).to(tl.float32)
+    return total
+
+
+@triton.jit(do_not_specialize_on_alignment=("X", "IDs", "Mid"))
+def _gate_up_row_any(X, IDs, PTR, GRID, Mid, H: tl.constexpr, I: tl.constexpr, K: tl.constexpr, TYPE: tl.constexpr, ROW_BYTES: tl.constexpr):
+    # One row of the gate and up projections of one (token, slot) pair.
+    pair = tl.program_id(0)
+    row = tl.program_id(1)
+    expert = tl.load(IDs + pair).to(tl.int64)
+    address = tl.load(PTR + expert * 3)
+    if address != 0:
+        activations = X + (pair // K) * H
+        gate = _row_partial(address.to(tl.pointer_type(tl.uint8)) + row * ROW_BYTES, activations, GRID, H, TYPE)
+        up = _row_partial(tl.load(PTR + expert * 3 + 1).to(tl.pointer_type(tl.uint8)) + row * ROW_BYTES, activations, GRID, H, TYPE)
+        _store_swiglu(Mid, pair, row, I, gate, up)
+
+
+@triton.jit(do_not_specialize_on_alignment=("Mid", "IDs", "Probs", "Out"))
+def _down_row_any(Mid, IDs, Probs, PTR, GRID, NIBBLES, Out, H: tl.constexpr, I: tl.constexpr, K: tl.constexpr, TYPE: tl.constexpr, ROW_BYTES: tl.constexpr, HALVES: tl.constexpr):
+    # One output row of one token, summed over its experts with a GPU copy: K-quants and Q8_0 as above, IQ formats as the gate and up rows of _gate_up_row (256 columns a step).
+    token = tl.program_id(0)
+    row = tl.program_id(1)
+    total = tl.zeros((32,), tl.float32)
+    lanes = tl.arange(0, 32)
+    for slot in range(K):
+        pair = token * K + slot
+        expert = tl.load(IDs + pair).to(tl.int64)
+        address = tl.load(PTR + expert * 3 + 2)
+        if address != 0:
+            start = address.to(tl.pointer_type(tl.uint8)) + row * ROW_BYTES
+            mid = Mid + pair * I
+            if TYPE == 8 or TYPE == 12 or TYPE == 13 or TYPE == 14 or TYPE == 17:
+                value = _row_partial(start, mid, GRID, I, TYPE)
+            else:
+                value = tl.zeros((32,), tl.float32)
+                for step in range(I // 256):
+                    block = start + step * (ROW_BYTES // (I // 256))
+                    scale = _block_scale(block)
+                    for half in tl.static_range(HALVES):
+                        value += _step_dot(_step_weights(block, half, scale, lanes, GRID, NIBBLES, TYPE), _step_activations(mid + step * 256, half, lanes, TYPE), TYPE)
+            total += value * tl.load(Probs + pair).to(tl.float32)
+    tl.store(Out + token * H + row, tl.sum(total))
+
+
 _tables = {}
 _TILE_ROWS, _DOWN_ROWS, _WARPS = 8, 8, 8  # the best of real decoding on a 5090: 4 warps looks 15-20% faster per kernel in isolation and decodes 7% slower (a table of launch configurations per GPU is still to do)
 import importlib  # noqa: E402
-import importlib.util  # noqa: E402
 
-from shared.kernels import kernel_policy  # noqa: E402
+from shared.kernels import gguf_rows_triton as gguf_rows, kernel_policy  # noqa: E402
 
 _GROUP_PAIRS = 16  # pairs per program of the grouped kernels
 _GROUP_ROWS = 16
 GROUPED_PAIRS = 256  # from this many (token, slot) pairs, the tokens of each expert are grouped
-_WIDTHS = {IQ2_S: 82, IQ3_XXS: 98, IQ3_S: 110, IQ4_XS: 136}
+_WIDTHS = {IQ2_XS: 74, IQ2_S: 82, IQ3_XXS: 98, IQ3_S: 110, IQ4_XS: 136}
 ROW_KERNELS = "experts" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the old kernels, for comparisons, until the switches are removed
 GROUPS = "groups" in os.environ.get("WGP_FN_ENABLE", "").split(",")  # each expert of a window read once, until measured
 WINDOW_KERNELS = "native_window" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # until the switches are removed
 GROUP_TOKENS, GROUP_STRIDE = 8, 8  # the most tokens of a window for it; programs per row, each taking one pair in so many
 _STEPS = {IQ3_S: (256, 110, 2), IQ3_XXS: (256, 98, 2), IQ2_S: (256, 82, 1), IQ4_XS: (256, 136, 2), Q2_0: (128, 36, 1), IQ4_NL: (128, 72, 1)}  # the steps of the row kernels: columns, bytes, halves
+LEGACY_GATE, LEGACY_DOWN = (IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q2_0), (IQ4_NL, Q2_0)  # the formats of the first kernels
+GATE_UP_TYPES = LEGACY_GATE + gguf_rows.QUANTIZED + (IQ2_XS,)  # every format of the kernels, input projections
+DOWN_TYPES = LEGACY_DOWN + gguf_rows.QUANTIZED + (IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS)  # output projection
+
+
+def _row_bytes(type, columns):
+    return gguf_rows.row_bytes(type, columns) if type in gguf_rows.BLOCKS else columns // 256 * _WIDTHS[type]
+
+
+def types_supported(types):
+    """Whether the GPU kernels take a bank of these formats (gate, up, down)."""
+    return types[0] == types[1] and types[0] in GATE_UP_TYPES and types[2] in DOWN_TYPES
 
 
 def prepare(device):
@@ -481,7 +573,7 @@ def prepare(device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("The GGUF expert tables must be prepared before graph capture")
         packed = {}
-        for type, quant, size in ((IQ3_S, gguf.quants.IQ3_S, torch.int32), (IQ3_XXS, gguf.quants.IQ3_XXS, torch.int32), (IQ2_S, gguf.quants.IQ2_S, torch.int64)):
+        for type, quant, size in ((IQ3_S, gguf.quants.IQ3_S, torch.int32), (IQ3_XXS, gguf.quants.IQ3_XXS, torch.int32), (IQ2_S, gguf.quants.IQ2_S, torch.int64), (IQ2_XS, gguf.quants.IQ2_XS, torch.int64)):
             quant.init_grid()
             grid = torch.from_numpy(quant.grid.copy()).reshape(quant.grid_shape).to(torch.int64)
             word = (grid << (torch.arange(grid.shape[1], device=grid.device) * 8)).sum(1)
@@ -552,9 +644,19 @@ def gate_up_groups(x, ids, pointers, mid, hidden, intermediate, gate, tables):
 
 
 @cache
+def native_experts():
+    try:
+        return importlib.import_module("wgpkernels.experts")
+    except ModuleNotFoundError as error:
+        if error.name not in ("wgpkernels", "wgpkernels.experts"):
+            raise
+        return None
+
+
+@cache
 def _window_kernels(device, gate, down):
     # the decoding kernels of WGPKernels, when the installed version has them for these formats
-    native = importlib.import_module("wgpkernels.experts") if importlib.util.find_spec("wgpkernels.experts") else None
+    native = native_experts()
     return native if native is not None and hasattr(native, "window_supported") and native.window_supported(device, gate, down) else None
 
 
@@ -563,9 +665,10 @@ def forward(x, ids, probabilities, pointers, intermediate, types, out=None, mid=
     float32 [tokens * topk, intermediate] scratch mid may be preallocated. types: the ggml types of the three projections."""
     tokens, hidden = x.shape
     topk = ids.shape[-1]
-    if out is None and tokens * topk >= GROUPED_PAIRS:
-        return forward_groups(x, ids, probabilities, pointers, intermediate, types)
     gate, up, down = types
+    legacy = gate in LEGACY_GATE and down in LEGACY_DOWN  # the formats of the first kernels, which keep them
+    if out is None and tokens * topk >= GROUPED_PAIRS and legacy:
+        return forward_groups(x, ids, probabilities, pointers, intermediate, types)
     if gate != up:
         raise NotImplementedError("The GPU kernels take one format for the gate and up rows")
     if _needs_fp32_inputs(x.device):
@@ -578,16 +681,23 @@ def forward(x, ids, probabilities, pointers, intermediate, types, out=None, mid=
         native.forward_window(x, ids, probabilities, pointers, intermediate, types, out, mid.view(-1).view(torch.uint8))  # mid is larger than its scratch
         return out
     tables = prepare(x.device)
-    columns, row_bytes = (64, hidden // 64 * 18) if gate == Q2_0 else (32, hidden // 256 * _WIDTHS[gate])
-    if ROW_KERNELS and hidden % 256 == 0 and intermediate % 128 == 0:
+    if (ROW_KERNELS or not legacy) and hidden % 256 == 0 and intermediate % (128 if down in LEGACY_DOWN else 256) == 0:
         if not (x.is_cuda and ids.is_cuda and probabilities.is_cuda and pointers.is_cuda and mid.is_cuda and out.is_cuda) or (x.data_ptr() | mid.data_ptr()) & 7:
             raise ValueError("The GGUF row kernels read CUDA tensors, the activations and the scratch aligned on 8 bytes")
-        if GROUPS and 2 <= tokens <= GROUP_TOKENS and topk <= 16:
+        if gate not in LEGACY_GATE:
+            _gate_up_row_any[(tokens * topk, intermediate)](x, ids, pointers, tables.get(gate), mid, hidden, intermediate, topk, gate, _row_bytes(gate, hidden), num_warps=1)
+        elif GROUPS and 2 <= tokens <= GROUP_TOKENS and topk <= 16:
             gate_up_groups(x, ids, pointers, mid, hidden, intermediate, gate, tables)
         else:
             _gate_up_row[(tokens * topk, intermediate)](x, ids, pointers, tables.get(gate, tables[IQ3_S]), tables["nibbles"], mid, hidden, intermediate, topk, gate, *_STEPS[gate], num_warps=1)
-        _down_row[(tokens, hidden)](mid, ids, probabilities, pointers, tables["nibbles"], out, hidden, intermediate, topk, down, _STEPS[down][1], num_warps=1)
+        if down in LEGACY_DOWN:
+            _down_row[(tokens, hidden)](mid, ids, probabilities, pointers, tables["nibbles"], out, hidden, intermediate, topk, down, _STEPS[down][1], num_warps=1)
+        else:
+            _down_row_any[(tokens, hidden)](mid, ids, probabilities, pointers, tables.get(down, tables[IQ3_S]), tables["nibbles"], out, hidden, intermediate, topk, down, _row_bytes(down, intermediate), _STEPS[down][2] if down in _STEPS else 1, num_warps=1)
         return out
+    if not legacy:
+        raise NotImplementedError(f"The GGUF expert kernels of formats {types} need rows of a multiple of 256 columns")
+    columns, row_bytes = (64, hidden // 64 * 18) if gate == Q2_0 else (32, hidden // 256 * _WIDTHS[gate])
     _gate_up_kernel[(tokens * topk, intermediate // _TILE_ROWS)](x, ids, pointers, tables.get(gate, tables[IQ3_S]), tables[IQ4_NL], mid, hidden, intermediate, topk, columns, row_bytes, gate, _TILE_ROWS, num_warps=_WARPS)
     down_bytes = intermediate // 32 * 18 if down == IQ4_NL else intermediate // 64 * 18
     _down_kernel[(tokens, hidden // _DOWN_ROWS)](mid, ids, probabilities, pointers, tables[IQ4_NL], out, hidden, intermediate, topk, down_bytes, down, _DOWN_ROWS, num_warps=_WARPS)

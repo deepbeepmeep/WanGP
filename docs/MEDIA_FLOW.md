@@ -45,7 +45,7 @@ For a single image or a batch, choose **Image → WanGP System Image Postprocess
 **Batch** processes many files in a row. Enter one entry per line in **Sources**:
 
 - a file, such as `D:\clips\interview.mp4`;
-- a folder, which adds every supported file it contains;
+- a folder, including all supported files in its subfolders
 - a wildcard pattern, such as `D:\clips\*.mp4` or `D:\shoot\day*\*.mov`.
 
 The **Output** field of a batch accepts:

@@ -72,6 +72,7 @@ MEDIA_DISCOVERY_DESCRIPTIONS = {
     "check_video_edit": "Measure an edited take against its source: cuts moved, dropped or added, black bands at its edges: media_id, source_id, optional source_start, own_start, own_end, cuts.",
     "merge_videos": "Join up to 32 videos end to end (media_ids), with optional transitions between them.",
     "render_3d_views": "Render views of a 3D asset at one shared scale (named views or angles, animation frame, zoom, focus) as Gallery images, or a 360-degree turntable video with turntable_s.",
+    "render_3d_screenplay": "Stage a 3D screenplay (sets, cast, shots with blocking and camera) as mock-up clips with the settings that film each part: screenplay, optional parts, template.",
     "draw_svg": "Draw a Gallery image or animated clip from SVG markup (shapes, text, gradients, filters; Gallery images or authorized files embedded), or exact on-screen text and graphics burned over a video (video_id; never subtitles).",
     "remux_media": "Copy video, combine audio, and add selectable subtitle tracks.",
     "transcribe_media": "Transcribe speech with timestamps: media_id (timestamp_type word for word timings); subtitles_path writes an SRT timed to that media.",
@@ -568,8 +569,13 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         if result["general_properties_active"]:
             result["notes"] = "These settings already include the active general_properties; apply the user's explicit values last."
         model_type, model_def = result["settings"]["model_type"], session.get_model_def(result["settings"]["model_type"])
-        for property_name, route in (("infos", "input_guidance"), ("prompt_infos", "prompt_guidance")):  # the model's own help, as wangp_model defaults routes it
-            if model_def.get(f"deepy_{property_name}", model_def.get(property_name)) if agent_help else model_def.get(property_name):
+        for property_name, route in (("infos", "input_guidance"), ("prompt_infos", "prompt_guidance")):
+            key = f"deepy_{property_name}" if agent_help and f"deepy_{property_name}" in model_def else property_name
+            if not model_def.get(key):
+                continue
+            if extended and key == "deepy_prompt_infos":
+                result["prompt_infos"] = model_def[key]
+            else:
                 result[route] = f'wangp_model(model_type="{model_type}", action="definition", arguments={{"property": "{property_name}"}})'
         return result
 
@@ -588,7 +594,7 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         return {**result, **template_names(tool_id, records)}
 
     if extended:
-        template_help = "Deepy's reusable generation recipes by task (image, video, speech, music, 3D, worlds): browse them and read their full settings, including the user's configured defaults."
+        template_help = "Browse Deepy's generation recipes by task. Read the configured default or a named template for its settings and the model's compact prompt_infos when available."
         template_parameters = {"type": "object", "properties": {
             "task": {"type": "string", "enum": list(DEEPY_USAGES), "description": "; ".join(f"{name}: {usage}" for name, usage in DEEPY_USAGES.items())},
             "template": {"type": "string", "minLength": 1, "description": "A template name, or default for the configured default."},
@@ -792,7 +798,9 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         identity = python_sandbox.apps.manifest_identity(target) if apps_on else None
         if apps_on and action == "write_text" and arguments.get("mode", "create") == "create" and (identity is not None or python_sandbox.apps.is_starter(target)):
             arguments["mode"] = "overwrite"  # a starter file nobody changed, or the app's manifest (its id and version are kept): replacing loses nothing
-        result = run_io(action, dict(arguments))
+        from shared.deepy.memory import checked_write
+        with checked_write(policy, action, arguments):  # a note of Deepy Prime's memory keeps its format
+            result = run_io(action, dict(arguments))
         if apps_on:
             python_sandbox.apps.restore_identity(target, identity)
             if identity is not None and (problem := python_sandbox.apps.manifest_problem(target)):
@@ -1260,6 +1268,8 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
                 if parameter.get("required"):  # as catalog.normalize_parameters enforces it, a UI default (an empty image list) included
                     required.append(name)
             actions[process["id"]] = action_def(process["description"], properties, required)
+            if "realtime" in process:
+                actions[process["id"]]["realtime"] = process["realtime"]
             actions[process["id"]]["limitations"] = f"Execute with the concrete media ID or authorized path as the top-level media, beside action and arguments; job controls ({', '.join(postprocess_controls)}) go at the top level too. " + wait_help
             if dimensions and process["type"] == catalog.PROCESS_TYPE_SPATIAL_UPSAMPLING and "enum" in properties.get("multiplier", {}):
                 actions[process["id"]]["approximate_output_dimensions"] = {f"{multiplier:g}": f"{round(dimensions[0] * multiplier)}x{round(dimensions[1] * multiplier)}" for multiplier in properties["multiplier"]["enum"]}
@@ -1272,6 +1282,8 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         response = invocation(actions, action, arguments, signatures=signatures, seen=contracts_seen)
         if response is not None:
             response["media_type"] = kind
+            if kind == "video" and response["status"] == "discovery":
+                response["realtime"] = [name for name, definition in actions.items() if definition.get("realtime")]
             return response
         if not concrete:
             raise ValueError("Execution requires a concrete Gallery media ID or authorized path as the top-level media, not a media type.")

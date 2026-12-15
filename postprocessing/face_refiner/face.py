@@ -15,6 +15,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
+from tqdm import tqdm
 
 from shared.utils.utils import get_default_workers, process_images_multithread
 
@@ -44,11 +45,13 @@ def frames_to_sample(frames: torch.Tensor, source_format: str, source_dtype: tor
 
 
 def _bgr(frame) -> np.ndarray:
+    import cv2
+
     if torch.is_tensor(frame):
         frame = frame[..., :3].cpu().numpy() if frame.dtype == torch.uint8 else frame[..., :3].clamp(0, 1).mul(255).byte().cpu().numpy()
     else:
         frame = np.asarray(frame.convert("RGB"), dtype=np.uint8)
-    return frame[..., ::-1].copy()
+    return cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
 
 
 def _smooth(values: np.ndarray, window: int, method: str = "gaussian") -> np.ndarray:
@@ -166,7 +169,7 @@ def _release_insightface(app) -> bool:
     return app is not None and app.release()
 
 
-def select_reference_frame(frames, face_boxes, max_candidates=120) -> int:
+def select_reference_frame(frames, face_boxes, max_candidates=120, *, frame_detections=None) -> int:
     import cv2
 
     detected = [(index, box) for index, box in enumerate(face_boxes) if box is not None]
@@ -181,9 +184,12 @@ def select_reference_frame(frames, face_boxes, max_candidates=120) -> int:
     app = None
     observations = []
     try:
-        app = _insightface_app(["detection", "landmark_2d_106"])
+        frame_detections = {} if frame_detections is None else frame_detections
+        needs_detector = any(index not in frame_detections for index, _ in candidates)
+        app = _insightface_app(["detection", "landmark_2d_106"] if needs_detector else ["landmark_2d_106"])
         for index, box in candidates:
-            faces = app.get(_bgr(frames[index]))
+            image = _bgr(frames[index])
+            faces = app.get(image, frame_detections[index]) if index in frame_detections else app.get(image)
             if not faces:
                 continue
             matched = max(faces, key=lambda item: _iou(item.bbox, box))
@@ -201,7 +207,7 @@ def select_reference_frame(frames, face_boxes, max_candidates=120) -> int:
             roll = abs(math.degrees(math.atan2(float(eye_vector[1]), float(eye_vector[0]))))
             mouth_open = abs(float(landmarks[53, 1] - landmarks[62, 1])) / eye_distance
             x0, y0, x1, y1 = np.round(matched.bbox).astype(int)
-            face_crop = _bgr(frames[index])[max(0, y0):max(y0 + 1, y1), max(0, x0):max(x0 + 1, x1)]
+            face_crop = image[max(0, y0):max(y0 + 1, y1), max(0, x0):max(x0 + 1, x1)]
             sharpness = float(cv2.Laplacian(cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
             observations.append({"index": index, "height": box[3] - box[1], "yaw": yaw, "roll": roll,
                                  "mouth": mouth_open, "sharpness": sharpness, "confidence": float(matched.det_score)})
@@ -392,14 +398,18 @@ def _select_track(frames, detections, identity_track=True, identity_threshold=0.
     return selected, identity_matches, continuity_matches, conflicts
 
 
-def _aligned_embeddings(app, frame, boxes):
-    candidates = _embeddings(app, frame)
+def _aligned_embeddings(app, frame, boxes, frame_detections=None, index=None):
+    image = _bgr(frame)
+    detections = app.detect(image)
+    if frame_detections is not None:
+        frame_detections[index] = detections
+    candidates = [(face.bbox.tolist(), face.normed_embedding) for face in app.get(image, detections)]
     aligned, used = [None] * len(boxes), set()
     for box_index, box in enumerate(boxes):
-        matches = sorted(((float(_iou(box, candidate_box)), index, embedding) for index, (candidate_box, embedding) in enumerate(candidates) if index not in used), reverse=True)
+        matches = sorted(((float(_iou(box, candidate_box)), i) for i, (candidate_box, _) in enumerate(candidates) if i not in used), reverse=True)
         if matches and matches[0][0] >= 0.3:
-            _overlap, candidate_index, embedding = matches[0]
-            aligned[box_index] = embedding
+            _overlap, candidate_index = matches[0]
+            aligned[box_index] = candidates[candidate_index][1]
             used.add(candidate_index)
     return aligned
 
@@ -630,7 +640,7 @@ def _associate_tracks(detections, frame_embeddings, identity_threshold=0.28, sho
 
 def _select_tracks(frames, detections, face_count=1, identity_threshold=0.28, reference_images=None,
                    auto_min_face_height=32, auto_min_presence=0.2,
-                   abort_callback=None, progress_callback=None):
+                   abort_callback=None, progress_callback=None, frame_detections=None):
     app = None
     shot_boundaries = _shot_boundaries(frames)
     if shot_boundaries:
@@ -643,7 +653,7 @@ def _select_tracks(frames, detections, face_count=1, identity_threshold=0.28, re
             if callable(abort_callback) and abort_callback():
                 return None
             if boxes:
-                frame_embeddings[frame_index] = _aligned_embeddings(app, frames[frame_index], boxes)
+                frame_embeddings[frame_index] = _aligned_embeddings(app, frames[frame_index], boxes, frame_detections, frame_index)
             if callable(progress_callback):
                 progress_callback("Matching face identities", frame_index + 1, len(detections))
         tracks = _associate_tracks(detections, frame_embeddings, identity_threshold, shot_boundaries, progress_callback)
@@ -751,9 +761,9 @@ def crop_face_track(frames, transform, start=0, stop=None, *, uint8_storage=Fals
     return crops
 
 
-def best_reference_crop(frames, transform):
+def best_reference_crop(frames, transform, frame_detections=None):
     """The track's best face as its stabilized crop: (frame index, uint8 (3, height, width)), chosen by select_reference_frame (large, frontal, mouth closed, sharp)."""
-    frame = select_reference_frame(frames, transform["raw_face_boxes"])
+    frame = select_reference_frame(frames, transform["raw_face_boxes"], frame_detections=frame_detections)
     return frame, crop_face_track(frames, transform, frame, frame + 1, uint8_storage=True)[:, 0]
 
 
@@ -856,7 +866,7 @@ def _crop_track(frames, selected, *, confidence=0.35, crop_factor=2.5, canvas_wi
                  "crop_factor": float(crop_factor), "largest_face_frame": largest_face_frame, "reduce_large": bool(canvas_tiers)}
     magnifications = [canvas_height / max(box[3], 1e-6) for box in boxes]
     padded = sum(x < 0.0 or y < 0.0 or x + width > source_w or y + height > source_h for x, y, width, height in boxes)
-    print(f"[FaceRefine] {track_label}: frames={frame_count} detected={int(valid.sum())} ({valid.mean() * 100:.0f}%) optical-flow={int(via_flow.sum())} body-fallback={int(via_body.sum())} short-gap={int(active.sum() - known.sum())} inactive={int((~active).sum())} discontinuities={discontinuities}")
+    tqdm.write(f"[FaceRefine] {track_label}: frames={frame_count} detected={int(valid.sum())} ({valid.mean() * 100:.0f}%) optical-flow={int(via_flow.sum())} body-fallback={int(via_body.sum())} short-gap={int((active & ~known).sum())} inactive={int((~active).sum())} discontinuities={discontinuities}")
     print(f"[FaceRefine] kept face centered with border padding in {padded}/{frame_count} edge frames")
     print(f"[FaceRefine] face height min={face_h.min():.0f}px mean={face_h.mean():.0f}px max={face_h.max():.0f}px; magnification into {canvas_width}x{canvas_height}: min={min(magnifications):.2f}x mean={np.mean(magnifications):.2f}x max={max(magnifications):.2f}x")
     print(f"[FaceRefine] per-frame denoise strength {strengths.max():.2f} (smallest) .. {strengths.min():.2f} (largest), mean={strengths.mean():.2f}")
@@ -888,12 +898,12 @@ def track_faces(frames, detector_path, *, face_count=1, reference_images=None, c
                 smooth_method="gaussian", size_mode="per_frame", identity_threshold=0.28, fallback_detector_path=None,
                 auto_min_face_height=32, auto_min_presence=0.2, fallback_head_frac=0.5, strength_small_face=0.85, strength_large_face=0.85, scale_mode="absolute_px",
                 face_px_small=30.0, face_px_large=120.0, strength_gamma=1.0, strength_smooth_frames=9,
-                abort_callback=None, progress_callback=None):
+                abort_callback=None, progress_callback=None, frame_detections=None):
     detections = _detect(frames, detector_path, confidence, abort_callback, progress_callback)
     if detections is None:
         return None
     tracks = _select_tracks(frames, detections, face_count, identity_threshold, reference_images, auto_min_face_height, auto_min_presence,
-                            abort_callback, progress_callback)
+                            abort_callback, progress_callback, frame_detections)
     if tracks is None:
         return None
     if not tracks:

@@ -123,7 +123,8 @@ class family_handler:
                 "deepy_infos": MAGI2_REFINER_DEEPY_INFOS,
                 "deepy_prompt_infos": MAGI2_REFINER_DEEPY_PROMPT_INFOS,
             })
-        extra.update({"video_decoder": "wan", "system_configs": {"_name": "Video Decoder", "_default_label": "Wan 2.2 VAE (higher quality)", "_infos": MAGI2_DECODER_INFOS,
+        extra.update({"video_decoder": "wan", "system_configs": {"_id": "video_decoder",
+                                                                 "_name": "Video Decoder", "_default_label": "Wan 2.2 VAE (higher quality)", "_infos": MAGI2_DECODER_INFOS,
                                                                  "turbo": {"name": "Turbo (faster)", "video_decoder": "turbo"}}})
         extra.update(model_def)
         return extra

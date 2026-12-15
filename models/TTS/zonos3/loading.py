@@ -12,8 +12,10 @@ LM_SPLIT_MAP = {"attention.wkv": {"mapped_modules": ["attention.wk", "attention.
 
 def load_lm(path, features):
     from .lm import Zonos3LM
+    from shared.qtypes.routed_rows import configure_experts
     with torch.device("meta"):
         model = Zonos3LM(CONFIG["lm"], features)
+    configure_experts(path, model.layers)
     offload.load_model_data(model, str(path), writable_tensors=False, default_dtype=None, fused_split_map=LM_SPLIT_MAP)
     return model.eval()
 

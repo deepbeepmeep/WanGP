@@ -11,17 +11,27 @@ from transformers import AutoTokenizer
 
 from mmgp import offload, runtime
 from shared.utils import files_locator as fl
+from shared.utils.text_encoder_cache import TextEncoderCache
 from shared.utils.utils import convert_tensor_to_image
 
 from .neo_unify.configuration_neo_chat import NEOChatConfig
 from .neo_unify.modeling_neo_chat import NEOChatModel
 from .neo_unify.modeling_neo_vit import NEOVisionEmbeddings
 from .neo_unify.modeling_qwen3 import Qwen3RotaryEmbedding
+from .split_checkpoint import is_transformer_key, read_header
 
 
 _CONFIGS_FOLDER = os.path.join(os.path.dirname(__file__), "configs")
 _MAX_IMAGES = 4  # self-correction: the draft and up to 3 fixes (upstream: 10 images; each round is a whole generation)
-_TOKENIZER_FOLDER = "sensenova_u1_5"
+
+
+_PROMPT_CACHE_MB = 512  # the KV caches of the last prompts, kept in RAM: about 0.17 MiB per token
+
+
+def _half(transformer):
+    # the tensors of one of the two models: a checkpoint may hold both (native single file)
+    keep = lambda values: values and {name: value for name, value in values.items() if is_transformer_key(name) == transformer}
+    return lambda state_dict, quantization_map=None, tied_weights_map=None: (keep(state_dict), keep(quantization_map), tied_weights_map)
 
 
 def _as_pil(image) -> Image.Image:
@@ -41,6 +51,8 @@ class model_factory:
         dtype=torch.bfloat16,
         save_quantized=False,
         vision_rope_cpu_tables=False,
+        text_encoder_filename=None,
+        tokenizer_folder=None,
         **kwargs,
     ):
         filename = model_filename[0] if isinstance(model_filename, (list, tuple)) else model_filename
@@ -48,7 +60,8 @@ class model_factory:
         config = NEOChatConfig.from_json_file(config_path)
         with init_empty_weights(include_buffers=True):
             transformer = NEOChatModel(config)
-        for module in transformer.modules():
+        text_encoder = transformer.text_encoder
+        for module in (*transformer.modules(), *text_encoder.modules()):
             if isinstance(module, Qwen3RotaryEmbedding):
                 module.reset_inv_freq()
             elif isinstance(module, NEOVisionEmbeddings):
@@ -56,9 +69,14 @@ class model_factory:
         # SenseNova's BF16 residual stream can exceed FP16's finite range.
         # Ignore the shared FP16 setting for loading and MMGP weight conversion.
         dtype = torch.bfloat16
-        offload.load_model_data(transformer, filename, writable_tensors=False, default_dtype=dtype)
-        transformer._convertWeightsFloatTo = dtype
-        runtime.lookup_on_cpu(transformer.language_model.get_input_embeddings())  # prompt rows gathered in RAM, the same values: 1.24 GB never in VRAM
+        offload.load_model_data(transformer, filename, writable_tensors=False, default_dtype=dtype, preprocess_sd=_half(True))
+        # a native single file (U1.5, finetunes) holds its own text encoder
+        single_file = not all(is_transformer_key(name) for name in read_header(filename)[0] if name != "__metadata__")
+        offload.load_model_data(text_encoder, filename if single_file else text_encoder_filename, writable_tensors=False, default_dtype=dtype, preprocess_sd=_half(False))
+        transformer._convertWeightsFloatTo = text_encoder._convertWeightsFloatTo = dtype
+        text_encoder.eval().requires_grad_(False)
+        transformer.prompt_cache = TextEncoderCache(max_size_mb=_PROMPT_CACHE_MB)
+        runtime.lookup_on_cpu(text_encoder.language_model.get_input_embeddings())  # prompt rows gathered in RAM, the same values: 1.24 GB never in VRAM
         transformer.eval().requires_grad_(False)
         transformer._interrupt = False
         if save_quantized:
@@ -66,9 +84,10 @@ class model_factory:
 
             save_quantized_model(transformer, model_type, filename, dtype, config_path)
 
-        tokenizer_config = fl.locate_file(os.path.join(_TOKENIZER_FOLDER, "tokenizer_config.json"))
+        tokenizer_config = fl.locate_file(os.path.join(tokenizer_folder, "tokenizer_config.json"))
         self.tokenizer = AutoTokenizer.from_pretrained(os.path.dirname(tokenizer_config))
         self.transformer = transformer
+        self.text_encoder = text_encoder
         self.model = transformer
         self.base_model_type = base_model_type
 
@@ -92,6 +111,8 @@ class model_factory:
         **kwargs,
     ):
         self_correction = (custom_settings or {}).get("self_correction", "Disabled")
+        # a decoder while it writes critiques token by token (its blocks enter the pinned pool and stay in VRAM), else it runs once per prompt
+        self.text_encoder._mm_pinned_pool = self_correction != "Disabled"
         if loras_slists is not None:
             from shared.utils.loras_mutipliers import update_loras_slists
 
@@ -183,4 +204,4 @@ class model_factory:
     def _interrupt(self, value):
         value = bool(value)
         self.transformer._interrupt = value
-        self.transformer.language_model.model._interrupt = value
+        self.transformer.language_model.model._interrupt = self.text_encoder.language_model.model._interrupt = value

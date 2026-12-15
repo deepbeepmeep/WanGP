@@ -105,19 +105,28 @@ Adapted from MiniMax's [official base prompt-writing guide](https://huggingface.
 """
 
 
-REF2VA_DEEPY_PROMPT_INFOS = """Describe the resulting audiovisual scene and how each reference contributes; use English descriptions, retaining the original language of speech/lyrics and visible lettering. Use six sections in order:
-subject_definitions: Bind recurring content to references, e.g. <Subject 1> is the violinist from <Picture 1>.
-summary: Start with the applicable task tags, e.g. [reference generation + audio reference], then state the target scene.
-retention_analysis: State what transfers, where it appears and what changes. Visual modes: fully_preserved, partially_preserved, attribute_transfer, weak_reference. Audio modes: fully_copy, partially_copy, reference, weak_reference.
-detailed_description: Describe the actual scene, action, camera, light and sound in playback order, starting [Shot 1].
-overall_soundscape: Ambience, physical sounds and voices.
-non_diegetic_music: Audience-only score, or N/A.
+REF2VA_DEEPY_PROMPT_INFOS = """Six sections, single newlines per window. Write in English, preserving original dialogue, lyrics and lettering.
+subject_definitions:
+<Subject 1> is the pilot from <Picture 1>.
+<Audio 1> guides the voice of <Subject 1> (S2).
+<Subject 2> is the mechanic from <Picture 2>.
+<Audio 2> guides the voice of <Subject 2> (S1).
+summary: [reference generation + audio reference] <Subject 2> and <Subject 1> test a clock, voiced from <Audio 2> and <Audio 1> respectively.
+retention_analysis:
+<Subject 1> (appears in [Shot 1]): fully_preserved - appearance.
+<Subject 2> (appears in [Shot 1]): fully_preserved - appearance.
+<Audio 1>: reference - <Subject 1> voice only.
+<Audio 2>: reference - <Subject 2> voice only.
+detailed_description: Warm cinematic lighting.
+[Shot 1] <Subject 2> (S1) winds the clock and asks in the voice from <Audio 2>, <d>[English] Ready?</d> <Subject 1> (S2) replies in the voice from <Audio 1>, <d>[English] Yes!</d>
+overall_soundscape: Ticking.
+non_diegetic_music: N/A
 
-With a kept soundtrack (`AS` or `KS`), for visible speech explicitly include `speaking with natural lip movements synchronized` or equivalent wording requesting lip sync in `detailed_description`. Identify the speaking character; no transcript is required. Describe the action directly, without referring to a supplied audio track or assigning it an <Audio N> label. This encourages speaking motion, especially in the first window, but does not guarantee exact lip sync. Outside soundtrack mode, requested speech must still include the exact spoken words in `<d>[Language] ...</d>`, including when using audio references. Keep labels stable: <Subject N> = reusable person/object/setting/style; <Picture N> = concrete image; <Video N> = video role; <Audio N> = sound or voice reference. Number each asset type independently. Start/end images precede general image references; account for them when assigning Picture numbers. Define a reference's role explicitly: identity, motion, framing, voice, copied audio, or a timed keyframe. State its use at the relevant point in the timeline.
-
-Shot 1 has no timestamp; later cuts use [Shot N] At MM:SS.mmm with increasing times. Use stable speaker IDs (S1), with exact speech in <d>[Language] ...</d>. Speech across a cut uses <scenetrans> at both connecting points; <cutoff> marks an interrupted ending. Quote visible lettering. Preserve identity, props, geography and cause/effect.
-
-For sliding windows (`PW`), keep all six sections together with no internal blank lines. Blank lines separate windows; restart each window at Shot 1 and time zero, and remap Picture numbers to that window's anchors/references in this order: start or continued frame (`<Picture 1>`), end image, the window's injected frames by time, then reference images. Navigation titles start with #. Read the long-video guide for scheduling.
+Describe subjects and sources. Define keyframes/composition anchors separately. For 1/2/3 samples set audio_prompt_type A/AB/ABD and fill audio_guide, audio_guide2, audio_guide3 in <Audio N> order. For new speech keep timbre only.
+Link labels in summary. Join applicable tags with + inside brackets. Choose from reference generation, keyframe completion, video editing (begin "The target video is an edited version of <Video 1>."), video continuation, audio reuse, audio reference.
+Omit speaker IDs in retention. Visual modes fully_preserved, partially_preserved, attribute_transfer, weak_reference. Audio fully_copy, partially_copy, reference, weak_reference.
+Establish style before [Shot 1]. Describe appearance, action, camera and sound (350-500 words). Later cuts use [Shot N] At MM:SS.mmm, ... Number speakers by first vocalization, independently of pictures. Use <Subject N> (Sx) on each turn, (S1,S2) together, none for silent subjects. Exact words once, delivery outside <d>. Use [unclear] if inaudible, <scenetrans> across cuts, <cutoff> for interrupted endings. For narration write "says in an off-screen voiceover" and keep lips closed. With AS or KS omit soundtrack labels and describe synchronized lips. Only audience score goes in non_diegetic_music.
+PW separates windows by blank lines. Restart shot numbering and time. Number pictures from start/continued frame, end, timed injections, then references.
 """
 
 H3_AUDIO_DEEPY_PROMPT_INFOS = """For speech, write the exact words in `prompt`, one turn per `Speaker N:` block. Put language, emotion, pace and acting directions in square brackets; these are not spoken. Example:
@@ -138,23 +147,18 @@ Ref2VA uses six sections in this order:
 ```text
 subject_definitions:
 <Subject 1> is ... from <Picture 1>.
-
 summary:
 [reference generation] ...
-
 retention_analysis:
 <Subject 1> (appears in [Shot 1]): fully_preserved - ...
-
 detailed_description:
 The target video is ...
 [Shot 1] ...
 [Shot 2] At 00:03.500, ...
-
 overall_soundscape: ...
-
 non_diegetic_music: ...
 ```
-Dont't keep any empty lines between prompt sections when using sliding windows, otherwise they will be interpreted as sliding windows separators.
+In `PW` mode use single newlines within a window. A blank line starts another window.
 
 ### Reference labels
 
@@ -164,6 +168,12 @@ Dont't keep any empty lines between prompt sections when using sliding windows, 
 - `<Audio N>` identifies audio that is copied or referenced for voice, music, rhythm, dialogue, or effects. Its numbering is independent of video numbering. With a kept soundtrack (**Soundtrack Kept** choices), that audio is not a reference: omit its `<Audio N>` label and describe the speech and sounds where they occur.
 
 Use `fully_preserved`, `partially_preserved`, `attribute_transfer`, or `weak_reference` for visual retention. Use `fully_copy`, `partially_copy`, `reference`, or `weak_reference` for audio. The summary begins with the applicable task types, such as `[reference generation + audio reference]`, `[video editing + audio reuse]`, or `[video continuation]`.
+
+### Matching speakers to voice samples
+
+Assign `(S1)`, `(S2)` and so on in order of first vocalization. A silent subject has no speaker ID. Picture, subject and audio numbers are independent. If the second visible subject speaks first using the first sample, define `<Audio 1>` as the voice of `<Subject 2> (S1)`. In `retention_analysis`, use one line per label, omit speaker IDs and write `<Audio 1>: reference - voice timbre only` to generate new words. Cite the same sound and speaker in the shot. Use `(S1,S2)` for established voices speaking together.
+
+Keep the words of a spoken or sung line in `detailed_description` only. Put language and final punctuation inside `<d>`, acting direction outside. Preserve the wording of a requested line and use `[unclear]` for unintelligible stretches of a transcription. For voiceover use `says in an off-screen voiceover` and state immediately after the line that the character's lips stay closed. Quote lettering exactly in double quotes.
 
 ### Connecting shots
 
@@ -179,7 +189,7 @@ When using **Soundtrack Kept** (`AS` or `KS`) for visible speech, identify the s
 
 You do not need to write the spoken words. Describe the speaking action directly, without mentioning a supplied audio track or giving it an `<Audio N>` label: soundtrack mode does not provide it as a named audio reference. This encourages visible speaking, but does not guarantee exact lip sync.
 
-Outside **Soundtrack Kept** mode, when requesting speech, still include the exact spoken words in `<d>[Language] ...</d>`, including when using audio references. For example: `<Subject 1> says (S1) <d>[English] I was afraid to speak.</d>`.
+Outside **Soundtrack Kept** mode, when requesting speech, still include the exact spoken words in `<d>[Language] ...</d>`, including when using audio references. For example: `<Subject 1> (S1) says <d>[English] I was afraid to speak.</d>`.
 
 {SLIDING_WINDOW_PROMPT_INFOS}
 ### Prompt examples
@@ -223,17 +233,14 @@ non_diegetic_music: A tense electronic pulse with dry percussion, synchronized t
 ```text
 subject_definitions:
 <Subject 1> is the elderly watchmaker from <Picture 1>, preserving his identity, silver moustache, round glasses, green apron, and careful hand mannerisms.
-<Audio 1> supplies the reference for <Subject 1>'s warm, gravelly voice, measured pace, and quiet delivery without copying its original words or background noise.
-
+<Audio 1> supplies the warm, gravelly speaking voice of <Subject 1> (S1).
 summary:
 [reference generation + audio reference] Show <Subject 1> repairing a pocket watch in a new workshop scene and use <Audio 1> as the reference for his speaking voice.
-
 retention_analysis:
 <Subject 1> (appears in [Shot 1]): fully_preserved - identity, face, glasses, moustache, apron, and characteristic hand mannerisms are retained.
-<Audio 1> (heard in [Shot 1]): reference - vocal timbre, measured pace, and intimate delivery guide the new dialogue; source wording and ambience are not copied.
-
+<Audio 1>: reference - keep the vocal timbre and measured delivery of <Subject 1>. Discard the source words and ambience.
 detailed_description:
-The target video is an intimate, warmly lit workshop portrait. [Shot 1] <Subject 1> sits at a crowded wooden bench under a brass task lamp, holding a tiny gear with tweezers. In a steady close shot he fits the gear into the open pocket watch, looks over his round glasses toward an apprentice off camera, and says in the warm, gravelly voice referenced from <Audio 1>, (S1) <d>[English] Patience is the smallest tool, and the hardest one to hold.</d> His lips, breath, and restrained smile stay synchronized with the line. He closes the case, winds the crown, and listens as the mechanism starts.
+The target video is an intimate, warmly lit workshop portrait. [Shot 1] <Subject 1> sits at a crowded wooden bench under a brass task lamp, holding a tiny gear with tweezers. In a steady close shot <Subject 1> (S1) fits the gear into the open pocket watch, looks over his round glasses toward an apprentice off camera, and says in the warm, gravelly voice referenced from <Audio 1>, <d>[English] Patience is the smallest tool, and the hardest one to hold.</d> His lips, breath, and restrained smile stay synchronized with the line. He closes the case, winds the crown, and listens as the mechanism starts.
 overall_soundscape: Delicate metal clicks, tweezers touching the bench, the restored watch beginning to tick, soft room tone, and a quiet satisfied exhale.
 non_diegetic_music: N/A
 ```
@@ -281,7 +288,7 @@ Start Shot 1 from the image's visible style, subjects, composition, clothing, co
 _REF2VA_SHARED_RULES = """
 Output only the finished H3 prompt, with no commentary, Markdown, or code fence. Write all six sections in English except exact dialogue, lyrics, and visible text, whose original language and wording must be preserved.
 
-Output exactly these sections in order: subject_definitions, summary, retention_analysis, detailed_description, overall_soundscape, non_diegetic_music.
+Use exactly the six plain-text headings shown in the example below, in order, each on a new line with its colon. Begin directly with subject_definitions: and finish with non_diegetic_music: and its content. Never wrap sections in XML tags.
 
 In subject_definitions, define only assets and reusable content that the target actually uses. `<Subject N>` is reusable visible content. `<Picture N>` is a concrete image asset and receives a standalone entry only if it is a keyframe, composition anchor, edited frame, or storyboard. `<Video N>` represents a source video or whole-video temporal structure. `<Audio N>` represents copied or referenced sound. Keep every label's meaning stable across all sections and number each label category independently.
 
@@ -294,6 +301,22 @@ Make detailed_description explicit and chronological, aiming for roughly 350-500
 Use stable speaker IDs such as (S1). A speaking referenced subject is written `<Subject N> (Sx)`. Put only exact speech or lyrics inside `<d>[Language] ...</d>`. If a line crosses a cut, use `<scenetrans>` at both connecting points and explicitly state that the audio continues. Use `<cutoff>` only when the final frame interrupts the speech.
 
 overall_soundscape summarizes ambience, physical sounds, and non-verbal human sounds. non_diegetic_music covers only audience-only score. Cite an `<Audio N>` in the section where its copy/reference role is audible. Use N/A for absent audience-only music. Do not invent unseen asset details or reference relationships that the user did not supply.
+
+Short example of the required format. Replace the example content with the user's scene. Include speech only when requested. Write each spoken line once in detailed_description, keeping the bracketed language and exact words together inside one <d>...</d> pair.
+
+subject_definitions:
+<Subject 1> is the cyclist from <Picture 1>.
+summary:
+[reference generation] <Subject 1> stops by a lake and calls to a friend.
+retention_analysis:
+<Subject 1> (appears in [Shot 1]): fully_preserved - the face, clothing and bicycle from <Picture 1>.
+detailed_description:
+Natural daylight, handheld documentary style.
+[Shot 1] The camera follows <Subject 1> along the shore. She slows, turns her head and calls out cheerfully, <Subject 1> (S1) <d>[English] Wait for me!</d>
+overall_soundscape:
+Spinning wheels, a clear female voice and water lapping on the shore.
+non_diegetic_music:
+N/A
 """
 
 

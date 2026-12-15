@@ -2,13 +2,15 @@
     "model": {
         "name": "MiniMax H3 pi-H3 World 20B (Experimental)",
         "architecture": "minimax_h3_fl2va_pruned",
+        "group": "minimax_h3_world",
         "description": "An explorable walk through a scene described in text (or starting from an image), with its sound, made about 4 seconds per move: forward, backward, left, right or a typed event, each move continuing the last one without a cut. It runs on the 2-step pi-H3 model, close to real time at 480p on a fast GPU; it only remembers the last second of video, and the text decides how far each move goes.",
         "URLs": "minimax_h3_fl2va_pruned",
         "modules": [
             "minimax_h3_fl2va_pi_dwd_2step"
         ],
-        "loras": "minimax_h3_fl2va_pi_dwd_2step",
-        "loras_multipliers": "minimax_h3_fl2va_pi_dwd_2step",
+        "preload_URLs": [
+            "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/loras/minimax_h3_fl2va_pi_1_5_2step_dwd_lora_bf16.safetensors|%lora_dir"
+        ],
         "dwd": 2,
         "world_outputs": true,
         "visible": false,

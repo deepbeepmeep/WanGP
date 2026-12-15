@@ -13,7 +13,8 @@
 # limitations under the License.
 # Modifications Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
-from shared.utils.phase_progress import text_encoding_progress
+from functools import partial
+from shared.utils.layerwise_encoding import encode_together
 import inspect
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -303,15 +304,13 @@ class ZImagePipeline(DiffusionPipeline, FromSingleFileMixin):
             )
             text_input_ids = text_inputs.input_ids.to(device)
             prompt_masks = text_inputs.attention_mask.to(device).bool()
-            with text_encoding_progress(self.text_encoder.model.layers, prompt_count=len(prompts)):
-                prompt_embeds = self.text_encoder.model(input_ids=text_input_ids, attention_mask=prompt_masks, output_hidden_states=True).hidden_states[-2]
-            embeddings_list = []
-            for i in range(len(prompt_embeds)):
-                embeddings_list.append(prompt_embeds[i][prompt_masks[i]])
-            return embeddings_list
+            def encode(i):
+                return self.text_encoder.model(input_ids=text_input_ids[i:i + 1], attention_mask=prompt_masks[i:i + 1], output_hidden_states=True).hidden_states[-2]
+            prompt_embeds = encode_together([partial(encode, i) for i in range(len(prompts))], self.text_encoder.model.layers, hidden_states=(-2,))
+            return [embeds[0][mask] for embeds, mask in zip(prompt_embeds, prompt_masks)]
 
         cache_keys = [(max_sequence_length, p) for p in prompt]
-        return self.text_encoder_cache.encode(encode_fn, prompt, device=device, cache_keys=cache_keys)
+        return self.text_encoder_cache.encode(encode_fn, prompt, device=device, cache_keys=cache_keys, parallel=True)
 
     def prepare_latents(
         self,

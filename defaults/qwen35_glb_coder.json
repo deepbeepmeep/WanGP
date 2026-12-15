@@ -5,6 +5,7 @@
         "description": "Create a low-poly game asset or a small 3D scene from a description, optionally guided by a reference image. This compact preview model can include animated parts, but complex requests may need another attempt.",
         "URLs": ["https://huggingface.co/DeepBeepMeep/3D/resolve/main/Qwen3.5-4B-GLB-3D-Coder-Q4_K_M.gguf"],
         "system_configs": {
+            "_id": "weights",
             "_name": "Model Weights",
             "_default_label": "Q4_K_M (2.7 GB)",
             "_infos": "Q4_K_M uses less memory. Choose Q8_0 to use the higher-precision release.",

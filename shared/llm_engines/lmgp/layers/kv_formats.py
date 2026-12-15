@@ -17,7 +17,7 @@ group: 32 (q8), 24 (q6_0), 16 (q4_0, q4_1); a block of the body stores the group
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -70,6 +70,18 @@ class KVCacheLayout:
     v: KVFormat
     sink_pages: int
     recent_tokens: int
+    ring_slots: int = 0  # rows of the ring: recent_tokens, or twice as many for a model whose attention starts each row's exact range at the row's own position (with_row_rings)
+
+    @property
+    def slots(self) -> int:
+        return self.ring_slots or self.recent_tokens
+
+    def with_row_rings(self):
+        """The layout of a model whose attention computes the exact range of each query row from the row's position (`_lm_engine_ring_rows`): the last recent_tokens positions
+        before the row, as a pass of that row alone reads them. The ring keeps twice recent_tokens positions, so that no row a pass writes (a verification window, a prompt
+        chunk) overwrites a position another row of it, or a later decoding pass, still reads exactly; ring_start() is then the lowest position the ring still holds, the
+        floor of the rows' own starts. Rows of a window then read what plain decoding reads: drafts change no greedy token."""
+        return replace(self, ring_slots=2 * self.recent_tokens) if self.overlay and self.recent_tokens else self
 
     @property
     def mixed(self) -> bool:
@@ -88,18 +100,19 @@ class KVCacheLayout:
 
     def overlay_rows(self, page_size: int) -> int:
         """Rows of one sequence's overlay: the sink positions, then the ring."""
-        return self.sink_tokens(page_size) + self.recent_tokens
+        return self.sink_tokens(page_size) + self.slots
 
     def ring_start(self, ring_high: int, page_size: int) -> int:
-        """First position read from the ring for a sequence whose highest written position + 1 is ring_high (TILE aligned, upwards)."""
+        """First position read from the ring for a sequence whose highest written position + 1 is ring_high (TILE aligned, upwards); with row rings, the lowest position
+        the ring holds (the rows' own starts are computed by the attention)."""
         if not self.overlay:
             return 1 << 30
-        start = max(ring_high - self.recent_tokens, self.sink_tokens(page_size))
+        start = max(ring_high - self.slots, self.sink_tokens(page_size))
         return -(-start // TILE) * TILE
 
     def overlay_row(self, position: int, page_size: int) -> int:
         sink = self.sink_tokens(page_size)
-        return position if position < sink else sink + (position & (self.recent_tokens - 1))
+        return position if position < sink else sink + (position & (self.slots - 1))
 
     def body_bytes_per_token(self, layers: int, kv_heads: int, head_dim: int) -> int:
         return layers * kv_heads * head_dim // GROUP * (self.k.group_bytes + self.v.group_bytes)
@@ -125,12 +138,14 @@ def parse_layout(value: str) -> KVCacheLayout:
 
 
 def paged_kv_bytes(layers: int, kv_heads: int, head_dim: int, tokens: int, layout: str | KVCacheLayout | None = None, page_size: int = 256,
-                   dtype_bytes: int = 2, overlays: bool = True) -> int:
+                   dtype_bytes: int = 2, overlays: bool = True, row_rings: bool = False) -> int:
     """VRAM of the keys and values of tokens in the paged attention layers: 16-bit (dtype_bytes) without a layout, else the body of the
-    layout (a config value or a KVCacheLayout) and, unless overlays is False, its exact overlays of one sequence."""
+    layout (a config value or a KVCacheLayout) and, unless overlays is False, its exact overlays of one sequence (row_rings: of a model with
+    `_lm_engine_ring_rows`, KVCacheLayout.with_row_rings)."""
     if not layout:
         return layers * 2 * kv_heads * head_dim * dtype_bytes * tokens
     layout = parse_layout(layout) if isinstance(layout, str) else layout
+    layout = layout.with_row_rings() if row_rings else layout
     return layout.body_bytes_per_token(layers, kv_heads, head_dim) * tokens + (layout.overlay_bytes(layers, kv_heads, head_dim, page_size, 1) if overlays else 0)
 
 

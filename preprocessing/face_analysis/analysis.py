@@ -48,7 +48,9 @@ class FaceAnalysis:
             self.models[task] = model.eval().requires_grad_(False)
         previous_device = torch.get_default_device()
         try:
-            self.manager = offload.profile(self.models, 0, budgets={task: 0 for task in tasks}, quantizeTransformer=False)
+            # Each frame alternates between the networks requested for this phase.
+            cotenants = {task: [other for other in tasks if other != task] for task in tasks}
+            self.manager = offload.profile(self.models, 0, budgets={task: 0 for task in tasks}, coTenantsMap=cotenants, quantizeTransformer=False)
         finally:
             torch.set_default_device(None if previous_device.type == "cpu" else previous_device)
         offload_registry.register_offloadobj(_OWNER, self.manager, self.release)
@@ -65,8 +67,8 @@ class FaceAnalysis:
     def run(self, task, images, rgb=False):
         """A task's network on a list of equally sized uint8 images (BGR unless `rgb`)."""
         model = self.models[task]
-        batch = np.stack(images) if rgb else np.stack(images)[..., ::-1]
-        return model(torch.from_numpy(np.ascontiguousarray(batch)).permute(0, 3, 1, 2).to(runtime.execution_device(model)))
+        batch = cv2.dnn.blobFromImages([np.asarray(image) for image in images], swapRB=not rgb, ddepth=cv2.CV_8U)
+        return model(torch.from_numpy(batch).to(runtime.execution_device(model)))
 
     @torch.inference_mode()
     def detect(self, img):
@@ -79,8 +81,9 @@ class FaceAnalysis:
         return ops.decode_detections(levels, SCRFD.strides, det_scale, self.det_thresh, self.nms_thresh)
 
     @torch.inference_mode()
-    def get(self, img):
-        bboxes, kpss = self.detect(img)
+    def get(self, img, detections=None):
+        """Analyze the faces in this image, optionally using its previously computed SCRFD result."""
+        bboxes, kpss = self.detect(img) if detections is None else detections
         faces = [Face(bbox[:4], kps, bbox[4]) for bbox, kps in zip(bboxes, kpss)]
         if faces and "landmark_2d_106" in self.models:
             crops = [ops.transform(img, ((face.bbox[0] + face.bbox[2]) / 2, (face.bbox[1] + face.bbox[3]) / 2), 192,

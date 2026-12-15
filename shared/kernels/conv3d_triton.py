@@ -7,6 +7,7 @@ from a static choice and are tuned once per identity and GPU on scratch outputs 
 import functools
 
 import torch
+from mmgp import allocator
 import triton
 import triton.language as tl
 
@@ -32,13 +33,13 @@ def conv_supported(device):
 _CONV_MIN_PIXELS = 8192  # with fewer output pixels (small tiles at low resolution), cuDNN is as fast or faster (launch cost, occupancy)
 
 
-def conv_eligible(x, conv, upsample=False):
-    """Triton convolution for conv (stride 1, channels multiple of 32) on the 16-bit channels-last input x of a validated GPU."""
-    cout, cin = conv.weight.shape[:2]
+def conv_eligible(x, conv, upsample=False, weight=None):
+    """Triton convolution for conv (stride 1, channels multiple of 32) on the 16-bit channels-last input x of a validated GPU (weight: if not conv's)."""
+    cout, cin = (weight := conv.weight if weight is None else weight).shape[:2]
     if upsample:
         pixels = x.shape[0] * x.shape[2] * x.shape[3] * 4
     else:
-        pixels = x.shape[0] * (x.shape[2] - conv.kernel_size[0] + 1) * (x.shape[3] - conv.kernel_size[1] + 1) * (x.shape[4] - conv.kernel_size[2] + 1)
+        pixels = x.shape[0] * (x.shape[2] - weight.shape[2] + 1) * (x.shape[3] - weight.shape[3] + 1) * (x.shape[4] - weight.shape[4] + 1)
     return x.dtype != torch.float32 and cin % 32 == 0 and cout % 32 == 0 and all(s == 1 for s in conv.stride) and pixels >= _CONV_MIN_PIXELS and conv_supported(x.device)
 
 
@@ -145,7 +146,7 @@ def _conv_candidates(cout):
     return tuple(candidates)
 
 
-def conv(x, weight, bias, residual=None, upsample=False):
+def conv(x, weight, bias, residual=None, upsample=False, scratch=False):
     """Convolution (stride 1) of the padded channels-last input x (batch, cin, TP, HP, WP) by weight (cout, cin, kt, kh, kw), or with
     upsample of the nearest x2 upsampling of x (frames, cin, h, w) by a 3x3 weight with zero padding 1, plus bias (and residual, the
     output's shape and layout), as the PyTorch path rounds them. Returns the channels-last output."""
@@ -155,7 +156,8 @@ def conv(x, weight, bias, residual=None, upsample=False):
     if upsample:
         batch, _, hp, wp = x.shape
         kt, kh, kw, tp, t, h, w = 1, 3, 3, 1, 1, 2 * hp, 2 * wp
-        out = torch.empty((batch, cout, h, w), dtype=x.dtype, device=x.device, memory_format=torch.channels_last)
+        empty = allocator.scratch_empty if scratch else torch.empty
+        out = empty((batch, cout, h, w), dtype=x.dtype, device=x.device, memory_format=torch.channels_last)
     else:
         batch, _, tp, hp, wp = x.shape
         kt, kh, kw = weight.shape[2:]

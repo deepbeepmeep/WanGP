@@ -382,6 +382,9 @@ def _heaps(phase, reserved):
     for index in range(count):
         row = dict(zip(fields, buffer[index * len(fields):(index + 1) * len(fields)]))
         row["kind"] = ("ordinary", "graph", "driver small", "driver mid")[row["kind"]]
+        if row["kind"] == "graph" and not row["reserved"]:
+            # A suspended pool retains its addresses and block layout, but contributes no physical VRAM.
+            continue
         row["occupied_chunk_slack"] = row["reserved"] - row["unused"] - row["occupied_blocks"] if row["kind"] in ("ordinary", "graph") else None
         result.append(row)
     return result

@@ -37,16 +37,29 @@ def _dense(tensor):
 
 
 def copy_(dst, src, non_blocking=False):
-    """dst.copy_(src) for tensors of the same shape, without a temporary above STAGING_BYTES."""
-    size = dst.numel() * max(dst.element_size(), src.element_size())  # a temporary of either side (dtype conversions stage in the source's)
-    if dst.device == src.device or size <= STAGING_BYTES or dst.stride() == src.stride() and dst.dtype == src.dtype and _dense(dst):
-        return dst.copy_(src, non_blocking=non_blocking)  # no temporary, or one below STAGING_BYTES
-    rows = dst.shape[0]
-    step = STAGING_BYTES * rows // size  # rows of the first axis that fit in STAGING_BYTES together
-    for start in range(0, rows, max(step, 1)):
-        part = slice(start, start + step) if step > 1 else start  # a chunk that PyTorch stages, or a row copied by its own parts
-        copy_(dst[part], src[part], non_blocking)
-    return dst
+    """dst.copy_(src) for tensors of the same shape, without a temporary above STAGING_BYTES and without work for PyTorch's CPU threads
+    (which then spin): a copy within RAM, a CPU side PyTorch would make contiguous first and a dtype conversion PyTorch would make on the
+    CPU (a blocking copy) are done on this thread or on the GPU."""
+    if dst.device.type == src.device.type == "cpu":
+        return ram_copy_(dst, src)
+    if dst.device == src.device or dst.stride() == src.stride() and dst.dtype == src.dtype and _dense(dst):
+        return dst.copy_(src, non_blocking=non_blocking)  # on the GPU, or one transfer of the whole range
+    size = dst.numel() * max(dst.element_size(), src.element_size())  # a temporary of either side
+    if size > STAGING_BYTES:
+        rows = dst.shape[0]
+        step = STAGING_BYTES * rows // size  # rows of the first axis that fit in STAGING_BYTES together
+        for start in range(0, rows, max(step, 1)):
+            part = slice(start, start + step) if step > 1 else start  # a chunk, or a row copied by its own parts
+            copy_(dst[part], src[part], non_blocking)
+        return dst
+    if src.device.type == "cpu":  # to the GPU: a contiguous source in its own dtype, converted on the GPU
+        if not src.is_contiguous():
+            src = ram_copy_(torch.empty(src.shape, dtype=src.dtype), src)
+        return dst.copy_(src if src.dtype == dst.dtype else src.to(dst.device, non_blocking=non_blocking), non_blocking=non_blocking)
+    source = src if src.dtype == dst.dtype else src.to(dst.dtype)  # to RAM: converted on the GPU
+    if dst.is_contiguous():
+        return dst.copy_(source, non_blocking=non_blocking)
+    return ram_copy_(dst, source.to("cpu"))  # into dst's layout on this thread
 
 
 def move(tensor, device, dtype=None, non_blocking=False):

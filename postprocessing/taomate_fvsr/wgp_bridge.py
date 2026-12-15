@@ -118,7 +118,7 @@ class TaoMateEngine:
         else:
             if matched_reference is not None:
                 print(f"[FaceRefine] Face track {track_index + 1}: no face detected in the supplied reference image; using the track's best frame")
-            frame, crop = best_reference_crop(job.frames, transform)
+            frame, crop = best_reference_crop(job.frames, transform, job.frame_detections)
             native = transform["boxes"][frame][3]
             print(f"[FaceRefine] Face track {track_index + 1}: using stabilized single-face crop from pose-aware source frame {frame + 1} as reference, {native:.0f}px")
         method = job.config["reference_restorer"]

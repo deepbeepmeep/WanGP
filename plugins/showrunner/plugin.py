@@ -155,6 +155,10 @@ class WanGPHost:
         """How a model's prompts are written, for an agent (its sections, how it names references): its agent prompt help, "" when it has none."""
         return (self.plugin.get_model_def(model_type) or {}).get("deepy_prompt_infos") or ""
 
+    def mockup_task(self, model_type: str, part: dict) -> dict:
+        """How a model films one staged part of a 3D screenplay (a model declaring mockup_guide): its prompt, the order of its reference pictures and voices, its input modes."""
+        return self.plugin.get_model_handler(model_type).mockup_guide_task(self.plugin.get_base_model_type(model_type), part)
+
     def singer_voice_unavailable(self) -> str:
         """Song voice replacement needs SeedVC's singing model; speech modes do not preserve the melody."""
         from postprocessing import audio_processors
@@ -203,20 +207,22 @@ class WanGPHost:
         from shared import resolutions
         from shared.deepy import tool_settings
         from shared.deepy.ui_settings import get_persisted_assistant_tool_ui_settings
-        from .templates import EDIT_TASKS, ROLES, VIDEO_TASKS, soundtrack_choice
+        from .templates import EDIT_TASKS, MOVING_TASKS, ROLES, STAGED_TASK, soundtrack_choice
         settings = get_persisted_assistant_tool_ui_settings(self.plugin.server_config)
         catalog = []
-        for task in dict.fromkeys(role["task"] for role in ROLES):  # two roles draw on the image editor's templates
+        for task in dict.fromkeys(role["task"] for role in ROLES if role["task"] in tool_settings.TOOL_UI_KEYS):  # two roles draw on the image editor's templates; a task Deepy hides offers none
             default = settings[tool_settings.TOOL_UI_KEYS[task]]
             kept = [name for category, _, name in (str(item or "").partition("/") for item in keep) if category == task]
             choices = {variant: label for current in (default, *kept) for label, variant in tool_settings.list_tool_variant_choices(task, current_variant=current)}
             for variant, label in choices.items():
                 preset = tool_settings.clone_tool_preset(task, variant)  # the model type of every template: speech models differ in how they take cues
-                video = preset if task in (*VIDEO_TASKS, *EDIT_TASKS) else {}
+                video = preset if task in (*MOVING_TASKS, *EDIT_TASKS) else {}
                 model_def = (self.plugin.get_model_def(preset["model_type"]) or {}) if video or task == "edit_image" else {}  # an image editor may declare its trained swap sentences
                 if task in EDIT_TASKS and not model_def.get("video_edit"):  # a remake's shots take painted frames and pins: only a model made for that (Viggle Remake) is offered
                     continue
-                refs = str((preset if task in (*VIDEO_TASKS, *EDIT_TASKS, "edit_image") else {}).get("video_prompt_type") or "")  # image edits take the cast's pictures too
+                if task == STAGED_TASK and not model_def.get("mockup_guide"):  # a staged shot is filmed from its mock-up clip: only a model that follows one
+                    continue
+                refs = str((preset if task in (*MOVING_TASKS, *EDIT_TASKS, "edit_image") else {}).get("video_prompt_type") or "")  # image edits take the cast's pictures too
                 catalog.append({"task": task, "category": tool_settings.TOOL_DISPLAY_NAMES[task], "name": variant, "label": label, "default": variant == default,
                                 "model_type": preset.get("model_type"), "refs": "I" in refs, "audio": "A" in str(video.get("audio_prompt_type") or ""),
                                 "video_edit": model_def.get("video_edit"), "needs_mask": task in EDIT_TASKS and "A" in refs,  # what a remake must prepare for it
@@ -224,6 +230,7 @@ class WanGPHost:
                                 "soundtrack": soundtrack_choice(model_def),  # "" when its model cannot follow an audio_guide kept as the soundtrack
                                 "spoken_line": model_def.get("spoken_line_prompt"),  # how its model takes a line to voice, written in its prompt
                                 "swap_prompt": model_def.get("character_swap_prompt"),  # the sentences its model was trained on to replace people, filled by the frame painter
+                                "mockup_guide": model_def.get("mockup_guide"),  # what one mock-up clip may hold for its model: frames and their grid, pictures, voices
                                 "sized_by_ref": "K" in refs,  # its output takes the first reference's size, not the production's format
                                 "shortest_s": math.floor(model_def.get("frames_minimum", 0) / model_def.get("fps", 16) * 1000) / 1000,  # the shortest take its model makes
                                 "take_frames": [model_def.get("frames_minimum", 0), model_def.get("frames_steps", 1), model_def.get("fps", 16)],  # its first length and the steps after it
@@ -313,6 +320,8 @@ class ShowrunnerPlugin(WAN2GPPlugin):
         self.request_global("server_config")
         self.request_global("args")
         self.request_global("get_model_def")  # which templates can follow a soundtrack
+        for name in ("get_model_handler", "get_base_model_type"):  # the prompt a model films a staged shot from
+            self.request_global(name)
         for name in ("is_generation_in_progress", "release_model", "release_extension_offloadobjs"):  # pausing the director frees the GPU
             self.request_global(name)
         self.add_tab(tab_id=PlugIn_Id, label=PlugIn_Name, component_constructor=self.create_ui)

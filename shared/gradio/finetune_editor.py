@@ -1469,6 +1469,8 @@ def _clean_settings(settings):
     cleaned.pop("model_type", None)
     cleaned.pop("base_model_type", None)
     cleaned.pop("model_filename", None)
+    cleaned.pop("lset_filter", None)
+    cleaned.pop("lset_picks", None)
     return cleaned
 
 

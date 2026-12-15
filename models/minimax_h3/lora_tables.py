@@ -8,7 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
+from mmgp.safetensors2 import safe_open  # read-only mappings (writable_tensors=False): a copy-on-write view is charged its whole file
 from safetensors.torch import load, save
 
 
@@ -151,17 +151,17 @@ def _conditioning_tensors(source):
     keys = source.keys()
     table_keys = [key for key in keys if key.endswith("adaln_t_table") and not key.endswith("ref2va_adaln_t_table")]
     if len(table_keys) == 1:
-        return table_keys[0], source.get_tensor(table_keys[0]), None
+        return table_keys[0], source.get_tensor(table_keys[0]).clone(), None
     time_keys = [key for key in keys if key.endswith("time_embedder.proj_in.weight")]
     if len(time_keys) != 1:
         return None, None, None
     prefix = time_keys[0][:-len("proj_in.weight")]
-    return None, None, {key: source.get_tensor(prefix + key) for key in TIME_KEYS}
+    return None, None, {key: source.get_tensor(prefix + key).clone() for key in TIME_KEYS}
 
 
 def checkpoint_tensors(filename):
     """Read only the conditioning table or four timestep tensors, never transformer weights."""
-    with safe_open(str(filename), framework="pt", device="cpu") as source:
+    with safe_open(str(filename), framework="pt", device="cpu", writable_tensors=False) as source:
         _, table, times = _conditioning_tensors(source)
         return source.metadata() or {}, table, times
 
@@ -199,7 +199,7 @@ def _native_package(source, table_key, table, name):
 
 @lru_cache(maxsize=16)
 def _detect_checkpoint(path, mtime, size, allow_native):
-    with safe_open(path, framework="pt", device="cpu") as source:
+    with safe_open(path, framework="pt", device="cpu", writable_tensors=False) as source:
         table_key, table, times = _conditioning_tensors(source)
         metadata = source.metadata() or {}
         if METADATA_KEY in metadata:

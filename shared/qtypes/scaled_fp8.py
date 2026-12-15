@@ -8,7 +8,7 @@ import torch
 from torch._subclasses.fake_tensor import is_fake
 from torch.utils import _pytree as pytree
 
-from shared.kernels import fp8_backend
+from shared.kernels import fp8_backend, fp8_rows
 
 from optimum.quanto import QModuleMixin
 from optimum.quanto.tensor.qtensor import QTensor
@@ -611,6 +611,11 @@ class QLinearScaledFP8(QModuleMixin, torch.nn.Linear):
         if getattr(qweight, "_mm_cpu_compute", False) and qweight._data.device.type == "cpu":  # a block that MMGP leaves on the CPU (cpuCompute)
             from shared.kernels import cpu_linear
             return cpu_linear.linear(qweight, input, self.bias, input.dtype)
+        if getattr(self, "_decode_rows", False):  # a projection of an LM (set by its loader)
+            out = fp8_rows.linear(qweight, input)  # the few rows of a decoding or verification pass: the weight read once for all of them
+            if out is not None:
+                return out if self.bias is None else out + self.bias.to(out.dtype)
+            qweight._force_full_precision_mm = True  # its other passes keep 16-bit activations (the FP8 tensor cores quantize them)
         return scaled_fp8_linear(qweight, input, self.bias)
 
     def _load_from_state_dict(

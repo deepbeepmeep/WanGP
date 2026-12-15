@@ -83,7 +83,7 @@ class FishAudioPipeline:
     def _release_decoder_caches(self):
         if torch.cuda.is_initialized():
             torch.cuda.current_stream().synchronize()  # a decoding step queued ahead may still run (and its CPU expert jobs)
-        cuda_graphs.invalidate()
+        cuda_graphs.invalidate(self.transformer, self.transformer2, self.vae)  # its own models' graphs only (not those of the models loaded beside it)
         self.transformer.release_cache()
         self.transformer2.release_cache()
 
@@ -270,7 +270,7 @@ class FishAudioPipeline:
     @torch.inference_mode()
     @generation_progress
     def generate(self, input_prompt, *, alt_prompt="", audio_guide=None, audio_guide2=None, audio_guide3=None, audio_prompt_type="", duration_seconds=30,
-                 temperature=0.8, top_k=30, top_p=0.95, seed=-1, VAE_tile_size=0, custom_settings=None, callback=None, set_progress_status=None, **kwargs):
+                 temperature=0.8, top_k=0, top_p=0.95, seed=-1, VAE_tile_size=0, custom_settings=None, callback=None, set_progress_status=None, **kwargs):
         self._interrupt = self._early_stop = False
         self.last_codes = self.last_finish_reason = None
         if seed >= 0:

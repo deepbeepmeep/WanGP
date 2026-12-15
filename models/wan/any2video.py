@@ -605,11 +605,11 @@ class WanAny2V:
             kiwi_state = build_kiwi_conditions(vae=self.vae, source_frames=input_frames, ref_images=kiwi_ref_images, width=width, height=height, batch_size=batch_size, device=self.device, dtype=self.dtype, source_embedder_file=self.kiwi_source_embedder_file, ref_embedder_file=self.kiwi_ref_embedder_file, vae_tile_size=VAE_tile_size)
             # the Qwen2.5-VL processor and vision code create their tensors on the default device
             with text_encoding_prompts(2 if any_guidance_at_all or NAG_scale > 1 else 1), torch.device(self.device):
-                context = self.kiwi_mllm.encode_from_inputs(input_prompt, input_frames, kiwi_ref_images, use_ref_image=self.kiwi_ref_embedder_file is not None, max_frames=16)
-                context = [context]
+                prompts = [input_prompt, n_prompt] if any_guidance_at_all or NAG_scale > 1 else [input_prompt]
+                contexts = self.kiwi_mllm.encode_from_inputs(prompts, input_frames, kiwi_ref_images, use_ref_image=self.kiwi_ref_embedder_file is not None, max_frames=16)
+                context = contexts[:1]
                 if any_guidance_at_all or NAG_scale > 1:
-                    context_null = self.kiwi_mllm.encode_from_inputs(n_prompt, input_frames, kiwi_ref_images, use_ref_image=self.kiwi_ref_embedder_file is not None, max_frames=16)
-                    context_null = [context_null]
+                    context_null = contexts[1:]
         else:
             text_len = self.model.text_len
             encode_fn = lambda prompts: self.text_encoder(prompts, self.device)
@@ -618,7 +618,7 @@ class WanAny2V:
                 prompts.append(n_prompt)
             if animate2:
                 prompts.append(alt_prompt.strip() or model_def["animate2_ref_prompt"])
-            contexts = iter(self.text_encoder_cache.encode(encode_fn, prompts, device=self.device))
+            contexts = iter(self.text_encoder_cache.encode(encode_fn, prompts, device=self.device, parallel=True))
             context = next(contexts).to(self.dtype)
             context = torch.cat([context, context.new_zeros(text_len -context.size(0), context.size(1)) ]).unsqueeze(0)
             if NAG_scale > 1 or any_guidance_at_all:      

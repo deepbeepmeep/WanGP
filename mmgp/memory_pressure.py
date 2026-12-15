@@ -7,6 +7,7 @@ the blocks they copy) hands its shortages to the thread waiting for its work (wa
 Parked offload objects (offload.park: their models stay loaded while another one uses the GPU) give their VRAM first, from any thread:
 expert copies and state kept in VRAM, preloaded blocks, the least recently used models first (stamp), then whole models or their owner's
 release. The running objects come next."""
+import contextlib
 import itertools
 import threading
 import weakref
@@ -22,6 +23,9 @@ _requests = []  # [size, device, done, freed] of the helpers' shortages, release
 _ready = threading.Condition()
 _stamps = itertools.count(1)
 _parked = weakref.WeakSet()  # the offload objects parked
+given = 0  # VRAM beside the weights (caches, state) that the models not running gave back since the process started: the measures that
+# count what is allocated beside the weights (mmgp.auto_preload) add it back
+freed = 0  # VRAM that the models not running and the preloads gave back since the process started: some of it may wait in the allocator's cache
 releases = 0  # VRAM shortages that released memory: the blocks kept in VRAM may have changed since a reading of this count
 
 
@@ -66,12 +70,8 @@ def _reclaim(size, device):
         return request[3]
     room = allocator.room(device)
     size = size + HEADROOM - room if room < size + HEADROOM else size
-    freed = 0
-    for manager in sorted(parked(), key=_rank):
-        freed += manager.reclaim_parked(size - freed)
-        if freed >= size:
-            break
-    else:
+    freed = take_parked(size)
+    if freed < size:
         # then the running objects: by residency class, then priority, the least recently used object first in each (an idle one before the one allocating)
         running = [(priority, client, _manager(client)) for client, priority in list(_clients.items())]
         for _, client, manager in sorted(running, key=lambda item: (0, item[0], 0) if item[2] is None else (getattr(item[2], "residency_class", 0), item[0], item[2].last_used())):
@@ -97,6 +97,29 @@ def make_room(size, device):
     return allocator.room(device) > room
 
 
+def take_parked(need):
+    """VRAM of the parked models for need bytes, the lowest residency class and least recently used first: the bytes freed."""
+    taken, managers = 0, sorted(parked(), key=_rank)
+    with giving() if managers else contextlib.nullcontext():
+        for manager in managers:
+            if taken >= need:
+                break
+            taken += manager.reclaim_parked(need - taken)
+    return taken
+
+
+@contextlib.contextmanager
+def giving():
+    """Around what models that do not run give back: it is added to freed, the part of it beside their weights to given."""
+    global given, freed
+    before, allocated = allocator.probe_now(), allocator.stats()["allocated"]
+    try:
+        yield
+    finally:
+        given += max(0, before - allocator.probe_now())
+        freed += max(0, allocated - allocator.stats()["allocated"])
+
+
 def make_room_parked(size, device):
     """From any thread: room for size bytes that another program is about to take (a hardware video encoder's session) or that a model
     running fills (a shared-memory GPU's VRAM first, offload._fill_vram), freed from the parked models only (the models running keep theirs),
@@ -108,11 +131,7 @@ def make_room_parked(size, device):
     candidates = parked()
     if need <= 0 or not candidates:
         return False
-    freed = 0
-    for manager in sorted(candidates, key=_rank):
-        freed += manager.reclaim_parked(need - freed)
-        if freed >= need:
-            break
+    take_parked(need)
     torch.cuda.empty_cache()
     return allocator.room(device) > room
 

@@ -211,11 +211,35 @@ def write_vram_debug_report(output_dir, label):
             print(f"[Offload diagnostics] {flag}")
 
 
+IDLE_RELEASE_SECONDS = 60  # after the end of a queue: what the loaded models keep only for a generation in progress goes back to the system
+_idle_release = None
+
+
 def release_ram_cache():
     """The end of a queue: the freed blocks the MMGP RAM allocator kept for reuse go back to the system (between generations of the same model
-    they are kept: the next one reuses them)."""
+    they are kept: the next one reuses them). IDLE_RELEASE_SECONDS later, the loaded models also give back what only serves a generation in
+    progress (mmgp.offload.trim_idle: nothing while one of them is in VRAM or within IDLE_RELEASE_SECONDS of a load, so a generation started
+    meanwhile keeps it all)."""
     from mmgp.allocator import ram
     ram.release()
+    _release_idle_in(IDLE_RELEASE_SECONDS)
+
+
+def _release_idle_in(seconds):
+    global _idle_release
+    import threading
+    if _idle_release is not None:
+        _idle_release.cancel()
+    _idle_release = threading.Timer(seconds, _release_idle)
+    _idle_release.daemon = True
+    _idle_release.start()
+
+
+def _release_idle():
+    from mmgp import offload
+    wait = offload.trim_idle(IDLE_RELEASE_SECONDS)  # models or LoRAs were loaded since: once they have been left alone as long
+    if wait:
+        _release_idle_in(wait)
 
 
 def ram_debug_mark(name):

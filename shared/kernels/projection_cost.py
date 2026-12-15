@@ -8,7 +8,8 @@ the input. Each group also runs a few small kernels of its own (quantizations, n
 The probe times, on the call's own prepared input and projection (no other input in VRAM), NARROW launches of one head's columns
 against one launch of as many columns, at two row counts: the extra time of one more launch as a + b x (rows x in_features), a line
 through both points (GEMMs of tens of microseconds and more: eager launches with events time them, a block's recording warmup
-included). And the time of a small kernel inside a CUDA graph, measured outside MMGP's recording (KERNEL_MS until then). Kept per GPU,
+included). And the time of a small kernel inside a CUDA graph, measured outside MMGP's recording, before the next
+block call (KERNEL_MS until then). Kept per GPU,
 weight format and input width under ~/.triton/autotune; nothing is measured while a CUDA graph is captured."""
 import json
 import time
@@ -28,6 +29,7 @@ _PATH = Path.home() / ".triton" / "autotune" / "wan2gp_projection_cost.json"
 _saved = None
 _costs = {}
 _kernels = {}  # device name -> measured small kernel (ms)
+_wanted = {}  # device name -> device: small kernels asked for while MMGP recorded a block
 
 
 class ProjectionCost:
@@ -82,6 +84,7 @@ def _kernel_ms(device, name):
         _kernels[name] = saved
         return saved
     if cuda_graphs.recording() or cuda_graphs.capturing() or torch.cuda.is_current_stream_capturing():
+        _wanted[name] = device
         return KERNEL_MS
     x = torch.zeros(4096, device=device)
     graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream(device)
@@ -96,6 +99,17 @@ def _kernel_ms(device, name):
     _kernels[name] = _saved[f"kernel|{name}"] = ms
     _save()
     return ms
+
+
+def _measure_wanted():
+    # before the next block call that may be recorded, outside any recording: blocks recorded at their first call would never measure it
+    for name, device in list(_wanted.items()):
+        del _wanted[name]
+        _kernel_ms(device, name)
+    return False
+
+
+cuda_graphs.register_eager(_measure_wanted)  # (no block runs eagerly for it)
 
 
 def get(identity, device, rows_of, width):

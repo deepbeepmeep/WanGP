@@ -362,8 +362,44 @@ class Inkling2Format(ChatFormat):
         return text
 
 
+class Qwen4Format(ChatFormat):
+    """Qwen4: ChatML with the tool calls of Qwen3.5, and (encoding_qwen4.py, Apache 2.0) a system turn stating the reasoning effort in every prompt (written by its
+    template), <think> opened with no newline after it, an empty <think></think> for a turn without reasoning (history included), and each tool result in a tool turn
+    of its own, without <tool_response>."""
+    name = "qwen4"
+
+    def render_prompt(self, tokenizer, messages, thinking_enabled):
+        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=bool(thinking_enabled))  # it ends where the model writes
+
+    def _generation_prefix(self, thinking_enabled):
+        return "<|im_start|>assistant\n" + ("<think>" if thinking_enabled else "<think></think>")
+
+    def render_tool_turn(self, tokenizer, tool_contents, thinking_enabled, tool_names=None):
+        contents = [str(content or "").strip() for content in list(tool_contents or []) if len(str(content or "").strip()) > 0]
+        if len(contents) == 0:
+            return []
+        return _encode(tokenizer, "<|im_end|>\n" + "".join(f"<|im_start|>tool\n{content}\n<|im_end|>\n" for content in contents) + self._generation_prefix(bool(thinking_enabled)))
+
+    def render_assistant_text(self, tokenizer, assistant_content, thinking_enabled, prompt_open):
+        assistant_content = str(assistant_content or "").strip()
+        if len(assistant_content) == 0:
+            return []
+        if prompt_open:
+            if bool(thinking_enabled) and assistant_content.startswith("<think>"):
+                suffix = assistant_content[len("<think>"):].lstrip("\r\n") + "<|im_end|>\n"
+            else:
+                suffix = ("</think>" if bool(thinking_enabled) else "") + assistant_content + "<|im_end|>\n"
+        else:
+            suffix = f"<|im_start|>assistant\n<think></think>{assistant_content}<|im_end|>\n"
+        return _encode(tokenizer, suffix)
+
+    def render_exchange(self, tokenizer, user_content, assistant_content):
+        thought = "" if str(assistant_content).startswith("<think>") else "<think></think>"
+        return _encode(tokenizer, f"<|im_start|>user\n{user_content}<|im_end|>\n<|im_start|>assistant\n{thought}{assistant_content}<|im_end|>\n")
+
+
 QWEN = ChatFormat()
-FORMATS = {chat_format.name: chat_format for chat_format in (QWEN, Inkling2Format())}
+FORMATS = {chat_format.name: chat_format for chat_format in (QWEN, Inkling2Format(), Qwen4Format())}
 
 
 def of(tokenizer) -> ChatFormat:

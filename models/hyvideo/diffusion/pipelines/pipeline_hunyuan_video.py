@@ -17,6 +17,7 @@
 #
 # ==============================================================================
 # Modifications Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+from functools import partial
 from shared.utils.phase_progress import text_encoding_prompts, text_encoding_progress
 import inspect
 import math
@@ -328,6 +329,15 @@ class HunyuanVideoPipeline(DiffusionPipeline):
             else:
                 batch_size = prompt_embeds.shape[0]
 
+            def encode_uncond_fn(prompts):
+                uncond_input = text_encoder.text2tokens(prompts, data_type=data_type, max_length=text_encoder.max_length)
+                negative_prompt_outputs = text_encoder.encode(uncond_input, data_type=data_type, is_uncond=True)
+                negative_prompt_embeds = negative_prompt_outputs.hidden_state
+                negative_attention_mask = negative_prompt_outputs.attention_mask
+                if negative_attention_mask is None:
+                    return [(negative_prompt_embeds[i], None) for i in range(negative_prompt_embeds.shape[0])]
+                return list(zip(negative_prompt_embeds, negative_attention_mask))
+
             if prompt_embeds is None:
 
                 def encode_fn(prompts):
@@ -346,7 +356,13 @@ class HunyuanVideoPipeline(DiffusionPipeline):
 
                 prompt_list = prompt if isinstance(prompt, list) else [prompt]
                 cache_keys = [(id(text_encoder), name, data_type, clip_skip, text_encoder.max_length, text) for text in prompt_list]
-                prompt_contexts = self.text_encoder_cache.encode(encode_fn, prompt_list, device=device, cache_keys=cache_keys)
+                pending = [(encode_fn, text) for text in prompt_list]
+                pending_keys = list(cache_keys)
+                if negative and uncond_pixel_value_llava is None:  # in the same pass, its call below reads the cache
+                    pending += [(encode_uncond_fn, text) for text in negative]
+                    pending_keys += [("uncond", id(text_encoder), name, data_type, text_encoder.max_length, text) for text in negative]
+                encode_pending = lambda items: [values[0] for values in text_encoder.encode_all([partial(fn, [text]) for fn, text in items], clip_skip)]
+                prompt_contexts = self.text_encoder_cache.encode(encode_pending, pending, device=device, cache_keys=pending_keys, parallel=True)[:len(prompt_list)]
                 prompt_embeds = torch.stack([ctx[0] for ctx in prompt_contexts], dim=0)
                 attention_mask = prompt_contexts[0][1]
                 if attention_mask is not None:
@@ -399,15 +415,6 @@ class HunyuanVideoPipeline(DiffusionPipeline):
                     )
                 else:
                     uncond_tokens = negative_prompt
-
-                def encode_uncond_fn(prompts):
-                    uncond_input = text_encoder.text2tokens(prompts, data_type=data_type, max_length=text_encoder.max_length)
-                    negative_prompt_outputs = text_encoder.encode(uncond_input, data_type=data_type, is_uncond=True)
-                    negative_prompt_embeds = negative_prompt_outputs.hidden_state
-                    negative_attention_mask = negative_prompt_outputs.attention_mask
-                    if negative_attention_mask is None:
-                        return [(negative_prompt_embeds[i], None) for i in range(negative_prompt_embeds.shape[0])]
-                    return list(zip(negative_prompt_embeds, negative_attention_mask))
 
                 cache_keys = [("uncond", id(text_encoder), name, data_type, text_encoder.max_length, text) for text in uncond_tokens]
                 negative_contexts = self.text_encoder_cache.encode(encode_uncond_fn, uncond_tokens, device=device, cache_keys=cache_keys)
@@ -526,6 +533,28 @@ class HunyuanVideoPipeline(DiffusionPipeline):
             else:
                 batch_size = prompt_embeds.shape[0]
 
+            def encode_uncond_fn(prompts):
+                uncond_input = text_encoder.text2tokens(prompts, data_type=data_type, name=name)
+                negative_prompt_outputs = text_encoder.encode(uncond_input, data_type=data_type, semantic_images=None, device=device)
+                negative_prompt_embeds = negative_prompt_outputs.hidden_state
+                negative_attention_mask = negative_prompt_outputs.attention_mask
+                if negative_attention_mask is None:
+                    return [(negative_prompt_embeds[i], None) for i in range(negative_prompt_embeds.shape[0])]
+                return list(zip(negative_prompt_embeds, negative_attention_mask))
+
+            def uncond_call():
+                uncond_input = text_encoder.text2tokens(negative, data_type=data_type, name=name)
+                if semantic_images is not None:
+                    uncond_image = [black_image(img.size[0], img.size[1]) for img in semantic_images]
+                else:
+                    uncond_image = None
+                if uncond_pixel_value_llava is not None:
+                    uncond_input['pixel_value_llava'] = uncond_pixel_value_llava
+                    uncond_input['attention_mask'] = torch.cat([uncond_input['attention_mask'], torch.ones((1, 575 * len(uncond_pixel_value_llava))).to(uncond_input['attention_mask'])], dim=1)
+                return partial(text_encoder.encode, uncond_input, data_type=data_type, semantic_images=uncond_image, device=device)
+
+            uncond_outputs = []
+
             if prompt_embeds is None:
                 # textual inversion: process multi-vector tokens if necessary
                 if isinstance(self, TextualInversionLoaderMixin):
@@ -549,7 +578,13 @@ class HunyuanVideoPipeline(DiffusionPipeline):
 
                     prompt_list = prompt if isinstance(prompt, list) else [prompt]
                     cache_keys = [(id(text_encoder), name, data_type, clip_skip, lora_scale, text) for text in prompt_list]
-                    prompt_contexts = self.text_encoder_cache.encode(encode_fn, prompt_list, device=device, cache_keys=cache_keys)
+                    pending = [(encode_fn, text) for text in prompt_list]
+                    pending_keys = list(cache_keys)
+                    if negative and uncond_pixel_value_llava is None:  # in the same pass, its call below reads the cache
+                        pending += [(encode_uncond_fn, text) for text in negative]
+                        pending_keys += [("uncond", id(text_encoder), name, data_type, lora_scale, text) for text in negative]
+                    encode_pending = lambda items: [values[0] for values in text_encoder.encode_all([partial(fn, [text]) for fn, text in items], clip_skip)]
+                    prompt_contexts = self.text_encoder_cache.encode(encode_pending, pending, device=device, cache_keys=pending_keys, parallel=True)[:len(prompt_list)]
                     prompt_embeds = torch.stack([ctx[0] for ctx in prompt_contexts], dim=0)
                     attention_mask = prompt_contexts[0][1]
                     if attention_mask is not None:
@@ -562,7 +597,10 @@ class HunyuanVideoPipeline(DiffusionPipeline):
                         text_inputs['attention_mask'] = torch.cat([text_inputs['attention_mask'], torch.ones((1, 575 * len(pixel_value_llava))).to(text_inputs['attention_mask'])], dim=1)
 
                     if clip_skip is None:
-                        prompt_outputs = text_encoder.encode(text_inputs, data_type=data_type, semantic_images=semantic_images, device=device)
+                        calls = [partial(text_encoder.encode, text_inputs, data_type=data_type, semantic_images=semantic_images, device=device)]
+                        if negative and (uncond_pixel_value_llava is not None or semantic_images is not None):  # in the same pass
+                            calls.append(uncond_call())
+                        prompt_outputs, *uncond_outputs = text_encoder.encode_all(calls)
                         prompt_embeds = prompt_outputs.hidden_state
                     else:
                         prompt_outputs = text_encoder.encode(text_inputs, output_hidden_states=True, data_type=data_type, semantic_images=semantic_images, device=device)
@@ -628,15 +666,6 @@ class HunyuanVideoPipeline(DiffusionPipeline):
 
                 use_cache = uncond_pixel_value_llava is None and semantic_images is None
                 if use_cache:
-                    def encode_uncond_fn(prompts):
-                        uncond_input = text_encoder.text2tokens(prompts, data_type=data_type, name=name)
-                        negative_prompt_outputs = text_encoder.encode(uncond_input, data_type=data_type, semantic_images=None, device=device)
-                        negative_prompt_embeds = negative_prompt_outputs.hidden_state
-                        negative_attention_mask = negative_prompt_outputs.attention_mask
-                        if negative_attention_mask is None:
-                            return [(negative_prompt_embeds[i], None) for i in range(negative_prompt_embeds.shape[0])]
-                        return list(zip(negative_prompt_embeds, negative_attention_mask))
-
                     cache_keys = [("uncond", id(text_encoder), name, data_type, lora_scale, text) for text in uncond_tokens]
                     negative_contexts = self.text_encoder_cache.encode(encode_uncond_fn, uncond_tokens, device=device, cache_keys=cache_keys)
                     negative_prompt_embeds = torch.stack([ctx[0] for ctx in negative_contexts], dim=0)
@@ -644,18 +673,7 @@ class HunyuanVideoPipeline(DiffusionPipeline):
                     if negative_attention_mask is not None:
                         negative_attention_mask = torch.stack([ctx[1] for ctx in negative_contexts], dim=0)
                 else:
-                    uncond_input = text_encoder.text2tokens(uncond_tokens, data_type=data_type, name=name)
-
-                    if semantic_images is not None:
-                        uncond_image = [black_image(img.size[0], img.size[1]) for img in semantic_images]
-                    else:
-                        uncond_image = None
-
-                    if uncond_pixel_value_llava is not None:
-                        uncond_input['pixel_value_llava'] = uncond_pixel_value_llava
-                        uncond_input['attention_mask'] = torch.cat([uncond_input['attention_mask'], torch.ones((1, 575 * len(uncond_pixel_value_llava))).to(uncond_input['attention_mask'])], dim=1)
-
-                    negative_prompt_outputs = text_encoder.encode(uncond_input, data_type=data_type, semantic_images=uncond_image, device=device)
+                    negative_prompt_outputs = uncond_outputs[0] if uncond_outputs else uncond_call()()
                     negative_prompt_embeds = negative_prompt_outputs.hidden_state
                     negative_attention_mask = negative_prompt_outputs.attention_mask
 

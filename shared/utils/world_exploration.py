@@ -22,6 +22,13 @@ _open = {}  # world file path -> Exploration waiting for or served by a task
 _lock = threading.Lock()
 
 
+def start_settings(menus):
+    """The model settings a world's explorer offers before Explore (handler menus "start_setting": one dropdown definition or a list of
+    them), as a list."""
+    settings = menus.get("start_setting") or []
+    return [settings] if isinstance(settings, dict) else list(settings)
+
+
 class Exploration:
     def __init__(self, world_path, viewer=None, custom_settings=None):
         self.world_path, self.token = world_path, uuid.uuid4().hex

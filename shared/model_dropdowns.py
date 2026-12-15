@@ -255,6 +255,16 @@ def _model_output_filter_from_outputs(outputs):
     return MODEL_OUTPUT_FILTER_VIDEO
 
 
+def _selector_parent(deps, model_type):
+    """The model the selector lists model_type under: its parent, unless that parent makes another kind of output (a world model whose
+    architecture is a video model's: under the World filter its parent is not offered, and selecting it would leave the filter): then
+    itself."""
+    parent = deps.get_parent_model_type(model_type)
+    if parent is not None and parent != model_type and deps.get_model_def(parent) is not None and             get_model_output_filter_for_model_type(deps, parent) != get_model_output_filter_for_model_type(deps, model_type):
+        return model_type
+    return parent
+
+
 def get_model_output_filter_for_model_type(deps, model_type):
     return _model_output_filter_from_outputs(_main_outputs_for_model_type(deps, model_type))
 
@@ -542,7 +552,7 @@ def get_model_download_status_maps(deps, dropdown_types=None):
             continue
         status = get_model_download_status(deps, model_type)
         direct_status_map[model_type] = status
-        parent_model_type = deps.get_parent_model_type(model_type)
+        parent_model_type = _selector_parent(deps, model_type)
         if parent_model_type is not None:
             parent_to_children[parent_model_type].append(model_type)
 
@@ -712,7 +722,7 @@ def create_models_selector_hierarchy(deps, dropdown_types=None):
     for family in sorted_families:
         family_name = deps.families_infos[family][1]
         rows = [
-            (compact_name(family_name, deps.get_model_name(model_type)), model_type, deps.get_parent_model_type(model_type))
+            (compact_name(family_name, deps.get_model_name(model_type)), model_type, _selector_parent(deps, model_type))
             for model_type in family_model_types[family]
         ]
         rows.sort(key=lambda row: row[0].casefold())
@@ -745,9 +755,9 @@ def get_sorted_dropdown(deps, dropdown_types, current_model_family, current_mode
     else:
         dropdown_choices = [(deps.families_infos[family][0], compact_name(deps.families_infos[family][1], deps.get_model_name(model_type)), model_type) for model_type, family in zip(dropdown_types, models_families) if family == current_model_family]
     dropdown_choices = sorted(dropdown_choices, key=lambda c: (c[0], c[1]))
-    dropdown_choices = [(*model[1:], deps.get_parent_model_type(model[2])) for model in dropdown_choices]
+    dropdown_choices = [(*model[1:], _selector_parent(deps, model[2])) for model in dropdown_choices]
     sorted_choices, finetunes_dict = create_models_hierarchy(dropdown_choices)
-    return sorted_familes, sorted_choices, finetunes_dict[deps.get_parent_model_type(current_model_type)]
+    return sorted_familes, sorted_choices, finetunes_dict[_selector_parent(deps, current_model_type)]
 
 
 def generate_dropdown_model_list(deps, current_model_type, state=None):
@@ -767,7 +777,7 @@ def generate_dropdown_model_list(deps, current_model_type, state=None):
     sorted_finetunes = decorate_dropdown_choices_with_status(sorted_finetunes, direct_status_map)
 
     dropdown_families = gr.Dropdown(choices=sorted_familes, value=current_model_family, show_label=False, scale=2, elem_id="family_list", min_width=50, interactive=True)
-    dropdown_models = gr.Dropdown(choices=sorted_models, value=deps.get_parent_model_type(current_model_type), show_label=False, scale=3 if len(sorted_finetunes) > 1 else 6, elem_id="model_base_types_list", interactive=True)
+    dropdown_models = gr.Dropdown(choices=sorted_models, value=_selector_parent(deps, current_model_type), show_label=False, scale=3 if len(sorted_finetunes) > 1 else 6, elem_id="model_base_types_list", interactive=True)
     dropdown_finetunes = gr.Dropdown(choices=sorted_finetunes, value=current_model_type, show_label=False, scale=3, visible=len(sorted_finetunes) > 1, elem_id="model_list", interactive=True)
     return dropdown_families, dropdown_models, dropdown_finetunes
 
@@ -787,8 +797,8 @@ def change_model_family(deps, state, current_model_family, *, target_only=False)
         return model_type
 
     direct_status_map, aggregated_parent_status_map = get_model_download_status_maps(deps, family_dropdown_types)
-    parent_model_type = deps.get_parent_model_type(model_type)
-    dropdown_choices = [(*tup, deps.get_parent_model_type(tup[1])) for tup in dropdown_choices]
+    parent_model_type = _selector_parent(deps, model_type)
+    dropdown_choices = [(*tup, _selector_parent(deps, tup[1])) for tup in dropdown_choices]
     dropdown_base_types_choices, finetunes_dict = create_models_hierarchy(dropdown_choices)
     dropdown_choices = decorate_finetune_dropdown_choices(deps, finetunes_dict[parent_model_type])
     dropdown_choices = decorate_dropdown_choices_with_status(dropdown_choices, direct_status_map)
@@ -801,7 +811,7 @@ def change_model_family(deps, state, current_model_family, *, target_only=False)
 def change_model_base_types(deps, state, current_model_family, model_base_type_choice, *, target_only=False):
     dropdown_types = get_filtered_dropdown_model_types(deps, get_model_output_filter(deps, state))
     current_family_name = deps.families_infos[current_model_family][1]
-    dropdown_choices = [(compact_name(current_family_name, deps.get_model_name(model_type)), model_type, model_base_type_choice) for model_type in dropdown_types if deps.get_parent_model_type(model_type) == model_base_type_choice and deps.get_model_family(model_type, for_ui=True) == current_model_family]
+    dropdown_choices = [(compact_name(current_family_name, deps.get_model_name(model_type)), model_type, model_base_type_choice) for model_type in dropdown_types if _selector_parent(deps, model_type) == model_base_type_choice and deps.get_model_family(model_type, for_ui=True) == current_model_family]
     dropdown_choices = sorted(dropdown_choices, key=lambda c: c[0])
     base_dropdown_types = [choice[1] for choice in dropdown_choices]
     model_type = state.get("last_model_per_type", {}).get(model_base_type_choice)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import shutil
@@ -22,6 +23,15 @@ FOLDERS = ("media", "cache", "exports", "history", "session", "versions")
 
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:32].rstrip("-") or "production"
+
+
+def _read_document(data: bytes) -> dict:
+    def restore_inspection(record):
+        # Older video inspections saved an omitted endpoint as Infinity beside the actual end time.
+        if record.get("requested_end_s") == math.inf:
+            record["requested_end_s"] = record.get("end_s")
+        return record
+    return json.loads(data, object_hook=restore_inspection if b"Infinity" in data else None)
 
 
 def _write_json(path: Path, payload: Any) -> None:
@@ -59,7 +69,7 @@ def rename_templates(folder: str | os.PathLike, renames: dict[str, str]) -> int:
     root = Path(os.path.expanduser(config.get("productions_root") or Path(folder) / "productions"))
     for production in (path for path in root.iterdir() if (path / DOCUMENT).is_file()) if root.is_dir() else ():
         for path in (production / DOCUMENT, *(production / "versions").glob("*.json"), *(production / "history").glob("*.json")):
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload = _read_document(path.read_bytes())
             if (new := renamed(payload)) != payload:
                 _write_json(path, new)
                 count += 1
@@ -77,7 +87,7 @@ class Production:
     def __init__(self, store: "ProductionStore", folder: Path):
         self.store, self.folder = store, folder
         self.lock = threading.RLock()
-        self.doc = model.normalize(json.loads((folder / DOCUMENT).read_text(encoding="utf-8")))
+        self.doc = model.normalize(_read_document((folder / DOCUMENT).read_bytes()))
         self.doc["id"] = folder.name
         for shot in self.doc["shots"]:  # takes recorded before their settings were kept relative
             for take in shot["takes"]:
@@ -107,7 +117,7 @@ class Production:
         path = self.resolve(item.get("snapshot")) if item.get("snapshot") else self.folder / "history" / f"{int(item.get('revision') or -1):06d}.json"
         if path is None or not path.is_file():
             raise model.OperationError("This version was assembled before versions kept their state, and the undo history no longer holds it.")
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = _read_document(path.read_bytes())
         return model.normalize(doc.get("doc", doc) if "ops" in doc else doc)
 
     def apply(self, ops: list[dict[str, Any]], *, by: str = "user", base_revision: int | None = None, record: bool = True) -> list[dict[str, Any]]:
@@ -139,7 +149,7 @@ class Production:
             files = sorted((self.folder / "history").glob("*.json"))
             if not files:
                 return None
-            entry = json.loads(files[-1].read_text(encoding="utf-8"))
+            entry = _read_document(files[-1].read_bytes())
             files[-1].unlink()
             self.undone = {"by": entry.get("by"), "ops": entry.get("ops", [])}  # what the page tells the user it undid
             self._redo.append(copy.deepcopy(self.doc))
@@ -314,7 +324,7 @@ class ProductionStore:
         with zipfile.ZipFile(path) as archive:
             if DOCUMENT not in archive.namelist():
                 raise ValueError("This .zip is not a Showrunner production: it has no production.json.")
-            doc = json.loads(archive.read(DOCUMENT).decode("utf-8"))
+            doc = _read_document(archive.read(DOCUMENT))
             if not isinstance(doc, dict) or not isinstance(doc.get("brief"), dict):
                 raise ValueError("Its production.json is not a Showrunner production.")
             production = self.create(str(doc.get("title") or "Imported production")[:80], str((doc.get("brief") or {}).get("kind") or "free"))

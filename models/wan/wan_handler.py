@@ -78,7 +78,7 @@ def test_bernini(base_model_type):
 class family_handler():
     @staticmethod
     def query_supported_types():
-        return ["multitalk", "infinitetalk", "fantasy", "vace_14B", "vace_14B_2_2", "vace_multitalk_14B", "vace_standin_14B", "vace_lynx_14B",
+        return ["wearact", "multitalk", "infinitetalk", "fantasy", "vace_14B", "vace_14B_2_2", "vace_multitalk_14B", "vace_standin_14B", "vace_lynx_14B",
                     "t2v_1.3B", "standin", "lynx_lite", "lynx", "t2v", "t2v_2_2", "vace_1.3B", "vace_ditto_14B", "phantom_1.3B", "phantom_14B",
                     "recam_1.3B", "animate", "animate2", "alpha", "alpha2", "alpha_lynx", "chrono_edit", "shotplan_t2v", "shotplan_t2v_2_2",
                     "i2v", "i2v_2_2", "i2v_2_2_multitalk", "ti2v_2_2", "lucy_edit", "kiwi_edit", "flf2v_720p", "fun_inp_1.3B", "fun_inp", "mocha", "steadydancer", "wanmove", "scail", "scail2_14B", "scail2_1.3B", "vista4d", "i2v_2_2_svi2pro", "bernini", "bernini_1.3B", "fun_camera_1.3B", "uni3c"]
@@ -122,6 +122,8 @@ class family_handler():
 
     @staticmethod
     def get_lora_dir(base_model_type):
+        if base_model_type == "wearact":
+            return base_model_type
         if test_shotplan(base_model_type):
             return "wan_shotplan_2_2" if base_model_type == "shotplan_t2v_2_2" else "wan_shotplan"
         i2v = test_class_i2v(base_model_type) and not test_i2v_2_2(base_model_type)
@@ -187,6 +189,9 @@ class family_handler():
 
     @staticmethod
     def query_model_def(base_model_type, model_def):
+        if base_model_type == "wearact":
+            from .wearact import definition
+            return definition(model_def)
         extra_model_def = {}
         extra_model_def["device_explicit"] = base_model_type in ["t2v", "t2v_1.3B", "t2v_2_2", "i2v", "i2v_2_2", "flf2v_720p", "fun_inp", "fun_inp_1.3B", "ti2v_2_2", "i2v_2_2_svi2pro", "bernini_1.3B", "kiwi_edit", "vace_14B_2_2", "bernini", "steadydancer", "scail", "scail2_14B", "wanmove",
                                                                  "lynx", "standin", "vace_14B", "vace_ditto_14B", "vace_lynx_14B", "vace_standin_14B", "infinitetalk", "fun_camera_1.3B", "uni3c"]
@@ -994,7 +999,7 @@ class family_handler():
     @staticmethod
     def get_rgb_factors(base_model_type ):
         from shared.RGB_factors import get_rgb_factors
-        if test_wan_5B(base_model_type): base_model_type = "ti2v_2_2"
+        if test_wan_5B(base_model_type) or base_model_type == "wearact": base_model_type = "ti2v_2_2"
         if base_model_type == "animate2": base_model_type = "i2v"
         latent_rgb_factors, latent_rgb_factors_bias = get_rgb_factors("wan", base_model_type)
         return latent_rgb_factors, latent_rgb_factors_bias
@@ -1025,7 +1030,10 @@ class family_handler():
                 "fileList" : [ ["special_tokens_map.json", "spiece.model", "tokenizer.json", "tokenizer_config.json"] ]   
             }]
 
-        if test_wan_5B(base_model_type):
+        if base_model_type == "wearact":
+            from .wearact import vae_files
+            download_def.extend(vae_files(model_def or {}))
+        if test_wan_5B(base_model_type) or base_model_type == "wearact":
             download_def += [    {
                 "repoId" : "DeepBeepMeep/Wan2.2", 
                 "sourceFolderList" :  [""],
@@ -1115,6 +1123,10 @@ class family_handler():
 
     @staticmethod
     def load_model(model_filename, model_type, base_model_type, model_def, quantizeTransformer = False, text_encoder_quantization = None, dtype = torch.bfloat16, VAE_dtype = torch.float32, mixed_precision_transformer = False, save_quantized= False, submodel_no_list = None, text_encoder_filename = None, VAE_upsampling = None, **kwargs):
+        if base_model_type == "wearact":
+            from .wearact.pipeline import load
+            return load(model_filename, model_type, model_def, text_encoder_filename, VAE_dtype, save_quantized,
+                        profile=kwargs.get("profile"), vram_preload=kwargs.get("vram_preload"))
         from .configs import WAN_CONFIGS
 
         if test_class_i2v(base_model_type):
@@ -1159,6 +1171,13 @@ class family_handler():
 
     @staticmethod
     def fix_settings(base_model_type, settings_version, model_def, ui_defaults):
+        if base_model_type == "wearact":
+            # Only "full" in the first slot unambiguously identifies the old decoder-first order.
+            selection = str(ui_defaults.get("config", ""))
+            if selection.partition(",")[0] == "full":
+                first, second, third, user = (selection.split(",") + [""] * 4)[:4]
+                ui_defaults["config"] = ",".join((second, first, third, user)).rstrip(",")
+            return
         if ui_defaults.get("sample_solver", "") == "": 
             ui_defaults["sample_solver"] = "unipc"
         
@@ -1251,6 +1270,10 @@ class family_handler():
 
     @staticmethod
     def update_default_settings(base_model_type, model_def, ui_defaults):
+        if base_model_type == "wearact":
+            ui_defaults.update(video_prompt_type="UVI", num_inference_steps=2, guidance_scale=1, multi_prompts_gen_type="FG", force_fps="control",
+                               custom_settings={entry["id"]: entry["default"] for entry in model_def["custom_settings"]})
+            return
         ui_defaults.update({
             "sample_solver": "unipc",
         })
@@ -1460,6 +1483,18 @@ class family_handler():
     
     @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):
+        if base_model_type == "wearact":
+            flags = inputs.get("video_prompt_type") or ""
+            if not all(letter in flags for letter in "UVI"):
+                return "WearAct needs a video or camera and one garment reference image."
+            settings = inputs.get("custom_settings") or {}
+            for entry in model_def["custom_settings"]:
+                if settings.get(entry["id"], entry["default"]) not in {value for _, value in entry["choices"]}:
+                    return f"Invalid WearAct setting for {entry['name']}."
+            from shared.utils.live_edit import prepare_fps
+            prepare_fps(inputs)
+            inputs.update(num_inference_steps=2, guidance_scale=1)
+            return
         if base_model_type == "animate2":
             image_prompt_type = inputs.get("image_prompt_type", "") or ""
             video_prompt_type = inputs.get("video_prompt_type", "") or ""

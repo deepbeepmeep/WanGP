@@ -3,17 +3,20 @@ import torch
 from models.help_shared import specialities
 
 from shared.utils.hf import build_hf_url
-from .prompts import K6_DEEPY_INFOS, K6_DEEPY_PROMPT_INFOS, K6_IMAGE_ENHANCER_INSTRUCTIONS, K6_INFOS, K6_PROMPT_INFOS, K6_TEXT_ENHANCER_INSTRUCTIONS
+from .prompts import (K6_DEEPY_INFOS, K6_DEEPY_PROMPT_INFOS, K6_IMAGE_ENHANCER_INSTRUCTIONS, K6_INFOS, K6_PDD_DEEPY_INFOS, K6_PDD_INFOS, K6_PROMPT_INFOS,
+                      K6_TEXT_ENHANCER_INSTRUCTIONS)
 
 PRO_DISTILL_ARCH = "k6_pro_distill"
 LITE_DISTILL_ARCH = "k6_lite_distill"
+PRO_PDD_ARCH = "k6_pro_pdd"  # NVIDIA FastGen's 8-step PDD student of Kandinsky 6 Pro SFT (text to audio-video only)
+PDD_STEPS = 8
 TEXT_ENCODER_FOLDER = "Qwen2.5-VL-7B-Instruct"
 
 
 class family_handler:
     @staticmethod
     def query_supported_types():
-        return [PRO_DISTILL_ARCH, LITE_DISTILL_ARCH]
+        return [PRO_DISTILL_ARCH, LITE_DISTILL_ARCH, PRO_PDD_ARCH]
 
     @staticmethod
     def query_family_maps():
@@ -39,12 +42,13 @@ class family_handler:
 
     @staticmethod
     def query_model_def(base_model_type, model_def):
+        pdd = base_model_type == PRO_PDD_ARCH
         return {
             "device_explicit": True,
             "cuda_graphs": ["transformer"],
             "dtype": "bf16",
             "tiny_vae_architecture": "hunyuan",
-            "size": "large" if base_model_type == PRO_DISTILL_ARCH else "lighter",
+            "size": "lighter" if base_model_type == LITE_DISTILL_ARCH else "large",
             "accelerated": "native",
             "returns_audio": True,
             "multimedia_generation": True,
@@ -54,20 +58,21 @@ class family_handler:
             "frames_selection_maximum": 241,
             "sliding_window": False,
             "sliding_window_defaults": {"window_default": 121},  # one generation: the trained 5 s length is the recommended maximum
-            "image_prompt_types_allowed": "TS",
+            "image_prompt_types_allowed": "" if pdd else "TS",  # the PDD student was distilled for text to audio-video only
             "guidance_max_phases": 0,
             "no_negative_prompt": True,
             "inference_steps": True,
+            "lock_inference_steps": pdd,
             "profiles_dir": [base_model_type],
             "text_encoder_folder": TEXT_ENCODER_FOLDER,
             "text_encoder_URLs": [
                 build_hf_url("DeepBeepMeep/Qwen_image", TEXT_ENCODER_FOLDER, "Qwen2.5-VL-7B-Instruct_bf16.safetensors"),
                 build_hf_url("DeepBeepMeep/Qwen_image", TEXT_ENCODER_FOLDER, "Qwen2.5-VL-7B-Instruct_quanto_bf16_int8.safetensors"),
             ],
-            "infos": K6_INFOS,
+            "infos": K6_PDD_INFOS if pdd else K6_INFOS,
             "specialities": specialities("audio-video generation"),
             "prompt_infos": K6_PROMPT_INFOS,
-            "deepy_infos": K6_DEEPY_INFOS,
+            "deepy_infos": K6_PDD_DEEPY_INFOS if pdd else K6_DEEPY_INFOS,
             "deepy_prompt_infos": K6_DEEPY_PROMPT_INFOS,
             "prompt_enhancer_video_duration": True,
             "text_prompt_enhancer_instructions": K6_TEXT_ENHANCER_INSTRUCTIONS,
@@ -117,7 +122,7 @@ class family_handler:
     @staticmethod
     def update_default_settings(base_model_type, model_def, ui_defaults):
         ui_defaults.update({
-            "num_inference_steps": 10,
+            "num_inference_steps": PDD_STEPS if base_model_type == PRO_PDD_ARCH else 10,
             "guidance_scale": 1.0,
             "video_length": 121,
             "resolution": "832x480",

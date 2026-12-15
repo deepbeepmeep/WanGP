@@ -63,6 +63,8 @@ def _brief_text(doc: dict[str, Any]) -> str:
         lines.append(f"Shot length, the user's choice: video shots of {model.shot_range_words(doc)}.")
     if brief.get("voices_from_model"):
         lines.append("Voices, the user's choice: the video model says the lines, in every shot that follows no song or audio of its own: template_advice says how, and this replaces `speak` for those shots.")
+    if brief.get("screenplay_3d"):
+        lines.append("3D screenplay, the user's choice: every moving shot is staged in 3D before it is filmed (its blocking, camera move and timing), as the method's 3D screenplay section says.")
     if brief.get("budget_minutes"):
         lines.append(f"GPU budget: about {brief['budget_minutes']:g} minutes of generation in total.")
     if brief.get("review_before_edit"):

@@ -38,6 +38,7 @@ class MiniMaxH3PackedSequence:
     num_target_condition_video_rows: int = 0
     dense_spans: tuple = ()  # (start, stop) of every non-video-region row range in sequence order: text, keyframes, image references, audio
     reference_video_spans: tuple = ()  # (start, stop, (t, h, w)) of every reference video's rows, in sequence order
+    reference_visual_span: tuple = None  # with pruned references (keep): (start, stop) of the rows of the references' pictures and videos, in one range
 
 
 @dataclass
@@ -49,10 +50,11 @@ class MiniMaxH3PreparedReference:
     latent_width: int = 0
     num_audio_latents: int = 0
     spatial_context: tuple = None  # (canvas h, canvas w, top, left) in latents: a crop of a reference video, placed where it sits on its whole frame
+    keep: torch.Tensor = None  # bool over its (frame, row, column) tokens: those it keeps in the sequence (codec pruning), None for all
 
     @property
     def num_video_rows(self):
-        return self.num_latent_frames * (self.latent_height // 2) * (self.latent_width // 2)
+        return self.num_latent_frames * (self.latent_height // 2) * (self.latent_width // 2) if self.keep is None else int(self.keep.sum())
 
     @property
     def num_audio_rows(self):
@@ -241,15 +243,23 @@ def build_ref2va_packed_sequence(text_token_tags, references, num_latent_frames,
     cursor, time_cursor = reference_start, float(text_len)
     dense_spans = [(0, text_len)] + ([(keyframe_start, keyframe_audio_start)] if keyframe_rows else []) + ([(keyframe_audio_start, reference_start)] if keyframe_audio_rows else [])
     reference_video_spans = []
+    # pruned references (keep): the audio rows of every reference first, then the kept rows of every picture and video, in one range
+    # (the LoRA that goes with the pruning applies to it); the rows keep the positions of the whole references
+    compact = any(ref.keep is not None for ref in references)
+    visual_start = visual_cursor = reference_start + sum(ref.num_audio_rows for ref in references) if compact else None
     for ref in references:
         if ref.kind == "image":
-            rows = slice(cursor, cursor + ref.num_video_rows)
-            cursor = rows.stop
+            if compact:
+                rows = slice(visual_cursor, visual_cursor + ref.num_video_rows)
+                visual_cursor = rows.stop
+            else:
+                rows = slice(cursor, cursor + ref.num_video_rows)
+                cursor = rows.stop
             dense_spans.append((rows.start, rows.stop))
             video_indices.append(torch.arange(rows.start, rows.stop))
             frame_grid, _ = _frame_grid(ref.latent_height, ref.latent_width, patch_h, patch_w)
             position_ids[rows, 0] = time_cursor
-            position_ids[rows, 1:] = frame_grid
+            position_ids[rows, 1:] = frame_grid if ref.keep is None else frame_grid[ref.keep]
             time_cursor += 1.0
         elif ref.kind == "audio":
             rows = slice(cursor, cursor + ref.num_audio_rows)
@@ -260,22 +270,36 @@ def build_ref2va_packed_sequence(text_token_tags, references, num_latent_frames,
             time_cursor += float(ref.num_audio_latents)
         elif ref.kind == "video":
             audio_rows = slice(cursor, cursor + ref.num_audio_rows)
-            video_rows = slice(audio_rows.stop, audio_rows.stop + ref.num_video_rows)
-            cursor = video_rows.stop
+            if compact:
+                video_rows = slice(visual_cursor, visual_cursor + ref.num_video_rows)
+                cursor, visual_cursor = audio_rows.stop, video_rows.stop
+            else:
+                video_rows = slice(audio_rows.stop, audio_rows.stop + ref.num_video_rows)
+                cursor = video_rows.stop
             if ref.num_audio_rows:
                 dense_spans.append((audio_rows.start, audio_rows.stop))
             audio_indices.append(torch.arange(audio_rows.start, audio_rows.stop))
             video_indices.append(torch.arange(video_rows.start, video_rows.stop))
             frame_grid, width_grid = _frame_grid(ref.latent_height, ref.latent_width, patch_h, patch_w, ref.spatial_context)
-            reference_video_spans.append((video_rows.start, video_rows.stop, (ref.num_latent_frames, ref.latent_height // patch_h, ref.latent_width // patch_w)))
             _fill_audio_positions(position_ids, audio_rows, ref.num_audio_latents, time_cursor, width_grid)
-            video_grid = position_ids[video_rows].view(ref.num_latent_frames, frame_grid.shape[0], 3)
+            if ref.keep is None:
+                reference_video_spans.append((video_rows.start, video_rows.stop, (ref.num_latent_frames, ref.latent_height // patch_h, ref.latent_width // patch_w)))
+                video_grid = position_ids[video_rows].view(ref.num_latent_frames, frame_grid.shape[0], 3)
+            else:  # no longer a whole (t, h, w) region: its kept rows, with their positions in the whole video
+                dense_spans.append((video_rows.start, video_rows.stop))
+                video_grid = torch.zeros(ref.num_latent_frames, frame_grid.shape[0], 3, dtype=position_ids.dtype)
             video_grid[:, :, 0] = _video_t_grid(ref.num_latent_frames, time_cursor, video_time_scale)[:, None]
             video_grid[:, :, 1:] = frame_grid[None]
+            if ref.keep is not None:
+                position_ids[video_rows] = video_grid.view(-1, 3)[ref.keep]
             time_cursor += max(float(ref.num_audio_latents), _reference_t_span(ref.num_latent_frames, video_time_scale))
         else:
             raise ValueError(f"Unknown MiniMax H3 reference kind {ref.kind!r}")
 
+    if compact:
+        cursor = visual_cursor
+        dense_spans.sort()
+        reference_video_spans.sort()
     history_frames = sum(_unpack_keyframe_anchor(entry)[1] for entry in keyframe_anchors if _unpack_keyframe_anchor(entry)[0] == "history")
     target_origin = time_cursor + _reference_t_span(history_frames, video_time_scale)
     target_times = _video_t_grid(num_latent_frames, target_origin, video_time_scale)
@@ -320,36 +344,54 @@ def build_ref2va_packed_sequence(text_token_tags, references, num_latent_frames,
                                    text_indices, condition_video_rows, condition_audio_rows,
                                    target_condition_audio_latents,
                                    target_condition_video_frames * rows_per_target_frame,
-                                   tuple(dense_spans + [(audio_start, video_start)]), tuple(reference_video_spans))
+                                   tuple(dense_spans + [(audio_start, video_start)]), tuple(reference_video_spans),
+                                   (visual_start, visual_cursor) if compact else None)
 
 
 def build_row_timesteps(layout, video_timestep, audio_timestep, condition_video_timestep,
                         condition_audio_timestep, target_condition_timestep=1.0, keyframe_timesteps=()):
     """(timestep table, row -> table index): one table row per role present in the layout (text and target video, video conditions,
     keyframes, target video conditions, target audio, audio conditions), in that order whatever their values, rows of equal values
-    included: the table and the indices are the same at every denoising step (CUDA graphs captured at the first step replay at the next)."""
-    roles = torch.zeros((layout.sequence_length,), dtype=torch.int64, device=layout.token_tags.device)
-    values = [video_timestep]
+    included: the table and the indices are the same at every denoising step (CUDA graphs captured at the first step replay at the next).
+    The rows' roles depend on the layout and the keyframes' rows only: found once per layout (indexing its rows on the CPU at every step
+    woke PyTorch's CPU threads, which then spin)."""
+    cache = layout.__dict__.setdefault("_row_roles", {})
+    key = tuple((start, stop) for start, stop, _ in keyframe_timesteps)
+    if key not in cache:
+        roles = torch.zeros((layout.sequence_length,), dtype=torch.int64, device=layout.token_tags.device)
+        role = [0]
 
-    def assign(value, *rows):
-        for indices in rows:
-            roles[indices] = len(values)
-        values.append(value)
+        def assign(*rows):
+            role[0] += 1
+            for indices in rows:
+                roles[indices] = role[0]
 
-    assign(condition_video_timestep, layout.video_indices[:layout.num_condition_video_rows])
-    for start, stop, timestep in keyframe_timesteps:  # softened keyframes keep their own noise level
-        assign(timestep, layout.video_indices[start:stop])
-    if layout.num_target_condition_video_rows:
-        assign(target_condition_timestep, layout.video_indices[-layout.num_target_condition_video_rows:])
-    assign(audio_timestep, layout.audio_indices[layout.num_condition_audio_rows:])
-    assign(condition_audio_timestep, layout.audio_indices[:layout.num_condition_audio_rows])
-    condition_latents = layout.num_target_condition_audio_latents
-    if condition_latents:
-        target_audio_indices = layout.audio_indices[layout.num_condition_audio_rows:]
-        channel_latents = target_audio_indices.numel() // MINIMAX_H3_AUDIO_CHANNELS
-        assign(condition_audio_timestep, target_audio_indices[:condition_latents], target_audio_indices[channel_latents:channel_latents + condition_latents])
-    present, indices = torch.unique(roles, sorted=True, return_inverse=True)
-    return torch.tensor(values, dtype=torch.float32, device=roles.device)[present], indices
+        assign(layout.video_indices[:layout.num_condition_video_rows])
+        for start, stop in key:  # softened keyframes keep their own noise level
+            assign(layout.video_indices[start:stop])
+        if layout.num_target_condition_video_rows:
+            assign(layout.video_indices[-layout.num_target_condition_video_rows:])
+        assign(layout.audio_indices[layout.num_condition_audio_rows:])
+        assign(layout.audio_indices[:layout.num_condition_audio_rows])
+        condition_latents = layout.num_target_condition_audio_latents
+        if condition_latents:
+            target_audio_indices = layout.audio_indices[layout.num_condition_audio_rows:]
+            channel_latents = target_audio_indices.numel() // MINIMAX_H3_AUDIO_CHANNELS
+            assign(target_audio_indices[:condition_latents], target_audio_indices[channel_latents:channel_latents + condition_latents])
+        cache[key] = torch.unique(roles, sorted=True, return_inverse=True)
+    present, indices = cache[key]
+    values = [video_timestep, condition_video_timestep, *(timestep for _, _, timestep in keyframe_timesteps)]
+    values += [target_condition_timestep] * bool(layout.num_target_condition_video_rows) + [audio_timestep, condition_audio_timestep]
+    values += [condition_audio_timestep] * bool(layout.num_target_condition_audio_latents)
+    if isinstance(video_timestep, torch.Tensor):
+        # Only the small table of values changes on the GPU. The CPU layout determines its row order.
+        def scalar(value):
+            if isinstance(value, torch.Tensor):
+                return value.to(device=video_timestep.device, dtype=torch.float32).reshape(())
+            return video_timestep.new_full((), value, dtype=torch.float32)
+
+        return torch.stack([scalar(values[i]) for i in present.tolist()]), indices
+    return torch.tensor(values, dtype=torch.float32, device=present.device)[present], indices
 
 
 __all__ = ["MINIMAX_H3_AUDIO_TAG", "MINIMAX_H3_KEYFRAME_NOISE_AUG", "MINIMAX_H3_TEXT_TAG",

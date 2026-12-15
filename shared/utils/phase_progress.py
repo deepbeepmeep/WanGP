@@ -188,7 +188,8 @@ def text_encoding_prompts(total, inherit=False):
 
 @contextmanager
 def text_encoding_progress(layers, next_status="Preparing Conditioning", prompt_count=1,
-                           complete_on_success=False, completion_hold=0.0, title=None):
+                           complete_on_success=False, completion_hold=0.0, title=None, calls=1):
+    """Count completed layers. calls: how often each layer runs, for prompts encoded in one pass over the layers."""
     state = _generation.get()
     if state is None:
         with checkpoint_modules(entry[0] if isinstance(entry, tuple) else entry for entry in layers):
@@ -199,22 +200,27 @@ def text_encoding_progress(layers, next_status="Preparing Conditioning", prompt_
         return
     state.prompt_no += prompt_count
     total = max(state.prompt_total, prompt_count)
-    title = title or "Encoding Text Prompt"
-    if total > 1 and prompt_count:
+    title = title or ("Encoding Text Prompts" if calls > 1 else "Encoding Text Prompt")
+    if total > 1 and prompt_count and calls == 1:
         title += f" {state.prompt_no}/{total}"
     weighted_layers = [entry if isinstance(entry, tuple) else (entry, 1) for entry in layers]
     layer_count = sum(count for _, count in weighted_layers)
-    handles = []
+    handles, done = [], {}
     with PhaseProgress(layer_count, title, "layers", next_status,
                        completion_hold=completion_hold) as progress, tqdm(total=layer_count, desc=title, mininterval=1 / 3, leave=False) as bar:
-        def completed(count):
+        def completed(count, layer=None):
+            if calls > 1 and layer is not None:
+                done[layer] = done.get(layer, 0) + 1
+                if done[layer] % calls:
+                    state.check_abort()
+                    return
             bar.update(count)
             progress.advance(count)
 
         try:
             state.text_phase_active = True
             for layer, count in weighted_layers:
-                handles.append(layer.register_forward_hook(lambda *_, count=count: completed(count)))
+                handles.append(layer.register_forward_hook(lambda layer, *_, count=count: completed(count, layer)))
             yield
             if complete_on_success and progress.completed < layer_count:
                 # Some MMGP whole-model paths execute a wrapped stage without

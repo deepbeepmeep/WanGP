@@ -298,11 +298,23 @@ def cpu_compute_supported(tensor):
     return isinstance(tensor, WeightQBytesTensor) and tensor._data.dtype == torch.int8 and cpu_linear.supported(tensor)
 
 
-def column_input(module, rows, dtype, device, segments=None, residual=None):
+def column_input(module, rows, dtype, device, segments=None, residual=None, lora_rows=None):
     """An INT8 linear's input taken by ranges of columns (quant_router.column_input: INT8 ConvRot or Quanto qint8), each range kept as
     the INT8 kernels quantize it, half the 16-bit input; None for other modules and where the selected INT8 backend reads 16-bit rows."""
     from shared.kernels import int8_backend
-    return int8_backend.column_input(module, rows, dtype, device, segments, residual)
+    return int8_backend.column_input(module, rows, dtype, device, segments, residual, lora_rows)
+
+
+def rms_modulate_kinds(rows):
+    """quant_router.rms_modulate_kinds: {'wgp8'} where WGPKernels make INT8 inputs (INT8 ConvRot or Quanto qint8) from these rows' norm and modulation in one pass."""
+    from shared.kernels import int8_backend
+    return int8_backend.rms_modulate_kinds(rows)
+
+
+def rms_modulate_prepare(form, rows, eps, scale, shift, span, first, want_rows):
+    """quant_router.rms_modulate_prepare of a 'wgp8' form (the INT8 row projection's fused_form), else None."""
+    from shared.kernels import int8_backend
+    return int8_backend.rms_modulate_prepare(form, rows, eps, scale, shift, span, first, want_rows)
 
 
 def detect(state_dict, verboseLevel=1, metadata=None):

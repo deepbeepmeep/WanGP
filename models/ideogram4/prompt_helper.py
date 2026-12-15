@@ -18,19 +18,22 @@ def _popup_dims(model_def):
 
 def render_prompt_helper(model_type, model_def, prompt_id, popup_id, prompt_elem_id, resolution_elem_id):
     width, height = _popup_dims(model_def)
+    instruction_captions = (model_def or {}).get("ref_in_channels") is not None  # Ideogram 4.6: edits are written as instruction captions
+    title = "Ideogram 4.6 Prompt Helper" if instruction_captions else "Ideogram 4 Prompt Helper"
     config = {
         "promptTarget": prompt_elem_id,
         "resolutionTarget": resolution_elem_id,
         "promptId": prompt_id,
         "modelType": model_type,
+        "instructionCaptions": instruction_captions,
     }
     config = html.escape(json.dumps(config), quote=True)
     popup_id_html = html.escape(popup_id, quote=True)
     return f"""
-<div id="{popup_id_html}" class="wangp-model-info-popup wangp-prompt-helper-popup ideogram4-prompt-helper-popup" role="dialog" aria-label="Ideogram 4 Prompt Helper" data-wangp-model-info-popup data-wangp-prompt-helper-popup="1" hidden style="width:min({width}vw,calc(100vw - 24px));height:min({height}vh,calc(100vh - 12px));">
+<div id="{popup_id_html}" class="wangp-model-info-popup wangp-prompt-helper-popup ideogram4-prompt-helper-popup" role="dialog" aria-label="{title}" data-wangp-model-info-popup data-wangp-prompt-helper-popup="1" hidden style="width:min({width}vw,calc(100vw - 24px));height:min({height}vh,calc(100vh - 12px));">
   <div class="wangp-model-info-card ideogram4-prompt-helper" data-ideogram4-prompt-helper data-ideogram4-config="{config}">
     <div class="wangp-model-info-titlebar" data-wangp-model-info-drag>
-      <div class="wangp-model-info-heading">Ideogram 4 Prompt Helper</div>
+      <div class="wangp-model-info-heading">{title}</div>
       <button type="button" class="wangp-model-info-close" aria-label="Close prompt helper" data-wangp-model-info-close>&times;</button>
     </div>
     <div class="wangp-model-info-content ideogram4-prompt-helper-content" data-ideogram4-prompt-helper-content></div>
@@ -312,6 +315,113 @@ def get_prompt_helper_css():
         grid-template-columns: 1fr;
     }
 }
+.ideogram4-helper-mode {
+    height: 30px;
+    border: 1px solid var(--border-color-primary, rgba(17, 84, 118, 0.16));
+    border-radius: 6px;
+    padding: 0 6px;
+    background: var(--input-background-fill, #fff);
+    color: var(--body-text-color, #174a67);
+    font: inherit;
+    font-size: 0.82rem;
+}
+.ideogram4-helper-instruction {
+    display: none;
+}
+.ideogram4-prompt-helper-content.is-instruction .ideogram4-helper-workspace {
+    grid-template-columns: 1fr;
+    flex: 0 0 auto !important;
+    height: auto !important;
+}
+.ideogram4-prompt-helper-content.is-instruction .ideogram4-helper-canvas-wrap,
+.ideogram4-prompt-helper-content.is-instruction .ideogram4-helper-list,
+.ideogram4-prompt-helper-content.is-instruction .ideogram4-helper-splitter,
+.ideogram4-prompt-helper-content.is-instruction .ideogram4-helper-details,
+.ideogram4-prompt-helper-content.is-instruction .ideogram4-helper-resolution,
+.ideogram4-prompt-helper-content.is-instruction [data-ideogram4-action="delete"] {
+    display: none;
+}
+.ideogram4-prompt-helper-content.is-instruction .ideogram4-helper-instruction {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    gap: 10px;
+    min-height: 0;
+    margin-top: 10px;
+    overflow: auto;
+    padding-right: 4px;
+}
+.ideogram4-helper-instruction > label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 0.82rem;
+    font-weight: 700;
+}
+.ideogram4-helper-instruction textarea,
+.ideogram4-ic-row select {
+    width: 100%;
+    box-sizing: border-box;
+    border: 1px solid var(--border-color-primary, rgba(17, 84, 118, 0.16));
+    border-radius: 6px;
+    padding: 6px 8px;
+    background: var(--input-background-fill, #fff);
+    color: var(--body-text-color, #174a67);
+    font: inherit;
+}
+.ideogram4-helper-instruction textarea {
+    min-height: 46px;
+    resize: vertical;
+}
+.ideogram4-ic-hint,
+.ideogram4-ic-empty {
+    color: var(--body-text-color-subdued, #5d7787);
+    font-size: 0.8rem;
+}
+.ideogram4-ic-section {
+    border: 1px solid var(--border-color-primary, rgba(17, 84, 118, 0.16));
+    border-radius: 8px;
+    padding: 8px 9px;
+    background: var(--background-fill-secondary, #f4f9fc);
+}
+.ideogram4-ic-section-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+    font-size: 0.82rem;
+    font-weight: 700;
+}
+.ideogram4-ic-section-title button,
+.ideogram4-ic-row button {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    padding: 0;
+    border: 1px solid var(--border-color-primary, rgba(17, 84, 118, 0.16));
+    border-radius: 6px;
+    background: var(--button-secondary-background-fill, #f6fafc);
+    color: var(--button-secondary-text-color, #174a67);
+    cursor: pointer;
+    font-size: 15px;
+    line-height: 1;
+}
+.ideogram4-ic-row {
+    display: grid;
+    grid-template-columns: minmax(150px, 230px) minmax(0, 1fr) 28px;
+    gap: 7px;
+    align-items: start;
+    margin-top: 6px;
+}
+@media (max-width: 760px) {
+    .ideogram4-ic-row {
+        grid-template-columns: 1fr 28px;
+    }
+    .ideogram4-ic-row textarea {
+        grid-column: 1 / -1;
+        grid-row: 2;
+    }
+}
 """
 
 
@@ -323,6 +433,14 @@ window.wangpIdeogram4PromptHelper = window.wangpIdeogram4PromptHelper || {};
     const STYLE_KEYS = ["aesthetics", "lighting", "medium", "art_style", "photo", "color_palette"];
     const COMP_KEYS = ["background", "elements"];
     const ELEMENT_KEYS = ["type", "bbox", "text", "desc", "color_palette"];
+    // Ideogram 4.6 instruction captions (edits): the four lists of {type, desc} entries and the types of the official schema
+    const IC_LISTS = [
+        ["content_change_instructions", "Content Changes", ["object_add", "object_remove", "object_reference:object_modify", "object_reference:object_move", "character_add", "character_remove", "character_reference:character_modify", "character_reference:character_move", "text_add", "text_remove", "text_reference:text_modify", "text_reference:text_move", "background_variation", "spot_change", "style_reference", "perspective_shift", "color_palette", "layout_reference", "background_removal", "ui_change", "inpainting", "upscale", "resolution_changes", "aspect_ratio_changes", "general_edits"]],
+        ["content_that_stay_the_same", "Content That Stays the Same", ["character_reference:character_same", "object_reference:object_same", "text_reference:text_same", "background_reference", "layout_reference", "style_reference"]],
+        ["style_change_instructions", "Style Changes", ["style_reference", "style_transfer", "color_palette"]],
+        ["style_that_stay_the_same", "Style That Stays the Same", ["style_reference", "color_palette"]]
+    ];
+    const IC_KEYS = IC_LISTS.map((list) => list[0]);
 
     helper.clamp = function(value, min, max) {
         return Math.max(min, Math.min(max, value));
@@ -335,6 +453,9 @@ window.wangpIdeogram4PromptHelper = window.wangpIdeogram4PromptHelper || {};
     };
     helper.escapeHtml = function(value) {
         return String(value || "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+    };
+    helper.escapeAttr = function(value) {
+        return helper.escapeHtml(value).replace(/"/g, "&quot;");
     };
     helper.parsePalette = function(value, limit) {
         if (Array.isArray(value)) return value.map((item) => String(item || "").trim().toUpperCase()).filter(Boolean).slice(0, limit);
@@ -433,7 +554,16 @@ window.wangpIdeogram4PromptHelper = window.wangpIdeogram4PromptHelper || {};
         }
         return helper.parseResolutionText(component?.props?.value) || { width: 1000, height: 1000, label: "1000x1000" };
     };
-    helper.buildContent = function(content) {
+    helper.buildContent = function(content, instructionCaptions) {
+        const modeSelect = instructionCaptions ? `<select class="ideogram4-helper-mode" data-ideogram4-mode title="Caption type" aria-label="Caption type"><option value="caption">Text-to-Image Caption</option><option value="instruction">Edit Instruction</option></select>` : "";
+        const instructionPanel = instructionCaptions ? `
+            <div class="ideogram4-helper-instruction">
+                <div class="ideogram4-ic-hint">Describe the edit of the Reference Images: refer to them as image 1, image 2... in the order you added them, quote exact text in double quotes and give positions in words (no boxes).</div>
+                <label>High level instruction<textarea data-ideogram4-field="ic_high" placeholder="The golden retriever from image 1 on a sandy beach instead of the lawn"></textarea></label>
+                <div class="ideogram4-ic-sections"></div>
+                <label class="ideogram4-helper-extras">Custom JSON leftovers<textarea data-ideogram4-field="ic_extras"></textarea></label>
+                <div class="ideogram4-helper-status" data-ideogram4-ic-status></div>
+            </div>` : "";
         content.innerHTML = `
             <div class="ideogram4-helper-workspace">
                 <div class="ideogram4-helper-canvas-column">
@@ -446,6 +576,7 @@ window.wangpIdeogram4PromptHelper = window.wangpIdeogram4PromptHelper || {};
                     <div class="ideogram4-helper-actions">
                         <button type="button" data-ideogram4-action="undo" title="Undo" aria-label="Undo">&#8630;</button>
                         <button type="button" data-ideogram4-action="redo" title="Redo" aria-label="Redo">&#8631;</button>
+                        ${modeSelect}
                         <span class="ideogram4-helper-resolution" data-ideogram4-resolution></span>
                         <button type="button" data-ideogram4-action="apply" title="Save changes" aria-label="Save changes">Save Changes</button>
                         <button type="button" data-ideogram4-action="delete" title="Delete selected box" aria-label="Delete selected box">&#128465;</button>
@@ -475,16 +606,16 @@ window.wangpIdeogram4PromptHelper = window.wangpIdeogram4PromptHelper || {};
                     <label>Palette<input data-ideogram4-field="style_palette" type="text" placeholder="#FFFFFF, #111111"></label>
                     <label class="ideogram4-helper-extras">Custom JSON leftovers<textarea data-ideogram4-field="extras"></textarea></label>
                 </div>
-            </div>`;
+            </div>${instructionPanel}`;
     };
     helper.init = function(card) {
         if (!card) return null;
         if (card._ideogram4Helper) return card._ideogram4Helper;
         const content = card.querySelector("[data-ideogram4-prompt-helper-content]");
         if (!content) return null;
-        helper.buildContent(content);
-
         const config = JSON.parse(card.getAttribute("data-ideogram4-config") || "{}");
+        helper.buildContent(content, !!config.instructionCaptions);
+
         const canvas = card.querySelector("canvas");
         const ctx = canvas.getContext("2d");
         const workspace = card.querySelector(".ideogram4-helper-workspace");
@@ -498,11 +629,15 @@ window.wangpIdeogram4PromptHelper = window.wangpIdeogram4PromptHelper || {};
         const defaultTextDesc = "clear, legible typography contained within the bounding box";
         const fields = {};
         card.querySelectorAll("[data-ideogram4-field]").forEach((field) => fields[field.getAttribute("data-ideogram4-field")] = field);
-        const state = { doc: helper.defaultDoc(), elements: [], elementExtras: [], promptComments: [], selected: -1, drawing: null, resizing: null, moving: null, splitting: null, syncing: false, ratio: 1, splitRatio: 0.64, newType: "obj", dirty: false, changedSinceOpen: false };
+        const emptyLists = () => Object.fromEntries(IC_KEYS.map((key) => [key, []]));
+        const state = { doc: helper.defaultDoc(), elements: [], elementExtras: [], promptComments: [], selected: -1, drawing: null, resizing: null, moving: null, splitting: null, syncing: false, ratio: 1, splitRatio: 0.64, newType: "obj", dirty: false, changedSinceOpen: false, mode: "caption", icLists: emptyLists() };
         const actionButtons = {};
         card.querySelectorAll("[data-ideogram4-action]").forEach((button) => actionButtons[button.getAttribute("data-ideogram4-action")] = button);
+        const modeSelect = card.querySelector("[data-ideogram4-mode]");
+        const icSections = card.querySelector(".ideogram4-ic-sections");
+        const icStatus = card.querySelector("[data-ideogram4-ic-status]");
         const history = { undo: [], redo: [], clean: "", pending: false };
-        const historyFields = ["aspect_ratio", "high", "background", "aesthetics", "lighting", "medium", "photo", "art_style", "style_palette", "extras"];
+        const historyFields = ["aspect_ratio", "high", "background", "aesthetics", "lighting", "medium", "photo", "art_style", "style_palette", "extras"].concat(config.instructionCaptions ? ["ic_high", "ic_extras"] : []);
 
         function promptField() {
             const target = document.getElementById(config.promptTarget || "");
@@ -525,7 +660,9 @@ window.wangpIdeogram4PromptHelper = window.wangpIdeogram4PromptHelper || {};
                 extraComp: helper.copy(state.extraComp || {}),
                 promptComments: state.promptComments.slice(),
                 selected: state.selected,
-                newType: state.newType
+                newType: state.newType,
+                mode: state.mode,
+                icLists: helper.copy(state.icLists)
             };
         }
         function snapshotKey(snapshot) {
@@ -590,7 +727,11 @@ window.wangpIdeogram4PromptHelper = window.wangpIdeogram4PromptHelper || {};
             state.promptComments = (snapshot.promptComments || []).slice();
             state.selected = Math.min(snapshot.selected ?? -1, state.elements.length - 1);
             state.newType = typeValue(snapshot.newType);
+            state.mode = snapshot.mode || "caption";
+            state.icLists = helper.copy(snapshot.icLists || emptyLists());
             state.syncing = false;
+            applyMode();
+            renderInstruction();
             refresh();
             updateDirty();
             updateHistoryButtons();
@@ -611,9 +752,68 @@ window.wangpIdeogram4PromptHelper = window.wangpIdeogram4PromptHelper || {};
             state.changedSinceOpen = true;
         }
         function setStatus(text, error) {
-            if (!status) return;
-            status.textContent = text || "";
-            status.classList.toggle("error", !!error);
+            [status, icStatus].forEach((node) => {
+                if (!node) return;
+                node.textContent = text || "";
+                node.classList.toggle("error", !!error);
+            });
+        }
+        function applyMode() {
+            content.classList.toggle("is-instruction", state.mode === "instruction");
+            if (modeSelect) modeSelect.value = state.mode;
+            if (state.mode === "caption") requestAnimationFrame(layoutPanels);
+        }
+        function renderInstruction() {
+            if (!icSections) return;
+            icSections.innerHTML = IC_LISTS.map(([key, title, types]) => {
+                const rows = state.icLists[key].map((entry, index) => {
+                    const choices = !entry.type || types.includes(entry.type) ? types : [entry.type].concat(types);
+                    const options = choices.map((type) => `<option value="${helper.escapeAttr(type)}"${type === entry.type ? " selected" : ""}>${helper.escapeHtml(type)}</option>`).join("");
+                    return `<div class="ideogram4-ic-row" data-ic-list="${key}" data-ic-index="${index}"><select data-ic-type aria-label="Type">${options}</select><textarea data-ic-desc aria-label="Description" placeholder="What changes or stays, naming its image: 'the dog from image 1'">${helper.escapeHtml(entry.desc)}</textarea><button type="button" data-ic-delete title="Remove this entry" aria-label="Remove this entry">&times;</button></div>`;
+                }).join("");
+                return `<section class="ideogram4-ic-section"><div class="ideogram4-ic-section-title"><span>${title}</span><button type="button" data-ic-add="${key}" title="Add an entry" aria-label="Add an entry to ${title}">+</button></div>${rows || '<div class="ideogram4-ic-empty">None</div>'}</section>`;
+            }).join("");
+        }
+        function icEntry(target) {
+            const row = target.closest(".ideogram4-ic-row");
+            return row ? state.icLists[row.getAttribute("data-ic-list")]?.[Number(row.getAttribute("data-ic-index"))] : null;
+        }
+        function loadInstruction(doc) {
+            if (!config.instructionCaptions) return;
+            const caption = doc && helper.isObject(doc.instruction_caption) ? doc.instruction_caption : {};
+            const extras = {};
+            const root = doc ? helper.extractExtras(doc, ["instruction_caption"]) : {};
+            const inner = helper.extractExtras(caption, ["high_level_instruction"].concat(IC_KEYS));
+            state.icLists = emptyLists();
+            IC_KEYS.forEach((key) => {
+                if (caption[key] === undefined) return;
+                if (!Array.isArray(caption[key])) { inner[key] = helper.copy(caption[key]); return; }
+                caption[key].forEach((entry) => {
+                    if (helper.isObject(entry)) state.icLists[key].push({ type: String(entry.type ?? ""), desc: String(entry.desc ?? ""), extra: helper.extractExtras(entry, ["type", "desc"]) });
+                    else (inner[key + "_unparsed"] = inner[key + "_unparsed"] || []).push(helper.copy(entry));
+                });
+            });
+            if (helper.hasExtras(root)) extras.root = root;
+            if (helper.hasExtras(inner)) extras.instruction_caption = inner;
+            fields.ic_high.value = typeof caption.high_level_instruction === "string" ? caption.high_level_instruction : "";
+            fields.ic_extras.value = Object.keys(extras).length ? JSON.stringify(extras, null, 2) : "";
+            renderInstruction();
+        }
+        function buildInstructionDoc() {
+            let extras = {};
+            const raw = fields.ic_extras.value.trim();
+            if (raw) {
+                try {
+                    extras = JSON.parse(raw);
+                } catch (err) {
+                    setStatus(`Custom JSON leftovers error: ${err.message}`, true);
+                    return null;
+                }
+            }
+            const caption = { high_level_instruction: fields.ic_high.value.trim() };
+            IC_KEYS.forEach((key) => caption[key] = state.icLists[key].map((entry) => Object.assign({ type: entry.type, desc: stripTrailingLineBreaks(entry.desc).trim() }, entry.extra || {})));
+            Object.assign(caption, helper.isObject(extras.instruction_caption) ? extras.instruction_caption : {});
+            return Object.assign({ instruction_caption: caption }, helper.isObject(extras.root) ? extras.root : {});
         }
         function stripTrailingLineBreaks(value) {
             return String(value || "").replace(/[\\r\\n]+$/g, "");
@@ -974,6 +1174,7 @@ window.wangpIdeogram4PromptHelper = window.wangpIdeogram4PromptHelper || {};
             fields.art_style.value = "";
             fields.style_palette.value = "";
             fields.extras.value = "";
+            loadInstruction(null);
         }
         function readExtras() {
             const raw = fields.extras.value.trim();
@@ -1031,6 +1232,11 @@ window.wangpIdeogram4PromptHelper = window.wangpIdeogram4PromptHelper || {};
                     return;
                 }
             }
+            const instruction = !!config.instructionCaptions && helper.isObject(doc.instruction_caption);
+            loadInstruction(instruction ? doc : null);
+            if (instruction) doc = helper.defaultDoc();
+            state.mode = instruction ? "instruction" : (raw ? "caption" : state.mode);
+            applyMode();
             const style = helper.isObject(doc.style_description) ? doc.style_description : {};
             const comp = helper.isObject(doc.compositional_deconstruction) ? doc.compositional_deconstruction : {};
             const sourceElements = Array.isArray(comp.elements) ? comp.elements : [];
@@ -1059,7 +1265,7 @@ window.wangpIdeogram4PromptHelper = window.wangpIdeogram4PromptHelper || {};
             state.selected = state.elements.length ? 0 : -1;
             refresh();
             resetHistory();
-            if (fields.extras.value.trim()) setStatus("Custom JSON leftovers are editable below.");
+            if ((state.mode === "instruction" ? fields.ic_extras : fields.extras).value.trim()) setStatus("Custom JSON leftovers are editable below.");
             else if (promptNotes.length) setStatus(`Loaded JSON prompt (${promptNotes.join(", ")}).`);
         }
         function buildElement(source, extra) {
@@ -1074,6 +1280,7 @@ window.wangpIdeogram4PromptHelper = window.wangpIdeogram4PromptHelper || {};
             return out;
         }
         function buildDoc() {
+            if (state.mode === "instruction") return buildInstructionDoc();
             const extras = readExtras();
             if (!extras) return null;
             const doc = {};
@@ -1117,7 +1324,7 @@ window.wangpIdeogram4PromptHelper = window.wangpIdeogram4PromptHelper || {};
             field.dispatchEvent(new Event("change", { bubbles: true }));
             state.dirty = false;
             resetHistory();
-            setStatus("Applied JSON prompt.");
+            setStatus(state.mode === "instruction" ? "Applied edit instruction." : "Applied JSON prompt.");
             const popup = card.closest("[data-wangp-model-info-popup], .wangp-model-info-popup");
             if (popup) popup.hidden = true;
             return true;
@@ -1347,7 +1554,55 @@ window.wangpIdeogram4PromptHelper = window.wangpIdeogram4PromptHelper || {};
         actionButtons.clear.addEventListener("click", clearHelper);
         actionButtons.apply.addEventListener("click", applyPrompt);
         actionButtons.delete.addEventListener("click", deleteSelected);
-        ["aspect_ratio", "high", "background", "aesthetics", "lighting", "medium", "photo", "art_style", "style_palette", "extras"].forEach((name) => {
+        modeSelect?.addEventListener("change", () => {
+            commitPendingHistory();
+            state.mode = modeSelect.value === "instruction" ? "instruction" : "caption";
+            applyMode();
+            setStatus(state.mode === "instruction" ? "Edit instruction: Save Changes writes an instruction caption." : "");
+            markDirty();
+            recordHistory();
+        });
+        icSections?.addEventListener("click", (event) => {
+            const add = event.target.closest("[data-ic-add]");
+            const remove = event.target.closest("[data-ic-delete]");
+            if (!add && !remove) return;
+            commitPendingHistory();
+            let focusRow = null;
+            if (add) {
+                const key = add.getAttribute("data-ic-add");
+                state.icLists[key].push({ type: IC_LISTS.find((list) => list[0] === key)[2][0], desc: "", extra: {} });
+                focusRow = `.ideogram4-ic-row[data-ic-list="${key}"][data-ic-index="${state.icLists[key].length - 1}"] textarea`;
+            } else {
+                const row = remove.closest(".ideogram4-ic-row");
+                state.icLists[row.getAttribute("data-ic-list")].splice(Number(row.getAttribute("data-ic-index")), 1);
+            }
+            markDirty();
+            renderInstruction();
+            recordHistory();
+            if (focusRow) icSections.querySelector(focusRow)?.focus();
+        });
+        icSections?.addEventListener("input", (event) => {
+            const entry = icEntry(event.target);
+            if (!entry || !event.target.matches("textarea[data-ic-desc]")) return;
+            entry.desc = event.target.value;
+            markPendingHistory();
+            setStatus("");
+        });
+        icSections?.addEventListener("change", (event) => {
+            const entry = icEntry(event.target);
+            if (!entry) return;
+            if (event.target.matches("select[data-ic-type]")) {
+                entry.type = event.target.value;
+                markDirty();
+                recordHistory();
+            } else {
+                commitPendingHistory();
+            }
+        });
+        icSections?.addEventListener("focusout", (event) => {
+            if (event.target.matches("textarea[data-ic-desc]")) commitPendingHistory();
+        });
+        historyFields.forEach((name) => {
             fields[name].addEventListener("input", () => {
                 markPendingHistory();
                 setStatus("");

@@ -192,37 +192,14 @@ WAC.isVisibleNode = function (node) {
   return rect.width > 0 && rect.height > 0;
 };
 
-WAC.dropdownChoiceTexts = function (component) {
-  const rawChoices = component && component.props ? component.props.choices : [];
-  if (!Array.isArray(rawChoices)) return [];
-  const texts = [];
-  for (const choice of rawChoices) {
-    if (Array.isArray(choice)) {
-      texts.push(String(choice[0] || '').toLowerCase());
-      texts.push(String(choice[1] || '').toLowerCase());
-      continue;
-    }
-    if (choice && typeof choice === 'object') {
-      texts.push(String(choice.label || choice.name || '').toLowerCase());
-      texts.push(String(choice.value || '').toLowerCase());
-      continue;
-    }
-    texts.push(String(choice || '').toLowerCase());
-  }
-  return texts;
-};
-
 WAC.findWanGpSettingsDropdown = function () {
   const cfg = WAC.gradioConfig();
   const components = cfg && Array.isArray(cfg.components) ? cfg.components : [];
   let fallback = null;
   for (const component of components) {
     if (!component || String(component.type || '').toLowerCase() !== 'dropdown') continue;
-    const texts = WAC.dropdownChoiceTexts(component);
-    const hasSettings = texts.some((text) => text.includes('>settings'));
-    const hasProfiles = texts.some((text) => text.includes('>profiles'));
-    const hasLoraPresetHint = texts.some((text) => text.includes('lora preset'));
-    if (!hasSettings || (!hasProfiles && !hasLoraPresetHint)) continue;
+    const classes = component.props ? component.props.elem_classes : null;
+    if (!Array.isArray(classes) || !classes.includes('wangp-lset-name')) continue;
     const node = WAC.componentNode(component.id);
     if (node && WAC.isVisibleNode(node)) return { component, node };
     if (!fallback) fallback = { component, node };

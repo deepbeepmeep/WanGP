@@ -286,19 +286,70 @@ def cpu_compute_supported(tensor):
     the blocks that MMGP leaves on the CPU then compute it there (cpuCompute)."""
     return any(getattr(handler, "cpu_compute_supported", None) is not None and handler.cpu_compute_supported(tensor) for handler in _load_handlers())
 
-def column_input(module, rows, dtype, device, segments=None, residual=None):
+def column_input(module, rows, dtype, device, segments=None, residual=None, lora_rows=None):
     """For a linear module whose input (rows, in_features) in dtype comes by ranges of columns and is then read once: the object of the
     first registered handler that keeps such an input in its weight format's own, smaller form (its optional column_input(module, rows,
     dtype, device, segments, residual), None for a module it cannot serve), or None. The object takes the ranges in order
     (append(x_list): a (..., columns) tensor handed off) and gives linear(), (rows, out_features); linear_residual(residual, scale),
     the output added to residual; gated_linear(residual, gate, segments), residual[start:stop] += gate[row] * output for each segment
-    (start, stop, row) over the rows. segments and residual announce the read that will follow."""
+    (start, stop, row) over the rows. segments and residual announce the read that will follow. lora_rows: the rows one of the
+    model's own LoRAs applies to (offload.InternalLoraRows), given to the handler as a seventh argument only when there is one."""
     for handler in _load_handlers():
         factory = getattr(handler, "column_input", None)
-        kept = None if factory is None else factory(module, rows, dtype, device, segments, residual)
+        kept = None if factory is None else factory(module, rows, dtype, device, segments, residual) if lora_rows is None else factory(module, rows, dtype, device, segments, residual, lora_rows)
         if kept is not None:
             return kept
     return None
+
+_HOOKS = {}  # name -> the registered handlers having a function of that name (fused_input), made again when the handlers change
+
+
+def _hooks(name):
+    found = _HOOKS.get(name)
+    if found is None or found[0] != (len(_HANDLER_MODULES), len(_HANDLER_OBJECTS)):
+        found = _HOOKS[name] = ((len(_HANDLER_MODULES), len(_HANDLER_OBJECTS)), [handler for handler in _load_handlers() if hasattr(handler, name)])
+    return found[1]
+
+
+def fused_input(module, x, act):
+    """Whether a registered handler's weight format computes module(act(x)) from x in one pass, with the bits of act then the linear (its optional
+    fused_input(module, x, act)): act an input operation of shared.kernels.ops.linear ('swiglu': x holding rows [gate | value])."""
+    return any(handler.fused_input(module, x, act) for handler in _hooks("fused_input"))
+
+
+def rms_modulate_kinds(rows):
+    """The kinds of fused forms (offload.RowSource.fused_kinds) the registered handlers make from the weightless RMSNorm and modulation of these rows in one
+    pass (their optional rms_modulate_kinds(rows)): an empty set where none does."""
+    return set().union(*(handler.rms_modulate_kinds(rows) for handler in _hooks("rms_modulate_kinds")))
+
+
+def rms_modulate_prepare(form, rows, eps, scale, shift, span, first, want_rows):
+    """(the 16-bit rows or None, the prepared input of `form`) of the weightless RMSNorm (eps) of rows times 1 + scale plus shift (segment (first + r) // span),
+    by the handler that makes that form (its rms_modulate_prepare), bit for bit its format's preparation of the rows shared.kernels.ops.rms_norm_modulate gives."""
+    for handler in _hooks("rms_modulate_prepare"):
+        made = handler.rms_modulate_prepare(form, rows, eps, scale, shift, span, first, want_rows)
+        if made is not None:
+            return made
+    raise ValueError(f"No weight format makes the form {form[0]}")
+
+
+def rms_modulate_prepare_many(forms, rows, eps, scale, shift, span, first, want_rows):
+    """rms_modulate_prepare of several forms, in order: those a handler makes together (its optional rms_modulate_prepare_many(forms, ...), a dict form -> made
+    for the forms it groups) in one pass, the others one by one."""
+    made = {}
+    for handler in _hooks("rms_modulate_prepare_many"):
+        made.update(handler.rms_modulate_prepare_many([form for form in forms if form not in made], rows, eps, scale, shift, span, first, want_rows))
+    return [made[form] if form in made else rms_modulate_prepare(form, rows, eps, scale, shift, span, first, want_rows) for form in forms]
+
+
+def fused_linear(module, x, **fusion):
+    """module(act(x)) by the first handler whose fused_input accepts it (its fused_linear(module, x, input_act, act_weight, act_eps, residual,
+    residual_scale, out)): into out without residual, else added to residual (times residual_scale) and residual returned."""
+    act = fusion.get("input_act")
+    for handler in _hooks("fused_input"):
+        if handler.fused_input(module, x, act):
+            return handler.fused_linear(module, x, **fusion)
+    raise ValueError(f"No weight format computes {act} fused with this linear")
 
 _FILE_EXTENSION_HANDLERS = {}
 

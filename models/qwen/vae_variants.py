@@ -10,7 +10,7 @@ UPSCALE_VAE_FILE = "Wan2.1_VAE_upscale2x_imageonly_real_v1.safetensors"
 
 def vae_configs():
     return {
-        "_name": "VAE",
+        "_id": "vae", "_name": "VAE",
         "_default_label": "Qwen Image (Default)",
         "real": {"name": "Krea 2 Real", "qwen_vae_variant": "real"},
         "hd": {"name": "Krea 2 HD", "qwen_vae_variant": "hd"},
