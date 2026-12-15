@@ -387,6 +387,7 @@ class ModelRunner:
             tqdm.write(f"[LM Engine] Speculative decoding since the model was loaded: {passes:,} passes, {100 * drafted / passes:.0f} % of them with drafts, {tokens / passes:.2f} tokens per pass.")
         self.rebuilt = 0
 
+    @torch.inference_mode()
     def _resume_runtime(self):
         from mmgp import allocator
         self._suspended = False
@@ -398,6 +399,8 @@ class ModelRunner:
             self._note_guard("runtime_resume_no_room", "VRAM had no room for the suspended runtime: prepared again, graphs captured again")
             self.reset_runtime_state()
             return
+        # A cache allocated during growth or snapshot restore can contain inference
+        # tensors even when the caller resumes outside inference mode.
         for tensor in held:  # zeros, as at their allocation (the attention reads the unwritten slots of a sequence's last page)
             tensor.zero_()
         allocator.restore_pool(saved)
@@ -1463,10 +1466,12 @@ class ModelRunner:
         self._bind_kv_modules(kv_cache_modules)
 
         if config.kv_cache_initial_tokens and generation_tokens is None:
-            print(f"[LM Engine] KV cache: {self._kv_cache_generation_tokens}/{config.kv_cache_max_tokens} generation tokens + {config.kv_cache_prompt_tokens} prompt tokens per branch; {config.num_kvcache_blocks} pages ({required_kv_bytes / 1024**2:.1f} MiB).")
+            from tqdm import tqdm
+            tqdm.write(f"[LM Engine] KV cache: {self._kv_cache_generation_tokens}/{config.kv_cache_max_tokens} generation tokens + {config.kv_cache_prompt_tokens} prompt tokens per branch; {config.num_kvcache_blocks} pages ({required_kv_bytes / 1024**2:.1f} MiB).")
 
     @torch.inference_mode()
-    def grow_kv_cache(self, minimum_blocks):
+    def grow_kv_cache(self, minimum_blocks, preserve_ranges=None):
+        from shared.llm_engines.snapshot_cache import restore_cache, snapshot_cache
         config = self.config
         old_tokens = tokens = self._kv_cache_generation_tokens
         blocks = config.num_kvcache_blocks
@@ -1477,14 +1482,19 @@ class ModelRunner:
             raise RuntimeError("KV cache growth would exceed the request's maximum token budget.")
         if self._get_runtime_device().type == "cuda":
             torch.cuda.synchronize()
+        managed_graphs = getattr(self, "mmgp_graphs", False) and not self.enforce_eager
+        if managed_graphs:
+            cuda_graphs.release_state(self.model, "lmgp")  # no replay may read the previous page addresses
         if not self.enforce_eager:
             self.clear_graph_cache()
-            self.graphs.clear()
-            self.graph_vars.clear()
-            self.graph_pool = None
+            if not managed_graphs:
+                self.graphs.clear()
+                self.graph_vars.clear()
+                self.graph_pool = None
         # Stage live pages in RAM before allocating their larger GPU replacement (the exact overlays are not paged and stay in place).
         page_tensors = _kv_page_tensors(self)
-        staged = [tensor.cpu() for _name, tensor, _axis in page_tensors]
+        staged = [snapshot_cache(tensor, [(0, tensor.shape[axis])] if preserve_ranges is None else preserve_ranges, axis=axis)
+                  for _name, tensor, axis in page_tensors]
         for module in self._get_kv_cache_modules():
             module.k_cache = module.v_cache = torch.empty(0, device="cpu")
             if config.kv_cache_int8:
@@ -1492,17 +1502,24 @@ class ModelRunner:
                 module.k_min = module.v_min = None
         for name in {name for name, _tensor, _axis in page_tensors}:
             delattr(self, name)
-        self.kv_views = None
+        # Drop the old storage before requesting the larger one. Both the list and the asymmetric
+        # minimum views would keep the previous held buffers live across this allocation.
+        del page_tensors
+        self.kv_views = self.kv_min_views = None
         self.allocate_kv_cache(tokens)
-        if not self.enforce_eager:
+        # MMGP's block tables already cover max_model_len. Reuse the step buffers and let
+        # MMGP record the next real call. Dummy passes would advance live recurrent state.
+        if not self.enforce_eager and not managed_graphs:
             # Capture writes dummy KV slots. Restore live pages only AFTER capture.
             self.capture_cudagraph()
-        # saved's pages into the first pages of each tensor, without a full-cache GPU staging copy
-        for (_name, tensor, axis), saved in zip(_kv_page_tensors(self), staged):
-            transfer.copy_(tensor.narrow(axis, 0, saved.shape[axis]), saved)
+        for (_name, tensor, _axis), saved in zip(_kv_page_tensors(self), staged):
+            restore_cache(tensor, saved)
         del staged
+        if managed_graphs:
+            self._register_graph_state()
         self._runtime_signature = self._get_graph_capture_signature()
-        print(f"[LM Engine] KV cache grew: {old_tokens} -> {tokens}/{config.kv_cache_max_tokens} generation tokens per branch; {config.num_kvcache_blocks} pages.")
+        from tqdm import tqdm
+        tqdm.write(f"[LM Engine] KV cache grew: {old_tokens} -> {tokens}/{config.kv_cache_max_tokens} generation tokens per branch; {config.num_kvcache_blocks} pages.")
         return config.num_kvcache_blocks
 
     def prepare_block_tables(self, seqs: list[Sequence]):

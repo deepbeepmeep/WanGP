@@ -1,0 +1,159 @@
+# Copyright (c) 2026-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+"""Common control-video editing workflow for a clocked camera or a video file.
+
+Models own the input crop, chunk sizes and inference. EditOutput owns delivery
+from the decoder to the live view and recording on the source's media clock.
+"""
+from time import monotonic
+
+DECODER_RESIDENCY = ("LightVAE can share VRAM with the transformer on profiles 1, 3 and 3+, "
+                     "or on any profile with active VRAM preload. The full VAE runs separately.")
+
+
+def kv_cache_setting(q4=False):
+    choices = [("16-bit (Exact)", "bf16"), ("INT8 (About Half the Video Cache)", "int8")]
+    if q4:
+        choices.append(("Q4 (28% of the Video Cache, May Change Motion and Detail)", "q4"))
+    return {"id": "kv_cache", "name": "KV Cache", "label": "KV Cache for Previous Frames",
+            "type": "dropdown", "default": "bf16", "choices": choices}
+
+
+def editing_options(q4=False):
+    return {
+        "keep_frames_video_guide_not_supported": True, "skip_video_guide_preprocess": True,
+        "streaming_output": True, "camera_guide": True, "supports_early_stop": True,
+        "model_upsamplers": {"spatial": ["dlss5"], "temporal": ["dlssg"]},
+        "custom_settings": [
+            {"id": "live_stats", "name": "Stats Overlay", "label": "Live Stats (FPS, Time per Chunk, Speed and Skipped Frames)",
+             "type": "dropdown", "default": "off", "choices": [("Off", "off"), ("On", "on")]},
+            kv_cache_setting(q4),
+        ],
+    }
+
+
+def edit_co_tenants(pipe, light, profile, vram_preload):
+    """Keep the edit stages together. Only a preloaded transformer shares VRAM with LightVAE."""
+    stages = [name for name in pipe if name.startswith("transformer")]
+    if light and (profile in (1, 3, 3.5) or vram_preload):
+        stages.append("vae")
+    return {name: [other for other in stages if other != name] for name in stages} if len(stages) > 1 else {}
+
+
+def prepare_fps(inputs):
+    # generate() gets only a number. Preserve the difference between native
+    # timestamps and a fixed rate even when the average rates coincide.
+    inputs["custom_settings"] = dict(inputs.get("custom_settings") or {}, _source_fps=inputs.get("force_fps", "control") in ("control", "auto"))
+
+
+def open_source(guide, fps, frame_num, settings=None):
+    from . import live_stream
+    if (settings or {}).get("_source_fps"):
+        fps = None
+    return live_stream.open_source(guide, fps, max_frames=frame_num)
+
+
+def video_tensor(pixels, device):
+    """RGB bytes in THWC order to a VAE's normalized CTHW input."""
+    import torch
+    from mmgp import transfer
+    frames = transfer.move(torch.from_numpy(pixels), device, torch.float32, non_blocking=True)
+    return frames.permute(3, 0, 1, 2).div_(127.5).sub_(1)
+
+
+class EditOutput:
+    """One edit. Drain the RAM writer and optional DLSS worker before closing
+    the recorder. On cancellation or failure discard any unfinished output.
+    """
+    def __init__(self, source, width, height, upsampling, stats, callback, total):
+        from mmgp import transfer
+        from postprocessing.model_upsampling import ModelUpsampling
+        from . import live_stream
+
+        self.callback, self.total = callback, total
+        self.last_index, self.next_update, self.previewed = None, 0., False
+        self.writer = transfer.RamWriter("live stream", depth=4)
+        self.stream = self.upsampler = None
+        self.event = None
+        try:
+            if upsampling is not None:
+                self.upsampler = ModelUpsampling(upsampling, width, height, source.rate, None)
+            rate = source.rate if self.upsampler is None else self.upsampler.fps_out
+            duration = None if source.live or not source.frame_count else source.frame_count / source.rate
+            multiplier = self.upsampler.multiplier if self.upsampler is not None else 1
+            timed = source.live or source.recording_timing(multiplier)
+            self.stream = live_stream.LiveStream(rate, audio_source=source.soundtrack, timed=timed,
+                                                 stats=stats, duration=duration)
+            if stats:
+                self.stream.stats.count_skips = source.live
+            self.publish = self.stream.publish
+            if self.upsampler is not None:
+                self.upsampler.sink = self.stream.publish
+                if stats:
+                    self.upsampler.on_chunk = self.stream.stats.start_chunk
+                self.publish = self.upsampler.publish
+        except BaseException:
+            self.close()
+            raise
+
+    def start(self):
+        if self.callback is not None:
+            self.callback(-1, None, True, override_num_inference_steps=self.total, progress_unit="chunks")
+
+    def mark_edited(self, device):
+        """For a live source, take the next camera sample when the edit is
+        ready, overlapping its decode but never queuing edits ahead of it."""
+        if device.type == "cuda":
+            import torch
+            self.event = torch.cuda.Event()
+            self.event.record()
+
+    def write(self, pixels, times, captures):
+        import torch
+        ram = torch.empty(pixels.shape, dtype=torch.uint8, device="cpu")
+        self.writer.write(ram, pixels, lambda: self.publish(ram.numpy(), times, captures))
+
+    def progress(self, index):
+        """Progress is in input chunks even when DLSS inserts frames. Announce
+        the gallery stream once its first processed frame has arrived."""
+        if self.event is not None:
+            self.event.synchronize()
+            self.event = None
+        self.last_index = index
+        if self.callback is None:
+            return
+        preview = self.stream.preview() if not self.previewed and self.stream.frames_published else None
+        now = monotonic()
+        if preview is None and now < self.next_update and index + 1 != self.total:
+            return
+        self.callback(index, preview, False, override_num_inference_steps=self.total, progress_unit="chunks")
+        self.previewed |= preview is not None
+        self.next_update = now + 1 / 3
+
+    def finish(self):
+        import torch
+        from .phase_progress import check_abort
+        self.writer.close()
+        self.writer = None
+        if self.upsampler is not None:
+            self.upsampler.close()
+            self.upsampler = None
+        count = self.stream.frames_published
+        if count and not self.previewed and self.last_index is not None:
+            self.progress(self.last_index)
+        check_abort()
+        stream, self.stream = self.stream, None
+        path = stream.close(keep=count > 0)
+        if path is not None:
+            return {"x": torch.zeros((3, count, 1, 1), device="cpu"), "video_file": path}
+
+    def close(self):
+        try:
+            if self.writer is not None:
+                self.writer.close(abandon=True)
+        finally:
+            try:
+                if self.upsampler is not None:
+                    self.upsampler.close(abort=True)
+            finally:
+                if self.stream is not None:
+                    self.stream.close(keep=False)

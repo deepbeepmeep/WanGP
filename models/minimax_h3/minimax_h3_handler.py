@@ -10,18 +10,20 @@ import gradio as gr
 import torch
 from tqdm import tqdm
 
+from shared.config_groups import SYSTEM_CONFIG_KEYS, is_legacy_selection, split_config_selection
 from shared.lora_paths import resolve_lora_dir
 from shared.utils.download import process_files_def_if_needed
 from shared.utils import files_locator as fl
 from shared.utils.hf import build_hf_url
 from shared.utils.frame_scheduler import normalize_overlap
 from shared.utils.generation_overrides import get_override, set_override
+from shared.utils.loras_mutipliers import extract_loras_side
 
 from .excerpts import H3_AUDIO_EXCERPTS_SETTING, H3_EXCERPT_SETTINGS, H3_VIDEO_EXCERPTS_SETTING, parse_excerpts, reference_video_frame_limit
 from .reference_compression import (H3_REFERENCE_COMPRESSION, H3_REFERENCE_COMPRESSION_SETTING, H3_REFERENCE_LORA_FILE, H3_REFERENCE_LORA_KEY,
                                     reference_compression_drop)
 from .constants import (H3_AUDIO_REFINEMENT_SETTING, H3_CONTROL_LATENT_CONTINUATION, H3_MASK_MODE_DEFAULT, H3_MASK_MODE_GROUPED_ROWS,
-                        H3_MASK_MODE_SHARED_TIMESTEP, H3_MASK_MODE_SETTING, H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, H3_REGENERATE_LORA,
+                        H3_MASK_MODE_SHARED_TIMESTEP, H3_MASK_MODE_SETTING, H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, H3_HYPERFLOW_LORA, H3_REGENERATE_LORA,
                         H3_VEDA_FULL_LAYERS_CHOICES, H3_VEDA_FULL_LAYERS_SETTING, h3_grouped_masking_enabled, h3_veda_full_layers)
 from .dialogue import H3_DIALOGUE_GENERATION, H3_DIALOGUE_MAX_TOTAL_SECONDS, H3_DIALOGUE_PROMPT_INFOS, load_dialogue_whisper
 from .constants import (AUDIO_VAE_FILE, LATENT_UPSCALER_FILE, LATENT_UPSCALER_FOLDER, TEXT_ENCODER_FOLDER,
@@ -567,13 +569,13 @@ This model generates a video in a fixed, very small number of steps, and its las
 - **pi-H3 Release:** **1.5** (default) stays closer to the start image over the video and flickers a little less, but expects a detailed prompt in the H3 format: short or loosely written prompts can come out worse than with **1.0**. Choose **1.0** for those prompts, or to reproduce earlier videos. Both take the same time; changing it reloads the model.
 - **Video VAE:** there is no choice to make, since it only encodes the start and end images. The VAE upsampler is not available either: the frames do not come from the VAE.
 - **LoRAs:** LoRAs made for H3 FL2VA can be added; they act on the denoising, not on how the frames are drawn. Lower their multipliers if the result degrades.
-- **Limits:** the frames are drawn from a state that is still slightly noisy, so fine texture can differ from a VAE decode of the same generation; its authors mark this variant as experimental. For the same speed with the regular VAE decode, use the **pi-H3** accelerator profiles of the FL2VA models.
+- **Limits:** the frames are drawn from a state that is still slightly noisy, so fine texture can differ from a VAE decode of the same generation. For regular VAE decoding, use the **pi-H3** accelerator profiles of the FL2VA models.
 """
 H3_DWD_RUNTIME_INFOS = DWD_INFOS + H3_SPEED_INFOS + H3_COMMON_RUNTIME_INFOS
 DWD_DEEPY_INFOS = (" pi-H3 DWD: exactly {steps} inference steps, sample_solver=euler, flow_shift=12, guidance_phases=1, guidance_scale=1, custom_sigmas='', "
                    "skip_steps_cache_type='' (all forced). The last step predicts the frames itself: no VAE decode, no VAE upsampling, no audio refinement. "
                    "Its built-in LoRA loads automatically; H3 FL2VA LoRAs can be added. pi-H3 1.5 by default: write a detailed prompt in the H3 format; "
-                   "for a short prompt `config`=',1_0' loads pi-H3 1.0.")
+                   "for a short prompt `config`='pi_release=1_0' loads pi-H3 1.0.")
 ULTRAFRAME_INFOS = """
 ### DWD UltraFrame
 
@@ -602,11 +604,49 @@ Changing the release reloads the model. Only the selected release is downloaded.
 """
 
 
-def _pi_h3_1_0_config(steps):
-    """pi-H3 DWD 1.0 as a loading config: its module (the retrained blocks and the pixel head) and its LoRA."""
-    prefix = f"minimax_h3_fl2va_pi_{steps}step_dwd"
-    return {"name": "1.0", "modules": [[build_hf_url(REPO_ID, f"{prefix}_bf16.safetensors"), build_hf_url(REPO_ID, f"{prefix}_int8_convrot.safetensors")]],
-            "preload_URLs": [build_hf_url(REPO_ID, "loras", f"{prefix}_lora_bf16.safetensors") + "|%lora_dir"]}
+def _dwd_config(name, prefix, modules=(), **schedule):
+    """Keep the host's ControlNet or Veda predictor alongside the retrained blocks and pixel head."""
+    head = [build_hf_url(REPO_ID, f"{prefix}_{precision}.safetensors") for precision in ("bf16", "int8_convrot")]
+    return {"name": name, "modules": [*modules, head], "preload_URLs": [build_hf_url(REPO_ID, "loras", f"{prefix}_lora_bf16.safetensors") + "|%lora_dir"],
+            "video_vae_file": VIDEO_VAE_INT8_FILE, "cuda_graphs": [], **schedule}
+
+
+def _pi_h3_config(steps, release, modules=()):
+    tag = "1_5_" if release == "1.5" else ""
+    return _dwd_config(f"pi-H3 {release} DWD · {steps} Steps", f"minimax_h3_fl2va_pi_{tag}{steps}step_dwd", modules, dwd=steps, dwd_release=release)
+
+
+def _add_dwd_choices(result, base_model_type, model_def):
+    reference = base_model_type in (REF2VA_ARCHITECTURE, REF2VA_PRUNED_ARCHITECTURE)
+    if not reference and base_model_type not in (FL2VA_ARCHITECTURE, FL2VA_PRUNED_ARCHITECTURE, *CONTROL_ARCHITECTURES):
+        return
+    if any(model_def.get(key) for key in ("accelerated", "pdd", "ptd", "vdn", "fasth3", "hyperflow", "dwd", "dwd_two_phase", "world_outputs", "solarwm",
+                                          "video_vae_file", "preload_URLs", "loras")):
+        return
+    modules = model_def.get("modules") or []
+    if modules and (not isinstance(modules, list) or not (model_def.get("veda") or base_model_type in CONTROL_ARCHITECTURES)):
+        return
+    choices = result["system_configs2"]
+    for release in ("1.5", "1.0"):
+        for steps in (2, 4):
+            choices[f"pi{release.replace('.', '')}_{steps}"] = _pi_h3_config(steps, release, modules)
+    choices["_infos"] += """
+**pi-H3 DWD** draws frames directly at the last step. Select **One Phase**. Choose 1.5 for detailed H3 prompts or 1.0 for shorter prompts. Two steps favor speed and four preserve more detail.
+"""
+    result["deepy_infos"] += " Set guidance_phases=1 and config to `video_vae=pi15_2` or `video_vae=pi15_4` for pi-H3 1.5 DWD in 2 or 4 steps. pi10_2 and pi10_4 use 1.0 for shorter prompts."
+    if reference:
+        for steps in (2, 3):
+            choices[f"ultraframe_{steps}"] = _dwd_config(
+                f"DWD UltraFrame · {steps}+1", "minimax_h3_ref2va_ultraframe_dwd", modules, dwd_two_phase=True, ultraframe_steps=steps,
+                self_refiner=False, latent_upscaler_file="minimax_h3_latent_upscaler_lms_v0.1_bf16.safetensors")
+        choices["_infos"] += """
+**DWD UltraFrame** was trained on Ref2VA Pruned for 1080p and 2K. Choose 2+1 Fast or 3+1 Cinema. Leave **One Phase** selected. UltraFrame adds its own second phase with one step at your selected resolution.
+"""
+        result["deepy_infos"] += " ultraframe_2 and ultraframe_3 run DWD UltraFrame in 2+1 Fast or 3+1 Cinema mode. It adds its own second phase with one step at the selected final resolution."
+    limits = (" DWD choices load their own LoRA and replace parts of the last transformer blocks, which can change how a fine-tune renders references. "
+              "They set the steps, phases and sigmas when you submit the job. Use Euler and one video, with no accelerator profile, VAE upsampling, phase 2 tiling or Audio Refinement.")
+    choices["_infos"] += "\n" + limits.strip()
+    result["deepy_infos"] += limits
 
 
 H3_FASTH3_RUNTIME_INFOS = FASTH3_INFOS + H3_SPEED_INFOS + H3_COMMON_RUNTIME_INFOS
@@ -722,7 +762,7 @@ def _get_audio_generator_model_def(model_def):
         "text_encoder_folder": TEXT_ENCODER_FOLDER,
         "text_encoder_URLs": [build_hf_url(REPO_ID, TEXT_ENCODER_FOLDER, filename) for filename in text_encoder_files],
         "system_configs": {
-            "_name": "Text Encoder",
+            "_id": "text_encoder", "_name": "Text Encoder",
             "_infos": H3_TEXT_ENCODER_INFOS,
             "bf16": {"name": "Qwen3-VL BF16", "text_encoder_URLs": [build_hf_url(REPO_ID, TEXT_ENCODER_FOLDER, TEXT_ENCODER_BF16)]},
             "int8": {"name": "Qwen3-VL Quanto INT8", "text_encoder_URLs": [build_hf_url(REPO_ID, TEXT_ENCODER_FOLDER, TEXT_ENCODER_INT8)]},
@@ -732,7 +772,7 @@ def _get_audio_generator_model_def(model_def):
             "distilled_4b": DISTILLED_TEXT_ENCODER_CONFIG,
         },
         "system_configs2": {
-            "_name": "DiT Denoising Priority",
+            "_id": "priority", "_name": "DiT Denoising Priority",
             "_default_label": "Lower VRAM",
             "_infos": H3_DENOISING_PRIORITY_INFOS,
             "lower_ram": {"name": "Lower RAM", "qkv_splitting": False},
@@ -755,8 +795,8 @@ def _refiner_phase_1_sigmas(base_model_type, model_def, inputs):
         except ValueError:
             return None
     if model_def.get("dwd", 0):
-        from .dwd import pi_h3_sigmas
-        return pi_h3_sigmas(steps)
+        from .dwd import PI_RELEASE, pi_h3_sigmas
+        return pi_h3_sigmas(steps, model_def.get("dwd_release", PI_RELEASE))
     if base_model_type in H3_IMAGE_ARCHITECTURES:
         from .h3_image import h3_image_sigmas
         return h3_image_sigmas(steps)
@@ -847,12 +887,18 @@ class family_handler:
 
     @staticmethod
     def query_model_def(base_model_type, model_def):
+        result = family_handler._base_model_def(base_model_type, model_def)
+        _add_dwd_choices(result, base_model_type, model_def)
+        return result
+
+    @staticmethod
+    def _base_model_def(base_model_type, model_def):
         if base_model_type in H3_IMAGE_ARCHITECTURES:
             result = query_h3_image_def(base_model_type == H3_IMAGE_PRUNED_ARCHITECTURE, {
                 "text_encoder_folder": TEXT_ENCODER_FOLDER,
                 "text_encoder_URLs": [build_hf_url(REPO_ID, TEXT_ENCODER_FOLDER, filename) for filename in (TEXT_ENCODER_BF16, TEXT_ENCODER_INT8)],
                 "system_configs": {
-                    "_name": "Text Encoder",
+                    "_id": "text_encoder", "_name": "Text Encoder",
                     "_infos": H3_TEXT_ENCODER_INFOS,
                     "bf16": {"name": "Qwen3-VL BF16", "text_encoder_URLs": [build_hf_url(REPO_ID, TEXT_ENCODER_FOLDER, TEXT_ENCODER_BF16)]},
                     "int8": {"name": "Qwen3-VL Quanto INT8", "text_encoder_URLs": [build_hf_url(REPO_ID, TEXT_ENCODER_FOLDER, TEXT_ENCODER_INT8)]},
@@ -866,7 +912,7 @@ class family_handler:
         if base_model_type == P_H3_IMAGE_ARCHITECTURE:  # phase 2 adds the FL2VA LoRA Accelerator when no accelerator has a phase-2 multiplier
             return _with_self_refiner({**query_p_h3_image_def(H3_DENOISING_PRIORITY_INFOS), TURBO_LORA_KEY: build_hf_url(REPO_ID, "loras", TURBO_LORA_FILE)})
         if base_model_type == VIGGLE_ARCHITECTURE:
-            result = family_handler.query_model_def(REF2VA_PRUNED_ARCHITECTURE, model_def)
+            result = family_handler._base_model_def(REF2VA_PRUNED_ARCHITECTURE, model_def)
             result.pop("resolution_budget_tiled", None)
             result.update({
                 "profiles_dir": [VIGGLE_ARCHITECTURE],
@@ -902,7 +948,7 @@ class family_handler:
             return result
         if base_model_type == VIGGLE_REMAKE_ARCHITECTURE:
             mode = model_def.get("viggle_remake_mode", "swap")
-            result = family_handler.query_model_def(REF2VA_PRUNED_ARCHITECTURE, model_def)
+            result = family_handler._base_model_def(REF2VA_PRUNED_ARCHITECTURE, model_def)
             result.pop("resolution_budget_tiled", None)
             for key in ("text_prompt_enhancer_instructions1", "image_prompt_enhancer_instructions1", "text_prompt_enhancer_max_tokens1", "image_prompt_enhancer_max_tokens1", "preset_profiles_dir"):
                 result.pop(key, None)
@@ -945,12 +991,12 @@ class family_handler:
             })
             return result
         if base_model_type == SOLARWM_ARCHITECTURE:  # the pruned FL2VA model's definition, turned into a world by the "solarwm" branch
-            result = family_handler.query_model_def(FL2VA_PRUNED_ARCHITECTURE, {**model_def, "solarwm": True})
+            result = family_handler._base_model_def(FL2VA_PRUNED_ARCHITECTURE, {**model_def, "solarwm": True})
             result.update({"solarwm": True, "profiles_dir": [], "preset_profiles_dir": []})  # H3's LoRAs apply, its accelerator profiles and presets do not (fixed 4-step causal sampling)
             return result
         if base_model_type in CONTROL_ARCHITECTURES:
             pruned = base_model_type == CONTROL_PRUNED_ARCHITECTURE
-            result = family_handler.query_model_def(FL2VA_PRUNED_ARCHITECTURE if pruned else FL2VA_ARCHITECTURE, model_def)
+            result = family_handler._base_model_def(FL2VA_PRUNED_ARCHITECTURE if pruned else FL2VA_ARCHITECTURE, model_def)
             result.pop("resolution_budget_tiled", None)
             for key in ("guide_custom_choices", "custom_frames_injection", "one_image_ref_only", "switch_threshold"):
                 result.pop(key)
@@ -1131,7 +1177,7 @@ class family_handler:
             "text_encoder_folder": TEXT_ENCODER_FOLDER,
             "text_encoder_URLs": [build_hf_url(REPO_ID, TEXT_ENCODER_FOLDER, filename) for filename in text_encoder_files],
             "system_configs": {
-                "_name": "Text Encoder",
+                "_id": "text_encoder", "_name": "Text Encoder",
                 "_infos": H3_TEXT_ENCODER_INFOS,
                 "bf16": {"name": "Qwen3-VL BF16", "text_encoder_URLs": [build_hf_url(REPO_ID, TEXT_ENCODER_FOLDER, TEXT_ENCODER_BF16)]},
                 "int8": {"name": "Qwen3-VL Quanto INT8", "text_encoder_URLs": [build_hf_url(REPO_ID, TEXT_ENCODER_FOLDER, TEXT_ENCODER_INT8)]},
@@ -1141,7 +1187,7 @@ class family_handler:
                 "distilled_4b": DISTILLED_TEXT_ENCODER_CONFIG,
             },
             "system_configs2": {
-                "_name": "Video VAE",
+                "_id": "video_vae", "_name": "Video VAE",
                 "_default_label": "Auto",
                 "_infos": H3_VIDEO_VAE_INFOS,
                 "bf16": {"name": "BF16", "video_vae_file": VIDEO_VAE_FILE, "x2_vae_file": X2_VAE_FILE},
@@ -1152,7 +1198,7 @@ class family_handler:
                 "sol_int8": {"name": "Sol VAE INT8 ConvRot", "video_vae_file": VIDEO_VAE_SOL_INT8_FILE, "x2_vae_file": X2_VAE_INT8_FILE},
             },
             "system_configs3": {
-                "_name": "DiT Denoising Priority",
+                "_id": "priority", "_name": "DiT Denoising Priority",
                 "_default_label": "Lower VRAM",
                 "_infos": H3_DENOISING_PRIORITY_INFOS,
                 "lower_ram": {"name": "Lower RAM", "qkv_splitting": False},
@@ -1164,7 +1210,8 @@ class family_handler:
             del result["vae_upsamplers"]
             result["video_vae_file"] = VIDEO_VAE_INT8_FILE
             if dwd:
-                result["system_configs2"] = {"_name": "pi-H3 Release", "_default_label": "1.5", "_infos": PI_H3_RELEASE_INFOS, "1_0": _pi_h3_1_0_config(dwd)}
+                result["system_configs2"] = {"_id": "pi_release", "_name": "pi-H3 Release", "_default_label": "1.5", "_infos": PI_H3_RELEASE_INFOS,
+                                             "1_0": {**_pi_h3_config(dwd, "1.0"), "name": "1.0"}}
             else:  # no Video VAE choice, and no phase 2 noise level: the schedule fixes it
                 del result["system_configs2"], result["switch_threshold"]
         if reference_mode:
@@ -1413,11 +1460,54 @@ class family_handler:
 
     @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):
+        # Model loading applies the selected config later. Validate the same schedule now, without changing the shared definition.
+        if inputs.get("config"):
+            groups = [model_def.get(key) or {} for key in SYSTEM_CONFIG_KEYS]
+            for group, selection in zip(groups, split_config_selection(groups, inputs["config"])):
+                if group.get("_id") in ("video_vae", "pi_release"):
+                    choice = group.get(selection)
+                    if model_def.get("pdd") and selection.startswith(("pi15_", "pi10_", "ultraframe_")):
+                        return "PDD uses its own output heads and schedule. Choose a Video VAE without DWD"
+                    if isinstance(choice, dict) and (choice.get("dwd") or choice.get("dwd_two_phase")):
+                        model_def = {**model_def, **choice}
+                    break
         error = family_handler._validate_generative_settings(base_model_type, model_def, inputs)
         return error if error is not None else _validate_self_refiner(base_model_type, model_def, inputs)
 
     @staticmethod
     def _validate_generative_settings(base_model_type, model_def, inputs):
+        ultra = model_def.get("dwd_two_phase", False)
+        if model_def.get("dwd") or ultra:
+            phases = int(inputs["guidance_phases"])
+            if not ultra and phases > 1:
+                return "pi-H3 DWD requires One Phase. Select One Phase or choose a Video VAE without DWD"
+            if ultra and phases > 1 and (phases != 2 or int(inputs.get("num_inference_steps2", 1)) != 1):
+                return "DWD UltraFrame adds its own high-resolution step. Select One Phase or set Phase 2 Steps to 1"
+            if inputs["sample_solver"] != "euler":
+                return "DWD UltraFrame requires the Euler sampler" if ultra else "pi-H3 DWD requires the Euler sampler"
+            if int(inputs["image_mode"]) or int(inputs["batch_size"]) != 1:
+                return "DWD requires video mode and a batch size of one"
+            if (inputs.get("spatial_upsampling") or "").startswith(X2_VAE_METHOD) or "~" in (inputs["video_prompt_type"] or ""):
+                return "DWD draws the frames directly. Turn off MiniMax H3 VAE upsampling and phase 2 tiling"
+            if (inputs.get("custom_settings") or {}).get(H3_AUDIO_REFINEMENT_SETTING) == "enabled":
+                return "Turn off Audio Refinement when using DWD"
+            loras = inputs.get("activated_loras") or []
+            if extract_loras_side(loras, inputs.get("loras_multipliers") or "")[0]:
+                return "DWD loads its own accelerator. Clear the LoRA Accelerator selection"
+            for lora in loras:
+                name = os.path.basename(str(lora).split("|", 1)[0]).lower()
+                if name.startswith(("minimax_h3_pi_", "minimax_h3_fl2va_pi_", "minimax_h3_ref2va_ultraframe_")) or name in (H3_HYPERFLOW_LORA, H3_REGENERATE_LORA):
+                    return f"DWD loads its own accelerator. Remove {name} from the selected LoRAs"
+            if ultra:
+                # The standalone UltraFrame model takes the low-resolution step count from the form.
+                steps = int(model_def.get("ultraframe_steps", inputs["num_inference_steps"]))
+                if steps not in (2, 3):
+                    return "DWD UltraFrame runs 2 (2+1 Fast) or 3 (3+1 Cinema) low-resolution steps, followed by one high-resolution step"
+                inputs["num_inference_steps2"] = 1
+            else:
+                steps = model_def["dwd"]
+            inputs.update({"num_inference_steps": steps, "flow_shift": 12.0, "guidance_scale": 1.0, "guidance_phases": 2 if ultra else 1,
+                           "custom_sigmas": "", "skip_steps_cache_type": ""})
         if int(inputs["image_mode"]) > 0 and int(inputs["batch_size"]) > 1:  # images denoised together share one schedule and the standard attention
             if int(inputs["guidance_phases"]) > 1:
                 return "MiniMax H3 generates several images at once in one phase: set Number of Images to 1 for two phases"
@@ -1532,16 +1622,6 @@ class family_handler:
             if inputs["sample_solver"] != "euler":
                 return "MiniMax H3 PDD requires the Euler sampler"
             inputs["num_inference_steps"] = required_steps
-        if model_def.get("dwd", 0):
-            if inputs["sample_solver"] != "euler":
-                return "pi-H3 DWD requires the Euler sampler"
-            inputs.update({"num_inference_steps": model_def["dwd"], "flow_shift": 12.0, "guidance_scale": 1.0, "guidance_phases": 1, "custom_sigmas": "", "skip_steps_cache_type": ""})
-        if model_def.get("dwd_two_phase", False):
-            if inputs["sample_solver"] != "euler":
-                return "DWD UltraFrame requires the Euler sampler"
-            if int(inputs["num_inference_steps"]) not in (2, 3):
-                return "DWD UltraFrame runs 2 (2+1 Fast) or 3 (3+1 Cinema) low-resolution steps, followed by one high-resolution step"
-            inputs.update({"num_inference_steps2": 1, "flow_shift": 12.0, "guidance_scale": 1.0, "guidance_phases": 2, "custom_sigmas": "", "skip_steps_cache_type": ""})
         if model_def.get("solarwm", False):
             from shared.utils.world_instructions import split_instructions
             from .solarwm import WORLD_CONTROLS
@@ -1748,10 +1828,14 @@ class family_handler:
     @staticmethod
     def resolve_runtime_model_def(model_def, runtime_context):
         """Resolve Auto once for both asset downloads and model loading."""
-        if "video_vae_file" in model_def or model_def.get("system_configs2", {}).get("_name") not in ("Video VAE", "VAE"):
+        if "video_vae_file" in model_def:
             return model_def
-        if model_def["system_configs2"]["_name"] == "VAE":  # P-H3-Image
+        groups = [model_def.get(key) for key in SYSTEM_CONFIG_KEYS]
+        ids = {group.get("_id", group.get("_name")) for group in groups if isinstance(group, dict)}
+        if "vae_precision" in ids or "VAE" in ids:  # P-H3-Image
             return {**model_def, "video_vae_file": P_H3_IMAGE_VAE_INT8_FILE if runtime_context["transformer_quantization"] == "int8" else P_H3_IMAGE_VAE_FILE}
+        if "video_vae" not in ids and "Video VAE" not in ids:
+            return model_def
         filename = {"int8": VIDEO_VAE_INT8_FILE, "fp8": VIDEO_VAE_FP8MIX_FILE}.get(runtime_context["transformer_quantization"], VIDEO_VAE_FILE)
         return {**model_def, "video_vae_file": filename, "x2_vae_file": X2_VAE_INT8_FILE if filename == VIDEO_VAE_INT8_FILE else X2_VAE_FILE}
 
@@ -1967,7 +2051,7 @@ class family_handler:
         if settings_version < 2.70:
             cache_value = float(ui_defaults.get("skip_steps_multiplier", 0.08))
             ui_defaults["skip_steps_multiplier"] = LEGACY_FIRST_BLOCK_CACHE_THRESHOLDS.get(cache_value, cache_value)
-        if settings_version < 2.69:
+        if settings_version < 2.69 and is_legacy_selection(ui_defaults.get("config")):
             encoder, priority, _, finetune = (str(ui_defaults.get("config", "")).split(",") + [""] * 4)[:4]
             ui_defaults["config"] = ",".join((encoder, "", priority, finetune)).rstrip(",")
         if base_model_type == VIGGLE_ARCHITECTURE:

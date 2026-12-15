@@ -17,6 +17,7 @@ from shared.utils.media_control import inference_checkpoint
 # Modified for WanGP: raw-checkpoint names, MMGP QKV splitting/offload, pruned
 # AdaLN curves, shared attention backends, chunked FFNs, and early tensor release.
 
+from bisect import bisect_right
 import contextlib
 import math
 import time
@@ -76,15 +77,15 @@ def _keyframe_timesteps(keyframes, rows_per_frame):
     return spans
 
 
-def _grouped_video_timestep_rows(timestep, timestep_indices, video_start, target_video_rows, fixed_rows, active):
-    current_row = int(timestep_indices[video_start])
-    if not active or not fixed_rows:
+def _grouped_video_timestep_rows(timestep, timestep_indices, video_slot, video_start, target_video_rows, fixed_rows):
+    current_row = int(timestep_indices[video_slot])
+    if not fixed_rows:
         return timestep, timestep_indices, current_row, [(video_start, video_start + target_video_rows,
                                                           current_row * 3 + MINIMAX_H3_VIDEO_TAG)]
     timestep_count = timestep.shape[0]
     timestep, remap = torch.unique(torch.cat((timestep, timestep.new_tensor([VISUAL_COND_TIMESTEP]))), sorted=True, return_inverse=True)
     timestep_indices = remap[:timestep_count][timestep_indices]
-    current_row, fixed_row = int(timestep_indices[video_start]), int(remap[-1])
+    current_row, fixed_row = int(timestep_indices[video_slot]), int(remap[-1])
     head_rows = [(0, fixed_rows, fixed_row)]
     block_rows = [(video_start, video_start + fixed_rows, fixed_row * 3 + MINIMAX_H3_VIDEO_TAG)]
     if fixed_rows < target_video_rows:
@@ -103,7 +104,85 @@ def _frame_video_timestep_rows(timestep, timestep_indices, sigma_video, target_v
     frame_rows = remap[-frame_timesteps.numel():]
     rows_per_frame = target_video_rows // frame_timesteps.numel()
     head_rows = [(index * rows_per_frame, (index + 1) * rows_per_frame, int(row)) for index, row in enumerate(frame_rows)]
-    return timestep, timestep_indices, head_rows, frame_rows
+    return timestep, timestep_indices, head_rows
+
+
+def _modulation_layout(layout, indices, cuts):
+    """Cache CPU spans by the packed roles and any extra boundaries where video timing can change."""
+    cache = layout.__dict__.setdefault("_modulation_layouts", {})
+    key = (indices, cuts)  # build_row_timesteps reuses the same CPU indices for each keyframe layout
+    if key not in cache:
+        tags = layout.token_tags.clamp_min(0)
+        segments = row_runs(indices * 3 + tags, 0, layout.sequence_length)
+        starts = sorted({start for start, _, _ in segments}.union(cuts))
+        cache[key] = starts, indices[starts], tags[starts], segments
+    return cache[key]
+
+
+def _timestep_plan(layout, sigma_video, sigma_audio, payload, latent_t, rows_per_frame, audio_t, hyperflow, forecasting):
+    """Plan AdaLN and both heads on the CPU. Dynamic remaps only need one representative per constant run."""
+    length = layout.sequence_length
+    video_rows = latent_t * rows_per_frame
+    video_start = length - video_rows
+    audio_index = video_start - audio_t * 2 + min(layout.num_target_condition_audio_latents, max(audio_t - 1, 0))
+    keyframes = _keyframe_timesteps(payload.get("keyframes"), rows_per_frame)
+    grouped = payload.get("target_video_order") is not None
+    fixed = payload.get("target_video_fixed_rows", 0) if grouped and payload.get("target_video_mask_active") else 0
+    per_frame = not grouped and sigma_video.numel() == latent_t and (latent_t > 1 or not forecasting)
+    if not (fixed or per_frame or hyperflow):
+        # The table has a fixed order even when two roles happen to have equal times.
+        # A nearly clean anchor must not set the prefix's noise level.
+        video_time = 1.0 - (sigma_video[0] if sigma_video.numel() == 1 else sigma_video.max())
+        timestep, indices = build_row_timesteps(
+            layout, video_time, 1.0 - sigma_audio.flatten()[0], video_time.clamp_min(VISUAL_COND_TIMESTEP),
+            AUDIO_COND_TIMESTEP, keyframe_timesteps=keyframes)
+        _, _, _, segments = _modulation_layout(layout, indices, ())
+        if grouped:  # an inactive mask still uses the first target row for the whole video
+            segments = [seg for seg in segments if seg[0] < video_start]
+            segments.append((video_start, length, int(indices[video_start]) * 3 + MINIMAX_H3_VIDEO_TAG))
+        return timestep, None, int(indices[video_start]), int(indices[audio_index]), segments
+
+    # These variants sort by actual times. Read the small schedule together, before projecting the input.
+    schedule = [sigma_video, sigma_audio.flatten()[:1]]
+    if hyperflow:
+        schedule.extend(value.reshape(1) for value in payload["endpoint_sigmas"])
+    times = torch.cat(schedule).cpu()
+    sigma_video = times[:sigma_video.numel()]
+    video_time = float(1.0 - sigma_video.max())
+    condition_time = max(video_time, VISUAL_COND_TIMESTEP)
+    timestep, indices = build_row_timesteps(
+        layout, video_time, float(1.0 - times[sigma_video.numel()]), condition_time, AUDIO_COND_TIMESTEP, keyframe_timesteps=keyframes)
+    cuts = ()
+    if hyperflow:
+        if per_frame:
+            cuts = tuple(range(video_start, length, rows_per_frame))
+        else:
+            cuts = (video_start, video_start + fixed) if 0 < fixed < video_rows else (video_start,)
+    starts, rows, tags, _ = _modulation_layout(layout, indices, cuts)
+    video_slot = bisect_right(starts, video_start) - 1
+    video_head = int(rows[video_slot])
+    overrides = []
+    if grouped:
+        timestep, rows, video_head, overrides = _grouped_video_timestep_rows(
+            timestep, rows, video_slot, video_start, video_rows, fixed)
+    elif per_frame:
+        timestep, rows, video_head = _frame_video_timestep_rows(timestep, rows, sigma_video, video_rows)
+        overrides = [(video_start + start, video_start + stop, row * 3 + MINIMAX_H3_VIDEO_TAG) for start, stop, row in video_head]
+    endpoints = None
+    if hyperflow:
+        pinned = [(start, stop, value) for start, stop, row in overrides if (value := float(timestep[row // 3])) != video_time]
+        timestep, endpoints, rows = two_time_rows(
+            layout, timestep, rows, (1.0 - float(times[-2]), 1.0 - float(times[-1])), condition_time, keyframes, pinned, row_starts=starts)
+    # Equal times can merge neighboring spans. Keep explicit frame and mask overrides separate on the single-time path.
+    bounds = starts + [length]
+    segments = [(bounds[a], bounds[b], row) for a, b, row in row_runs(rows * 3 + tags, 0, len(starts))]
+    if hyperflow:
+        runs = [(bounds[a + video_slot] - video_start, bounds[b + video_slot] - video_start, row)
+                for a, b, row in row_runs(rows, video_slot, len(starts))]
+        video_head = runs[0][2] if len(runs) == 1 else runs
+    elif overrides:
+        segments = [seg for seg in segments if seg[0] < video_start] + overrides
+    return timestep, endpoints, video_head, int(rows[bisect_right(starts, audio_index) - 1]), segments
 
 
 def pack_audio(latent):
@@ -803,6 +882,7 @@ class MiniMaxH3Model(nn.Module):
         if payload.get("layout_signature") == signature:
             return payload["layout"]
         with torch.device("cpu"):
+            text_tags = text_tags.cpu()
             video_time_scale = 24.0 / payload["fps"]
             anchors = tuple((keyframe["anchor"], keyframe["latent_frame_count"], keyframe.get("frame_index"))
                             for keyframe in payload.get("keyframes") or ())
@@ -917,10 +997,8 @@ class MiniMaxH3Model(nn.Module):
         sigma_video = sigma_video.flatten()
         if sigma_video.numel() not in (1, latent_t):
             raise ValueError(f"MiniMax H3 received {sigma_video.numel()} video sigmas for {latent_t} latent frames")
-        # A nearly clean anchor (known frames of a ControlNet or a Remake window) must not set the text/audio prefix's noise level.
-        base_video_sigma = sigma_video.max()
         audio_t = audio_x.shape[-1]
-        text_tags = payload["text_token_tags"].view(-1).cpu()
+        text_tags = payload["text_token_tags"].view(-1)
         layout = self._layout(text_tags, latent_t, latent_h, latent_w, audio_t, payload)
         # reference compression: the model's own LoRA on the rows of the pruned references' pictures and videos
         reference_lora = payload.get("reference_lora")
@@ -929,38 +1007,25 @@ class MiniMaxH3Model(nn.Module):
             self.own_lora_rows = (reference_lora, *layout.reference_visual_span, offload.own_lora_multiplier(self, reference_lora))
         target_video_order = payload.get("target_video_order")
         target_video_inverse_order = payload.get("target_video_inverse_order")
-        target_video_fixed_rows = payload.get("target_video_fixed_rows", 0)
-        target_video_mask_active = payload.get("target_video_mask_active", False)
-
-        if spectrum is not None and spectrum.forecasting:
-            timestep, timestep_indices = build_row_timesteps(
-                layout,
-                float(1.0 - base_video_sigma),
-                float(1.0 - sigma_audio.flatten()[0]),
-                max(float(1.0 - base_video_sigma), VISUAL_COND_TIMESTEP),
-                AUDIO_COND_TIMESTEP,
-                keyframe_timesteps=_keyframe_timesteps(payload.get("keyframes"), latent_h // self.patch_size[1] * (latent_w // self.patch_size[2])),
-            )
-            timestep, timestep_indices = timestep.to(device), timestep_indices.to(device)
-            target_video_rows = latent_t * (latent_h // self.patch_size[1]) * (latent_w // self.patch_size[2])
-            target_audio_rows = audio_t * 2
-            video_start = layout.sequence_length - target_video_rows
-            audio_start = video_start - target_audio_rows
-            if target_video_order is None:
-                video_row = int(timestep_indices[video_start])
-            else:
-                timestep, timestep_indices, video_row, _ = _grouped_video_timestep_rows(
-                    timestep, timestep_indices, video_start, target_video_rows,
-                    target_video_fixed_rows, target_video_mask_active)
-            if target_video_order is None and sigma_video.numel() > 1:
-                timestep, timestep_indices, video_row, _ = _frame_video_timestep_rows(timestep, timestep_indices, sigma_video, target_video_rows)
+        rows_per_frame = (latent_h // self.patch_size[1]) * (latent_w // self.patch_size[2])
+        target_video_rows, target_audio_rows = latent_t * rows_per_frame, audio_t * 2
+        video_start = layout.sequence_length - target_video_rows
+        audio_start = video_start - target_audio_rows
+        forecasting = spectrum is not None and spectrum.forecasting
+        lora_offsets = payload.get("hyperflow_lora")
+        hyperflow = not forecasting and (self.endpoint_gate is not None or lora_offsets is not None)
+        timestep, endpoints, video_head_row, audio_row, segments = _timestep_plan(
+            layout, sigma_video, sigma_audio, payload, latent_t, rows_per_frame, audio_t, hyperflow, forecasting)
+        offset_rows = lora_offsets[0].rows(timestep, endpoints) if hyperflow and lora_offsets is not None else None
+        timestep = timestep.to(device, non_blocking=True)
+        if endpoints is not None and lora_offsets is None:
+            endpoints = endpoints.to(device, non_blocking=True)
+        if forecasting:
             temb = self._time_embedding(timestep)
-            audio_row = int(timestep_indices[audio_start + min(layout.num_target_condition_audio_latents,
-                                                               max(audio_t - 1, 0))])
             hidden = spectrum.predict(device, dtype, self._check_interrupt)
-            video, audio = self.final_layer([hidden], temb, (target_audio_rows, target_audio_rows + target_video_rows, video_row),
+            video, audio = self.final_layer([hidden], temb, (target_audio_rows, target_audio_rows + target_video_rows, video_head_row),
                                             (0, target_audio_rows, audio_row))
-            del temb, timestep_indices
+            del temb
             if target_video_inverse_order is not None:
                 video = video.index_select(0, target_video_inverse_order)
             video = _to_dtype([video], video_dtype)
@@ -996,61 +1061,12 @@ class MiniMaxH3Model(nn.Module):
         else:
             video_x = audio_x = None
 
-        video_time = float(1.0 - base_video_sigma)
-        condition_video_time = max(video_time, VISUAL_COND_TIMESTEP)
-        keyframe_times = _keyframe_timesteps(payload.get("keyframes"), latent_h // self.patch_size[1] * (latent_w // self.patch_size[2]))
-        timestep, timestep_indices = build_row_timesteps(
-            layout,
-            video_time,
-            float(1.0 - sigma_audio.flatten()[0]),
-            condition_video_time,
-            AUDIO_COND_TIMESTEP,
-            keyframe_timesteps=keyframe_times,
-        )
-        timestep, timestep_indices = timestep.to(device), timestep_indices.to(device)
-        target_video_rows = latent_t * (latent_h // self.patch_size[1]) * (latent_w // self.patch_size[2])
-        video_start = layout.sequence_length - target_video_rows
-        video_head_row = int(timestep_indices[video_start])
-        frame_rows = grouped_segments = None
-        if target_video_order is not None:
-            timestep, timestep_indices, video_head_row, grouped_segments = _grouped_video_timestep_rows(
-                timestep, timestep_indices, video_start, target_video_rows,
-                target_video_fixed_rows, target_video_mask_active)
-        elif sigma_video.numel() == latent_t:
-            timestep, timestep_indices, video_head_row, frame_rows = _frame_video_timestep_rows(timestep, timestep_indices, sigma_video, target_video_rows)
-        endpoints = None
-        lora_offsets = payload.get("hyperflow_lora")  # (LoraAdaLNOffsets, multiplier): HyperFlow's 8-step LoRA on a pruned model
-        if self.endpoint_gate is not None or lora_offsets is not None:  # HyperFlow: one (t, r) pair per row; rows pinned at their own noise level (fixed, anchored) keep r = t
-            rows_per_frame = target_video_rows // latent_t
-            spans = (grouped_segments if grouped_segments is not None else
-                     [(video_start + index * rows_per_frame, video_start + (index + 1) * rows_per_frame, int(row) * 3) for index, row in enumerate(frame_rows)]
-                     if frame_rows is not None else [])
-            pinned = [(start, stop, value) for start, stop, row in spans if (value := float(timestep[row // 3])) != video_time]
-            video_endpoint, audio_endpoint = payload["endpoint_sigmas"]
-            timestep, endpoints, timestep_indices = two_time_rows(layout, timestep, timestep_indices, (1.0 - float(video_endpoint), 1.0 - float(audio_endpoint)),
-                                                                  condition_video_time, keyframe_times, pinned)
-            frame_rows = grouped_segments = None
-            runs = row_runs(timestep_indices, video_start, layout.sequence_length)
-            video_head_row = runs[0][2] if len(runs) == 1 else runs
-        adaln_indices = timestep_indices * 3 + layout.token_tags.to(device).clamp_min(0)
-        changes = torch.cat((torch.ones(1, dtype=torch.bool, device=device), adaln_indices[1:] != adaln_indices[:-1],
-                             torch.ones(1, dtype=torch.bool, device=device))).nonzero().flatten()
-        segments = [(int(changes[index]), int(changes[index + 1]), int(adaln_indices[changes[index]]))
-                    for index in range(changes.numel() - 1)]
-        if frame_rows is not None:
-            segments = [segment for segment in segments if segment[0] < video_start]
-            rows_per_frame = target_video_rows // latent_t
-            segments.extend((video_start + index * rows_per_frame, video_start + (index + 1) * rows_per_frame,
-                             int(row) * 3 + MINIMAX_H3_VIDEO_TAG) for index, row in enumerate(frame_rows))
-        elif grouped_segments is not None:
-            segments = [segment for segment in segments if segment[0] < video_start]
-            segments.extend(grouped_segments)
         if batch > 1:  # the same spans in the rows of every image
             segments = [(start + item * layout.sequence_length, stop + item * layout.sequence_length, row) for item in range(batch) for start, stop, row in segments]
         block_offsets = final_temb = None
         if lora_offsets is not None:  # the pruned curve at t, each block's AdaLN offsets of the rows' (t, r) pairs in extra columns
             temb = self._time_embedding(timestep)
-            block_offsets, final_offsets = lora_offsets[0].gather(lora_offsets[0].rows(timestep, endpoints), lora_offsets[1], device)
+            block_offsets, final_offsets = lora_offsets[0].gather(offset_rows, lora_offsets[1], device)
             final_temb = torch.cat((temb, final_offsets.to(temb.dtype)), dim=1)
             del final_offsets
         else:
@@ -1067,9 +1083,6 @@ class MiniMaxH3Model(nn.Module):
                 del target_rope
             payload["rope"] = rope
             del positions, frequencies
-        del adaln_indices, changes
-        target_audio_rows = audio_t * 2
-        audio_start = video_start - target_audio_rows
         mode = offload.shared_state.get("_attention")
         self.sol_attention.update(layout.video_indices[layout.num_condition_video_rows], payload["attention_sparsity"], mode,
                                   (latent_t, latent_h // self.patch_size[1], latent_w // self.patch_size[2]), device, self)
@@ -1150,8 +1163,6 @@ class MiniMaxH3Model(nn.Module):
                     first_block_cache.apply_tail_residual(hidden[audio_start:])
                 control_list = None
 
-        audio_row = int(timestep_indices[audio_start + min(layout.num_target_condition_audio_latents,
-                                                           max(audio_t - 1, 0))])
         if spectrum is not None:
             spectrum.observe(hidden[audio_start:], target_audio_rows, self._check_interrupt)
         dwd_convert = payload.pop("dwd_convert", None)  # the last step of a DWD model: its head reads the video rows the final layer is about to consume
@@ -1171,7 +1182,7 @@ class MiniMaxH3Model(nn.Module):
             rows = None
             video, audios = torch.cat([output[0] for output in outputs]), [output[1] for output in outputs]
             del outputs
-        del temb, ref2va_temb, rope, timestep_indices, block_offsets, final_temb, final_input
+        del temb, ref2va_temb, rope, block_offsets, final_temb, final_input
         if target_video_inverse_order is not None:
             video = video.index_select(0, target_video_inverse_order)
         video = _to_dtype([video], video_dtype)

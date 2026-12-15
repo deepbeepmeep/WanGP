@@ -32,6 +32,7 @@ from shared.utils.utils import get_video_info
 from shared.utils.media_settings import read_media_settings
 from shared.utils.virtual_media import VIEW_FOLDER, parse_virtual_media_path, read_view, write_view
 from shared.deepy.config import (
+    LocalEngine,
     DEEPY_AUTO_CANCEL_QUEUE_TASKS_DEFAULT,
     DEEPY_AUTO_CANCEL_QUEUE_TASKS_KEY,
     DEEPY_COMPACTION_SUMMARIZE_MIN_TOKENS,
@@ -559,6 +560,8 @@ class AssistantSessionState:
     gallery_workspace_id: str = ""
     plugin_instructions: str = ""  # a plugin job's instructions, added to Deepy Prime's system prompt for the job only
     plugin_thinking: bool = True  # a plugin job's requests think first (its run(thinking=...)); the user's always do
+    plugin_engine: LocalEngine | None = None  # transient, never a saved session or server preference
+    plugin_timings: Any = field(default=None, repr=False)  # the active job's bounded timing history, never text or token IDs
     shared_memory: bool | str = True  # Prime's notes kept across sessions: the user's (True, when enabled), none, or a plugin job's own folder (its run(shared_memory=...))
     assistant_name: str = ""  # the session's own name and personality (saved with it), instead of Deepy's: see controller._build_session_system_prompt
     assistant_persona: str = ""
@@ -7100,6 +7103,9 @@ class AssistantEngine:
         elapsed = max(0.0, float(elapsed_seconds or 0.0))
         if tokens <= 0 or elapsed <= 0.0:
             return
+        if self.session.plugin_timings is not None:
+            end = time.perf_counter()
+            self.session.plugin_timings.append(("prefill", end - elapsed, end, tokens))
         self.session.prefill_speed_window.add(tokens, elapsed)
 
     def _record_generation_metrics(self, token_count: int, elapsed_seconds: float) -> None:
@@ -10379,6 +10385,7 @@ class AssistantEngine:
                                     "resume_action": resume_action,
                                 },
                             }, pass_number=model_passes + 1)
+                        action_started = time.perf_counter()
                         result = self.runtime.generate_action(
                             phase=action_phase,
                             seed=current_seed,
@@ -10396,6 +10403,8 @@ class AssistantEngine:
                             remaining_action_tokens=remaining_action_tokens,
                             resume_action=resume_action,
                         )
+                        if self.session.plugin_timings is not None:
+                            self.session.plugin_timings.append((action_phase, action_started, time.perf_counter(), result.token_count))
                     finally:
                         finish_assistant_thought(self.session)
                         self._finish_stream_pass(None if result is None else result.token_count)
@@ -10486,7 +10495,9 @@ class AssistantEngine:
                     self._append_tool_message({"status": "error", "error_type": "answer_repetition", "error": "Your answer kept repeating the same text: it was cut after one copy.",
                                                "runtime_update": "Do not write that text again. Continue the user's task from where it stands, in plain words."})
                     checkpoint_assistant_turn(self.session)
-                    self._canonicalize_context(sync_runtime="record_only")
+                    # The live sequence still contains the discarded repetitions. Rewind the cache and keep the
+                    # shortened answer and warning pending, even on a first turn with no saved prefix.
+                    self._restore_turn_start_snapshot(preserve_current_turn_messages=True)
                     self._append_loop_runtime_update("The answer kept repeating the same text: it was cut, and Deepy goes on with the task.")
                     self._reset_action_stream_state()
                     action_phase = "thought" if self.thinking_enabled else "statement"

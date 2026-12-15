@@ -1,15 +1,24 @@
 // Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 // Avatar page: the stage (one avatar, or a group of up to three), the conversation, the push-to-talk microphone and the cast editor.
-import { AvatarPlayer, audioContext } from './player.js';
+import { AvatarPlayer, SpeechQueue, audioContext, setPlaybackPaused } from './player.js';
 import { openMedia } from '../media_viewer.js';
 
 const params = new URLSearchParams(location.search);
 const state = {
-  embedded: params.has('embedded'), config: null, avatars: [], voices: [], resolutions: [], kvCaches: [], memoryProfiles: [], weightsChoices: [], textEncoderChoices: [], upscalingChoices: [], playbackChoices: [], memoryChoices: [], whileWorkingChoices: [], memory: { notes: [], deepy_shared: false }, maxGroup: 3, conversations: {}, groupConversations: [], status: { phase: 'idle', text: '' },
+  embedded: params.has('embedded'), config: null, avatars: [], voices: [], resolutions: [], kvCaches: [], memoryProfiles: [], weightsChoices: [], textEncoderChoices: [], upscalingChoices: [], memoryChoices: [], whileWorkingChoices: [], memory: { notes: [], deepy_shared: false }, maxGroup: 3, conversations: {}, groupConversations: [], status: { phase: 'idle', text: '' },
   session: null, transcript: [], streams: {}, speaking: null, audible: new Set(), revealing: new Map(), lineSeconds: {}, seenLines: new Set(), table: {}, tableSeen: null, lag: null, stats: '', deepy: { text: '', progress: null }, clips: [], menu: null,
   recording: null, editing: null, castDraft: null, error: '',
 };
 const players = {};  // avatar id -> AvatarPlayer
+const playback = new SpeechQueue((id, avatar) => {
+  players[avatar]?.forgetLine(id);
+  state.revealing.delete(id);
+  refreshReplayButtons();
+  refreshTranscript();
+  refreshStatus();
+  reportPlayback();
+});
+const discardedStreams = new Set();
 const app = document.getElementById('app');
 const ICONS = {
   logo: '<path d="M12 3a6 6 0 0 1 6 6v1a6 6 0 0 1-12 0V9a6 6 0 0 1 6-6Z"/><path d="M4 21a8 8 0 0 1 16 0"/><path d="M9.5 10.5a3 3 0 0 0 5 0"/>',
@@ -19,6 +28,8 @@ const ICONS = {
   gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  eject: '<path d="M3 15 12 4l9 11H3Z"/><rect x="3" y="18" width="18" height="2" rx="1"/>',
+  rewind: '<path d="M11 5 2 12l9 7zM22 5l-9 7 9 7z"/>',
   replay: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M10 9v6l5-3-5-3Z"/>',
   list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
   trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
@@ -77,30 +88,62 @@ window.addEventListener('focus', applyTheme);
 // ------------------------------------------------------------------------------------------------------------------------------ state
 
 function applyState(data) {
-  if (data.config) state.config = data.config;
+  if (data.config) {
+    if (state.config && JSON.stringify(state.config) !== JSON.stringify(data.config)) {
+      Object.values(players).forEach(player => player.resetPacing());
+      state.lag = null;
+      state.stats = '';
+      inputClock = null;
+    }
+    state.config = data.config;
+  }
   if (data.avatars) state.avatars = data.avatars;
   if (data.voices) state.voices = data.voices;
   if (data.resolutions) state.resolutions = data.resolutions;
   if (data.kv_caches) state.kvCaches = data.kv_caches;
+  if (data.deepy_engine_choices) state.deepyEngineChoices = data.deepy_engine_choices;
+  if (data.voice_choices) state.voiceChoices = data.voice_choices;
+  if (data.idle_auto) state.idleAuto = data.idle_auto;
+  if (data.idle_choices) state.idleChoices = data.idle_choices;
   if (data.memory_profiles) state.memoryProfiles = data.memory_profiles;
   if (data.memory_choices) state.memoryChoices = data.memory_choices;
   if (data.while_working_choices) state.whileWorkingChoices = data.while_working_choices;
   if (data.weights_choices) state.weightsChoices = data.weights_choices;
   if (data.upscaling_choices) state.upscalingChoices = data.upscaling_choices;
-  if (data.playback_choices) state.playbackChoices = data.playback_choices;
   if (data.text_encoder_choices) state.textEncoderChoices = data.text_encoder_choices;
   if ('start_advice' in data) state.startAdvice = data.start_advice;
   if (data.max_group) state.maxGroup = data.max_group;
   if (data.you) state.you = data.you;
   if (data.user_voices) state.userVoices = data.user_voices;
   if ('export' in data) state.export = data.export;
+  if ('transformer_loaded' in data) state.transformerLoaded = data.transformer_loaded;
   if (data.conversations) state.conversations = data.conversations;
   if (data.group_conversations) state.groupConversations = data.group_conversations;
   if (data.status) state.status = data.status;
   if ('session' in data) state.ready = Boolean(data.session?.alive && data.session.ready);  // (each session's own: a new one loads again)
   if ('session' in data) {
+    if (state.session && (!data.session?.alive || data.session.conversation !== state.session.conversation)) {
+      tableLaunch++;
+      window.WanGPAppPlayer?.close();
+      playback.lines.clear();
+      state.revealing.clear();
+      discardedStreams.clear();
+      for (const player of Object.values(players)) player.discard();
+    }
     state.session = data.session;
-    if (!data.session?.alive) { state.revealing.clear(); state.ending = false; }  // (a line cut short by the session's end shows whole)
+    setPlaybackPaused(Boolean(data.session?.alive && data.session.paused));
+    if (!data.session?.alive) {
+      state.revealing.clear();
+      playback.lines.clear();
+      discardedStreams.clear();
+      state.ending = false;
+      for (const [id, player] of Object.entries(players)) {
+        player.silence();
+        player.close();
+        player.dropSpare();
+        delete players[id];
+      }
+    }
     if (data.session) {
       state.transcript = data.session.transcript || [];
       state.streams = { ...data.session.streams };
@@ -148,7 +191,7 @@ async function viewConversation(id) {
 
 const live = () => Boolean(state.session && state.session.alive);
 // the start card stays while a session launches (the voice, Deepy and the avatar loading, the greeting prepared): nothing can be done yet
-const READY_PHASES = ['speaking', 'preparing', 'listening', 'hearing', 'paused'];
+const READY_PHASES = ['speaking', 'listening', 'hearing', 'paused'];
 const castIds = () => live() ? state.session.cast : state.config.mode === 'group' ? state.config.group : [state.config.solo];
 
 // ------------------------------------------------------------------------------------------------------------------------------ render
@@ -170,7 +213,8 @@ function render() {
       ${state.config.mode === 'solo' ? `<div class="cast-strip" id="cast-strip">${state.avatars.map(a => `<button class="${castIds().includes(a.id) ? 'on' : ''}" data-switch="${esc(a.id)}" title="${live() ? `Talk with ${esc(a.name)}` : esc(a.name)}"><img src="${esc(a.portrait_url)}" alt=""></button>`).join('')}</div>` : ''}
       <div class="grow"></div>
       ${live() ? `<span id="pause-slot">${pauseButtonHtml()}</span>` : ''}
-      ${live() ? `<button class="btn small danger" id="end" title="End Session" ${state.ending ? 'disabled' : ''}>${icon('stop')}<span class="btn-text">${state.ending ? 'Ending…' : 'End Session'}</span></button>` : ''}
+      ${live() ? `<button class="btn small danger" id="end" title="Return to the cast and keep the models loaded" ${state.ending ? 'disabled' : ''}>${icon('stop')}<span class="btn-text">${state.ending ? 'Ending…' : 'End Session'}</span></button>` : ''}
+      ${live() || (state.status.phase === 'idle' && state.transformerLoaded) ? `<button class="btn small" id="unload-transformer" aria-label="Unload" title="${live() ? 'End the session and unload' : 'Unload'} the Vidu transformer, refiner and text encoder from memory" ${state.ending ? 'disabled' : ''}>${icon('eject')}<span class="btn-text">Unload</span></button>` : ''}
       <button class="btn ghost" id="guide" title="How the Avatar works">${icon('help')}<span class="btn-text">Guide</span></button>
       <button class="btn ghost icon" id="you" title="About You">${icon('user')}</button>
       <button class="btn ghost icon" id="cast" title="Cast and avatars">${icon('users')}</button>
@@ -203,8 +247,9 @@ function render() {
       </aside>
     </div>`;
   bind();
-  bindTables();
-  attachPlayers(cast);
+  bindTables(document.getElementById('stage'));
+  bindTables(document.getElementById('transcript'));
+  if (live()) attachPlayers(cast);
   cast.forEach(avatar => tableItems(avatar.id).forEach(item => state.tableSeen?.add(item.key)));
   const transcript = document.getElementById('transcript');
   transcript.scrollTop = transcript.scrollHeight;
@@ -226,16 +271,19 @@ function seatHtml(avatar) {
   return `<div class="seat ${items.length ? 'tabled' : ''}" data-seat="${esc(avatar.id)}" style="--ar: ${cardAspect(avatar)}">${tileHtml(avatar)}<div class="table" data-table="${esc(avatar.id)}">${tableHtml(items)}</div></div>`;
 }
 
+let tableLaunch = 0;
 const tableItems = id => live() ? state.table[id] || [] : [];
-const tableUrl = item => `api/table/${encodeURIComponent(state.session.conversation)}/${encodeURIComponent(item.key)}`;
+const tableUrl = item => `api/table/${encodeURIComponent(viewedId())}/${encodeURIComponent(item.key)}`;
 
-function tableHtml(items) {
+function tableHtml(items, chat = false) {
   return items.map(item => {
-    const url = tableUrl(item), arriving = state.tableSeen && !state.tableSeen.has(item.key);
-    const thumb = item.kind === 'image' ? `<img src="${url}" alt="" draggable="false">`
+    const url = tableUrl(item), arriving = !chat && state.tableSeen && !state.tableSeen.has(item.key);
+    const thumb = item.kind === 'app' ? `<img src="${url}/preview" alt="" draggable="false"><span class="table-app-name">${esc(item.name)}</span><span class="table-app-play">${icon('play')} Play</span>`
+      : chat && ['video', 'image'].includes(item.kind) ? `<img src="${url}/thumbnail" loading="lazy" decoding="async" alt="" draggable="false"><span class="table-app-name">${esc(item.name)}</span>${item.kind === 'video' ? `<span class="table-play">${icon('play')}</span>` : ''}`
+      : item.kind === 'image' ? `<img src="${url}" alt="" draggable="false">`
       : item.kind === 'video' ? `<video src="${url}#t=0.1" muted playsinline preload="metadata"></video><span class="table-play">${icon('play')}</span>`
       : `<div class="table-file">${icon(item.kind === 'audio' ? 'music' : 'file')}<span>${esc(item.name)}</span></div>`;
-    return `<div class="table-item ${arriving ? 'arriving' : ''}" data-item="${esc(item.key)}" title="${esc(item.name)}" role="button" tabindex="0">${thumb}
+    return `<div class="table-item ${arriving ? 'arriving' : ''}" data-item="${esc(item.key)}" title="${item.kind === 'app' ? 'Play ' : ''}${esc(item.name)}" aria-label="${item.kind === 'app' ? 'Play ' : ''}${esc(item.name)}" role="button" tabindex="0">${thumb}
       <button class="keep" data-keep="${esc(item.key)}" title="Copy to my WanGP gallery" aria-label="Copy to my WanGP gallery">${icon('keep')}</button></div>`;
   }).join('');
 }
@@ -258,18 +306,48 @@ async function keepMedia(item, button) {
   finally { if (button) button.disabled = false; }
 }
 
-function bindTables() {
-  const stage = document.getElementById('stage');
+function appReport(text) {
+  const input = document.getElementById('text');
+  if (!input) return;
+  input.value = text + input.value;
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+async function playTableApp(item, card) {
+  if (card.hasAttribute('aria-busy')) return;
+  if (!window.WanGPAppPlayer?.openApp) return toast('Restart WanGP and refresh Avatar to play apps here.', 'error');
+  const launch = ++tableLaunch, url = tableUrl(item);
+  card.setAttribute('aria-busy', 'true');
+  try {
+    const app = await call('POST', `${url}/app`);
+    if (launch !== tableLaunch || !card.isConnected) return;
+    if (!window.WanGPAppPlayer.openApp({ ...app, downloadUrl: url, onReport: appReport })) {
+      toast('The app player is unavailable. Refresh the Avatar page.', 'error');
+    }
+  } catch (error) {
+    if (launch === tableLaunch) toast(error.message, 'error');
+  } finally { card.removeAttribute('aria-busy'); }
+}
+
+function bindTables(stage) {
   if (!stage) return;
+  stage.addEventListener('error', event => {
+    if (event.target.matches?.('.table-item img') && event.target.parentElement.querySelector('.table-app-name')) event.target.hidden = true;
+  }, true);
   const find = element => {
     const seat = element.closest('.seat'), key = element.closest('[data-item]')?.dataset.item;
-    const items = seat ? tableItems(seat.dataset.seat) : [];
+    const id = element.closest('.msg')?.dataset.id;
+    const items = seat ? tableItems(seat.dataset.seat) : state.transcript.find(entry => entry.id === id)?.items || [];
     return { items, item: items.find(item => item.key === key) };
   };
   const open = element => {
     const { items, item } = find(element);
     if (!item) return;
-    openMedia({ ...item, url: tableUrl(item) }, { items: items.map(entry => ({ ...entry, url: tableUrl(entry) })), root: document.getElementById('overlay-root'),
+    if (item.kind === 'app') return playTableApp(item, element.closest('[data-item]'));
+    tableLaunch++;
+    openMedia({ ...item, url: tableUrl(item) }, { items: items.filter(entry => entry.kind !== 'app').map(entry => ({ ...entry, url: tableUrl(entry) })), root: document.getElementById('overlay-root'),
       actions: [{ label: 'Keep', title: 'Copy to my WanGP gallery', icon: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS.keep}</svg>`, run: (shown, button) => keepMedia(shown, button) }] });
   };
   stage.addEventListener('click', event => {
@@ -277,11 +355,17 @@ function bindTables() {
     if (keep) { event.stopPropagation(); const { item } = find(keep); if (item) keepMedia(item, keep); return; }
     if (event.target.closest('[data-item]')) open(event.target);
   });
-  stage.addEventListener('keydown', event => { if ((event.key === 'Enter' || event.key === ' ') && event.target.matches('[data-item]')) { event.preventDefault(); open(event.target); } });
+  stage.addEventListener('keydown', event => {
+    if ((event.key === 'Enter' || event.key === ' ') && event.target.matches('[data-item]')) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) open(event.target);
+    }
+  });
 }
 
 function tileHtml(avatar) {
-  const clips = state.clips.filter(clip => clip.avatar === avatar.id);
+  const clips = state.clips.filter(clip => clip.avatar === avatar.id && !playback.lines.has(clip.id));
   return `<div class="tile ${state.audible.has(avatar.id) ? 'speaking' : ''}" data-avatar="${esc(avatar.id)}" style="--ar: ${cardAspect(avatar)}">
       <img src="${esc(avatar.portrait_url)}" alt=""><canvas></canvas>
       <div class="name"><span class="live-dot"></span>${esc(avatar.name)}</div>
@@ -295,7 +379,7 @@ const dayText = (seconds) => new Date(seconds * 1000).toLocaleString([], { month
 function statusBarHtml(cast) {
   return `<div class="statusbar">
       <div class="status-row" id="status-avatar" data-phase="${state.status.phase}"><span class="dot"></span><span id="status-avatar-text">${esc(phaseText(cast))}</span>
-        <span class="dots">${['thinking', 'loading', 'waking', 'hearing', 'preparing'].includes(state.status.phase) ? '…' : ''}</span><div class="grow"></div><span class="lag" id="lag">${lagText()}</span></div>
+        <span class="dots">${['thinking', 'loading', 'waking', 'hearing'].includes(state.status.phase) ? '…' : ''}</span><div class="grow"></div><span class="lag" id="lag">${lagText()}</span></div>
       <div class="status-row deepy" id="status-deepy">${deepyRowHtml()}</div></div>`;
 }
 
@@ -356,18 +440,38 @@ function pickerHtml() {
 // a character's line shows from its first words heard, its text as they are heard (state.revealing: hidden, or the characters shown)
 const shownLines = () => state.transcript.filter(entry => !state.revealing.get(entry.id)?.hidden);
 const emptyNoteHtml = () => `<div class="empty-note">${live() ? 'Say hello: hold the button or type below.' : 'The conversation shows here.'}</div>`;
-const lineText = entry => { const reveal = state.revealing.get(entry.id); return reveal ? entry.text.slice(0, reveal.chars) : entry.text; };
+const lineChars = entry => state.revealing.get(entry.id)?.chars ?? entry.text.length;
+// the characters heard, then the rest of the word being said, invisible: the word takes its place on its line from its first letter (shown
+// letter by letter, it was written at the end of a line, then moved to the next one once it no longer fitted)
+const unsaidHtml = (text, chars) => { const rest = text.slice(chars).match(/^\S*/)[0]; return rest ? `<span class="unsaid">${esc(rest)}</span>` : ''; };
+function showLine(bubble, entry, chars) {
+  if (bubble.dataset.chars === String(chars)) return;
+  bubble.dataset.chars = chars;
+  bubble.innerHTML = esc(entry.text.slice(0, chars)) + unsaidHtml(entry.text, chars);
+}
 
 function messageHtml(entry) {  // a message rises in once: drawn again (the page redrawn), it is "seen" and stays still
   const avatar = entry.avatar ? avatarById(entry.avatar) : null;
   const seen = state.seenLines.has(entry.id);
   state.seenLines.add(entry.id);
+  const chars = lineChars(entry);
+  if (entry.role === 'media') {
+    return `<div class="msg ${seen ? 'seen' : ''}" data-id="${esc(entry.id)}">${avatar ? `<img src="${esc(avatar.portrait_url)}" alt="">` : ''}
+      <div><div class="who">${esc(entry.name)}</div><div class="chat-media">${tableHtml(entry.items, true)}</div></div></div>`;
+  }
   return `<div class="msg ${entry.role === 'user' ? 'user' : ''} ${seen ? 'seen' : ''}" data-id="${esc(entry.id)}">${avatar ? `<img src="${esc(avatar.portrait_url)}" alt="">` : ''}
-      <div><div class="who">${esc(entry.name)}</div><div class="bubble" data-line="${esc(entry.id)}">${esc(lineText(entry))}</div></div>${replayLineHtml(entry)}</div>`;
+      <div><div class="who">${esc(entry.name)}</div><div class="bubble-box"><div class="bubble" data-line="${esc(entry.id)}" data-chars="${chars}">${esc(entry.text.slice(0, chars))}${unsaidHtml(entry.text, chars)}</div>${replayLineHtml(entry)}</div></div></div>`;
 }
 
-const replayLineHtml = (entry) => entry.role === 'avatar' && state.clips.some(clip => clip.id === entry.id)
-  ? `<button class="msg-replay" data-replay-line="${esc(entry.id)}" title="Replay this line">${icon('replay')}</button>` : '';
+function replayLineHtml(entry) {
+  const id = esc(entry.id);
+  if (entry.role === 'user') {
+    return `<button class="msg-replay msg-retry" data-replay-request="${id}" title="Replay this request for a new response" aria-label="Replay this request for a new response">${icon('replay')}</button>
+      <button class="msg-replay msg-rewind" data-rewind="${id}" title="Rewind to before this request" aria-label="Rewind to before this request">${icon('rewind')}</button>`;
+  }
+  return entry.role === 'avatar' && !playback.lines.has(entry.id) && state.clips.some(clip => clip.id === entry.id)
+    ? `<button class="msg-replay" data-replay-line="${id}" title="Replay this line">${icon('replay')}</button>` : '';
+}
 
 function replayLine(id) {
   const clip = state.clips.find(item => item.id === id);
@@ -396,6 +500,8 @@ function lineHeard(line) {  // its first words are heard: the line shows, its te
 
 function lineAudio(line, seconds) {  // the length of a line's speech: its text ends with it (none made: whole now; a line never heard shows after it)
   state.lineSeconds[line] = seconds;
+  playback.duration(line, seconds);
+  if (playback.lines.has(line)) return;
   const show = () => { if (state.revealing.has(line)) { state.revealing.delete(line); refreshTranscript(); } };
   if (seconds < 0.05) show(); else setTimeout(show, (seconds + 15) * 1000);
 }
@@ -415,8 +521,8 @@ function revealLines() {
     if (chars <= reveal.chars) continue;
     reveal.chars = chars;
     const bubble = document.querySelector(`.bubble[data-line="${CSS.escape(line)}"]`);
-    if (bubble) bubble.textContent = entry.text.slice(0, chars);
-    if (chars >= length) { state.revealing.delete(line); player.forgetLine(line); }
+    if (bubble) showLine(bubble, entry, chars);
+    if (chars >= length) { state.revealing.delete(line); if (!playback.lines.has(line)) player.forgetLine(line); }
   }
   if (follow) transcript.scrollTop = transcript.scrollHeight;
   if (![...state.revealing.values()].some(reveal => !reveal.hidden)) { clearInterval(revealTimer); revealTimer = null; }
@@ -436,27 +542,110 @@ function refreshPause() {
 
 async function togglePause() {
   const paused = !state.session?.paused;
-  if (paused) interruptPlayback();  // (what the page still plays of the line stops at once)
-  try { await call('POST', paused ? 'api/session/pause' : 'api/session/resume'); } catch (error) { toast(error.message, 'error'); }
+  setPlaybackPaused(paused);
+  try { await call('POST', paused ? 'api/session/pause' : 'api/session/resume'); } catch (error) { setPlaybackPaused(!paused); toast(error.message, 'error'); }
 }
 
 function phaseText(cast = castIds().map(avatarById).filter(Boolean)) {
   // what the avatar does: its name (the speaker's, else the cast's), then its action
+  const queued = playback.lines.get(playback.first());
+  if (queued && !state.session?.paused && state.status.phase !== 'ending') {
+    const name = avatarById(queued.avatar)?.name || 'The avatar';
+    return state.audible.has(queued.avatar) ? `${name} is speaking` : `${name} is getting ready to speak`;
+  }
   const { phase, text } = state.status;
   const who = cast.length > 1 ? cast.map(a => a.name).join(' & ') : cast[0]?.name || 'The avatar';
   const be = cast.length > 1 ? 'are' : 'is';
   const names = { idle: text === 'Session ended' ? `${who} left` : `${who} ${be} ready`, loading: `${who} ${be} getting ready: ${text || 'loading'}`, waking: `${who} ${be} waking up`, thinking: `${who} ${be} thinking`,
-                  hearing: `${who} ${be} listening to you`, speaking: `${text || who} is speaking`, preparing: `${text || who} is preparing a line`, listening: text ? `${who}: ${text}` : `${who} ${be} listening: your turn`,
+                  hearing: `${who} ${be} listening to you`, speaking: `${text || who} is speaking`, listening: text ? `${who}: ${text}` : `${who} ${be} listening: your turn`,
                   ending: `${who} ${be} leaving`, paused: `Paused: ${who} ${be} waiting (Resume, or speak)` };
   return names[phase] || `${who}: ${text || phase}`;
+}
+
+let inputClock = null;
+function beginInput() {
+  inputClock = { start: performance.now(), sent: Date.now() / 1000 };
+  state.lag = null;
+  refreshStatus();
+  return inputClock.sent;
+}
+
+function answerTiming(event) {
+  const clock = inputClock;
+  if (clock && event.client_started !== clock.sent) return;
+  state.lag = event;
+  refreshStatus();
+  if (!clock || event.from == null) return;
+  const player = Object.values(players).find(p => p.stream === event.avatar_stream);
+  player?.whenDrawn(event.from, drawn => {
+    if (state.lag !== event || inputClock !== clock || drawn < clock.start) return;
+    event.displayed = (drawn - clock.start) / 1000;
+    inputClock = null;
+    refreshStatus();
+  });
+}
+
+async function playbackMargins(event, margins) {
+  const lag = state.lag;
+  if (!lag || event.stream !== lag.avatar_stream || event.from !== lag.from) return;
+  // The page can be on a different computer. Estimate the monotonic clock offset
+  // using the shortest round trip, after playback so the probes never delay it.
+  let best = Infinity;
+  try {
+    for (let i = 0; i < 3; i++) {
+      const before = performance.now() / 1000;
+      const server = await call('GET', 'api/clock');
+      const after = performance.now() / 1000;
+      if (after - before >= best) continue;
+      best = after - before;
+      const offset = (before + after) / 2 - server;
+      margins.delivery = margins.received - (event.published + offset);
+    }
+  } catch { /* arrival and display times use only the browser clock */ }
+  if (lag !== state.lag) return;
+  lag.margins = margins;
+  refreshStatus();
 }
 
 function lagText() {
   if (!state.lag) return '';
   const parts = state.lag.parts || {};
-  const labels = { ears: 'hearing', mind: 'thinking', voice: 'voice', avatar: 'face' };
-  const detail = Object.entries(parts).map(([key, value]) => `${labels[key] || key} ${value.toFixed(1)}`).join(' · ');
-  return `Answered in <b>${(state.lag.total + state.lag.lead).toFixed(1)} s</b>${detail ? ` <span title="seconds">(${detail})</span>` : ''}`;
+  const labels = { ears: 'Hearing', mind: 'Thinking', prepare: 'Directions and avatar setup', voice: 'Voice',
+    avatar: 'Face · first chunk' };
+  const row = (label, seconds) => `<span class="lag-row"><span>${esc(label)}</span><b>${Math.round(seconds * 1000).toLocaleString()} ms</b></span>`;
+  const breakdown = Object.entries(parts).map(([key, value]) => row(labels[key] || key, value)).join('');
+  const phases = { prefill: 'Prompt processing', thought: 'Reasoning', statement: 'Response text', tool: 'Tool calls', other: 'Setup, waits and handoff' };
+  const thinking = Object.entries(state.lag.thinking_parts || {}).map(([phase, part]) =>
+    row((phases[phase] || phase) + (part.tokens ? ` · ${part.tokens.toLocaleString()} tokens` : ''), part.seconds)).join('');
+  const stages = {
+    feed: 'Waiting for speech samples', turn: 'Waiting for GPU', decoderState: 'Decoder state',
+    audio: 'Audio features', speaker: 'Speaker and cache restore', directions: 'Directions',
+    backboneLoad: 'Transformer preload', caption: 'Caption', references: 'References',
+    step3: 'Pass 1 with audio and video cache', step2: 'Pass 2', step1: 'Pass 3', batch: 'Batched video passes',
+    refinerLoad: 'Refiner preload', refine: 'Refinement', decode: 'Video decode', referenceFrame: 'Next reference frame',
+    model: 'Video generation', pixels: 'Pixel transfer and overhead', publish: 'Output and publication',
+  };
+  const face = Object.entries(state.lag.face_parts || {}).filter(([, seconds]) => seconds >= .001);
+  const detail = face.map(([key, seconds]) => row(stages[key] || key, seconds)).join('');
+  const m = state.lag.margins;
+  const playback = m ? `<strong>Playback · ${m.seconds.toFixed(2)} s of speech</strong>
+      ${row('Actual start buffer', m.wait)}
+      ${m.adjustment ? row('Adjustment from past replies', m.adjustment) : ''}
+      ${m.delivery == null ? '' : row('Last frame delivery (approx.)', Math.max(0, m.delivery))}
+      ${row('Last frame arrival to display', m.held)}
+      ${row('Tightest playback margin', m.tightest)}` : '';
+  const chunk = (state.lag.first_chunk ?? state.lag.total).toFixed(1);
+  const shown = state.lag.displayed;
+  const text = shown == null ? `First video chunk in <b>${chunk} s</b> · buffering` : `Answered in <b>${shown.toFixed(1)} s</b> · first chunk ${chunk} s`;
+  return `<span class="lag-summary" tabindex="0" aria-describedby="lag-detail">${text}</span>
+    <span class="lag-detail" id="lag-detail" role="tooltip">
+      <strong>Response time · Live</strong>${breakdown}
+      ${shown == null ? '' : row('Delivery and playback wait', Math.max(0, shown - state.lag.total))}
+      ${state.lag.lead == null ? '' : `<span class="lag-estimate">${row('Initial buffer estimate', state.lag.lead)}</span>`}
+      ${playback}
+      ${thinking ? `<strong>Thinking breakdown</strong>${thinking}` : ''}
+      ${detail ? `<strong>Face breakdown</strong>${detail}` : ''}
+    </span>`;
 }
 
 function refreshStatus() {
@@ -464,10 +653,19 @@ function refreshStatus() {
   if (!row) return;
   row.dataset.phase = state.status.phase;
   document.getElementById('status-avatar-text').textContent = phaseText();
-  row.querySelector('.dots').textContent = ['thinking', 'loading', 'waking', 'hearing', 'preparing'].includes(state.status.phase) ? '…' : '';
+  row.querySelector('.dots').textContent = ['thinking', 'loading', 'waking', 'hearing'].includes(state.status.phase) ? '…' : '';
   const loading = document.getElementById('loading-text');
   if (loading) loading.textContent = state.status.text || phaseText() || 'Starting';
-  document.getElementById('lag').innerHTML = lagText();
+  const lag = document.getElementById('lag');
+  const markup = lagText();
+  if (markup !== lag.lastMarkup) {
+    const scroll = lag.querySelector('.lag-detail')?.scrollTop;
+    const focused = lag.contains(document.activeElement);
+    lag.innerHTML = markup;
+    lag.lastMarkup = markup;
+    if (focused) lag.querySelector('.lag-summary')?.focus({ preventScroll: true });
+    if (scroll && lag.querySelector('.lag-detail')) lag.querySelector('.lag-detail').scrollTop = scroll;
+  }
 }
 
 function refreshDeepy() {
@@ -478,7 +676,7 @@ function refreshDeepy() {
 function refreshReplayButtons() {
   // a tile gets its replay button with its first clip (the page is not drawn again: the live canvas keeps its frame)
   for (const tile of document.querySelectorAll('.tile')) {
-    if (tile.querySelector('.replay-btn') || !state.clips.some(clip => clip.avatar === tile.dataset.avatar)) continue;
+    if (tile.querySelector('.replay-btn') || !state.clips.some(clip => clip.avatar === tile.dataset.avatar && !playback.lines.has(clip.id))) continue;
     tile.insertAdjacentHTML('beforeend', `<button class="replay-btn" data-replay="${esc(tile.dataset.avatar)}" title="Replay what was said">${icon('replay')}</button>`);
     bindReplay(tile);
   }
@@ -532,9 +730,11 @@ function refreshTranscript() {
     let element = existing.get(entry.id);
     if (element) {
       existing.delete(entry.id);
-      const bubble = element.querySelector('.bubble'), text = lineText(entry);
-      if (bubble.textContent !== text) bubble.textContent = text;
-      if (!element.querySelector('.msg-replay')) element.insertAdjacentHTML('beforeend', replayLineHtml(entry));  // (its clip came after it)
+      const bubble = element.querySelector('.bubble');
+      if (bubble) {
+        showLine(bubble, entry, lineChars(entry));
+        if (!element.querySelector('.msg-replay')) bubble.insertAdjacentHTML('afterend', replayLineHtml(entry));  // (its clip came after it)
+      }
     } else {
       const holder = document.createElement('div');
       holder.innerHTML = messageHtml(entry);
@@ -567,21 +767,37 @@ function attachPlayers(cast) {
       player.context2d = canvas.getContext('2d');
       player.onFrame = () => tile.classList.add('live');
     } else {
-      players[avatar.id] = player = new AvatarPlayer(canvas, () => tile.classList.add('live'));
-      player.onSpeaking = speaking => { if (speaking) state.audible.add(avatar.id); else state.audible.delete(avatar.id); refreshSpeaking(); };
+      players[avatar.id] = player = new AvatarPlayer(canvas, () => tile.classList.add('live'), playback);
+      player.onSpeaking = speaking => { if (speaking) state.audible.add(avatar.id); else state.audible.delete(avatar.id); refreshSpeaking(); refreshStatus(); };
       player.onLine = lineHeard;
+      player.onMargins = playbackMargins;
     }
-    if (state.streams[avatar.id]) player.connect(state.streams[avatar.id]);
+    if (state.streams[avatar.id] && !discardedStreams.has(state.streams[avatar.id])) player.connect(state.streams[avatar.id]);
   }
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------ events
 
+// Silence in a group starts with the last audible sample, even if Deepy is
+// already back in avatar_listen. No per-frame messages and no polling.
+let eventSocket, reportedPlayback;
+function reportPlayback() {
+  if (eventSocket?.readyState !== 1) return;
+  const active = playback.lines.size ? state.session?.conversation : '';
+  if (reportedPlayback === active) return;
+  reportedPlayback = active;
+  eventSocket.send(JSON.stringify({ playing: active }));
+}
+
 function listen() {
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-  const socket = new WebSocket(`${scheme}://${location.host}${location.pathname.replace(/\/$/, '')}/api/events`);
+  const socket = new WebSocket(`${scheme}://${location.host}${location.pathname.replace(/\/$/, '')}/api/events${new URL(import.meta.url).search}`);
+  eventSocket = socket;
+  reportedPlayback = null;
+  socket.onopen = reportPlayback;
   socket.onmessage = (message) => {
     const event = JSON.parse(message.data);
+    if (event.stream && discardedStreams.has(event.stream)) return;
     switch (event.type) {
       case undefined: case 'snapshot': applyState(event); render(); break;
       case 'status': {
@@ -594,22 +810,34 @@ function listen() {
       case 'transcript': {  // a new line (a character's waits for its first words heard), or a line cut off by the user (what it said: whole)
         const at = state.transcript.findIndex(entry => entry.id === event.id);
         if (at >= 0) { state.transcript[at] = event; state.revealing.delete(event.id); } else state.transcript.push(event);
-        if (at < 0 && event.role === 'avatar' && live()) state.revealing.set(event.id, { hidden: true, chars: 0, avatar: event.avatar });
+        if (at < 0 && event.role === 'avatar' && live()) {
+          state.revealing.set(event.id, { hidden: true, chars: 0, avatar: event.avatar });
+          playback.add(event.id, event.avatar);
+        }
         refreshTranscript(); break;
       }
       case 'line_audio': lineAudio(event.id, event.seconds); break;
-      case 'transcript_removed': state.transcript = state.transcript.filter(entry => entry.id !== event.id); refreshTranscript(); break;
+      case 'speech_end': Object.values(players).find(p => p.stream === event.stream)?.speechFinished(event); break;
+      case 'playback_cut':
+        for (const [id, stream] of Object.entries(event.streams)) discardStream(id, stream);
+        for (const id of event.lines) { playback.lines.delete(id); state.revealing.delete(id); }
+        state.clips = event.clips;
+        refreshTranscript();
+        refreshReplayButtons();
+        refreshStatus();
+        break;
+      case 'transcript_removed':
+        state.revealing.delete(event.id);
+        playback.lines.delete(event.id);
+        state.transcript = state.transcript.filter(entry => entry.id !== event.id); refreshTranscript(); break;
       case 'stream': state.streams[event.avatar] = event.stream; players[event.avatar]?.connect(event.stream); break;
       case 'audio': players[event.avatar]?.play(event); break;
       case 'lead': players[event.avatar]?.setLead(event); break;
-      case 'hold': players[event.avatar]?.holdFrom(event); break;
-      case 'made': players[event.avatar]?.lineMade(event); break;
-      case 'drop': players[event.avatar]?.dropLine(event); break;
+      case 'listening': players[event.avatar]?.listen(event); break;
       case 'idle': players[event.avatar]?.idle(event); break;
       case 'spare': players[event.avatar]?.captureSpare(event); break;
-      case 'refs': players[event.avatar]?.dropSpare(); break;
       case 'speaking': state.speaking = event.avatar; break;
-      case 'timing': state.lag = event; refreshStatus(); break;
+      case 'timing': answerTiming(event); break;
       case 'deepy': state.deepy = { text: event.text || '', progress: event.progress ?? null }; refreshDeepy(); break;
       case 'deepy_stats': state.stats = event.text || ''; refreshDeepy(); break;
       case 'clip': state.clips.push(event); refreshReplayButtons(); refreshTranscript(); break;
@@ -617,9 +845,11 @@ function listen() {
       case 'table': state.table[event.avatar] = event.items; refreshTable(event.avatar); break;
       case 'error': toast(event.text, 'error'); break;
       case 'session': refreshState(); break;
-      case 'paused': if (state.session) state.session.paused = event.paused; refreshPause(); break;
+      case 'transformer': state.transformerLoaded = event.loaded; refreshState(); break;
+      case 'paused': setPlaybackPaused(event.paused); if (state.session) state.session.paused = event.paused; refreshPause(); break;
       default: break;
     }
+    reportPlayback();
   };
   socket.onclose = () => setTimeout(listen, 2000);
 }
@@ -633,7 +863,7 @@ async function refreshState() {
 function bind() {
   app.querySelectorAll('#mode button').forEach(button => button.onclick = async () => {
     if (button.dataset.mode === state.config.mode) return;
-    if (live()) await endSession();  // another cast: the running session ends and its avatar unloads
+    if (live()) await endSession();
     updateConfig({ mode: button.dataset.mode });
   });
   app.querySelectorAll('[data-pick]').forEach(button => button.onclick = () => {
@@ -646,12 +876,7 @@ function bind() {
       updateConfig({ group });
     }
   });
-  app.querySelectorAll('[data-switch]').forEach(button => button.onclick = async () => {
-    const id = button.dataset.switch;
-    if (live() && state.session.cast.includes(id)) return;
-    await updateConfig({ solo: id });
-    if (live()) start(null);  // another avatar: its last conversation goes on (the models stay loaded)
-  });
+  app.querySelectorAll('[data-switch]').forEach(button => button.onclick = () => switchAvatar(button.dataset.switch));
   document.getElementById('conversations').onclick = async (event) => {
     event.stopPropagation();
     if (state.menu === 'conversations') { state.menu = null; render(); return; }
@@ -668,7 +893,7 @@ function bind() {
   });
   app.querySelectorAll('[data-delete-conversation]').forEach(button => button.onclick = async (event) => {
     event.stopPropagation();
-    if (!confirm('Delete this conversation, its memory and its recordings?')) return;
+    if (!await window.wangpConfirm({ title: 'Delete this conversation?', message: 'Its memory and recordings will also be deleted.', confirmText: 'Delete', danger: true })) return;
     try {
       applyState(await call('DELETE', `api/conversations/${encodeURIComponent(button.dataset.deleteConversation)}`));
       if (state.viewing?.id === button.dataset.deleteConversation) state.viewing = null;  // (the cast's latest is shown instead)
@@ -688,6 +913,8 @@ function bind() {
   document.getElementById('transcript').addEventListener('click', (event) => {
     const button = event.target.closest('[data-replay-line]');
     if (button) replayLine(button.dataset.replayLine);
+    const request = event.target.closest('[data-replay-request], [data-rewind]');
+    if (request) revisitRequest(request.dataset.replayRequest || request.dataset.rewind, request.hasAttribute('data-replay-request'));
     if (event.target.closest('[data-export-cta]')) exportConversation();
   });
   bindExport();
@@ -696,15 +923,31 @@ function bind() {
   document.getElementById('start')?.addEventListener('click', () => start(state.viewing?.id || null));
   document.getElementById('fresh')?.addEventListener('click', () => start('new'));
   document.getElementById('end')?.addEventListener('click', endSession);
+  document.getElementById('unload-transformer')?.addEventListener('click', async event => {
+    if (live()) return endSession({ unload: true });
+    const button = event.currentTarget;
+    button.disabled = true;
+    button.querySelector('.btn-text').textContent = 'Unloading…';
+    try {
+      await call('POST', 'api/transformer/unload');
+      state.transformerLoaded = false;
+      button.remove();
+      toast('Vidu transformer unloaded.');
+    } catch (error) {
+      toast(error.message, 'error');
+      await refreshState();
+    }
+  });
   document.getElementById('pause')?.addEventListener('click', togglePause);
   const text = document.getElementById('text');
   text.addEventListener('input', typing);
   const send = async () => {
     const value = text.value.trim();
     if (!value) return;
+    const started = beginInput();
     text.value = '';
-    interruptPlayback();
-    try { await call('POST', 'api/session/say', { text: value, started: Date.now() / 1000 }); } catch (error) { toast(error.message, 'error'); }
+    const cursor = interruptPlayback();
+    try { await call('POST', 'api/session/say', { text: value, started, playback: cursor }); } catch (error) { toast(error.message, 'error'); }
   };
   document.getElementById('send').onclick = send;
   text.onkeydown = (event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); send(); } };
@@ -717,45 +960,131 @@ function bind() {
     event.target.value = '';
     if (!file) return;
     const form = new FormData();
+    form.append('started', String(beginInput()));
     form.append('file', file);
     form.append('text', text.value.trim());
     text.value = '';
-    try { await call('POST', 'api/session/media', form); toast(`Shared ${file.name}`); } catch (error) { toast(error.message, 'error'); }
+    try { await interruptNow(); await call('POST', 'api/session/media', form); toast(`Shared ${file.name}`); } catch (error) { toast(error.message, 'error'); }
   };
 }
 
-function interruptPlayback() {
-  if (['speaking', 'preparing'].includes(state.status.phase)) Object.values(players).forEach(player => player.silence());
+function discardStream(id, stream) {
+  if (!stream) return;
+  discardedStreams.add(stream);
+  if (players[id]?.stream === stream) players[id].discard();
+  if (state.streams[id] === stream) delete state.streams[id];
 }
 
-async function endSession() {
+function interruptPlayback() {
+  const line = playback.first();
+  if (!line || !state.session?.conversation) return null;
+  const entry = state.transcript.find(e => e.id === line);
+  const player = players[playback.lines.get(line).avatar];
+  const played = player?.linePlayed(line) || 0;
+  // Match the exact transcript substring already revealed, including non-BMP characters.
+  const text = entry?.text || '';
+  const chars = Array.from(text.slice(0, state.revealing.get(line)?.chars ?? text.length)).length;
+  const frames = {};
+  for (const { avatar } of playback.lines.values()) {
+    const p = players[avatar];
+    if (p?.displayed) frames[avatar] = p.displayed;
+    discardStream(avatar, p?.stream);
+  }
+  playback.lines.clear();
+  reportPlayback();
+  return { conversation: state.session.conversation, line, played, chars, frames };
+}
+
+async function interruptNow() {
+  const cursor = interruptPlayback();
+  if (cursor) await call('POST', 'api/session/interrupt', cursor);
+}
+
+async function endSession({ unload = false } = {}) {
   // at once: the button says so and takes no more clicks (the session then winds down for a few seconds before the page shows it ended)
   if (state.ending) return;
   state.ending = true;
   const button = document.getElementById('end');
   if (button) { button.disabled = true; button.querySelector('.btn-text').textContent = 'Ending…'; }
-  try { await call('POST', 'api/session/stop'); } catch (error) { state.ending = false; render(); toast(error.message, 'error'); }
+  const release = document.getElementById('unload-transformer');
+  if (release) {
+    release.disabled = true;
+    if (unload) release.querySelector('.btn-text').textContent = 'Unloading…';
+  }
+  try { await call('POST', unload ? 'api/session/stop?unload=true' : 'api/session/stop'); } catch (error) { state.ending = false; render(); toast(error.message, 'error'); }
 }
 
 async function updateConfig(fields) {
-  try { applyState(await call('POST', 'api/config', fields)); render(); } catch (error) { toast(error.message, 'error'); }
+  try { applyState(await call('POST', 'api/config', fields)); render(); return true; }
+  catch (error) { toast(error.message, 'error'); return false; }
 }
 
-async function start(conversation) {
+async function revisitRequest(id, replay) {
+  const dialog = document.getElementById('avatar-switch');
+  const conversation = viewedId();
+  if (!conversation || dialog.open || state.ending) return;
+  const confirmed = await window.wangpConfirm({
+    title: replay ? 'Replay this request?' : 'Rewind to before this request?',
+    message: replay
+      ? 'The avatars will answer again. This removes all messages and generated media after this request.'
+      : 'This request, all later messages and their generated media will be removed. You can then enter a new request.',
+    confirmText: replay ? 'Replay' : 'Rewind',
+    danger: true,
+  });
+  if (!confirmed || conversation !== viewedId() || state.ending || dialog.open) return;
+  document.getElementById('switch-title').textContent = replay ? 'Replaying request' : 'Rewinding conversation';
+  dialog.oncancel = event => event.preventDefault();
+  dialog.showModal();
+  interruptPlayback();
+  try {
+    await start(conversation, replay ? { replay: id } : { rewind: id });
+  } finally {
+    dialog.close();
+    document.getElementById('text')?.focus({ preventScroll: true });
+  }
+}
+
+async function switchAvatar(id) {
+  const dialog = document.getElementById('avatar-switch');
+  if (dialog.open || state.ending) return;
+  if (!live()) return updateConfig({ solo: id });
+  if (state.session.cast.includes(id)) return;
+  // Saving the selection can wait for the running model. Show feedback before that first request, outside the redrawn stage.
+  document.getElementById('switch-title').textContent = `Switching to ${avatarById(id).name}`;
+  dialog.oncancel = event => event.preventDefault();
+  dialog.showModal();
+  try {
+    if (await updateConfig({ solo: id }) && live()) await start(null);
+  } finally {
+    dialog.close();
+  }
+}
+
+async function start(conversation, revisit = null) {
   // conversation: an id of the cast's, 'new', or null for its latest; a running session gives way (switching keeps the models loaded)
   audioContext();  // created on the click: the browser lets it play
   state.error = '';
   state.transcript = [];
   state.clips = [];
   state.lag = null;
+  inputClock = null;
   try {
-    await navigator.mediaDevices?.getUserMedia({ audio: true }).then(stream => { microphone.stream = stream; }).catch(() => toast('No microphone: you can still type.'));
+    if (!microphone.stream?.active) {
+      await navigator.mediaDevices?.getUserMedia({ audio: true }).then(stream => { microphone.stream = stream; }).catch(() => toast('No microphone: you can still type.'));
+    }
     const cast = state.config.mode === 'group' ? state.config.group : [state.config.solo];
-    applyState(await call('POST', 'api/session/start', { mode: state.config.mode, cast, conversation }));
+    const data = await call('POST', 'api/session/start', { mode: state.config.mode, cast, conversation, ...revisit });
+    if (revisit) applyState({ session: null });
+    applyState(data);
     state.status = { phase: 'loading', text: 'Starting' };
     state.ready = false;
     render();
-  } catch (error) { state.error = error.message; render(); }
+  } catch (error) {
+    if (revisit) await refreshState();
+    state.error = error.message;
+    render();
+    if (live() && state.ready) toast(error.message, 'error');
+  }
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------ microphone
@@ -779,7 +1108,7 @@ async function startRecording() {
       : 'This browser lets a page use the microphone only over https (or on the computer running WanGP): type, or open WanGP through https.', 'error');
     return;
   }
-  interruptPlayback();
+  microphone.interruption = interruptNow().catch(error => toast(error.message, 'error'));
   const type = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'].find(t => MediaRecorder.isTypeSupported(t)) || '';
   const recorder = new MediaRecorder(microphone.stream, type ? { mimeType: type } : {});
   microphone.chunks = [];
@@ -800,7 +1129,7 @@ function stopRecording() {
   if (!recorder) return;
   microphone.recorder = null;
   clearInterval(microphone.typing);
-  microphone.released = Date.now() / 1000;
+  microphone.released = performance.now() - microphone.startedAt >= 350 ? beginInput() : null;
   document.getElementById('talk')?.classList.remove('recording');
   const label = document.getElementById('talk-text');
   if (label) label.textContent = 'Hold to Talk';
@@ -808,13 +1137,14 @@ function stopRecording() {
 }
 
 async function upload() {
-  if (performance.now() - microphone.startedAt < 350) return;  // a tap, not speech
+  if (microphone.released == null) return;  // a tap, not speech
   const type = microphone.chunks[0]?.type || 'audio/webm';
   const blob = new Blob(microphone.chunks, { type });
   const form = new FormData();
   form.append('file', blob, `voice.${type.includes('ogg') ? 'ogg' : type.includes('mp4') ? 'm4a' : 'webm'}`);
   form.append('started', String(microphone.released));
   try {
+    await microphone.interruption;
     const result = await call('POST', 'api/session/voice', form);
     if (!result.text) toast('I did not catch that: try again.');
   } catch (error) { toast(error.message, 'error'); }
@@ -825,7 +1155,7 @@ document.addEventListener('click', (event) => {  // a menu closes when the page 
 });
 
 document.addEventListener('keydown', (event) => {
-  if (event.code !== 'Space' || event.repeat || ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) || document.querySelector('.modal-back')) return;
+  if (event.code !== 'Space' || event.repeat || event.target.closest?.('.wangp-app-player, [data-keep]') || ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) || document.querySelector('.modal-back, .wangp-confirm-backdrop, #avatar-switch[open]')) return;
   event.preventDefault();
   startRecording();
 });
@@ -863,72 +1193,179 @@ function closeEditor() {
   stopVoicePreview();
   document.getElementById('overlay-root').innerHTML = '';
   state.editing = null;
+  state.settingsDraft = null;
+}
+
+// Presets are shortcuts for the existing settings. Keep mixed choices intact when opening the dialog.
+const idlePresets = [
+  { value: 'auto', label: 'Auto', kv: 'auto', scratch: 'auto',
+    detail: 'On profiles 4 and 5 or below 12 GB of VRAM, moves the caches to RAM at full precision and releases temporary buffers. Otherwise keeps everything in VRAM.' },
+  { value: 'keep', label: 'Keep in VRAM', kv: 'keep', scratch: 'keep',
+    detail: 'Fastest resume for the same speaker. Leaves less VRAM for Deepy.' },
+  { value: 'buffers', label: 'Release Temporary Buffers Only', kv: 'keep', scratch: 'release',
+    detail: 'Frees working space without copying the caches to RAM. Avatar rebuilds the buffers when speech resumes.' },
+  { value: 'bf16', label: 'Move to RAM (16-bit, Exact)', kv: 'bf16', scratch: 'release',
+    detail: 'Releases temporary buffers and saves audio history, captions and image references in RAM at full precision.' },
+  { value: 'int8', label: 'Move to RAM (INT8, Lossy)', kv: 'int8', scratch: 'release',
+    detail: 'Frees the same VRAM as 16-bit. Uses about 47% less RAM and transfer bandwidth, with higher precision than Q4.' },
+  { value: 'q4', label: 'Move to RAM (Q4, Lossy)', kv: 'q4', scratch: 'release',
+    detail: 'Frees the same VRAM as 16-bit. Uses about 72% less RAM and transfers fewer bytes. It can change the next animation.' },
+  { value: 'custom', label: 'Custom', detail: 'At 480p the caption usually frees the most VRAM. Temporary buffers need no transfer to RAM. Image references only use space when loaded.' },
+];
+
+function idleSettings(preset) {
+  return { idle_audio: preset.kv, idle_caption: preset.kv, idle_reference: preset.kv, idle_scratch: preset.scratch };
+}
+
+async function previewSettings() {
+  const draft = state.settingsDraft;
+  const revision = state.previewRevision = (state.previewRevision || 0) + 1;
+  renderSettings();
+  try {
+    const choices = await call('POST', 'api/settings-preview', draft);
+    if (state.settingsDraft === draft && state.previewRevision === revision) {
+      state.settingsPreview = choices;
+      renderSettings();
+    }
+  } catch (error) {
+    if (state.settingsDraft === draft && state.previewRevision === revision) toast(error.message, 'error');
+  }
 }
 
 async function openSettings() {
+  state.settingsPreview = null;
+  state.settingsTab = 'General';
+  state.settingsScroll = {};
   const config = state.config;
-  state.settingsDraft = { resolution: config.resolution, idle_animation: config.idle_animation, memory: config.memory, while_working: config.while_working,
-                          kv_cache: config.kv_cache, memory_profile: config.memory_profile, weights: config.weights, text_encoder: config.text_encoder, upscaling: config.upscaling, playback: config.playback };
+  const draft = state.settingsDraft = { resolution: config.resolution, idle_animation: config.idle_animation, memory: config.memory, while_working: config.while_working,
+                          kv_cache: config.kv_cache, memory_profile: config.memory_profile, weights: config.weights, text_encoder: config.text_encoder, upscaling: config.upscaling,
+                          deepy_engine: config.deepy_engine, voice_weights: config.voice_weights };
+  for (const {name} of state.idleChoices) draft[name] = config[name];
+  state.idlePreset = idlePresets.find(p => p.kv && Object.entries(idleSettings(p)).every(([key, value]) => draft[key] === value))?.value || 'custom';
   state.openNote = null;
   renderSettings();
-  try { state.memory = await call('GET', 'api/memory'); renderSettings(); } catch (error) { toast(error.message, 'error'); }
+  try {
+    const memory = await call('GET', 'api/memory');
+    if (state.settingsDraft === draft) { state.memory = memory; renderSettings(); }
+  } catch (error) { toast(error.message, 'error'); }
 }
 
 function renderSettings() {
   const draft = state.settingsDraft;
+  if (!draft) return;
   const root = document.getElementById('overlay-root');
+  const body = root.querySelector('.settings-body');
+  if (body) state.settingsScroll[body.dataset.tab] = body.scrollTop;
+  const focused = root.contains(document.activeElement) ? document.activeElement : null;
+  const segment = focused?.closest('.seg');
+  const focusSelector = focused?.id ? '#' + focused.id : segment?.id ? '#' + segment.id + ' .on' : null;
   const hint = (text) => `<div class="muted" style="font-size:12px;margin-top:6px">${text}</div>`;
   const memory = state.memoryChoices.find(choice => choice.value === draft.memory);
+  const preview = state.settingsPreview;
+  const kvCaches = preview?.kv_caches ?? state.kvCaches;
+  const profiles = preview?.memory_profiles ?? state.memoryProfiles;
+  const upscaling = preview?.upscaling_choices ?? state.upscalingChoices;
+  const encoders = preview?.text_encoder_choices ?? state.textEncoderChoices;
+  const idleChoices = preview?.idle_choices ?? state.idleChoices;
+  const autoIdle = (preview?.idle_auto ?? state.idleAuto) === 'keep' ? 'Keep in VRAM' : 'Move to RAM (16-bit, Exact)';
+  const waiting = idlePresets.map(p => p.value === 'auto' ? { ...p, label: 'Auto · ' + autoIdle } : p);
   const notes = state.memory.notes;
-  root.innerHTML = `<div class="modal-back"><div class="modal ${root.querySelector('.modal') ? 'still' : ''}">
-    <div class="modal-head"><h2>Settings</h2><div class="grow"></div><button class="btn ghost icon" id="close">${icon('x')}</button></div>
-    <div class="modal-body">
-      <div class="section-title">Video</div>
-      <div class="settings-row">
-        <div class="field"><div class="label">Video Quality</div><div class="seg" id="resolution">${state.resolutions.map(r => `<button data-res="${r}" class="${draft.resolution === r ? 'on' : ''}">${r}</button>`).join('')}</div>
-          ${hint('480p answers fastest; higher qualities can lag behind real time.')}</div>
+  const voices = preview?.voice_choices ?? state.voiceChoices;
+  const tabs = ["General", "Performance"];
+  const selected = state.settingsTab;
+  root.innerHTML = `<div class="modal-back"><div class="modal settings-modal ${root.querySelector('.modal') ? 'still' : ''}">
+    <div class="modal-head"><h2>Settings</h2><div class="grow"></div><button class="btn ghost icon" id="close" aria-label="Close settings">${icon('x')}</button></div>
+    <div class="settings-tabs" role="tablist" aria-label="Settings">
+      ${tabs.map(name => `<button role="tab" id="tab-${name}" aria-controls="panel-${name}" aria-selected="${selected === name}" tabindex="${selected === name ? 0 : -1}">${name}</button>`).join('')}
+    </div>
+    <div class="modal-body settings-body" data-tab="${selected}">
+      <section role="tabpanel" id="panel-General" aria-labelledby="tab-General" ${selected === 'General' ? '' : 'hidden'}>
+        <div class="section-title">Conversation</div>
         <div class="field"><div class="label">Idle Animation</div><div class="seg" id="idle">${[['On', true], ['Off', false]].map(([label, value]) => `<button data-idle="${value}" class="${draft.idle_animation === value ? 'on' : ''}">${label}</button>`).join('')}</div>
           ${hint('While you talk, the avatar keeps moving and blinking (On) or holds its last picture (Off).')}</div>
-      </div>
-      <div class="field"><div class="label">Upscaling</div>${choiceSelect('upscaling', state.upscalingChoices, draft.upscaling)}
-        ${hint(esc(choiceDetail(state.upscalingChoices, draft.upscaling)))}</div>
-      <div class="field"><div class="label">Line Playback</div>${choiceSelect('playback', state.playbackChoices, draft.playback)}
-        ${hint(esc(choiceDetail(state.playbackChoices, draft.playback)) + ' Applies from the next line.')}</div>
-      <div class="section-title">Conversation</div>
-      <div class="field"><div class="label">When You Speak While Deepy Works</div><div class="seg" id="while-working">${state.whileWorkingChoices.map(c => `<button data-working="${esc(c.value)}" class="${draft.while_working === c.value ? 'on' : ''}">${esc(c.label)}</button>`).join('')}</div>
-        ${hint(esc(state.whileWorkingChoices.find(choice => choice.value === draft.while_working)?.detail || ''))}</div>
-      <div class="section-title">Memory</div>
-      <div class="field"><div class="label">Between Conversations</div><div class="seg" id="memory">${state.memoryChoices.map(c => `<button data-memory="${esc(c.value)}" class="${draft.memory === c.value ? 'on' : ''}">${esc(c.label)}</button>`).join('')}</div>
-        ${hint(esc(memory?.detail || '') + (draft.memory === 'deepy' && !state.memory.deepy_shared ? ' <b>Shared memory is off there now: the characters remember nothing across conversations until you turn it on.</b>' : '')
-               + ' Each conversation keeps its own notes in any case. A change applies from Deepy\'s next request.')}</div>
-      <div class="field"><div class="label">Avatars' Notes</div>
-        ${notes.length ? `<div class="notes">${notes.map(note => `<div class="note"><button class="what" data-note="${esc(note.name)}">${esc(note.summary || note.name)}</button>
-            <button class="btn small ghost icon" data-forget="${esc(note.name)}" title="Forget this note">${icon('trash')}</button>
-            ${state.openNote?.name === note.name ? `<pre>${esc(state.openNote.text)}</pre>` : ''}</div>`).join('')}</div>
-          <div class="row" style="margin-top:8px"><button class="btn small danger" id="forget-all">${icon('trash')} Forget Everything</button><span class="muted" style="font-size:12px">Click a note to read it.</span></div>`
-          : hint('No notes yet: with Avatars\' Memory on, the characters write here what they learn about you.')}</div>
-      <div class="section-title">Performance</div>
-      <div class="settings-row">
-        <div class="field"><div class="label">KV Cache</div><div class="seg" id="kv-cache">${state.kvCaches.map(c => `<button data-kv="${esc(c.value)}" class="${draft.kv_cache === c.value ? 'on' : ''}">${esc(c.label.split(':')[0])}</button>`).join('')}</div>
-          ${hint(esc(labelDetail(state.kvCaches, draft.kv_cache)))}</div>
-        <div class="field"><div class="label">Avatar Memory Profile</div><select class="select" id="memory-profile">${state.memoryProfiles.map(p => `<option value="${p.value}" ${String(draft.memory_profile) === String(p.value) ? 'selected' : ''}>${esc(p.label.split(':')[0])}</option>`).join('')}</select>
-          ${hint(esc(labelDetail(state.memoryProfiles, draft.memory_profile).replace(/([^.])$/, '$1.')) + ' Changing it unloads the avatar, loaded again at its next line.')}</div>
-      </div>
-      <div class="field"><div class="label">Avatar Weights</div>${choiceSelect('weights', state.weightsChoices, draft.weights)}
-        ${hint(esc(choiceDetail(state.weightsChoices, draft.weights)) + ' Changing it unloads the avatar, loaded again at its next line (new weights download the first time).')}</div>
-      <div class="field"><div class="label">Text Encoder</div>${choiceSelect('text_encoder', state.textEncoderChoices, draft.text_encoder)}
-        ${hint(esc(choiceDetail(state.textEncoderChoices, draft.text_encoder)) + ' Changing it unloads the avatar, loaded again at its next line (a new encoder downloads the first time).')}</div>
+        <div class="field"><div class="label">When You Speak While Deepy Works</div><div class="seg" id="while-working">${state.whileWorkingChoices.map(c => `<button data-working="${esc(c.value)}" class="${draft.while_working === c.value ? 'on' : ''}">${esc(c.label)}</button>`).join('')}</div>
+          ${hint(esc(state.whileWorkingChoices.find(choice => choice.value === draft.while_working)?.detail || ''))}</div>
+        <div class="section-title">Memory</div>
+        <div class="field"><div class="label">Between Conversations</div><div class="seg" id="memory">${state.memoryChoices.map(c => `<button data-memory="${esc(c.value)}" class="${draft.memory === c.value ? 'on' : ''}">${esc(c.label)}</button>`).join('')}</div>
+          ${hint(esc(memory?.detail || '') + (draft.memory === 'deepy' && !state.memory.deepy_shared ? ' <b>Shared memory is off there now: the characters remember nothing across conversations until you turn it on.</b>' : '')
+                 + ' Each conversation keeps its own notes in any case. A change applies from Deepy\'s next request.')}</div>
+        <div class="field"><div class="label">Avatars' Notes</div>
+          ${notes.length ? `<div class="notes">${notes.map(note => `<div class="note"><button class="what" data-note="${esc(note.name)}">${esc(note.summary || note.name)}</button>
+              <button class="btn small ghost icon" data-forget="${esc(note.name)}" title="Forget this note">${icon('trash')}</button>
+              ${state.openNote?.name === note.name ? `<pre>${esc(state.openNote.text)}</pre>` : ''}</div>`).join('')}</div>
+            <div class="row" style="margin-top:8px"><button class="btn small danger" id="forget-all">${icon('trash')} Forget Everything</button><span class="muted" style="font-size:12px">Click a note to read it.</span></div>`
+            : hint('No notes yet: with Avatars\' Memory on, the characters write here what they learn about you.')}</div>
+      </section>
+      <section role="tabpanel" id="panel-Performance" aria-labelledby="tab-Performance" ${selected === 'Performance' ? '' : 'hidden'}>
+        <div class="section-title">Video</div>
+        <div class="settings-row">
+          <div class="field"><div class="label">Video Quality</div><div class="seg" id="resolution">${state.resolutions.map(r => `<button data-res="${r}" class="${draft.resolution === r ? 'on' : ''}">${r}</button>`).join('')}</div>
+            ${hint('480p answers fastest. Higher resolutions can fall behind real time.')}</div>
+          <div class="field"><label class="label" for="upscaling">Rendering</label>${choiceSelect('upscaling', upscaling, draft.upscaling)}
+            ${hint(esc(choiceDetail(upscaling, draft.upscaling)))}</div>
+        </div>
+        <div class="section-title">Models</div>
+        <div class="settings-row">
+          <div class="field"><label class="label" for="weights">Avatar Weights</label>${choiceSelect('weights', state.weightsChoices, draft.weights)}
+            ${hint(esc(choiceDetail(state.weightsChoices, draft.weights)) + ' Changing it unloads the avatar, loaded again at its next line (new weights download the first time).')}</div>
+          <div class="field"><label class="label" for="text_encoder">Text Encoder</label>${choiceSelect('text_encoder', encoders, draft.text_encoder)}
+            ${hint(esc(choiceDetail(encoders, draft.text_encoder)) + ' Changing it unloads the avatar, loaded again at its next line (a new encoder downloads the first time).')}</div>
+        </div>
+        <div class="settings-row">
+          <div class="field"><label class="label" for="voice_weights">ZONOS Voice Weights</label>${choiceSelect('voice_weights', voices, draft.voice_weights)}
+            ${hint(esc(choiceDetail(voices, draft.voice_weights)) + ' The selected weights download on first use. Both 4-bit options save about 600 MiB of RAM and VRAM. Pronunciation and timing can change. Applies when you start or reopen Avatar.')}</div>
+          <div class="field"><label class="label" for="deepy_engine">Deepy Engine</label>${choiceSelect('deepy_engine', state.deepyEngineChoices, draft.deepy_engine)}
+            ${hint(esc(choiceDetail(state.deepyEngineChoices, draft.deepy_engine)) + ' The numbers show Auto’s RAM cutoff and the suggested VRAM. Applies when you start or reopen Avatar. Other apps keep your usual engine.')}</div>
+        </div>
+        <div class="section-title">GPU Memory</div>
+        <div class="settings-row">
+          <div class="field"><label class="label" for="kv-cache">Video KV Cache</label>${choiceSelect('kv-cache', kvCaches, draft.kv_cache)}
+            ${hint(esc(choiceDetail(kvCaches, draft.kv_cache)))}</div>
+          <div class="field"><div class="label">Avatar Memory Profile</div><select class="select" id="memory-profile">${profiles.map(p => `<option value="${p.value}" ${String(draft.memory_profile) === String(p.value) ? 'selected' : ''}>${esc(p.value === 'auto' ? p.label.split(',')[0] : p.label.split(':')[0])}</option>`).join('')}</select>
+            ${hint(esc(labelDetail(profiles, draft.memory_profile).replace(/([^.])$/, '$1.')) + ' Changing it unloads the avatar, loaded again at its next line.')}</div>
+        </div>
+        <div class="field"><label class="label" for="idle-preset">While Waiting for Speech</label>${choiceSelect('idle-preset', waiting, state.idlePreset)}
+          ${hint(esc(choiceDetail(idlePresets, state.idlePreset)))}</div>
+        ${state.idlePreset === 'custom' ? `<div class="settings-row">${idleChoices.map(({name, label, choices}) => `<div class="field"><label class="label" for="${esc(name)}">${esc(label)}</label>${choiceSelect(name, choices, draft[name])}</div>`).join('')}</div>` : ''}
+      </section>
     </div>
     <div class="modal-foot"><button class="btn ghost" id="cancel">Cancel</button><button class="btn primary" id="save">Done</button></div>
   </div></div>`;
+  root.querySelector('.settings-body').scrollTop = state.settingsScroll[selected] || 0;
+  if (focusSelector) root.querySelector(focusSelector)?.focus({ preventScroll: true });
+  const switchTab = name => {
+    if (name === selected) return;
+    state.settingsTab = name;
+    renderSettings();
+    root.querySelector('#tab-' + name).focus({ preventScroll: true });
+  };
+  root.querySelectorAll('[role=tab]').forEach((button, index) => {
+    button.onclick = () => switchTab(tabs[index]);
+    button.onkeydown = event => {
+      const target = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: tabs.length - 1 }[event.key];
+      if (target == null) return;
+      event.preventDefault();
+      switchTab(tabs[(target + tabs.length) % tabs.length]);
+    };
+  });
   root.querySelector('#close').onclick = root.querySelector('#cancel').onclick = closeEditor;
-  root.querySelectorAll('#resolution button').forEach(button => button.onclick = () => { draft.resolution = button.dataset.res; renderSettings(); });
+  root.querySelectorAll('#resolution button').forEach(button => button.onclick = () => { draft.resolution = button.dataset.res; previewSettings(); });
   root.querySelectorAll('#idle button').forEach(button => button.onclick = () => { draft.idle_animation = button.dataset.idle === 'true'; renderSettings(); });
   root.querySelectorAll('#memory button').forEach(button => button.onclick = () => { draft.memory = button.dataset.memory; renderSettings(); });
   root.querySelectorAll('#while-working button').forEach(button => button.onclick = () => { draft.while_working = button.dataset.working; renderSettings(); });
-  root.querySelectorAll('#kv-cache button').forEach(button => button.onclick = () => { draft.kv_cache = button.dataset.kv; renderSettings(); });
-  root.querySelector('#memory-profile').onchange = (event) => { draft.memory_profile = event.target.value === 'auto' ? 'auto' : Number(event.target.value); renderSettings(); };
-  for (const name of ['weights', 'text_encoder', 'upscaling', 'playback']) root.querySelector(`#${name}`).onchange = (event) => { draft[name] = event.target.value; renderSettings(); };
+  root.querySelector('#kv-cache').onchange = (event) => { draft.kv_cache = event.target.value; renderSettings(); };
+  root.querySelector('#idle-preset').onchange = (event) => {
+    state.idlePreset = event.target.value;
+    const preset = idlePresets.find(p => p.value === state.idlePreset);
+    if (preset.kv) Object.assign(draft, idleSettings(preset));
+    renderSettings();
+  };
+  if (state.idlePreset === 'custom') {
+    for (const {name} of idleChoices) root.querySelector(`#${name}`).onchange = (event) => { draft[name] = event.target.value; };
+  }
+  root.querySelector('#memory-profile').onchange = (event) => { draft.memory_profile = event.target.value === 'auto' ? 'auto' : Number(event.target.value); previewSettings(); };
+  root.querySelector('#voice_weights').onchange = event => { draft.voice_weights = event.target.value; renderSettings(); };
+  for (const name of ['weights', 'text_encoder', 'upscaling', 'deepy_engine']) root.querySelector(`#${name}`).onchange = (event) => { draft[name] = event.target.value; previewSettings(); };
   root.querySelectorAll('[data-note]').forEach(button => button.onclick = async () => {
     const name = button.dataset.note;
     if (state.openNote?.name === name) { state.openNote = null; renderSettings(); return; }
@@ -938,7 +1375,7 @@ function renderSettings() {
     try { state.memory = await call('DELETE', `api/memory/${encodeURIComponent(button.dataset.forget)}`); renderSettings(); } catch (error) { toast(error.message, 'error'); }
   });
   root.querySelector('#forget-all')?.addEventListener('click', async () => {
-    if (!confirm('Forget everything the avatars noted about you?')) return;
+    if (!await window.wangpConfirm({ title: 'Forget all notes?', message: 'The avatars will forget everything they noted about you.', confirmText: 'Forget', danger: true })) return;
     try { state.memory = await call('DELETE', 'api/memory'); state.openNote = null; renderSettings(); } catch (error) { toast(error.message, 'error'); }
   });
   root.querySelector('#save').onclick = async () => { await updateConfig(draft); closeEditor(); };
@@ -1029,7 +1466,7 @@ function renderAvatarForm(root) {
   root.innerHTML = `<div class="modal-back"><div class="modal ${root.querySelector('.modal') ? 'still' : ''}">
     <div class="modal-head"><h2>${avatar.id ? (avatar.builtin ? `Customize ${esc(avatar.name)}` : `Edit ${esc(avatar.name)}`) : 'New Avatar'}</h2><div class="grow"></div><button class="btn ghost icon" id="back">${icon('x')}</button></div>
     <div class="modal-body"><div class="editor">
-      <div><div class="portrait"><img id="portrait-preview" src="${esc(avatar.portrait_url)}" alt=""></div>
+      <div><label class="portrait" for="portrait-file" title="Use an image of your own"><img id="portrait-preview" src="${esc(avatar.portrait_url)}" alt=""><span class="change">${icon('edit')}Change Image</span></label>
         <div class="portrait-picks">${builtins.map(b => `<img src="${esc(b.portrait_url)}" data-source="${esc(b.id)}" class="${avatar.portrait_source === b.id || (avatar.builtin && avatar.id === b.id && !avatar.portrait_source) ? 'on' : ''}" title="${esc(b.name)}'s portrait" alt="">`).join('')}
           <label title="Your own image">${icon('plus')}<input type="file" id="portrait-file" accept="image/*" class="hidden"></label></div>
         <div class="muted" style="font-size:12px;margin-top:8px">A portrait facing the camera, head and shoulders, works best (portrait orientation).</div></div>
@@ -1092,7 +1529,7 @@ function renderAvatarForm(root) {
     playVoicePreview(button.dataset.voice, `assets/voices/${button.dataset.voice}.mp3`, button);
   });
   root.querySelector('#delete')?.addEventListener('click', async () => {
-    if (!confirm(`Delete ${avatar.name}?`)) return;
+    if (!await window.wangpConfirm({ title: 'Delete avatar?', message: `Delete ${avatar.name} from your cast?`, confirmText: 'Delete', danger: true })) return;
     try { applyState(await call('DELETE', `api/avatars/${encodeURIComponent(avatar.id)}`)); state.castDraft.group = state.castDraft.group.filter(id => id !== avatar.id); back(); } catch (error) { toast(error.message, 'error'); }
   });
   root.querySelector('#save').onclick = async () => {
@@ -1301,6 +1738,7 @@ window.addEventListener('scroll', hideTip, true);
 
 window.addEventListener('message', (event) => {
   if (event.source !== window.parent || event.origin !== location.origin || !event.data?.wangpWebView) return;
+  window.WanGPAppPlayer?.setHostVisible(event.data.wangpWebView === 'shown');
   if (event.data.wangpWebView === 'shown') applyTheme();
 });
 

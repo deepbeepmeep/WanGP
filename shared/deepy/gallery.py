@@ -66,7 +66,7 @@ class Gallery:
         source = "deepy" if client_id.startswith("ai_") else "wangp"
         return media_registry.register_media(self._session, path, settings=settings, source=source, client_id=client_id)
 
-    def add_path(self, raw_path: str, preferred_type: str = "any") -> dict[str, Any]:
+    def add_path(self, raw_path: str, preferred_type: str = "any", *, reference_title: str = "") -> dict[str, Any]:
         path = os.path.abspath(os.path.normpath(str(raw_path or "").strip().strip('"')))
         if not os.path.isfile(path):
             raise FileNotFoundError(path)
@@ -82,14 +82,29 @@ class Gallery:
         normalized_path = os.path.normcase(path)
         # Like the WebUI import, media already in the gallery move to its end with their settings.
         existing = next((index for index, existing_path in enumerate(file_list) if os.path.normcase(str(existing_path or "")) == normalized_path), None)
-        if existing is not None:
-            file_list.pop(existing)
-            configs = file_settings_list.pop(existing)
-        file_list.append(path)
-        file_settings_list.append(configs if isinstance(configs, dict) else None)
-        self._select_index(len(file_list) - 1, source_id)
+        added = existing is None
+        if reference_title:
+            # A plugin's named reference can change in place. Keep the user's
+            # selection, order and generation metadata when refreshing its title.
+            if existing is None:
+                # A host refresh follows the last item when this flag is set.
+                self._gen()[gallery_source(source_id).last_selected_key] = False
+                file_list.append(path)
+                file_settings_list.append(None)
+                existing = len(file_list) - 1
+            else:
+                configs = file_settings_list[existing]
+            configs = {**(configs if isinstance(configs, dict) else {}), "gallery_title": reference_title}
+            file_settings_list[existing] = configs
+        else:
+            if existing is not None:
+                file_list.pop(existing)
+                configs = file_settings_list.pop(existing)
+            file_list.append(path)
+            file_settings_list.append(configs if isinstance(configs, dict) else None)
+            self._select_index(len(file_list) - 1, source_id)
         record = self._register(path, configs)
-        return {"record": record, "added": existing is None}
+        return {"record": record, "added": added}
 
     def counts(self) -> dict[str, int]:
         gen = self._gen()

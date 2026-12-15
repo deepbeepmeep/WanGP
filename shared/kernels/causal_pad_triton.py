@@ -17,6 +17,7 @@ causal_pad compiles once per power-of-two range of channel counts, mode and acti
 specialized, so a new resolution, video length or tile size compiles nothing. Launch configurations start from a static choice and are tuned once per kernel,
 identity and GPU on scratch outputs of a large call."""
 import torch
+from mmgp import allocator
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
@@ -94,7 +95,7 @@ def causal_pad(x, pad, cache=None, norm=None, keep=0, replicate=False):
         cache = cache.contiguous(memory_format=_CL)
     cached = 0 if cache is None else cache.shape[2]
     keep = min(keep, cached + frames)
-    out = torch.empty((batch, channels, front + frames, height + 2 * top, width + 2 * left), dtype=x.dtype, device=x.device, memory_format=_CL)
+    out = allocator.scratch_empty((batch, channels, front + frames, height + 2 * top, width + 2 * left), dtype=x.dtype, device=x.device, memory_format=_CL)
     kept = torch.empty((batch, channels, keep, height, width), dtype=x.dtype, device=x.device, memory_format=_CL) if keep else out
     total = out.numel() // channels
     block_c = triton.next_power_of_2(channels)

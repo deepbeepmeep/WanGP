@@ -4,6 +4,9 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -838,7 +841,58 @@ def set_deepy_runtime_config(server_config: dict[str, Any] | None, server_config
         return normalized
 
 
+@dataclass(frozen=True)
+class LocalEngine:
+    """Local Deepy Prime runtime requested by one plugin job. Never written to server settings."""
+    engine: str
+    quantization: str
+    context_tokens: int
+    speculative_method: str
+
+    def apply(self, config):
+        from shared.prompt_enhancer.config import PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, speculative_decoding_config
+        from shared.remote_llm.config import LLM_CONFIG_KEY, local_enhancer_id
+        model = local_enhancer_id(self.engine, fallback=0)
+        if model not in PRIME_ENHANCER_IDS:
+            raise ValueError(f"Unknown local Deepy Prime engine {self.engine}")
+        return {**config, LLM_CONFIG_KEY: {**(config.get(LLM_CONFIG_KEY) or {}), "deepy": self.engine},
+                "enhancer_enabled": model, "prompt_enhancer_quantization": self.quantization,
+                DEEPY_CONTEXT_TOKENS_KEY: self.context_tokens, DEEPY_COMPACTION_TYPE_KEY: DEEPY_COMPACTION_TYPE_SUMMARIZE,
+                DEEPY_COMPACTION_THINKING_KEY: False, PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY: speculative_decoding_config(self.speculative_method)}
+
+
+_local_engine = ContextVar("deepy_local_engine", default=None)
+
+
+@contextmanager
+def engine_scope(engine):
+    """Scoped independently on the service thread and on the assistant worker that runs the model."""
+    token = _local_engine.set(engine)
+    try:
+        yield
+    finally:
+        _local_engine.reset(token)
+
+
+def engine_config(config):
+    engine = _local_engine.get()
+    return config if engine is None else engine.apply(config)
+
+
+def engine_key(config):
+    """Settings that distinguish loaded models and their saved conversational K/V."""
+    from shared.prompt_enhancer.config import PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT, split_speculative_decoding
+    from shared.remote_llm.config import resolve_role_engine
+    return (resolve_role_engine(config, "deepy"), config.get("enhancer_enabled", 0), config.get("prompt_enhancer_quantization", "quanto_int8"),
+            normalize_deepy_context_tokens(config.get(DEEPY_CONTEXT_TOKENS_KEY)), config.get(DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_KV_CACHE_QUANTIZATION_DEFAULT),
+            split_speculative_decoding(config.get(PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT)))
+
+
 def get_deepy_runtime_config() -> dict[str, Any]:
+    return engine_config(_configured_runtime())
+
+
+def _configured_runtime() -> dict[str, Any]:
     global _DEEPY_RUNTIME_CONFIG
     if isinstance(_DEEPY_RUNTIME_CONFIG, dict) and len(_DEEPY_RUNTIME_CONFIG) > 0:
         return _DEEPY_RUNTIME_CONFIG

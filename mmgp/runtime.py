@@ -179,6 +179,22 @@ def unused(*modules):
         module._mm_unused = True
 
 
+def prefer_towers(model, *names):
+    """Prefer repeatedly used towers over occasional ones when keeping blocks in VRAM. Pass ModuleList paths in decreasing
+    order of reuse before profiling. A pass of the first tower is the unit of measurement for dynamic preload."""
+    model._preload_towers = tuple(name + "." for name in names)
+
+
+def restore_towers(model, *names):
+    """Restore the resident blocks of these ModuleLists progressively on a measured dynamic reload.
+
+    Declare before profiling. Each block must be reached through its own MMGP hooks, in ascending order
+    within a tower. Do not opt in blocks read directly by another block or by a graph spanning blocks.
+    This is execution order within a tower, independent of the residency priority in prefer_towers.
+    """
+    model._mm_restore_towers = tuple(name + "." for name in names)
+
+
 def next_block(block, following):
     """The block MMGP loads ahead while `block` runs, when the model's order of blocks is known better than MMGP's guess: `following`, a
     block of the same model, or None for none (the last block of a generation). Without it MMGP takes the next block of `block`'s tower,
@@ -313,7 +329,7 @@ _block_names = weakref.WeakKeyDictionary()  # an offload manager -> (model id, i
 _tower_entries = weakref.WeakKeyDictionary()  # a tower (ModuleList) -> (model id, the entry name of each of its blocks)
 JOINT_PASS_COMPUTE_SHARE = 0.5  # of one prediction's compute estimated at the probed BF16 rate: the transfers above which a joint pass saves time (INT8 GEMMs run about twice as fast)
 _compute_rates = {}  # device name -> multiply-adds per second of a large BF16 GEMM (probed once)
-_tower_params = weakref.WeakKeyDictionary()  # an offload manager -> model id -> (blocks of its towers, their parameters)
+_tower_params = weakref.WeakKeyDictionary()  # offload manager -> (model id, tower) -> (blocks, parameter count)
 _joint_notices = set()
 
 
@@ -353,7 +369,7 @@ def _compute_rate(device):
     return rate
 
 
-def joint_pass_useful(module, tokens, features, predictions=2):
+def joint_pass_useful(module, tokens, features, predictions=2, *, tower=None):
     """Whether computing the predictions of a step together, in one pass over the blocks of a managed model (WanGP's Boost: each
     block loaded once for all of them, their activations held together, a few GB at a hundred thousand tokens), still saves time with
     the model's current residency. It saves the transfers of the blocks streamed at each pass (not preloaded, not kept by its
@@ -364,18 +380,21 @@ def joint_pass_useful(module, tokens, features, predictions=2):
     attention at a probed BF16 rate; the joint pass is kept while the transfers exceed JOINT_PASS_COMPUTE_SHARE of that compute.
     Expert banks (mmgp.experts) are left out of both: each bank call streams the experts it does not hold in VRAM, whatever the joint
     pass (models that call a bank once per prediction transfer its experts once per prediction). Unmanaged modules, or a single
-    prediction: False."""
+    prediction: False. For a backbone split into independently executed towers, pass the ModuleList path
+    in tower. Count its blocks only, with their current placement, even when other towers are fully streamed."""
     owner = _owner(module)
     if owner is None or predictions < 2:
         return False
     manager, model_id = owner
     from .offload import _pcie_rate
     per_model = _tower_params.setdefault(manager, {})
-    towers = per_model.get(model_id)
+    cache_key = (model_id, tower)
+    towers = per_model.get(cache_key)
     if towers is None:  # the blocks MMGP streams (entries model_id/name) and their parameters, tied ones and buffers once
-        names = [name[len(model_id) + 1:] for name, size in manager.blocks_of_modules_sizes.items() if size and name.startswith(model_id + "/")]
+        prefix = model_id + "/" + (tower + "." if tower else "")
+        names = [name[len(model_id) + 1:] for name, size in manager.blocks_of_modules_sizes.items() if size and name.startswith(prefix)]
         params = sum(p.numel() for name in names for _, _, p, is_buffer, tied in manager.blocks_of_modules[model_id + "/" + name] if not is_buffer and tied is None)
-        towers = per_model[model_id] = (names, params)
+        towers = per_model[cache_key] = (names, params)
     names, params = towers
     preloaded, plan = manager.preloaded_blocks_per_model[model_id], None if manager.auto_preload is None else manager.auto_preload.plans.get(model_id)
     streamed = sum(manager.blocks_of_modules_sizes[model_id + "/" + name] for name in names
@@ -387,11 +406,12 @@ def joint_pass_useful(module, tokens, features, predictions=2):
         compute_s = (tokens * params + 2 * tokens * tokens * features * len(names)) / _compute_rate(device)  # multiply-adds
         transfer_s = streamed / _pcie_rate()
         useful = transfer_s > JOINT_PASS_COMPUTE_SHARE * compute_s
-    key = (model_id, tokens, predictions, useful)
+    label = model_id if tower is None else model_id + "/" + tower
+    key = (label, tokens, predictions, useful)
     if not useful and key not in _joint_notices:
         _joint_notices.add(key)
         from tqdm import tqdm
-        tqdm.write(f"[mmgp] Boost off for '{model_id}' ({tokens} tokens, {predictions} predictions): "
+        tqdm.write(f"[mmgp] Boost off for '{label}' ({tokens} tokens, {predictions} predictions): "
                    + ("its blocks stay in VRAM, nothing to save." if streamed == 0 else "its transfers hide behind the compute; the predictions run one after the other, with less VRAM."))
     return useful
 

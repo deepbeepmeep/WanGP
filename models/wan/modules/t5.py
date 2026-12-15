@@ -681,7 +681,7 @@ class T5EncoderModel:
         self,
         text_len,
         dtype=torch.bfloat16,
-        device=torch.cuda.current_device(),
+        device="cpu",
         checkpoint_path=None,
         tokenizer_path=None,
     ):
@@ -716,9 +716,9 @@ class T5EncoderModel:
         self.tokenizer = HuggingfaceTokenizer(
             name=tokenizer_path, seq_len=text_len, clean='whitespace')
 
-    def __call__(self, texts, device):
+    def __call__(self, texts, device, padding="max_length"):
         ids, mask = self.tokenizer(
-            texts, return_mask=True, add_special_tokens=True)
+            texts, return_mask=True, add_special_tokens=True, padding=padding)
         ids = ids.to(device)
         mask = mask.to(device)
         seq_lens = mask.gt(0).sum(dim=1).long()

@@ -626,12 +626,22 @@ def quantize_q4(x):
     fmt = kv_formats.FORMATS["q4_0"]
     data = torch.empty((*x.shape[:-1], fmt.width(x.shape[-1])), dtype=fmt.dtype, device=x.device)
     scales = torch.empty((*x.shape[:-1], x.shape[-1] // GROUP), dtype=torch.float16, device=x.device)
+    quantize_q4_into(x, data, scales)
+    return data, scales
+
+
+def quantize_q4_into(x, data, scales):
+    """Write packed q4_0 and FP16 scales directly into the caller's cache or staging buffers."""
+    if x.shape[-1] % GROUP:
+        raise ValueError("Q4 KV cache requires a head dimension divisible by 32.")
+    if x.numel() and x.ndim == 4 and all(t.stride(-1) == 1 for t in (x, data, scales)) and _kernels_eligible(x):
+        return _kv_triton.quantize_q4_into(x, data, scales)
+    fmt = kv_formats.FORMATS["q4_0"]
     for start in range(0, x.shape[1], _Q8_ROWS):
         stop = start + _Q8_ROWS
         part, scale, _ = kv_formats.quantize_heads(x[:, start:stop], fmt)
         data[:, start:stop], scales[:, start:stop] = part, scale
         del part, scale
-    return data, scales
 
 
 def masked_suffix_attention(q, k, v, suffix_k, suffix_v, suffix_valid, owned=False):
@@ -1303,7 +1313,8 @@ def joint_qkv_attention(streams, *args, by_items=None, **kwargs):
 def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, norm_spans_heads=False, split_heads=True, kv_prefix=None,
                         attention_mask=None, force_attention=None, attention_fn=None, norm_stats=None, _cross=False, norm_v=None, softmax_scale=None,
                         head_split_level=None, fused_quant=None, kv_window=None, out_proj=None, residual=None, gate=None, segments=None, norm_rows=False, head_gate=None,
-                        add_after=False, _room=None, sample_query=None, out_stream=None, sol3_prefix_tokens=0, sol3_suffix_tokens=0, sol_tau=None, sol_blocks=None, sinks=None, lora_rows=None):
+                        add_after=False, _room=None, sample_query=None, out_stream=None, sol3_prefix_tokens=0, sol3_suffix_tokens=0, sol_tau=None, sol_blocks=None, sinks=None, lora_rows=None,
+                        staged_kqv=None):
     """Attention of the q/k/v projections of several streams joined along the tokens in their order: streams is a list of
     (x_list, (q_proj, k_proj, v_proj)), each x handed off in its list, of shape (batch, tokens, features) or (tokens, features), or
     an mmgp offload.RowSource of shape (batch, tokens, features): an input only its projections read, prepared by ranges of tokens
@@ -1321,6 +1332,9 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
     native attended in a pass of its own (a native prefix needs the staged core it was made for: no mask, no attention_fn), a prefix
     of one batch item serving all. A callable prefix(which, current, head_range) assembles a custom history with the
     current normalized key (which=1) or value (which=2), independently in either order. Its result is disposable.
+    staged_kqv(which, tensor, head_range): for a callable prefix with independent K/V projections, condition values on
+    small statistics of the rotated keys and queries before quantization. Called in K (1), Q (0), V (2) order after
+    prefix assembly for K and V. Do not retain the projections. Unstaged and V-first-only cores keep their original values.
     attention_mask: pay_attention's mask, or a callable mask(query, key, group) building
     the group's mask from its normalized and rotated query and key (the key with its prefix): called with the key alone first (it
     keeps what it needs, the key is then quantized and released), then with the query alone, returning the mask.
@@ -1383,6 +1397,8 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
         projections.append(stream_projections)
     streams = x = None
     shared_kv = projections[1][1] is projections[1][2] if _cross else all(modules[1] is modules[2] for modules in projections)
+    if staged_kqv is not None and (not callable(kv_prefix) or shared_kv or _cross or kv_window is not None):
+        raise ValueError("staged_kqv needs a callable prefix and independent self-attention projections")
     extra = not _cross and len(projections[0]) > 3
     batch, lengths, dtype, device = inputs[0].shape[0], [x.shape[1] for x in inputs], inputs[0].dtype, inputs[0].device
     tokens = lengths[0] if _cross else sum(lengths)
@@ -1769,6 +1785,8 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
         staged = owned_query_staged(staged)
     if staged is not None:
         core, settings = staged
+        if hasattr(core, "staged_quantize_k_with_v"):
+            staged_kqv = None  # the key must be packed into the value's records
         if native:  # the layout the prefix was kept in (cache_prefix)
             settings = core.prefix_settings(settings, kv_prefix.k.device, offload.shared_state.get("_sage_v_scaling", False))
         if attention_mask is not None and not callable(attention_mask):
@@ -1820,8 +1838,21 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
         release()
         return residual if residual is not None else result
     # a callable mask reads the normalized 16-bit q and k; a prefix joins the normalized 16-bit k (q alone is still fused), not a native one
-    fusing_q = staged is not None and fused_quant is not None and not callable(attention_mask) and sinks is None
+    fusing_q = staged is not None and fused_quant is not None and not callable(attention_mask) and sinks is None and staged_kqv is None
     fusing_k = fusing_q and (kv_prefix is None or native) and kv_window is None
+
+    def pack_value(key, group, core, settings):
+        value = key.clone() if shared_kv else project(2, group.kv)
+        if norm_v is not None:
+            norm_v(value, group)
+        value_list = [with_prefix(value, 2, group.kv)]
+        del value
+        if kv_window is not None:
+            window(2, value_list[0], group.kv)
+        if staged_kqv is not None:
+            staged_kqv(2, value_list[0], group.kv)
+        return core.staged_quantize_v(value_list, settings)
+
     output = None
     if _room is not None and _room[2] and not _room[3]:  # the call's own peak before its groups (inputs beside their prepared form, statistics), then each group's
         _room[2].append(allocator.probe_peak(device) - _room[1])
@@ -1900,14 +1931,7 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
             del attention
             continue
         key = project(1, group.kv) if shared_kv else None
-        value = key.clone() if shared_kv else project(2, group.kv)
-        if norm_v is not None:
-            norm_v(value, group)
-        value_list = [with_prefix(value, 2, group.kv)]
-        del value
-        if kv_window is not None:
-            window(2, value_list[0], group.kv)
-        quantized = [None, None, core.staged_quantize_v(value_list, settings)]
+        quantized = [None, None, pack_value(key, group, core, settings) if staged_kqv is None else None]
         if (sample_query is not None and fusing_k and fusing_q and batch == 1 and len(lengths) == 1
                 and not _cross and not norm_spans_heads and kv_prefix is None and kv_window is None
                 and linear_inputs[0] is not None and hasattr(core, "early_query_ids")):
@@ -1930,6 +1954,8 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
             if fused is None:
                 norm_rope(None, key, group)
                 key = with_prefix(key, 1, group.kv)
+                if staged_kqv is not None:
+                    staged_kqv(1, key, group.kv)
                 if kv_window is not None:
                     window(1, key, group.kv)
                 if callable(attention_mask):
@@ -1945,11 +1971,13 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
                 quantized[1] = fused[1]
             del key, fused
         query = project(0, group.q)
-        if last:
+        if last and staged_kqv is None:
             release()
         fused = fused_quant(query, None, group, core, settings) if fusing_q else None
         if fused is None:
             norm_rope(query, None, group)
+            if staged_kqv is not None:
+                staged_kqv(0, query, group.q)
             mask = attention_mask(query, None, group) if callable(attention_mask) else _head_slice(attention_mask, 1, group.q)
             if sinks is not None:
                 sink_terms[:] = [_sink_lse_correction(query, sink_mean, ratio, head_dim ** -0.5), sink_lse[group.q.start:group.q.stop]]
@@ -1958,6 +1986,10 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
         else:
             mask, quantized[0] = _head_slice(attention_mask, 1, group.q), fused[0]
         del fused
+        if staged_kqv is not None:
+            quantized[2] = pack_value(None, group, core, settings)
+            if last:
+                release()
         if groups == 1:
             return finish(gate_(_attend_with_prefix(core, settings, query, quantized, kv_prefix, group.kv) if native else attend(query, quantized, mask), group.q))
         if out_columns is not None:  # attended into q's storage, as all heads together are

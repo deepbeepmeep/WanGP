@@ -11,51 +11,100 @@ import time
 import uuid
 import zipfile
 from pathlib import Path
+from typing import NamedTuple
 
 from .presets import DEFAULT_VOICE, PRESETS, PRESET_IDS, USER_VOICES, VOICES
 
 WEB = Path(__file__).with_name("web")
 RESOLUTIONS = {"480p": "480x832", "540p": "544x960", "720p": "720x1280"}
 SAMPLE_SECONDS, SAMPLE_MIN_SECONDS = 60, 3  # a custom voice sample: kept up to the speaker encoder's 60 s; shorter than 3 s, refused
-# kv_cache: the avatar model's KV Cache setting (its choices in its model definition); memory_profile: the avatar's MMGP memory profile
+# kv_cache: Auto or a precision from the model definition; memory_profile: the avatar's MMGP memory profile
 # (WanGP's choices), Profile 1 by default: its blocks kept in VRAM by the dynamic preload, every model of a chunk loaded beside the others
-# weights / text_encoder / upscaling / playback: the avatar's Weights, Text Encoder, Upscaling and Line Playback settings (WEIGHTS,
-# TEXT_ENCODERS, UPSCALING, PLAYBACK), Auto by default (engine.auto_weights / auto_text_encoder / auto_upscaling / auto_playback)
+# weights / text_encoder / upscaling: the avatar's Weights, Text Encoder, Rendering settings (WEIGHTS,
+# TEXT_ENCODERS, UPSCALING), Auto by default (engine.auto_weights / auto_text_encoder / auto_upscaling)
 # user_name / user_about / user_voice: About You (the user's name and few words about them for the characters, and the voice of the requests
 # they typed in an exported conversation: a stock voice of USER_VOICES or "sample", their own voice sample)
+IDLE_KV = {"auto": "Auto", "keep": "Keep in VRAM", "bf16": "RAM (16-bit, Exact)", "int8": "RAM (INT8, Lossy)", "q4": "RAM (Q4, Lossy)"}
+IDLE_SETTINGS = {"idle_audio": ("Audio History", IDLE_KV), "idle_caption": ("Caption", IDLE_KV), "idle_reference": ("Image References", IDLE_KV),
+                 "idle_scratch": ("Temporary Buffers", {"auto": "Auto", "keep": "Keep in VRAM", "release": "Release VRAM"})}
+DEEPY_ENGINES = {"auto": "Auto", "current": "Use Current Deepy Engine",
+                 "bonsai_mtp": "Qwen3.8 Bonsai 2.5 with MTP (64 / 10 GB)",
+                 "bonsai_no_mtp": "Qwen3.8 Bonsai 2.5 without MTP (64 / 8 GB)"}
 DEFAULTS = {"mode": "solo", "solo": "zoe", "group": ["zoe", "jack", "gizmo"], "resolution": "480p", "custom": [], "user_name": "", "user_about": "", "user_voice": "you_male", "idle_animation": True,
-            "kv_cache": "int8", "memory_profile": "auto", "memory": "off", "while_working": "finish", "weights": "auto", "text_encoder": "auto",
-            "upscaling": "auto", "playback": "auto"}
+            "kv_cache": "auto", "memory_profile": "auto", "memory": "off", "while_working": "finish", "weights": "auto", "text_encoder": "auto",
+            "upscaling": "auto", "deepy_engine": "auto", "voice_weights": "auto", **dict.fromkeys(IDLE_SETTINGS, "auto")}
+VOICE_WEIGHTS = {"bf16": "Original (BF16)", "nvfp4": "NVFP4 + Q4 Residual", "w4a8": "W4A8 + Q4 Residual"}
+
+
+def voice_checkpoint(choice):
+    """Checkpoint in the TTS repository root. BF16 uses the standard ZONOS3 Mini model definition."""
+    if choice == "bf16":
+        return None
+    if choice not in VOICE_WEIGHTS:
+        raise ValueError(f"Unknown ZONOS voice weights: {choice}")
+    return f"ZONOS3_Mini_{choice}_experts_plus_residual.safetensors"
+
+
 # The avatar's weights: one model per format, its backbone and refiner in that format (as Vidu S3 Editing's).
 # value -> (label, detail, {an RTX 50: model type})
 WEIGHTS = {
     "int8": ("INT8", "The most faithful picture: an 8-bit backbone and refiner, about 24 GB of weights.",
              {False: "vidu_s3_avatar_mini", True: "vidu_s3_avatar_mini"}),
-    "nvfp4": ("NVFP4", "RTX 50: the backbone's video layers in NVFP4, the others in INT8, an NVFP4 refiner (18.5 GB); a little less faithful.",
+    "nvfp4": ("NVFP4", "4-bit transformer and refiner for RTX 50 series GPUs (about 13.6 GB). Fastest when the weights fit in VRAM.",
               {True: "vidu_s3_avatar_mini_nvfp4"}),
-    "w4a8": ("W4A8", "The smallest: a 4-bit backbone and refiner (about 13.7 GB), for 24 GB and smaller GPUs; a little less faithful to the portrait.",
+    "w4a8": ("W4A8", "4-bit transformer and refiner (about 13.7 GB), optimized for RTX 30 and 40 series GPUs.",
              {False: "vidu_s3_avatar_mini_w4a8", True: "vidu_s3_avatar_mini_w4a8"}),
 }
-# The text encoder that reads the avatar's directions (T5Gemma 9B): value -> (label, detail, the Vidu S3 loading config: its first group, the
-# Text Encoder; "" its Auto, forced to 8-bit)
+# The text encoder that reads the avatar's directions (T5Gemma 9B). The last field selects the Vidu S3 loading config, "" for Auto (8-bit).
 TEXT_ENCODERS = {
     "int8": ("8-bit", "The 8-bit encoder (about 10 GB): reads directions the most exactly.", ""),
-    "w4a8": ("4-bit", "The 4-bit encoder (about 6.5 GB): less RAM and a faster load; it reads directions slightly less exactly, with no visible difference in tests.", "w4a8"),
+    "w4a8": ("4-bit", "The 4-bit encoder (about 6.5 GB): less RAM and a faster load; it reads directions slightly less exactly, with no visible difference in tests.", "text_encoder=w4a8"),
 }
-# How the avatar is made and shown: at a share of the Video Quality's size, DLSS 5 Neural Rendering (Windows, RTX 30 and newer) bringing it
-# back up. value -> (label, detail, share of the Video Quality's width and height, DLSS 5 mode or None)
+
+
+class RenderMode(NamedTuple):
+    label: str
+    detail: str
+    refinement: str
+    share: float  # fraction of the requested size before Direct Decode halves both dimensions
+    dlss: float | None = None
+
+    def size(self, resolution):
+        return tuple(round(int(value) * self.share / 16) * 16 for value in RESOLUTIONS[resolution].split("x"))
+
+
 UPSCALING = {
-    "off": ("Off", "Made at the Video Quality's size.", 1, None),
-    "two_thirds": ("2/3 + DLSS x1.5", "Made at two thirds of the Video Quality's size, which DLSS 5 brings back: about twice as fast.", 2 / 3, 1.5),
-    "half": ("1/2 + DLSS x2", "Made at half the Video Quality's size, which DLSS 5 brings back: faster still, a little softer.", 1 / 2, 2),
-    "dlss2": ("DLSS x2", "Made at the Video Quality's size and shown twice as large by DLSS 5: sharper on a large screen, a little slower.", 1, 2),
+    "quality": RenderMode("Quality", "Runs the full refiner at the selected video size for the most detail.", "full", 1),
+    "balanced": RenderMode("Balanced", "Runs the refiner at half size. DLSS ×2 restores the selected size.", "full", 0.5, 2),
+    "fast": RenderMode("Fast", "Skips the refiner and uses DLSS ×2 to restore the selected size. Less detail, shorter waits when streaming weights.", "direct", 1, 2),
+    "maximum_speed": RenderMode("Maximum Speed", "Skips the refiner and DLSS. The browser enlarges a quarter-size video. Fine details look softer.", "direct", 0.5),
 }
-# How a line plays on the page: as it is made, after a delay estimated so that it does not stop, or once made in full (the GPUs that cannot
-# make the avatar in real time: their estimated delays still let a line stop or stutter now and then). value -> (label, detail)
-PLAYBACK = {
-    "live": ("Live", "Each line plays as it is made, after a short delay estimated so that it does not stop: the quickest answers when the GPU keeps up with real time."),
-    "whole": ("Whole Line", "Each line is made in full, then played: a longer wait before each line, but it never stops or stutters. For GPUs that cannot make the avatar in real time."),
+# Keep exact manual combinations saved by earlier versions without adding all of them to the new menu.
+SAVED_UPSCALING = {
+    "two_thirds": RenderMode("Balanced (⅔ + DLSS ×1.5)", "Runs the refiner at two thirds of the selected size and enlarges the video with DLSS ×1.5.", "full", 2 / 3, 1.5),
+    "dlss2": RenderMode("Quality + DLSS ×2", "Runs the full refiner and doubles the selected video size with DLSS.", "full", 1, 2),
+    "half_native": RenderMode("Half Size Without DLSS", "Runs the refiner at half size and lets the browser enlarge the result.", "full", 0.5),
+    "direct": RenderMode("Direct Decode Without DLSS", "Skips the refiner and produces a half-size video without DLSS.", "direct", 1),
+    "direct_two_thirds": RenderMode("Direct Decode (⅔ + DLSS ×1.5)", "Skips the refiner and uses DLSS ×1.5 for a half-size video.", "direct", 2 / 3, 1.5),
+    "direct_half": RenderMode("Direct Decode (½ + DLSS ×2)", "Skips the refiner and uses DLSS ×2 for a half-size video.", "direct", 0.5, 2),
 }
+RENDER_MODES = {**UPSCALING, **SAVED_UPSCALING}
+
+
+def saved_upscaling(data):
+    """Fold the old pair into the single Rendering setting on read. The next save drops refinement."""
+    key = data.get("upscaling", "auto")
+    if not isinstance(key, str):
+        return "auto"
+    if data.get("refinement") == "upscale":
+        return "auto"  # the old intermediate latents cannot be decoded reliably
+    if data.get("refinement") == "direct":
+        return {"auto": "fast", "off": "direct", "half_native": "maximum_speed", "dlss2": "fast",
+                "two_thirds": "direct_two_thirds", "half": "direct_half"}.get(key, "auto")
+    key = {"off": "quality", "half": "balanced"}.get(key, key)
+    return key if key in RENDER_MODES else "auto"
+
+
 # while_working: what the user's words do while Deepy runs a generation (an image it announced): wait for it, or cancel it
 WHILE_WORKING_CHOICES = [
     {"value": "finish", "label": "Let It Finish", "detail": "What Deepy is making (an image, a video) finishes, then it answers what you said."},
@@ -106,12 +155,18 @@ class AvatarStore:
         config["resolution"] = config["resolution"] if config["resolution"] in RESOLUTIONS else "480p"
         config["idle_animation"] = bool(config["idle_animation"])
         config["kv_cache"] = str(config["kv_cache"])
+        for key, (_, choices) in IDLE_SETTINGS.items():
+            if not isinstance(config[key], str) or config[key] not in choices:
+                config[key] = DEFAULTS[key]
         config["memory"] = config["memory"] if config["memory"] in [choice["value"] for choice in MEMORY_CHOICES] else DEFAULTS["memory"]
         config["while_working"] = config["while_working"] if config["while_working"] in [choice["value"] for choice in WHILE_WORKING_CHOICES] else DEFAULTS["while_working"]
         config["weights"] = config["weights"] if config["weights"] in WEIGHTS else "auto"
         config["text_encoder"] = config["text_encoder"] if config["text_encoder"] in TEXT_ENCODERS else "auto"
-        config["upscaling"] = config["upscaling"] if config["upscaling"] in UPSCALING else "auto"
-        config["playback"] = config["playback"] if config["playback"] in PLAYBACK else "auto"
+        config["upscaling"] = saved_upscaling(data)
+        if config["voice_weights"] != "auto" and config["voice_weights"] not in VOICE_WEIGHTS:
+            config["voice_weights"] = DEFAULTS["voice_weights"]
+        if config["deepy_engine"] not in DEEPY_ENGINES and config["deepy_engine"] != "bonsai":  # legacy GPU-dependent choice
+            config["deepy_engine"] = DEFAULTS["deepy_engine"]
         config["user_name"], config["user_about"] = str(config["user_name"])[:40], str(config["user_about"])[:600]
         config["user_voice"] = config["user_voice"] if config["user_voice"] in USER_VOICES or config["user_voice"] == "sample" and self.you_sample.is_file() else DEFAULTS["user_voice"]
         try:
@@ -305,6 +360,9 @@ class AvatarStore:
         """The folder of a conversation's Deepy session (Deepy takes an empty folder or one of its sessions): deepy/, or the conversation's own
         folder for the single conversation a cast had in the first versions."""
         folder = self.conversation_dir(conversation_id)
+        revision = self.conversation_info(conversation_id).get("rewind")
+        if revision and re.fullmatch(r"[a-f0-9]{12}", revision):
+            return folder / f"deepy-{revision}"
         return folder if (folder / "session.json").is_file() else folder / "deepy"
 
     def conversations(self, cast_ids):
@@ -362,7 +420,9 @@ class AvatarStore:
             shutil.rmtree(folder, ignore_errors=True)
 
     def transcript(self, conversation_id):
-        return self._read_lines(self.conversation_dir(conversation_id) / "transcript.jsonl")
+        entries = self._read_lines(self.conversation_dir(conversation_id) / "transcript.jsonl")
+        entries.extend(self._media_message(event) for event in self.deliveries(conversation_id))
+        return sorted(entries, key=lambda entry: entry.get("time", 0))
 
     def clips(self, conversation_id):
         return self._read_lines(self.conversation_dir(conversation_id) / "clips.jsonl")
@@ -376,15 +436,122 @@ class AvatarStore:
         """What the characters of a conversation put on their tables: avatar id -> [{"key", "path", "kind", "name"}], oldest first."""
         return self._read_json(self.conversation_dir(conversation_id) / "table.json") or {}
 
-    def save_table(self, conversation_id, table):
-        self._write_json(self.conversation_dir(conversation_id) / "table.json", table)
+    @staticmethod
+    def _media_message(event):
+        # Paths remain server-side, even when showing another conversation's history.
+        items = [{k: item[k] for k in ("key", "kind", "name")} for item in event["items"]]
+        return {**event, "role": "media", "text": "", "items": items}
 
-    def shows(self, conversation_id):
-        """The images each character of a conversation took last (show): avatar id -> {"images": [[path, description, use]], "action"}."""
+    def deliveries(self, conversation_id):
+        """Every handoff survives eviction from the three-item table. Older sessions kept only the final table."""
+        folder = self.conversation_dir(conversation_id)
+        log = folder / "deliveries.jsonl"
+        if log.exists():
+            return self._read_lines(log)
+        table = self.table(conversation_id)
+        if not table:
+            return []
+        names = {a["id"]: a["name"] for a in self.avatars()}
+        when = (folder / "table.json").stat().st_mtime
+        return [{"id": "media-" + items[0]["key"], "name": names.get(aid, aid), "avatar": aid, "time": when, "items": items}
+                for aid, items in table.items() if items]
+
+    def save_table(self, conversation_id, table, avatar, delivered):
+        folder = self.conversation_dir(conversation_id)
+        log = folder / "deliveries.jsonl"
+        if not log.exists():
+            for previous in self.deliveries(conversation_id):
+                self.append(conversation_id, log.name, previous)
+        if delivered:
+            event = {"id": "media-" + delivered[0]["key"], "name": avatar["name"], "avatar": avatar["id"],
+                     "time": time.time(), "items": delivered}
+            self.append(conversation_id, log.name, event)
+        self._write_json(folder / "table.json", table)
+        return self._media_message(event) if delivered else None
+
+    def rewind(self, conversation_id, line_id, *, replay=False):
+        """Rewind to a request. Replay keeps its card, voice recording and snapshot for another attempt."""
+        folder = self.conversation_dir(conversation_id)
+        lines = self._read_lines(folder / "transcript.jsonl")
+        point = next((i for i, line in enumerate(lines) if line["id"] == line_id and line["role"] == "user"), None)
+        if point is None:
+            raise ValueError("This request is no longer in the conversation.")
+        info = self.conversation_info(conversation_id)
+        cutoff = lines[point]["time"]
+        retained = lines[:point + 1] if replay else lines[:point]
+        keep = {line["id"] for line in retained}
+        clips = [clip for clip in self.clips(conversation_id) if clip["id"] in keep]
+        deliveries = [event for event in self.deliveries(conversation_id) if event["time"] < cutoff]
+        states = self._read_lines(folder / "before.jsonl")
+        state = next((s for s in states if s["id"] == line_id), None)
+        request = None
+        if replay:
+            # Validate the original uploads before replacing any history. Never take a path from the browser.
+            media = []
+            text = lines[point]["text"]
+            for item in (state or {}).get("uploads", []):
+                path = (folder / "uploads" / item["file"]).resolve()
+                if path.parent != (folder / "uploads").resolve() or not path.is_file():
+                    raise ValueError("The original upload is missing. Rewind and attach it again.")
+                media.append({"path": str(path), **{key: item[key] for key in ("id", "kind", "name")}})
+            if media:
+                text = state["caption"]
+            elif text.startswith("(shared ") and text.endswith(")") and "uploads" not in (state or {}):
+                raise ValueError("This older request has no saved attachment. Rewind and attach it again.")
+            request = {"id": line_id, "text": text, "media": media}
+        looks = state["looks"] if state else {}
+        table = state["table"] if state else {}
+        if state is None:  # Older conversations have recordings and deliveries but no wardrobe history.
+            for event in deliveries:
+                aid = event["avatar"]
+                table[aid] = (table.get(aid, []) + event["items"])[-3:]
+        outputs = self._read_lines(folder / "outputs.jsonl")
+        saved = {"transcript": retained, "clips": clips, "deliveries": deliveries,
+                 "before": [s for s in states if s["id"] in keep], "outputs": [o for o in outputs if o["time"] < cutoff]}
+        info["rewind"] = uuid.uuid4().hex[:12]  # new Deepy context, seeded only from the retained transcript
+        with self._lock:
+            for name, entries in saved.items():
+                tmp = folder / f"{name}.jsonl.tmp"
+                tmp.write_text("".join(json.dumps(row) + "\n" for row in entries), encoding="utf-8")
+                tmp.replace(folder / f"{name}.jsonl")
+            self._write_json(folder / "conversation.json", info)
+            self._write_json(folder / "table.json", table)
+            self._write_json(folder / "shows.json", looks)
+            for aid in info["cast"]:
+                path = folder / f"appearance-{aid}.json"
+                clip = next((c for c in reversed(clips) if c["avatar"] == aid), None)
+                if clip:
+                    self._write_json(path, {**looks.get(aid, {}), "images": looks.get(aid, {}).get("images", []),
+                                            "line": clip["id"], "time": min(clip["to"], clip.get("last_frame", clip["to"])), "rewind": True})
+                else:
+                    path.unlink(missing_ok=True)
+        # Only remove files traced to a generation in this part of this conversation.
+        # Uploaded files, shared copies, edited outputs and older untracked files are left alone.
+        root = (self.media / self.cast_key(info["cast"])).resolve()
+        for item in outputs:
+            if item["time"] < cutoff:
+                continue
+            path = Path(item["path"])
+            try:
+                if not path.is_file() or path.is_symlink() or path.resolve().parent != root:
+                    continue
+                stat = path.stat()
+                if stat.st_mtime_ns != item["mtime"] or stat.st_size != item["size"] or stat.st_ctime < cutoff:
+                    continue
+                if any(path.name in f.read_text(encoding="utf-8") for f in self.sessions.glob("*/*")
+                       if f.name in ("deliveries.jsonl", "shows.json", "table.json", "before.jsonl")):
+                    continue
+                path.unlink()
+            except OSError:
+                continue
+        return request
+
+    def looks(self, conversation_id):
+        """Persistent outfit, props, background and any image references for each character."""
         return self._read_json(self.conversation_dir(conversation_id) / "shows.json") or {}
 
-    def save_shows(self, conversation_id, shows):
-        self._write_json(self.conversation_dir(conversation_id) / "shows.json", shows)
+    def save_looks(self, conversation_id, looks):
+        self._write_json(self.conversation_dir(conversation_id) / "shows.json", looks)
 
     def memory_notes(self):
         """The Avatars' Memory notes, the most recently changed first (shared.deepy.memory.notes)."""

@@ -4,6 +4,9 @@ messages written as they are said. The characters' lines are their recordings (r
 speaking listens: the tail of its last line (the frames recorded after it) going back and forth, as the page loops it live. The user's
 requests play as they spoke them; typed ones are voiced (voice_lines: their voice from the conversation's recordings, else About You's)."""
 import bisect
+from collections import deque
+import io
+import zipfile
 import json
 import math
 import os
@@ -86,12 +89,52 @@ class Chat:
             self.masks[size] = mask.resize((size, size), self.Image.LANCZOS)
         return self.masks[size]
 
+    def _thumbnails(self, items):
+        """Draw once per delivery, at its place in the chat. A missing file still gets a labelled card."""
+        from shared.deepy.thumbnails import thumbnail
+        from shared.utils.app_outputs import preview_path
+        gap = self.gap // 2
+        w = min(self.face * 6, (self.max_bubble - 2 * self.inner_x - (len(items) - 1) * gap) // len(items))
+        h = w * 3 // 4
+        strip = self.Image.new("RGB", (len(items) * (w + gap) - gap, h), COLORS["bubble"])
+        draw = self.ImageDraw.Draw(strip)
+        for i, item in enumerate(items):
+            x = i * (w + gap)
+            kind, path = item["kind"], item.get("path")
+            draw.rectangle((x, 0, x + w - 1, h - 1), fill=COLORS["bg"])
+            data = None
+            if path and Path(path).is_file() and kind in ("image", "video", "app"):
+                try:
+                    poster = Path(preview_path(path)) if kind == "app" else None
+                    data = thumbnail(poster if poster and poster.is_file() else path)
+                    if data:
+                        with self.Image.open(io.BytesIO(data)) as picture:
+                            picture.thumbnail((w, h), self.Image.LANCZOS)
+                            strip.paste(picture, (x + (w - picture.width) // 2, (h - picture.height) // 2))
+                except (OSError, ValueError, RuntimeError, KeyError, zipfile.BadZipFile):
+                    data = None
+            if not data:
+                label = _wrap(Path(item["name"]).stem, self.small, w - gap)[:2]
+                for n, text in enumerate(label):
+                    draw.text((x + w // 2, h // 3 + n * self.small.size), text, font=self.small, fill=COLORS["text"], anchor="mm")
+            if kind in ("video", "app") and data:
+                cx, cy, r = x + w // 2, h // 2, min(h // 5, self.face // 2)
+                draw.ellipse((cx-r, cy-r, cx+r, cy+r), fill=COLORS["panel"])
+                draw.polygon([(cx-r//3, cy-r//2), (cx-r//3, cy+r//2), (cx+r//2, cy)], fill=COLORS["text"])
+            if not data or kind == "app":
+                draw.text((x + w // 2, h - gap), kind.title(), font=self.small, fill=COLORS["muted"], anchor="mb")
+        return strip
+
     def _message(self, message):
         """A message as an RGBA image: its name, then its bubble (a character's face at its left)."""
         avatar, user = message.get("avatar"), message.get("avatar") is None
         lines = _wrap(message["text"], self.font, self.max_bubble - 2 * self.inner_x) or [""]
         bubble_w = int(max(self.font.getlength(line) for line in lines)) + 2 * self.inner_x
         bubble_h = len(lines) * self.line_height + 2 * self.inner_y
+        strip = self._thumbnails(message["items"]) if message.get("items") else None
+        if strip is not None:
+            bubble_w, bubble_h = strip.width + 2 * self.inner_x, strip.height + 2 * self.inner_y
+            lines = []
         name_h, face = round(self.small.size * 1.5), 0 if user else self.face
         width, height = self.width - 2 * self.pad, name_h + bubble_h
         image = self.Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -108,6 +151,8 @@ class Chat:
             draw.rounded_rectangle(box, self.radius, fill=COLORS["bubble"], outline=COLORS["bubble_line"], width=2)
             if avatar in self.portraits:
                 image.paste(self.portraits[avatar], (0, height - face), self._circle(face))
+        if strip is not None:
+            image.paste(strip, (x + self.inner_x, name_h + self.inner_y))
         for index, line in enumerate(lines):
             draw.text((x + self.inner_x, name_h + self.inner_y + index * self.line_height), line, font=self.font, fill=COLORS["text"])
         return image
@@ -182,9 +227,9 @@ class _Run:
         out = []
         with open(self.folder / "audio.bin", "rb") as source:
             for t, offset, size in self.audio:
-                if start <= t < end:
+                if start - .0001 <= t < end:
                     source.seek(offset)
-                    out.append((t, np.frombuffer(source.read(size), np.int16)))
+                    out.append((t, np.frombuffer(source.read(size), np.int16)[:round((end - t) * self.meta["rate"])]))
         return out
 
     def close(self):
@@ -192,13 +237,14 @@ class _Run:
             self.data.close()
 
 
-def _decode_audio(path):
-    """Any audio file -> mono float32 at RATE (ffmpeg)."""
+def _decode_audio(path, channels=1):
+    """Decode voice recordings in mono and media inserts in stereo at RATE."""
     from shared.utils.video_decode import resolve_media_binary
-    result = subprocess.run([resolve_media_binary("ffmpeg"), "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", str(RATE), "-f", "f32le", "-"], capture_output=True)
+    result = subprocess.run([resolve_media_binary("ffmpeg"), "-v", "error", "-i", str(path), "-vn", "-ac", str(channels), "-ar", str(RATE), "-f", "f32le", "-"], capture_output=True)
     if result.returncode:
         raise ValueError(f"The recording {Path(path).name} could not be read.")
-    return np.frombuffer(result.stdout, np.float32).copy()
+    audio = np.frombuffer(result.stdout, np.float32)
+    return audio.reshape(-1, channels) if channels > 1 else audio.copy()
 
 
 def _trim(audio, threshold=0.01):
@@ -216,10 +262,133 @@ def _level(audio, target):
 
 def _write_wav(path, audio):
     with wave.open(str(path), "wb") as writer:
-        writer.setnchannels(1)
+        writer.setnchannels(1 if audio.ndim == 1 else audio.shape[1])
         writer.setsampwidth(2)
         writer.setframerate(RATE)
         writer.writeframes((np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes())
+
+
+class _Inserts:
+    """Pause conversation time after each handoff. Decode just the current picture or video."""
+    def __init__(self, fps):
+        self.fps = fps
+        self.queue = deque()
+        self.reader = self.picture = self.panel = None
+
+    def add(self, items, when):
+        from shared.utils.video_decode import picture_duration
+        from tqdm import tqdm
+        first = frame = math.ceil((when + .75) * self.fps)
+        for item in items:
+            kind, path = item["kind"], item.get("path")
+            if kind not in ("image", "video", "audio") or not path or not Path(path).is_file():
+                continue
+            try:
+                audio = None
+                if kind == "image":
+                    from PIL import Image
+                    with Image.open(path) as image:
+                        image.verify()
+                    duration = 5.
+                elif kind == "video":
+                    duration = picture_duration(path)
+                    try:
+                        audio = _decode_audio(path, 2)
+                    except ValueError:  # no soundtrack
+                        pass
+                else:
+                    audio = _decode_audio(path, 2)
+                    duration = len(audio) / RATE
+                if not duration or not math.isfinite(duration) or duration <= 0:
+                    continue
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                tqdm.write(f"[Avatar] Export kept just the thumbnail for {Path(path).name}: {error}")
+                continue
+            end = frame + max(1, round(duration * self.fps))
+            self.queue.append(dict(kind=kind, path=path, first=frame, end=end, audio=audio))
+            frame = end
+        return frame / self.fps - when if frame != first else 0.
+
+    def mix(self, soundtrack):
+        for insert in self.queue:
+            samples = insert.pop("audio")
+            if samples is None:
+                continue
+            start, end = [round(insert[k] * RATE / self.fps) for k in ("first", "end")]
+            samples = samples[:end - start]
+            soundtrack[start:start + len(samples)] = samples
+            if insert["kind"] == "audio":
+                insert["samples"] = soundtrack[start:end]
+
+    def _music(self, canvas, clip, index):
+        """A floating spectrum and playback clock, driven by the actual audio."""
+        import cv2
+        from PIL import Image, ImageDraw
+        width, height = 620, 188
+        x, y = (WIDTH - width) // 2, (HEIGHT - height) // 2
+        if self.panel is None:
+            panel = Image.new("RGBA", (width, height))
+            draw = ImageDraw.Draw(panel)
+            draw.rounded_rectangle((1, 1, width - 2, height - 2), 26, fill=(13, 16, 25, 230), outline=(110, 108, 131, 215), width=2)
+            draw.text((30, 18), "Now playing", font=_font(23, True), fill=COLORS["text"])
+            self.panel = np.asarray(panel)
+        frame = canvas.copy()
+        region = frame[y:y + height, x:x + width]
+        alpha = self.panel[:, :, 3:] / 255.
+        region[:] = region * (1 - alpha) + self.panel[:, :, 2::-1] * alpha
+        delta, length = index - clip["first"], clip["end"] - clip["first"]
+        start = round(delta * RATE / self.fps)
+        samples = clip["samples"][start:start + 4096]
+        spectrum = np.abs(np.fft.rfft(samples * np.hanning(len(samples))[:, None], n=4096, axis=0)).max(axis=1)
+        edges = np.geomspace(4, 1250, 49).round().astype(int)
+        for i, (a, b) in enumerate(zip(edges, edges[1:])):
+            amplitude = min(36, 2 + round(7 * np.log1p(spectrum[a:max(b, a + 1)].max())))
+            cx = 34 + round(i * (width - 68) / 47)
+            cv2.line(region, (cx, 99 - amplitude), (cx, 99 + amplitude), (125 + 2*i, 77, 255 - i), 6, cv2.LINE_AA)
+        def clock(frames):
+            seconds = int(frames / self.fps)
+            return f"{seconds // 60}:{seconds % 60:02}"
+        counter = f"{clock(delta)} / {clock(length)}"
+        cv2.putText(region, counter, (width - 30 - cv2.getTextSize(counter, 0, .56, 1)[0][0], 41), 0, .56, (216, 212, 221), 1, cv2.LINE_AA)
+        cv2.line(region, (30, 157), (width - 30, 157), (74, 67, 68), 4, cv2.LINE_AA)
+        cv2.line(region, (30, 157), (30 + round((width - 60) * (delta + 1) / length), 157), BGR(COLORS["ring"]), 4, cv2.LINE_AA)
+        return frame
+
+    def frame(self, index, canvas):
+        while self.queue and index >= self.queue[0]["end"]:
+            self.close()
+            self.queue.popleft()
+        if not self.queue or index < self.queue[0]["first"]:
+            return canvas
+        clip = self.queue[0]
+        if clip["kind"] == "audio":
+            return self._music(canvas, clip, index)
+        if clip["kind"] == "image":
+            if self.picture is None:
+                from PIL import Image, ImageOps
+                with Image.open(clip["path"]) as image:
+                    self.picture = _fit(np.asarray(ImageOps.exif_transpose(image).convert("RGB"))[..., ::-1], WIDTH, HEIGHT)
+            return self.picture
+        if self.reader is None:
+            from shared.utils.video_decode import resolve_media_binary
+            filters = (f"fps={self.fps:g},scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
+                       f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=0x0a0b10")
+            self.reader = subprocess.Popen([resolve_media_binary("ffmpeg"), "-nostdin", "-v", "error", "-i", clip["path"], "-an",
+                                            "-vf", filters, "-pix_fmt", "bgr24", "-f", "rawvideo", "-"], stdout=subprocess.PIPE)
+        data = self.reader.stdout.read(HEIGHT * WIDTH * 3)
+        if len(data) == HEIGHT * WIDTH * 3:
+            self.picture = np.frombuffer(data, np.uint8)
+        elif self.picture is None or self.reader.wait():
+            raise ValueError(f"Unable to decode video {Path(clip['path']).name}")
+        return self.picture
+
+    def close(self):
+        if self.reader is not None:
+            if self.reader.poll() is None:
+                self.reader.kill()
+            self.reader.stdout.close()
+            self.reader.wait()
+        self.reader = self.picture = None
 
 
 def plan(store, conversation_id):
@@ -227,14 +396,21 @@ def plan(store, conversation_id):
     folder = store.conversation_dir(conversation_id)
     clips = {clip["id"]: clip for clip in store.clips(conversation_id)}
     runs, segments, typed = {}, [], []
+    delivered = None
     for entry in store.transcript(conversation_id):
-        if entry["role"] == "avatar":
+        if entry["role"] == "media":
+            if delivered is None:
+                delivered = {event["id"]: event["items"] for event in store.deliveries(conversation_id)}
+            segments.append({"kind": "media", "entry": entry, "avatar": entry["avatar"], "items": delivered.get(entry["id"], entry["items"])})
+        elif entry["role"] == "avatar":
             clip = clips.get(entry["id"])
             run_folder = folder / "recordings" / clip["run"] if clip else None
             if clip and (run_folder / "frames.idx").is_file():
-                run = runs.setdefault(clip["run"], _Run(run_folder))
+                if clip["run"] not in runs:
+                    runs[clip["run"]] = _Run(run_folder)
+                run = runs[clip["run"]]
                 if run.frames:
-                    segments.append({"kind": "line", "entry": entry, "avatar": entry["avatar"], "run": run, "from": clip["from"], "to": clip["to"]})
+                    segments.append({"kind": "line", "entry": entry, "avatar": entry["avatar"], "run": run, "from": clip["from"], "to": clip["to"], "interrupted": clip.get("interrupted", False), "last_frame": clip.get("last_frame", math.inf)})
                     continue
             segments.append({"kind": "still", "entry": entry, "avatar": entry["avatar"]})
         elif entry["role"] == "user":
@@ -290,13 +466,16 @@ def _layout(aspects):
 
 
 def _fit(image, width, height):
-    """image (BGR) cropped to the aspect of width x height around its centre, then resized to it."""
+    """Fit the entire recorded frame. Resumed conversations can span different camera shapes."""
     import cv2
     h, w = image.shape[:2]
-    scale = max(width / w, height / h)
-    crop_w, crop_h = min(w, round(width / scale)), min(h, round(height / scale))
-    x, y = (w - crop_w) // 2, (h - crop_h) // 2
-    return cv2.resize(image[y:y + crop_h, x:x + crop_w], (width, height), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+    scale = min(width / w, height / h)
+    fitted_w, fitted_h = max(1, round(w * scale)), max(1, round(h * scale))
+    resized = cv2.resize(image, (fitted_w, fitted_h), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+    dx, dy = width - fitted_w, height - fitted_h
+    if not dx and not dy:
+        return resized
+    return cv2.copyMakeBorder(resized, dy // 2, dy - dy // 2, dx // 2, dx - dx // 2, cv2.BORDER_CONSTANT, value=BGR(COLORS["bg"]))
 
 
 def _pixels(draw_shape, size):
@@ -341,13 +520,31 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
                 segment["audio"] = _level(audio, level) if audio is not None and len(audio) else None
         # the timeline: each segment's start, duration and speaking time; each line's tail (the character listening after it)
         fps = next(iter(runs.values())).meta["fps"]
+        inserts = _Inserts(fps)
         t = LEAD
-        for segment in segments:
+        handed = {}
+        for index, segment in enumerate(segments):
+            if segment["kind"] == "media":
+                # Several speakers can put the same file on their tables together.
+                # Show every thumbnail, then play each distinct file once for this handoff.
+                for item in segment["items"]:
+                    if item.get("path"):
+                        handed[item["path"]] = item
+                more = index + 1 < len(segments) and segments[index + 1]["kind"] == "media"
+                duration = 0 if more else inserts.add(handed.values(), t)
+                if not more:
+                    handed.clear()
+                segment.update(start=t, words=[], speaking=0, duration=duration)
+                if duration:
+                    t += duration + GAP
+                continue
             if segment["kind"] == "line":
-                speech_end = segment["to"] - TAIL_SECONDS
+                speech_end = segment["to"] if segment["interrupted"] else segment["to"] - TAIL_SECONDS
                 segment["duration"] = segment["end"] - segment["from"]
+                if math.isfinite(segment["last_frame"]):
+                    segment["duration"] = max(segment["duration"], segment["last_frame"] - segment["from"] + 1 / fps)
                 segment["speaking"] = max(0.1, min(segment["end"], speech_end) - segment["from"])
-                tail = segment["run"].tail(speech_end, segment["next"])
+                tail = [] if segment["interrupted"] else segment["run"].tail(speech_end, segment["next"])
                 segment["tail"] = tail if len(tail) >= MIN_TAIL else None
             elif segment["kind"] == "user":
                 segment["speaking"] = len(segment["audio"]) / RATE if segment.get("audio") is not None else 1.0
@@ -363,17 +560,19 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
             raise ValueError(f"Not enough free space for the video: about {needed / 2**20:.0f} MB needed, {free / 2**20:.0f} MB free on the drive of "
                              f"{Path(target).parent}. Free some space (or choose a lighter video codec in Configuration > Outputs) and export again.")
         # the soundtrack
-        soundtrack = np.zeros(int(total * RATE) + RATE, np.float32)
+        stereo = any(item["audio"] is not None for item in inserts.queue)
+        soundtrack = np.zeros((int(total * RATE) + RATE, 2 if stereo else 1), np.float32)
+        inserts.mix(soundtrack)
         for segment in segments:
             if segment["kind"] == "line":
                 for when, samples in segment["run"].speech(segment["from"], segment["end"]):
                     position = int(round((segment["start"] + when - segment["from"]) * RATE))
                     part = samples.astype(np.float32)[:max(0, len(soundtrack) - position)] / 32768
-                    soundtrack[position:position + len(part)] += part
+                    soundtrack[position:position + len(part)] += part[:, None]
             elif segment["kind"] == "user" and segment.get("audio") is not None:
                 position = int(segment["start"] * RATE)
                 part = segment["audio"][:max(0, len(soundtrack) - position)]
-                soundtrack[position:position + len(part)] += part
+                soundtrack[position:position + len(part)] += part[:, None]
         # the cast, in the order it first speaks; each character's lines and tails (a tail listens from its line's end)
         avatars = {avatar["id"]: avatar for avatar in store.avatars()}
         cast = list(dict.fromkeys(segment["avatar"] for segment in segments if segment.get("avatar")))
@@ -387,9 +586,9 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
                 frames = segment["run"].spare(segment["run"].first_line)
                 if len(frames) >= MIN_TAIL and avatar_id not in spares:
                     spares[avatar_id] = {"key": ("spare", segment["run"].folder.name), "run": segment["run"], "frames": frames, "line": None}
-        aspects = []  # each character's video shape: its first recorded frame's, else its portrait's
+        aspects = []  # use the most recent recording's shape, else the portrait's
         for avatar_id in cast:
-            line = next(iter(lines[avatar_id]), None)
+            line = next(reversed(lines[avatar_id]), None)
             path = avatars.get(avatar_id, {}).get("portrait")
             if line is not None:
                 frame = cv2.imdecode(np.frombuffer(line["run"].jpeg(line["run"].frame_at(line["from"])), np.uint8), cv2.IMREAD_COLOR)
@@ -461,7 +660,7 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
                     line = next((segment for segment in lines[avatar_id] if segment["start"] <= now < segment["start"] + segment["duration"]), None)
                     if line is not None:  # speaking: its line's recording
                         speaker, run = avatar_id, line["run"]
-                        source, frame_index = ("line", line["entry"]["id"]), run.frame_at(line["from"] + now - line["start"])
+                        source, frame_index = ("line", line["entry"]["id"]), run.frame_at(min(line["last_frame"], line["from"] + now - line["start"]))
                     else:  # listening: the latest tail it made back and forth, else its warmup's, else its first tail; else its line's end held
                         done = [loop for loop in loops[avatar_id] if loop["line"]["start"] + loop["line"]["duration"] <= now]
                         loop = done[-1] if done else spares.get(avatar_id) or next(iter(loops[avatar_id]), None)
@@ -480,7 +679,8 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
                         elif past or lines[avatar_id]:  # (a conversation recorded without them: the end of its last line held, or its first frame)
                             line = past[-1] if past else lines[avatar_id][0]
                             source, run = ("hold", line["entry"]["id"]), line["run"]
-                            frame_index = run.frame_at(line["end"] - 0.05) if past else run.frame_at(line["from"])
+                            final = line["last_frame"] if math.isfinite(line["last_frame"]) else line["end"] - 0.05
+                            frame_index = run.frame_at(final if past else line["from"])
                         else:
                             source = ("still",)
                     if source != state["source"]:
@@ -520,13 +720,14 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
                 for segment in segments[:chat_cursor]:
                     entry, words = segment["entry"], segment["words"]
                     shown = len(words) if now >= segment["start"] + segment["speaking"] else max(1, int(len(words) * (now - segment["start"]) / segment["speaking"]) + 1)
-                    messages.append({"name": entry["name"], "avatar": None if segment["kind"] == "user" else segment["avatar"], "text": " ".join(words[:shown]), "key": (entry["id"], shown)})
+                    messages.append({"name": entry["name"], "items": segment.get("items"), "avatar": None if segment["kind"] == "user" else segment["avatar"], "text": " ".join(words[:shown]), "key": (entry["id"], shown)})
                 chat_key = tuple(message["key"] for message in messages)
                 if chat_key != shown_chat:
                     canvas[:, stage_w:] = chat.render(messages)
                     shown_chat = chat_key
+                output = inserts.frame(index, canvas)
                 try:
-                    process.stdin.write(canvas.data)
+                    process.stdin.write(output.data)
                 except OSError:  # ffmpeg stopped (a full drive, a refused encoder): its own message says why
                     process.wait()
                     raise RuntimeError(f"The video could not be made: {process.stderr.read().decode(errors='replace').strip()[-300:] or 'ffmpeg stopped'}") from None
@@ -538,6 +739,7 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
                 raise RuntimeError(f"The video could not be made: {error.decode(errors='replace').strip()[:300]}")
             os.replace(partial, target)
         finally:
+            inserts.close()
             if process.poll() is None:
                 process.kill()
                 process.wait()
@@ -545,7 +747,7 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
                 partial.unlink()
             os.remove(sound)
         return {"duration": round(total, 2), "fps": fps, "frames": frame_count, "size": f"{WIDTH}x{HEIGHT}", "cast": cast,
-                "lines": sum(segment["kind"] != "user" for segment in segments), "spoken_requests": sum(segment["kind"] == "user" and segment["recording"] is not None for segment in segments),
+                "lines": sum(segment["kind"] in ("line", "still") for segment in segments), "spoken_requests": sum(segment["kind"] == "user" and segment["recording"] is not None for segment in segments),
                 "typed_requests": len(typed)}
     finally:
         for run in runs.values():

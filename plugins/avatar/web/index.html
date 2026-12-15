@@ -7,6 +7,9 @@
   <meta name="color-scheme" content="dark light">
   <title>Avatar</title>
   <link rel="stylesheet" href="assets/css/app.css">
+  <link rel="stylesheet" href="assets/confirm.css">
+  <script defer src="assets/confirm.js"></script>
+  <!-- APP PLAYER -->
   <script src="assets/page_gpu.js"></script>
 </head>
 <body>
@@ -15,6 +18,10 @@
   </div>
   <div id="toasts" class="toasts" aria-live="assertive"></div>
   <div id="overlay-root"></div>
+  <dialog id="avatar-switch" aria-labelledby="switch-title" aria-describedby="switch-progress">
+    <strong id="switch-title"></strong>
+    <div id="switch-progress" role="status"><span class="spinner" aria-hidden="true"></span>Suspending current session…</div>
+  </dialog>
   <script type="module" src="assets/js/app.js"></script>
 </body>
 </html>

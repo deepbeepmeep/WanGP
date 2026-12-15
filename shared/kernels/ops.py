@@ -269,7 +269,15 @@ def rms_norm_modulate_source(rows, eps, shift, scale, span=0):
 
 def mean_square_scale_(rows, squares, eps, weight):
     """rows.mul_(squares.add(eps).rsqrt_()).mul_(weight) in one pass, bit-identical (an RMSNorm over all heads applied to a group of
-    heads from statistics taken beforehand): rows (B, T, C), squares (B, T, 1) FP32, weight (C,)."""
+    heads from statistics taken beforehand): rows (B, T, C), squares (B, T, 1) FP32 or None to compute them from rows, weight (C,)."""
+    if squares is None:
+        # Whole rows. Keep both roundings of the original path and the order of its FP32 reduction.
+        if (_triton is not None and cuda_inference(rows, dtypes=_LORA_DTYPES) and rows.ndim == 3 and rows.is_contiguous()
+                and rows.shape[2] == 3072 and 16 * 3072 <= rows.numel() < 2**31
+                and weight.shape == (3072,) and weight.is_contiguous() and weight.device == rows.device
+                and choose("Row Mean-Square Scale", owned_triton=True)):
+            return _triton.row_mean_square_scale_(rows, eps, weight)
+        squares = rows.to(dtype=torch.float32, copy=True).square_().mean(dim=-1, keepdim=True)
     if (_triton is not None and cuda_inference(rows, dtypes=_LORA_DTYPES) and rows.ndim == 3 and rows.stride(2) == 1 and squares.dtype == torch.float32
             and squares.shape == (*rows.shape[:2], 1) and weight.shape == rows.shape[2:] and weight.is_contiguous() and choose("Mean-Square Scale", owned_triton=True)):
         return _triton.mean_square_scale_(rows, squares, eps, weight)
@@ -784,6 +792,18 @@ def gate_segments(gate, batch, tokens):
     gate = gate.reshape(gate.shape[0], -1, gate.shape[-1])
     groups, span = gate.shape[1], tokens // gate.shape[1]
     return [(b * tokens + g * span, b * tokens + (g + 1) * span, gate[b if gate.shape[0] > 1 else 0, g]) for b in range(batch) for g in range(groups)]
+
+
+def frame_mlp(x_list, fc1, fc2, act, residual, gate):
+    """FFN with one gate per equal-length frame group. Only combine groups when both projections
+    allow it. Other kernels can select a different accumulation or fused residual for a different row count."""
+    batch, tokens, dim = residual.shape
+    groups = gate.shape[1]
+    if groups > 1 and all(getattr(layer.weight, "batch_mlp_segments", False) and not offload.lora_active(layer) for layer in (fc1, fc2)):
+        shape = (batch, groups, tokens // groups, dim)
+        out = [mlp(x_list, fc1, fc2, act).view(shape)]
+        return gated_residual_(residual.view(shape), out, gate.unsqueeze(2), fused=True).view_as(residual)
+    return mlp(x_list, fc1, fc2, act, residual=residual, segments=gate_segments(gate, batch, tokens))
 
 
 def _mlp_ranged(x_list, fc1, fc2, act, up, prefix, residual, gate, segments, lora_rows):

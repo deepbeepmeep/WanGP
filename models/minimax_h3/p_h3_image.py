@@ -250,13 +250,13 @@ def query_p_h3_image_def(denoising_priority_infos):
         "text_encoder_URLs": [build_hf_url(P_H3_IMAGE_REPO_ID, P_H3_IMAGE_TEXT_ENCODER_FOLDER, filename) for filename in (P_H3_IMAGE_TEXT_ENCODER_BF16, P_H3_IMAGE_TEXT_ENCODER_INT8)],
         "system_configs": {},
         "system_configs2": {
-            "_name": "VAE",
+            "_id": "vae_precision", "_name": "VAE",
             "_default_label": "Auto",
             "fp16": {"name": "FP16", "video_vae_file": P_H3_IMAGE_VAE_FILE},
             "int8_convrot": {"name": "INT8 ConvRot Decoder", "video_vae_file": P_H3_IMAGE_VAE_INT8_FILE},
         },
         "system_configs3": {
-            "_name": "DiT Denoising Priority",
+            "_id": "priority", "_name": "DiT Denoising Priority",
             "_default_label": "Lower VRAM",
             "_infos": denoising_priority_infos,
             "lower_ram": {"name": "Lower RAM", "qkv_splitting": False},

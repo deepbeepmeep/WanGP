@@ -494,6 +494,8 @@ def _compact_gallery_record(record: dict[str, Any]) -> dict[str, Any]:
         "selected": bool(record.get("selected", False)),
         "in_gallery": bool(record.get("in_gallery", False)),
     }
+    if settings.get("gallery_title"):
+        result["title"] = result["description"] = settings["gallery_title"]
     if record.get("current_time_seconds") is not None:
         result["current_time_seconds"] = record["current_time_seconds"]
     if settings.get("output_role"):
@@ -2124,6 +2126,8 @@ def build_server_for_session(session, settings: dict[str, Any] | None = None, to
             raise TypeError("source must be a settings dict, task dict, manifest dict, or task list")
         _gallery_records(session, limit=500)
         resolved_source = copy.deepcopy(source)
+        if api_version != "1" or long_text_active:
+            resolved_source = deepy_long_text.resolve_prompt_references(resolved_source, file_access_policy, read_only=api_version != "1")
         if api_version != "1":
             source = resolved_source
             manifest = isinstance(source, dict) and "tasks" in source
@@ -2201,8 +2205,6 @@ def build_server_for_session(session, settings: dict[str, Any] | None = None, to
                 # Agents write final prompts: WanGP's automatic enhancer mode must not rewrite them through a template's or model default's enhancer
                 if compact_model_tools or api_version != "1" and "prompt_enhancer" not in settings and session.get_default_settings(model_type.strip()).get("prompt_enhancer"):
                     settings["prompt_enhancer"] = ""
-        if api_version != "1" or long_text_active:
-            resolved_source = deepy_long_text.resolve_prompt_references(resolved_source, file_access_policy, read_only=api_version != "1")
         return _resolve_generation_media(session, resolved_source, allow_read_file_system, file_access_policy)
 
     @api_tool()

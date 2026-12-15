@@ -75,7 +75,12 @@ def _resample_fast(module, x, feat_cache, feat_idx):
     x = x.transpose(1, 2).flatten(0, 1)
     if module.mode.startswith('upsample'):
         upsample, conv = module.resample
-        x = _kernels.conv(x, conv.weight, conv.bias, upsample=True) if _kernels.conv_eligible(x, conv, upsample=True) else conv(F.interpolate(x, scale_factor=upsample.scale_factor, mode=upsample.mode))
+        # In a Wan 2.2 decode the previous temporal upsample stays live as a shortcut while the final
+        # spatial upsample runs. Leave the graph arenas free for that larger result and its padded input.
+        if _kernels.conv_eligible(x, conv, upsample=True):
+            x = _kernels.conv(x, conv.weight, conv.bias, upsample=True, scratch=module.mode == 'upsample2d')
+        else:
+            x = conv(F.interpolate(x, scale_factor=upsample.scale_factor, mode=upsample.mode))
     else:
         x = module.resample(x)
     x = x.contiguous(memory_format=torch.channels_last).unflatten(0, (b, t)).transpose(1, 2)  # cuDNN may return one frame NCHW

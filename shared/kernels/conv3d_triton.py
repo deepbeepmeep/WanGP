@@ -7,6 +7,7 @@ from a static choice and are tuned once per identity and GPU on scratch outputs 
 import functools
 
 import torch
+from mmgp import allocator
 import triton
 import triton.language as tl
 
@@ -145,7 +146,7 @@ def _conv_candidates(cout):
     return tuple(candidates)
 
 
-def conv(x, weight, bias, residual=None, upsample=False):
+def conv(x, weight, bias, residual=None, upsample=False, scratch=False):
     """Convolution (stride 1) of the padded channels-last input x (batch, cin, TP, HP, WP) by weight (cout, cin, kt, kh, kw), or with
     upsample of the nearest x2 upsampling of x (frames, cin, h, w) by a 3x3 weight with zero padding 1, plus bias (and residual, the
     output's shape and layout), as the PyTorch path rounds them. Returns the channels-last output."""
@@ -155,7 +156,8 @@ def conv(x, weight, bias, residual=None, upsample=False):
     if upsample:
         batch, _, hp, wp = x.shape
         kt, kh, kw, tp, t, h, w = 1, 3, 3, 1, 1, 2 * hp, 2 * wp
-        out = torch.empty((batch, cout, h, w), dtype=x.dtype, device=x.device, memory_format=torch.channels_last)
+        empty = allocator.scratch_empty if scratch else torch.empty
+        out = empty((batch, cout, h, w), dtype=x.dtype, device=x.device, memory_format=torch.channels_last)
     else:
         batch, _, tp, hp, wp = x.shape
         kt, kh, kw = weight.shape[2:]

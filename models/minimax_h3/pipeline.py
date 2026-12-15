@@ -1529,7 +1529,7 @@ class MiniMaxH3Pipeline:
         audio_scale = float(shift) / 3.0
 
         def run_denoising(stage_sigmas_video, stage_sigmas_audio, description, denoising_extra="", pass_no=-1, freeze_audio=False, stage_solver=None, use_cache=True, effective_sigmas_video=None,
-                          refiner_plan=None):
+                          refiner_plan=None, anyflow_steps=None):
             nonlocal video, audio
             stage_solver = stage_solver or sample_solver
             audio_on_video_schedule = stage_solver in ("res_multistep", "ralston_2s")
@@ -1632,8 +1632,8 @@ class MiniMaxH3Pipeline:
                     self._set_interrupt_state()
                     self._check_abort()
                     payload["attention_sparsity"] = tau_start + (SOL_ATTN_TAU_END - tau_start) * step / tau_denominator
-                    if anyflow:
-                        payload["output_lora_steps"] = (anyflow[step], step)
+                    if anyflow_steps:
+                        payload["output_lora_steps"] = (anyflow_steps[step], step)
                     else:
                         offload.set_step_no_for_lora(self.transformer, step)
                     if pdd:
@@ -1852,8 +1852,10 @@ class MiniMaxH3Pipeline:
         if set_progress_status is not None:
             set_progress_status(phase_1_extra or "Denoising")
         refiner_plans = normalize_self_refiner_plan(self_refiner_plan or "", max_plans=2)[0] if self_refiner_setting else []  # one plan per phase, ";" between them
+        # AnyFlow's four scheduled heads belong to the main pass. Audio refinement runs with all LoRAs disabled.
         run_denoising(sigmas_video, sigmas_audio, "H3 phase 1 denoising" if two_phase else "H3 denoising", phase_1_extra, 1 if two_phase else -1,
-                      effective_sigmas_video=refinement_sigmas_video, refiner_plan=refiner_plans[0] if refiner_plans and refiner_plans[0] else None)
+                      effective_sigmas_video=refinement_sigmas_video, refiner_plan=refiner_plans[0] if refiner_plans and refiner_plans[0] else None,
+                      anyflow_steps=anyflow)
 
         decoded_video = payload.pop("dwd_video")[0, :, :target_frames] if dwd and not dwd_two_phase else None
         if two_phase:
@@ -2142,7 +2144,9 @@ class MiniMaxH3Pipeline:
         audio_refinement = "none" if self.audio_only or image_outputs else (custom_settings or {}).get(H3_AUDIO_REFINEMENT_SETTING, "none")
         if pdd or dwd or soundtrack or not self.reference_mode and any(flag in (audio_prompt_type or "") for flag in "AK"):
             audio_refinement = "none"
-        if audio_refinement != "none":
+        # Saved tasks can include parameters after the mode (e.g. disabled:6:0.5).
+        # Keep the three original quality choices as opt-ins alongside the current enabled mode.
+        if str(audio_refinement).partition(":")[0] in ("enabled", "high", "medium", "low"):
             refinement_steps = H3_AUDIO_REFINEMENT_STEPS
             full_steps = round(refinement_steps / H3_AUDIO_REFINEMENT_DENOISE)
             refinement_base_sigmas = torch.linspace(1.0, 0.0, full_steps + 1, dtype=torch.float32, device=self.device)[-refinement_steps - 1:]

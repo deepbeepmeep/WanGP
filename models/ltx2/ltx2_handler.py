@@ -596,7 +596,7 @@ class family_handler:
         extra_model_def["prompt_enhancer_button_label"] = "Write"
         if base_model_type in LTX2_22B_CLASS or ltx25:
             extra_model_def["system_configs"] = {
-                "_name": "VAE",
+                "_id": "vae", "_name": "VAE",
                 "_default_label": "Default VAE",
                 "PrunaAI VAE": {
                     "name": "PrunaAI VAE (faster, slightly worse quality)",

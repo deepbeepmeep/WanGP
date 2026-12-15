@@ -117,7 +117,7 @@ def register_media(
         return None
     resolved_settings = _resolve_settings(path, settings)
     prompt = str((resolved_settings or {}).get("prompt", "") or "").strip()
-    prompt_summary = summarize_prompt(prompt, detected_type)
+    prompt_summary = (resolved_settings or {}).get("gallery_title") or summarize_prompt(prompt, detected_type)
     path_key = _normalize_path_key(path)
     existing = None
     for record in session.media_registry:
@@ -507,6 +507,8 @@ def _resolve_source(settings: dict[str, Any] | None) -> str:
 def _label_from_settings(settings: dict[str, Any] | None, path: str) -> str | None:
     if not isinstance(settings, dict):
         return None
+    if settings.get("gallery_title"):
+        return settings["gallery_title"]
     prompt = str(settings.get("prompt", "") or "").strip()
     media_type = _detect_media_type(path)
     if len(prompt) == 0:

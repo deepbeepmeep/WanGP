@@ -47,7 +47,7 @@ class family_handler:
             "prompt_description": "3D Asset Description",
             "custom_settings": [setting.copy() for setting in CUSTOM_SETTINGS],
             "system_configs2": {
-                "_name": "Input", "_default_label": "Text Only",
+                "_id": "input", "_name": "Input", "_default_label": "Text Only",
                 "_infos": "Text Only needs just an asset description. Text and Reference Image loads the vision encoder for an image-guided asset.",
                 "vision": {"name": "Text and Reference Image", "glb_coder_vision": True,
                            "image_ref_choices": {"choices": [("Reference Image", "I")], "letters_filter": "I", "default": "I"},

@@ -9,13 +9,12 @@ import hashlib
 import json
 import math
 import os
-import time
 from functools import partial
 
 import numpy as np
 import torch
 from accelerate import init_empty_weights
-from mmgp import cuda_graphs, offload, runtime, transfer
+from mmgp import cuda_graphs, offload, runtime
 from PIL import Image
 from transformers import AutoTokenizer
 from transformers.models.t5gemma import T5GemmaEncoderModel
@@ -23,8 +22,7 @@ from transformers.models.t5gemma import T5GemmaEncoderModel
 from models.wan.modules.vae2_2 import Wan2_2_VAE
 from shared.utils import files_locator as fl
 from shared.kernels import row_statistics
-from postprocessing.model_upsampling import ModelUpsampling
-from shared.utils import live_stream
+from shared.utils import live_edit, live_stream
 from shared.utils.layerwise_encoding import encode_together
 from shared.utils.phase_progress import generation_progress, set_phase_status
 from shared.utils.text_encoder_cache import TextEncoderCache
@@ -35,8 +33,7 @@ from .editing_backbone import segment_table, video_tables
 from .rotary import RotaryPhases, split_half_table, temporal_rotary, video_rotary
 
 FPS = 24
-# a camera edit's chunks run unshown before its stream starts: the first one (one frame), the KV window filling (one graph per length) and
-# one more at full length
+# A camera edit warms up through its first full window before it starts showing frames.
 WARMUP_CHUNKS = WINDOW_FRAMES + 2
 PROGRESS_SECONDS = 0.33  # the progress bar's updates during an edit: at most three a second
 MAX_PRESET = 512  # backbone area (MAX_PRESET ** 2 pixels) the checkpoints were trained at
@@ -247,15 +244,13 @@ class ViduS3EditingModel:
 
     @generation_progress
     def generate(self, input_prompt, video_guide=None, input_ref_images=None, height=None, width=None, frame_num=None, seed=None, callback=None, set_progress_status=None,
-                 VAE_tile_size=None, custom_settings=None, model_upsampling=None, **kwargs):
+                 VAE_tile_size=None, custom_settings=None, model_upsampling=None, fps=None, **kwargs):
         self._interrupt = self._early_stop = False
         if video_guide is None:
             raise ValueError("Vidu S3 Editing needs a Control Video to edit")
         seed = 0 if seed is None or seed < 0 else int(seed)
         preset = backbone_preset(width, height)
-        # a camera address or a video file; with frame skipping a file is read on its own clock (frames skipped while the edit is slower)
-        pace = (custom_settings or {}).get("frame_skipping", "off")  # off (every frame), on (real time, up to 24 fps), unlock (up to the source's rate)
-        source = live_stream.open_source(video_guide, FPS, max_frames=frame_num, pace=pace)
+        source = live_edit.open_source(video_guide, fps, frame_num, custom_settings)
         try:
             # the VAE Tiling setting applies to the full decoder (Wan2_2_VAE's measured costs); LightVAE frames always fit untiled
             return self._edit(source, input_prompt, input_ref_images or [], preset, seed, callback, (VAE_tile_size or 0) if self.full_decoder else 0,
@@ -270,40 +265,36 @@ class ViduS3EditingModel:
         caption = self.text_encoder_cache.encode(self.text_encoder.encode, [build_caption(prompt, len(ref_images[:2]))], device=self.device, parallel=True)[0].to(self.device, torch.bfloat16)
         if self._interrupt:
             return None
-        total_chunks = 1 + max(0, ((source.frame_count or 1) - 1) // 4)
-        # DLSS chosen in Post Processing: the edited frames go through it a chunk at a time, on a thread of its own, before they are shown
-        upsampler = None if upsampling is None else ModelUpsampling(upsampling, 2 * lr_width, 2 * lr_height, source.rate, None)
-        stream = live_stream.LiveStream(source.rate if upsampler is None else upsampler.fps_out, audio_source=source.soundtrack, timed=source.live, stats=live_stats,
-                                        duration=None if source.live or not source.frame_count else source.frame_count / source.rate)  # a file's length: the live view waits as long as the edit's pace needs
-        publish = stream.publish if upsampler is None else upsampler.publish
-        if upsampler is not None:
-            upsampler.sink = stream.publish
-        keep, reader, writer, self._tables = False, None, None, {}
+        total_chunks = 1 + ((source.frame_count or 1) + 2) // 4
+        edit = live_edit.EditOutput(source, 2 * lr_width, 2 * lr_height, upsampling, live_stats, callback, total_chunks)
+        reader, self._tables = None, {}
         try:
             set_phase_status("Encoding References")
             references = [self._reference_latent(image, preset) for image in ref_images[:2]]
             encode_stream, decode_stream = self.vae.encode_stream((lr_height, lr_width)), self.vae.decode_stream((2 * lr_height, 2 * lr_width), decode_tile)
             state = {"chunk": 0, "prefilled": False, "generator": torch.Generator(device="cpu").manual_seed(seed), "previous_lr": None, "reference": None,
                      "latent_start": 0, "seed": seed}
-            if callback is not None:
-                callback(-1, None, True, override_num_inference_steps=total_chunks, progress_unit="chunks")
-            # the host runs ahead of the GPU: source frames read and resized on a thread, uploaded from locked RAM, the edited frames landed
-            # in RAM by a helper thread (which publishes them) without waiting for the GPU
-            reader, writer, previewed, progressed = live_stream.ReadAhead(source, 1, 4), transfer.RamWriter("live stream", depth=4), False, 0.0
-            # a camera's first chunks warm the edit up unshown and unrecorded: they load the blocks, compile the kernels, record the CUDA graphs
-            # of every KV window length and fill the window (seconds of chunks far slower than the next ones, and late); the stream starts
-            # once its pace and latency are those of the rest of the edit. A file's beginning is always kept.
-            warmup = WARMUP_CHUNKS if source.camera else 0
+            edit.start()
+            reader = live_stream.ReadAhead(source, 1, 4)
+            # Keep the start of files and of sessions too short for a full warmup.
+            warmup = WARMUP_CHUNKS if source.camera and (not source.frame_count or total_chunks > WARMUP_CHUNKS) else 0
             chunk, read, ahead = 0, reader.read(), None
-            encode = lambda frames: self.vae.stream_encode(torch.from_numpy(frames).pin_memory().to(self.device, non_blocking=True).permute(3, 0, 1, 2).float().div_(127.5).sub_(1), encode_stream)
-            while read is not None and len(read[0]) == (1 if chunk == 0 else 4) and not self._early_stop:
-                frames, times = read  # times: on the source's clock (a camera's or a skipping file's frames are not 1 / FPS apart)
+
+            def encode(frames, first=False):
+                # The causal VAE takes one head frame, then four per update.
+                # Pad only its input. The recording uses the real timestamps.
+                if not first and len(frames) < 4:
+                    frames = np.pad(frames, ((0, 4 - len(frames)), (0, 0), (0, 0), (0, 0)), mode="edge")
+                return self.vae.stream_encode(live_edit.video_tensor(frames, self.device), encode_stream)
+
+            while read is not None and not self._early_stop:
+                frames, times = read
                 captures = source.last_captures if source.live else None  # when a camera's frames were captured: the live view's latency
-                source_latent = encode(frames) if ahead is None else ahead
+                source_latent = encode(frames, first=chunk == 0) if ahead is None else ahead
                 ahead = following = None
                 if not source.live:  # a file: the next chunk's frames read now, for a joint pass with this chunk's last step (_edit_latent)
                     following = reader.read()
-                    ahead = encode(following[0]) if following is not None and len(following[0]) == 4 else None
+                    ahead = encode(following[0]) if following is not None else None
                 if not state["prefilled"]:
                     refs = references or [source_latent[None]]
                     reference = torch.cat([latent[0, :, 0].flatten(1).T for latent in refs]).to(self.device, torch.bfloat16)
@@ -316,41 +307,29 @@ class ViduS3EditingModel:
                 refined = None if latent is None else self._refine(latent, state)
                 if refined is None or self._interrupt:  # an abort: nothing kept (WanGP removes the live item)
                     break
-                if source.live:  # the GPU's end of this chunk's edit, before its decode: when the next camera frames are read (below)
-                    edited = torch.cuda.Event()
-                    edited.record()
+                if source.live:
+                    edit.mark_edited(self.device)
                 output = self.vae.stream_decode(refined[0], decode_stream)  # (3, T, H, W) in [-1, 1]
+                output = output[:, :len(times)]
                 state["reference"] = self._encode_image(output[:, -1])
+                if chunk < warmup and source.max_time is not None and times[-1] + source.min_step > source.max_time + 1e-6:
+                    warmup = chunk  # a slow edit reached the session limit during warmup
                 if chunk >= warmup:
                     pixels = output.float().add_(1).mul_(127.5).add_(0.5).clamp_(0, 255).to(torch.uint8).permute(1, 2, 3, 0).contiguous()
-                    ram = torch.empty(pixels.shape, dtype=torch.uint8, device="cpu")
-                    writer.write(ram, pixels, lambda ram=ram, times=times, captures=captures: publish(ram.numpy(), times, captures))
+                    edit.write(pixels, times, captures)
                 output = pixels = None
                 chunk += 1
-                if callback is not None and (not previewed or time.perf_counter() - progressed >= PROGRESS_SECONDS):
-                    preview = stream.preview() if not previewed and stream.first_image is not None else None
-                    previewed, progressed = previewed or preview is not None, time.perf_counter()
-                    # the progress follows the source's time (chunks are skipped when the edit is slower than a live source); a few updates a
-                    # second: each one is work for the page's threads beside the one that queues the GPU's (480p: 9 chunks a second)
-                    callback(min(round(times[-1] * FPS) // 4, total_chunks - 1), preview, False, override_num_inference_steps=total_chunks, progress_unit="chunks")
-                if source.live:  # a camera's newest frames, read once the GPU is about to need them (its decode still to run) instead of
-                    edited.synchronize()  # chunks ahead of it: the frames would wait in its queue (capture to screen 1.6 s instead of ~0.5)
+                index = (round(times[-1] * source.fps) + 3) // 4 if source.live else chunk - 1
+                edit.progress(min(index, total_chunks - 1))
                 read = following if not source.live else reader.read()
-            keep = chunk > warmup and not self._interrupt  # Early Stop keeps what was edited (the recording replaces the live item), Abort nothing
-            if upsampler is not None and keep:
-                writer.close()  # (the last chunks handed to the upsampler)
-                reader.close()
-                writer = None
-                upsampler.close()  # (its last chunks published)
+            if chunk > warmup and not self._interrupt:
+                return edit.finish()
         finally:
-            if writer is not None:
-                writer.close()
-                reader.close()
-            if upsampler is not None:
-                upsampler.close(abort=True)
-            self.backbone.close_cache()  # (parks the chunk tables too)
-            self._tables = {}
-            path = stream.close(keep=keep)
-        # the recording is the output (saved by WanGP instead of "x"); x only gives WanGP the number of frames edited
-        return None if path is None else {"x": torch.zeros((3, stream.frames_published, 1, 1)), "video_file": path}
+            try:
+                if reader is not None:
+                    reader.close()
+                self.backbone.close_cache()
+                self._tables = {}
+            finally:
+                edit.close()
 

@@ -99,36 +99,47 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 
 
 ## 🔥 Latest Updates
+## 14th of December 2026: WanGP v21.30 - This aint't Real?
+
+- **pi-H3 Everywhere**: H3 finetunes and many more H3 variants get the DWD treatment: generate frames directly, skipping video VAE decoding. Select *pi-H3 DWD* in your model's configuration options for 2- or 4-step generation, with both 1.5 and 1.0 available. Supported Ref2VA models also offer *DWD UltraFrame*, with *2+1 Fast* and *3+1 Cinema* modes. Select *One Phase* and clear any accelerator profile; DWD loads its own acceleration and sets the sampling schedule automatically.
+
+- **Avatar App Optimisations**: conversations should now work with as little as *10 GB of VRAM*, with considerably shorter delays between turns. Update to the latest kernels and DLSS 5 components to get the full speedup: older versions can make the app *up to 4 times slower*. [Avatar guide](docs/AVATAR.md) · [Kernel installation](docs/INSTALLATION.md) · [DLSS setup](docs/DLSS5.md).
+
+- **WearAct — Real-Time Virtual Try-On**: change outfits in a live camera feed or an existing video, using one garment photo as the reference. Find *WearAct 480p 5B* in the Wan 2.2 video family. Add the garment under *Reference Image*, describe the clothing to replace, then load a video or choose *Start a Realtime Session* and click *Generate*.
+
+  This lightweight model is a good fit for *Memory Profile 1*, even on GPUs with little VRAM. Choose NVFP4 for RTX 50-series cards or W4A8 for RTX 30- and 40-series cards. If playback looks choppy, enable *DLSS Frame Generation* under *Post Processing > Temporal Upsampling* for smoother motion on supported hardware.
+
+
 ## 12th of December 2026: WanGP v21.21 - A Face for Deepy
-- **ACE Music V1 Flash**: **new Best Music Generator in town**. Compose directly or guide the performance with a **generated ABC score**, your own score, or music transcribed from audio. Control **tempo, key, meter and target duration**, and optionally save the **song plan, ABC notation and MIDI** alongside the audio.
+- **ACE Music V1 Flash**: *new Best Music Generator in town*. Compose directly or guide the performance with a generated ABC score, your own score, or music transcribed from audio. Control tempo, key, meter and target duration, and optionally save the song plan, ABC notation and MIDI alongside the audio.
 
-- **Avatar App**: speak or type to an animated character powered by **Deepy Prime** & **Vidu S3**, with its own personality, portrait and voice. Chat one-to-one or bring together **up to three characters**, interrupt them naturally and resume conversations later. They can **search the internet** when Deepy's web access is enabled, and **create images, videos, music and sounds** for you to keep in your gallery. Runs from **16 GB of VRAM**, with a delay before each video reply at that size; **24 GB+ is recommended for real-time animation**. Open **Avatar** from the app bar. [Avatar guide](docs/AVATAR.md).
+- **Avatar App**: speak or type to an animated character powered by Deepy Prime & Vidu S3, with its own personality, portrait and voice. Chat one-to-one or bring together up to three characters, interrupt them naturally and resume conversations later. They can search the internet when Deepy's web access is enabled, and create images, videos, music and sounds for you to keep in your gallery. Runs from *16 GB of VRAM*, with a delay before each video reply at that size; *24 GB+ is recommended for real-time animation*. Open *Avatar* from the app bar. [Avatar guide](docs/AVATAR.md).
 
-*New in v21.21**: Give custom voices to your own avatars, export them and share them with other users ! also one click export of a conversation with your avatars to show them off.
+*New in v21.21*: Give custom voices to your own avatars, export them and share them with other users ! also one click export of a conversation with your avatars to show them off.
 
-- **Vidu S3 Avatar**: turn a **portrait and a voice recording or song** into a talking or singing character, with lip sync, expressions and gestures guided by your prompt. Add up to **three reference images** for outfits, props or backgrounds, or use **Live Microphone** to animate the character as you speak. Watch the video appear live in the gallery as it is generated.
+- **Vidu S3 Avatar**: turn a portrait and a voice recording or song into a talking or singing character, with lip sync, expressions and gestures guided by your prompt. Add up to three reference images for outfits, props or backgrounds, or use *Live Microphone* to animate the character as you speak. Watch the video appear live in the gallery as it is generated.
 
-- **Vidu S3 Edit + Avatar — Live Upsampling**: refine and enlarge your videos with **DLSS 5 Neural Rendering**, with scaling from **1.5× to 3×**, and smooth motion with **DLSS Frame Generation** (**2×** doubles the frame rate). Both apply as the video is generated, improving the **live preview and saved video**, including live camera edits and microphone-driven avatars. Enable them in **Post Processing** on supported **RTX GPUs on Windows**. The extra GPU work can reduce real-time performance. [DLSS setup](docs/DLSS5.md).
+- **Vidu S3 Edit + Avatar — Live Upsampling**: refine and enlarge your videos with *DLSS 5 Neural Rendering*, with scaling from 1.5× to 3×, and smooth motion with *DLSS Frame Generation* (2× doubles the frame rate). Both apply as the video is generated, improving the live preview and saved video, including live camera edits and microphone-driven avatars. Enable them in *Post Processing* on supported RTX GPUs on Windows. The extra GPU work can reduce real-time performance. [DLSS setup](docs/DLSS5.md).
 
-- **Ideogram v4.6**: generate and edit images in **2, 4 or 8 steps** with an experimental community adaptation of the TurboTime LoRA. Start with **TurboTime 4 Steps** for about **2× faster generation** than the native 12 steps, with comparable quality. **2 Steps** is about **4× faster**, with harsher contrast and less reliable fine details and text; **8 Steps** is the more conservative choice, with a smaller speed gain. Apply **Native 12 Steps (Reset)** to return to the original settings.
+- **Ideogram v4.6**: generate and edit images in 2, 4 or 8 steps with an experimental community adaptation of the TurboTime LoRA. Start with *TurboTime 4 Steps* for about 2× faster generation than the native 12 steps, with comparable quality. *2 Steps* is about 4× faster, with harsher contrast and less reliable fine details and text; *8 Steps* is the more conservative choice, with a smaller speed gain. Apply *Native 12 Steps (Reset)* to return to the original settings.
 
-- **Grog3D**: build a **complete 3D mesh of a room or place** from **one to sixteen photos**, video frames, or a mixture of both. Choose **Textured Mesh (PBR)** for a scene ready to explore in the 3D viewer, or **Geometry Only** for a faster result. Grog3D fills in unseen areas with plausible geometry and textures, so those parts are imagined. Use **Outdoor** for gardens, courtyards and other open scenes. Released for **non-commercial research use**.
+- **Grog3D**: build a complete 3D mesh of a room or place from one to sixteen photos, video frames, or a mixture of both. Choose *Textured Mesh (PBR)* for a scene ready to explore in the 3D viewer, or *Geometry Only* for a faster result. Grog3D fills in unseen areas with plausible geometry and textures, so those parts are imagined. Use *Outdoor* for gardens, courtyards and other open scenes. Released for *non-commercial research use*.
 
-- **Kandinsky 6 Pro PDD**: generate **5-second videos with lip-synced speech, music and sound effects in 8 steps**. NVIDIA FastGen's distilled **30B Pro** runs slightly faster than Pro Distilled, with the same memory needs. **Text prompts only**; use Pro Distilled for a start image.
+- **Kandinsky 6 Pro PDD**: generate 5-second videos with lip-synced speech, music and sound effects in 8 steps. NVIDIA FastGen's distilled 30B Pro runs slightly faster than Pro Distilled, with the same memory needs. *Text prompts only*; use Pro Distilled for a start image.
 
-- **H3 DWD UltraFrame**: the Decoder without Decoder (that is without a VAE) exists now for H3 Ref2VA. At 2 steps, you will generate 5s of 480p in only 4s on a RTX5090 ! Choose **2+1 Fast** or **3+1 Cinema** for finer motion and detail: two or three low-resolution steps, followed by one high-resolution step that delivers frames directly
+- **H3 DWD UltraFrame**: the Decoder without Decoder (that is without a VAE) exists now for H3 Ref2VA. At 2 steps, you will generate 5s of 480p in only 4s on a RTX5090 ! Choose *2+1 Fast* or *3+1 Cinema* for finer motion and detail: two or three low-resolution steps, followed by one high-resolution step that delivers frames directly
 
 ## 10th of December 2026: WanGP v21.11 - It's Real Time, Baby!
 
-- **Vidu S3 Edit — Realtime Edits**: change your outfit or background **live**, at **30 fps at 480p on an RTX 5090**, or around **14 fps at 1376×768 with NVFP4** using *WanGP ultra optimized engine*. Guide the makeover with up to **two reference images**, or edit existing videos while preserving their motion and soundtrack.
+- **Vidu S3 Edit — Realtime Edits**: change your outfit or background live, at *30 fps at 480p on an RTX 5090*, or around 14 fps at 1376×768 with NVFP4 using *WanGP ultra optimized engine*. Guide the makeover with up to two reference images, or edit existing videos while preserving their motion and soundtrack.
 
-  Click the **live button under Control Video**, then **Generate**. For 30 fps, choose **Real Time, Unlock FPS**, **LightVAE** and **Memory Profile 1 or 3**, with enough VRAM to keep the model loaded. For better edits, use the **Prompt Enhancer** after starting the camera or loading your video.
+  Click the live button under *Control Video*, then *Generate*. *Override Frames Per Second* defaults to *Control Video fps*. Files keep their original frames and timing. Cameras follow their capture rate and skip frames evenly when processing falls behind. Select a fixed rate to resample files or cap the camera rate. For faster live edits, use *LightVAE* and *Memory Profile 1, 3 or 3+*. For better edits, use the *Prompt Enhancer* after starting the camera or loading your video.
 
-- **Ideogram v4.6**: generate and edit images in **12 steps**, about **3× faster than v4**, with **half the model memory**. Use **Magic Prompt** to build structured **JSON prompts**, or arrange elements visually with the **Prompt Helper**. No curly-brace wrestling required! **Snapback** preserves untouched areas of the main reference image; turn it off for a full restyle.
+- **Ideogram v4.6**: generate and edit images in 12 steps, about *3× faster than v4*, with half the model memory. Use *Magic Prompt* to build structured JSON prompts, or arrange elements visually with the *Prompt Helper*. No curly-brace wrestling required! *Snapback* preserves untouched areas of the main reference image; turn it off for a full restyle.
 
-- **H3 Reference Compression**: up to **2× faster Ref2VA generation** with control videos or reference images. Enable **Compress Control Video and Reference Frames** to skip static and repeated content. Start with **On**; **Strong** can lose detail in busy scenes. Off by default; requires **Step Skipping > No Skipping**.
+- **H3 Reference Compression**: up to *2× faster Ref2VA generation* with control videos or reference images. Enable *Compress Control Video and Reference Frames* to skip static and repeated content. Start with *On*; *Strong* can lose detail in busy scenes. Off by default; requires *Step Skipping > No Skipping*.
 
-- **Qwen4 — Reads Faster**: **Deepy and Showrunner** read long contexts **about 2× faster**, with short follow-up reads **up to nearly 3× faster** once warmed up, when the model fits in VRAM. Gains depend on prompt length and available memory.
+- **Qwen4 — Reads Faster**: Deepy and Showrunner read long contexts *about 2× faster*, with short follow-up reads *up to nearly 3× faster* once warmed up, when the model fits in VRAM. Gains depend on prompt length and available memory.
 
 ## 7th of December 2026: WanGP v21.01 - The Alpha and the Omega
 

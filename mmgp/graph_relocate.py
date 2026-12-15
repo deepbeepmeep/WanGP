@@ -83,8 +83,8 @@ def available():
 class _Map:
     """Old address ranges -> their new starts, for the addresses they contain."""
 
-    def __init__(self, moves):
-        ranges = sorted((start, start + nbytes, new - start) for start, nbytes, new in moves if nbytes and new != start)
+    def __init__(self, moves, *, include_unchanged=False):
+        ranges = sorted((start, start + nbytes, new - start) for start, nbytes, new in moves if nbytes)
         merged = []
         for start, end, delta in ranges:  # overlapping ranges (views of one buffer) must move together
             if merged and start < merged[-1][1]:
@@ -93,7 +93,9 @@ class _Map:
                 merged[-1][1] = max(merged[-1][1], end)
             else:
                 merged.append([start, end, delta])
-        self.starts, self.ranges = [r[0] for r in merged], merged
+        # A view that stayed put still constrains a move of its parent. Only discard it after checking aliases.
+        self.ranges = merged if include_unchanged else [span for span in merged if span[2]]
+        self.starts = [span[0] for span in self.ranges]
 
     def __call__(self, address):
         index = bisect.bisect_right(self.starts, address) - 1
@@ -134,8 +136,15 @@ def _kernel_patch(lib, node, remap):
     while lib.cuFuncGetParamInfo(function, index, ctypes.byref(offset), ctypes.byref(size)) == 0:
         raw = bytearray(ctypes.string_at(params.kernelParams[index], size.value))
         for word in range(0, len(raw) - 7, 8):
-            new = remap(int.from_bytes(raw[word:word + 8], "little"))
+            value = int.from_bytes(raw[word:word + 8], "little")
+            new = remap(value)
             if new is not None:
+                # The driver gives the size of a struct but not its field types. Two adjacent uint32 sizes or
+                # offsets can look exactly like a pointer, e.g. torch.cat's (0, 128) and a weight at 0x8000000000.
+                # Decline the entire relocation for ambiguous pairs of small integers. Even a real pointer
+                # here is safe to reject: the block captures once at the new placement. Never skip just a word.
+                if len(raw) > 8 and value >> 32 < 1 << 24 and (value & 0xffffffff) < 1 << 24:
+                    return None
                 raw[word:word + 8] = new.to_bytes(8, "little")
                 changed += 1
         values.append(bytes(raw))
@@ -240,12 +249,8 @@ def references(graph, ranges):
     lib = _driver()
     if not lib:
         return None
-    spans = sorted((start, start + nbytes) for start, nbytes in ranges if nbytes)
-    starts = [start for start, _ in spans]
-
-    def remap(address):  # (the address itself: _collect only gathers patches, nothing is written)
-        index = bisect.bisect_right(starts, address) - 1
-        return address if index >= 0 and address < spans[index][1] else None
+    # Merge nested views too: a lookup past the end of the last view can still be inside its parent.
+    remap = _Map(((start, nbytes, start) for start, nbytes in ranges), include_unchanged=True)
     found = _collect(lib, graph, remap, [])
     return None if found is None else found > 0
 

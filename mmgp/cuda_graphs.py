@@ -250,6 +250,25 @@ def run(module, *args, owner=None, method="forward", enabled=True, **kwargs):
     return forward(*args, **kwargs) if graphs is None else graphs.call(module, forward, args, kwargs)
 
 
+@contextlib.contextmanager
+def scratch(*owners):
+    """Between replays on the same stream, lend the owners' idle graph memory to explicit scratch_empty calls, in order.
+    No graph calls inside this stage. All borrowed activations must die before the next replay, including on cancellation."""
+    from . import allocator
+    pools = {}
+    if allocator.active == "vmm" and not _recording and not allocator.in_graph_warmup() and not allocator.capture_running():
+        for owner in owners:
+            graphs = _graphs(owner) if owner is not None else None
+            if (graphs is not None and graphs.pool is not None and graphs.entries and not graphs.suspended
+                    and not graphs.parked and graphs.disabled is None and graphs.ready()):
+                pools[graphs.pool] = allocator.pool_live(graphs.pool)
+    with allocator.scratch_pools(pools):
+        yield
+    for pool, live in pools.items():
+        if allocator.pool_live(pool) > live:
+            raise RuntimeError("A scratch stage kept an activation that a CUDA graph replay would overwrite")
+
+
 def pooled(owner, fn, *args, **kwargs):
     """Run an eager stage beside the graphed blocks of `owner`'s model (its input preparation, its output head) on the idle memory of the
     model's graph pool, where its temporaries would otherwise add to the pool's memory.
@@ -1006,6 +1025,9 @@ class Graph(torch.cuda.CUDAGraph):
             if result is None:
                 return None
             moved, count = result
+            if not count:  # no moved address was found: the old key still owns its last executable
+                graph_relocate.destroy(moved)
+                return None
         else:
             moved, count = None, 0
         self.drop()
@@ -1837,12 +1859,16 @@ class BlockGraphs:
             if any(current[name][1] != size for name, (_, size) in entry.weights.items()):
                 continue
             # from the addresses of its capture (entry.weights, never changed): the template stays as captured, each relocation rewrites a copy
-            moves = list(dict.fromkeys((start, size, current[name][0]) for name, (start, size) in entry.weights.items() if current[name][0] != start))
             moved = [(name, start) for name, (start, _) in entry.weights.items() if current[name][0] != entry.moved.get(name, start)]
-            count = entry.graph.relocate(moves) if moved else 0
-            if count is None or moved and moves and not count:  # (moved tensors that no node reads: something else reads them)
-                entry.weights = None  # never tried again: its nodes are not read again at each miss
-                continue
+            if moved:
+                # Check all aliases of the captured addresses, including a view that kept its address.
+                moves = [(start, size, current[name][0]) for name, (start, size) in entry.weights.items()]
+                if all(start == new for start, _, new in moves):
+                    moves = []  # back at the original placement: reuse the unmodified template
+                count = entry.graph.relocate(moves)
+                if count is None:
+                    entry.weights = None  # never tried again: its nodes are not read again at each miss
+                    continue
             del self.entries[old], keys[old]
             self.entries[key], keys[key] = entry, None
             self._forget(entry)

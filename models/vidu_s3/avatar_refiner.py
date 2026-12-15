@@ -4,12 +4,21 @@
 frame, re-encoded, as a clean prefix frame), with the chunk's DAC audio tokens as a second stream joined in the same attention."""
 import torch
 from torch import nn
+from mmgp import allocator, cuda_graphs
 
 from shared import attention_kit
 from shared.kernels import ops
 
 from .editing_backbone import GatedMLP, ModulationTable, modulate as modulate_rows, modulated as modulated_rows
 from .editing_refiner import FinalLayer, LatentUpscaler, RMSNorm
+
+
+class _PatchNorm(RMSNorm):
+    """The preceding projection's output is disposable. Bound the FP32 intermediates without changing the per-row reduction."""
+    def forward(self, x):
+        norm = super().forward
+        attention_kit.rows_(x.unsqueeze(0), lambda rows, first, last: norm(rows))
+        return x
 
 
 class AvatarRefinerAttention(nn.Module):
@@ -74,33 +83,45 @@ class ViduS3AvatarRefiner(nn.Module):
     def __init__(self, config):
         super().__init__()
         hidden, heads, depth, ffn, channels = config["hidden_size"], config["num_attention_heads"], config["num_layers"], config["ffn_hidden_size"], config["video_channels"]
-        self.num_heads, self.head_dim, self.channels = heads, hidden // heads, channels
-        self.audio_interpolation = config["rope_interpolate_factor"]
-        self.patch_embed = nn.Sequential(nn.Linear(channels, hidden, dtype=torch.bfloat16), RMSNorm(hidden))
-        self.a_embed = nn.Sequential(nn.Linear(config["dac_channels"], hidden, dtype=torch.bfloat16), RMSNorm(hidden))
-        self.vidu_blocks = nn.ModuleList(AvatarRefinerBlock(hidden, heads, ffn) for _ in range(depth))
-        self.final_layer = FinalLayer(hidden, channels)
         self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
         for module in self.upscaler.modules():  # the upscaler runs in FP32, as released
             module._lock_dtype = torch.float32
+        self.num_heads, self.head_dim, self.channels = heads, hidden // heads, channels
+        self.audio_interpolation = config["rope_interpolate_factor"]
+        self.patch_embed = nn.Sequential(nn.Linear(channels, hidden, dtype=torch.bfloat16), _PatchNorm(hidden))
+        self.a_embed = nn.Sequential(nn.Linear(config["dac_channels"], hidden, dtype=torch.bfloat16), RMSNorm(hidden))
+        self.vidu_blocks = nn.ModuleList(AvatarRefinerBlock(hidden, heads, ffn) for _ in range(depth))
+        self.final_layer = FinalLayer(hidden, channels)
         self._interrupt_check = None
 
-    def upscale(self, window):
+    def upscale(self, window, timing=None):
+        if timing is not None:
+            timing.mark("refinerLoad")  # end of the entry hook, before the upscaler and any streamed blocks
         with torch.autocast(window.device.type, enabled=False):
             return self.upscaler(window.float())
+
+    def _velocity(self, video, times, prefix):
+        shifts, scales = self.final_layer.scale_offset.rows()
+        hidden = modulate_rows(video, (shifts[times], scales[times]), prefix)
+        # The small result leaves the refiner. Keep only the temporary hidden state in graph memory.
+        with allocator.normal_allocations():
+            return self.final_layer.linear(hidden)
 
     def forward(self, state, prefix, rope, audio, audio_rope):
         """Velocity (FP32, [1, channels, frames, height, width]) of state (FP32): its first frame (prefix tokens, the previous output frame) at
         t = 0, the others at t = 0.5; audio [tokens, dac channels] (FP32) the chunk's DAC latents."""
         _, _, frames, height, width = state.shape
-        times = torch.tensor([0] + [1] * (frames - 1), device=state.device)
-        video = self.patch_embed(state[0].permute(1, 2, 3, 0).flatten(0, 2).to(torch.bfloat16))
+        # A blocking CPU list upload here drains the previous transformer passes before
+        # MMGP can issue the refiner block copies. Build the same indices on the GPU.
+        times = torch.ones(frames, dtype=torch.long, device=state.device)
+        times[0].zero_()
+        # pooled hands the embedding to the first block in its static input buffer when available.
+        video = cuda_graphs.pooled(self, self.patch_embed, state[0].permute(1, 2, 3, 0).flatten(0, 2).to(torch.bfloat16))
         audio = self.a_embed(audio.to(torch.bfloat16))
         rope = torch.cat((rope, audio_rope), dim=1)  # the joined attention's table: video tokens, then audio tokens
         for block in self.vidu_blocks:
             video, audio = block(video, audio, prefix, times, rope)
             if self._interrupt_check is not None and self._interrupt_check():
                 return None
-        shifts, scales = self.final_layer.scale_offset.rows()
-        velocity = self.final_layer.linear(modulate_rows(video, (shifts[times], scales[times]), prefix))
+        velocity = cuda_graphs.pooled(self, self._velocity, video, times, prefix)
         return velocity.reshape(frames, height, width, -1).permute(3, 0, 1, 2).unsqueeze(0).float()

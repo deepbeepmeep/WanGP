@@ -263,13 +263,13 @@ def query_h3_image_def(pruned, text_encoder_def, denoising_priority_infos):
         "qkv_layout": "interleaved",
         **text_encoder_def,
         "system_configs2": {
-            "_name": "DiT Denoising Priority",
+            "_id": "priority", "_name": "DiT Denoising Priority",
             "_default_label": "Lower VRAM",
             "_infos": denoising_priority_infos,
             "lower_ram": {"name": "Lower RAM", "qkv_splitting": False},
         },
         "system_configs3": {
-            "_name": "VAE",
+            "_id": "vae", "_name": "VAE",
             "_default_label": "MiniMax",
             "_infos": H3_IMAGE_VAE_INFOS,
             "ostris": {"name": "Ostris", "video_vae_file": H3_IMAGE_OSTRIS_VAE_FILE},

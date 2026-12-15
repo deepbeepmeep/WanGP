@@ -383,6 +383,14 @@ def build_row_timesteps(layout, video_timestep, audio_timestep, condition_video_
     values = [video_timestep, condition_video_timestep, *(timestep for _, _, timestep in keyframe_timesteps)]
     values += [target_condition_timestep] * bool(layout.num_target_condition_video_rows) + [audio_timestep, condition_audio_timestep]
     values += [condition_audio_timestep] * bool(layout.num_target_condition_audio_latents)
+    if isinstance(video_timestep, torch.Tensor):
+        # Only the small table of values changes on the GPU. The CPU layout determines its row order.
+        def scalar(value):
+            if isinstance(value, torch.Tensor):
+                return value.to(device=video_timestep.device, dtype=torch.float32).reshape(())
+            return video_timestep.new_full((), value, dtype=torch.float32)
+
+        return torch.stack([scalar(values[i]) for i in present.tolist()]), indices
     return torch.tensor(values, dtype=torch.float32, device=present.device)[present], indices
 
 

@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 import torch
-from mmgp import runtime
+from mmgp import allocator, runtime
 from tqdm import tqdm
 
 QTYPES = ("Q4_K", "PTQ1_0")
@@ -86,36 +86,55 @@ def _save_disk():
         tqdm.write(f"[GGUF] Short-Batch choice cache not saved: {exc}")
 
 
+class _WeightReleased(Exception):
+    """A benchmark allocation caused MMGP to release a preloaded block."""
+
+
+def _timing_weight(raw):
+    # A tensor reference keeps a held buffer's address alive, not its VRAM.
+    if allocator.held_mapped(raw) is False:
+        raise _WeightReleased
+    return raw
+
+
+def _warm_graphs(graphs, peers, warm_seconds):
+    # Eager warmup and capture setup can release another block in the rotation.
+    # Check every address before the first replay. The replays allocate no tensors.
+    for raw in peers:
+        _timing_weight(raw)
+    # Untimed, memory-bound replays: an idle GPU raises its memory clock and Windows makes
+    # fresh allocations resident on first touch.
+    warm_start = time.perf_counter()
+    while True:
+        for graph in graphs.values():
+            graph.replay()
+        torch.cuda.synchronize()
+        if time.perf_counter() - warm_start >= warm_seconds:
+            break
+
+
 def _measure(native, qtype, shape, peers, x, dtype, warm_seconds=0., pool=None):
     """Per-call time (ms) of both kernels over the weights in rotation, or None if tensor cores disagree
     with single-row MMVQ (the decode kernel; batched native may be MMQ, which is itself less accurate)."""
     times, graphs = {"native": [], "mma": []}, {}
     try:
         native.set_short_batch_mode("native")
-        reference = torch.cat([native.linear(peers[0], qtype, shape, row, None, torch.float32) for row in x.split(1)])
+        reference = torch.cat([native.linear(_timing_weight(peers[0]), qtype, shape, row, None, torch.float32) for row in x.split(1)])
         native.set_short_batch_mode("mma")
-        batched = native.linear(peers[0], qtype, shape, x, None, torch.float32)
+        batched = native.linear(_timing_weight(peers[0]), qtype, shape, x, None, torch.float32)
         error = float((batched - reference).norm() / reference.norm().clamp_min(1e-30))
         if not error < AGREEMENT:
             return None, error
         for mode in times:
             native.set_short_batch_mode(mode)
-            native.linear(peers[0], qtype, shape, x, None, dtype)  # load the timed variant before capture
+            native.linear(_timing_weight(peers[0]), qtype, shape, x, None, dtype)  # load the timed variant before capture
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
                 for raw in peers:
                     native.linear(raw, qtype, shape, x, None, dtype)
             graphs[mode] = graph
         native.set_short_batch_mode("auto")
-        # Untimed, memory-bound replays: an idle GPU raises its memory clock and Windows makes
-        # fresh allocations resident on first touch.
-        warm_start = time.perf_counter()
-        while True:
-            for graph in graphs.values():
-                graph.replay()
-            torch.cuda.synchronize()
-            if time.perf_counter() - warm_start >= warm_seconds:
-                break
+        _warm_graphs(graphs, peers, warm_seconds)
         for round_index in range(9):
             for mode in (("native", "mma") if round_index % 2 == 0 else ("mma", "native")):
                 start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
@@ -141,25 +160,19 @@ def _measure_iq(native, qtype, shape, peers, x, dtype, variants, warm_seconds=0.
     rows, times, graphs = x.shape[0], {}, {}
     try:
         native.set_iq_rows_decision(qtype, 1, shape[0], shape[1], "")
-        reference = torch.cat([native.linear(peers[0], qtype, shape, row, None, torch.float32) for row in x.split(1)])
+        reference = torch.cat([native.linear(_timing_weight(peers[0]), qtype, shape, row, None, torch.float32) for row in x.split(1)])
         for variant in ("", *variants):
             native.set_iq_rows_decision(qtype, rows, shape[0], shape[1], variant)
-            result = native.linear(peers[0], qtype, shape, x, None, torch.float32)
+            result = native.linear(_timing_weight(peers[0]), qtype, shape, x, None, torch.float32)
             if not float((result - reference).norm() / reference.norm().clamp_min(1e-30)) < AGREEMENT:
                 continue
-            native.linear(peers[0], qtype, shape, x, None, dtype)  # compiled and tuned before capture
+            native.linear(_timing_weight(peers[0]), qtype, shape, x, None, dtype)  # compiled and tuned before capture
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
                 for raw in peers:
                     native.linear(raw, qtype, shape, x, None, dtype)
             graphs[variant], times[variant] = graph, []
-        warm_start = time.perf_counter()
-        while True:
-            for graph in graphs.values():
-                graph.replay()
-            torch.cuda.synchronize()
-            if time.perf_counter() - warm_start >= warm_seconds:
-                break
+        _warm_graphs(graphs, peers, warm_seconds)
         for round_index in range(7):
             for variant in (list(graphs) if round_index % 2 == 0 else list(graphs)[::-1]):
                 start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
@@ -207,7 +220,10 @@ def _prepare_iq(model, native, pools):
                     pools[device] = torch.cuda.graph_pool_handle()
                 with torch.inference_mode(), torch.cuda.device(device):
                     x = torch.randn((rows, shape[1]), device=device, dtype=dtype)
-                    timings = _measure_iq(native, qtype, shape, timed, x, dtype, variants, warm_seconds=WARM_SECONDS, pool=pools[device])
+                    try:
+                        timings = _measure_iq(native, qtype, shape, timed, x, dtype, variants, warm_seconds=WARM_SECONDS, pool=pools[device])
+                    except _WeightReleased:
+                        break  # leave unmeasured rows at their defaults, uncached
                 measured += 1
                 best = min(timings, key=timings.get)
                 record = {"variant": best if timings[best] <= IQ_MARGIN * timings[""] else "", "ms": {name or "mmvq": round(value, 5) for name, value in timings.items()}, "weights": len(peers)}
@@ -215,8 +231,9 @@ def _prepare_iq(model, native, pools):
             native.set_iq_rows_decision(qtype, rows, shape[0], shape[1], record["variant"])
             _choices[(device, qtype, rows, shape)] = record["variant"]
             chosen.append(record["variant"] or "mmvq")
-        if timed is not None:
-            lines.append(f"[GGUF] Multi-Row {qtype} {shape[1]}->{shape[0]} ({len(peers)} Weights): Rows 1-8 -> {'/'.join(chosen)}.")
+        else:
+            if timed is not None:
+                lines.append(f"[GGUF] Multi-Row {qtype} {shape[1]}->{shape[0]} ({len(peers)} Weights): Rows 1-8 -> {'/'.join(chosen)}.")
     for line in lines:
         tqdm.write(line)
     return measured
@@ -277,7 +294,10 @@ def prepare(model, native):
                     pools[device] = torch.cuda.graph_pool_handle()
                 with torch.inference_mode(), torch.cuda.device(device):
                     x = torch.randn((rows, shape[1]), device=device, dtype=dtype)
-                    timings, error = _measure(native, qtype, shape, timed, x, dtype, warm_seconds=WARM_SECONDS, pool=pools[device])
+                    try:
+                        timings, error = _measure(native, qtype, shape, timed, x, dtype, warm_seconds=WARM_SECONDS, pool=pools[device])
+                    except _WeightReleased:
+                        break  # leave unmeasured rows at their defaults, uncached
                 measured += 1
                 if timings is None:
                     record = {"mma": False, "error": error}
@@ -291,9 +311,10 @@ def prepare(model, native):
             _choices[(device, qtype, rows, shape)] = record["mma"]
             if record["mma"]:
                 enabled.append(rows)
-        if speedups:
-            lines.append(f"[GGUF] Short-Batch {qtype} {shape[1]}->{shape[0]} ({len(peers)} Weights): Tensor Cores vs MMVQ {'/'.join(speedups)}x "
-                         f"for Rows 2-8 -> Tensor Cores for Rows {','.join(map(str, enabled)) or 'None'}.")
+        else:
+            if speedups:
+                lines.append(f"[GGUF] Short-Batch {qtype} {shape[1]}->{shape[0]} ({len(peers)} Weights): Tensor Cores vs MMVQ {'/'.join(speedups)}x "
+                             f"for Rows 2-8 -> Tensor Cores for Rows {','.join(map(str, enabled)) or 'None'}.")
     if measured:
         _save_disk()
         tqdm.write(f"[GGUF] Short-Batch Kernel Selection on {torch.cuda.get_device_name()}: {measured} Shape/Row Combinations Measured in {time.perf_counter() - started:.1f}s (Cached for Later Loads).")

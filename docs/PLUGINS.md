@@ -432,6 +432,7 @@ with self.deepy.run("Make it 6 s", session_dir="D:/my_plugin/sessions/trailer-12
 
 *   `prompt`: the request, sent as one message.
 *   `media`: Gallery media ids (from any workspace), items returned by `gallery()`, or paths to image, video, audio or 3D files. They are attached to this request only, never to a message the user is writing. A path does not need to be readable by Deepy's own file access: the Plugin imports the file into the job's gallery, as a browser upload does, and Deepy then uses it by its media id.
+    To attach a named reference, include `{"path": path, "reference_title": "Alba - original portrait"}` in `media`. Deepy receives its title and Gallery id. A named reference leaves the selection alone.
 *   `media_mode`: `"copy"` copies each file into the job's workspace, so the job keeps working if the Plugin deletes its file; media already in the job's gallery (for example the user's selection with `workspace="current"`) are used as they are. `"link"` uses the file where it is, without a copy; the Plugin must keep the file available. Linking needs a workspace with shared storage: it is refused for a workspace that keeps its media in its own folder (temporary workspaces, workspaces of a `session_dir`, and dedicated storage).
 *   `workspace`: where Deepy's work goes.
     *   The id of an existing workspace, for example one from `self.deepy.ensure_workspace(...)`: the job works there, and the workspace stays after the job.
@@ -445,6 +446,8 @@ with self.deepy.run("Make it 6 s", session_dir="D:/my_plugin/sessions/trailer-12
     *   `False` (the default): none. The job's session still keeps its own notes, which last through context compaction and are saved with a `session_dir`.
     *   `True`: the user's shared memory, when the user has enabled Shared Memory in Deepy's settings (none otherwise). Use it when the user's own preferences matter to the job.
     *   A folder path: your Plugin's own memory, used whatever that setting, so that its sessions share what Deepy learns without mixing it with the user's notes, for example one folder per production or per character. The folder is created if missing; your Plugin keeps it and decides when to delete it. Notes are Markdown files in it, one topic each with a one-line summary on its first line, so your Plugin can also write notes there for Deepy to find.
+*   `engine` optionally selects a local Deepy Prime runtime for this job. Pass a `LocalEngine` from `shared.deepy.config`, for example `LocalEngine("qwen38_27b", "gguf_ptq1_25", 32000, "mtp")`. The plugin session uses that model, quantization, context length and speculative method. It summarizes without thinking. The default `None` follows WanGP Configuration. Jobs do not save overrides in server settings. The next caller loads its own runtime if needed.
+*   `yield_on_request=True` allows a held job to give Deepy back between turns when a chat request or another plugin needs it. A plugin tool that waits for user input within a turn should check `job.yield_requested.is_set()` periodically, cancel its own job and exit the wait when requested. A later `run()` on the same `session_dir` can continue the conversation.
 
 **Following a job.** `job.events(timeout=None)` yields `SessionEvent(kind, data)` objects until the job ends:
 
@@ -463,6 +466,8 @@ with self.deepy.run("Make it 6 s", session_dir="D:/my_plugin/sessions/trailer-12
 | `done`, `cancelled`, `error` | The `DeepyResult`; always the last event. |
 
 `job.result(timeout=None)` waits for the `DeepyResult`: `status` (`"done"`, `"cancelled"` or `"error"`), `text` (all Deepy said during the job), `reply` (its last message alone), `outputs` (as in `output` events), `session_dir` and `error`. The job ends once the user's conversation has been brought back. `job.cancel()` stops a job that is waiting, or interrupts Deepy's work on it; a stop from the Deepy chat ends the job as `cancelled` too. `job.close()` (or leaving a `with` block) cancels a job still running and deletes its private files, temporary workspace included.
+
+**Updating a named reference.** Call `job.update_reference(path, title)` to add or refresh an image during a job. In a dedicated workspace the file must already be in its media folder. Replace the contents at the same path to retain the Gallery id. The method returns the media id, title and type while the job owns the workspace, or `None` if it no longer owns it. Pass the updated reference to Deepy in the next tool result if it needs to know what changed.
 
 **Steering a running job.** `job.steer(text)` sends Deepy a message while it works on the job; Deepy applies it at its next step, as a message typed in the Deepy chat while it works. The reply and media that follow belong to the job's result. It raises an error once the job has ended: send the message with a new `run()` on the same `session_dir`.
 

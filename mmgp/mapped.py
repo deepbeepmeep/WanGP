@@ -81,7 +81,7 @@ def _tensors(parameter):
     return subtensors if subtensors else [(None, parameter.data)]
 
 
-def map_parameters(models, max_reservable_memory, verboseLevel=1):
+def map_parameters(models, max_reservable_memory, verboseLevel=1, reclaim=None):
     """offload.profile's pass over its models, before their own: the parameters of the modules marked by runtime.map_in_ram, and those of any
     of these models sharing their tensors (an alias of a table), move to mapped RAM, within the reserved RAM left. Mapped parameters stay
     the modules' parameters, outside the blocks, the base and the budgets of MMGP."""
@@ -104,6 +104,10 @@ def map_parameters(models, max_reservable_memory, verboseLevel=1):
         return
     sources = {tensor.data_ptr(): tensor.numel() * tensor.element_size() for parameter in parameters for _, tensor in _tensors(parameter)}
     nbytes = sum(-(-size // mmap.PAGESIZE) * mmap.PAGESIZE for size in sources.values())
+    # A previous model can have promised the rest of the budget before these mappings
+    # were known. At this quiet point give them the same priority as a running pool.
+    if reclaim is not None and pinned.room(max_reservable_memory) < nbytes <= max_reservable_memory:
+        reclaim(nbytes)
     if not pinned.fits(nbytes, max_reservable_memory):
         tqdm.write(f"[MMGP] Not enough reserved RAM left to map {names} ({nbytes / offload.ONE_MB:.0f} MB): they keep their usual placement.")
         return

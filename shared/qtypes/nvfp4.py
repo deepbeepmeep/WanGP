@@ -1054,6 +1054,11 @@ def _nvfp4_qfallback(callable, *args, **kwargs):
 
 
 class NVFP4WeightTensor(QTensor):
+    @property
+    def batch_mlp_segments(self):
+        # Both projections use per-row activation blocks with the checkpoint's fixed scale.
+        return _nvfp4_can_use_kernel(self, self) and _nvfp4_select_backend(self, self) == _NVFP4_BACKEND_LIGHTX2V
+
     @staticmethod
     def create(
         weight_u8,

@@ -355,3 +355,49 @@ def swiglu7(rows, out):
     _swiglu7[(rows.shape[0], triton.cdiv(half, block))](rows, out, rows.shape[0], rows.stride(0), out.stride(0), half, block,
                                                          num_warps=4, enable_fp_fusion=False)
     return out
+
+
+_RMS_TUNER = LaunchTuner("wan2gp_row_mean_square_scale", 1, "Row Mean-Square Scale")
+
+
+@triton.jit
+def _row_mean_square_scale(X, WEIGHT, EPS, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    # Match the FP32 CUDA mean of a contiguous 3072-wide row. A single warp accumulates
+    # four adjacent channels per lane, in 128-channel strides, then reduces across lanes.
+    # The single warp and the order of the four accumulators are part of the arithmetic.
+    base = tl.program_id(0) * WIDTH
+    col = tl.arange(0, 128)
+    sums = tl.full((128,), 0., tl.float32)
+    for i in tl.static_range(WIDTH // 128):
+        x = tl.load(X + base + i * 128 + col).to(tl.float32)
+        sums = libdevice.add_rn(sums, libdevice.mul_rn(x, x))
+    even, odd = tl.split(tl.reshape(sums, (32, 2, 2)))
+    x0, x2 = tl.split(even)
+    x1, x3 = tl.split(odd)
+    mean = tl.sum(x0 + x1 + x2 + x3, axis=0) * (1.0 / WIDTH)
+    inverse = libdevice.rsqrt(libdevice.add_rn(mean, EPS))
+    for i in tl.static_range(WIDTH // BLOCK):
+        offset = i * BLOCK + tl.arange(0, BLOCK)
+        value = tl.load(X + base + offset).to(tl.float32)
+        weight = tl.load(WEIGHT + offset).to(tl.float32)
+        scaled = (value * inverse).to(X.dtype.element_ty).to(tl.float32)
+        tl.store(X + base + offset, scaled * weight)
+
+
+def row_mean_square_scale_(rows, eps, weight):
+    width = rows.shape[-1]
+    count = rows.numel() // width
+
+    def launch(x, config):
+        _row_mean_square_scale[(x.numel() // width,)](x, weight, eps, width, config[0], num_warps=1, enable_fp_fusion=False)
+
+    def scratch():
+        sample = rows.view(-1, width)[:2048].clone()
+        return lambda config: launch(sample, config)
+
+    # Tune just the second pass. Changing the warp count would change the reduction order.
+    config = _RMS_TUNER.config("row_mean_square_scale", f"{rows.dtype}|{weight.dtype}|{width}", rows.device,
+                               ((1024,), (512,), (256,)), scratch, count >= 256)
+    launch(rows, config)
+    torch.autograd.graph.increment_version(rows)
+    return rows

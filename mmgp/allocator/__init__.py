@@ -37,6 +37,7 @@ OOM_ERROR_TORCH_VERSIONS = ((2, 6), (2, 15))
 _oom_error = None  # the companion library, kept loaded while the allocator may call it
 _pressure_callback = None  # the ctypes callback, kept alive while the library may call it
 _warmup = threading.local()
+_scratch = threading.local()
 _warmup_callbacks = []
 
 
@@ -139,6 +140,9 @@ def install(mode="vmm", large_mb=256, chunk_mb=32, spill=False):
     lib.vmm_graph_storage_overlaps.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)
     lib.vmm_graph_storage_overlaps.restype = ctypes.c_int
     lib.vmm_pool_live.argtypes = (ctypes.c_int, ctypes.c_ulonglong, ctypes.c_ulonglong)
+    if hasattr(lib, "vmm_scratch_pools"):
+        lib.vmm_scratch_pools.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_size_t)
+        lib.vmm_scratch_pools.restype = None
     lib.vmm_pool_blocks.argtypes = (ctypes.c_int, ctypes.c_ulonglong, ctypes.c_ulonglong, ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_int64), ctypes.c_int64)
     lib.vmm_pool_blocks.restype = ctypes.c_int64
     lib.vmm_held_alloc.argtypes = (ctypes.c_size_t, ctypes.c_int, ctypes.c_int)
@@ -284,6 +288,33 @@ def lasting_pool(device=None):
 def pool_live(pool, device=None):
     """Number of allocations alive in a graph pool."""
     return _lib.vmm_pool_live(_device_index(device), *pool)
+
+
+@contextlib.contextmanager
+def scratch_pools(pools):
+    """Offer idle graph arenas to scratch_empty on this thread and stream. The caller serializes their replays with the stage."""
+    previous = getattr(_scratch, "targets", None)
+    _scratch.targets = None
+    try:
+        if pools and active == "vmm" and hasattr(_lib, "vmm_scratch_pools"):
+            device = torch.cuda.current_device()
+            ids = (ctypes.c_ulonglong * (2 * len(pools)))(*(part for pool in pools for part in pool))
+            _scratch.targets = device, torch.cuda.current_stream(device).cuda_stream, ids, len(pools)
+        yield
+    finally:
+        _scratch.targets = previous
+
+
+def scratch_empty(*args, **kwargs):
+    """torch.empty for a disposable activation. Only a declared scratch stage can borrow memory. No cache or return value may retain it."""
+    targets = getattr(_scratch, "targets", None)
+    if targets is None:
+        return torch.empty(*args, **kwargs)
+    try:
+        _lib.vmm_scratch_pools(*targets)
+        return torch.empty(*args, **kwargs)
+    finally:
+        _lib.vmm_scratch_pools(-1, None, None, 0)
 
 
 @contextlib.contextmanager

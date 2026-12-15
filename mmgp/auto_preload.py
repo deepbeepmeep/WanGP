@@ -141,8 +141,9 @@ def workload(args, kwargs):
 
 class _Plan:
     """The blocks of a model and what it keeps in VRAM."""
-    def __init__(self, model_id, model_class, towers, base, others=(), ahead=False):
+    def __init__(self, model_id, model_class, towers, base, others=(), ahead=False, priority=()):
         self.model_id, self.towers, self.base, self.others = model_id, towers, base, list(others)
+        self.priority = tuple(name for name in priority if name in dict(towers))
         self.ahead = ahead  # planned from its first pass on (OPTIMISTIC)
         self.sizes = {name: size for _, floors in towers for name, size in floors}
         self.largest = max(self.sizes.values())  # the slots of the streamed blocks are sized for the towers (larger blocks get buffers of their own)
@@ -152,6 +153,9 @@ class _Plan:
         self.follow_settings()
         self.first = towers[0][1][0][0]  # entering the first block of the first tower starts a cycle
         self.final = towers[-1][1][-1][0]  # once the last block of the last tower ran, the pass is over (done) until the next cycle starts
+        if self.priority:
+            primary = dict(towers)[self.priority[0]]
+            self.first, self.final = primary[0][0], primary[-1][0]
         self.done = False
         self.floor = 0  # number of ranked blocks preloaded for an unknown workload (the model's budget)
         self.pending = set()  # blocks of the plan that become preloaded when they have been transferred
@@ -211,7 +215,11 @@ class _Plan:
         if sum(self.sizes[name] for name in large) > LARGE_SHARE * sum(sizes):
             large = set()
         ranking = ranked_blocks([floors for _, floors in self.towers], slow)
-        return [name for name, _ in self.others] + [name for name in ranking if name in large] + [name for name in ranking if name not in large]
+        ranking = [name for name in ranking if name in large] + [name for name in ranking if name not in large]
+        if self.priority:
+            rank = {name: index for index, tower in enumerate(self.priority) for name, _ in dict(self.towers).get(tower, ())}
+            ranking.sort(key=lambda name: rank.get(name, len(self.priority)))
+        return [name for name, _ in self.others] + ranking
 
 
 class AutoPreload:
@@ -272,7 +280,7 @@ class AutoPreload:
         model = m.models[model_id]
         token_passes = not LM_AHEAD and (hasattr(model, "_mm_cpu_compute_reserve") or getattr(model, "_mm_pinned_pool", None) is True)
         ahead = OPTIMISTIC and not m.in_place and not token_passes  # (a shared-memory GPU uses the allocator's counter for its models' working memory)
-        plan = _Plan(model_id, type(m.models[model_id]).__name__, towers, m.blocks_of_modules_sizes.get(model_id, 0), others, ahead)
+        plan = _Plan(model_id, type(model).__name__, towers, m.blocks_of_modules_sizes.get(model_id, 0), others, ahead, getattr(model, "_preload_towers", ()))
         plan.workload_of = getattr(m.models[model_id], "_auto_preload_workload", None) or workload
         plan.cap = getattr(m.models[model_id], "_auto_preload_max", None)
         plan.margin = getattr(m.models[model_id], "_auto_preload_margin", MARGIN)
@@ -886,7 +894,9 @@ class AutoPreload:
             stay = self._shrink(plan, need - freed) if first_pass else ()
             plan.pending = {name for name in stay if name not in preloaded}
             read = () if parked else cuda_graphs.recorded_blocks(m.models[model_id], [name for name in plan.ranking if name in preloaded])
-            victims = [name for name in reversed(plan.ranking) if name in preloaded and name not in read and (parked or name != plan.last and model_id + "/" + name not in m.prefetch_futures)]
+            copying = getattr(m, "restore_loading", None)
+            victims = [name for name in reversed(plan.ranking) if name in preloaded and name not in read and model_id + "/" + name != copying
+                       and (parked or name != plan.last and model_id + "/" + name not in m.prefetch_futures)]
             victims.sort(key=lambda name: name in stay)  # (stable: those not to keep first)
             if not victims:
                 continue

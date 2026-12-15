@@ -18,6 +18,7 @@ from shared.utils.config_store import config_lock, write_config
 
 from shared.deepy.onboarding import deepy_performance_warning
 from shared.deepy.config import (
+    engine_config, engine_key, engine_scope,
     DEEPY_KEPT_KV_CACHES_DEFAULT,
     DEEPY_KEPT_KV_CACHES_KEY,
     normalize_deepy_kept_kv_caches,
@@ -372,10 +373,10 @@ class DeepyController:
             return ""
 
     def is_available(self) -> bool:
-        return deepy_available(self._server_config())
+        return deepy_available(engine_config(self._server_config()))
 
     def requirement_error_text(self) -> str:
-        server_config = self._server_config()
+        server_config = engine_config(self._server_config())
         if not normalize_deepy_enabled(server_config.get(DEEPY_ENABLED_KEY, 0)):
             return _DEEPY_DISABLED_TEXT
         if not deepy_requirement_met(server_config):
@@ -383,7 +384,7 @@ class DeepyController:
         return ""
 
     def get_vram_mode(self) -> str:
-        server_config = self._server_config()
+        server_config = engine_config(self._server_config())
         if not normalize_deepy_enabled(server_config.get(DEEPY_ENABLED_KEY, 0)) or is_remote_engine(resolve_role_engine(server_config, "deepy")):
             return DEEPY_VRAM_MODE_UNLOAD
         if mmgp_runtime.shared_memory():  # VRAM and RAM are one memory: Deepy stays, in VRAM or parked in reserved RAM (no reload after a tool)
@@ -619,8 +620,9 @@ class DeepyController:
             self._debug_log(f"Request enqueued user_message_id={user_message_id} queued={bool(queued)} queued_jobs={int(session.queued_job_count or 0)}")
             session_store.schedule_autosave(session)
 
+        requested_engine = session.plugin_engine
         def queue_worker_func():
-            with deepy_log_scope(start_if_needed=True):
+            with engine_scope(requested_engine), deepy_log_scope(start_if_needed=True):
                 started_turn = False
                 active_request = ask_request if replay is None else str(replay["user_text"])
                 runtime_assistant_badge = "" if replay is None else str(replay["assistant_badge"])
@@ -766,7 +768,7 @@ class DeepyController:
         if self.get_deepy_type() == DEEPY_TYPE_PRIME:
             from shared.deepy.prime_tools import DeepyPrimeTools
 
-            allow_async = is_remote_engine(resolve_role_engine(self._server_config(), "deepy"))
+            allow_async = is_remote_engine(resolve_role_engine(engine_config(self._server_config()), "deepy"))
             if active_session.prime_toolbox is not None and active_session.prime_toolbox.allow_async != allow_async:  # the tools' job options follow the engine
                 active_session.prime_toolbox.close()
                 active_session.prime_toolbox = None
@@ -868,7 +870,7 @@ class DeepyController:
 
     def run_assistant_prompt_turn(self, state, model_def, prompt_enhancer_modes, original_prompts, seed, override_profile=-1, send_cmd=None, tools=None, replay_action: dict[str, Any] | None = None) -> None:
         debug_enabled = self._sync_debug_enabled()
-        server_config = self._server_config()
+        server_config = engine_config(self._server_config())
         if not normalize_deepy_enabled(server_config.get(DEEPY_ENABLED_KEY, 0)):
             raise gr.Error(_DEEPY_DISABLED_TEXT)
         if not deepy_requirement_met(server_config):
@@ -1183,14 +1185,14 @@ class DeepyController:
         """A conversation set aside (a plugin job that ends, the user's chat during a job) leaves its KV cache in RAM: when it comes back it goes on from it, without a prefill."""
         self._kept_contexts.pop(owner, None)
         if session.runtime_snapshot is not None and session.rendered_token_ids and session.pending_action_replay is None:
-            self._kept_contexts[owner] = {"runtime_snapshot": session.runtime_snapshot, "rendered_token_ids": list(session.rendered_token_ids), "rendered_messages_len": session.rendered_messages_len,
+            self._kept_contexts[owner] = {"engine_key": engine_key(engine_config(self._server_config())), "runtime_snapshot": session.runtime_snapshot, "rendered_token_ids": list(session.rendered_token_ids), "rendered_messages_len": session.rendered_messages_len,
                                           "rendered_system_prompt_signature": session.rendered_system_prompt_signature, "rendered_context_window_tokens": session.rendered_context_window_tokens}
 
     def _take_kept_context(self, session, owner: str | None, live: bool = False) -> None:
         """The conversation now current, once loaded, takes its KV cache back: it reaches the GPU with its next request, and what no longer matches token for token prefills as usual.
         The oldest others make way so that at most the configured number stays, the current one's included (live: it is about to have one)."""
         kept = self._kept_contexts.pop(owner, None)
-        if kept is not None:
+        if kept is not None and kept.pop("engine_key") == engine_key(engine_config(self._server_config())):
             for name, value in kept.items():
                 setattr(session, name, value)
             session.pending_replay_reason = ""
@@ -1224,7 +1226,9 @@ class DeepyController:
         session = get_or_create_assistant_session(state)
         with session.turn_lock:
             plugin_id = session.storage_session_id
-            self._keep_context(session, plugin_id)
+            with engine_scope(session.plugin_engine):
+                self._keep_context(session, plugin_id)
+            session.plugin_engine = None
             session_store.start_new_session(session)
             session_store.close_external_session(plugin_id)
             self.release_vram(state, True, discard_runtime_snapshot=True, preserve_reset_base=True)

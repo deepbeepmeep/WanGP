@@ -51,6 +51,8 @@ from .qwen35_vl import (
 
 # Debug only: comma-separated features the LLM engine must not use (graphs, triton, flash), e.g. WGP_LLM_DISABLE=graphs to compare with eager runs
 QWEN35_LLM_DISABLE_ENV = "WGP_LLM_DISABLE"
+QWEN35_GROW_KV_ENV = "WGP_DEEPY_GROW_KV"  # internal comparison only, 1 starts the assistant with a smaller paged cache
+QWEN35_INITIAL_CACHE_TOKENS = 12288
 QWEN35_LLM_PLANNED_CONTEXT = 32768  # tokens of KV cache planned beside the LLM's weights (MMGP cpuCompute pinning share)
 QWEN35_LLM_MAX_PRELOAD_MB = 0  # tests of partial residency: most VRAM the LLM's weights may keep (base, blocks, slots of the streamed ones); 0: all that fit
 QWEN35_LLM_PRELOAD_MARGIN_MB = 256  # VRAM the dynamic preload leaves free beyond the LLM's measured peaks, half of MMGP's default: its decode passes replay in CUDA graphs and vary less (16 GB cards near the edge: 35 -> 65 tk/s); None: MMGP's default
@@ -877,6 +879,7 @@ def _get_or_create_vllm_engine(model, usage_mode: str | None = None):
         graph_pool_handle=graph_pool_handle,
         kv_cache_int8=bool(getattr(model, "_deepy_kv_cache_int8", False)),
         kv_cache_layout=str(getattr(model, "_deepy_kv_cache_layout", "") or "int8"),
+        initial_context_tokens=getattr(model, "_assistant_initial_context", 0) if usage_mode == "assistant" else 0,
     )
     model._prompt_enhancer_vllm_engine = engine
     model._prompt_enhancer_vllm_mode = usage_mode
@@ -1840,7 +1843,18 @@ def load_qwen35_text_prompt_enhancer(
     # MMGP cpuCompute (decoding computes the blocks out of VRAM on the CPU): what the runtime needs beside the weights, for its pinning share
     model._mm_cpu_compute_reserve = architecture.kv_bytes(model, model._deepy_kv_cache_layout if kv_cache_int8 else "", QWEN35_LLM_PLANNED_CONTEXT) + (2 << 30)  # KV cache, activations, vision tower
     context, config = normalize_deepy_context_tokens(get_deepy_config_value(DEEPY_CONTEXT_TOKENS_KEY)), model.config
+    small_gpu = (bool(prism_metadata) and not enable_mtp and block_draft_method is None and allocator.active == "vmm"
+                 and features["graphs"] and runtime.vram_capacity() < 10 * 2**30)
+    if small_gpu and os.environ.get(QWEN35_GROW_KV_ENV) == "1":
+        model._assistant_initial_context = QWEN35_INITIAL_CACHE_TOKENS
+        context = min(context, model._assistant_initial_context)
     model._mm_runtime_vram = architecture.kv_bytes(model, model._deepy_kv_cache_layout if kv_cache_int8 else "", context)  # allocated once the weights are loaded: their first load leaves it free
+    if small_gpu:
+        model._assistant_large_cache_chunk = 512
+        # The first graph recording cannot reclaim weights. Leave room at load for the
+        # recurrent state, graph pools, BLAS workspaces and prefill before MMGP has a
+        # measured workload. Dynamic preload can still keep every layer during decode.
+        model._mm_runtime_vram += QWEN35_LLM_ACTIVATIONS_MB << 20
     if enable_mtp and hasattr(config, "num_key_value_heads"):  # and the drafter's BF16 cache
         model._mm_runtime_vram += 4 * int(config.num_key_value_heads) * int(getattr(config, "head_dim", int(config.hidden_size) // int(config.num_attention_heads))) * context
     if QWEN35_LLM_MAX_PRELOAD_MB:

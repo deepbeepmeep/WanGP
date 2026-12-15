@@ -897,9 +897,11 @@ class WanVAE_(nn.Module):
         for i in range(iter_):
             self._enc_conv_idx = [0]
             if i == 0:
+                # The fast encoder reads no history on the first frame. A still has no next call
+                # to consume its per-layer history (e.g. Avatar's feedback image at every chunk).
                 out_list.append(self.encoder(
                     x[:, :, :1, :, :],
-                    feat_cache=self._enc_feat_map,
+                    feat_cache=None if t == 1 and _use_fast(x) else self._enc_feat_map,
                     feat_idx=self._enc_conv_idx))
             elif any_end_frame and i== iter_ -1:
                 out_list.append(self.encoder(

@@ -2,6 +2,7 @@
 """The avatar's model (Vidu S3 Avatar Mini) in an offload object of the plugin's own, beside the queue's model slot, and WanGP's GPU lock
 shared by the session's models."""
 import contextlib
+import math
 import os
 import threading
 
@@ -60,22 +61,26 @@ class Face:
 
     def __init__(self, plugin):
         self.plugin = plugin
+        self.options = None
         self.model = self.offloadobj = self.model_type = self.config = self.profile = None
         self.lock = threading.Lock()
         self._sizes = {}  # size(): (portrait, its date, resolution, model type, fit canvas) -> (height, width)
 
-    def load(self, model_type, config, profile):
+    def load(self, model_type, config, profile, options=None):
         """model_type: the Weights setting's model (one per format); config: its loading config (the Text Encoder setting's 4-bit encoder).
         Its backbone loads in INT8 whatever WanGP's Model Weights setting (the other models' files are 4-bit), its text encoder in 8-bit
         unless config takes the 4-bit one. Its blocks always run as CUDA graphs, whatever WanGP's Compilation setting: a chunk is a few
         hundred small kernels per pass, eagerly 2 to 8 times slower (a 15 s line made in 60 s on a 24 GB card)."""
         from shared.utils import offload_registry
         with self.lock:
-            if self.model is not None and (self.model_type, self.config, self.profile) == (model_type, config, profile):
+            if self.model is not None and (self.model_type, self.config, self.profile, self.options) == (model_type, config, profile, options):
                 return
             self._release()
-            self.model, self.offloadobj = self.plugin.load_models(model_type, override_profile=profile, output_type="video", config_id=config, track_as_main=False,
-                                                                  overrides={"transformer_quantization": "int8", "text_encoder_quantization": "int8", "compilation": "cudagraph"})
+            self.options = options
+            from models.vidu_s3.avatar_options import avatar_loading
+            with avatar_loading(options):
+                self.model, self.offloadobj = self.plugin.load_models(model_type, override_profile=profile, output_type="video", config_id=config, track_as_main=False,
+                                                                      overrides={"transformer_quantization": "int8", "text_encoder_quantization": "int8", "compilation": "cudagraph"})
             self.offloadobj.make_suspendable()  # before its first run: its CUDA graphs are kept when it makes room for Deepy (a first suspend drops those captured before)
             self.model_type, self.config, self.profile = model_type, config, profile
             offload_registry.register_offloadobj(REGISTRY_NAME, self.offloadobj, self.release)
@@ -89,6 +94,9 @@ class Face:
         width, height = (int(value) for value in resolution.split("x")) if size is None else size[::-1]
         fit_canvas = 2 if size is not None or model_def.get("lock_resolutions", False) else self.plugin.server_config.get("fit_canvas", 0)
         image = ImageOps.exif_transpose(Image.open(portrait)).convert("RGB")
+        if size is not None and image.width / image.height < width / height:
+            # For a tall portrait, take more of the extra height from below the shoulders.
+            return ImageOps.fit(image, (width, height), Image.Resampling.LANCZOS, centering=(.5, .25)), height, width
         return calculate_dimensions_and_resize_image(image, height, width, fit_canvas, fit_canvas == 2, block_size=model_def.get("vae_block_size", 16))
 
     def size(self, portrait, resolution, model_type):
@@ -96,7 +104,15 @@ class Face:
         page's card takes its shape. Kept per portrait file and settings."""
         key = (str(portrait), os.path.getmtime(portrait), resolution, model_type, self.plugin.server_config.get("fit_canvas", 0))
         if key not in self._sizes:
-            self._sizes[key] = tuple(self._fitted(portrait, resolution, model_type)[1:])
+            height, width = self._fitted(portrait, resolution, model_type)[1:]
+            # One tall portrait used to force every speaker into a phone-shaped crop.
+            # Aim for at least 3:4 at the same pixel budget, on the backbone's 16px grid.
+            if width / height < .75:
+                w, h = map(int, resolution.split("x"))
+                side = math.sqrt(w * h)
+                height = 32 * round(side / math.sqrt(.75) / 32)
+                width = 32 * round(side * math.sqrt(.75) / 32)
+            self._sizes[key] = height, width
         return self._sizes[key]
 
     def frame_aspect(self, portrait, resolution, model_type):
@@ -106,10 +122,11 @@ class Face:
         backbone_height, backbone_width = model_resolution(width, height, backbone_preset(width, height))
         return backbone_width / backbone_height
 
-    def generate(self, portrait, audio, prompt, resolution, seed, frames, kv_cache, upscale, size=None):
+    def generate(self, portrait, audio, prompt, resolution, seed, frames, kv_cache, upscale, idle_kv=None, size=None, references=(), spatial_handoff=None):
         """A run: returns when its audio (a LiveFeed's address) ends. The portrait is fitted to the resolution as WanGP fits a Start Image,
         or cropped to size (height, width); kv_cache: the model's KV Cache setting; upscale: the DLSS 5 upsampling value the model applies to
-        its frames ("": none), its files downloaded the first time."""
+        its frames ("": none), its files downloaded the first time; references: the stream's first reference images (PIL), <Image1>... of
+        prompt."""
         from postprocessing import spatial_upsamplers
         from shared.attention import attention_shared_state
         from shared.utils.default_device import call_with_default_device
@@ -120,9 +137,11 @@ class Face:
         if upscale:
             spatial_upsamplers.download_for_value(upscale, process_files_def)
         upsampling = {"spatial": upscale, "temporal": "", "spatial_parameters": {}, "temporal_parameters": {}} if upscale else None
+        if upsampling and spatial_handoff is not None:
+            upsampling["spatial_handoff"] = spatial_handoff
         with torch.no_grad(), attention_shared_state():
-            call_with_default_device(model_def, self.model_type, self.model.generate, input_prompt=prompt, image_start=convert_image_to_tensor(image), audio_guide=audio,
-                                     height=height, width=width, frame_num=frames, seed=seed, custom_settings={"live_audio": "off", "kv_cache": kv_cache},
+            call_with_default_device(model_def, self.model_type, self.model.generate, input_prompt=prompt, image_start=convert_image_to_tensor(image), audio_guide=audio, input_ref_images=list(references) or None,
+                                     height=height, width=width, frame_num=frames, seed=seed, custom_settings={"live_audio": "off", "kv_cache": kv_cache, "idle_kv": idle_kv},
                                      model_upsampling=upsampling)
 
     def encode_directions(self, captions):
@@ -135,12 +154,19 @@ class Face:
             call_with_default_device(self.plugin.get_model_def(self.model_type), self.model_type, model.text_encoder_cache.encode, model.text_encoder.encode,
                                      list(dict.fromkeys(captions)), device=model.device, parallel=True)
 
-    def make_room(self):
-        """Another process takes the GPU (Deepy, a generation): the avatar leaves VRAM at once (MMGP's suspend: its weights come back from
-        reserved RAM at its next chunk, its CUDA graphs kept). Parked instead, it kept its 22 GB until asked, and on a discrete GPU a
-        language model's experts are placed in the free VRAM alone (parked VRAM counts on shared-memory GPUs only): Deepy decoded with 1-4 %
-        of its experts in VRAM, at a third of its speed."""
+    def make_room(self, engine=None):
+        """A reduced Avatar can coexist with dense Bonsai under MMGP's allocator, giving VRAM back on demand.
+        For MoE Deepy retain immediate suspension so its experts see all the free room when they are placed."""
         if self.offloadobj is not None:
+            config = self.plugin.server_config
+            if engine is not None:
+                config = engine.apply(config)
+            reduced = self.options and self.options["refinement"] != "full"
+            from mmgp import runtime
+            if reduced and runtime.vram_capacity() >= 12 * 2**30 and config.get("prompt_enhancer_quantization") in ("gguf_ptq1", "gguf_ptq1_25"):
+                from shared.remote_llm.config import ENGINE_QWEN38_27B, resolve_role_engine
+                if resolve_role_engine(config, "deepy") == ENGINE_QWEN38_27B and self.offloadobj.park():
+                    return
             self.offloadobj.suspend()
 
     def release(self):

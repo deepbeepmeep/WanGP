@@ -226,7 +226,7 @@ def configure_engine_kernels(model, features):
 class TextEngine:
     keep_loaded_for_phase2 = True
 
-    def __init__(self, model, model_path: str, tokenizer, enforce_eager: bool = False, graph_pool_handle=None, kv_cache_int8: bool = False, kv_cache_layout: str = "int8"):
+    def __init__(self, model, model_path: str, tokenizer, enforce_eager: bool = False, graph_pool_handle=None, kv_cache_int8: bool = False, kv_cache_layout: str = "int8", initial_context_tokens: int = 0):
         self.model = model
         self.model_path = model_path
         self.tokenizer = tokenizer
@@ -235,6 +235,7 @@ class TextEngine:
         self.kv_cache_int8 = bool(kv_cache_int8)
         self.kv_cache_layout = str(kv_cache_layout or "int8")
         self._kv_cache_options = {}
+        self.initial_context_tokens = initial_context_tokens
         self.hf_config = getattr(model, "config", None)
         self._llm = None
         self._sampling_params_cls = None
@@ -320,6 +321,9 @@ class TextEngine:
             if requested_max_model_len > configured_max_position_embeddings:
                 hf_config = copy.deepcopy(hf_config)
                 hf_config.max_position_embeddings = requested_max_model_len
+        cache_options = self._kv_cache_options
+        if 0 < self.initial_context_tokens < max_model_len and max_num_seqs == 1:
+            cache_options = dict(kv_cache_initial_tokens=self.initial_context_tokens, kv_cache_max_tokens=max_model_len)
         self._llm = LLM(
             model=self.model_path,
             enforce_eager=self.enforce_eager,
@@ -332,7 +336,7 @@ class TextEngine:
             graph_pool_handle=self.graph_pool_handle,
             kv_cache_int8=self.kv_cache_int8,
             kv_cache_layout=self.kv_cache_layout,
-            **self._kv_cache_options,
+            **cache_options,
         )
         self._sampling_params_cls = SamplingParams
         from mmgp import cuda_graphs, runtime
