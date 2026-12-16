@@ -3,7 +3,7 @@ const {listen} = window.__TAURI__.event;
 const OFFICIAL_REPOSITORY="https://github.com/deepbeepmeep/WanGP";
 const state = {
   page:"overview", preferences:{installations:[],selected:null,port:7860}, jobs:new Map(), pending:new Map(),
-  hardware:null, catalog:null, inspection:null, versions:[], preview:null, demo:null, message:null, runtime_error:null,
+  hardware:null, catalog:null, inspection:null, versions:[], storage:null, preview:null, demo:null, message:null, runtime_error:null,
   form:{source:"",root:"",release_id:"",profile:"",device:"",extras:true,environment:"auto",operation:"install"},
   registration:{root:"",python:""}, detected:{environments:[],loading:false,error:null}, managerUpdate:null, latest:null, selectedLog:null, consoleExpanded:false, progressExpanded:false, launchDraft:null, preferencesDraft:null, authenticationDraft:{password:""}, savingPreferences:false,
   conda:{environments:[],warnings:[],loading:false,loaded:false,error:null},
@@ -71,7 +71,7 @@ function checkUpdates(){  // once per start, quietly: offline, Manager shows no 
   if(selected())state.latestCheck=run("latest_versions").then(value=>{state.latest=value;render();}).catch(()=>{});
   run("manager_update").then(value=>{state.managerUpdate=value;render();}).catch(()=>{});
 }
-const busyJob = () => [...state.jobs.values()].find(x=>!x.done&&["preview","apply","recover","remove_version","demo","register","sources","catalog"].includes(x.action));
+const busyJob = () => [...state.jobs.values()].find(x=>!x.done&&["preview","apply","recover","environment_usage","remove_version","demo","register","sources","catalog"].includes(x.action));
 const launchLog = () => [...state.jobs.values()].reverse().find(x=>x.action==="launch"&&x.args?.root===selected()?.root);
 const usingRemote = () => !state.remote.manual||state.remote.kind==="github";
 const sourceArgs = () => usingRemote()?{repository:state.remote.repository,commit:state.remote.commit}:{source:state.form.source,release_id:state.form.release_id};
@@ -91,7 +91,7 @@ function progressMarkup(){
   const job=busyJob();
   if(!job){
     const plan=state.preview?.plan;
-    return plan&&["install","maintenance"].includes(state.page)&&!state.registerView?'<section id="progress-area" class="operation-dock ready" aria-label="Installation ready"><div class="row"><div><strong>Ready · '+esc(plan.target_release_id)+'</strong><p class="path">'+esc(plan.installation_root)+'</p><p>'+(plan.reuse_environment?'Reuse the compatible environment.':'Create a new environment.')+' '+plan.changes.length+' source file change'+(plan.changes.length===1?'':'s')+'.</p></div>'+button('apply',applyLabel(plan),'primary',server()||state.runtime_error)+'</div></section>':'<div id="progress-area"></div>';
+    return plan&&["install","maintenance"].includes(state.page)&&!state.registerView?'<section id="progress-area" class="operation-dock ready" aria-label="Installation ready"><div class="row"><div><strong>Ready · '+esc(plan.target_release_id)+'</strong><p class="path">'+esc(plan.installation_root)+'</p><p>'+(plan.kernel_changes?kernelAction(plan)+'.':plan.reuse_environment?'Reuse the compatible environment.':'Create a new environment.')+' '+plan.changes.length+' source file change'+(plan.changes.length===1?'':'s')+'.</p></div>'+button('apply',applyLabel(plan),'primary',server()||state.runtime_error)+'</div></section>':'<div id="progress-area"></div>';
   }
   const progress=operationProgress(job);
   return '<section id="progress-area" class="operation-dock" aria-label="Installation progress"><div class="row"><div class="operation-heading" role="status"><span class="spinner"></span><strong id="progress-title">'+esc(progress.title)+'</strong></div><div class="operation-actions">'+button('toggle-progress',state.progressExpanded?'Hide output':'Show output','small')+(job.action==="remove_version"?"":button('cancel','Cancel','quiet small',false,'data-id="'+job.id+'"'))+'</div></div><p id="progress-message">'+esc(progress.message)+'</p><div id="operation-meter" class="operation-meter '+(progress.total?'determinate':'')+'"><progress id="operation-progress" aria-label="Current step progress" '+(progress.total?'max="'+progress.total+'" value="'+progress.completed+'"':'')+'></progress><div class="progress" role="progressbar" aria-label="Current step in progress"></div></div><p id="progress-output" class="operation-output">'+esc(progress.output)+'</p>'+(state.progressExpanded?'<pre id="operation-log" class="log" tabindex="0" aria-label="Installation output">'+esc(jobLog(job))+'</pre>':'')+'</section>';
@@ -99,7 +99,7 @@ function progressMarkup(){
 function operationProgress(job){
   const last=[...job.events].reverse().find(e=>e.title)||{};
   const line=[...job.events].reverse().find(e=>e.type==="log"&&e.text.trim());
-  return {title:last.title||({preview:"Preparing Installation",apply:"Installing WanGP",remove_version:"Removing Saved Version",recover:"Recovering Installation",demo:"Preparing Test Installation",register:"Reading Installation",sources:"Finding WanGP Versions",catalog:"Reading Installation Configuration"}[job.action]),
+  return {title:last.title||({preview:"Preparing Installation",apply:"Installing WanGP",environment_usage:"Checking Environments",remove_version:"Removing Saved Version",recover:"Recovering Installation",demo:"Preparing Test Installation",register:"Reading Installation",sources:"Finding WanGP Versions",catalog:"Reading Installation Configuration"}[job.action]),
     message:last.message||({building_environment:"Creating Python and downloading the required packages.",validating_environment:"Checking installed packages and GPU compatibility.",caching_release:"Saving source files for installation and rollback.",backing_up:"Saving the previous version before applying changes.",activating:"Activating the prepared version."}[last.phase])||"Working… Live output appears below as it becomes available.",
     total:Number.isFinite(last.total)&&last.total>0?last.total:null,completed:Math.max(0,last.completed||0),
     output:line?line.text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g,"").split(/[\r\n]+/).filter(x=>x.trim()).at(-1)?.slice(-220)||"":""};
@@ -113,6 +113,15 @@ function updateOperationProgress(){
   if(bar){if(current.total){bar.max=current.total;bar.value=current.completed;}else bar.removeAttribute("value");}
   const log=document.getElementById("operation-log");
   if(log){const bottom=log.scrollTop+log.clientHeight>=log.scrollHeight-30;log.textContent=jobLog(job);if(bottom)log.scrollTop=log.scrollHeight;}
+}
+function installationOptions(){
+  const active=selected()?.root,counts=new Map();
+  const title=item=>item.test_workspace?"Test installation":item.name;
+  for(const item of state.preferences.installations)counts.set(title(item),(counts.get(title(item))||0)+1);
+  return state.preferences.installations.map(item=>{
+    const name=title(item);
+    return option(item.root,counts.get(name)>1?name+" · "+item.root:name,active);
+  }).join("");
 }
 function render(){
   const focused=document.activeElement?.id,caret=document.activeElement?.selectionStart;
@@ -129,11 +138,11 @@ function render(){
       shellState:state.consoleExpanded?'inert aria-hidden="true"':"",
       expandedConsole:state.consoleExpanded?consoleMarkup(launchLog(),"server-log","Start WanGP to see its console output here."):"",
       nav:nav.map(([page,icon,label])=>button("navigate",svg(icon)+label,state.page===page?"active":"",false,'data-page="'+page+'"')).join(""),
-      warn:state.runtime_error?"warn":"",runtime:state.runtime_error?"Runtime needs attention":"Local runtime ready",version:esc(state.version||"0.1.0"),
+      warn:state.runtime_error||state.runtime_pending?"warn":"",runtime:state.runtime_error?"Runtime needs attention":state.runtime_pending?"Checking local runtime…":"Local runtime ready",version:esc(state.version||"0.1.0"),
       managerNew:state.managerUpdate&&newerVersion(state.managerUpdate.version,state.version||"0")?button("navigate","Manager "+esc(state.managerUpdate.version)+" is available","text-link small manager-new",false,'data-page="preferences"'):"",
       star:button("github-star","★ Star WanGP on GitHub","text-link small manager-new",false,'title="Opens the WanGP project page in your browser"'),
       page:nav.find(x=>x[0]===state.page)?.[2],
-      picker:state.preferences.installations.length?'<select id="installation-picker" aria-label="Active installation">'+state.preferences.installations.map(x=>option(x.root,(x.test_workspace?"Test installation":x.name)+(x.test_workspace?" · Test":""),selected()?.root)).join("")+'</select>':'<span class="pill">WanGP installations</span>',
+      picker:state.preferences.installations.length?'<select id="installation-picker" aria-label="Active installation">'+installationOptions()+'</select>':'<span class="pill">WanGP installations</span>',
       error:state.runtime_error?notice(esc(state.runtime_error),"error"):"",
       message:state.message?'<div class="toast notice '+state.message.type+'" role="'+(state.message.type==="error"?'alert':'status')+'"><div class="row"><span>'+esc(state.message.text)+'</span>'+button("dismiss","×","quiet small",false,'aria-label="Dismiss notification"')+'</div></div>':"",
       progress:progressMarkup(),content:({overview,install,maintenance,diagnostics,activity,preferences}[state.page])(),
@@ -205,7 +214,7 @@ function installForm(maintaining){
     '<div class="field"><label>Installation profile · Automatic</label><div class="inferred-profile"><strong>'+esc(profile?profileName(form.profile,profile.label):(state.catalog?'No compatible profile':'Waiting for version configuration'))+'</strong></div></div></div>'+
     '<p class="profile-stack">'+esc(profile?'Python '+profile.python+' · '+profile.torch:'Select a version to find the right packages for your GPU.')+'</p>'+
     hardwareNotices()+
-    (state.catalog&&!form.profile?notice(devices.length?'This version has no supported profile for the selected GPU. Choose another detected GPU or version.':'No supported GPU was detected. Check the GPU driver, then refresh hardware.','error'):'')+
+    (state.hardware&&state.catalog&&!form.profile?notice(devices.length?'This version has no supported profile for the selected GPU. Choose another detected GPU or version.':'No supported GPU was detected. Check the GPU driver, then refresh hardware.','error'):'')+
     button('refresh-hardware','Refresh hardware','small',busyJob())+
     '</section><section class="install-step" aria-labelledby="destination-step"><div class="form-title"><span class="step">3</span><div><h3 id="destination-step">'+(maintaining?'Update options':'Choose where to install')+'</h3><p class="hint">'+(maintaining?'Keep the current environment when compatible, or create a separate one.':'Python and packages will be installed automatically in this folder.')+'</p></div></div>'+
     (!maintaining?field('form','root','Installation folder','Choose a new or empty folder','folder'):
@@ -214,10 +223,19 @@ function installForm(maintaining){
     '<div class="form-footer"><p class="hint">'+(state.preview?'Preparation is complete. The summary is below; use '+applyLabel(state.preview.plan)+' in the bottom bar to continue.':(online?'Downloads WanGP source':'Reads the selected source')+' and resolves compatible packages. Some package metadata or wheels may also download. Installation starts only when you confirm the prepared result.')+'</p>'+(!state.preview?button('preview',maintaining?'Prepare changes':online?'Download and prepare':'Prepare installation','primary',!ready||(!maintaining&&!form.root)||busyJob()||server()||state.runtime_error):'')+'</div></section></div></fieldset>';
 }
 
+function kernelAction(plan){
+  return plan.keep_kernels?"Keep newer kernels":plan.operation==="rollback"?"Restore saved kernels":"Update kernels in place";
+}
+function kernelReview(plan){
+  if(!plan.kernel_changes?.length)return "";
+  const rows=plan.kernel_changes.map(({name,before,after})=>'<li>'+esc(name)+' · '+esc(before.version)+(plan.keep_kernels?' (kept)':' → '+esc(after.version))+'</li>').join("");
+  const toggle=plan.can_keep_kernels?button("rollback",plan.keep_kernels?"Restore saved kernel versions":"Keep newer kernels","small",busyJob(),'data-checkpoint="'+esc(plan.rollback_checkpoint)+'" data-keep="'+!plan.keep_kernels+'"'):"";
+  return '<h3>Kernel wheels</h3><ul>'+rows+'</ul>'+(plan.operation==="update"?'<p class="hint">Only these wheels will change. Manager saves their previous files for rollback.</p>':toggle);
+}
 function review(){
   const data=state.preview;if(!data)return "";const p=data.plan;
-  return html('<section class="card review" id="installation-review"><div class="row"><h2>Prepared changes</h2><span class="pill purple">{operation}</span></div><p class="path">{root}</p><div class="review-summary"><div><span>Target version</span><strong>{version}</strong></div><div><span>Environment</span><strong>{environment}</strong></div><div><span>Source files</span><strong>{count}</strong></div></div><p class="hint">{checkpoint} Your application settings and media are preserved.</p><details><summary>Show affected files</summary><pre>{changes}</pre></details><div class="actions">{discard}</div></section>',{
-    operation:esc(p.operation),root:esc(p.installation_root),version:esc(p.target_release_id),environment:p.reuse_environment?(p.operation==="rollback"?"Restore saved environment":"Reuse validated environment"):p.environment_kind==="conda"?"Update a separate Conda clone":"Build a new environment",count:p.changes.length+" change"+(p.changes.length===1?"":"s"),
+  return html('<section class="card review" id="installation-review"><div class="row"><h2>Prepared changes</h2><span class="pill purple">{operation}</span></div><p class="path">{root}</p><div class="review-summary"><div><span>Target version</span><strong>{version}</strong></div><div><span>Environment</span><strong>{environment}</strong></div><div><span>Source files</span><strong>{count}</strong></div></div>{kernels}<p class="hint">{checkpoint} Your application settings and media are preserved.</p><details><summary>Show affected files</summary><pre>{changes}</pre></details><div class="actions">{discard}</div></section>',{
+    operation:esc(p.operation),root:esc(p.installation_root),version:esc(p.target_release_id),kernels:kernelReview(p),environment:p.kernel_changes?kernelAction(p):p.reuse_environment?(p.operation==="rollback"?"Restore saved environment":"Reuse validated environment"):p.environment_kind==="conda"?"Update a separate Conda clone":"Build a new environment",count:p.changes.length+" change"+(p.changes.length===1?"":"s"),
     checkpoint:p.previous_release_id?"Current version "+esc(p.previous_release_id)+" will remain available as a rollback checkpoint.":"A new managed installation will be created.",
     changes:p.changes.slice(0,100).map(x=>(x.before?x.after?"Change":"Remove":"Add")+"  "+esc(x.path)).join("\n")+(p.changes.length>100?"\n… and "+(p.changes.length-100)+" more":""),
     discard:button("discard-preview","Discard prepared changes","quiet",busyJob())
@@ -226,14 +244,70 @@ function review(){
 function maintenance(){
   const item=selected();
   if(!item)return heading("MAINTENANCE","Keep a way back.","Manage releases and restore a known-good version.")+'<div class="card empty">'+svg("maintain")+'<h2>Add an installation first</h2><p>Managed installations have version switching, repair and rollback.</p>'+button("navigate","Set up WanGP →","text-link",false,'data-page="install"')+'</div>';
-  if(!canMaintain(item))return heading("MAINTENANCE","Existing installation.","This checkout remains under your control.")+notice("Manager can launch and inspect this installation. Use its existing tools to update source or packages, or create a separate managed installation to test version switching.")+button("navigate","Create a managed installation","primary",false,'data-page="install"');
+  if(!canMaintain(item))return heading("MAINTENANCE","Existing installation.","This checkout remains under your control.")+notice("Manager can launch and inspect this installation. Use its existing tools to update source or packages, or create a separate managed installation to test version switching.")+environmentPanel(item)+button("navigate","Create a managed installation","primary",false,'data-page="install"');
   return heading("UPDATES","Update your WanGP installation.","Keep this installation and its models. Prepare an update, review it, then apply it.")+
     '<section class="card update-entry"><h2>Update WanGP to the latest version</h2><p>Currently installed: <strong>'+esc(item.release||'Existing checkout')+'</strong></p><p class="hint">Manager checks the latest version and its dependencies, then keeps a rollback checkpoint. Your models, plugins, settings and outputs stay in place.</p>'+button("prepare-latest","Prepare latest update","primary",server()||busyJob()||item.pending_operation||state.runtime_error)+'</section>'+review()+
-    (usesConda(item)?notice("Conda updates reuse your current environment when it satisfies the selected dependencies. When packages need to change, Manager prepares and validates a separate clone. Stop WanGP and save or stash tracked source edits before updating."):"")+
+    (usesConda(item)?notice("Conda updates reuse your current environment when compatible. Manager can update eligible WanGP kernels in place. Other package changes require a separate clone. Stop WanGP and save or stash tracked source edits before updating."):"")+
     (server()?notice("Stop this installation before changing its version or environment."):"")+
     (item.pending_operation?notice("An interrupted operation needs recovery before this installation can launch. "+button("recover","Recover now"),"error"):"")+
-    '<details class="card version-options"><summary>Choose another version or change dependencies</summary>'+installForm(true)+'</details><section class="card"><div class="row"><h2>Saved versions and rollback</h2>'+button("versions","Refresh history","small",server()||busyJob())+'</div>'+
+    '<details class="card version-options"><summary>Choose another version or change dependencies</summary>'+installForm(true)+'</details>'+environmentPanel(item)+'<section class="card"><div class="row"><h2>Saved versions and rollback</h2>'+button("versions","Refresh history","small",server()||busyJob())+'</div>'+
     (state.versions.length?'<ul class="list">'+state.versions.map(savedVersionRow).join("")+'</ul>':'<p class="hint">Your first update will save the current version here for rollback.</p>')+'</section>';
+}
+
+function diskSize(bytes){
+  const units=["B","KiB","MiB","GiB","TiB"];
+  let unit=0;
+  while(bytes>=1024&&unit<units.length-1){bytes/=1024;unit++;}
+  return bytes.toLocaleString(undefined,{maximumFractionDigits:2})+" "+units[unit];
+}
+function environmentRow(group,storage,locked){
+  const badges=[];
+  if(group.active)badges.push('<span class="pill green">Active</span>');
+  if(group.shared)badges.push('<span class="pill purple">Shared'+(group.instances.length>1?' · '+group.instances.length+' installations':' across releases')+'</span>');
+  if(group.unused)badges.push('<span class="pill amber">'+(storage.warnings.length?'Usage unverified':'Unused')+'</span>');
+  if(!group.owned)badges.push('<span class="pill">Imported / protected</span>');
+  if(group.missing)badges.push('<span class="pill amber">Missing folder</span>');
+  if(!badges.length)badges.push('<span class="pill">Retained</span>');
+  const users=group.instances.map(instance=>{
+    const here=instance.root===storage.root;
+    const uses=instance.uses.map(use=>{
+      const label=({active:"Active",saved:"Saved",cli:"CLI",registered:"Registered"})[use.kind];
+      const text=label+' · '+esc(use.label);
+      if(!here||use.kind!=="saved")return '<span class="env-use '+use.kind+'">'+text+'</span>';
+      const checked=storage.review?storage.selection.checkpoints?.includes(use.checkpoint):storage.keys.has(use.checkpoint);
+      return '<label class="env-use check"><input type="checkbox" data-version-key="'+esc(use.checkpoint)+'" '+(checked?'checked ':'')+disabled(locked)+'>'+text+'</label>';
+    }).join("");
+    return '<div class="env-user"><div><strong>'+esc(instance.name)+'</strong>'+(here?' <span class="hint">· Selected installation</span>':'')+'<p class="path">'+esc(instance.root)+'</p></div><div class="env-uses">'+uses+'</div></div>';
+  }).join("");
+  return '<article class="env-item"><div class="row"><div class="env-uses">'+badges.join("")+'</div>'+
+    (group.bytes!=null?'<strong>'+diskSize(group.bytes)+' on disk</strong>':'')+'</div><p class="path">'+esc(group.path)+'</p>'+
+    users+(group.unused?button("review-unused","Review removal","small",locked,'data-env-id="'+esc(group.id)+'"'):'')+'</article>';
+}
+function cleanupReview(review,locked){
+  const paths=items=>items.map(path=>'<p class="path">'+esc(path)+'</p>').join("");
+  return '<div id="cleanup-review" class="cleanup-review" tabindex="-1"><h3>Review removal</h3>'+
+    '<p><strong>'+diskSize(review.freed)+' estimated space recovered</strong> · '+review.remove.length+' environment'+(review.remove.length===1?'':'s')+' · '+review.backups+' saved kernel package'+(review.backups===1?'':'s')+'</p>'+
+    (review.versions.length?'<p>You will lose rollback to '+review.versions.map(v=>esc(v.label)).join(", ")+'.</p>':'')+
+    (review.remove.length?'<h4>Delete permanently</h4>'+paths(review.remove):'')+
+    (review.keep.length?'<h4>Keep shared or protected environments</h4>'+paths(review.keep):'')+
+    '<p class="hint">Files linked elsewhere are excluded from the estimate. Removal cannot be undone.</p><div class="actions">'+
+    button("confirm-cleanup","Confirm removal","danger small",locked)+button("cancel-cleanup","Cancel","small",busyJob())+'</div></div>';
+}
+function environmentPanel(item){
+  const storage=state.storage?.root===item.root?state.storage:null;
+  const off=busyJob()||item.pending_operation||state.runtime_error;
+  const start='<section class="card env-panel"><div class="row"><h2>Manage environments</h2><div class="actions no-margin">'+
+    button("environments",storage?"Refresh":"Show environments","small",off)+
+    (storage?button("scan-environments","Scan disk usage","small",off)+button("hide-environments","Hide","quiet small",busyJob()):'')+'</div></div>';
+  if(!storage)return start+'<p class="hint">See which WanGP installations and releases use each environment and review what you can remove.</p></section>';
+  const locked=off||server()||storage.warnings.length;
+  const unused=storage.environments.filter(group=>group.unused);
+  return start+'<p class="hint">Manager checks registered installations, saved versions and named CLI environments. Select saved versions here to preview removal from this installation.</p>'+
+    (storage.warnings.length?notice("Cleanup is unavailable until Manager can check all installations. "+storage.warnings.map(esc).join("<br>"),"error"):"")+
+    (storage.environments.map(group=>environmentRow(group,storage,locked||storage.review)).join("")||'<p>No environments found.</p>')+
+    (storage.review?cleanupReview(storage.review,locked):'<div class="actions">'+
+      button("review-versions","Remove selected versions ("+storage.keys.size+")","small",locked||!storage.keys.size)+
+      button("review-unused","Remove unused environments ("+unused.length+")","small",locked||!unused.length)+'</div>')+'</section>';
 }
 
 function savedVersionRow(version){
@@ -322,7 +396,7 @@ function activity(){
 }
 function savedLaunchOptions(){return {listen:false,verbose:false,authentication:false,password_mode:"generated",debug_deepy:false,telemetry:false,...state.preferences.launch_options,debug_directory:state.preferences.launch_options?.debug_directory||state.data_directory+"/logs/deepy",telemetry_file:state.preferences.launch_options?.telemetry_file||state.data_directory+"/logs/telemetry.log"};}
 function savedAppPreferences(){
-  return {port:String(state.preferences.port),app_without_gpu:!!state.preferences.app_without_gpu,app_window_mode:state.preferences.app_window_mode??"windowed"};
+  return {port:String(state.preferences.port),app_without_gpu:!!state.preferences.app_without_gpu,app_window_mode:state.preferences.app_window_mode??"windowed",update_kernel_wheels:state.preferences.update_kernel_wheels??true};
 }
 function preferencesDirty(){
   return !!state.authenticationDraft.password
@@ -343,6 +417,7 @@ function preferences(){
   return heading("PREFERENCES","Make yourself at home.","Choose how Manager launches WanGP and opens its app window.")+
     '<fieldset class="preferences-fields" '+disabled(state.savingPreferences)+'><section class="card"><h2>Launching</h2><p class="hint">Open in App and Open in Browser connect to the same running server.</p><div class="spacer"></div><div class="field"><label for="port">Server port</label><input id="port" type="number" min="1024" max="65535" data-group="preferencesDraft" data-key="port" value="'+esc(state.preferencesDraft.port)+'"></div>'+
     launchOption('listen','Accessible on the local network','Connect from another device on your network. Adds --listen.')+'</section>'+
+    '<section class="card"><h2>WanGP updates</h2><label class="check" for="update-kernels"><input id="update-kernels" type="checkbox" data-group="preferencesDraft" data-key="update_kernel_wheels" '+(state.preferencesDraft.update_kernel_wheels?'checked':'')+'>Update compatible WanGP kernels in place</label><p class="hint">When only WanGP kernel wheels need upgrading, Automatic keeps the same private environment and saves the previous kernels for rollback. Turn this off to create a separate environment for package changes.</p></section>'+
     '<section class="card"><h2>App window</h2><div class="field"><label for="app-window-mode">Window mode</label><select id="app-window-mode" data-group="preferencesDraft" data-key="app_window_mode">'+
     option('windowed','Windowed',state.preferencesDraft.app_window_mode)+option('maximized','Maximized',state.preferencesDraft.app_window_mode)+option('fullscreen','Full screen',state.preferencesDraft.app_window_mode)+'</select>'+
     '<p class="hint">Applies when Open in App creates a window. In full screen, press Alt+F4 to close the window and keep the server running.</p></div>'+
@@ -367,11 +442,22 @@ function newerVersion(candidate,current){
 }
 
 function notify(text,type="success"){state.message={text,type};render();}
+const backgroundJob=action=>["inspect","hardware","manager_update","latest_versions"].includes(action)&&state.page!=="activity";
 async function run(action,args={}){
+  if(state.runtime_pending)await state.runtimeCheck;
+  if(state.runtime_error)throw new Error(state.runtime_error);
   const id=await invoke("start_job",{action,args}),existing=state.jobs.get(id);
-  state.jobs.set(id,{id,action,done:false,events:[],...existing,args});render();
+  state.jobs.set(id,{id,action,done:false,events:[],...existing,args});
+  if(!backgroundJob(action))render();
   if(existing?.done){if(existing.result?.error||["failed","cancelled","recovery_required"].includes(existing.result?.status))throw new Error(existing.result.error?.message||existing.result.status);return existing.result;}
   return await new Promise((resolve,reject)=>state.pending.set(id,{resolve,reject}));
+}
+function ensureHardware(){
+  if(state.hardware)return Promise.resolve(state.hardware);
+  if(!state.hardwareCheck)state.hardwareCheck=run("hardware").then(value=>{
+    state.hardware=value;inferProfile();render();return value;
+  }).finally(()=>{state.hardwareCheck=null;});
+  return state.hardwareCheck;
 }
 async function readCatalog(){
   const args=sourceArgs(),flow=currentFlow();
@@ -438,15 +524,51 @@ async function refreshInspection(){
   const current=state.preferences.installations.find(x=>x.root===item.root);if(current)Object.assign(current,state.inspection);
   render();
 }
+async function showEnvironments(scan=false){
+  const root=selected().root;
+  const result=await run("environment_usage",{root,scan});
+  if(state.page==="maintenance"&&selected()?.root===root){
+    const keys=new Set();
+    if(scan&&state.storage)for(const group of result.environments)for(const instance of group.instances){
+      if(instance.root===root)for(const use of instance.uses)if(state.storage.keys.has(use.checkpoint))keys.add(use.checkpoint);
+    }
+    state.storage={...result,keys};
+    render();
+  }
+}
+async function previewCleanup(versions,id){
+  const storage=state.storage;
+  const selection=versions?{checkpoints:[...storage.keys]}:{unused:storage.environments.filter(e=>e.unused&&(!id||e.id===id)).map(e=>e.id)};
+  const review=await run("environment_usage",{root:storage.root,selection});
+  if(state.storage!==storage)return;
+  Object.assign(storage,{review,selection});
+  currentFlow().removeCheckpoint=null;
+  render();
+  document.getElementById("cleanup-review")?.focus();
+}
+async function confirmCleanup(){
+  const {root,selection,review}=state.storage;
+  state.preview=null;state.storage=null;
+  try{
+    const result=await run("remove_version",{root,selection,confirmation:review.confirmation});
+    if(selected()?.root===root)notify("Removed "+result.versions_removed+" saved version"+(result.versions_removed===1?"":"s")+" and "+result.environments_removed+" environment"+(result.environments_removed===1?"":"s")+".");
+  }finally{
+    if(selected()?.root===root&&state.page==="maintenance"){
+      await history();
+      if(!state.versions.some(v=>v.removing))await showEnvironments();
+    }
+  }
+}
 async function history(){
   if(!canMaintain(selected())||server())return;
   const root=selected().root,result=await run("versions",{root,maintenance:selected().maintenance||null});
   if(selected()?.root===root){state.versions=result.versions;render();}
 }
 async function navigate(page){
-  state.page=page;state.registerView=false;state.message=null;selectFlow(page);
+  state.page=page;state.registerView=false;state.message=null;state.storage=null;selectFlow(page);
   if(state.catalog&&["install","maintenance"].includes(page))inferProfile();
   render();
+  if(["install","maintenance"].includes(page))ensureHardware().catch(error=>notify(error.message,"error"));
   if(page==="maintenance"){await refreshInspection();await history();}
   if(state.page!==page)return;
   if((page==="install"||page==="maintenance")&&!busyJob()){
@@ -454,7 +576,7 @@ async function navigate(page){
     else if(!usingRemote()&&state.form.source&&!state.catalog)await readCatalog();
   }
   if(page==="overview")await refreshInspection();
-  if(page==="diagnostics"){if(!state.hardware)state.hardware=await run("hardware");await refreshInspection();}
+  if(page==="diagnostics"){await ensureHardware();await refreshInspection();}
 }
 document.addEventListener("input",event=>{
   const {group,key}=event.target.dataset;
@@ -470,6 +592,11 @@ document.addEventListener("input",event=>{
 document.addEventListener("change",async event=>{
   try{
     if(event.target.id==="installation-picker"){await invoke("select_installation",{root:event.target.value});state.preferences.selected=event.target.value;state.inspection=null;state.versions=[];await navigate(state.page);}
+    else if(event.target.dataset.versionKey&&state.storage){
+      const {keys}=state.storage;
+      if(event.target.checked)keys.add(event.target.dataset.versionKey);else keys.delete(event.target.dataset.versionKey);
+      render();
+    }
     else if(event.target.id==="log-picker"){state.selectedLog=event.target.value;render();}
     else if(["conda-environment","local-environment"].includes(event.target.id)){state.registration.python=event.target.value;render();}
     else if(event.target.dataset.group==="registration"&&event.target.dataset.key==="root")await detectInstallation();
@@ -515,7 +642,7 @@ document.addEventListener("click",async event=>{
     else if(action==="prepare-latest"){
       Object.assign(state.remote,{manual:false,kind:"github",repository:OFFICIAL_REPOSITORY,commit:""});
       state.form.operation="update";state.form.environment="auto";state.preview=null;
-      await loadSources(true);await prepareUpdate();
+      await Promise.all([loadSources(true),ensureHardware()]);await prepareUpdate();
     }
     else if(action==="apply"){
       const flow=currentFlow(),page=state.page;
@@ -525,18 +652,23 @@ document.addEventListener("click",async event=>{
     }
     else if(action==="toggle-progress"){state.progressExpanded=!state.progressExpanded;render();}
     else if(action==="discard-preview"){state.preview=null;render();}
-    else if(action==="versions")await history();
-    else if(action==="confirm-removal"){currentFlow().removeCheckpoint=el.dataset.checkpoint;render();}
+    else if(action==="versions"){state.storage=null;await history();}
+    else if(action==="environments"||action==="scan-environments"){state.message=null;await showEnvironments(action==="scan-environments");}
+    else if(action==="hide-environments"){state.storage=null;render();}
+    else if(action==="review-versions"||action==="review-unused")await previewCleanup(action==="review-versions",el.dataset.envId);
+    else if(action==="cancel-cleanup"){state.storage.review=null;render();}
+    else if(action==="confirm-cleanup")await confirmCleanup();
+    else if(action==="confirm-removal"){if(state.storage)state.storage.review=null;currentFlow().removeCheckpoint=el.dataset.checkpoint;render();}
     else if(action==="cancel-removal"){currentFlow().removeCheckpoint=null;render();}
     else if(action==="remove-version"){
       const root=selected().root,flow=currentFlow();
-      flow.preview=null;flow.removeCheckpoint=null;
+      flow.preview=null;flow.removeCheckpoint=null;state.storage=null;
       try{
         const result=await run("remove_version",{root,checkpoint:el.dataset.checkpoint});
         if(selected()?.root===root)notify(result.environment_removed?"Saved version and unused environment removed.":"Saved version removed. Its environment was kept.");
       }finally{if(selected()?.root===root)await history();}
     }
-    else if(action==="rollback"){const flow=currentFlow();flow.preview=await run("preview",{root:selected().root,operation:"rollback",checkpoint:el.dataset.checkpoint});render();}
+    else if(action==="rollback"){const flow=currentFlow();flow.preview=await run("preview",{root:selected().root,operation:"rollback",checkpoint:el.dataset.checkpoint,restore_kernels:el.dataset.keep!=="true"});render();}
     else if(action==="recover"){
       const result=await run("recover",{root:selected().root});await refreshInspection();
       notify(result.status==="failed"?"Recovery completed. The interrupted operation was not applied.":"Installation recovery completed.");
@@ -560,7 +692,10 @@ document.addEventListener("click",async event=>{
       if(!Number.isInteger(port)||port<1024||port>65535)throw new Error("Choose a port between 1024 and 65535.");
       state.savingPreferences=true;render();
       try{
-        state.preferences=await invoke("set_launch_options",{options:{...state.launchDraft},password:state.authenticationDraft.password||null,port,appWithoutGpu:!!state.preferencesDraft.app_without_gpu,appWindowMode:state.preferencesDraft.app_window_mode});
+        const kernels=state.preferencesDraft.update_kernel_wheels;
+        const kernelPolicyChanged=kernels!==(state.preferences.update_kernel_wheels??true);
+        state.preferences=await invoke("set_launch_options",{options:{...state.launchDraft},password:state.authenticationDraft.password||null,port,appWithoutGpu:!!state.preferencesDraft.app_without_gpu,appWindowMode:state.preferencesDraft.app_window_mode,updateKernelWheels:kernels});
+        if(kernelPolicyChanged)for(const flow of state.flows.values())if(flow.preview?.plan?.operation==="update")flow.preview=null;
         state.authenticationDraft.password="";state.launchDraft=savedLaunchOptions();state.preferencesDraft=savedAppPreferences();
         notify("Preferences saved.");
       }finally{state.savingPreferences=false;render();}
@@ -584,18 +719,22 @@ await listen("manager:job",({payload:{id,action,event}})=>{
     if(action==="launch"&&event.result?.status==="stopped")state.message={text:"Server stopped.",type:"success"};
     const pending=state.pending.get(id);state.pending.delete(id);
     if(pending){if(event.result?.error||["failed","cancelled","recovery_required"].includes(event.result?.status))pending.reject(new Error(event.result.error?.message||event.result.status));else pending.resolve(event.result);}
-    render();
+    if(!backgroundJob(action))render();
   }else{
     updateOperationProgress();
     if(state.page==="activity"&&(!state.selectedLog||state.selectedLog===id)){const log=document.querySelector("#live-log");if(log){const bottom=log.scrollTop+log.clientHeight>=log.scrollHeight-30;log.textContent=jobLog(job);if(bottom)log.scrollTop=log.scrollHeight;}}
     if(state.page==="overview"&&action==="launch"&&job.args?.root===selected()?.root){const log=document.querySelector("#server-log");if(log){const bottom=log.scrollTop+log.clientHeight>=log.scrollHeight-30;log.textContent=jobLog(job);if(bottom)log.scrollTop=log.scrollHeight;}}
   }
 });
-await listen("manager:registry",({payload})=>{state.preferences=payload;render();});
+await listen("manager:registry",({payload})=>{state.preferences=payload;state.storage=null;render();});
 await listen("manager:close-requested",()=>document.querySelector("#close-dialog").showModal());
 try{
   const initial=await invoke("get_state");Object.assign(state,initial);state.jobs=new Map(initial.jobs.map(x=>[x.id,x]));state.form.root=initial.default_installation;render();
-  if(!state.runtime_error)run("hardware").then(value=>{state.hardware=value;inferProfile();render();}).catch(error=>notify(error.message,"error"));
+  if(state.runtime_pending){
+    state.runtimeCheck=invoke("wait_for_runtime").catch(error=>{state.runtime_error=error.message||String(error);}).finally(()=>{state.runtime_pending=false;render();});
+    await state.runtimeCheck;
+  }
+  if(!state.runtime_error&&!selected())ensureHardware().catch(error=>notify(error.message,"error"));
   if(!state.runtime_error)checkUpdates();
   if(!state.runtime_error&&selected())refreshInspection().catch(error=>notify(error.message,"error"));
   if(!state.runtime_error&&!selected())loadSources().catch(error=>notify(error.message,"error"));

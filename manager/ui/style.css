@@ -18,6 +18,12 @@ pre{font:11px/1.75 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywher
 dialog{border:1px solid var(--line);border-radius:17px;padding:29px;width:460px;box-shadow:0 20px 80px #15203f35;color:var(--ink)}dialog::backdrop{background:#1f294940;backdrop-filter:blur(2px)}dialog h2{font-size:21px}.loading{padding:60px;color:var(--muted)}.footer-note{font-size:11px;color:#9aa3b4;line-height:1.7;margin-top:22px}.badge-label{font-size:10px;color:#a0a8b7;padding-top:3px}.muted{color:var(--muted)}.spacer{height:18px}
 @media(max-width:1000px){.shell{grid-template-columns:190px 1fr}.topbar{padding:0 26px}.content{padding:29px 26px}.sidebar{padding:26px 12px}.hero-art{display:none}.cards{gap:10px}.card{padding:21px}.hero{padding:25px}}
 :root .grid2 > .card { margin-top: 0; }
+.env-panel .row{flex-wrap:wrap;gap:8px}.env-panel h2{margin:0}.env-panel>.hint{margin:9px 0 15px}.env-panel .path{user-select:text}
+.env-item{border-top:1px solid var(--line);padding:16px 0;font-size:12px}.env-item>.path{margin:6px 0 10px}.env-uses{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.env-user{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:12px;align-items:center;padding:11px 14px;background:#f7f8fb;border-radius:8px;overflow-wrap:anywhere}.env-user+.env-user{margin-top:5px}
+.env-use{padding:5px 9px;border-radius:6px;border:1px solid var(--line);background:white;font-size:12px;overflow-wrap:anywhere;max-width:100%}.env-use.active{color:var(--green)}.env-use.check{cursor:pointer;gap:6px}.env-use input{margin:0;flex-shrink:0}.env-use:has(:checked){background:var(--soft);border-color:var(--accent)}
+.cleanup-review{border:1px solid #edcccc;border-radius:10px;padding:17px;background:#fffafa;scroll-margin:20px;overflow-wrap:anywhere}.cleanup-review h4{margin:10px 0 2px;font-size:12px}.cleanup-review p{font-size:12px;color:#535d72}.cleanup-review .hint{margin-top:10px}.cleanup-review .actions{margin-top:14px}
+@media(max-width:850px){.env-user{grid-template-columns:1fr;gap:7px}}
 .brand-icon{width:40px;height:40px;object-fit:contain;border-radius:8px}
 .loading{max-width:500px;margin:15vh auto;text-align:center}.loading img{margin-bottom:20px;object-fit:contain}.loading h1{margin-bottom:18px}
 .spinner{display:inline-block;width:14px;height:14px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;vertical-align:-2px;margin-right:7px;animation:spin .9s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}

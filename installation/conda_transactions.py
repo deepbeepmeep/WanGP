@@ -4,11 +4,13 @@ The original Conda record paths remain stable for installations already adopted.
 """
 
 import base64
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import re
 import uuid
 
+from . import kernel_wheels
 from .conda import CondaEnvironmentService, conda_command
 from .environments import clean_environment, inspect_interpreter, interpreter_path
 from .execute import Cancelled, ProcessRunner
@@ -16,7 +18,7 @@ from .releases import load_release, source_path
 from .resolution import load_resolution
 from .runtime import EnvironmentService
 from .state import InstallError, InstallationLock, atomic_bytes, atomic_json, digest, file_hash, inside, plain_path, read_json
-from .transactions import _cache_resolution, identifier
+from .transactions import _cache_resolution, creating_environment, identifier
 from .version import local_version
 
 
@@ -84,7 +86,9 @@ def target_changes(root, runner, before, target):
 
 
 class CondaTransactionEngine:
-    def __init__(self, runtime, events=None, cancelled=None, environment_service=None, checkpoint_hook=None):
+    def __init__(self, runtime, events=None, cancelled=None, environment_service=None, checkpoint_hook=None, *, kernel_updates=False, registrations=()):
+        self.kernel_updates = kernel_updates
+        self.registrations = registrations
         self.runtime = runtime
         self.events = events or (lambda event: None)
         self.cancelled = cancelled or (lambda: False)
@@ -95,7 +99,7 @@ class CondaTransactionEngine:
         cls = CondaEnvironmentService if kind == "conda" else EnvironmentService
         return self.service or cls(self.runtime, runner, inside(root, ".manager/cache/uv"))
 
-    def prepare(self, root, python=None, release=None, resolution=None, repository=None, commit=None, operation="update", checkpoint=None, environment_policy="auto"):
+    def prepare(self, root, python=None, release=None, resolution=None, repository=None, commit=None, operation="update", checkpoint=None, environment_policy="auto", *, restore_kernels=True):
         root = plain_path(root)
         with InstallationLock(root):
             if active_operation(root):
@@ -127,6 +131,7 @@ class CondaTransactionEngine:
             operation_id = uuid.uuid4().hex
             previous = {**current, "active": {**current["active"], "snapshot": before}} if current else {"schema_version": 1, "ownership": kind, "root": str(root), "installation_id": operation_id, "generation": 0, "history": [], "active": {**state, "release_id": (local_version(root) or "Existing checkout") + "-" + state["commit"][:12], "environment": str(environment), "snapshot": before, "resolution": None}}
             target = None
+            wheels = {}
             reuse_environment = operation == "rollback"
             if operation == "rollback":
                 if current is None or checkpoint not in current["history"]:
@@ -136,7 +141,9 @@ class CondaTransactionEngine:
                     raise InstallError("invalid_checkpoint", "This checkpoint belongs to another installation")
                 target = saved["active"]
                 commit = revision(target["commit"])
-                if service.snapshot(target["environment"]) != target["snapshot"]:
+                wheels = kernel_wheels.rollback(current, target, restore_kernels)
+                expected = kernel_snapshot(target["snapshot"], wheels, "before")
+                if service.snapshot(target["environment"]) != expected:
                     raise InstallError("environment_changed", "The saved environment has changed and cannot be restored as a verified checkpoint")
                 target_version = target["release_id"]
                 resolution = target["resolution"]
@@ -149,6 +156,11 @@ class CondaTransactionEngine:
                 manifest = load_release(release)
                 locked = load_resolution(resolution)
                 reuse_environment = environment_policy != "new" and service.satisfies(environment, resolution, locked, before["inventory"], previous["active"]["resolution"])
+                if not reuse_environment and self.kernel_updates and operation == "update" and environment_policy == "auto":
+                    changeset = kernel_wheels.upgrades(root, current, previous["active"]["resolution"], resolution, locked, before["inventory"], self.registrations)
+                    if changeset:
+                        wheels = {"kernel_changes": changeset}
+                        reuse_environment = True
                 if environment_policy == "current" and not reuse_environment:
                     raise InstallError("incompatible_environment", "The current environment needs package changes. Choose Automatic or Create a new environment.")
                 if kind == "conda" and not reuse_environment:
@@ -166,6 +178,9 @@ class CondaTransactionEngine:
                 resolution = str(plain_path(resolution))
             changes = target_changes(root, runner, state["commit"], commit)
             plan = {"schema_version": 1, "backend": "conda", "environment_kind": kind, "operation": operation, "operation_id": operation_id, "installation_root": str(root), "previous_record": current, "previous": previous, "git_before": state, "environment_before": before, "target_commit": commit, "target_active": target, "resolution_directory": resolution, "resolution_sha256": load_resolution(resolution, check_inputs=False)["resolution_sha256"] if resolution else None, "registry_sha256": observation(root, "envs.json"), "config_sha256": observation(root, "wgp_config.json"), "previous_release_id": previous["active"]["release_id"], "target_release_id": target_version, "changes": changes, "reuse_environment": reuse_environment, "environment": target["environment"] if target else str(environment) if reuse_environment else str(inside(root, ".manager/conda-envs/" + operation_id[:12])), "apply_supported": True}
+            plan.update(wheels)
+            if wheels and target:
+                plan["rollback_checkpoint"] = checkpoint
             plan["plan_sha256"] = digest(plan)
             return plan
 
@@ -180,13 +195,14 @@ class CondaTransactionEngine:
         journal.update(status=status, error=error)
         self._phase(root, journal, journal["phase"])
         inside(root, ".manager/conda-active.json").unlink(missing_ok=True)
+        kernel_wheels.finish(root, inside(root, ".manager/conda-operations/" + journal["operation_id"]), journal)
         return {"status": status, "operation_id": journal["operation_id"], "error": error}
 
     def apply(self, plan):
         if plan.get("plan_sha256") != digest({key: value for key, value in plan.items() if key != "plan_sha256"}):
             raise InstallError("changed_plan", "Prepared update was modified")
         root = plain_path(plan["installation_root"])
-        with InstallationLock(root):
+        with InstallationLock(root), ExitStack() as locks:
             if active_operation(root):
                 raise InstallError("recovery_required", "Recover the interrupted update first")
             operation_id = identifier(plan["operation_id"])
@@ -205,10 +221,19 @@ class CondaTransactionEngine:
                 # Keep old commits reachable even when source branches move or Git runs GC.
                 git(root, runner, "update-ref", "refs/wangp-manager/" + previous["installation_id"] + "/" + operation_id, plan["git_before"]["commit"])
                 self._phase(root, journal, "preparing_environment")
+                wheels = None
                 if plan["target_active"]:
                     active = plan["target_active"]
-                    if service.snapshot(active["environment"]) != active["snapshot"]:
+                    if service.snapshot(active["environment"]) != kernel_snapshot(active["snapshot"], plan, "before"):
                         raise InstallError("environment_changed", "The rollback environment changed after preview")
+                    if plan.get("kernel_changes"):
+                        wheels = kernel_wheels.exchange(root, operation, journal, previous, service, self.registrations, locks, lambda name: self._phase(root, journal, name))
+                        expected = kernel_snapshot(active["snapshot"], plan, "before" if plan["keep_kernels"] else "after")
+                        if service.snapshot(active["environment"]) != expected:
+                            raise InstallError("environment_changed", "Restored kernel versions differ from the checkpoint")
+                        resolution = load_resolution(active["resolution"], check_inputs=False)
+                        validation = service.validate(active["environment"], resolution, expected["inventory"])
+                        active = {**active, "snapshot": expected, "validation": validation}
                 else:
                     resolution = load_resolution(plan["resolution_directory"])
                     if resolution["resolution_sha256"] != plan["resolution_sha256"]:
@@ -216,15 +241,25 @@ class CondaTransactionEngine:
                     cached = inside(root, ".manager/conda-resolutions/" + resolution["resolution_sha256"])
                     _cache_resolution(Path(plan["resolution_directory"]), cached)
                     if plan["reuse_environment"]:
-                        if not service.satisfies(plan["environment"], cached, resolution, plan["environment_before"]["inventory"], previous["active"]["resolution"]):
+                        if plan.get("kernel_changes"):
+                            changes = kernel_wheels.upgrades(root, plan["previous_record"], previous["active"]["resolution"],
+                                                              cached, resolution, plan["environment_before"]["inventory"], self.registrations)
+                            if not self.kernel_updates or changes != plan["kernel_changes"]:
+                                raise InstallError("stale_plan", "Kernel update conditions changed. Prepare the update again.")
+                            wheels = kernel_wheels.exchange(root, operation, journal, previous, service, self.registrations, locks, lambda name: self._phase(root, journal, name))
+                        expected = kernel_snapshot(plan["environment_before"], plan, "after")
+                        if not service.satisfies(plan["environment"], cached, resolution, expected["inventory"], previous["active"]["resolution"]):
                             raise InstallError("environment_changed", "The current environment no longer satisfies the selected dependencies")
-                        validation = service.validate(plan["environment"], resolution, plan["environment_before"]["inventory"])
+                        validation = service.validate(plan["environment"], resolution, expected["inventory"])
                     else:
-                        validation = service.update_clone(previous["active"]["environment"], plan["environment"], cached, resolution)
+                        with creating_environment(journal, plan["environment"]):
+                            validation = service.update_clone(previous["active"]["environment"], plan["environment"], cached, resolution)
                     active = {"commit": plan["target_commit"], "branch": None, "release_id": plan["target_release_id"], "environment": plan["environment"], "snapshot": service.snapshot(plan["environment"]), "resolution": str(cached), "validation": validation}
                 runner.check_cancelled()
-                self._check_before(root, plan, runner, service)
+                self._check_before(root, plan, runner, service, exchanged=bool(wheels))
                 next_record = {**previous, "generation": previous["generation"] + 1, "history": [*previous["history"], operation_id], "active": active}
+                if wheels:
+                    next_record["kernel_wheels"] = wheels
                 projected = json.loads(base64.b64decode(journal["registry_before"])) if journal["registry_before"] else {"envs": {}}
                 projected["envs"]["WanGP Manager"] = {"type": plan.get("environment_kind", "conda"), "path": active["environment"]}
                 projected["active"] = "WanGP Manager"
@@ -255,10 +290,14 @@ class CondaTransactionEngine:
                     self._phase(root, journal, "recovery_required")
                     raise InstallError("recovery_required", "The update needs recovery: " + str(restore_error)) from error
 
-    def _check_before(self, root, plan, runner, service):
+    def _check_before(self, root, plan, runner, service, exchanged=False):
         if read_record(root) != plan["previous_record"] or git_state(root, runner) != plan["git_before"]:
             raise InstallError("stale_plan", "The installation changed after preview; prepare the update again")
-        if service.snapshot(plan["previous"]["active"]["environment"]) != plan["environment_before"]:
+        environment = plan["previous"]["active"]["environment"]
+        expected = plan["environment_before"]
+        if exchanged and environment == plan["environment"]:
+            expected = kernel_snapshot(expected, plan, "after")
+        if service.snapshot(environment) != expected:
             raise InstallError("environment_changed", "The current environment changed after preview")
         if observation(root, "envs.json") != plan["registry_sha256"] or observation(root, "wgp_config.json") != plan["config_sha256"]:
             raise InstallError("stale_plan", "Application settings changed after preview; prepare the update again")
@@ -269,6 +308,7 @@ class CondaTransactionEngine:
             raise InstallError("inconsistent_activation", "Source and environment activation did not finish together")
 
     def _restore(self, root, journal):
+        kernel_wheels.undo(root, journal)
         if journal["next_record"] is None:
             return
         runner = ProcessRunner(events=self.events)
@@ -311,6 +351,12 @@ class CondaTransactionEngine:
                 return self._finish(root, journal, "succeeded")
             self._restore(root, journal)
             return self._finish(root, journal, "recovered", {"code": "interrupted", "message": "The previous source and environment were restored"})
+
+
+def kernel_snapshot(snapshot, plan, key):
+    if not plan.get("kernel_changes"):
+        return snapshot
+    return {**snapshot, "inventory": kernel_wheels.changed_inventory(snapshot["inventory"], plan["kernel_changes"], key)}
 
 
 def version_history(root):

@@ -7,7 +7,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{ChildStdin, Command, Stdio},
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock},
     thread, time::Duration,
 };
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindow};
@@ -16,7 +16,7 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Action { Hardware, CondaEnvironments, DetectInstallation, ManagerUpdate, LatestVersions, Catalog, Sources, Register, Inspect, Preview, Apply, Recover, Versions, RemoveVersion, Launch, Demo }
+enum Action { Hardware, CondaEnvironments, DetectInstallation, ManagerUpdate, LatestVersions, Catalog, Sources, Register, Inspect, Preview, Apply, Recover, Versions, EnvironmentUsage, RemoveVersion, Launch, Demo }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -52,13 +52,16 @@ struct Preferences {
     /// The App window's web engine draws without the graphics card, leaving its memory to WanGP.
     #[serde(default)]
     app_without_gpu: bool,
+    #[serde(default = "kernel_updates_default")]
+    update_kernel_wheels: bool,
     /// The project page was opened from Manager: each launch tells WanGP, which then no longer asks for a star.
     /// Also set by an answer to the star card of the first 0.1.16 files, either way, so that nobody is asked again.
     #[serde(default, alias = "star_prompt_answered")]
     github_opened: bool,
 }
+fn kernel_updates_default() -> bool { true }
 impl Default for Preferences {
-    fn default() -> Self { Self { schema_version: 1, installations: vec![], selected: None, port: 7860, launch_options: LaunchOptions::default(), authentication_secret: None, app_window_mode: AppWindowMode::default(), app_without_gpu: false, github_opened: false } }
+    fn default() -> Self { Self { schema_version: 1, installations: vec![], selected: None, port: 7860, launch_options: LaunchOptions::default(), authentication_secret: None, app_window_mode: AppWindowMode::default(), app_without_gpu: false, update_kernel_wheels: kernel_updates_default(), github_opened: false } }
 }
 const PROJECT_PAGE: &str = "https://github.com/deepbeepmeep/WanGP";
 /// WebView2 fixes its browser arguments for every window of the Manager when the first one opens: wry's defaults,
@@ -82,7 +85,7 @@ struct Job {
     tree: Mutex<Option<ProcessTree>>, requested: AtomicBool, cancelled: AtomicBool,
 }
 struct AppState {
-    data: PathBuf, runtime: PathBuf, runtime_error: Mutex<Option<String>>, runtime_ready: AtomicBool,
+    data: PathBuf, runtime: PathBuf, runtime_check: Arc<OnceLock<Result<(), String>>>,
     preferences: Mutex<Preferences>, jobs: Mutex<BTreeMap<String, Arc<Job>>>, exiting: AtomicBool,
     /// The setting read at start: the web engine keeps it until the Manager restarts.
     app_without_gpu: bool,
@@ -103,11 +106,11 @@ fn manager_origin(label: &str, url: &tauri::Url) -> bool {
 fn verify_runtime(root: &Path) -> Result<(), String> {
     let manifest: Value = serde_json::from_str(include_str!("../runtime-manifest.json")).map_err(|e| e.to_string())?;
     let files = manifest["files"].as_object().ok_or("Invalid bundled runtime inventory")?;
+    let mut buffer = [0u8; 65536];
     for (relative, expected) in files {
         if Path::new(relative).components().any(|part| !matches!(part, std::path::Component::Normal(_))) { return Err("Invalid bundled runtime path".into()); }
         let mut file = fs::File::open(root.join(relative)).map_err(|_| format!("A bundled runtime file is missing: {relative}. Restore the complete portable app folder."))?;
         let mut hasher = Sha256::new();
-        let mut buffer = [0u8; 65536];
         loop {
             let count = file.read(&mut buffer).map_err(|e| e.to_string())?;
             if count == 0 { break; }
@@ -116,6 +119,9 @@ fn verify_runtime(root: &Path) -> Result<(), String> {
         if format!("{:x}", hasher.finalize()) != expected.as_str().unwrap_or("") { return Err(format!("Bundled runtime verification failed: {relative}. Restore the portable app before running operations.")); }
     }
     Ok(())
+}
+fn require_verified(check: &OnceLock<Result<(), String>>) -> Result<(), String> {
+    check.get().cloned().unwrap_or_else(|| Err("Manager is still checking its runtime".into()))
 }
 fn save_preferences(state: &AppState, preferences: &Preferences) -> Result<(), String> {
     let path = state.data.join("preferences.json");
@@ -338,26 +344,27 @@ fn run_worker(app: tauri::AppHandle, job: Arc<Job>, action: Action, args: Value)
 }
 
 #[tauri::command]
+async fn wait_for_runtime(window: WebviewWindow, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    authorize(&window)?;
+    let check = state.runtime_check.clone();
+    let root = state.runtime.clone();
+    tauri::async_runtime::spawn_blocking(move || check.get_or_init(|| verify_runtime(&root)).clone()).await.map_err(|e| e.to_string())?
+}
+#[tauri::command]
 async fn get_state(window: WebviewWindow, state: tauri::State<'_, AppState>) -> Result<Value, String> {
     authorize(&window)?;
-    if !state.runtime_ready.load(Ordering::SeqCst) && state.runtime_error.lock().unwrap().is_none() {
-        let root = state.runtime.clone();
-        let error = tauri::async_runtime::spawn_blocking(move || verify_runtime(&root)).await.map_err(|e| e.to_string())?.err();
-        state.runtime_ready.store(error.is_none(), Ordering::SeqCst);
-        *state.runtime_error.lock().unwrap() = error;
-    }
+    let check = state.runtime_check.get();
     let jobs: Vec<JobSnapshot> = state.jobs.lock().unwrap().values().map(|job| job.snapshot.lock().unwrap().clone()).collect();
     let home = window.app_handle().path().home_dir().map_err(|e| e.to_string())?;
     let mut destination = home.join("WanGP");
     let mut suffix = 2;
     while destination.exists() { destination = home.join(format!("WanGP-{suffix}")); suffix += 1; }
-    Ok(json!({"version":env!("CARGO_PKG_VERSION"), "platform":std::env::consts::OS, "preferences":preferences_view(&state.preferences.lock().unwrap()), "runtime_error":state.runtime_error.lock().unwrap().clone(), "app_without_gpu_active":state.app_without_gpu, "data_directory":state.data, "default_installation":destination, "jobs":jobs}))
+    Ok(json!({"version":env!("CARGO_PKG_VERSION"), "platform":std::env::consts::OS, "preferences":preferences_view(&state.preferences.lock().unwrap()), "runtime_pending":check.is_none(), "runtime_error":check.and_then(|result| result.as_ref().err()), "app_without_gpu_active":state.app_without_gpu, "data_directory":state.data, "default_installation":destination, "jobs":jobs}))
 }
 #[tauri::command]
 fn start_job(window: WebviewWindow, app: tauri::AppHandle, state: tauri::State<AppState>, action: Action, mut args: Value) -> Result<String, String> {
     authorize(&window)?;
-    if let Some(error) = &*state.runtime_error.lock().unwrap() { return Err(error.clone()); }
-    if !state.runtime_ready.load(Ordering::SeqCst) { return Err("Manager is still checking its runtime".into()); }
+    require_verified(&state.runtime_check)?;
     if state.exiting.load(Ordering::SeqCst) { return Err("Manager is shutting down".into()); }
     if matches!(action, Action::Launch) {
         let preferences = state.preferences.lock().unwrap();
@@ -452,12 +459,13 @@ fn updated_launch_preferences(preferences: &Preferences, data: &Path, mut option
 }
 
 #[tauri::command]
-fn set_launch_options(window: WebviewWindow, state: tauri::State<AppState>, options: LaunchOptions, password: Option<String>, port: Option<u16>, app_without_gpu: Option<bool>, app_window_mode: Option<AppWindowMode>) -> Result<Value, String> {
+fn set_launch_options(window: WebviewWindow, state: tauri::State<AppState>, options: LaunchOptions, password: Option<String>, port: Option<u16>, app_without_gpu: Option<bool>, app_window_mode: Option<AppWindowMode>, update_kernel_wheels: Option<bool>) -> Result<Value, String> {
     authorize(&window)?;
     let mut preferences = state.preferences.lock().unwrap();
     let mut next = updated_launch_preferences(&preferences, &state.data, options, password, port)?;
     if let Some(value) = app_without_gpu { next.app_without_gpu = value; }
     if let Some(mode) = app_window_mode { next.app_window_mode = mode; }
+    if let Some(value) = update_kernel_wheels { next.update_kernel_wheels = value; }
     save_preferences(&state, &next)?; *preferences = next;
     Ok(preferences_view(&preferences))
 }
@@ -628,10 +636,13 @@ mod tests {
     fn existing_preferences_default_to_no_extra_launch_options() {
         let mut preferences: Preferences = serde_json::from_value(json!({"schema_version":1,"installations":[],"selected":null,"port":7866})).unwrap();
         assert!(preferences.app_window_mode == AppWindowMode::Windowed);
+        assert!(preferences.update_kernel_wheels && Preferences::default().update_kernel_wheels);
+        preferences.update_kernel_wheels = false;
         assert!(!preferences.launch_options.listen && !preferences.launch_options.verbose && !preferences.launch_options.authentication);
         preferences.launch_options = LaunchOptions { listen:true, verbose:true, authentication:true, ..LaunchOptions::default() };
         let restored: Preferences = serde_json::from_slice(&serde_json::to_vec(&preferences).unwrap()).unwrap();
         assert!(restored.launch_options.listen && restored.launch_options.verbose && restored.launch_options.authentication);
+        assert!(!restored.update_kernel_wheels);
         assert!(serde_json::from_value::<LaunchOptions>(json!({"listen":"true"})).is_err());
         assert!(serde_json::from_value::<LaunchOptions>(json!({"extra":"--server-port 1"})).is_err());
     }
@@ -694,6 +705,15 @@ mod tests {
     }
 
     #[test]
+    fn workers_need_a_completed_successful_runtime_check() {
+        let check = OnceLock::new();
+        assert!(require_verified(&check).unwrap_err().contains("still checking"));
+        check.set(Err("invalid bundle".into())).unwrap();
+        assert_eq!(require_verified(&check).unwrap_err(), "invalid bundle");
+        assert!(require_verified(&OnceLock::from(Ok(()))).is_ok());
+    }
+
+    #[test]
     fn runtime_inventory_rejects_missing_and_modified_workers() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.bundle");
         assert!(verify_runtime(&root).is_ok());
@@ -709,7 +729,7 @@ mod tests {
 #[tauri::command]
 async fn export_diagnostics(window: WebviewWindow, app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
     authorize(&window)?;
-    let report = json!({"manager_version":env!("CARGO_PKG_VERSION"), "runtime_error":state.runtime_error.lock().unwrap().clone(), "installations":state.preferences.lock().unwrap().installations, "jobs":state.jobs.lock().unwrap().values().map(|job| job.snapshot.lock().unwrap().clone()).collect::<Vec<_>>()});
+    let report = json!({"manager_version":env!("CARGO_PKG_VERSION"), "runtime_error":require_verified(&state.runtime_check).err(), "installations":state.preferences.lock().unwrap().installations, "jobs":state.jobs.lock().unwrap().values().map(|job| job.snapshot.lock().unwrap().clone()).collect::<Vec<_>>()});
     tauri::async_runtime::spawn_blocking(move || {
         let Some(file) = app.dialog().file().set_file_name("wangp-manager-diagnostics.json").blocking_save_file() else { return Ok(None); };
         let path = file.into_path().map_err(|e| e.to_string())?;
@@ -779,7 +799,17 @@ pub fn run() {
                 Err(error) => { runtime_error = Some(format!("Cannot read Manager preferences: {error}")); Preferences::default() },
             };
             let app_without_gpu = preferences.app_without_gpu;
-            app.manage(AppState { data, runtime, runtime_error:Mutex::new(runtime_error), runtime_ready:AtomicBool::new(false), preferences:Mutex::new(preferences), jobs:Mutex::new(BTreeMap::new()), exiting:AtomicBool::new(false), app_without_gpu });
+            // Overlap the full integrity check with WebView creation. Only the
+            // local shell can render early. All workers share the same gate.
+            let runtime_check = Arc::new(OnceLock::new());
+            if let Some(error) = runtime_error {
+                let _ = runtime_check.set(Err(error));
+            } else {
+                let check = runtime_check.clone();
+                let root = runtime.clone();
+                tauri::async_runtime::spawn_blocking(move || { check.get_or_init(|| verify_runtime(&root)); });
+            }
+            app.manage(AppState { data, runtime, runtime_check, preferences:Mutex::new(preferences), jobs:Mutex::new(BTreeMap::new()), exiting:AtomicBool::new(false), app_without_gpu });
             // Built here rather than from the configuration: its browser arguments depend on the preferences.
             let config = app.config().app.windows.iter().find(|window| window.label == "main").ok_or("The main window is not configured")?.clone();
             let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?;
@@ -798,6 +828,6 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_state, start_job, cancel_job, pick_path, select_installation, set_port, set_launch_options, open_server, open_manager_download, github_star, set_console_fullscreen, console_text, export_diagnostics, stop_and_exit])
+        .invoke_handler(tauri::generate_handler![get_state, wait_for_runtime, start_job, cancel_job, pick_path, select_installation, set_port, set_launch_options, open_server, open_manager_download, github_star, set_console_fullscreen, console_text, export_diagnostics, stop_and_exit])
         .run(context).expect("Unable to start WanGP Manager");
 }
