@@ -1,4 +1,14 @@
 [
+	  {
+    "name": "Color Match",
+    "author": "jon333",
+    "version": "1.2.4",
+    "description": "Correct color shifts in edited images using the first reference image. Preview the correction with a live slider and save a corrected copy to the output folder.",
+    "type": ["extension"],
+    "date": "",
+    "wan2gp_version": "",
+    "url": "https://github.com/jon333/wan2gp-color-match"
+  },
   {
     "name": "File Gallery",
     "author": "Tophness and Neires",
