@@ -1,0 +1,254 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background:
+        radial-gradient(circle at 12% 18%, rgba(231,76,60,0.10) 0 4px, transparent 5px) 0 0 / 48px 48px,
+        #F4EDDA;
+      color: #153C38;
+      font-family: Outfit, sans-serif;
+    }
+    .question, .practice, .synthesis, .end { position: absolute; left: 96px; }
+    .question { top: 118px; width: 980px; }
+    .question h1 {
+      margin: 0;
+      max-width: 920px;
+      font-size: 116px;
+      line-height: 0.92;
+      letter-spacing: -5px;
+      font-weight: 900;
+    }
+    .question h1 em { color: #E74C3C; font-style: normal; }
+    .mirror-wrap {
+      position: absolute;
+      right: 145px;
+      top: 150px;
+      width: 590px;
+      height: 760px;
+    }
+    .mirror {
+      position: absolute;
+      inset: 0;
+      border: 14px solid #153C38;
+      border-radius: 295px 295px 24px 24px;
+      background: #FFFDF5;
+      box-shadow: 18px 18px 0 rgba(21,60,56,0.12);
+      overflow: hidden;
+    }
+    .mirror-line {
+      position: absolute;
+      background: #E74C3C;
+      width: 14px;
+      height: 760px;
+      left: 50%;
+      top: 0;
+      transform-origin: center;
+    }
+    .mirror-line.one { transform: rotate(43deg) translateY(-80px); }
+    .mirror-line.two { transform: rotate(-38deg) translateY(-40px); background: #153C38; }
+    .figure {
+      position: absolute;
+      left: 50%;
+      bottom: 0;
+      width: 310px;
+      height: 520px;
+      transform: translateX(-50%);
+    }
+    .figure .head {
+      position: absolute;
+      width: 150px;
+      height: 150px;
+      border-radius: 50%;
+      left: 80px;
+      top: 20px;
+      background: #153C38;
+    }
+    .figure .body {
+      position: absolute;
+      width: 250px;
+      height: 360px;
+      left: 30px;
+      bottom: 0;
+      border-radius: 125px 125px 18px 18px;
+      background: #E74C3C;
+      border: 12px solid #153C38;
+    }
+    .practice { top: 150px; width: 1120px; }
+    .practice h2 {
+      margin: 0;
+      font-size: 94px;
+      line-height: 1;
+      letter-spacing: -4px;
+      font-weight: 900;
+    }
+    .practice h2 span {
+      display: inline-block;
+      color: #E74C3C;
+      font-size: 160px;
+      line-height: 0.8;
+      vertical-align: -15px;
+      margin-right: 24px;
+    }
+    .practice p {
+      margin: 24px 0 0 210px;
+      max-width: 720px;
+      font-size: 44px;
+      font-weight: 700;
+    }
+    .stamps {
+      position: absolute;
+      left: 112px;
+      bottom: 92px;
+      display: flex;
+      gap: 24px;
+    }
+    .stamp {
+      width: 290px;
+      height: 138px;
+      border: 8px solid #153C38;
+      background: #FFFDF5;
+      display: flex;
+      align-items: center;
+      padding: 0 32px;
+      font-size: 44px;
+      font-weight: 900;
+    }
+    .stamp.active { background: #E74C3C; color: #FFFDF5; }
+    .synthesis { top: 118px; width: 1728px; }
+    .synthesis h2 {
+      margin: 0;
+      font-size: 112px;
+      line-height: 1;
+      letter-spacing: -5px;
+      font-weight: 900;
+    }
+    .synthesis .seal {
+      position: absolute;
+      right: 95px;
+      top: 130px;
+      width: 300px;
+      height: 300px;
+      border-radius: 50%;
+      border: 18px solid #153C38;
+      background: #E74C3C;
+      color: #FFFDF5;
+      display: grid;
+      place-items: center;
+      text-align: center;
+      font-size: 52px;
+      line-height: 0.9;
+      font-weight: 900;
+      transform: rotate(-7deg);
+    }
+    .end {
+      left: 0;
+      top: 0;
+      width: 1920px;
+      height: 1080px;
+      background: #153C38;
+      display: grid;
+      place-items: center;
+      color: #FFFDF5;
+      text-align: center;
+    }
+    .end h2 {
+      max-width: 1500px;
+      margin: 0;
+      font-size: 118px;
+      line-height: 0.95;
+      letter-spacing: -6px;
+      font-weight: 900;
+    }
+    .end h2 em { color: #E74C3C; font-style: normal; }
+  </style>
+
+  <div id="root" data-composition-id="journey" data-width="1920" data-height="1080">
+    <div id="q-hook" class="question clip" data-start="0" data-duration="7" data-track-index="2">
+      <div class="inner">
+        <h1>Quando a dúvida aparece, <em>o que permanece?</em></h1>
+      </div>
+    </div>
+
+    <div id="j-mirror" class="mirror-wrap clip" data-start="0" data-duration="7" data-track-index="1">
+      <div class="inner mirror">
+        <div class="mirror-line one" data-layout-allow-overflow="true"></div>
+        <div class="mirror-line two" data-layout-allow-overflow="true"></div>
+        <div class="figure">
+          <div class="head"></div>
+          <div class="body"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="p-one" class="practice clip" data-start="7" data-duration="3" data-track-index="2">
+      <div class="inner"><h2><span>1</span> Reconhecer</h2><p>Nomear a dúvida sem se deixar definir por ela.</p></div>
+    </div>
+    <div id="p-two" class="practice clip" data-start="10" data-duration="3" data-track-index="2">
+      <div class="inner"><h2><span>2</span> Escolher</h2><p>Decidir o que merece direção.</p></div>
+    </div>
+    <div id="p-three" class="practice clip" data-start="13" data-duration="3" data-track-index="2">
+      <div class="inner"><h2><span>3</span> Persistir</h2><p>Repetir o que fortalece a convicção.</p></div>
+    </div>
+    <div id="p-four" class="practice clip" data-start="16" data-duration="3" data-track-index="2">
+      <div class="inner"><h2><span>4</span> Servir</h2><p>Colocar a força a serviço dos outros.</p></div>
+    </div>
+    <div id="p-five" class="practice clip" data-start="19" data-duration="3" data-track-index="2">
+      <div class="inner"><h2><span>5</span> Confiar</h2><p>Avançar sem depender do ruído.</p></div>
+    </div>
+
+    <div id="j-stamps" class="stamps clip" data-start="7" data-duration="15" data-track-index="1">
+      <div class="inner stamp" id="stamp-one">01 Reconhecer</div>
+    </div>
+    <div id="j-stamps-two" class="stamps clip" data-start="10" data-duration="12" data-track-index="1" style="left:426px">
+      <div class="inner stamp" id="stamp-two">02 Escolher</div>
+    </div>
+    <div id="j-stamps-three" class="stamps clip" data-start="13" data-duration="9" data-track-index="1" style="left:740px">
+      <div class="inner stamp" id="stamp-three">03 Persistir</div>
+    </div>
+    <div id="j-stamps-four" class="stamps clip" data-start="16" data-duration="6" data-track-index="1" style="left:1054px">
+      <div class="inner stamp" id="stamp-four">04 Servir</div>
+    </div>
+    <div id="j-stamps-five" class="stamps clip" data-start="19" data-duration="3" data-track-index="1" style="left:1368px">
+      <div class="inner stamp" id="stamp-five">05 Confiar</div>
+    </div>
+
+    <div id="j-synthesis" class="synthesis clip" data-start="22" data-duration="6" data-track-index="2">
+      <div class="inner">
+        <h2>Uma convicção é construída</h2>
+        <div class="seal">5<br>DECISÕES</div>
+      </div>
+    </div>
+
+    <div id="j-end" class="end clip" data-start="28" data-duration="7" data-track-index="3">
+      <div class="inner" data-hold="true">
+        <h2>Cinco votos para o <em>poder interior</em></h2>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.set("#q-hook .inner", { opacity: 1, y: 0 }, 0);
+    tl.fromTo("#q-hook .inner", { y: 24 }, { y: 0, duration: 0.6, ease: "power4.out" }, 0);
+    tl.set("#j-mirror .inner", { opacity: 1, scale: 1, rotation: 0 }, 0);
+    tl.to("#j-mirror .inner", { rotation: 2, scale: 1.04, duration: 1.2, ease: "power2.inOut" }, 1.5);
+    tl.to("#j-mirror .inner", { scale: 0.82, x: 480, duration: 0.7, ease: "power3.in" }, 6);
+
+    const practices = ["#p-one", "#p-two", "#p-three", "#p-four", "#p-five"];
+    const stamps = ["#stamp-one", "#stamp-two", "#stamp-three", "#stamp-four", "#stamp-five"];
+    practices.forEach((id, i) => {
+      tl.fromTo(`${id} .inner`, { opacity: 0, x: -120 }, { opacity: 1, x: 0, duration: 0.35, ease: "power4.out" }, 7 + i * 3);
+    });
+    stamps.forEach((id, i) => {
+      tl.fromTo(id, { opacity: 0, scale: 0.72, rotation: -5 }, { opacity: 1, scale: 1, rotation: i % 2 ? 4 : -3, duration: 0.35, ease: "back.out(1.7)" }, 7 + i * 3);
+    });
+
+    tl.fromTo("#j-synthesis .inner", { opacity: 0, y: 70 }, { opacity: 1, y: 0, duration: 0.55, ease: "power4.out" }, 22);
+    tl.fromTo("#j-synthesis .seal", { scale: 0.6, rotation: -14 }, { scale: 1, rotation: -7, duration: 0.7, ease: "back.out(1.5)" }, 23);
+    tl.to("#j-synthesis .seal", { rotation: -3, scale: 1.06, duration: 1.1, ease: "power2.inOut" }, 24.2);
+    tl.fromTo("#j-end .inner", { opacity: 0, scale: 0.94 }, { opacity: 1, scale: 1, duration: 0.45, ease: "power4.out" }, 28);
+    window.__timelines["journey"] = tl;
+  </script>
+</template>
