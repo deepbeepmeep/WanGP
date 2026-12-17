@@ -293,6 +293,18 @@
     "url": "https://github.com/totideyouover2026-max/wan2gp-status-pro"
   },
   {
+    "name": "Studio",
+    "author": "WanGP_QOL",
+    "version": "0.54.1",
+    "description": "Task-first media generator for video, image, audio, speech, and 3D with a gallery-first workspace, smart model filtering with download sizes, continue-from-result action bars, @ImageN references, beginner music tools, generate-audio-for-video, and a crop/trim/compare/export editor",
+    "type": [
+      "app"
+    ],
+    "date": "2026-12-17",
+    "wan2gp_version": "21.32",
+    "url": "https://github.com/omar92/WanGP-Studio"
+  },
+  {
     "name": "Video Compressor",
     "author": "Jedsdeadbaby",
     "version": "0.2",
