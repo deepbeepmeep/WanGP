@@ -123,6 +123,11 @@ def _with_data_context(data: dict[str, Any] | None, **context: Any) -> dict[str,
     return merged
 
 
+def _get_context_get_max_frames(context: dict[str, Any]) -> Callable[[int], int]:
+    callback = context.get("get_max_frames", None)
+    return callback if callable(callback) else (lambda frames: int(frames))
+
+
 def _context_model_type(context: dict[str, Any]) -> str:
     return str(context.get("model_type", "") or "").strip().lower()
 
@@ -343,9 +348,11 @@ def _sliding_window_size_max(model_def: dict[str, Any] | None, _context: dict[st
     defaults = _sliding_window_defaults(model_def)
     raw_max = defaults.get("window_max", 257)
     try:
-        return int(raw_max)
+        raw_max = int(raw_max)
     except Exception:
-        return 257
+        raw_max = 257
+    # global lower bound so any video model can use a Sliding Window of up to 999 frames
+    return max(int(_get_context_get_max_frames(_context)(raw_max)), 999)
 
 
 def _sliding_window_size_step(model_def: dict[str, Any] | None, _context: dict[str, Any]) -> int:
