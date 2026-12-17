@@ -110,6 +110,46 @@ def shared_elsewhere(root, candidate, registrations, locks):
     return False
 
 
+def set_retention(root, generation, *, checkpoint=None, pinned=None, keep=None):
+    """Change one setting under the same lease as update and removal. Never prune on save."""
+    root = plain_path(root)
+    with ExitStack() as locks:
+        current = registered_installation(root, locks)
+        if not current or generation != current["generation"] or current.get("removing_checkpoint"):
+            raise InstallError("stale_history", "Refresh saved versions before changing rollback settings.")
+        policy = current.setdefault("retention", {"keep": None, "pinned": []})
+        if checkpoint is None:
+            if keep is not None and (type(keep) is not int or keep < 1):
+                raise InstallError("invalid_retention", "Keep at least one previous version.")
+            policy["keep"] = keep
+        else:
+            if type(pinned) is not bool or (checkpoint != "current" and checkpoint not in current["history"]):
+                raise InstallError("unknown_checkpoint", "Select an active or saved version.")
+            pins = set(policy["pinned"])
+            if pinned:
+                pins.add(checkpoint)
+            else:
+                pins.discard(checkpoint)
+            policy["pinned"] = sorted(pins)
+        current["generation"] += 1
+        path = managed.record_path(root) if current["ownership"] == "managed" else imported.record_path(root)
+        atomic_json(path, current)
+        return {"status": "succeeded"}
+
+
+def expired_checkpoints(current, operation_id):
+    """History runs oldest first. Count only unpinned versions, never the active one."""
+    policy = current.get("retention")
+    if not policy or policy["keep"] is None:
+        return []
+    keep = policy["keep"]
+    if (type(keep) is not int or keep < 1 or not current["history"] or current["history"][-1] != operation_id
+            or current.get("removing_checkpoint")):
+        raise InstallError("stale_history", "Rollback history changed. Check saved versions before cleanup.")
+    pins = set(policy["pinned"])
+    return [key for key in current["history"] if key not in pins][:-keep]
+
+
 def remove_version(root, checkpoint, registrations=()):
     root, checkpoint = plain_path(root), managed.identifier(checkpoint)
     with InstallationLock(root), ExitStack() as locks:
@@ -122,6 +162,8 @@ def remove_version(root, checkpoint, registrations=()):
 
 
 def remove_locked(root, current, checkpoint, can_reclaim):
+    if checkpoint in current.get("retention", {}).get("pinned", []):
+        raise InstallError("pinned_checkpoint", "Unpin this version before removing it.")
     is_managed = current["ownership"] == "managed"
     record_path = managed.record_path(root) if is_managed else imported.record_path(root)
     pending = current.get("removing_checkpoint")

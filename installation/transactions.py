@@ -22,6 +22,21 @@ def identifier(value):
     return value
 
 
+def carry_pins(previous, record, checkpoint):
+    """A pin on the active version follows it into the newly saved checkpoint."""
+    if previous and "retention" in previous:
+        policy = previous["retention"]
+        pins = [checkpoint if key == "current" else key for key in policy["pinned"]]
+        record["retention"] = {**policy, "pinned": pins}
+
+
+def history_view(current, versions):
+    policy = current.get("retention", {"keep": None, "pinned": []})
+    for version in versions:
+        version["pinned"] = (version["checkpoint"] or "current") in policy["pinned"]
+    return {"versions": versions, "keep": policy["keep"], "generation": current["generation"]}
+
+
 def hash_id(value):
     if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
         raise InstallError("invalid_id", "Invalid release/resolution digest")
@@ -365,6 +380,7 @@ class TransactionEngine:
                     "generation": previous["generation"] + 1 if previous else 1, "config_schema": plan["config_schema"], "history": history,
                     "active": {"release": manifest["manifest_sha256"], "release_id": manifest["release_id"], "resolution": resolution["resolution_sha256"], "dependency_fingerprint": resolution["dependency_fingerprint"], "environment": plan["environment"], "validation": validation},
                 }
+                carry_pins(previous, next_record, plan["operation_id"])
                 if wheels is None and previous:
                     wheels = previous.get("kernel_wheels")
                 if wheels:
@@ -512,7 +528,7 @@ def version_history(root):
         versions = [{"checkpoint": checkpoint, "current": checkpoint is None, "release_id": record["active"]["release_id"], "release_sha256": record["active"]["release"], "environment": record["active"]["environment"], "config_schema": record["config_schema"]} for checkpoint, record in records]
         if current.get("removing_checkpoint"):
             versions.append({**current["removing_checkpoint"], "current": False, "removing": True})
-        return {"versions": versions}
+        return history_view(current, versions)
 
 
 def cancel_operation(root, operation_id):

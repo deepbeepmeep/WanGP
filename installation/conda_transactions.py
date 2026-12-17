@@ -18,7 +18,7 @@ from .releases import load_release, source_path
 from .resolution import load_resolution
 from .runtime import EnvironmentService
 from .state import InstallError, InstallationLock, atomic_bytes, atomic_json, digest, file_hash, inside, plain_path, read_json
-from .transactions import _cache_resolution, creating_environment, identifier
+from .transactions import _cache_resolution, carry_pins, creating_environment, history_view, identifier
 from .version import local_version
 
 
@@ -258,6 +258,7 @@ class CondaTransactionEngine:
                 runner.check_cancelled()
                 self._check_before(root, plan, runner, service, exchanged=bool(wheels))
                 next_record = {**previous, "generation": previous["generation"] + 1, "history": [*previous["history"], operation_id], "active": active}
+                carry_pins(previous, next_record, operation_id)
                 if wheels:
                     next_record["kernel_wheels"] = wheels
                 projected = json.loads(base64.b64decode(journal["registry_before"])) if journal["registry_before"] else {"envs": {}}
@@ -368,4 +369,4 @@ def version_history(root):
         versions = [{"checkpoint": key, "current": key is None, "release_id": record["active"]["release_id"], "environment": record["active"]["environment"]} for key, record in records]
         if current.get("removing_checkpoint"):
             versions.append({**current["removing_checkpoint"], "current": False, "removing": True})
-        return {"versions": versions}
+        return history_view(current, versions)

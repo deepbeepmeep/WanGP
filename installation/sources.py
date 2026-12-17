@@ -136,6 +136,7 @@ def list_versions(url, data, runner, emit, *, refresh=False, page=1, catalog_id=
         label = ("Latest — " if latest else "") + f"{build['version']} ({build['commit'][:8]})" + (" — " + subject if subject else "")
         versions.append({**build, "label": label, "kind": "latest" if latest else "version"})
     return {"repository": "https://github.com/" + repo, "versions": versions, "page": page,
+            "release_notes": index.get("release_notes", []) if page == 1 else [],
             "has_more": page < len(index["pages"]), "catalog_id": record["catalog_id"],
             "minimum_version": index["minimum_version"], "catalog_origin": record["origin"], "stale": stale}
 

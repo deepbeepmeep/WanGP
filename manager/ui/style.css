@@ -62,8 +62,42 @@ dialog{border:1px solid var(--line);border-radius:17px;padding:29px;width:460px;
 .operation-dock.ready .row>div{min-width:0}.operation-dock.ready button{flex-shrink:0}
 .existing-entry { display:flex; align-items:center; justify-content:space-between; gap:24px; border:2px solid #8c73e6; margin-bottom:24px; }
 .existing-entry button { flex-shrink:0; }
-.update-entry { border:2px solid #8c73e6; }
+.launch-card{padding:28px 30px 22px;--status:#505f94;--tint:#edf0ff}
+.launch-card.current{--status:#157b61;--tint:#e6f6ef}
+.launch-card.available{--status:#a35b10;--tint:#fff2db}
+.launch-heading,.manager-row,.launch-footer,.builds,.builds>div,.release-notes li>div,.launch-actions button,.keep-count{display:flex;align-items:center}
+.launch-heading{gap:16px}.launch-heading>div:nth-child(2){min-width:0;flex:1}
+.launch-heading .eyebrow{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--status);margin-bottom:5px}
+.launch-icon{display:grid;place-items:center;flex:none;width:52px;height:52px;border-radius:16px;color:var(--status);background:var(--tint)}
+.launch-icon svg{width:28px;height:28px}.launch-heading h1{font-size:clamp(22px,2.4vw,27px);margin:0}
+.builds{margin:21px 0 0;gap:12px 28px;flex-wrap:wrap}
+.builds>div,.release-notes li>div{color:#69748c;gap:8px;flex-wrap:wrap;font-size:12px}
+.builds strong,.release-notes strong{color:var(--ink);font-size:14px;overflow-wrap:anywhere}
+.launch-card code{background:#f2f4f9;font-size:11px;color:#535f79;border-radius:5px;padding:3px 6px}
+.build-hint{margin-top:14px;font-size:13px;color:#566179;overflow-wrap:anywhere}
+.build-info{display:flex;align-items:baseline;gap:12px 24px;flex-wrap:wrap;margin-top:15px}.build-info .text-link{margin:0}
+.release-notes{margin:0;min-width:0}.release-notes[open]{width:100%}.release-notes summary{color:var(--accent);font-weight:600;margin:0}
+.release-notes h3{line-height:1.55;overflow-wrap:anywhere}.release-notes p strong{font-size:inherit}
+.release-notes ul{list-style:none;padding:0 15px;max-height:240px;overflow:auto;background:#f7f8fc;border-radius:10px}
+.release-notes li{padding:14px 0}.release-notes li+li{border-top:1px solid var(--line)}
+.release-notes p{margin-top:5px;font-size:13px;color:#515e75;white-space:pre-wrap;overflow-wrap:anywhere}
+.launch-actions{margin-top:21px;gap:12px}.launch-actions button{justify-content:center;gap:8px;min-height:44px;padding:10px 22px}
+.launch-actions button.primary{min-width:190px}.launch-actions svg{height:20px;width:20px}
+.launch-actions+.hint{margin-top:10px}.launch-footer{gap:10px;justify-content:space-between;margin-top:21px;padding-top:16px;border-top:1px solid var(--line);flex-wrap:wrap}
+.launch-footer .text-link{margin:0}.last-check{font-size:12px;color:#68758e;margin-left:auto}
+.manager-row{gap:12px;flex-wrap:wrap;padding:18px 25px}.manager-row h2{font-size:15px;margin:0 auto 0 0}
+.manager-row h2 span{color:#66728b;font-weight:400;margin-left:6px}
+.overview-details{padding:18px 25px}.overview-details summary{margin:0;font-size:14px;font-weight:600;color:#44506b}
+.overview-details .path{margin:14px 0 18px}.overview-details .metric-detail{color:#5d6b87;font-size:12px}
+.overview-details .text-link{margin:7px 0 0}.overview-details .console{margin-top:12px}
+.history{scroll-margin:20px}.history h2{margin:0}.history>.row{margin-bottom:14px;flex-wrap:wrap}
+.retention{border:1px solid var(--line);background:#f8f9fd;border-radius:10px;padding:12px 16px;margin:16px 0 6px}
+.retention label{margin:0;line-height:1.55}.retention button{flex:none}.retention p{margin:7px 0;color:#626f87}
+.keep-count{gap:8px;flex-wrap:wrap;padding:9px 0}.keep-count input{width:80px;padding:6px 9px}
+.history .list li{flex-wrap:wrap}.history .list .actions{margin:0;gap:6px}.version-main{overflow-wrap:anywhere}.version-node{flex:none}
+.history .list li p,.history .list li .pinned{font-size:12px}.history .list li .pinned{color:var(--accent)}
+.launch-card+.notice,.review+.notice,.overview-details+.notice{margin-top:18px}
 .version-options > summary { padding:8px 0; font-size:17px; font-weight:650; cursor:pointer; }
 .version-options[open] > summary { margin-bottom:20px; }
 .detected-environment { margin-top:18px; }
-.whats-new .changes{list-style:none;margin:16px 0 0;padding:0}.whats-new .changes li{display:flex;gap:14px;align-items:baseline;padding:8px 0;border-top:1px solid var(--line);font-size:13px}.whats-new .changes li strong{min-width:46px}.whats-new .changes li .hint{min-width:86px;flex-shrink:0}.whats-new h3{margin:0}.manager-new{display:block;margin-top:6px;font-size:11px}
+.manager-new{display:block;margin-top:6px;font-size:11px}

@@ -291,13 +291,19 @@ def finish(root, operation, journal):
                 folder.parent.rmdir()
 
 
-def unused_backups(root, current, retained):
+def backup_references(root, current, versions):
     for env, records in current.get("kernel_wheels", {}).items():
-        references = [inventory(a)["packages"] for a in retained if a["environment"] == env]
+        references = [(key, inventory(a)["packages"]) for key, a in versions.items() if a["environment"] == env]
         for name, wheel in records.items():
             for version, saved in list(wheel["saved"].items()):
-                if not any(packages.get(name) == version for packages in references):
-                    yield _slot(root, saved["slot"], name), wheel["saved"], version
+                users = [key for key, packages in references if packages.get(name) == version]
+                yield _slot(root, saved["slot"], name), wheel["saved"], version, users
+
+
+def unused_backups(root, current, retained):
+    for folder, saved, version, users in backup_references(root, current, dict(enumerate(retained))):
+        if not users:
+            yield folder, saved, version
 
 
 def prune(root, current, retained):

@@ -12,7 +12,7 @@ import threading
 import uuid
 
 from .catalog import load_config
-from .checkpoints import remove_version
+from .checkpoints import remove_version, set_retention
 from .conda import discover_conda_environments
 from . import conda_transactions
 from .environment_storage import environment_usage
@@ -34,7 +34,7 @@ from .version import local_version
 
 
 PROTOCOL = 1
-ACTIONS = {"hardware", "conda_environments", "detect_installation", "catalog", "sources", "register", "inspect", "preview", "apply", "recover", "versions", "environment_usage", "remove_version", "launch", "demo", "manager_update", "latest_versions"}
+ACTIONS = {"hardware", "conda_environments", "detect_installation", "catalog", "sources", "register", "inspect", "preview", "apply", "recover", "versions", "set_retention", "environment_usage", "remove_version", "launch", "demo", "manager_update", "latest_versions"}
 
 
 def application_root(root):
@@ -57,12 +57,14 @@ def installation_info(root, python=None, data=None):
         active = conda["active"]
         kind = conda["ownership"]
         python = interpreter_path(active["environment"], kind)
-        return {"root": str(root), "name": root.name, "ownership": kind, "maintenance": kind, "python": python, "release": active["release_id"], "environment": active["environment"], "inspection": inspect_interpreter(python), "pending_operation": pending_conda}
+        return {"root": str(root), "name": root.name, "ownership": kind, "maintenance": kind, "python": python, "release": active["release_id"], "environment": active["environment"], "inspection": inspect_interpreter(python), "pending_operation": pending_conda,
+                "rollback_count": len(conda["history"]), "commit": active["commit"]}
     if (root / ".manager/installation.json").exists() or (root / ".manager/active_operation.json").exists():
         current = read_installation(root)
         pending = active_operation(root)
         active = current["active"] if current else None
         info = {"root": str(root), "name": root.name, "ownership": "managed", "python": str(interpreter_path(inside(root, active["environment"]))) if active else None, "release": active["release_id"] if active else None, "environment": active["environment"] if active else None, "generation": current["generation"] if current else 0, "pending_operation": pending}
+        info["rollback_count"] = len(current["history"]) if current else 0
         if data and root.parent.parent == Path(data) / "test-workspaces":
             info.update(name="Test installation", test_workspace=True, demo_releases=[{"version": version, "path": str(root.parent / ("release-" + version))} for version in ("1.0", "2.0")])
         return info
@@ -177,7 +179,7 @@ def run_action(action, args, data, runtime, cancelled, emit, request_id):
             return {**catalog_summary(config), "bundled": True, "release": version, "commit": args["commit"], "repository": args["repository"]}
         return source_catalog(args["source"])
     if action == "latest_versions":  # the newest official builds, for the update notice of the Overview: no progress shown
-        return list_versions(OFFICIAL_REPOSITORY, data, runner, lambda event: None)
+        return list_versions(OFFICIAL_REPOSITORY, data, runner, lambda event: None, refresh=True)
     if action == "sources":
         return list_versions(args.get("repository", OFFICIAL_REPOSITORY), data, runner, emit, refresh=bool(args.get("refresh", False)), page=args.get("page", 1), catalog_id=args.get("catalog_id"))
     if action in ("register", "inspect"):
@@ -186,7 +188,16 @@ def run_action(action, args, data, runtime, cancelled, emit, request_id):
         # only needs the active summary, never the full rollback inventory.
         if action == "inspect" and info["python"] and "inspection" not in info:
             info["inspection"] = inspect_interpreter(info["python"])
+        if info["ownership"] == "external" and (Path(info["root"]) / ".git").exists():
+            # A version number alone cannot distinguish builds of the same release.
+            try:
+                info["commit"] = conda_transactions.revision(conda_transactions.git(Path(info["root"]), runner, "rev-parse", "HEAD"))
+            except (InstallError, OSError):
+                info["commit"] = None
         return info
+    if action == "set_retention":
+        return set_retention(args["root"], args["generation"], checkpoint=args.get("checkpoint"),
+                             pinned=args.get("pinned"), keep=args.get("keep"))
     if action == "versions":
         if conda_transactions.read_record(args["root"]) or args.get("maintenance") in ("conda", "venv"):
             return conda_transactions.version_history(args["root"])
@@ -267,6 +278,17 @@ def run_action(action, args, data, runtime, cancelled, emit, request_id):
         plan = read_json(path)
         outcome = conda_engine.apply(plan) if plan.get("backend") == "conda" else engine.apply(plan)
         if outcome["status"] == "succeeded":
+            # Activation and its validation are committed. A cleanup problem
+            # must never turn a successful update into a failed installation.
+            if plan["operation"] == "update" and not cancelled.is_set():
+                try:
+                    cleanup = environment_usage(plan["installation_root"], kernel_options["registrations"],
+                                                after_update=plan["operation_id"], emit=emit,
+                                                check_cancelled=runner.check_cancelled)
+                    if cleanup:
+                        outcome["cleanup"] = cleanup
+                except Exception as error:
+                    outcome["cleanup_warning"] = str(error)
             outcome["installation"] = installation_info(plan["installation_root"], data=data)
         return outcome
     if action == "recover":

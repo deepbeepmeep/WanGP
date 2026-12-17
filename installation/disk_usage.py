@@ -47,12 +47,13 @@ else:
         return info.st_blocks * 512, info.st_nlink, (info.st_dev, info.st_ino)
 
 
-def measure(paths, emit, check_cancelled):
-    """Each directory shows its own footprint. Space is freed only once, on the last unlink."""
+def measure(paths, emit, check_cancelled, *, owners=None, savings=None):
+    """Credit a checkpoint only when removing it alone would unlink every copy."""
     sizes, links = {}, {}
     freed = count = 0
     last = 0
     for path in paths:
+        owner = owners.get(path) if owners else None
         plain_path(path)
         device = path.stat().st_dev
         sizes[path] = 0
@@ -79,13 +80,19 @@ def measure(paths, emit, check_cancelled):
                     elif stat.S_ISREG(info.st_mode):
                         size, copies, identity = _allocation(entry, info)
                         if copies > 1:
-                            links[identity] = links.get(identity, 0) + 1
+                            count_seen, first_owner = links.get(identity, (0, owner))
+                            exclusive = first_owner if first_owner == owner else None
+                            links[identity] = count_seen + 1, exclusive
                             if identity not in seen:
                                 seen.add(identity)
                                 sizes[path] += size
-                            if links[identity] == copies:
+                            if count_seen + 1 == copies:
                                 freed += size
+                                if exclusive is not None:
+                                    savings[exclusive] += size
                         else:
                             sizes[path] += size
                             freed += size
+                            if owner is not None:
+                                savings[owner] += size
     return sizes, freed

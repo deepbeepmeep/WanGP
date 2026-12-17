@@ -16,7 +16,7 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Action { Hardware, CondaEnvironments, DetectInstallation, ManagerUpdate, LatestVersions, Catalog, Sources, Register, Inspect, Preview, Apply, Recover, Versions, EnvironmentUsage, RemoveVersion, Launch, Demo }
+enum Action { Hardware, CondaEnvironments, DetectInstallation, ManagerUpdate, LatestVersions, Catalog, Sources, Register, Inspect, Preview, Apply, Recover, Versions, SetRetention, EnvironmentUsage, RemoveVersion, Launch, Demo }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -385,8 +385,9 @@ fn start_job(window: WebviewWindow, app: tauri::AppHandle, state: tauri::State<A
     let changes_registry = |action: &Action| matches!(action, Action::Register | Action::Apply | Action::Recover);
     if jobs.values().any(|job| {
         let other = job.snapshot.lock().unwrap();
-        !other.done && ((matches!(action, Action::RemoveVersion) && changes_registry(&other.action))
-            || (changes_registry(&action) && matches!(other.action, Action::RemoveVersion)))
+        // Apply can also prune old checkpoints after a successful update.
+        !other.done && ((matches!(action, Action::RemoveVersion | Action::Apply) && changes_registry(&other.action))
+            || (changes_registry(&action) && matches!(other.action, Action::RemoveVersion | Action::Apply)))
     }) {
         return Err("Wait for installation changes and saved version removal to finish before starting another change.".into());
     }
@@ -609,6 +610,12 @@ async fn open_server(window: WebviewWindow, app: tauri::AppHandle, state: tauri:
 }
 
 #[tauri::command]
+fn open_wangp_notes(window: WebviewWindow) -> Result<(), String> {
+    authorize(&window)?;
+    open_url(&format!("{PROJECT_PAGE}/blob/main/README.md#-latest-updates"))
+}
+
+#[tauri::command]
 async fn open_manager_download(window: WebviewWindow) -> Result<(), String> {
     authorize(&window)?;
     open_url(&format!("{PROJECT_PAGE}/releases/latest/download/{}", if cfg!(windows) { "WanGPManager.exe" } else { "WanGPManager-x86_64.AppImage" }))
@@ -828,6 +835,6 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_state, wait_for_runtime, start_job, cancel_job, pick_path, select_installation, set_port, set_launch_options, open_server, open_manager_download, github_star, set_console_fullscreen, console_text, export_diagnostics, stop_and_exit])
+        .invoke_handler(tauri::generate_handler![get_state, wait_for_runtime, start_job, cancel_job, pick_path, select_installation, set_port, set_launch_options, open_server, open_manager_download, open_wangp_notes, github_star, set_console_fullscreen, console_text, export_diagnostics, stop_and_exit])
         .run(context).expect("Unable to start WanGP Manager");
 }

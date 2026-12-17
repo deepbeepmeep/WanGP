@@ -518,7 +518,9 @@ In [Pinokio](https://pinokio.computer/), use the *wan2gp* or *wan2gp-amd* commun
 
 **Download:** [WanGPManager.exe](https://github.com/deepbeepmeep/WanGP/releases/latest/download/WanGPManager.exe). This permanent link downloads the latest Manager release.
 
-Run `WanGPManager.exe`, open Manager and follow **Install / Add**. Already have WanGP? Choose **Use existing installation** at the top, browse to its folder and let Manager detect its saved, `env_uv` or venv environment. You can also select a Conda environment. Registration leaves your packages unchanged. Choose **Update WanGP → Prepare latest update**, then confirm **Update WanGP** after reviewing the result. No new WanGP installation is required. Existing-installation updates require a Git checkout and a Conda or virtual environment.
+Run `WanGPManager.exe`, open Manager and follow **Install / Add**. Already have WanGP? Choose **Use existing installation** at the top, browse to its folder and let Manager detect its saved, `env_uv` or venv environment. You can also select a Conda environment. Registration leaves your packages unchanged. Existing-installation updates require a Git checkout and a Conda or virtual environment.
+
+On Windows and Linux, **Overview** shows separate update statuses for WanGP and Manager. Choose **Start WanGP** or, when a new build is available, **Update & Start**. Under **Update WanGP → Saved versions and rollback**, you can pin a working version, check disk usage and optionally limit how many older versions to keep. See the [installation guide](docs/INSTALLATION.md) for details.
 
 To update **Manager itself**, download the same installer, close Manager and run it. **Update in place** is selected for upgrades; it preserves your installation list and preferences. You do not need to uninstall first. **Preferences → Check for Manager updates** checks for a newer installer.
 
@@ -586,7 +588,7 @@ scripts\gputrim.cmd
 Trimming briefly applies memory pressure to encourage Windows to move idle GPU allocations to system RAM, then releases its allocations and displays updated usage. It can briefly stall GPU applications, and savings are not guaranteed. By default, it refuses if a process other than the Windows desktop compositor uses more than 1 GB; close GPU-heavy applications before retrying.
 
 #### Update the application (stay in the current python / pytorch version):
-In WanGP Manager, use **Update WanGP → Prepare latest update**, review the result and confirm **Update WanGP**. For another guided installer, use its update action or the included update script.
+In WanGP Manager, choose **Update & Start** on **Overview**. To review an available update without launching, choose **Update WanGP → Review update** and confirm **Update WanGP**. For another guided installer, use its update action or the included update script.
 
 For a manual installation, get in the directory where WanGP is installed and:
 ```bash

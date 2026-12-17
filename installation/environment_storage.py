@@ -64,8 +64,44 @@ def _group(root, path, identity, installations):
             "id": digest([str(root), str(path), identity])}
 
 
+def _scan(root, current, groups, emit, check_cancelled):
+    # One traversal even when dozens of checkpoints share the same environment.
+    # The footprint includes shared files. The savings exclude every other user's links.
+    versions, owners, folders = {}, {}, {}
+    if current:
+        versions[None] = current["active"]
+        versions.update((key, checkpoints.saved_version(root, current, key)) for key in current["history"])
+    for group in groups:
+        if group["missing"]:
+            continue
+        path = Path(group["path"])
+        uses = [(instance["root"], use) for instance in group["instances"] for use in instance["uses"]]
+        keys = [use["checkpoint"] for location, use in uses if location == str(root) and use["kind"] in ("saved", "active")]
+        folders[path] = keys
+        if group["owned"] and len(keys) == len(uses) == 1 and keys[0] is not None:
+            owners[path] = keys[0]
+    if current:
+        for folder, _, _, keys in kernel_wheels.backup_references(root, current, versions):
+            if folder.is_dir():
+                folders[folder] = keys
+                if len(keys) == 1 and keys[0] is not None:
+                    owners[folder] = keys[0]
+    savings = {key: 0 for key in versions if key}
+    sizes, _ = disk_usage.measure(folders, emit, check_cancelled, owners=owners, savings=savings)
+    for group in groups:
+        group["bytes"] = sizes.get(Path(group["path"]))
+    usage = {key: {"bytes": 0, "freed": freed} for key, freed in savings.items()}
+    usage["current"] = {"bytes": 0}
+    for path, keys in folders.items():
+        for key in keys:
+            usage[key or "current"]["bytes"] += sizes[path]
+    return usage
+
+
 def _review(root, current, groups, selection, emit, check_cancelled):
     keys, unused = selection.get("checkpoints", []), selection.get("unused", [])
+    if current and set(keys).intersection(current.get("retention", {}).get("pinned", [])):
+        raise InstallError("pinned_checkpoint", "Unpin saved versions before removing them.")
     if (not (keys or unused) or len(set(keys)) != len(keys) or len(set(unused)) != len(unused)
             or not set(keys).issubset(current["history"] if current else ())
             or not set(unused).issubset(group["id"] for group in groups if group["unused"])):
@@ -101,21 +137,27 @@ def _review(root, current, groups, selection, emit, check_cancelled):
     return review
 
 
-def environment_usage(root, registrations, *, scan=False, selection=None, confirmation=None,
+def environment_usage(root, registrations, *, scan=False, selection=None, confirmation=None, after_update=None,
                       emit=lambda event: None, check_cancelled=lambda: None):
     root = plain_path(root)
-    items = {plain_path(item["root"]): item for item in registrations}
-    emit({"type": "progress", "title": "Checking Environment References", "message": str(root)})
     with ExitStack() as stack:
         # A read-only view works while another instance runs. Review and
         # confirmation take all leases and reconstruct the selection from IDs.
-        locks = stack if selection is not None else None
+        locks = stack if selection is not None or after_update else None
         current = checkpoints.registered_installation(root, locks)
+        if after_update:
+            keys = checkpoints.expired_checkpoints(current, after_update)
+            if not keys:
+                return None
+            selection = {"checkpoints": keys}
+        emit({"type": "progress", "title": "Checking Environment References", "message": str(root)})
+        items = {plain_path(item["root"]): item for item in registrations}
         if not current and root not in items:
             raise InstallError("unknown_installation", "Select a registered installation to view its environments.")
         if current and current.get("removing_checkpoint"):
             raise InstallError("cleanup_pending", "Finish the incomplete removal in Saved versions and rollback first.")
-        local = _references(root, items.get(root, {}), current)
+        # Immediately after activation, the registry still describes the old interpreter.
+        local = _references(root, {} if after_update else items.get(root, {}), current)
         candidates = _candidates(root, current, local)
         installations = {root: (items.get(root, {}).get("name") or root.name, local)}
         warnings = []
@@ -134,17 +176,18 @@ def environment_usage(root, registrations, *, scan=False, selection=None, confir
             installations[other] = (item.get("name") or other.name, refs)
         groups = [_group(root, path, identity, installations) for path, identity in candidates.items()]
         if selection is None:
+            result = {"root": str(root), "environments": groups, "warnings": warnings,
+                      "pinned": current.get("retention", {}).get("pinned", []) if current else []}
             if scan:
-                paths = [path for path in candidates if path.is_dir()]
-                sizes, _ = disk_usage.measure(paths, emit, check_cancelled)
-                for group in groups:
-                    group["bytes"] = sizes.get(Path(group["path"]))
-            return {"root": str(root), "environments": groups, "warnings": warnings}
+                usage = _scan(root, current, groups, emit, check_cancelled)
+                if not warnings:
+                    result["version_usage"] = usage
+            return result
 
         review = _review(root, current, groups, selection, emit, check_cancelled)
-        if confirmation is None:
+        if not after_update and confirmation is None:
             return review
-        if confirmation != review["confirmation"]:
+        if not after_update and confirmation != review["confirmation"]:
             raise InstallError("stale_cleanup", "Environment usage changed. Review the removal again.")
         check_cancelled()
         emit({"type": "progress", "title": "Removing Selected Versions and Unused Environments"})
