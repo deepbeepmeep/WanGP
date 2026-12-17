@@ -1,4 +1,14 @@
 [
+	  {
+    "name": "Image Comparer",
+    "author": "jon333",
+    "version": "1.2.2",
+    "description": "Compare an edited image with its original reference in the Wan2GP preview or fullscreen. Move the mouse to slide between images, or use A/B buttons to view either image.",
+    "type": ["extension"],
+    "date": "",
+    "wan2gp_version": "",
+    "url": "https://github.com/jon333/wan2gp-image-comparer"
+  },
   {
     "name": "File Gallery",
     "author": "Tophness and Neires",
