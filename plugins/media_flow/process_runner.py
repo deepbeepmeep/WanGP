@@ -665,7 +665,7 @@ class ProcessRunner:
         finally:
             self.active_job["batch_running"] = False
 
-    def start_process(self, state=None, process_name="", user_refs=None, source_path="", source_image_path=None, process_strength=None, output_path="", prompt_text="", continue_enabled=True, preview_enabled=True, source_audio_track="", output_resolution="720p", target_ratio="", chunk_size_seconds=10.0, sliding_window_overlap=1, start_seconds="", end_seconds="", batch_mode="single", batch_name="", batch_source_path="", batch_image_source_path=None, spatial_upsampler_parameters=None, start_frame_path="", batch_internal=False, batch_process_definition=None):
+    def start_process(self, state=None, process_name="", user_refs=None, source_path="", source_image_path=None, process_strength=None, output_path="", prompt_text="", continue_enabled=True, preview_enabled=True, source_audio_track="", output_resolution="720p", target_ratio="", chunk_size_seconds=10.0, sliding_window_overlap=1, start_seconds="", end_seconds="", batch_mode="single", batch_name="", batch_source_path="", batch_image_source_path=None, spatial_upsampler_parameters=None, start_frame_path="", start_frame_strength=ui_constants.DEFAULT_START_FRAME_STRENGTH, batch_internal=False, batch_process_definition=None):
         self.active_job[catalog.PREVIEW_OUTPUT_STORAGE_KEY] = catalog.normalize_preview_enabled(preview_enabled)
         if not self._preview_enabled():
             self.preview_state["image"] = None
@@ -750,6 +750,14 @@ class ProcessRunner:
             start_frame_path = str(start_frame_path or "").strip()
             if start_frame_path and (batch_internal or not self.library.supports_outpaint_start_frame(process_definition)):
                 start_frame_path = ""
+            if start_frame_path and self.library.supports_outpaint_start_frame(process_definition, require_strength=True):
+                start_frame_strength = common.require_float(start_frame_strength, "Start Frame Strength", minimum=0)
+                if start_frame_strength > 1:
+                    raise gr.Error("Start Frame Strength must be at most 1.")
+                if start_frame_strength == 0:
+                    start_frame_path = ""
+            else:
+                start_frame_strength = None
             if start_frame_path:
                 if not has_image_file_extension(start_frame_path) or not os.path.isfile(start_frame_path):
                     raise gr.Error("Choose an existing image file for the start frame.")
@@ -757,6 +765,8 @@ class ProcessRunner:
                     with open_image(start_frame_path) as image:
                         image.verify()
                     start_frame_id = compute_sha256(start_frame_path)[:16]
+                    if start_frame_strength is not None:
+                        start_frame_id += f"-{start_frame_strength}".replace(".", "_")
                 except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
                     raise gr.Error("Could not read the start frame image.") from exc
                 # Auto filenames use the first word. Continuation checks compare the full process name.
@@ -1145,6 +1155,7 @@ class ProcessRunner:
                 state=request.state,
                 process_settings=process_definition["settings"],
                 start_frame_path=start_frame_path,
+                start_frame_strength=start_frame_strength,
                 model_type=model_type,
                 process_is_hdr=process_is_hdr,
                 is_user_process=is_user_process,

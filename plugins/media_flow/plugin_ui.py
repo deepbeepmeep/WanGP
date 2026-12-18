@@ -376,6 +376,12 @@ def create_config_ui(self, api_session):
             gr.skip() if start_frame_visible else gr.update(value=""),
         )
 
+    def _start_frame_strength_visibility(path, process_name_value, main_state, refs):
+        visible = bool((path or "").strip()) and library.supports_outpaint_start_frame(
+            library.process_definition(process_name_value, main_state, refs), require_strength=True
+        )
+        return gr.update(visible=visible)
+
     def _restore_active_form(memory_state, process_name_value, media_kind, batch_mode_value, main_state, refs, source_path_value, source_image_path_value, batch_source_path_value, batch_image_source_path_value):
         active_source_path = _active_source_value(media_kind, batch_mode_value, source_path_value, source_image_path_value, batch_source_path_value, batch_image_source_path_value)
         restored = form_controller.restore_state(memory_state, process_name_value, active_source_path, main_state, refs, media_kind, batch_mode_value)
@@ -418,6 +424,11 @@ def create_config_ui(self, api_session):
                         source_path = LocalFilePickerTextbox(label="Source Video", value=default_state.source_path, placeholder="The path of a video file", file_extensions=VIDEO_FILE_EXTENSIONS, popup_title="Browse Local Source Video").mount()
                         with gr.Column(visible=initial_start_frame_visible) as outpaint_start_frame_column:
                             outpaint_start_frame_path = LocalFilePickerTextbox(label="Start Frame Image (optional)", value="", placeholder="The path of an image file", file_extensions=IMAGE_FILE_EXTENSIONS, popup_title="Browse Local Start Frame Image").mount()
+                            start_frame_strength = gr.Slider(
+                                label="Start Frame Strength", minimum=0, maximum=1, step=0.05,
+                                value=ui_constants.DEFAULT_START_FRAME_STRENGTH, visible=False,
+                                info="Lower values allow more motion. Set to 0 to ignore the start frame.",
+                            )
                     with gr.Column(visible=default_batch_mode != "batch" and initial_image_process) as source_image_column:
                         source_image_path = LocalFilePickerTextbox(label="Source Image", value=default_state.source_path, placeholder="The path of an image file", file_extensions=IMAGE_FILE_EXTENSIONS, popup_title="Browse Local Source Image").mount()
                 with gr.Column(elem_classes="mf-card"):
@@ -478,6 +489,14 @@ def create_config_ui(self, api_session):
     self.on_tab_outputs = [tab_refresh_trigger]
     visibility_outputs = [source_video_column, source_image_column, batch_video_source_column, batch_image_source_column, continue_enabled, source_audio_track, chunk_size_seconds, start_seconds, end_seconds, status_html, process_info, outpaint_start_frame_column, outpaint_start_frame_path]
 
+    gr.on(
+        [outpaint_start_frame_path.change, process_name.change],
+        fn=_start_frame_strength_visibility,
+        inputs=[outpaint_start_frame_path, process_name, self.state, user_process_refs],
+        outputs=[start_frame_strength],
+        queue=False,
+        show_progress="hidden",
+    )
     preserve_artifact_count.change(
         fn=_set_preserve_artifact_count,
         inputs=[preserve_artifact_count],
@@ -576,7 +595,7 @@ def create_config_ui(self, api_session):
     tab_refresh_event.then(fn=_media_visibility_updates, inputs=[active_process_name_state, self.state, user_process_refs, batch_mode], outputs=visibility_outputs, **form_event_options)
     start_btn.click(
         fn=process_runner.start_process,
-        inputs=[self.state, process_name, user_process_refs, source_path, source_image_path, process_strength, output_path, prompt_text, continue_enabled, preview_enabled, source_audio_track, output_resolution, target_ratio, chunk_size_seconds, sliding_window_overlap, start_seconds, end_seconds, batch_mode, batch_name, batch_source_path, batch_image_source_path, spatial_upsampler_parameter_state, outpaint_start_frame_path],
+        inputs=[self.state, process_name, user_process_refs, source_path, source_image_path, process_strength, output_path, prompt_text, continue_enabled, preview_enabled, source_audio_track, output_resolution, target_ratio, chunk_size_seconds, sliding_window_overlap, start_seconds, end_seconds, batch_mode, batch_name, batch_source_path, batch_image_source_path, spatial_upsampler_parameter_state, outpaint_start_frame_path, start_frame_strength],
         outputs=[status_html, batch_status_html, output_file, preview_refresh, start_btn, abort_btn, batch_name, self.output_trigger],
         queue=False,
         show_progress="hidden",

@@ -89,6 +89,7 @@ class ProcessContext:
     system_target_control: str = ""
     spatial_upsampler_parameters: dict[str, Any] | None = None
     start_frame_path: str = ""
+    start_frame_strength: float | None = None
 
 
 @dataclass
@@ -324,6 +325,8 @@ class ChunkExecutor:
             if chunk_index == 1 and not needs_video_source and context.start_frame_path:
                 settings["image_prompt_type"] = "S"
                 settings["image_start"] = context.start_frame_path
+                if context.start_frame_strength is not None:
+                    settings["input_video_strength"] = context.start_frame_strength
             settings["audio_prompt_type"] = "K" if context.selected_audio_track is not None else ""
             if context.is_user_process:
                 settings["force_fps"] = "control"
