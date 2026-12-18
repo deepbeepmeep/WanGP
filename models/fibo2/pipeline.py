@@ -79,20 +79,21 @@ class FiboPipeline:
     def abort(self):
         self._interrupt = True
 
-    def encode(self, prompt, images, device):
-        keys = tuple((image.size, hashlib.sha256(image.tobytes()).digest()) for image in images)
+    def encode(self, prompts, device):
+        """The conditioning of each (text, images) of prompts, in one pass over the encoder."""
         def compute(items):
-            values = []
-            for text in items:
-                with torch.device("cpu"):
-                    inputs = self.processor(text=[PROMPT_TEMPLATE.format(text)], images=images or None, padding="longest",
-                                            max_length=4096, truncation=True, return_tensors="pt")
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    values.append(self.text_encoder(inputs))
-                if self._interrupt:
-                    raise GenerationAborted
+            inputs = []
+            with torch.device("cpu"):
+                for text, images in items:
+                    inputs.append(self.processor(text=[PROMPT_TEMPLATE.format(text)], images=images or None, padding="longest",
+                                                 max_length=4096, truncation=True, return_tensors="pt"))
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                values = self.text_encoder(inputs)
+            if self._interrupt:
+                raise GenerationAborted
             return values
-        return self.text_encoder_cache.encode(compute, [prompt], device=device, cache_keys=(prompt, keys))[0]
+        keys = [(text, tuple((image.size, hashlib.sha256(image.tobytes()).digest()) for image in images)) for text, images in prompts]
+        return self.text_encoder_cache.encode(compute, prompts, device=device, cache_keys=keys, parallel=True)
 
     def preview(self, latents):
         value = pack(latents)
@@ -103,7 +104,7 @@ class FiboPipeline:
     @torch.inference_mode()
     def generate(self, input_prompt="", n_prompt="", seed=0, sampling_steps=50, width=1024, height=1024, guide_scale=5.0,
                  batch_size=1, input_ref_images=None, input_frames=None, input_masks=None, video_prompt_type="",
-                 callback=None, VAE_tile_size=None, set_progress_status=None, loras_slists=None, **kwargs):
+                 callback=None, VAE_tile_size=None, set_progress_status=None, loras_slists=None, custom_settings=None, **kwargs):
         device = runtime.execution_device(self.transformer)
         text = "\n".join(line for line in input_prompt.splitlines() if not line.lstrip().startswith("#"))
         references = list(input_ref_images or []) if "I" in video_prompt_type else []
@@ -143,9 +144,16 @@ class FiboPipeline:
             else:
                 prompt = caption or ""
         set_phase_status("Preparing Text Conditioning")
-        positive = self.encode(prompt, vision_images + text_images, device)
-        base = self.encode(base_prompt, [], device) if base_prompt is not None else positive
-        negative = self.encode(n_prompt or (NEGATIVE_EDIT if references else NEGATIVE_T2I), [], device) if guide_scale > 1 else None
+        prompts = [(prompt, vision_images + text_images)]
+        if base_prompt is not None:
+            prompts.append((base_prompt, []))
+        if guide_scale > 1:
+            prompts.append((n_prompt or (NEGATIVE_EDIT if references else NEGATIVE_T2I), []))
+        encoded = self.encode(prompts, device)
+        positive = encoded[0]
+        base = encoded[1] if base_prompt is not None else positive
+        negative = encoded[-1] if guide_scale > 1 else None
+        del encoded
         set_phase_status("Preparing Image Conditioning")
         tiled, tile_size = VAE_tile_size if VAE_tile_size is not None else (True, 1024)
         contexts = []
@@ -204,7 +212,14 @@ class FiboPipeline:
         with torch.autocast("cuda", dtype=torch.float16):
             images = [self.vae(pack(item.unsqueeze(0)).to(runtime.execution_device(self.vae)), tile_size=tile_size if tiled else 0)
                       for item in latents]
-        return torch.cat(images).transpose(0, 1)
+        images = torch.cat(images)
+        if (custom_settings or {}).get("rgba") == "Enabled":
+            # RMBG-3.0 matte (uint8 decode): its gray level is the alpha of the source image (straight alpha)
+            if references[0].size != (width, height):
+                raise ValueError(f"RGBA Cutout: source image {references[0].size} does not match the output {width}x{height}.")
+            source = torch.from_numpy(np.asarray(references[0]).copy()).permute(2, 0, 1).unsqueeze(0).to(images.device)
+            images = torch.cat([source.expand(images.shape[0], -1, -1, -1), images.float().mean(1, keepdim=True).round_().to(torch.uint8)], 1)
+        return images.transpose(0, 1)
 
 
 def load_pipeline(model_filename, text_encoder_filename, model_def, model_type, save_quantized):

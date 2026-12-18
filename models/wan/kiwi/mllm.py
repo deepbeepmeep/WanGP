@@ -9,7 +9,8 @@ from typing import List, Optional
 
 import numpy as np
 import torch
-from shared.utils.phase_progress import text_encoding_progress
+from functools import partial
+from shared.utils.layerwise_encoding import encode_together
 from PIL import Image
 from mmgp import offload
 
@@ -299,23 +300,24 @@ class KiwiMLLMContextEncoder:
     @torch.no_grad()
     def encode_from_inputs(
         self,
-        prompt: str,
+        prompts: List[str],
         input_frames: torch.Tensor,
         input_ref_images=None,
         use_ref_image: bool = False,
         max_frames: int = 16,
-    ) -> torch.Tensor:
+    ) -> List[torch.Tensor]:
         src_video_frames = self._prepare_src_video_frames(input_frames, max_frames=max_frames)
         ref_image = self._prepare_ref_image(input_ref_images, use_ref_image=use_ref_image)
-        return self.encode(prompt, src_video_frames, ref_image=ref_image)
+        return self.encode(prompts, src_video_frames, ref_image=ref_image)
 
     @torch.no_grad()
     def encode(
         self,
-        prompt: str,
+        prompts: List[str],
         src_video_frames: List[Image.Image],
         ref_image: Optional[Image.Image] = None,
-    ) -> torch.Tensor:
+    ) -> List[torch.Tensor]:
+        """The context of each prompt, in one pass over the encoder: the images first, once."""
         if src_video_frames is None or len(src_video_frames) == 0:
             raise ValueError("Kiwi MLLM requires at least one source frame.")
         self._ensure_encoder()
@@ -325,15 +327,15 @@ class KiwiMLLMContextEncoder:
         if not self.managed_by_mmgp:
             self._ensure_on_device()
         if len(src_video_frames) == 1 and ref_image is None:
-            with self._safe_print_context(), text_encoding_progress(self.encoder.qwen_model.language_model.layers):
-                context = self.encoder(prompt, src_image=src_video_frames)
+            mllm_kwargs = {"src_image": src_video_frames}
         else:
             mllm_kwargs = {"src_video": src_video_frames}
             if ref_image is not None:
                 mllm_kwargs["ref_image"] = [ref_image]
-            with self._safe_print_context(), text_encoding_progress(self.encoder.qwen_model.language_model.layers):
-                context = self.encoder(prompt, **mllm_kwargs)
-        context = context.to(device=self.device, dtype=self.dtype)
+        qwen = self.encoder.qwen_model
+        with self._safe_print_context():
+            contexts = encode_together([partial(self.encoder, prompt, **mllm_kwargs) for prompt in prompts], qwen.language_model.layers, vision=qwen.model.visual)
+        contexts = [context.to(device=self.device, dtype=self.dtype) for context in contexts]
         if self.offload_after_encode and not self.managed_by_mmgp:
             self._release_qwen()
-        return context
+        return contexts

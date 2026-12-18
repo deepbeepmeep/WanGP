@@ -16,7 +16,8 @@
     const POLYGON_EDGE_COLOR = "#ff4d57";
     const TRAJECTORY_EDGE_COLOR = "#4d9bff";
     const DEFAULT_CLASSIC_OUTLINE_WIDTH = 1;
-    const BACKGROUND_RENDER_DELAY_MS = 500;
+    let canvasVisible = false;
+    let renderFrame = null;
 
     const state = {
         baseImage: null,
@@ -97,7 +98,8 @@
         updateTrajectoryModeUI();
         initExternalBridge();
         setupHeightObserver();
-        requestAnimationFrame(render);
+        document.addEventListener("visibilitychange", syncRenderVisibility);
+        syncRenderVisibility();
         updateBackgroundToggleUI();
     }
 
@@ -180,6 +182,7 @@
 
     function applyTheme(theme) {
         state.theme = theme === "dark" ? "dark" : "light";
+        requestRender();
         document.body.classList.toggle("theme-dark", state.theme === "dark");
         if (dom.themeToggleBtn) {
             dom.themeToggleBtn.textContent = state.theme === "dark" ? "Light Mode" : "Dark Mode";
@@ -351,6 +354,7 @@
         }
         const previousMode = state.renderMode;
         state.renderMode = normalized;
+        requestRender();
         // Handle mode switching edge cases
         handleModeSwitchCleanup(previousMode, normalized);
         updateModeToggleUI();
@@ -635,6 +639,7 @@
     }
 
     function updateLayerAnimationInputs() {
+        requestRender();
         if (!dom.activeObjectLabel) {
             return;
         }
@@ -933,6 +938,7 @@
     }
 
     function recomputeBackgroundFill() {
+        requestRender();
         const ctx = state.backgroundCanvas.getContext("2d");
         ctx.clearRect(0, 0, state.backgroundCanvas.width, state.backgroundCanvas.height);
         ctx.drawImage(state.baseCanvas, 0, 0);
@@ -1170,6 +1176,7 @@
     function handleClassicOutlineChange(value) {
         const numeric = clamp(Number(value) || DEFAULT_CLASSIC_OUTLINE_WIDTH, 0.5, 10);
         state.classicOutlineWidth = numeric;
+        requestRender();
         updateClassicOutlineControls();
     }
 
@@ -1233,6 +1240,7 @@
     function handleTimelineScrub(event) {
         const value = clamp(Number(event.target.value) || 0, 0, 1);
         state.animation.playhead = value;
+        requestRender();
         if (state.animation.playing) {
             state.animation.playing = false;
             dom.playPauseBtn.textContent = "Play";
@@ -1247,12 +1255,13 @@
         dom.playPauseBtn.textContent = state.animation.playing ? "Pause" : "Play";
         if (state.animation.playing) {
             state.animation.lastTime = performance.now();
-            requestAnimationFrame(previewTick);
+            requestRender();
         }
     }
 
     function togglePreviewMode() {
         state.previewMode = !state.previewMode;
+        requestRender();
         updatePreviewModeUI();
     }
 
@@ -1286,8 +1295,8 @@
             }
         }
         dom.timelineSlider.value = state.animation.playhead.toFixed(3);
-        scheduleVisualFrame(previewTick);
     }
+
     function onPointerDown(evt) {
         if (evt.button !== 0) {
             return;
@@ -1296,6 +1305,7 @@
             dom.sourceChooser?.click();
             return;
         }
+        requestRender();
         const pt = canvasPointFromEvent(evt);
         let layer = getActiveLayer();
         let stage = getLayerStage(layer);
@@ -1489,8 +1499,10 @@
                 }
                 updateLayerPathCache(layer);
             }
+            requestRender();
             evt.preventDefault();
         } else if (layer && !layer.polygonClosed) {
+            requestRender();
             if (layer.shapeType === "rectangle") {
                 updateRectanglePreview(layer, pt);
             } else if (layer.shapeType === "circle") {
@@ -1781,6 +1793,7 @@
     }
 
     function updateBadge() {
+        requestRender();
         updateWorkflowPanels();
         if (!dom.badge) {
             return;
@@ -2667,7 +2680,27 @@
         drawPreviewObjects(ctx, { progress });
     }
 
-    function render() {
+    function requestRender() {
+        if (canvasVisible && renderFrame === null) renderFrame = requestAnimationFrame(render);
+    }
+
+    function syncRenderVisibility() {
+        // A hidden Gradio panel leaves its iframe document visible with a zero-size canvas.
+        const rect = dom.canvas.getBoundingClientRect();
+        const visible = !document.hidden && rect.width > 2 && rect.height > 2;
+        if (visible === canvasVisible) return;
+        canvasVisible = visible;
+        if (visible) requestRender();
+        else {
+            cancelAnimationFrame(renderFrame);
+            renderFrame = null;
+        }
+    }
+
+    function render(timestamp) {
+        renderFrame = null;
+        if (!canvasVisible || document.hidden) return;
+        if (state.animation.playing) previewTick(timestamp);
         const ctx = dom.ctx;
         if (state.previewMode) {
             // In trajectory mode, show base image with animated markers
@@ -2698,26 +2731,7 @@
                 ctx.fillRect(0, 0, dom.canvas.width, dom.canvas.height);
             }
         }
-        scheduleVisualFrame(render);
-    }
-
-    function scheduleVisualFrame(callback) {
-        if (shouldRunHotRenderLoop()) {
-            requestAnimationFrame(callback);
-            return;
-        }
-        window.setTimeout(() => callback(performance.now()), BACKGROUND_RENDER_DELAY_MS);
-    }
-
-    function shouldRunHotRenderLoop() {
-        if (typeof document.visibilityState === "string" && document.visibilityState !== "visible") {
-            return false;
-        }
-        if (!dom.canvas || !dom.canvas.isConnected) {
-            return false;
-        }
-        const rect = dom.canvas.getBoundingClientRect();
-        return rect.width > 2 && rect.height > 2;
+        if (state.animation.playing) requestRender();
     }
 
     function drawTrajectoryPreview(ctx, progress) {
@@ -3504,12 +3518,17 @@
 
     function setupHeightObserver() {
         if (typeof ResizeObserver !== "undefined") {
-            const observer = new ResizeObserver(() => notifyParentHeight());
+            const observer = new ResizeObserver(() => {
+                syncRenderVisibility();
+                notifyParentHeight();
+            });
             const shell = document.querySelector(".app-shell") || document.body;
-            observer.observe(shell);    
+            observer.observe(shell);
+            observer.observe(dom.canvas);
         } else {
             window.addEventListener("load", notifyParentHeight);
         }
+        window.addEventListener("resize", syncRenderVisibility);
         window.addEventListener("resize", notifyParentHeight);
         notifyParentHeight();
     }

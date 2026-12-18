@@ -1,0 +1,8 @@
+This product is based on Vidu S3.
+
+The files of this folder adapted from Vidu S3 (https://github.com/shengshu-ai/Vidu-S3) are Copyright (c) 2026 Shengshu Vidu S team and
+are used under the Vidu S3 Community Model License Agreement (LICENSE in this folder), with modifications for WanGP. The Vidu S3 weights
+are distributed and used under the same agreement: it excludes use in the European Union, the United Kingdom, the United States and the
+Republic of Korea without separate written authorization from Shengshu, and it forbids using outputs to train other models. Users must
+accept and follow it. The T5Gemma text encoder is subject to the Gemma Terms of Use and Prohibited Use Policy; the Wan2.2 VAE encoder and
+the Wan-derived parts of the LightVAE decoder are Apache-2.0 (see THIRD_PARTY_NOTICES.md).

@@ -524,6 +524,7 @@ for (const id of __STRIP_GALLERY_IDS__) SG.whenElement('#' + id + '_gallery_html
             }}
             .mesh-viewer-actions > *:hover {{ opacity: 1; border-color: var(--studio-accent); }}
             .mesh-viewer-actions > [hidden] {{ display: none; }}
+            .mesh-viewer-actions > [aria-pressed="true"] {{ opacity: 1; border-color: var(--studio-accent); color: var(--studio-accent); }}
             .mesh-viewer-actions button:disabled {{ cursor: progress; opacity: 0.5; }}
             .mesh-snapshot-popup {{
                 position: absolute; top: 48px; right: 8px; z-index: 5; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
@@ -546,7 +547,6 @@ for (const id of __STRIP_GALLERY_IDS__) SG.whenElement('#' + id + '_gallery_html
             .world-viewer {{ display: block; position: relative; border-radius: 8px; background: #000; overflow: hidden; }}
             .world-viewer-empty {{ background: var(--studio-input); }}
             .world-viewer .world-video {{ position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }}
-            .world-viewer .world-video.world-buffer {{ visibility: hidden; }}  /* the next clip, loading */
             .world-viewer:fullscreen {{ height: 100vh !important; width: 100vw; border-radius: 0; }}
             /* controls drawn over the video: light on dark whatever the theme (selectors outrank Gradio's .prose * and button resets) */
             .world-viewer .world-viewer-actions {{
@@ -579,6 +579,7 @@ for (const id of __STRIP_GALLERY_IDS__) SG.whenElement('#' + id + '_gallery_html
             .world-viewer.exploring .world-view-actions {{ position: absolute; top: 12px; right: 12px; z-index: 5; flex-direction: column; gap: 0; }}
             .world-viewer .world-view-actions button div, .world-viewer .world-view-actions button svg, .world-viewer .world-view-actions button svg * {{ color: inherit; }}
             .world-viewer .world-actions-row .world-memory {{ position: relative; cursor: pointer; }}
+            .world-viewer .world-start-setting select {{ max-width: 15em; }}
             .world-viewer .world-actions-row .world-unavailable {{ color: #fff; opacity: 0.8; font-size: 13px; }}
             .world-viewer .world-actions-row .world-memory-button {{ background: transparent; border: 0; margin: 0; padding: 0 2px; color: #fff; font-size: 13px; cursor: pointer; }}  /* no theme margin: aligned with its label */
             .world-viewer .world-actions-row .world-memory-button::after {{ content: " ▾"; opacity: 0.8; }}
@@ -861,20 +862,24 @@ class MeshGallery(StripGallery):
         url, name = html.escape(url), html.escape(Path(path).name)
         preview = cls.preview_path(path)
         preview_url = html.escape(gradio_file_url(preview)) if os.path.isfile(preview) else ""
-        if Path(path).suffix.lower() == ".ply":
-            viewer, kind = f'<wangp-splat-viewer src="{url}" style="display:block;width:100%;height:100%"></wangp-splat-viewer>', "Gaussian Splats (PLY)"
+        is_splat = Path(path).suffix.lower() == ".ply"
+        if is_splat:
+            from shared.utils.mesh_outputs import splat_viewer_attributes
+            viewer, kind = f'<wangp-splat-viewer src="{url}"{splat_viewer_attributes(path)} style="display:block;width:100%;height:100%"></wangp-splat-viewer>', "Gaussian Splats (PLY)"
         else:
             viewer, kind = f'<model-viewer src="{url}" alt="{name}" camera-controls touch-action="pan-y" interaction-prompt="none" shadow-intensity="0.6" environment-image="neutral" exposure="1" tone-mapping="neutral" style="width:100%;height:100%;background:transparent"></model-viewer>', "GLB"
         snapshot_icon = '<path d="M4 8h3l2-3h6l2 3h3v11H4V8Z"/><circle cx="12" cy="13" r="3.5"/>'
         download_icon = '<path d="M12 4v11m-4.5-4.5L12 15l4.5-4.5M5 19h14"/>'
         fullscreen_icon = '<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>'
         play_icon = '<path d="M8 5v14l11-7z"/>'
+        walk_icon = '<circle cx="13" cy="4.5" r="1.8"/><path d="M10 21l2.5-6.5-2.5-3 1.5-4 3 2.5 3 1M11.5 7.5 8 9.5l-1.5 4M12.5 14.5l3 2.5 1 4"/>'
         icon = lambda drawing: f'<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{drawing}</svg>'
+        walk_button = f'<button type="button" data-mesh-action="walk" title="Walk Through the Scene" aria-label="Walk Through the Scene" aria-pressed="false">{icon(walk_icon)}</button>\n' if is_splat else ""
         return f"""<wangp-mesh-viewer class="mesh-viewer" data-path="{html.escape(path)}" data-preview="{preview_url}" style="height:{cls.viewer_height}px">
 {viewer}
 <div class="mesh-viewer-actions" role="group" aria-label="3D Asset Actions">
 <button type="button" data-mesh-action="play" title="Play the Animation" aria-label="Play the Animation" hidden>{icon(play_icon)}</button>
-<button type="button" data-mesh-action="snapshot" title="Add a Snapshot of the Current View to the Image Gallery" aria-label="Add Snapshot to Image Gallery">{icon(snapshot_icon)}</button>
+{walk_button}<button type="button" data-mesh-action="snapshot" title="Add a Snapshot of the Current View to the Image Gallery" aria-label="Add Snapshot to Image Gallery">{icon(snapshot_icon)}</button>
 <a href="{url}" download="{name}" title="Download the 3D Asset ({kind})" aria-label="Download {name}">{icon(download_icon)}</a>
 <button type="button" data-mesh-action="fullscreen" title="Full Screen (Esc to leave)" aria-label="Full Screen">{icon(fullscreen_icon)}</button>
 </div>
@@ -939,11 +944,20 @@ window.__meshGalleryNS = window.__meshGalleryNS || {};
       MG.loading = null; MG.moduleAttempt = (MG.moduleAttempt || 0) + 1; throw error;
     });
   };
+  // Walk mode of the splat viewer: keys by position (the same physical keys on every layout), as in the Worlds explorer, with a level view.
+  const WALK_MOVES = {KeyW: [0, 0, -1], KeyS: [0, 0, 1], KeyA: [-1, 0, 0], KeyD: [1, 0, 0], KeyR: [0, 1, 0], KeyF: [0, -1, 0]};
+  const WALK_TURNS = {ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1]};
+  const WALK_ROLLS = {KeyQ: 1, KeyE: -1};  // files from elsewhere have axes of their own (an upright world in a tilted frame): these level the scene
+  const WALK_FOV = 70, ORBIT_FOV = 40, WALK_SPEED = 0.2, WALK_TURN_SPEED = 1.2, WALK_ROLL_SPEED = 0.6, WALK_LOOK_PER_PIXEL = 0.003, WALK_FAST = 4, WALK_MAX_PITCH = 1.55;
+  const walkLabels = {};  // key code -> label of this keyboard, kept from one walk to the next
+  const walkLabel = code => walkLabels[code] || code.slice(3);
+  const levelKey = viewer => 'wangp-splat-level:' + (viewer.parentElement.dataset.path || viewer.getAttribute('src').split('?')[0]);
   // Gaussian splats: one WebGL context while the asset is shown, released when the viewer shows another asset.
   class SplatViewer extends HTMLElement {
     async load() {
       const token = this.token = {};
       this.ready = this.inView = false;
+      const host = this.parentElement;
       const download = this.download = new AbortController();
       const bytes = fetch(this.getAttribute('src'), {signal: download.signal}).then(response => {
         if (!response.ok) throw new Error('Unable to Load the Splat Asset');
@@ -963,16 +977,18 @@ window.__meshGalleryNS = window.__meshGalleryNS || {};
       // Redraw for interaction and Spark's asynchronous sorting, then leave static views idle.
       const requestRender = () => {
         if (this.renderFrame || this.token !== token || !this.ready || !this.inView || document.hidden) return;
-        this.renderFrame = requestAnimationFrame(() => {
+        this.renderFrame = requestAnimationFrame(now => {
           this.renderFrame = 0;
           if (this.token !== token || !this.inView || document.hidden || !this.clientWidth || !this.clientHeight) return;
+          this.walkStep(now);
           renderer.render(scene, camera);
+          if (this.state.walk?.keys.size) requestRender();
         });
       };
       const splat = new SplatMesh({fileBytes: new Uint8Array(fileBytes), fileName: 'asset.ply'});
       const spark = new SparkRenderer({renderer, onDirty: requestRender});
       scene.add(spark, splat);
-      this.state = {renderer, scene, camera, controls, splat, spark, requestRender};
+      this.state = {THREE, host, renderer, scene, camera, controls, splat, spark, requestRender};
       controls.addEventListener('change', requestRender);
       const resize = () => {
         const width = this.clientWidth, height = this.clientHeight;
@@ -985,16 +1001,176 @@ window.__meshGalleryNS = window.__meshGalleryNS || {};
       this.state.resize = resize;
       await splat.initialized;
       if (this.token !== token) {splat.dispose(); return;}
-      // Same 3/4 framing as the preview: the whole asset in view, seen from the front right and slightly above.
-      const box = splat.getBoundingBox(true), center = box.getCenter(new THREE.Vector3()), radius = Math.max(box.getSize(new THREE.Vector3()).length() / 2, 1e-3);
+      if (this.dataset.level) {
+        try {
+          const level = JSON.parse(localStorage.getItem(levelKey(this)));
+          if (level) {splat.position.fromArray(level.position); splat.quaternion.fromArray(level.quaternion);}
+        } catch {}  // only a convenience: the scene as it is stored
+        splat.updateMatrixWorld();
+      }
+      // Same 3/4 framing as the preview: the bulk of the splats in view (2-98 % of their positions on each axis: floaters or a far sky must
+      // not make the scene a dot), seen from the front right and slightly above. The far plane still holds them all.
+      const positions = [[], [], []], step = Math.ceil(splat.numSplats / 65536), low = new THREE.Vector3(), high = new THREE.Vector3();
+      splat.forEachSplat((index, point) => {if (index % step === 0) point.toArray().forEach((value, axis) => positions[axis].push(value));});
+      positions.forEach((values, axis) => {
+        values.sort((a, b) => a - b);
+        low.setComponent(axis, values[Math.floor(values.length * 0.02)]);
+        high.setComponent(axis, values[Math.floor(values.length * 0.98)]);
+      });
+      const center = splat.localToWorld(low.clone().add(high).multiplyScalar(0.5)), radius = Math.max(high.distanceTo(low) / 2, 1e-3);
       camera.position.copy(center).addScaledVector(new THREE.Vector3(0.55, 0.35, 0.75).normalize(), radius / Math.sin(THREE.MathUtils.degToRad(20)));
       camera.near = radius / 100;
-      camera.far = radius * 100;
+      camera.far = Math.max(radius, splat.getBoundingBox(true).getSize(new THREE.Vector3()).length() / 2) * 100;
       camera.updateProjectionMatrix();
       controls.target.copy(center);
       controls.update();
+      Object.assign(this.state, {center, radius});
       this.ready = true;
       this.refresh();
+      // The navigation its model expects, or as the viewer was left when released (hidden, another window): a walk goes on where it was.
+      if (host.walkView !== false && (host.walkView || this.dataset.navigation === 'walk')) this.startWalk(host.walkView);
+    }
+    // The first walk of a scene starts at its first camera (data-walk-start), otherwise from the current view. The median distance from
+    // there to the splats sets the speed: about five seconds to reach what is typically around, whatever the scene's scale.
+    startWalk(saved) {
+      const state = this.state, {THREE, host, renderer, camera, controls, splat, radius, requestRender} = state, canvas = renderer.domElement;
+      controls.enabled = false;
+      if (saved) {
+        camera.position.fromArray(saved.position);
+        state.walkDistance = saved.distance;
+      } else if (!state.walkDistance) {
+        const first = this.getAttribute('data-walk-start');
+        if (first) new THREE.Matrix4().fromArray(JSON.parse(first).flat()).transpose().decompose(camera.position, camera.quaternion, new THREE.Vector3());
+        const distances = [], step = Math.ceil(splat.numSplats / 4096), from = splat.worldToLocal(camera.position.clone());
+        splat.forEachSplat((index, center) => {if (index % step === 0) distances.push(center.distanceTo(from));});
+        state.walkDistance = distances.sort((a, b) => a - b)[distances.length >> 1] || radius;
+      }
+      camera.fov = WALK_FOV; camera.near = state.walkDistance / 500;  // the box of a scene can be far larger than where one walks (floaters, sky)
+      camera.updateProjectionMatrix();
+      const view = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ'), events = new AbortController(), {signal} = events;
+      const walk = state.walk = {keys: new Set(), yaw: saved?.yaw ?? view.y, pitch: saved?.pitch ?? Math.max(-WALK_MAX_PITCH, Math.min(WALK_MAX_PITCH, view.x)), boost: saved?.boost ?? 1, fast: false, last: 0, events};
+      const aim = () => camera.rotation.set(walk.pitch, walk.yaw, 0, 'YXZ');
+      aim();
+      const hint = walk.hint = host.appendChild(document.createElement('div'));
+      hint.className = 'mesh-walk-hint';
+      hint.style.cssText = 'position:absolute;left:8px;bottom:8px;max-width:calc(100% - 16px);box-sizing:border-box;padding:4px 8px;border-radius:6px;background:rgba(0,0,0,.6);color:#fff;font-size:12px;line-height:1.4;pointer-events:none';
+      const levels = !!this.dataset.level, lettered = code => WALK_MOVES[code] || (levels && WALK_ROLLS[code]);
+      const showHint = () => {
+        const [w, a, s, d, r, f, q, e] = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyR', 'KeyF', 'KeyQ', 'KeyE'].map(walkLabel);
+        const hints = matchMedia('(hover: none)').matches ? 'Drag: Look · Pinch: Forward / Back · Two Fingers: Aside / Up' : `${w} ${a} ${s} ${d}: Move · ${r} ${f}: Up / Down · Arrows or Drag: Look · Shift: Fast · Wheel: Speed`;
+        hint.textContent = hints + (walk.boost === 1 ? '' : ` (x${walk.boost.toFixed(1)})`) + (levels ? ` · ${q} ${e}: Level` : '');
+      };
+      showHint();
+      navigator.keyboard?.getLayoutMap?.().then(map => {
+        for (const code of Object.keys({...WALK_MOVES, ...WALK_ROLLS})) if (map.get(code)) walkLabels[code] = map.get(code).toUpperCase();
+        showHint();
+      }).catch(() => {});
+      const onKey = event => {
+        if (event.type === 'keyup') {
+          walk.keys.delete(event.code);
+          if (levels && WALK_ROLLS[event.code]) {
+            try { localStorage.setItem(levelKey(this), JSON.stringify({position: splat.position.toArray(), quaternion: splat.quaternion.toArray()})); } catch {}
+          }
+        }
+        if (event.target.closest('.mesh-snapshot-popup') || event.ctrlKey || event.metaKey || event.altKey) return;
+        walk.fast = event.shiftKey;
+        if (!lettered(event.code) && !WALK_TURNS[event.code]) return;
+        event.preventDefault(); event.stopPropagation();
+        if (event.type !== 'keydown') return;
+        if (lettered(event.code) && event.key.length === 1 && walkLabel(event.code) !== event.key.toUpperCase()) {  // browsers without a layout map
+          walkLabels[event.code] = event.key.toUpperCase();
+          showHint();
+        }
+        walk.keys.add(event.code);
+        requestRender();
+      };
+      host.addEventListener('keydown', onKey, {signal});
+      host.addEventListener('keyup', onKey, {signal});
+      host.addEventListener('focusout', event => {if (!host.contains(event.relatedTarget)) walk.keys.clear();}, {signal});
+      const pointers = new Map();
+      const gesture = () => {
+        const [a, b] = pointers.values();
+        return {x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, gap: Math.hypot(a.x - b.x, a.y - b.y)};
+      };
+      canvas.addEventListener('pointerdown', event => {
+        canvas.focus({preventScroll: true});
+        if (event.button) return;
+        pointers.set(event.pointerId, {x: event.clientX, y: event.clientY});
+        canvas.setPointerCapture(event.pointerId);
+      }, {signal});
+      canvas.addEventListener('pointermove', event => {
+        const pointer = pointers.get(event.pointerId);
+        if (!pointer) return;
+        if (pointers.size === 1) {  // one finger or the mouse: look
+          walk.yaw -= (event.clientX - pointer.x) * WALK_LOOK_PER_PIXEL;
+          walk.pitch = Math.max(-WALK_MAX_PITCH, Math.min(WALK_MAX_PITCH, walk.pitch - (event.clientY - pointer.y) * WALK_LOOK_PER_PIXEL));
+          pointer.x = event.clientX; pointer.y = event.clientY;
+          aim();
+        } else {  // two fingers: spread to go forward, slide to drag the scene; the height of the view is worth the typical distance
+          const before = gesture();
+          pointer.x = event.clientX; pointer.y = event.clientY;
+          const after = gesture(), unit = state.walkDistance * walk.boost / canvas.clientHeight;
+          camera.position.add(new THREE.Vector3(before.x - after.x, 0, before.gap - after.gap).multiplyScalar(unit).applyQuaternion(camera.quaternion));
+          camera.position.y += (after.y - before.y) * unit;
+        }
+        requestRender();
+      }, {signal});
+      for (const type of ['pointerup', 'pointercancel']) canvas.addEventListener(type, event => pointers.delete(event.pointerId), {signal});
+      canvas.addEventListener('wheel', event => {
+        event.preventDefault();
+        walk.boost = Math.max(1 / 32, Math.min(32, walk.boost * (event.deltaY < 0 ? 1.25 : 0.8)));
+        showHint();
+      }, {signal, passive: false});
+      host.walkView = null;
+      this.setWalkButton(true);
+      canvas.tabIndex = -1; canvas.style.outline = 'none';
+      if (document.activeElement === document.body) canvas.focus({preventScroll: true});  // never taken from a field being typed in
+      requestRender();
+    }
+    walkStep(now) {
+      const {THREE, camera, splat, walk, walkDistance} = this.state;
+      if (!walk) return;
+      if (!walk.keys.size) {walk.last = 0; return;}
+      const seconds = Math.min((now - (walk.last || now - 16)) / 1000, 0.1), move = new THREE.Vector3();
+      walk.last = now;
+      for (const code of walk.keys) {
+        if (WALK_MOVES[code]) move.add(new THREE.Vector3(...WALK_MOVES[code]));
+        if (WALK_ROLLS[code]) {  // the scene turns around the line of sight: what is ahead stays ahead
+          const axis = camera.getWorldDirection(new THREE.Vector3()), angle = WALK_ROLLS[code] * WALK_ROLL_SPEED * seconds;
+          splat.position.sub(camera.position).applyAxisAngle(axis, angle).add(camera.position);
+          splat.rotateOnWorldAxis(axis, angle);
+        }
+        if (WALK_TURNS[code]) {
+          walk.yaw += WALK_TURNS[code][0] * WALK_TURN_SPEED * seconds;
+          walk.pitch = Math.max(-WALK_MAX_PITCH, Math.min(WALK_MAX_PITCH, walk.pitch + WALK_TURNS[code][1] * WALK_TURN_SPEED * seconds));
+        }
+      }
+      camera.rotation.set(walk.pitch, walk.yaw, 0, 'YXZ');
+      const rise = move.y;  // up and down along the world's vertical, the others along the view
+      move.y = 0;
+      move.applyQuaternion(camera.quaternion).setY(move.y + rise);
+      if (move.lengthSq()) camera.position.addScaledVector(move.normalize(), WALK_SPEED * walkDistance * walk.boost * (walk.fast ? WALK_FAST : 1) * seconds);
+    }
+    // Back to orbiting: around what is typically ahead, so that the view stays where the walk ended.
+    stopWalk() {
+      const {THREE, host, camera, controls, walk, walkDistance} = this.state;
+      walk.events.abort();
+      walk.hint.remove();
+      this.state.walk = null;
+      host.walkView = false;  // orbiting was chosen: it stays so if the viewer is released, even for a scene
+      camera.fov = ORBIT_FOV;
+      camera.updateProjectionMatrix();
+      controls.target.copy(camera.position).addScaledVector(camera.getWorldDirection(new THREE.Vector3()), walkDistance);
+      controls.enabled = true;
+      controls.update();
+      this.setWalkButton(false);
+      this.state.requestRender();
+    }
+    setWalkButton(walking) {
+      const button = this.state.host.querySelector('[data-mesh-action="walk"]');
+      if (!button) return;
+      button.setAttribute('aria-pressed', walking);
+      button.title = button.ariaLabel = walking ? 'Back to the Orbit View' : 'Walk Through the Scene';
     }
     refresh() {
       this.inView = MG.visible(this);
@@ -1011,6 +1187,12 @@ window.__meshGalleryNS = window.__meshGalleryNS || {};
       const state = this.state;
       if (!state) return;
       this.state = null;
+      if (state.walk) {
+        const {walk, camera, host, walkDistance} = state;
+        host.walkView = {position: camera.position.toArray(), yaw: walk.yaw, pitch: walk.pitch, boost: walk.boost, distance: walkDistance};
+        walk.events.abort();
+        walk.hint.remove();
+      }
       state.controls.removeEventListener('change', state.requestRender);
       state.controls.dispose();
       state.splat.dispose();
@@ -1055,8 +1237,9 @@ window.__meshGalleryNS = window.__meshGalleryNS || {};
       this.events = new AbortController();
       const viewer = this.viewer = this.querySelector('model-viewer, wangp-splat-viewer');
       this.playing = false;
-      const snapshot = this.querySelector('[data-mesh-action="snapshot"]');
+      const snapshot = this.querySelector('[data-mesh-action="snapshot"]'), walk = this.querySelector('[data-mesh-action="walk"]');
       if (snapshot) snapshot.disabled = true;
+      if (walk) walk.disabled = true;
       const status = this.status ||= this.appendChild(document.createElement('div'));
       status.className = 'mesh-viewer-status'; status.setAttribute('role', 'status');
       status.hidden = false; status.textContent = 'Loading 3D Asset…';
@@ -1071,6 +1254,7 @@ window.__meshGalleryNS = window.__meshGalleryNS || {};
         this.viewer = null;
         this.querySelector('[data-mesh-action="play"]').hidden = true;
         if (snapshot) snapshot.disabled = true;
+        if (walk) walk.disabled = true;
         status.hidden = false; status.textContent = message;
         const retry = document.createElement('button'); retry.type = 'button'; retry.textContent = 'Retry 3D';
         retry.onclick = () => {preview.replaceWith(replacement); this.start();};
@@ -1080,6 +1264,7 @@ window.__meshGalleryNS = window.__meshGalleryNS || {};
         if (!this.isConnected || this.viewer !== viewer) return;
         status.hidden = true;
         if (snapshot) snapshot.disabled = false;
+        if (walk) walk.disabled = false;
         const play = this.querySelector('[data-mesh-action="play"]');
         play.hidden = !viewer.availableAnimations?.length;
         setPlayButton(play, false);
@@ -1149,6 +1334,14 @@ window.__meshGalleryNS = window.__meshGalleryNS || {};
     container.playing = !container.playing;
     container.refresh();
     setPlayButton(button, container.playing);
+  });
+  document.addEventListener('click', event => {
+    const button = event.target.closest('.mesh-viewer [data-mesh-action="walk"]');
+    if (!button) return;
+    const viewer = button.closest('.mesh-viewer').querySelector('wangp-splat-viewer');
+    if (!viewer?.ready) return;  // not shown yet: this click shows it
+    if (viewer.state.walk) viewer.stopWalk();
+    else viewer.startWalk();
   });
   // Full screen: the viewer of the selected asset (both viewers follow their container's size)
   document.addEventListener('click', event => {
@@ -1308,6 +1501,7 @@ class WorldGallery(StripGallery):
         manifest = cls.read_manifest(path)
         poster = f' poster="{cls._poster(path)}"'
         from shared.gradio.world_explorer import explorer_choices, explorer_menus, world_model_available
+        from shared.utils.world_exploration import start_settings
         if not world_model_available(manifest):  # its model was removed or disabled: the world's video plays, without the explorer
             return f"""<wangp-world-viewer class="world-viewer" data-world="{html.escape(path)}" data-video="{video_url}" style="height:{cls.viewer_height}px">
 <video class="world-video" src="{video_url}"{poster} autoplay loop muted playsinline></video>
@@ -1323,6 +1517,13 @@ class WorldGallery(StripGallery):
         move_frames = {value: frames for value, _, frames in menus["seconds"]}
         seconds = "".join(f'<option value="{value}" data-frames="{frames}"{" selected" if value == chosen["seconds"] else ""}>{label}</option>' for value, label, frames in menus["seconds"])
         steps = "".join(f'<option value="{value}"{" selected" if value == chosen["steps"] else ""}>{label}</option>' for value, label in menus["steps"])
+        start_setting = ""
+        for setting in start_settings(menus):  # the model settings offered before Explore
+            selected = menus["task"].get("custom_settings", {}).get(setting["id"], setting["default"])
+            options = "".join(f'<option value="{html.escape(value)}"{" selected" if value == selected else ""}>{html.escape(label)}</option>'
+                              for label, value in setting["choices"])
+            start_setting += (f'<label class="world-start-setting" data-setting="{html.escape(setting["id"])}" title="{html.escape(setting["info"])}">'
+                              f'{html.escape(setting["name"])} <select>{options}</select></label>')
         # the Memory menu: a list drawn inside the viewer (a native menu with these labels leaves the window); the hidden select keeps the
         # value, its options the data the labels are made from (WangpWorld.memoryLabels: moves of the chosen length)
         memory = "".join(f'<option value="{value}" data-seconds="{video_seconds}" data-needs="{needs}"{" selected" if value == chosen["memory"] else ""}></option>'
@@ -1333,7 +1534,7 @@ class WorldGallery(StripGallery):
         memory_items = "".join(f'<div role="option" data-value="{value}" aria-selected="{str(value == chosen["memory"]).lower()}">{moves(value)} ({video_seconds} s) · {needs}</div>'
                                for value, video_seconds, needs in menus["memory"])
         event_box = '<form class="world-event"><input type="text" placeholder="Type something that happens, then Enter" aria-label="World Event"></form>' if "event" in menus["controls"] else ""
-        return f"""<wangp-world-viewer class="world-viewer" data-world="{html.escape(path)}" data-video="{video_url}" data-controls="{html.escape(json.dumps(cls._controls_layout(menus["controls"])))}" style="height:{cls.viewer_height}px">
+        return f"""<wangp-world-viewer class="world-viewer" data-world="{html.escape(path)}" data-video="{video_url}" data-controls="{html.escape(json.dumps({**cls._controls_layout(menus["controls"]), "queue": bool(menus.get("queue_moves"))}))}" style="height:{cls.viewer_height}px">
 <video class="world-video" src="{video_url}"{poster} autoplay loop muted playsinline></video>
 <div class="world-hud" aria-live="polite"><span class="world-status"></span><span class="world-keys"></span></div>
 {event_box}
@@ -1343,6 +1544,7 @@ class WorldGallery(StripGallery):
 <div class="world-viewer-actions" role="group" aria-label="World Actions">
 <div class="world-actions-row">
 <label class="world-seconds" title="Length of each move">Move <select aria-label="Move Length">{seconds}</select></label>
+{start_setting}
 <label class="world-steps" title="Quality of the moves: fewer denoising steps answer faster"{" hidden" if len(menus["steps"]) < 2 else ""}>Quality <select aria-label="Move Quality">{steps}</select></label>
 <div class="world-memory" title="{html.escape(menus["memory_title"])}"{" hidden" if len(menus["memory"]) < 2 else ""}>Memory <select aria-label="Move Memory" hidden>{memory}</select><button type="button" class="world-memory-button" aria-haspopup="listbox">{moves(chosen["memory"])}</button><div class="world-memory-list" role="listbox" hidden><div class="world-memory-note">Memory needs at this world's {manifest["width"]}x{manifest["height"]}, memory profile {menus["memory_profile"]["profile"]}</div>{memory_items}</div></div>
 <a href="{html.escape(gradio_file_url(path))}" download="{name}" title="Download the World File" aria-label="Download {name}">{cls._icon("download")}</a>
@@ -1380,12 +1582,15 @@ window.WangpWorld = window.WangpWorld || (function () {
   const learned = {};  // key name -> label of this keyboard, kept from one exploration to the next
   let session = null;  // {viewer, path, layout, held, pressed, busy, ready, text, seconds, steps, memory, moves}
   let requests = 0;  // numbers every request: two identical moves in a row must still change the textbox value
+  const MAX_QUEUED_MOVES = 8, MOVES_AHEAD = 2, HOLD_MS = 400, ESC_TWICE_MS = 400;
 
   function send(payload) {
-    const box = document.querySelector('#wangp_world_request textarea, #wangp_world_request input');
+    const endpoint = payload.action === 'retire' ? 'wangp_world_retired' : 'wangp_world_request';
+    const box = payload.async_clip ? session.moveInputs[(payload.seq - 1) % session.moveInputs.length]
+                                  : document.querySelector('#' + endpoint + ' textarea, #' + endpoint + ' input');
     if (!box) return;
     const proto = box.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    Object.getOwnPropertyDescriptor(proto, 'value').set.call(box, JSON.stringify({...payload, request: ++requests}));
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(box, JSON.stringify({viewer: session?.id, ...payload, request: ++requests}));
     box.dispatchEvent(new Event('input', {bubbles: true}));
   }
   function status(text) { if (session) session.viewer.querySelector('.world-status').textContent = text; }
@@ -1393,7 +1598,7 @@ window.WangpWorld = window.WangpWorld || (function () {
   function fill(text) { return text.replace(/\{(\w+)\}/g, (_, key) => label(key)); }
   function hold() { return session.layout.hint.map(fill).join(', '); }
   function showHelp() {
-    session.viewer.querySelector('.world-help').textContent = [...session.layout.help.map(fill), 'G: GPU Stats', 'H: Hide Controls', 'Esc: Leave'].join(' · ');
+    session.viewer.querySelector('.world-help').textContent = [...session.layout.help.map(fill), 'G: GPU Stats', 'H: Hide Controls', 'Esc: Leave', 'Esc Esc: Pause'].join(' · ');
   }
   function showStats() {
     // live GPU / RAM (refreshed every second while shown), then the last move's memory and timing
@@ -1461,40 +1666,112 @@ window.WangpWorld = window.WangpWorld || (function () {
       if (session === current) showHelp();
     }).catch(() => {});
   }
-  function showClip(url) {
+  function showClip(url, id) {
     // the clips are shown one after the other, each in full: a clip that arrives while the previous one still waits for its turn (a model
     // faster than playback) queues behind it instead of replacing it
-    const viewer = session.viewer;
-    session.clips = (session.clips || Promise.resolve()).then(() => presentClip(viewer, url));
+    const current = session;
+    current.clips = (current.clips || Promise.resolve()).then(() => presentClip(current, url, id));
   }
-  function presentClip(viewer, url) {
-    // the clip loads in a hidden second video and replaces the shown one once loaded and once the shown clip has ended: no blank frame.
-    // The hidden video never plays before its turn: the world's own video, which serves as the second one from the second move on,
-    // autoplays, and would otherwise run the clip while hidden and show it from its middle or its end
-    if (!session || session.viewer !== viewer) return;
-    const shown = viewer.querySelector('.world-video:not(.world-buffer)');
-    let next = viewer.querySelector('.world-video.world-buffer');
-    if (!next) {
-      next = document.createElement('video');
-      next.className = 'world-video world-buffer'; next.muted = true; next.playsInline = true;
-      shown.after(next);
-    }
-    next.autoplay = false; next.loop = false;
-    const loaded = new Promise((resolve) => { next.addEventListener('loadeddata', resolve, {once: true}); next.addEventListener('error', resolve, {once: true}); });
-    const ended = shown.ended || shown.paused ? Promise.resolve() : new Promise((resolve) => shown.addEventListener('ended', resolve, {once: true}));
-    next.src = url;
-    return Promise.all([loaded, ended]).then(() => {
-      if (!session || session.viewer !== viewer || next.getAttribute('src') !== url || next.error) return;
-      shown.pause(); shown.classList.add('world-buffer'); next.classList.remove('world-buffer');
-      next.play().catch(() => {});
+  function lastFrameShown(video) {
+    // resolves when the video's last frame has been on screen for one frame: its 'ended' event comes later (a visible hitch between
+    // clips). The gallery video is already at the world's end; a move may still be starting or paused by the viewer.
+    return new Promise((resolve) => {
+      if (video === session.worldVideo || video.ended) { resolve(); return; }
+      video.addEventListener('ended', resolve, {once: true});
+      if (!video.requestVideoFrameCallback) return;
+      let previous = null;
+      const check = (now, meta) => {
+        const step = previous === null || meta.mediaTime <= previous ? 1 / 24 : meta.mediaTime - previous;
+        previous = meta.mediaTime;
+        if (meta.mediaTime + step * 1.5 >= video.duration) setTimeout(resolve, step * 1000);
+        else video.requestVideoFrameCallback(check);
+      };
+      video.requestVideoFrameCallback(check);
     });
+  }
+  async function presentClip(current, url, id) {
+    if (session !== current) return;
+    const shown = current.viewer.querySelector('.world-video:not(.world-buffer)');
+    // A reused video can paint its poster or its previous source at a join. Give each move its own
+    // poster-free video and prepare its first frame underneath the outgoing clip.
+    const next = document.createElement('video');
+    next.className = 'world-video world-buffer'; next.muted = true; next.playsInline = true; next.preload = 'auto';
+    shown.before(next);
+    const ready = new Promise((resolve) => {
+      next.addEventListener('error', resolve, {once: true});
+      if (next.requestVideoFrameCallback) next.requestVideoFrameCallback(resolve);
+      else next.addEventListener('loadeddata', resolve, {once: true});
+    });
+    const ended = lastFrameShown(shown);
+    next.src = url;
+    await Promise.all([ready, ended]);
+    await current.resumed;
+    if (session !== current) return;
+    if (next.error) { next.remove(); return; }
+    shown.pause(); shown.remove();
+    next.classList.remove('world-buffer');
+    next.play().catch(() => {});
+    if (shown !== current.worldVideo) {
+      shown.removeAttribute('src'); shown.load();  // release the outgoing MP4 after its replacement is on screen
+      current.retiredThrough = id - 1;
+      if (!current.retireTimer) current.retireTimer = setTimeout(() => {
+        current.retireTimer = null;
+        if (session === current) send({action: 'retire', path: current.path, through: current.retiredThrough});
+      }, 150);
+    }
   }
   function showKeys() {
     if (!session) return;
-    session.viewer.querySelector('.world-keys').textContent = [...session.held].map(label).join(' ');
+    const queued = session.queue.map((keys) => keys.map(label).join('+'));
+    session.viewer.querySelector('.world-keys').textContent = [...session.held].map(label).join(' ') + (queued.length ? ' · next: ' + queued.join(' ') : '');
+  }
+  function sendAhead() {
+    // a model whose menus queue moves (queue_moves): up to MOVES_AHEAD moves on their way, so that the model starts the next one as soon
+    // as a move is generated, while its clip is written for the viewer. Keys pressed during a move make the next moves, in order; a key
+    // held for HOLD_MS keeps the walk going (a tap makes one move)
+    // One additional move can be encoding while two generation requests are in flight. Bound raw frames when the disk falls behind.
+    while (session.generating.size < MOVES_AHEAD && session.seq - session.nextClip + 1 < session.moveInputs.length) {
+      const queued = session.queue.length ? session.queue.shift() : null;
+      const held = session.held.size && Date.now() - session.heldSince >= HOLD_MS ? [...session.held] : null;
+      const keys = queued || (session.seq >= session.nextClip ? held : [...new Set([...session.held, ...session.pressed])]) || [], text = session.text;
+      if (!keys.length && !text) {
+        if (session.seq < session.nextClip) status(session.moves ? '' : 'Hold ' + hold());
+        if (session.held.size && !session.holdTimer) session.holdTimer = setTimeout(() => { if (session) { session.holdTimer = null; maybeMove(); } }, HOLD_MS);
+        break;
+      }
+      const seq = ++session.seq;
+      session.generating.add(seq); session.pressed.clear(); session.text = '';
+      status(text ? 'Generating: ' + text : 'Generating…');
+      send({action: 'move', path: session.path, keys: keys.join('+'), text: text, seconds: session.seconds, steps: session.steps, memory: session.memory, seq, async_clip: true});
+    }
+    showKeys();
+  }
+  function pause() {
+    // double Esc: the moves still to send are dropped (those already sent finish and wait), the shown clip pauses until a move key
+    if (session.resumed) return;
+    session.queue = []; session.held.clear(); session.pressed.clear(); session.text = '';
+    clearTimeout(session.holdTimer); session.holdTimer = null;
+    session.resumed = new Promise((resolve) => { session.resume = resolve; });
+    const shown = session.viewer.querySelector('.world-video:not(.world-buffer)');
+    if (shown) shown.pause();
+    status('Paused: press a move key to go on, Esc to leave');
+    showKeys();
+  }
+  function resume() {
+    const resolve = session.resume;
+    session.resumed = session.resume = null;
+    const shown = session.viewer.querySelector('.world-video:not(.world-buffer)');
+    if (shown !== session.worldVideo && !shown.ended) shown.play().catch(() => {});
+    status('');
+    resolve();
+  }
+  function lockEscape() {
+    // in full screen Esc would leave it at once: kept for the explorer's own Esc / double Esc (a long press still leaves full screen)
+    if (navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock(['Escape']).catch(() => {});
   }
   function maybeMove() {
-    if (!session || !session.ready || session.busy || session.replay) return;
+    if (!session || !session.ready || session.busy || session.replay || session.resumed) return;
+    if (session.layout.queue) { sendAhead(); return; }
     const keys = [...new Set([...session.held, ...session.pressed])], text = session.text;
     if (!keys.length && !text) { status(session.moves ? '' : 'Hold ' + hold()); return; }
     session.busy = true; session.pressed.clear(); session.text = '';
@@ -1515,6 +1792,13 @@ window.WangpWorld = window.WangpWorld || (function () {
       return;
     }
     if (event.target.closest && event.target.closest('.world-event')) return;  // typing an event
+    if (event.code === 'Escape') {  // Esc leaves; twice quickly, the queued moves are dropped and the view pauses (a move key goes on)
+      event.preventDefault(); event.stopPropagation();
+      if (event.type !== 'keydown' || event.repeat) return;
+      if (session.escTimer) { clearTimeout(session.escTimer); session.escTimer = null; pause(); }
+      else session.escTimer = setTimeout(() => { if (session) { session.escTimer = null; leave(); } }, ESC_TWICE_MS);
+      return;
+    }
     if (event.code === 'KeyH' || event.code === 'KeyG') {
       event.preventDefault(); event.stopPropagation();
       if (event.type === 'keydown' && !event.repeat) {
@@ -1530,69 +1814,91 @@ window.WangpWorld = window.WangpWorld || (function () {
       learned[key] = event.key.toUpperCase();
       showHelp();
     }
-    if (event.type === 'keydown') { session.held.add(key); session.pressed.add(key); maybeMove(); }
+    if (event.type === 'keydown') {
+      if (session.resumed) resume();
+      if (!session.held.size) session.heldSince = Date.now();
+      session.held.add(key); session.pressed.add(key);
+      if (session.layout.queue && session.seq >= session.nextClip && !event.repeat && session.queue.length < MAX_QUEUED_MOVES) session.queue.push([...session.held]);
+      maybeMove();
+    }
     else session.held.delete(key);
     showKeys();
   }
-  function onFullscreen() { if (session && document.fullscreenElement !== session.viewer) leave(); }
+  function onFullscreen() { if (session?.enteredFullscreen && document.fullscreenElement !== session.viewer) leave(); }
   function start(viewer) {
     if (session) leave();
     const choice = (name) => viewer.querySelector('.world-' + name + ' select').value;
-    session = {viewer: viewer, path: viewer.dataset.world, layout: JSON.parse(viewer.dataset.controls), held: new Set(), pressed: new Set(), busy: true, ready: false, text: '',
+    const video = viewer.querySelector('.world-video');  // restored to the gallery on leaving
+    const moveInputs = Array.from(document.querySelectorAll('[id^="wangp_world_move_"]'), el => el.querySelector('textarea, input'));
+    session = {id: Math.random().toString(36).slice(2), viewer: viewer, worldVideo: video, path: viewer.dataset.world, layout: JSON.parse(viewer.dataset.controls), moveInputs, held: new Set(), pressed: new Set(), queue: [], generating: new Set(), seq: 0, nextClip: 1, clipUrls: {}, heldSince: 0, holdTimer: null, busy: true, ready: false, text: '',
                seconds: parseFloat(choice('seconds')), steps: parseInt(choice('steps')), memory: parseInt(choice('memory')), moves: 0};
     viewer.classList.add('exploring');
-    const video = viewer.querySelector('.world-video');  // the exploration continues from the world's last frame
     video.loop = false; video.pause();
-    // once the world's video is known: this element shows the clips later, which must not be moved to their end
-    const world = video.getAttribute('src');
-    const toEnd = () => { if (session && session.viewer === viewer && video.getAttribute('src') === world) video.currentTime = Math.max(0, video.duration - 0.05); };
+    const toEnd = () => { video.currentTime = Math.max(0, video.duration - 0.05); };
     if (isFinite(video.duration)) toEnd();
-    else video.addEventListener('loadedmetadata', toEnd, {once: true});
+    else if (viewer.dataset.video) video.addEventListener('loadedmetadata', toEnd, {once: true});
     document.addEventListener('keydown', onKey, true);
     document.addEventListener('keyup', onKey, true);
     document.addEventListener('fullscreenchange', onFullscreen);
     showHelp();
     learnLayout();
-    if (viewer.requestFullscreen) viewer.requestFullscreen().catch(() => {});
+    const current = session;
+    if (viewer.requestFullscreen) viewer.requestFullscreen().then(() => {
+      if (session === current && document.fullscreenElement === viewer) { current.enteredFullscreen = true; lockEscape(); }
+    }).catch(() => {});
     status('Preparing the world… (the model loads the first time)');
-    send({action: 'start', path: session.path, seconds: session.seconds, steps: session.steps, memory: session.memory});
+    const startSettings = Object.fromEntries([...viewer.querySelectorAll('.world-start-setting')].map(label => [label.dataset.setting, label.querySelector('select').value]));
+    send({action: 'start', path: session.path, seconds: session.seconds, steps: session.steps, memory: session.memory,
+          ...(Object.keys(startSettings).length && {start_settings: startSettings})});
   }
-  function leave(suspend = false) {
+  function leave() {
     if (!session) return;
     if (session.replay) stopReplay();
     const current = session;
     session = null;
-    clearTimeout(current.errorTimer);
+    clearTimeout(current.errorTimer); clearTimeout(current.holdTimer); clearTimeout(current.escTimer); clearTimeout(current.retireTimer);
+    if (current.resume) current.resume();
+    if (navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock();
     refreshStats();
     document.removeEventListener('keydown', onKey, true);
     document.removeEventListener('keyup', onKey, true);
     document.removeEventListener('fullscreenchange', onFullscreen);
     current.viewer.classList.remove('exploring', 'world-ui-hidden', 'world-ready', 'world-stats-shown');
-    const [video, ...buffers] = current.viewer.querySelectorAll('.world-video');
-    buffers.forEach((buffer) => buffer.remove());
-    video.classList.remove('world-buffer');
-    video.loop = true; video.autoplay = !suspend;
-    if (!suspend && current.viewer.dataset.video) video.src = current.viewer.dataset.video;
-    if (!suspend && window.__meshGalleryNS.visible(current.viewer)) video.play().catch(() => {});
-    else video.pause();
+    const video = current.worldVideo;
+    current.viewer.querySelectorAll('.world-video').forEach((clip) => { if (clip !== video) clip.remove(); });
+    if (video.parentNode !== current.viewer) current.viewer.prepend(video);
+    // The gallery keeps its own video at the end of the world, including its poster for a world saved without video.
+    video.loop = true; video.autoplay = false;
+    video.pause();
     if (document.fullscreenElement === current.viewer) document.exitFullscreen().catch(() => {});
-    send({action: 'leave', path: current.path});
+    send({action: 'leave', path: current.path, viewer: current.id});
   }
   function onResponse(value) {
     let response;
     try { response = JSON.parse(value || '{}'); } catch (error) { return; }
-    if (!session || response.path !== session.path) return;
+    if (!session || response.path !== session.path || (response.viewer && response.viewer !== session.id)) return;
     if (response.action === 'ready') {
       session.ready = true; session.busy = false;
       session.viewer.classList.add('world-ready');
       status('Ready: hold ' + hold());
       refreshStats();
       maybeMove();
+    } else if (response.action === 'generated') {
+      if (session.generating.delete(response.seq)) maybeMove();
     } else if (response.action === 'clip') {
-      session.busy = false; session.moves += 1;
-      showClip(response.url);
-      if (response.stats) { session.moveStats = session.live = response.stats; showStats(); }
-      status('');
+      if (response.seq != null && (response.seq < session.nextClip || session.clipUrls[response.seq])) return;
+      session.moves += 1;
+      if (response.seq == null) { session.busy = false; showClip(response.url, response.clip_id); }
+      else {  // moves sent ahead: their clips are shown in their order, whatever order their answers come in
+        session.generating.delete(response.seq); session.clipUrls[response.seq] = response.url;
+        while (session.clipUrls[session.nextClip]) { showClip(session.clipUrls[session.nextClip], session.nextClip); delete session.clipUrls[session.nextClip++]; }
+      }
+      if (response.stats && (!session.moveStats || response.stats.moves >= session.moveStats.moves)) {
+        session.moveStats = response.stats;
+        if (response.stats.ram_total_gb != null) session.live = response.stats;
+        showStats();
+      }
+      status(session.generating.size ? 'Generating…' : '');
       maybeMove();
     } else if (response.action === 'saved') {
       session.busy = false;
@@ -1615,7 +1921,7 @@ window.WangpWorld = window.WangpWorld || (function () {
   }
   function render(record) {
     // the world's own video and the moves made so far, decoded by the model: recorded in the Video gallery, or replayed here
-    if (!session || !session.ready || session.busy || session.replay) return;
+    if (!session || !session.ready || session.busy || session.seq >= session.nextClip || session.replay) return;
     if (!record && session.replayUrl && session.replayMoves === session.moves) { startReplay(session.replayUrl); return; }
     session.busy = true;
     status(record ? 'Recording the video of the world and your moves…' : 'Preparing the replay…');
@@ -1636,7 +1942,7 @@ window.WangpWorld = window.WangpWorld || (function () {
     if (!session || !session.replay) return;
     session.replay.remove();
     session.replay = null;
-    if (navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock();
+    lockEscape();  // the explorer keeps its Esc
     status('');
     maybeMove();
   }
@@ -1653,7 +1959,7 @@ window.WangpWorld = window.WangpWorld || (function () {
   });
   function saveWorld() {
     // the world and the moves made so far, as a new world of the Worlds gallery (shown there once the viewer leaves)
-    if (!session || !session.ready || session.busy || session.replay) return;
+    if (!session || !session.ready || session.busy || session.seq >= session.nextClip || session.replay) return;
     if (!session.moves) { status('Make a move first: the saved world is this world followed by your moves'); return; }
     session.busy = true;
     status('Saving the world and your moves…');
@@ -1704,7 +2010,7 @@ window.WangpWorld = window.WangpWorld || (function () {
     connectedCallback() {queueMicrotask(() => {if (this.isConnected) this.refresh();});}
     disconnectedCallback() { this.suspend(); }
     suspend() {
-      if (session?.viewer === this) leave(true);
+      if (session?.viewer === this) leave();
       this.querySelectorAll('video').forEach(video => {video.pause(); video.removeAttribute('src'); video.load();});
       this.suspended = true;
     }

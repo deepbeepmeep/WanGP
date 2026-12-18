@@ -402,7 +402,9 @@ class MagicMaskUI:
     @staticmethod
     def get_css():
         return r"""
+@keyframes wangp-mask-anchor-ready { from { --mask-ready: 0; } to { --mask-ready: 1; } }
 .wangp-magic-mask-anchor {
+    animation: wangp-mask-anchor-ready 1ms;
     position: relative;
     gap: 0 !important;
     padding: 0 !important;
@@ -898,8 +900,6 @@ class MagicMaskUI:
         return "const WMM_WAND_SVG = " + json.dumps(WAND_ICON_SVG) + ";\n" + r"""
 window.__wangpMagicMaskNS = window.__wangpMagicMaskNS || {};
 const WMM = window.__wangpMagicMaskNS;
-WMM.init = WMM.init || false;
-WMM.observer = WMM.observer || null;
 WMM.raf = WMM.raf || null;
 WMM.interval = WMM.interval || null;
 if (WMM.interval) {
@@ -940,6 +940,7 @@ WMM.findImageEditorToolbar = function (editor) {
     let bestScore = -Infinity;
     const candidates = new Map();
     editor.querySelectorAll('button').forEach((button) => {
+        if (synthetic?.contains(button)) return;
         let node = button.parentElement;
         for (let depth = 0; node && node !== editor && depth < 5; depth += 1, node = node.parentElement) {
             candidates.set(node, node.querySelectorAll('button').length);
@@ -1051,31 +1052,6 @@ WMM.positionOpenMagicMaskPopups = function () {
     document.querySelectorAll('.wangp-magic-mask-panel:not(.hide)').forEach((panel) => WMM.positionMagicMaskPopup(panel));
 };
 
-WMM.decoratePopupShells = function () {
-    document.querySelectorAll('.wangp-magic-mask-titlebar').forEach((titlebar) => titlebar.setAttribute('data-wangp-model-info-drag', ''));
-    document.querySelectorAll('.wangp-magic-mask-close').forEach((closeButton) => closeButton.setAttribute('data-wangp-model-info-close', ''));
-};
-
-WMM.decorateWandTriggers = function () {
-    document.querySelectorAll('.wangp-magic-mask-trigger').forEach((trigger) => {
-        const button = trigger.matches('button') ? trigger : trigger.querySelector('button');
-        if (!button || button.querySelector('svg')) return;
-        button.innerHTML = WMM_WAND_SVG;
-        button.setAttribute('aria-label', 'Magic Mask');
-        button.title = 'Magic Mask';
-    });
-};
-
-WMM.installOverlayTriggerPatch = function () {
-    document.querySelectorAll('.wangp-magic-mask-trigger--overlay').forEach((trigger) => {
-        if (trigger.dataset.wangpMagicMaskOverlayBound === '1') return;
-        trigger.dataset.wangpMagicMaskOverlayBound = '1';
-        trigger.addEventListener('click', () => {
-            WMM.openMagicMaskPanelInAnchor(trigger.closest('.wangp-magic-mask-anchor'));
-        }, true);
-    });
-};
-
 WMM.findImageEditorForTrigger = function (trigger) {
     const roots = [
         trigger.closest('.wangp-magic-mask-anchor--image-editor'),
@@ -1097,73 +1073,112 @@ WMM.findImageEditorForTrigger = function (trigger) {
     return previousEditors.pop() || null;
 };
 
-WMM.mountImageEditorTriggers = function () {
-    const anchors = [...document.querySelectorAll('.wangp-magic-mask-anchor')];
-    const triggers = [...document.querySelectorAll('.wangp-magic-mask-trigger')];
-    const targets = [...anchors, ...triggers];
-    if (targets.length !== WMM.observedTargets.length || targets.some((node, index) => node !== WMM.observedTargets[index])) {
-        WMM.observer.disconnect();
-        anchors.forEach(anchor => WMM.observer.observe(anchor, {childList: true, subtree: true}));
-        triggers.forEach(trigger => WMM.observer.observe(trigger, {attributes: true, attributeFilter: ['class', 'hidden', 'disabled']}));
-        WMM.observedTargets = targets;
+const maskAnchors = new Set(), pendingMaskAnchors = new Set();
+function updateMaskAnchor(anchor) {
+    const trigger = anchor.querySelector('.wangp-magic-mask-trigger');
+    if (!trigger) return;
+    if (trigger.classList.contains('wangp-magic-mask-trigger--overlay')) {
+        const button = trigger.matches('button') ? trigger : trigger.querySelector('button');
+        if (button && !button.querySelector('svg')) {
+            button.innerHTML = WMM_WAND_SVG;
+            button.setAttribute('aria-label', 'Magic Mask');
+            button.title = 'Magic Mask';
+        }
+        return;
     }
-    WMM.decoratePopupShells();
-    WMM.decorateWandTriggers();
-    WMM.installOverlayTriggerPatch();
-    document.querySelectorAll('.wangp-magic-mask-trigger--editor').forEach((trigger) => {
-        const anchor = trigger.closest('.wangp-magic-mask-anchor--image-editor') || trigger.parentElement || document.body;
-        if (trigger.classList.contains('hidden') || !!trigger.closest('.hidden') || !!trigger.closest('.hide') || !WMM.isVisible(anchor)) return;
-        const editor = WMM.findImageEditorForTrigger(trigger);
-        if (!editor || !trigger) return;
-        const toolbar = WMM.findImageEditorToolbar(editor);
-        if (!toolbar) {
-            return;
-        }
-        anchor.querySelectorAll('.wangp-magic-mask-toolbar-button').forEach((button) => {
-            if (button.parentElement !== toolbar) button.remove();
-        });
-        let toolbarButton = toolbar.querySelector('.wangp-magic-mask-toolbar-button');
-        if (!toolbarButton) {
-            toolbarButton = document.createElement('button');
-            toolbarButton.type = 'button';
-            toolbarButton.className = 'wangp-magic-mask-toolbar-button';
-            toolbarButton.setAttribute('aria-label', 'Magic Mask');
-            toolbarButton.setAttribute('title', 'Magic Mask');
-            toolbarButton.innerHTML = WMM_WAND_SVG;
-            toolbar.appendChild(toolbarButton);
-        }
-        toolbar.classList.add('wangp-magic-mask-toolbar');
-        toolbarButton.hidden = trigger.classList.contains('hidden') || !!trigger.closest('.hidden');
-        toolbarButton.disabled = trigger.disabled;
-        const needsImage = /Upload an image/i.test(editor.innerText || '') && /select the draw tool to start/i.test(editor.innerText || '');
-        toolbarButton.classList.toggle('wangp-magic-mask-unavailable', needsImage);
-        toolbarButton.title = needsImage ? 'Magic Mask needs a control image' : 'Magic Mask';
-        toolbarButton.onclick = (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            if (needsImage) return;
-            trigger.click();
-        };
+    if (!trigger.classList.contains('wangp-magic-mask-trigger--editor')) return;
+    if (trigger.closest('.hidden, .hide, [hidden]') || !WMM.isVisible(anchor)) {
+        const button = anchor.querySelector('.wangp-magic-mask-toolbar-button');
+        if (button) button.hidden = true;
+        return;
+    }
+    const editor = WMM.findImageEditorForTrigger(trigger);
+    if (!editor) return;
+    const toolbar = WMM.findImageEditorToolbar(editor);
+    if (!toolbar) return;
+    anchor.querySelectorAll('.wangp-magic-mask-toolbar-button').forEach((button) => {
+        if (button.parentElement !== toolbar) button.remove();
     });
-};
+    let toolbarButton = toolbar.querySelector('.wangp-magic-mask-toolbar-button');
+    if (!toolbarButton) {
+        toolbarButton = document.createElement('button');
+        toolbarButton.type = 'button';
+        toolbarButton.className = 'wangp-magic-mask-toolbar-button';
+        toolbarButton.setAttribute('aria-label', 'Magic Mask');
+        toolbarButton.setAttribute('title', 'Magic Mask');
+        toolbarButton.innerHTML = WMM_WAND_SVG;
+        toolbar.appendChild(toolbarButton);
+    }
+    toolbar.classList.add('wangp-magic-mask-toolbar');
+    toolbarButton.hidden = false;
+    toolbarButton.disabled = trigger.disabled;
+    const editorText = editor.innerText;
+    const needsImage = /Upload an image/i.test(editorText) && /select the draw tool to start/i.test(editorText);
+    toolbarButton.classList.toggle('wangp-magic-mask-unavailable', needsImage);
+    toolbarButton.title = needsImage ? 'Magic Mask needs a control image' : 'Magic Mask';
+    toolbarButton.onclick = (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (needsImage) return;
+        trigger.click();
+    };
+}
 
-WMM.scheduleMount = function () {
+function scheduleMaskAnchor(anchor) {
+    pendingMaskAnchors.add(anchor);
     if (WMM.raf) return;
     WMM.raf = requestAnimationFrame(() => {
         WMM.raf = null;
-        WMM.mountImageEditorTriggers();
+        for (const anchor of pendingMaskAnchors) {
+            if (anchor.isConnected) updateMaskAnchor(anchor);
+        }
+        pendingMaskAnchors.clear();
     });
-};
-
-if (!WMM.init) {
-    WMM.init = true;
-    WMM.observer = new MutationObserver(WMM.scheduleMount);
-    WMM.observedTargets = [];
-    window.addEventListener('resize', WMM.scheduleMount);
-    window.addEventListener('load', WMM.scheduleMount);
 }
+
+const maskObserver = new MutationObserver(records => {
+    for (const record of records) {
+        const target = record.target;
+        const anchor = target.closest('.wangp-magic-mask-anchor');
+        if (!anchor || pendingMaskAnchors.has(anchor) || target.closest('.wangp-magic-mask-panel')) continue;
+        if (record.type === 'attributes') {
+            if (!target.matches('.wangp-magic-mask-trigger')) continue;
+        } else {
+            // Installing the wand must not schedule its own installation again.
+            if (!record.removedNodes.length && [...record.addedNodes].every(node =>
+                node.matches?.('.wangp-magic-mask-toolbar-button, .wangp-magic-mask-synthetic-toolbar') ||
+                (node.matches?.('svg') && target.closest('.wangp-magic-mask-trigger--overlay')))) continue;
+            const trigger = anchor.querySelector('.wangp-magic-mask-trigger');
+            if (trigger?.closest('.hidden, .hide, [hidden]')) continue;
+            if (trigger?.classList.contains('wangp-magic-mask-trigger--overlay') && trigger.querySelector('svg')) continue;
+        }
+        scheduleMaskAnchor(anchor);
+    }
+});
+WMM.refreshAnchors = function () {
+    const anchors = document.getElementsByClassName('wangp-magic-mask-anchor');
+    if (anchors.length === maskAnchors.size && [...anchors].every(anchor => maskAnchors.has(anchor))) return;
+    maskObserver.disconnect();
+    const previous = new Set(maskAnchors);
+    maskAnchors.clear();
+    for (const anchor of anchors) {
+        maskAnchors.add(anchor);
+        maskObserver.observe(anchor, {childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'hidden', 'disabled']});
+        if (!previous.has(anchor)) scheduleMaskAnchor(anchor);
+    }
+};
+document.addEventListener('animationstart', event => {
+    if (event.animationName !== 'wangp-mask-anchor-ready') return;
+    if (!maskAnchors.has(event.target)) WMM.refreshAnchors();
+    scheduleMaskAnchor(event.target);
+});
+document.addEventListener('click', event => {
+    const trigger = event.target.closest('.wangp-magic-mask-trigger--overlay');
+    if (trigger) WMM.openMagicMaskPanelInAnchor(trigger.closest('.wangp-magic-mask-anchor'));
+}, true);
+window.addEventListener('resize', () => maskAnchors.forEach(scheduleMaskAnchor));
 WMM.installImageEditorFocusPatch();
-WMM.scheduleMount();
+WMM.refreshAnchors();
 """
 
     @staticmethod

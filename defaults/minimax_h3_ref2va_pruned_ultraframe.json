@@ -1,0 +1,26 @@
+{
+    "model": {
+        "name": "MiniMax H3 Ref2VA Pruned DWD UltraFrame 20B",
+        "architecture": "minimax_h3_ref2va_pruned",
+        "description": "1080p to 2K video with synchronized audio from text, reference images, or start and end images in 2 or 3 quick low-resolution steps (2 by default), a latent upscale, then one extra high-resolution step that delivers the frames directly, so there is no video decoding to wait for. Pick it for fast high-resolution videos with references; fine texture can differ slightly from a VAE decode. Community distillation by Relic Studios.",
+        "URLs": "minimax_h3_ref2va_pruned",
+        "modules": [
+            [
+                "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/minimax_h3_ref2va_ultraframe_dwd_bf16.safetensors",
+                "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/minimax_h3_ref2va_ultraframe_dwd_int8_convrot.safetensors"
+            ]
+        ],
+        "preload_URLs": [
+            "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/loras/minimax_h3_ref2va_ultraframe_dwd_lora_bf16.safetensors|%lora_dir"
+        ],
+        "latent_upscaler_file": "minimax_h3_latent_upscaler_lms_v0.1_bf16.safetensors",
+        "dwd_two_phase": true
+    },
+    "num_inference_steps": 2,
+    "num_inference_steps2": 1,
+    "guidance_phases": 2,
+    "sample_solver": "euler",
+    "resolution": "1920x1088",
+    "video_length": 124,
+    "prompt": "subject_definitions: N/A\nsummary: A moody neo-noir close-up of a detective in the rain who delivers one quiet line to the camera.\nretention_analysis: N/A\ndetailed_description: The target video is a five-second cinematic single take in a narrow alley at night. [Shot 1] A detective in a dark wool fedora and a wet trench coat stands under a dripping fire escape, lit by warm amber light from a doorway on one side and cool cyan neon on the other. Rain streaks through both colors. The camera pushes in slowly from a medium shot to a close-up as he lifts his eyes to the lens and says calmly (S1) <d>[English] Tell me the truth. Who sent you here tonight?</d> Water beads on the brim of his hat and runs down the collar of his coat; his breath fogs in the cold air.\noverall_soundscape: Steady rain on asphalt and metal, a gutter overflowing nearby, distant traffic, the quiet synchronized voice.\nnon_diegetic_music: A low, slow cello note under the rain."
+}

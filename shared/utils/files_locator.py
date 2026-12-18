@@ -1,6 +1,7 @@
 # Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from __future__ import annotations
 from functools import lru_cache
+import ntpath
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Iterable, List, Optional, Union
@@ -100,6 +101,16 @@ def _is_relative_down_path_cached(path: str) -> bool:
     if ".." in windows_path.parts or ".." in posix_path.parts:
         return False
     return any(part not in ("", ".") for part in path.replace("\\", "/").split("/"))
+
+def is_safe_filename(name: str) -> bool:
+    """A single file or folder name, safe to join on both Windows and POSIX."""
+    if not isinstance(name, str) or not name or name.endswith((" ", ".")):
+        return False
+    if any(char in '/\\:*?"<>|' or char < ' ' for char in name):
+        return False
+    # Python 3.13 moved the Windows device-name check from pathlib to ntpath.
+    return not (ntpath.isreserved(name) if hasattr(ntpath, "isreserved") else PureWindowsPath(name).is_reserved())
+
 
 def is_relative_down_path(path: Union[str, os.PathLike]) -> bool:
     """Return True for relative paths that cannot escape a base folder."""
@@ -208,6 +219,12 @@ def locate_folder(folder_name, error_if_none = True):
     return None
 
 
+def installed_copies(relative_path):
+    """All installed copies of one declared checkpoint path, including lower-priority roots."""
+    candidates = [relative_path] if os.path.isabs(relative_path) else [os.path.join(root, relative_path) for root in _checkpoints_paths]
+    return [candidate for candidate in candidates if os.path.isfile(candidate)]
+
+
 def locate_file(file_name, create_path_if_none = False, error_if_none = True, extra_paths = None):
     if file_name.startswith("http"):
         file_name = os.path.basename(file_name)
@@ -220,11 +237,14 @@ def locate_file(file_name, create_path_if_none = False, error_if_none = True, ex
             path = os.path.join(folder, file_name)
             if os.path.isfile(path):
                 return path
-            searched_locations.append(os.path.abspath(path))
-    
+            searched_locations.append(path)
+
     if create_path_if_none:
         return get_download_location(file_name)
-    if error_if_none: raise Exception(f"Unable to locate file '{file_name}', tried {searched_locations}")
+    if error_if_none:
+        if not os.path.isabs(file_name):
+            searched_locations = [os.path.abspath(path) for path in searched_locations]
+        raise Exception(f"Unable to locate file '{file_name}', tried {searched_locations}")
     return None
 
 def get_local_model_filename(model_filename, use_locator = True, extra_paths = None, lora_dir = None):

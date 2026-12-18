@@ -9,6 +9,9 @@ import sys
 from pathlib import Path
 
 
+COMPONENT_ENVIRONMENT = {"FLASH_ATTENTION_TRITON_AMD_ENABLE", "FLASH_ATTENTION_USE_SYSTEM_AITER", "AITER_USE_SYSTEM_TRITON", "AITER_TRITON_ONLY"}
+
+
 class CatalogError(ValueError):
     pass
 
@@ -97,19 +100,27 @@ def select_profile(data, key):
         raise CatalogError(f"Unknown hardware profile {key!r}; choose from {', '.join(data['gpu_profiles'])}") from None
 
 
+RDNA3_TARGETS = ("gfx1100", "gfx1101", "gfx1102", "gfx1103")
+RDNA4_TARGETS = ("gfx1200", "gfx1201")
+
+
 def kernel_variant(key, torch_key, python_key, amd_targets=()):
     """The existing installer's wheel-family routing, shared with planning."""
     if key in ("wgpkernels", "wgpkernels_cu128", "wgpkernels_rocm10"):
         key = {"cu130": "wgpkernels", "cu128": "wgpkernels_cu128", "rocm10": "wgpkernels_rocm10"}.get(torch_key)
     elif key in ("gguf", "gguf_cu128", "gguf_rocm10"):
         key = {("cu130", "3.11"): "gguf", ("cu128", "3.10"): "gguf_cu128", ("rocm10", "3.12"): "gguf_rocm10"}.get((torch_key, python_key))
-    if key in ("wgpkernels_rocm10", "gguf_rocm10") and not set(amd_targets).intersection(("gfx1200", "gfx1201")):
+    if key == "wgpkernels_rocm10" and not set(amd_targets).intersection(RDNA4_TARGETS):
+        return None
+    if key == "gguf_rocm10" and not set(amd_targets).intersection(RDNA3_TARGETS + RDNA4_TARGETS):
         return None
     return key
 
 
 def component_commands(data, group, key, platform=None, python_key=None, amd_targets=()):
     """Translate the catalog's supported pip recipes into argv and environment."""
+    if group == "sparge" and key in ("v010_cu128", "v010_cu13") and key not in data["components"][group] and "sparsegp" in data["components"][group]:
+        key = "sparsegp"
     try:
         entry = data["components"][group][key]
     except KeyError:
@@ -144,7 +155,7 @@ def component_commands(data, group, key, platform=None, python_key=None, amd_tar
             args.append(token)
         elif not args and re.fullmatch(r"[A-Z_][A-Z_0-9]*=.*", token):
             name, value = token.split("=", 1)
-            if name != "FLASH_ATTENTION_TRITON_AMD_ENABLE":
+            if name not in COMPONENT_ENVIRONMENT:
                 raise CatalogError(f"Unsupported recipe environment variable: {name}")
             environment[name] = value
         elif token in ("|", "||", ";", ">", ">>", "<") or "{pip}" in token or re.search(r"\{[a-z_]+\}", token):

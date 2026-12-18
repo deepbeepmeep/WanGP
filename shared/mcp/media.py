@@ -10,6 +10,7 @@ from mcp.types import ImageContent
 
 from shared.deepy import video_tools, vision
 from shared.utils.utils import get_video_info
+from shared.utils.svg_files import open_image
 
 INSPECTION_MODE_KEY, INSPECTION_MODES = "mcp_visual_inspection", ("agent", "wangp", "both")
 VIEW_MAX_IMAGES, VIEW_MAX_EDGE, VIEW_MAX_PIXELS = 32, 1024, 8 << 20
@@ -95,7 +96,7 @@ def view_images(records, *, times_s=None, frame_nos=None, range_s=None, count=8,
     images, decoded = [None] * len(selections), {}
     for index, (record, frame, _time) in enumerate(selections):
         if frame is None:
-            with Image.open(record["path"]) as source:
+            with open_image(record["path"]) as source:
                 images[index] = vision.prepare_inspection_image(source, max_edge=edge, bbox=bbox)
         else:
             decoded.setdefault(record["path"], []).append((index, frame))

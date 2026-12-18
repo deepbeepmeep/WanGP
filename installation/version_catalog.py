@@ -61,7 +61,28 @@ def validate_page(value, descriptor):
     return builds
 
 
-def write_catalog(builds, destination, first_commit):
+def latest_updates(readme):
+    """Keep the README's own dated releases separate from individual Git builds."""
+    notes = []
+    in_updates = False
+    for line in readme.splitlines():
+        if not in_updates:
+            in_updates = bool(re.fullmatch(r"##\s+(?:[^\w\s]+\s*)?Latest Updates\s*", line, re.I))
+        elif line.startswith("## "):
+            version = re.search(r"\bWanGP\s+v(\d+(?:\.\d+)+)\b", line, re.I)
+            if not version or len(notes) == 4:
+                break
+            notes.append({"version": version[1], "title": line[3:].strip(), "lines": []})
+        elif line.startswith(("# ", "See full changelog")):
+            break
+        elif notes:
+            notes[-1]["lines"].append(line)
+    for note in notes:
+        note["text"] = "\n".join(note.pop("lines")).strip()
+    return [note for note in notes if note["text"] and len(note["text"]) <= 32768 and len(note["title"]) <= 512]
+
+
+def write_catalog(builds, destination, first_commit, *, notes=None):
     destination = Path(destination)
     pages = []
     for offset in range(0, len(builds), PAGE_SIZE):
@@ -71,6 +92,8 @@ def write_catalog(builds, destination, first_commit):
         atomic_json(destination / "pages" / (descriptor["sha256"] + ".json"), page)
         pages.append(descriptor)
     index = validate_index({"schema_version": 1, "page_size": PAGE_SIZE, "minimum_version": MINIMUM_VERSION, "first_commit": first_commit, "head": builds[0]["commit"], "pages": pages})
+    if notes:
+        index["release_notes"] = notes
     atomic_json(destination / "index.json", index)
     return index
 
@@ -112,7 +135,12 @@ def update_catalog(root, destination, *, ref="HEAD", first_commit=FIRST_COMMIT):
         builds.append({"version": version, "commit": commit, "date": date, "message": message})
     if not builds and previous:
         return {"head": head, "added": 0, "builds": len(previous)}
-    write_catalog(builds + previous, destination, first_commit)
+    # Read one committed README per publication, even for a batch of builds.
+    # A fork without notes still has a usable build catalog.
+    readme = subprocess.run(["git", "-C", str(root), "show", head + ":README.md"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    notes = latest_updates(readme.stdout.decode("utf-8-sig", errors="replace")) if not readme.returncode else []
+    write_catalog(builds + previous, destination, first_commit, notes=notes)
     return {"head": head, "added": len(builds), "builds": len(builds) + len(previous)}
 
 

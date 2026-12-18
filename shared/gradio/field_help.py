@@ -336,7 +336,7 @@ def get_javascript():
             const targetId = row.getAttribute("data-wangp-prompt-tools-for") || "";
             const target = document.getElementById(targetId);
             const label = target?.querySelector('[data-testid="block-info"]');
-            if (!label) return;
+            if (!label || row.parentElement === label) return;
             movePopups(sourceRoot, row.querySelectorAll("[data-wangp-model-info-open]"));
             label.querySelectorAll(".wangp-prompt-tools-row[data-wangp-prompt-tools-for]").forEach((existing) => {
                 if (existing !== row && existing.getAttribute("data-wangp-prompt-tools-for") === targetId) existing.remove();

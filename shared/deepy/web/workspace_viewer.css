@@ -1,5 +1,5 @@
 /* Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) */
-html:has(.wangp-workspace-viewer[open]) {overflow:hidden;}
+html.wangp-workspace-viewer-open {overflow:hidden;}
 .wangp-workspace-viewer {box-sizing:border-box;position:fixed;inset:0;width:100vw;height:100dvh;max-width:none;max-height:none;margin:0;padding:0;border:0;background:var(--background-fill-primary,#f6f9fb);color:var(--body-text-color,#163d52);font:14px/1.4 system-ui;}
 .wangp-workspace-viewer[open] {display:flex;flex-direction:column;}
 .wangp-workspace-viewer * {box-sizing:border-box;}

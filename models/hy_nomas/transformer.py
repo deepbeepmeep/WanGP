@@ -123,7 +123,7 @@ class NomasDoubleBlock(nn.Module):
         def keep_value(value, group):
             writer.store(index, value, group.kv, values=True)
 
-        attention = joint_qkv_attention(streams, HEADS, HEAD_DIM, norm_rope, kv_prefix=None if history_kv is None else q8_prefix(*history_kv), norm_v=keep_value if write else None,
+        attention = joint_qkv_attention(streams, HEADS, HEAD_DIM, norm_rope, kv_prefix=None if history_kv is None else q8_prefix(*history_kv), norm_v=keep_value if write else None, sol3_suffix_tokens=txt.shape[0],
                                         attention_fn=_masked_attention(plan.classes) if plan.classes else None)
         if last and write:
             return
@@ -188,6 +188,10 @@ class HYNomasTransformer(nn.Module):
         self.extrinsics_embedding_camctrl = nn.Linear(CAMERA_DIM, CAMERA_DIM)
         self.c2ws_hidden_states_layer1 = nn.Linear(CAMERA_DIM, CAMERA_DIM)
         self.c2ws_hidden_states_layer2 = nn.Linear(CAMERA_DIM, CAMERA_DIM)
+        # These hold no weights themselves: their locks keep MMGP from rounding the float32 timestep to BF16 before the FP32 sinusoids,
+        # and the root's lock keeps the RoPE table FP32 (read in FP32 by the norm + RoPE op, as upstream); latents and camera poses are cast in forward
+        for module in (self, self.time_in, self.txt_in):
+            module._lock_dtype = torch.float32
 
     @staticmethod
     def _auto_preload_workload(args, kwargs):

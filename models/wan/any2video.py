@@ -11,7 +11,7 @@ import types
 import math
 from contextlib import contextmanager
 from functools import partial
-from mmgp import offload, transfer
+from mmgp import offload, runtime, transfer
 import torch
 import torch.nn as nn
 import torch.cuda.amp as amp
@@ -605,11 +605,11 @@ class WanAny2V:
             kiwi_state = build_kiwi_conditions(vae=self.vae, source_frames=input_frames, ref_images=kiwi_ref_images, width=width, height=height, batch_size=batch_size, device=self.device, dtype=self.dtype, source_embedder_file=self.kiwi_source_embedder_file, ref_embedder_file=self.kiwi_ref_embedder_file, vae_tile_size=VAE_tile_size)
             # the Qwen2.5-VL processor and vision code create their tensors on the default device
             with text_encoding_prompts(2 if any_guidance_at_all or NAG_scale > 1 else 1), torch.device(self.device):
-                context = self.kiwi_mllm.encode_from_inputs(input_prompt, input_frames, kiwi_ref_images, use_ref_image=self.kiwi_ref_embedder_file is not None, max_frames=16)
-                context = [context]
+                prompts = [input_prompt, n_prompt] if any_guidance_at_all or NAG_scale > 1 else [input_prompt]
+                contexts = self.kiwi_mllm.encode_from_inputs(prompts, input_frames, kiwi_ref_images, use_ref_image=self.kiwi_ref_embedder_file is not None, max_frames=16)
+                context = contexts[:1]
                 if any_guidance_at_all or NAG_scale > 1:
-                    context_null = self.kiwi_mllm.encode_from_inputs(n_prompt, input_frames, kiwi_ref_images, use_ref_image=self.kiwi_ref_embedder_file is not None, max_frames=16)
-                    context_null = [context_null]
+                    context_null = contexts[1:]
         else:
             text_len = self.model.text_len
             encode_fn = lambda prompts: self.text_encoder(prompts, self.device)
@@ -618,7 +618,7 @@ class WanAny2V:
                 prompts.append(n_prompt)
             if animate2:
                 prompts.append(alt_prompt.strip() or model_def["animate2_ref_prompt"])
-            contexts = iter(self.text_encoder_cache.encode(encode_fn, prompts, device=self.device))
+            contexts = iter(self.text_encoder_cache.encode(encode_fn, prompts, device=self.device, parallel=True))
             context = next(contexts).to(self.dtype)
             context = torch.cat([context, context.new_zeros(text_len -context.size(0), context.size(1)) ]).unsqueeze(0)
             if NAG_scale > 1 or any_guidance_at_all:      
@@ -1485,18 +1485,6 @@ class WanAny2V:
 
 
         clear_caches()
-        offload.shared_state["_chipmunk"] =  False
-        chipmunk = offload.shared_state.get("_chipmunk", False)        
-        if chipmunk:
-            self.model.setup_chipmunk()
-
-        offload.shared_state["_radial"] =  offload.shared_state["_attention"]=="radial"
-        radial = offload.shared_state.get("_radial", False)        
-        if radial and not animate2:
-            radial_cache = get_cache("radial")
-            from shared.radial_attention.attention import fill_radial_cache
-            fill_radial_cache(radial_cache, len(self.model.blocks), *target_shape[1:])
-
         # init denoising
         updated_num_steps= len(timesteps)
 
@@ -1715,7 +1703,11 @@ class WanAny2V:
                     }
 
                 latent_model_input = None
-                run_joint_pass = joint_pass or animate2 and any_guidance
+                # Boost only while it saves time with this model's residency (transfers not hidden behind a prediction's compute): else the
+                # predictions run one after the other, without holding all their activations at once
+                predictions = len(gen_args["x"]) if any_guidance else 1
+                boost = joint_pass and runtime.joint_pass_useful(trans, math.prod(target_shape[1:]) // math.prod(trans.patch_size), trans.dim, predictions)
+                run_joint_pass = boost or animate2 and any_guidance
                 if run_joint_pass and any_guidance:
                     ret_values = trans( **gen_args , **kwargs)
                     if self._interrupt:
@@ -1852,9 +1844,6 @@ class WanAny2V:
             latent_slice = latents[:, :, return_latent_slice].clone()
 
         x0 =latents.unbind(dim=0)
-
-        if chipmunk:
-            self.model.release_chipmunk() # need to add it at every exit when in prod
 
         if chrono_edit:
             if frame_num == 5 :

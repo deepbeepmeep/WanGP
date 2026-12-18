@@ -29,6 +29,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 USE_BF16_ROPE = os.environ.get("USE_BF16_ROPE", "0")
 from shared.attention import pay_attention
+from shared.utils.layerwise_encoding import run_together
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.generation import GenerationMixin
@@ -1190,9 +1191,12 @@ class Qwen3VLTextModel(Qwen3VLPreTrainedModel):
         visual_pos_masks: Optional[torch.Tensor] = None,
         deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
         return_mid_results_layers: Optional[list] = None,
+        prompts: Optional[list[dict]] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
-    ) -> Union[tuple, BaseModelOutputWithPast]:
+    ) -> Union[tuple, BaseModelOutputWithPast, list[BaseModelOutputWithPast]]:
         r"""
+        prompts (`list[dict]`, *optional*):
+            The arguments of several calls: each layer runs for all of them before the next one, and their outputs are returned.
         visual_pos_masks (`torch.Tensor` of shape `(batch_size, seqlen)`, *optional*):
             The mask of the visual positions.
         deepstack_visual_embeds (`list[torch.Tensor]`, *optional*):
@@ -1200,6 +1204,26 @@ class Qwen3VLTextModel(Qwen3VLPreTrainedModel):
             The feature is extracted from the different visual encoder layers, and fed to the decoder
             hidden states. It's from the paper DeepStack(https://arxiv.org/abs/2406.04334).
         """
+        if prompts is not None:
+            return run_together(self._encode(**arguments) for arguments in prompts)
+        inputs_embeds = [inputs_embeds] if torch.is_tensor(inputs_embeds) else inputs_embeds
+        return run_together([self._encode(input_ids, attention_mask, position_ids, past_key_values, inputs_embeds, use_cache, cache_position,
+                                          visual_pos_masks, deepstack_visual_embeds, return_mid_results_layers, **kwargs)])[0]
+
+    def _encode(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        past_key_values=None,
+        inputs_embeds=None,
+        use_cache=None,
+        cache_position=None,
+        visual_pos_masks=None,
+        deepstack_visual_embeds=None,
+        return_mid_results_layers=None,
+        **kwargs,
+    ):
         token_types = kwargs.pop("token_types", None)
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
@@ -1258,6 +1282,7 @@ class Qwen3VLTextModel(Qwen3VLPreTrainedModel):
 
         # decoder layers
         for layer_idx, decoder_layer in enumerate(self.layers):
+            yield
             if hasattr(decoder_layer.forward, "__wrapped__"):
                 layer_input = hidden_states
             else:

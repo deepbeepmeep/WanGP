@@ -1,12 +1,14 @@
 """Journaled managed installs, updates and rollback of source/environment pairs."""
 
 import base64
+from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
 import re
 import shutil
 import uuid
 
+from . import kernel_wheels
 from .execute import Cancelled, ProcessRunner
 from .releases import cache_release, load_release
 from .resolution import load_resolution
@@ -20,6 +22,21 @@ def identifier(value):
     return value
 
 
+def carry_pins(previous, record, checkpoint):
+    """A pin on the active version follows it into the newly saved checkpoint."""
+    if previous and "retention" in previous:
+        policy = previous["retention"]
+        pins = [checkpoint if key == "current" else key for key in policy["pinned"]]
+        record["retention"] = {**policy, "pinned": pins}
+
+
+def history_view(current, versions):
+    policy = current.get("retention", {"keep": None, "pinned": []})
+    for version in versions:
+        version["pinned"] = (version["checkpoint"] or "current") in policy["pinned"]
+    return {"versions": versions, "keep": policy["keep"], "generation": current["generation"]}
+
+
 def hash_id(value):
     if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
         raise InstallError("invalid_id", "Invalid release/resolution digest")
@@ -28,6 +45,24 @@ def hash_id(value):
 
 def record_path(root):
     return inside(root, ".manager/installation.json")
+
+
+def directory_identity(path):
+    info = path.stat()
+    return [info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", info.st_ctime_ns if hasattr(info, "st_file_attributes") else None)]
+
+
+@contextmanager
+def creating_environment(journal, path):
+    """Keep proof of creation even if installing packages fails halfway through."""
+    path = plain_path(path)
+    if path.exists():
+        raise InstallError("invalid_environment", "The new environment folder already exists")
+    try:
+        yield
+    finally:
+        if plain_path(path).is_dir():
+            journal["created_environment"] = directory_identity(path)
 
 
 def active_operation(root):
@@ -102,12 +137,14 @@ def ready_record(root):
     return record
 
 
-def _prepare(root, release, resolution, operation, operation_id, checkpoint=None, environment_policy="auto", *, emit=None, check_cancelled=None):
+def _prepare(root, release, resolution, operation, operation_id, checkpoint=None, environment_policy="auto", *, emit=None, check_cancelled=None, environment_service=None, kernel_updates=False, registrations=(), restore_kernels=True):
     root = plain_path(root)
     assert_idle(root)
     if any((parent / ".manager/installation.json").exists() or (parent / ".manager/active_operation.json").exists() for parent in root.parents):
         raise InstallError("nested_installation", "A managed installation cannot be nested inside another managed installation")
     current = read_installation(root)
+    if current and current.get("removing_checkpoint"):
+        raise InstallError("cleanup_pending", "Finish removing the saved version before updating")
     if environment_policy not in ("auto", "current", "new"):
         raise InstallError("invalid_environment_policy", "Choose auto, current or new for the target environment")
     if operation in ("update", "switch-version") and current:
@@ -168,10 +205,25 @@ def _prepare(root, release, resolution, operation, operation_id, checkpoint=None
             changes.append({"path": filename, "before": observed, "after": new})
     environment = f"environments/{operation_id}"
     reuse = False
+    wheels = {}
     if target_active:
         environment, reuse = target_active["environment"], True
-    elif current and operation != "repair" and environment_policy != "new" and current["active"]["dependency_fingerprint"] == locked["dependency_fingerprint"]:
-        environment, reuse = current["active"]["environment"], True
+        wheels = kernel_wheels.rollback(current, target_active, restore_kernels)
+    elif current and operation != "repair" and environment_policy != "new":
+        if environment_service is None:
+            reuse = current["active"]["dependency_fingerprint"] == locked["dependency_fingerprint"]
+        else:
+            prefix = inside(root, current["active"]["environment"])
+            previous_dir = resolution_location(root, current["active"]["resolution"])
+            live = environment_service.inventory(prefix)
+            reuse = environment_service.satisfies(prefix, resolution, locked, live, previous_dir)
+            if not reuse and kernel_updates and operation == "update" and environment_policy == "auto":
+                changeset = kernel_wheels.upgrades(root, current, previous_dir, resolution, locked, live, registrations)
+                if changeset:
+                    wheels = {"kernel_changes": changeset}
+                    reuse = True
+        if reuse:
+            environment = current["active"]["environment"]
     if environment_policy == "current" and (not current or not reuse or environment != current["active"]["environment"]):
         raise InstallError("incompatible_environment", "This version needs different dependencies. Choose auto or new to preserve the current environment and build a separate one")
     registry = inside(root, "app/envs.json")
@@ -187,15 +239,18 @@ def _prepare(root, release, resolution, operation, operation_id, checkpoint=None
         "rollback_checkpoint": checkpoint, "target_active": target_active,
         "trust": "explicit_local_release", "apply_supported": True,
     }
+    if environment_service is not None and operation in ("update", "switch-version"):
+        result["check_installed_packages"] = True
+    result.update(wheels)
     result["plan_sha256"] = digest(result)
     return result
 
 
-def prepare_transaction(root, release=None, resolution=None, operation="install", checkpoint=None, environment_policy="auto", *, emit=None, check_cancelled=None):
+def prepare_transaction(root, release=None, resolution=None, operation="install", checkpoint=None, environment_policy="auto", *, emit=None, check_cancelled=None, environment_service=None, kernel_updates=False, registrations=(), restore_kernels=True):
     if operation not in ("install", "update", "repair", "rollback", "switch-version"):
         raise InstallError("invalid_operation", f"Unsupported transaction: {operation}")
     with InstallationLock(root):
-        return _prepare(root, release, resolution, operation, uuid.uuid4().hex, checkpoint, environment_policy, emit=emit, check_cancelled=check_cancelled)
+        return _prepare(root, release, resolution, operation, uuid.uuid4().hex, checkpoint, environment_policy, emit=emit, check_cancelled=check_cancelled, environment_service=environment_service, kernel_updates=kernel_updates, registrations=registrations, restore_kernels=restore_kernels)
 
 
 def _cache_resolution(source, destination):
@@ -216,7 +271,9 @@ def _cache_resolution(source, destination):
 
 
 class TransactionEngine:
-    def __init__(self, runtime, events=None, checkpoint_hook=None, environment_service=None, cancelled=None):
+    def __init__(self, runtime, events=None, checkpoint_hook=None, environment_service=None, cancelled=None, *, kernel_updates=False, registrations=()):
+        self.kernel_updates = kernel_updates
+        self.registrations = registrations
         self.runtime = runtime
         self.events = events or (lambda event: None)
         self.checkpoint_hook = checkpoint_hook or (lambda name: None)
@@ -244,6 +301,7 @@ class TransactionEngine:
                 raise InstallError("recovery_conflict", "Active operation pointer changed")
             pointer.unlink()
             sync_directory(pointer.parent)
+        kernel_wheels.finish(root, operation, journal)
         self.events({"type": "result", **journal["result"], "sequence": journal["sequence"]})
         return journal["result"]
 
@@ -251,8 +309,11 @@ class TransactionEngine:
         if plan.get("schema_version") != 1 or plan.get("plan_sha256") != digest({key: value for key, value in plan.items() if key != "plan_sha256"}):
             raise InstallError("changed_plan", "Transaction plan was modified")
         root = plain_path(plan["installation_root"])
-        with InstallationLock(root):
-            expected = _prepare(root, plan["release_directory"], plan["resolution_directory"], plan["operation"], plan["operation_id"], plan["rollback_checkpoint"], plan["environment_policy"])
+        with InstallationLock(root), ExitStack() as locks:
+            checker = None
+            if plan.get("check_installed_packages"):
+                checker = self.environment_service or EnvironmentService(self.runtime, ProcessRunner(events=self.events, cancelled=self.cancelled))
+            expected = _prepare(root, plan["release_directory"], plan["resolution_directory"], plan["operation"], plan["operation_id"], plan["rollback_checkpoint"], plan["environment_policy"], environment_service=checker, kernel_updates=self.kernel_updates, registrations=self.registrations, restore_kernels=not plan.get("keep_kernels"))
             if expected != plan:
                 raise InstallError("stale_plan", "Installation state changed after preview; prepare a new plan")
             previous = read_installation(root)
@@ -282,12 +343,18 @@ class TransactionEngine:
                     # healthy environment for rollback rather than its old inventory.
                     current_validation = service.validate(inside(root, previous["active"]["environment"]), old_resolution)
                     checkpoint_record = {**previous, "active": {**previous["active"], "validation": current_validation}}
+                wheels = kernel_wheels.exchange(root, operation, journal, previous, service, self.registrations, locks, lambda name: self._phase(operation, journal, name))
                 self._phase(operation, journal, "validating_environment" if plan["reuse_environment"] else "building_environment")
                 if plan["reuse_environment"]:
                     expected_inventory = plan["target_active"]["validation"]["inventory"] if plan["target_active"] else checkpoint_record["active"]["validation"]["inventory"]
+                    if plan.get("kernel_changes"):
+                        expected_inventory = kernel_wheels.changed_inventory(expected_inventory, plan["kernel_changes"], "before" if plan.get("keep_kernels") else "after")
+                        if not plan["target_active"] and not service.satisfies(environment, resolved_dir, resolution, expected_inventory):
+                            raise InstallError("environment_changed", "Updated kernels do not satisfy the selected release")
                     validation = service.validate(environment, resolution, expected_inventory)
                 else:
-                    validation = service.build(environment, resolved_dir, resolution)
+                    with creating_environment(journal, environment):
+                        validation = service.build(environment, resolved_dir, resolution)
                 runner.check_cancelled()
                 # Recheck mutable source, registry and config immediately before backup/activation.
                 for filename, observed in plan["source_observations"].items():
@@ -313,6 +380,11 @@ class TransactionEngine:
                     "generation": previous["generation"] + 1 if previous else 1, "config_schema": plan["config_schema"], "history": history,
                     "active": {"release": manifest["manifest_sha256"], "release_id": manifest["release_id"], "resolution": resolution["resolution_sha256"], "dependency_fingerprint": resolution["dependency_fingerprint"], "environment": plan["environment"], "validation": validation},
                 }
+                carry_pins(previous, next_record, plan["operation_id"])
+                if wheels is None and previous:
+                    wheels = previous.get("kernel_wheels")
+                if wheels:
+                    next_record["kernel_wheels"] = wheels
                 projected = json.loads(registry_before) if registry_before else {"active": None, "envs": {}}
                 name = "WanGP"
                 projected["envs"][name] = {"type": "uv", "path": str(environment)}
@@ -348,6 +420,7 @@ class TransactionEngine:
                     self._save(operation, journal, "finalization_required")
                     raise InstallError("recovery_required", "Activation committed; recover the operation to finish recording its result") from exc
                 try:
+                    kernel_wheels.undo(root, journal)
                     if journal["phase"] in ("activating", "checking_activation"):
                         self._restore(root, operation, journal)
                     return self._finish(root, operation, journal, "cancelled" if error["code"] == "cancelled" else "failed", error)
@@ -424,6 +497,7 @@ class TransactionEngine:
                 self._verify_activation(root, journal)
                 return self._finish(root, operation, journal, "succeeded")
             try:
+                kernel_wheels.undo(root, journal)
                 if journal["phase"] in ("activating", "checking_activation"):
                     self._restore(root, operation, journal)
                 return self._finish(root, operation, journal, "failed", {"code": "interrupted", "message": "Interrupted operation recovered; the previous installation was preserved or restored"})
@@ -451,7 +525,10 @@ def version_history(root):
             if saved["installation_id"] != current["installation_id"] or saved["root"] != current["root"]:
                 raise InstallError("invalid_checkpoint", "Version history contains a foreign checkpoint")
             records.append((checkpoint, saved))
-        return {"versions": [{"checkpoint": checkpoint, "current": checkpoint is None, "release_id": record["active"]["release_id"], "release_sha256": record["active"]["release"], "environment": record["active"]["environment"], "config_schema": record["config_schema"]} for checkpoint, record in records]}
+        versions = [{"checkpoint": checkpoint, "current": checkpoint is None, "release_id": record["active"]["release_id"], "release_sha256": record["active"]["release"], "environment": record["active"]["environment"], "config_schema": record["config_schema"]} for checkpoint, record in records]
+        if current.get("removing_checkpoint"):
+            versions.append({**current["removing_checkpoint"], "current": False, "removing": True})
+        return history_view(current, versions)
 
 
 def cancel_operation(root, operation_id):

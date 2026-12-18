@@ -49,6 +49,7 @@ class MyAudioProcessor:
     def validate_method(self, method, **kwargs): ...        # -> "" or error text
     def download(self, method, process_files, send_cmd=None, status_text=None, **kwargs): ...
     def query_download_defs(self, *, enabled_only=True): ... # -> list of process_files definitions
+    def query_checkpoint_inventory(self): ...               # all checkpoint variants, independent of the selected settings; see PLUGINS.md
     def enabled(self): ...                                  # optional UI gating
     @property
     def status(self): ...                                   # optional: "enabled" or "disabled"
@@ -118,6 +119,8 @@ are optional so older and third-party handlers remain compatible.
 control video audio track. Do not register a Plugin method with that id.
 
 ## Dispatch Contract
+
+Audio handlers can also implement the shared [queue-time request validation hook](SPATIAL_UPSAMPLERS.md#queue-time-request-validation) for soundtrack, voice replacement and standalone audio edits.
 
 WanGP dispatches audio processors by declared stage:
 

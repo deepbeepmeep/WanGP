@@ -1,0 +1,19 @@
+{
+    "model": {
+        "name": "MAGI-2 Preview 1080p 2-step 114B",
+        "architecture": "magi2_1080p",
+        "description": "Generates a 10 second 1080p video at 25 fps with its soundtrack (speech, ambience, effects) from a text prompt, optionally starting from an image. The 114B preview stage makes the clip at 896x512, then MAGI-2's refiner adds the detail and the frame rate of the final 1920x1088 video; the slowest and most demanding MAGI-2 choice.",
+        "URLs": "magi2",
+        "URLs2": [
+            "https://huggingface.co/DeepBeepMeep/Magi_2/resolve/main/magi2_refiner_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Magi_2/resolve/main/magi2_refiner_int8_convrot.safetensors"
+        ]
+    },
+    "prompt": "A rainy neon street at night, cinematic, shallow depth of field. A woman in a yellow raincoat walks toward the camera under a transparent umbrella. 0-4s: she walks past glowing shop signs, reflections shimmering on the wet pavement. 4-7s: she stops and looks up at the sky. 7-10s: she smiles and says \"Finally, the rain.\" Sound: steady rain drumming on the umbrella, distant traffic, her soft clear voice.",
+    "num_inference_steps": 100,
+    "guidance_scale": 5.0,
+    "audio_guidance_scale": 7.0,
+    "flow_shift": 7.0,
+    "resolution": "1920x1088",
+    "video_length": 249
+}

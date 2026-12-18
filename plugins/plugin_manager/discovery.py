@@ -13,8 +13,20 @@ from shared.utils.bundled_apps import FEATURED_APPS
 def card_header(plugin, badges=""):
     name, pid = escape(plugin["name"], quote=True), escape(plugin["id"], quote=True)
     details = f'<button type="button" class="plugin-info-icon" data-app-info="{pid}" title="Details about {name}" aria-label="Details about {name}">{icon("info")}</button>' if plugin.get("info_card") else ""
-    featured = '<span class="plugin-featured-badge">Featured</span>' if plugin.get("important") else ""
+    featured = '<span class="plugin-featured-badge">Featured</span>' if plugin.get("important") or plugin["id"] in FEATURED_APPS else ""
     return f'<div class="plugin-header"><div class="plugin-title-line"><span class="name">{name}</span>{badges}<span class="plugin-identity"><span>(id: {pid})</span>{details}</span></div>{featured}</div>'
+
+
+def card_metadata(plugin):
+    version = escape(str(plugin.get("version", "N/A")))
+    author = escape(str(plugin.get("author") or "Unknown"))
+    description = escape(str(plugin.get("description") or "No description provided."))
+    return (
+        '<div class="plugin-item-info">'
+        f'<span class="version">version {version} by {author}</span>'
+        f'<span class="description">{description}</span>'
+        '</div>'
+    )
 
 
 def _image_url(plugin, image):

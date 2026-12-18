@@ -9,6 +9,11 @@ from shared.utils.utils import has_world_file_extension
 SIDE_FILE_SUFFIX = re.compile(r"(?:_[\w.-]+)?\.[A-Za-z0-9]+")
 
 
+# key of side_files whose files replace the saved images: {frame index: (extension, bytes)}, an SVG drawing saved instead of its raster for instance
+# (a processor of a single image gives (extension, bytes))
+MAIN_MEDIA = "<media>"
+
+
 def process_side_files(media_path, side_files, *, return_files=False):
     path = Path(media_path)
     named = {}
@@ -31,6 +36,13 @@ def process_side_files(media_path, side_files, *, return_files=False):
     if saved:
         path.with_name(path.name + '.wangp-files.json').write_text(json.dumps([suffix for suffix, _filename in saved]), encoding='utf-8')
     return named
+
+
+def remove_side_files(media_path):
+    """Delete the companions saved beside a media file, and their list."""
+    path = Path(media_path)
+    for target in [*saved_side_files(path).values(), path.with_name(path.name + '.wangp-files.json')]:
+        target.unlink(missing_ok=True)
 
 
 def saved_side_files(media_path):

@@ -83,7 +83,7 @@ class FishAudioPipeline:
     def _release_decoder_caches(self):
         if torch.cuda.is_initialized():
             torch.cuda.current_stream().synchronize()  # a decoding step queued ahead may still run (and its CPU expert jobs)
-        cuda_graphs.invalidate()
+        cuda_graphs.invalidate(self.transformer, self.transformer2, self.vae)  # its own models' graphs only (not those of the models loaded beside it)
         self.transformer.release_cache()
         self.transformer2.release_cache()
 
@@ -198,8 +198,10 @@ class FishAudioPipeline:
                 frame_done.record()
                 if step + 1 < max_frames:
                     placed = placed or runtime.place_experts(backbone)
+                    runtime.adapt_experts(backbone)  # in place: the graphs read the placement through its table and flags
                     # Queued before this frame is checked: the GPU goes on with the next step while the host waits and checks.
                     hidden, logits = backbone.decode(sampled[:, 0], extra, semantic, positions[position + 1:position + 2], position + 1)
+                    runtime.plan_experts(backbone)  # the next round's numbers, while the host would only wait
                 del sampled, finite, extra, semantic
                 # The frame's one host sync: a blocking event, whose wait sleeps instead of spinning beside the CPU experts.
                 frame_done.synchronize()
@@ -268,7 +270,7 @@ class FishAudioPipeline:
     @torch.inference_mode()
     @generation_progress
     def generate(self, input_prompt, *, alt_prompt="", audio_guide=None, audio_guide2=None, audio_guide3=None, audio_prompt_type="", duration_seconds=30,
-                 temperature=0.8, top_k=30, top_p=0.95, seed=-1, VAE_tile_size=0, custom_settings=None, callback=None, set_progress_status=None, **kwargs):
+                 temperature=0.8, top_k=0, top_p=0.95, seed=-1, VAE_tile_size=0, custom_settings=None, callback=None, set_progress_status=None, **kwargs):
         self._interrupt = self._early_stop = False
         self.last_codes = self.last_finish_reason = None
         if seed >= 0:

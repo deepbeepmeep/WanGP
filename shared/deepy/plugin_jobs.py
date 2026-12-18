@@ -6,6 +6,7 @@ plugin's request in its own session and workspace (shown in the UI meanwhile), t
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import queue
 import re
@@ -14,27 +15,37 @@ import threading
 import time
 import traceback
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Iterator
 
 from shared.api import ProgressUpdate, SessionEvent, WanGPSession, extract_status_phase_label
 from shared.deepy import media_registry, session_store
+from shared.deepy.config import LocalEngine, engine_scope
 from shared.deepy.filesystem import build_file_access_policy
 from shared.utils.gallery_media import gallery_media_ids
 from shared.utils.gallery_sources import GALLERY_SOURCES, MESH_IMPORT_EXTENSIONS, source_for_kind
 from shared.utils.media_imports import persist_gallery_import
 from shared.utils.media_settings import peek_settings
 from shared.utils.mesh_outputs import import_mesh_file
-from shared.utils.workspace_storage import STORAGE_KEY, background_gallery
+from shared.utils.workspace_storage import STORAGE_KEY, background_gallery, background_workspace, recording_gallery
 from shared.utils.workspaces import load_gallery
 
 WORKSPACE_MODES = ("isolated", "temporary", "current")
 MEDIA_MODES = ("copy", "link")
 TERMINAL_EVENTS = ("done", "cancelled", "error")
+LIVE_INTERVAL = 1 / 3  # seconds between the updates of a thought being written or of the speed
 _MEDIA_ID_RE = re.compile(r"^(?:" + "|".join(re.escape(source.media_ids) for source in GALLERY_SOURCES) + r"):[0-9a-f]{12}$")
 _service = None
 _open_scratch: set[Path] = set()
+
+
+def _request_yield(active):
+    event = getattr(active, "yield_requested", None)
+    if event is not None:
+        event.set()
 
 
 def attach_service(service) -> None:
@@ -60,6 +71,7 @@ class DeepyResult:
     outputs: tuple[dict[str, Any], ...] = ()    # media Deepy wrote: id, path, kind, name
     session_dir: str | None = None
     error: str | None = None
+    reply: str = ""                             # its last message alone: text holds all it said during the job
 
     @property
     def cancelled(self) -> bool:
@@ -82,11 +94,16 @@ def _progress_update(event) -> ProgressUpdate:
 class DeepyJob:
     """A plugin's Deepy request. Iterate events(), read result(), then close() it (or use it as a context manager)."""
 
-    def __init__(self, service, owner, prompt, paths, *, media_mode, session_dir, workspace, title, instructions=""):
-        self.owner, self.prompt, self.media_mode, self.workspace, self.title = owner, prompt, media_mode, workspace, title
+    def __init__(self, service, owner, prompt, paths, *, media_mode, session_dir, workspace, title, instructions="", assistant=None, thinking=True, beside_generation=False, shared_memory=False, hold=False,
+                 engine=None, yield_on_request=False, reference_titles=None):
+        self.owner, self.prompt, self.media_mode, self.workspace, self.title, self.hold = owner, prompt, media_mode, workspace, title, hold
         self.instructions = instructions
+        self.engine = engine
+        self.yield_requested = threading.Event() if yield_on_request else None
+        self.assistant, self.thinking, self.beside_generation, self.shared_memory = assistant, thinking, beside_generation, shared_memory
         self.session_dir = session_dir
         self._service, self._paths = service, paths
+        self._reference_titles = reference_titles or {}
         root = session_store.sessions_root() / ".plugin-jobs"
         _sweep_scratch(root)
         # Private folder for an ephemeral session (and its temporary workspace) and for a parked unsaved conversation.
@@ -95,17 +112,43 @@ class DeepyJob:
         self._session_folder = session_dir or self._scratch / "session"
         self._submission_id = "plugin-" + uuid.uuid4().hex
         self._events = queue.Queue()
+        self._timings = deque(maxlen=128)
         self._cancel = threading.Event()
         self._done = threading.Event()
         self._result = None
         self._phase = "waiting"
-        self._text, self._tools, self._status, self._outputs = "", {}, None, {}
+        self._text, self._reply, self._tools, self._status, self._outputs = "", "", {}, None, {}
+        self._thoughts, self._thought_due, self._stats, self._stats_due = {}, 0.0, None, 0.0
         self._known, self._steers = set(), 0
+        self._turn_steers, self._replies, self._turn_replies = -1, 0, 0  # (hold) the steering messages a reported turn end covered; replies seen in all, at that end
+        self.chat_events = False  # a page showing Deepy's window sets it: "chat" events then bring what that window needs
         self._thread = threading.Thread(target=self._run, name=f"Deepy job ({owner})", daemon=True)
         self._thread.start()
 
+    def update_reference(self, path, title):
+        """Add or refresh a named file in this job's own gallery without changing the selection.
+        Late playback updates must never attach to another job or to the user's restored gallery."""
+        service = self._service
+        with service._mutation_lock:
+            if service._plugin_job is not self or self._cancel.is_set():
+                return None
+            title = str(title or "").strip()
+            if not title:
+                raise ValueError("A reference needs a title.")
+            folder = service.workspaces.media_dir(service.workspace_id)
+            if folder is not None and not Path(path).resolve().is_relative_to(Path(folder).resolve()):
+                raise ValueError("A reference must already be in the job's dedicated workspace.")
+            entry = service._plugin_media_entry(path, title)
+            service.publish("gallery", service.gallery_snapshot())
+            return entry
+
+    def inference_timings(self):
+        """Recent completed local calls as (phase, start, end, tokens), using the process performance clock."""
+        return tuple(self._timings)
+
     def events(self, timeout: float | None = None) -> Iterator[SessionEvent]:
-        """Events until the job ends: queued, started, status, text, tool, progress, output, then done, cancelled or error."""
+        """Events until the job ends: queued, started, status, text, thought, stats, tool, progress, output, chat when `chat_events` is set,
+        turn (a held job: Deepy ended a turn, {"reply": its last plain-text message or ""}), then done, cancelled or error."""
         while True:
             event = self._events.get(timeout=timeout)
             yield event
@@ -121,11 +164,13 @@ class DeepyJob:
         return self._done.is_set()
 
     def steer(self, text: str) -> None:
-        """Send Deepy a message while it works on this job; it applies it at its next step, as a message typed in the Deepy chat does."""
+        """Send Deepy a message while it works on this job; it applies it at its next step, as a message typed in the Deepy chat does. In a
+        held job whose turn ended, the message starts Deepy's next turn."""
         if self._phase != "started" or self._done.is_set():
             raise RuntimeError("This Deepy job is not running: send the message with a new run() on the same session_dir.")
-        self._steers += 1
-        self._service.submit(str(text), f"{self._submission_id}-steer-{self._steers}", steering=True, author=self.owner)
+        number = self._steers + 1
+        self._service.submit(str(text), f"{self._submission_id}-steer-{number}", steering=True, author=self.owner, plugin_job=self)
+        self._steers = number  # (once its request runs: a held job never reports the end of a turn not started yet)
 
     def cancel(self) -> None:
         """Stop waiting for Deepy, or interrupt the request once it runs."""
@@ -151,7 +196,7 @@ class DeepyJob:
         self._events.put(SessionEvent(kind, data))
 
     def _finish(self, status, error=None):
-        self._result = DeepyResult(status, self._text, tuple(self._outputs.values()), None if self.session_dir is None else str(self.session_dir), error)
+        self._result = DeepyResult(status, self._text, tuple(self._outputs.values()), None if self.session_dir is None else str(self.session_dir), error, self._reply)
         self._done.set()
         self._emit(status, self._result)
 
@@ -175,7 +220,7 @@ class DeepyJob:
             service._request_states[self._submission_id] = {"phase": "submitted"}
         with session.turn_lock:
             known = self._known = {record["path_key"] for record in session.media_registry if record.get("path_key")}
-        service.submit(self.prompt, self._submission_id, media=media, author=self.owner)
+        service.submit(self.prompt, self._submission_id, media=media, author=self.owner, plugin_job=self)
         stopping = False
         try:
             while True:
@@ -187,19 +232,32 @@ class DeepyJob:
                         instance = event["data"]["instance"]
                     elif event["type"] == "progress" and event["data"] is not None and self._phase == "started":
                         self._emit("progress", _progress_update(event["data"]))
+                    elif event["type"] == "chat" and self.chat_events and event["data"] is not None and self._phase == "started":
+                        self._emit("chat", event["data"])
                 with service._condition:
                     state = service._request_states[self._submission_id]
                     # Deepy answers some requests without running them (unavailable, resetting): nothing will start.
-                    if state["phase"] == "submitted" and service._plugin_idle():
+                    if state["phase"] == "submitted" and service._plugin_idle(self):
                         raise RuntimeError("Deepy did not run the request; its reply is in the Deepy chat.")
                 if state["phase"] == "started":
                     self._phase = "started"
                 self._scan(session, known)
                 if state["phase"] == "cancelled":
                     return True
-                if state["phase"] == "finished":
-                    # Steering interrupts the turn to continue with the new message: that is not a stop.
-                    return bool(state["interrupted"]) and (self._cancel.is_set() or not self._steers)
+                if state["phase"] == "finished" and (not self._steers or service._plugin_idle(self)):
+                    if self.hold and not self._cancel.is_set():  # a held job reports the turn's end and waits for steer() or cancel()
+                        # A short turn can finish between polls. Its first turn event must already accept steer().
+                        self._phase = "started"
+                        if self._turn_steers != self._steers:
+                            self._scan(session, known, final=True)
+                            self._turn_steers, reply = self._steers, self._reply if self._replies != self._turn_replies else ""
+                            self._turn_replies = self._replies
+                            self._emit("turn", {"reply": reply})
+                        if self.yield_requested is not None and self.yield_requested.is_set():
+                            return False
+                        continue
+                    # Steering interrupts the turn to continue with the new message: that is not a stop, and the job follows that work until Deepy is done.
+                    return self._cancel.is_set() if self._steers else bool(state["interrupted"])
                 if self._cancel.is_set() and not stopping:
                     stopping = True
                     service.control("stop", {})
@@ -207,7 +265,7 @@ class DeepyJob:
             with service._condition:
                 del service._request_states[self._submission_id]
 
-    def _scan(self, session, known):
+    def _scan(self, session, known, final=False):
         with session.turn_lock:
             transcript = session.chat_transcript
             start = next((index for index in range(len(transcript) - 1, -1, -1) if transcript[index].get("client_submission_id") == self._submission_id), None)
@@ -217,20 +275,31 @@ class DeepyJob:
                 for record in transcript[start + 1:]:
                     if record.get("role") != "user":
                         blocks.extend(dict(block) for block in record.get("blocks", []) if isinstance(block, dict))
-            status = session.chat_status
+            status, stats = session.chat_status, session.chat_stats or session.remote_usage_stats
             written = [(record["path_key"], record["path"], record["media_type"], record.get("label", "")) for record in session.media_registry if "write" in record.get("access", []) and record.get("path_key") not in known and record.get("path")]
-        text = "\n\n".join(block["text"] for block in blocks if block.get("type") == "markdown" and block.get("text"))
-        if text != self._text:
-            self._emit("text", {"text": text, "delta": text[len(self._text):] if text.startswith(self._text) else text})
+        said = [block["text"] for block in blocks if block.get("type") == "markdown" and block.get("text")]
+        text = "\n\n".join(said)
+        if said and text != self._text:  # a compaction can take the turn's earlier messages out of the transcript: what was said stays said
+            self._reply, self._replies = said[-1], self._replies + 1
+            self._emit("text", {"text": text, "delta": text[len(self._text):] if text.startswith(self._text) else text, "last": self._reply})
             self._text = text
+        now = float("inf") if final else time.monotonic()  # the last pass holds nothing back
         for block in blocks:
+            if block.get("type") == "reasoning":
+                thought, streaming, before = block["text"], bool(block.get("streaming")), self._thoughts.get(block["id"], ("", True))
+                if (thought, streaming) != before and (not streaming or now >= self._thought_due):  # a finished thought is never held back
+                    self._thoughts[block["id"]], self._thought_due = (thought, streaming), now + LIVE_INTERVAL
+                    self._emit("thought", {"id": block["id"], "text": thought, "delta": thought[len(before[0]):] if thought.startswith(before[0]) else thought, "streaming": streaming})
             if block.get("type") == "tool" and self._tools.get(block["id"]) != (block["status"], block["status_text"]):
                 self._tools[block["id"]] = (block["status"], block["status_text"])
                 failure = str((block.get("result") or {}).get("error") or "")[:400] if block["status"] == "error" else ""  # what went wrong, for the plugin's page
                 self._emit("tool", {**{key: block[key] for key in ("id", "name", "label", "status", "status_text")}, **({"error": failure} if failure else {})})
         if status is not None and status != self._status:
-            self._emit("status", {"kind": status["kind"], "text": status["text"]})
+            self._emit("status", {"kind": status["kind"], "text": status["text"], **({"progress": status["progress"]} if "progress" in status else {})})
         self._status = status
+        if stats and stats != self._stats and now >= self._stats_due:
+            self._stats, self._stats_due = stats, now + LIVE_INTERVAL
+            self._emit("stats", {key: value for key, value in stats.items() if key != "visible"})
         for path_key, path, kind, label in written:
             if path_key not in self._outputs:
                 self._outputs[path_key] = {"id": gallery_media_ids(path, source_for_kind(kind).media_ids)[0], "path": path, "kind": kind, "name": Path(path).name, "label": label}
@@ -249,13 +318,46 @@ def _sweep_scratch(root: Path) -> None:
 class PluginJobSupport:
     """Service side of plugin jobs (mixed into DeepyService)."""
 
+    def plugin_add_to_user_gallery(self, path):
+        path = os.path.abspath(os.fspath(path))
+        if not os.path.isfile(path):
+            raise FileNotFoundError(path)
+        with self._mutation_lock:
+            parked = getattr(self, "_plugin_parked", None)
+            workspace_id = parked["workspace_id"] if self._plugin_job is not None and parked else self.workspace_id
+            if self.workspaces.media_dir(workspace_id) is not None:
+                copy = self.workspaces.adopt(workspace_id, [path])[0]
+            else:
+                save_path = self.workspace_output_config(workspace_id)["save_path"]
+                Path(save_path).mkdir(parents=True, exist_ok=True)
+                copy, _reused = persist_gallery_import(path, save_path)
+            if workspace_id == self.workspace_id:  # the gallery shown
+                media_registry.mark_media_access(self.gallery.add_path(str(copy))["record"], "read")
+        if workspace_id == self.workspace_id:
+            self.publish("gallery", self.gallery_snapshot())
+        else:  # the user's workspace waits under a plugin job's: its own lists, saved when done
+            with background_workspace(self, workspace_id):
+                with self._mutation_lock:
+                    gen = recording_gallery(self._state["gen"])
+                    source = source_for_kind(self.gallery._detect_media_type(str(copy)))
+                    if os.path.normcase(str(copy)) not in {os.path.normcase(item) for item in gen[source.files_key]}:
+                        gen[source.files_key].append(str(copy))
+                        gen[source.settings_key].append(None)
+        return {"path": str(copy), "workspace": workspace_id}
+
     def plugin_workspaces(self) -> list[dict[str, Any]]:
         with self._mutation_lock:
             return [{"storage_mode": "shared", **item, "shown": item["id"] == self.workspace_id} for item in self.workspaces.catalog()]
 
-    def _plugin_media_item(self, path, source, workspace_id, selected=False):
-        path = os.path.abspath(path)
-        return {"id": gallery_media_ids(path, source.media_ids)[0], "path": path, "kind": self.gallery._detect_media_type(path), "name": Path(path).name, "selected": selected, "workspace": workspace_id}
+    def _plugin_media_item(self, gen, source, index, workspace_id):
+        path = os.path.abspath(gen[source.files_key][index])
+        settings = gen[source.settings_key]
+        cached = peek_settings(settings, index) if index < len(settings) else None
+        item = {"id": gallery_media_ids(path, source.media_ids)[0], "path": path, "kind": self.gallery._detect_media_type(path),
+                "name": Path(path).name, "selected": index == gen[source.selected_key], "workspace": workspace_id}
+        if isinstance(cached, dict) and cached.get("gallery_title"):
+            item["title"] = cached["gallery_title"]
+        return item
 
     def _plugin_gallery_state(self, workspace_id):
         if workspace_id == self.workspace_id:
@@ -266,7 +368,7 @@ class PluginJobSupport:
         with self._mutation_lock:
             workspace_id = workspace_id or self.workspace_id
             gen = self._plugin_gallery_state(workspace_id)
-            items = [self._plugin_media_item(path, source, workspace_id, index == gen[source.selected_key]) for source in GALLERY_SOURCES for index, path in enumerate(gen[source.files_key])]
+            items = [self._plugin_media_item(gen, source, index, workspace_id) for source in GALLERY_SOURCES for index in range(len(gen[source.files_key]))]
         return [item for item in items if kind is None or item["kind"] == kind]
 
     def plugin_selected(self) -> dict[str, Any] | None:
@@ -274,7 +376,7 @@ class PluginJobSupport:
             gen = self._state["gen"]
             source = next(source for source in GALLERY_SOURCES if source.id == gen["current_gallery_source"])
             index = gen[source.selected_key]
-            return self._plugin_media_item(gen[source.files_key][index], source, self.workspace_id, True) if 0 <= index < len(gen[source.files_key]) else None
+            return self._plugin_media_item(gen, source, index, self.workspace_id) if 0 <= index < len(gen[source.files_key]) else None
 
     def plugin_resolve_media(self, media) -> list[str]:
         """Gallery ids (shown workspace first, then the others), gallery items or file paths, as existing file paths."""
@@ -317,9 +419,12 @@ class PluginJobSupport:
                 self._request_states[submission_id] = {"phase": phase, **info}
                 self._condition.notify_all()
 
-    def _plugin_idle(self):
+    def _plugin_idle(self, job=None):
+        """Nothing for a job to wait for: no Deepy request or worker, no restoration, and no generation unless the job runs beside the
+        generation queue (run(beside_generation=True): Deepy then suspends a running generation when it needs the GPU, as for the user)."""
         session = self._session
-        return not (self._threads or session.worker_active or session.queued_job_count or self.generation_running or (self._restoration and self._restoration["pending"]))
+        generating = self.generation_running and not (job is not None and job.beside_generation)
+        return not (self._threads or session.worker_active or session.queued_job_count or generating or (self._restoration and self._restoration["pending"]))
 
     def _plugin_run(self, job):
         parked = self._plugin_acquire(job)
@@ -332,10 +437,10 @@ class PluginJobSupport:
             return job._follow(media)
         finally:
             with self._condition:
-                while not self._plugin_idle():
+                while not self._plugin_idle(job):
                     self._condition.wait(timeout=1)
             if job._phase == "started":  # a late steering message can start one more turn: its reply and media belong to the job
-                job._scan(self._session, job._known)
+                job._scan(self._session, job._known, final=True)
             self._plugin_restore(job, parked)
 
     def _plugin_acquire(self, job):
@@ -345,16 +450,17 @@ class PluginJobSupport:
             queued = False
             while True:
                 with self._condition:
-                    while not (self._plugin_waiters[0] is job and self._plugin_job is None and self._plugin_idle()):
+                    while not (self._plugin_waiters[0] is job and self._plugin_job is None and self._plugin_idle(job)):
                         if job._cancel.is_set():
                             raise JobCancelled()
+                        _request_yield(self._plugin_job)
                         if not queued:
                             queued = True
                             job._emit("queued")
                         self._condition.wait(timeout=1)
                 # Requests and generations start under the mutation lock: idle checked here stays idle.
                 with self._mutation_lock:
-                    if self._plugin_job is None and self._plugin_idle():
+                    if self._plugin_job is None and self._plugin_idle(job):
                         self._plugin_job = job
                         try:
                             return self._plugin_takeover(job)
@@ -370,10 +476,18 @@ class PluginJobSupport:
         controller = self._deps.controller
         parked = controller.park_conversation(self._state, job._scratch / "parked")
         parked["workspace_id"] = self.workspace_id
+        self._plugin_parked = parked  # (the user's own workspace while the job runs: add_to_user_gallery)
         try:
-            opened = controller.open_external_session(self._state, job._session_folder, job.title, job.title or session_store.automatic_title(job.prompt))
+            with engine_scope(job.engine):
+                opened = controller.open_external_session(self._state, job._session_folder, job.title, job.title or session_store.automatic_title(job.prompt))
             session = self._session
+            session.plugin_engine = job.engine
+            session.plugin_timings = job._timings
             session.plugin_instructions = job.instructions  # Prime's system prompt carries them for this job only
+            session.plugin_thinking = job.thinking
+            session.shared_memory = job.shared_memory
+            if job.assistant is not None:  # the session's own name and personality, saved with it (a resumed session keeps its own otherwise)
+                session.assistant_name, session.assistant_persona = str(job.assistant.get("name", "") or "").strip(), str(job.assistant.get("persona", "") or "").strip()
             parked["lease"] = session.storage_session_id
             workspace_id, created = self._plugin_workspace(job, session, opened["resumed"])
             if created:
@@ -400,7 +514,11 @@ class PluginJobSupport:
             for workspace_id in self.workspaces.records:
                 if self.workspaces.media_dir(workspace_id) == folder:
                     return workspace_id
-            workspace_id = self.workspaces.create(name, folder=folder)
+            taken, unique, number = {record['name'].casefold() for record in self.workspaces.records.values()}, name, 1
+            while unique.casefold() in taken:  # another folder of the same name, such as two productions with one title
+                number += 1
+                unique = f'{name[:112]} ({number})'
+            workspace_id = self.workspaces.create(unique, folder=folder)
             self.workspaces.protect(workspace_id, True)  # a plugin's own folder is not archived for inactivity
         self.publish_workspaces()
         return workspace_id
@@ -417,6 +535,11 @@ class PluginJobSupport:
         self.workspaces.default_mode = self._deps.get_server_config().get(STORAGE_KEY, "shared")
         return self.workspaces.create(session.storage_title, folder=folder), True
 
+    def _plugin_media_entry(self, path, reference_title=""):
+        options = {"reference_title": reference_title} if reference_title else {}
+        record = media_registry.mark_media_access(self.gallery.add_path(str(path), **options)["record"], "read")
+        return {"media_id": record["settings"]["gallery_media_ids"][0], "title": record["label"], "media_type": record["media_type"]}
+
     def _plugin_attach(self, job):
         """Bring the job's media into its gallery; they go with its message only."""
         dedicated = self.workspaces.media_dir(self.workspace_id) is not None
@@ -426,6 +549,7 @@ class PluginJobSupport:
         in_gallery = {os.path.normcase(os.path.abspath(path)) for source in GALLERY_SOURCES for path in self._state["gen"][source.files_key]}
         entries = []
         for path in job._paths:
+            title = job._reference_titles.get(path, "")
             # Media already in the job's gallery are used as they are.
             if job.media_mode == "copy" and os.path.normcase(path) not in in_gallery:
                 if Path(path).suffix.lower() in MESH_IMPORT_EXTENSIONS:
@@ -436,13 +560,14 @@ class PluginJobSupport:
                 else:
                     Path(output["save_path"]).mkdir(parents=True, exist_ok=True)
                     path, _reused = persist_gallery_import(path, output["save_path"])
-            record = media_registry.mark_media_access(self.gallery.add_path(str(path))["record"], "read")
-            entries.append({"media_id": record["settings"]["gallery_media_ids"][0], "title": record["label"], "media_type": record["media_type"]})
+            entries.append(self._plugin_media_entry(path, title))
         self.publish("gallery", self.gallery_snapshot())
         return entries
 
     def _plugin_unpark(self, parked):
         self._session.plugin_instructions = ""  # never into the user's conversation
+        self._session.plugin_thinking = True
+        self._session.shared_memory = True
         if "lease" in parked and parked["lease"] in self.workspaces.session_workspaces:
             self.workspaces.end_lease(parked["lease"])
         restored = self._deps.controller.unpark_conversation(self._state, parked)
@@ -452,12 +577,14 @@ class PluginJobSupport:
 
     def _plugin_restore(self, job, parked):
         with self._mutation_lock:
-            self.save_workspace()
             try:
+                self.save_workspace()
                 restored = self._plugin_unpark(parked)
                 if job.workspace == "temporary" and "created_workspace" in parked:
                     self.workspaces.delete(parked["created_workspace"])
             finally:
+                self._session.plugin_engine = None
+                self._session.plugin_timings = None
                 self._plugin_job = None
             self.publish("chat", restored["event"])
             self._plugin_publish_views()
@@ -497,7 +624,7 @@ class DeepyClient:
         return self._service.plugin_workspaces()
 
     def gallery(self, workspace: str | None = None, kind: str | None = None) -> list[dict[str, Any]]:
-        """Media of a workspace (the shown one by default): id, path, kind (image, video, audio, 3d), name, selected, workspace."""
+        """Media of a workspace (the shown one by default): id, path, kind (image, video, audio, 3d), name, optional reference title, selected, workspace."""
         return self._service.plugin_gallery(workspace, kind)
 
     def selected(self) -> dict[str, Any] | None:
@@ -505,12 +632,28 @@ class DeepyClient:
         return self._service.plugin_selected()
 
     def run(self, prompt: str, media=(), *, media_mode: str = "copy", session_dir: str | os.PathLike | None = None, workspace: str | None = None, title: str | None = None,
-            instructions: str | None = None) -> DeepyJob:
+            instructions: str | None = None, assistant: dict | None = None, thinking: bool = True, beside_generation: bool = False, shared_memory: bool | str | os.PathLike = False,
+            hold: bool = False, engine: LocalEngine | None = None, yield_on_request: bool = False) -> DeepyJob:
         """Send a request to Deepy in its own session and return the running job (see docs/PLUGINS.md). instructions: rules added to Deepy Prime's
-        system prompt for this job's session only (they survive context compaction, unlike the request); Deepy Zero ignores them."""
+        system prompt for this job's session only (they survive context compaction, unlike the request); Deepy Zero ignores them. assistant:
+        {"name", "persona"}, the session's own name and personality, saved with it. thinking: False answers without thinking first.
+        beside_generation: the job starts and ends while a generation runs (Deepy suspends it when it needs the GPU). shared_memory: the notes
+        Prime keeps across sessions: True for the user's, when Shared Memory is enabled in Deepy's settings, or a folder of the plugin's own
+        (created if missing); the session's own notes are always on. hold: the job stays open when Deepy ends its turn (a "turn" event):
+        steer() starts its next turn in the same session, with no return to the user's own conversation in between, until cancel() or close().
+        engine applies only to this job. With yield_on_request, a held job gives Deepy back between turns when another caller needs it.
+        A tool waiting indefinitely for user input should also observe job.yield_requested and finish its wait.
+        A media item {"path": ..., "reference_title": ...} attaches a named reference without changing the gallery selection."""
         prompt = str(prompt or "").strip()
         if not prompt:
             raise ValueError("The Deepy request is empty.")
+        if isinstance(shared_memory, (str, os.PathLike)):
+            shared_memory = Path(shared_memory).expanduser().resolve()
+            if shared_memory.exists() and not shared_memory.is_dir():
+                raise ValueError(f"shared_memory must be a folder: {shared_memory} is a file.")
+            shared_memory = str(shared_memory)
+        else:
+            shared_memory = bool(shared_memory)
         if media_mode not in MEDIA_MODES:
             raise ValueError(f"media_mode must be one of {', '.join(MEDIA_MODES)}.")
         session_dir = None if session_dir is None else Path(session_dir).expanduser().resolve()
@@ -521,27 +664,98 @@ class DeepyClient:
             raise ValueError("A session kept in session_dir needs a lasting workspace: use 'isolated' or 'current'.")
         if media_mode == "link" and self._service.plugin_job_storage(workspace, session_dir) == "dedicated":
             raise ValueError("Linked media need a workspace with shared storage; this job's workspace keeps its media in its own folder.")
-        if self.unavailable_reason:
-            raise RuntimeError(self.unavailable_reason)
-        paths = self._service.plugin_resolve_media(list(media))
+        with engine_scope(engine):
+            reason = self.unavailable_reason
+            if reason:
+                raise RuntimeError(reason)
+        media = list(media)
+        paths = self._service.plugin_resolve_media(media)
+        titles = {path: str(item["reference_title"]).strip() for item, path in zip(media, paths)
+                  if isinstance(item, dict) and item.get("reference_title")}
         return DeepyJob(self._service, self.owner, prompt, paths, media_mode=media_mode, session_dir=session_dir, workspace=workspace, title=title,
-                        instructions=str(instructions or "").strip())
+                        instructions=str(instructions or "").strip(), assistant=assistant, thinking=bool(thinking), beside_generation=bool(beside_generation), shared_memory=shared_memory,
+                        hold=bool(hold), engine=engine, yield_on_request=yield_on_request, reference_titles=titles)
 
-    def release_vram(self, timeout: float = 120.0) -> bool:
-        """Take Deepy's model out of VRAM (its conversation stays, and comes back at its next request) once Deepy is idle: no job, request
-        or generation running. Waits up to timeout seconds for that; returns whether it released."""
+    def import_media(self, path) -> dict[str, Any]:
+        """Adds a file to the gallery Deepy shows (a running job's workspace while it runs) and returns its entry: id (the Gallery media id a
+        request or a tool result names), path, kind and name. For media a user hands a running job, e.g. through a plugin tool's result."""
         service = self._service
+        with service._mutation_lock:
+            record = media_registry.mark_media_access(service.gallery.add_path(str(path))["record"], "read")
+        service.publish("gallery", service.gallery_snapshot())
+        return {"id": record["settings"]["gallery_media_ids"][0], "path": str(path), "kind": record["media_type"], "name": record["label"]}
+
+    def add_to_user_gallery(self, path) -> dict[str, Any]:
+        """Copies a file into the user's own gallery: the workspace the WanGP gallery shows (while a plugin job runs, the one it will show
+        again), as an import of the file in the gallery would. Returns {"path": the copy, "workspace": its workspace id}."""
+        return self._service.plugin_add_to_user_gallery(path)
+
+    def release_vram(self, timeout: float = 120.0, beside_generation: bool = False, job=None) -> bool:
+        """Take Deepy's model out of VRAM (its conversation stays, and comes back at its next request) once Deepy is idle: no job, request
+        or generation running (beside_generation: a running generation does not count, as for run(beside_generation=True): one release frees
+        the VRAM a paused generation takes back; job: the caller's own held job does not count, between its turns). Waits up to timeout
+        seconds for that; returns whether it released."""
+        service, holder = self._service, SimpleNamespace(beside_generation=beside_generation)
         deadline = time.monotonic() + timeout
         with service._condition:
-            while not (service._plugin_job is None and service._plugin_idle()):
+            while not (service._plugin_job in (None, job) and service._plugin_idle(holder)):
                 if time.monotonic() > deadline:
                     return False
                 service._condition.wait(timeout=1)
         with service._mutation_lock:
-            if service._plugin_job is not None or not service._plugin_idle():
+            if service._plugin_job not in (None, job) or not service._plugin_idle(holder):
                 return False
             service._deps.controller.release_vram(service._state)
         return True
+
+    def acquire_gpu(self, process_id: str, name: str) -> None:
+        """WanGP's GPU for models a plugin runs itself, outside the queue: waits while another process (Deepy) holds it; a generation running
+        pauses at its next step, its models parked. A process that kept its models loaded (release_gpu(on_take)) gives way first."""
+        from shared.utils.process_locks import acquire_GPU_ressources
+        acquire_GPU_ressources(self._service._state, process_id, name, parks=True)
+
+    def release_gpu(self, process_id: str, name: str, on_take=None) -> None:
+        """Gives back WanGP's GPU that acquire_gpu() took. on_take(): called once by the next process taking it (to park the plugin's models,
+        which stay loaded)."""
+        from shared.utils.process_locks import release_GPU_ressources
+        release_GPU_ressources(self._service._state, process_id, keep_resident=on_take is not None, process_name=name, release_vram_callback=on_take)
+
+    def forget_gpu(self, process_id: str) -> None:
+        """Drops the on_take() of the process' last release_gpu() (its models released meanwhile)."""
+        from shared.utils.process_locks import unregister_GPU_resident
+        unregister_GPU_resident(self._service._state, process_id)
+
+    @contextlib.contextmanager
+    def turn(self, cancelled=lambda: False):
+        """Deepy's turn, for a plugin's work on the GPU without Deepy (its own renders): it waits for the jobs and generations before it, in
+        order with the jobs waiting, takes Deepy's model out of VRAM, and jobs started meanwhile wait until it ends. When cancelled() turns
+        true while it waits, the body runs at once without the turn: check the cancel there."""
+        service, holder = self._service, SimpleNamespace(owner=self.owner)
+        with service._condition:
+            service._plugin_waiters.append(holder)
+        held = False
+        try:
+            while not held and not cancelled():
+                with service._condition:
+                    if not (service._plugin_waiters[0] is holder and service._plugin_job is None and service._plugin_idle()):
+                        _request_yield(service._plugin_job)
+                        service._condition.wait(timeout=1)
+                        continue
+                with service._mutation_lock:  # as a job starts: idle checked here stays idle
+                    if service._plugin_job is None and service._plugin_idle():
+                        service._plugin_job, held = holder, True
+                        service._deps.controller.release_vram(service._state)
+        finally:
+            with service._condition:
+                service._plugin_waiters.remove(holder)
+                service._condition.notify_all()
+        try:
+            yield
+        finally:
+            if held:
+                with service._condition:
+                    service._plugin_job = None
+                    service._condition.notify_all()
 
     def ensure_workspace(self, name: str, folder: str | os.PathLike) -> str:
         """The id of the workspace keeping its media in folder, created (with this name) the first time."""

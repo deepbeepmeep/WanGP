@@ -13,8 +13,6 @@
   },
   "include": [
     "**/*.ts",
-    "**/*.svelte",
-    "C:/Users/Marc/anaconda3/envs/py311/Lib/site-packages/gradio/_frontend_code/**/*.ts",
-    "C:/Users/Marc/anaconda3/envs/py311/Lib/site-packages/gradio/_frontend_code/**/*.svelte"
+    "**/*.svelte"
   ]
 }

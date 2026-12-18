@@ -1,3 +1,4 @@
+import copy
 import functools
 import glob
 import os
@@ -16,8 +17,10 @@ import shutil
 import stat
 import json
 from shared.utils.config_store import config_lock, write_config
+from shared.utils.files_locator import is_safe_filename
 import requests
 from tqdm import tqdm
+from shared.extra_settings import _CUSTOM_SETTINGS_MAX as CUSTOM_SETTINGS_MAX
 from shared.utils.bundled_apps import migrate_featured_apps
 from shared.utils.wgp_config_migration import INSTALLED_REMOTE_PLUGINS_KEY, migrate_bundled_plugin_ids
 media_gen_label = "Media Generator"
@@ -26,6 +29,7 @@ COMMUNITY_PLUGINS_URL = "https://github.com/deepbeepmeep/Wan2GP/raw/refs/heads/m
 PLUGIN_CATALOG_FILENAME = "plugins.json"
 PLUGIN_LOCAL_CATALOG_FILENAME = "plugins_local.json"
 PLUGIN_METADATA_FILENAME = "plugin_info.json"
+GIT_NO_PROMPT = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}  # a removed or private repository fails instead of asking for a GitHub sign-in
 PLUGIN_TYPE_CHOICES = ("app", "extension", "processor", "model")
 PLUGIN_SPATIAL_UPSAMPLER_HANDLERS_KEY = "spatial_upsampler_handlers"
 PLUGIN_TEMPORAL_UPSAMPLER_HANDLERS_KEY = "temporal_upsampler_handlers"
@@ -85,6 +89,7 @@ class PluginDeepyAction:
     routing: str  # when to choose this action, added to the agents' instructions
     instead_of: str  # a WanGP tool this action competes with: its discovery mentions the action
     scripts: bool  # callable from Deepy Python scripts
+    listed: bool = True  # False: not in the toolbox's list of actions, for a workflow whose own skill names it
 
 
 @dataclass
@@ -107,6 +112,7 @@ class PluginDeepySkill:
     description: str
     plugin_id: str
     routing: str = ""
+    listed: bool = True  # False: named only where it applies, not in its toolbox's discovery
 
     @property
     def uri(self) -> str:
@@ -407,6 +413,7 @@ SYSTEM_PLUGINS = [
     "about",
 ]
 BUNDLED_PLUGINS = {
+    "avatar",
     "downloads",
     "media_flow",
     "models_manager",
@@ -457,12 +464,21 @@ class WAN2GPPlugin:
         self._deepy_zero_tools: List[PluginDeepyTool] = []
         self._deepy_toolbox: PluginDeepyToolbox | None = None
         self._web_apps: List[PluginWebApp] = []
+        self._custom_settings: List[tuple[List[str], List[Dict[str, Any]]]] = []
         self.app_url = ""
         self.app_tab = ""
         self.fullscreen = False
 
     def setup_ui(self) -> None:
         pass
+
+    def query_checkpoint_inventory(self):
+        """Return every checkpoint variant this extension can use, regardless of current settings.
+
+        Yield entries with a model name, an optional variant label and the download_defs
+        used by the downloader. None uses the legacy download definition. [] means no checkpoints.
+        """
+        return None
         
     def add_tab(self, tab_id: str, label: str, component_constructor: callable, position: int = -1, *, icon: str | None = None):
         self.tabs[tab_id] = PluginTab(id=tab_id, label=label, component_constructor=component_constructor, position=position, icon=icon)
@@ -514,6 +530,18 @@ class WAN2GPPlugin:
         if hook_name not in self._data_hooks:
             self._data_hooks[hook_name] = []
         self._data_hooks[hook_name].append(callback)
+
+    def register_custom_settings(self, model_types: str | List[str], definitions: List[Dict[str, Any]]) -> None:
+        """Add custom settings to existing models, in a model def's custom_settings syntax (id, label, name, type, default, ...): the form shows
+        them with the model's own, and generation tasks (the form's, Deepy's, the API's and agents') carry their values in custom_settings
+        under each id. model_types: model types, or architectures to cover every model built on them. Call it in setup_ui."""
+        model_types = [model_types] if isinstance(model_types, str) else list(model_types)
+        definitions = [dict(definition) for definition in definitions]
+        if not model_types or not all(isinstance(model_type, str) and model_type for model_type in model_types):
+            raise ValueError("register_custom_settings needs the model types or architectures the settings belong to.")
+        if not all(isinstance(definition.get("id"), str) and definition["id"].strip() for definition in definitions):
+            raise ValueError("Each custom setting needs an 'id'.")
+        self._custom_settings.append((model_types, definitions))
 
     def add_custom_js(self, js_code: str) -> None:
         if isinstance(js_code, str) and js_code.strip():
@@ -595,7 +623,7 @@ class WAN2GPPlugin:
         self._deepy_toolbox = PluginDeepyToolbox(str(toolbox_id or ""), str(display_name or ""), " ".join(str(summary).split()), str(guide or "").strip(), {})
 
     def register_deepy_action(self, function: callable, *, name: str | None = None, summary: str | None = None, description: str | None = None, parameters: Dict[str, Dict[str, Any]] | None = None, example: Dict[str, Any] | None = None,
-                              uses_gpu: bool = True, paths: Dict[str, str] | None = None, routing: str = "", instead_of: str = "", scripts: bool = True) -> callable:
+                              uses_gpu: bool = True, paths: Dict[str, str] | None = None, routing: str = "", instead_of: str = "", scripts: bool = True, listed: bool = True) -> callable:
         """Add an action to this plugin's Deepy toolbox. function(ctx, **arguments) is synchronous; its arguments' schema comes from the type hints,
         parameters overrides per-argument schema entries (description, enum, ...). uses_gpu=False only for actions that never run GPU work:
         Deepy unloads before every other call so that the generations the action submits can run."""
@@ -621,7 +649,7 @@ class WAN2GPPlugin:
             raise ValueError(f"Deepy toolbox action '{action_name}' needs a summary or a docstring.")
         action_description = re.sub(r"(?<!\n)\n(?!\n)", " ", action_description)  # a docstring's wrapped lines form one paragraph
         self._deepy_toolbox.actions[action_name] = PluginDeepyAction(action_name, function, action_summary, action_description or action_summary, {key: dict(value) for key, value in dict(parameters or {}).items()},
-                                                                     dict(example) if example else None, bool(uses_gpu), roles, " ".join(str(routing or "").split()), str(instead_of or "").strip(), bool(scripts))
+                                                                     dict(example) if example else None, bool(uses_gpu), roles, " ".join(str(routing or "").split()), str(instead_of or "").strip(), bool(scripts), bool(listed))
         return function
 
     @property
@@ -646,6 +674,7 @@ class PluginManager:
         if self.plugins_dir not in sys.path:
             sys.path.insert(0, self.plugins_dir)
         self.data_hooks: Dict[str, List[callable]] = {}
+        self._custom_settings_warned: Set[tuple[str, str]] = set()
         self.restricted_globals: Set[str] = set()
         self.custom_js_snippets: List[str] = []
         self.repo_root = os.path.abspath(os.getcwd())
@@ -759,14 +788,23 @@ class PluginManager:
         except Exception:
             return False
 
+    def _plugin_action_dir(self, plugin_id: str) -> Optional[str]:
+        """Only manage a named child of the plugins folder, never a link or junction."""
+        if not is_safe_filename(plugin_id) or plugin_id != plugin_id.strip():
+            return None
+        target = os.path.join(self.plugins_dir, plugin_id)
+        if os.path.realpath(target) != os.path.join(os.path.realpath(self.plugins_dir), plugin_id):
+            return None
+        return target
+
     def cleanup_pending_deletions(self) -> None:
         pending = self._get_pending_deletions()
         if not pending:
             return
         remaining = []
         for plugin_id in pending:
-            plugin_dir = os.path.join(self.plugins_dir, plugin_id)
-            if not os.path.isdir(plugin_dir):
+            plugin_dir = self._plugin_action_dir(plugin_id)
+            if not plugin_dir or plugin_id in SYSTEM_PLUGINS or plugin_id in BUNDLED_PLUGINS or not os.path.isdir(plugin_dir):
                 continue
             if self._is_cleanup_candidate(plugin_dir):
                 try:
@@ -1483,13 +1521,15 @@ class PluginManager:
     def uninstall_plugin(self, plugin_id: str):
         if not plugin_id:
             return "[Error] No plugin selected for uninstallation."
-        
+        target_dir = self._plugin_action_dir(plugin_id)
+        if not target_dir:
+            return "[Error] Invalid plugin folder."
+
         if plugin_id in SYSTEM_PLUGINS:
             return f"[Error] Cannot uninstall system plugin '{plugin_id}'."
         if not self._is_plugin_uninstallable(plugin_id):
             return f"[Error] Cannot uninstall protected plugin '{plugin_id}'."
 
-        target_dir = os.path.join(self.plugins_dir, plugin_id)
         if not os.path.isdir(target_dir):
             return f"[Error] Plugin '{plugin_id}' directory not found."
         self._add_pending_deletion(plugin_id)
@@ -1504,8 +1544,9 @@ class PluginManager:
     def update_plugin(self, plugin_id: str, progress=None):
         if not plugin_id:
             return "[Error] No plugin selected for update."
-            
-        target_dir = os.path.join(self.plugins_dir, plugin_id)
+        target_dir = self._plugin_action_dir(plugin_id)
+        if not target_dir:
+            return "[Error] Invalid plugin folder."
         if not os.path.isdir(os.path.join(target_dir, '.git')):
             return f"[Error] '{plugin_id}' is not a git repository and cannot be updated automatically."
 
@@ -1517,6 +1558,7 @@ class PluginManager:
             origin = repo.remotes.origin
             
             if progress is not None: progress(0.2, desc=f"Fetching updates for '{plugin_id}'...")
+            repo.git.update_environment(**GIT_NO_PROMPT)
             origin.fetch()
 
             local_commit = repo.head.commit
@@ -1558,8 +1600,9 @@ class PluginManager:
     def reinstall_plugin(self, plugin_id: str, progress=None):
         if not plugin_id:
             return "[Error] No plugin selected for reinstallation."
-
-        target_dir = os.path.join(self.plugins_dir, plugin_id)
+        target_dir = self._plugin_action_dir(plugin_id)
+        if not target_dir:
+            return "[Error] Invalid plugin folder."
         if not os.path.isdir(target_dir):
             return f"[Error] Plugin '{plugin_id}' not found."
 
@@ -1570,10 +1613,11 @@ class PluginManager:
         return f"[Error] Reinstallation failed from local folder: {install_msg}"
 
     def install_local_plugin(self, plugin_id: str, progress=None):
-        plugin_id = str(plugin_id or "").strip()
         if not plugin_id:
             return "[Error] No plugin selected for installation."
-        target_dir = os.path.join(self.plugins_dir, plugin_id)
+        target_dir = self._plugin_action_dir(plugin_id)
+        if not target_dir:
+            return "[Error] Invalid plugin folder."
         if not os.path.isdir(target_dir):
             return f"[Error] Plugin '{plugin_id}' directory not found."
         try:
@@ -1630,15 +1674,15 @@ class PluginManager:
 
         try:
             repo_name = plugin_id_from_url(cleaned_url)
-            if not repo_name:
+            target_dir = self._plugin_action_dir(repo_name)
+            if not target_dir:
                 return "[Error] Invalid URL."
-            target_dir = os.path.join(self.plugins_dir, repo_name)
 
             if os.path.exists(target_dir):
                 return f"[Warning] Plugin '{repo_name}' already exists. Please remove it manually to reinstall."
 
             if progress is not None: progress(0.1, desc=f"Cloning '{repo_name}'...")
-            git.Repo.clone_from(cleaned_url, target_dir)
+            git.Repo.clone_from(cleaned_url, target_dir, env=GIT_NO_PROMPT)
 
             return self._finalize_local_plugin_install(repo_name, target_dir, progress=progress, remove_invalid=True, source_url=cleaned_url)
 
@@ -1647,7 +1691,7 @@ class PluginManager:
             stderr = (e.stderr or str(e)).strip()
             lowered = stderr.lower()
             if any(token in lowered for token in ("not found", "repository", "fatal", "could not read from remote")):
-                return "[Error] Invalid URL."
+                return f"[Error] Could not download {cleaned_url}: the repository does not exist or is private."
             return f"[Error] Git clone failed: {stderr}"
         except Exception as e:
             traceback.print_exc()
@@ -1685,10 +1729,11 @@ class PluginManager:
             with open(path, encoding="utf-8") as reader:
                 text = reader.read()
             description = skill_metadata(text, name)["description"]
-            routing = yaml.safe_load(text.split("---", 2)[1]).get("routing") or ""
+            front_matter = yaml.safe_load(text.split("---", 2)[1])
+            routing = front_matter.get("routing") or ""
             if not isinstance(routing, str):
                 raise ValueError(f"The routing of Deepy skill '{name}' in plugin '{plugin_id}' must be one line of text.")
-            skill = PluginDeepySkill(name, path, description, plugin_id, " ".join(routing.split()))
+            skill = PluginDeepySkill(name, path, description, plugin_id, " ".join(routing.split()), bool(front_matter.get("listed", True)))
             if not skill.routing and (plugin_id == "user" or not re.fullmatch(r"[A-Za-z0-9._-]+", plugin_id)):
                 raise ValueError(f"Plugin folder '{plugin_id}' cannot hold toolbox skills: rename it with letters, digits, '.', '_' or '-' (not 'user').")
             existing = _ACTIVE_DEEPY_SKILLS.get(skill.uri)
@@ -1816,6 +1861,23 @@ class PluginManager:
         if not model_type:
             return
         self._dispatch_plugin_event("on_model_change", state, model_type)
+
+    def add_custom_settings(self, model_type: str, base_model_type: str, model_def: Dict[str, Any]) -> None:
+        """Append to a model def the custom settings that plugins registered for its model type or architecture."""
+        for plugin_id, plugin in self.plugins.items():
+            for model_types, definitions in plugin._custom_settings:
+                if model_type not in model_types and base_model_type not in model_types:
+                    continue
+                current = [setting for setting in model_def.get("custom_settings") or [] if isinstance(setting, dict)]
+                declared = {setting.get("id") for setting in current}
+                added = [copy.deepcopy(definition) for definition in definitions if definition["id"] not in declared]
+                if not added:
+                    continue
+                model_def["custom_settings"] = current + added  # a new list: model defs of one family may share theirs
+                dropped = [definition["id"] for definition in model_def["custom_settings"][CUSTOM_SETTINGS_MAX:] if definition in added]
+                if dropped and (plugin_id, model_type) not in self._custom_settings_warned:
+                    self._custom_settings_warned.add((plugin_id, model_type))
+                    print(f"[PluginManager] {plugin.name}: {model_type} already has custom settings, so {', '.join(dropped)} exceed{'s' if len(dropped) == 1 else ''} the {CUSTOM_SETTINGS_MAX} a model can hold and {'is' if len(dropped) == 1 else 'are'} ignored.")
 
     def get_custom_js(self) -> str:
         if not self.custom_js_snippets:
@@ -1956,6 +2018,8 @@ class WAN2GPApplication:
 
         self.plugin_manager.load_plugins_from_directory(self.enabled_plugins, safe_mode=safe_mode, files_locator=wgp_globals.get("fl"))
         self.plugin_manager.inject_globals(wgp_globals)
+        for model_type, model_def in wgp_globals["models_def"].items():
+            self.plugin_manager.add_custom_settings(model_type, model_def.get("architecture") or wgp_globals["get_base_model_type"](model_type), model_def)
 
     def setup_ui_tabs(self, main_tabs_component: gr.Tabs, state_component: gr.State, set_save_form_event):
         from shared.gradio.app_bar import AppBar

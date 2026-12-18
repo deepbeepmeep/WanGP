@@ -7,6 +7,7 @@ import struct
 from pathlib import Path
 
 from PIL import Image, ImageColor, ImageOps
+from shared.utils.svg_files import open_image
 
 
 CHANNELS = "RGBA"
@@ -74,7 +75,7 @@ def image_color_details(image: Image.Image) -> dict:
 
 
 def _load_image(path: str) -> Image.Image:
-    with Image.open(Path(path)) as image:
+    with open_image(str(path)) as image:
         return upright(image).copy()
 
 

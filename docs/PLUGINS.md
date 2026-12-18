@@ -8,13 +8,13 @@ For configuration forms shared across browser windows, use the [shared form sync
 
 The app bar is the main way to move between **Media Generator**, **Mask Generator** and your installed apps. Each app has an icon and a name. **More Apps** lists only the apps that do not fit when the window is narrow. Selecting an app keeps the other labels and icons in place. The icon buttons on the right open **Configuration** (**Alt+C**), **Apps & PlugIn Manager** (**Alt+P**) and **Infos** (**Alt+I**). Infos brings the guides together with **About** as its final page.
 
-**Media Flow** and **Showrunner** come enabled with WanGP. Media Flow restores, upscales and processes long videos or folders; Showrunner plans and assembles complete productions with Deepy Prime. Each app keeps its yellow **New!** badge until its own tab has been opened, even if it was already enabled. Viewing or dismissing an introduction from the app bar does not clear the badge; visits are remembered across restarts. Select one to see an illustrated introduction, then choose **Keep It** to open it or **Remove It** to hide it from your app bar. Removal hides the app immediately and stops it loading at the next startup. Your choice is saved across restarts. The introduction also appears when you first open the app through its folder URL. After a visit, it remains available from the app's **info icon** beside its ID in **Apps & PlugIn Manager**.
+**Media Flow** and **Showrunner** come enabled with WanGP, and so does **Avatar** on GPUs with 16 GB of VRAM or more. Media Flow restores, upscales and processes long videos or folders; Showrunner plans and assembles complete productions with Deepy Prime; Avatar lets you talk face to face with live characters animated in real time. Each app keeps its yellow **New!** badge until its own tab has been opened, even if it was already enabled. Viewing or dismissing an introduction from the app bar does not clear the badge; visits are remembered across restarts. Select one to see an illustrated introduction, then choose **Keep It** to open it or **Remove It** to hide it from your app bar. Removal hides the app immediately and stops it loading at the next startup. Your choice is saved across restarts. The introduction also appears when you first open the app through its folder URL. After a visit, it remains available from the app's **info icon** beside its ID in **Apps & PlugIn Manager**.
 
-Media Flow and Showrunner appear in the normal **Enabled Apps & Plugins** list, where you can reorder or disable them. Disabled apps appear under **Available Locally** on the right; these two are listed first with a subtle highlight. Their info icons open the illustrated information cards; **Featured** appears at the top right of these apps. Restoring an app already loaded in the current session works immediately; otherwise restart WanGP after enabling it. Showrunner requires Deepy Prime, configured in **Configuration → Prompt Enhancer / Deepy**.
+These apps appear in the normal **Enabled Apps & Plugins** list, where you can reorder or disable them. Disabled apps appear under **Available Locally** on the right; these apps are listed first with a subtle highlight. On a GPU with less VRAM, Avatar is not enabled for you, but you can enable it from **Available Locally** (see [Avatar](AVATAR.md)). Their info icons open the illustrated information cards; **Featured** appears at the top right of these apps. Restoring an app already loaded in the current session works immediately; otherwise restart WanGP after enabling it. Showrunner and Avatar require Deepy Prime, configured in **Configuration → Deepy / Prompt Enhancer**.
 
 Both apps have a **Full Screen** control. `/media-flow/` and `/showrunner/` on your WanGP address open the corresponding app directly in full screen. The address keeps that folder URL, which you can bookmark or share. **WanGP** returns to the same tab, preserving its form or editor. Expanding and returning reuse the existing page.
 
-**Models Manager** is always installed. Open **Configuration → General → Manage Models & Disk Space**, beside **Show "All" Model Filter**, or press **Alt+M** from anywhere in WanGP, to inspect model files, shared dependencies and recoverable disk space. When finished, its **Back to ...** link (or **Alt+M** again) returns to the screen you came from.
+**Models Manager** is always installed. Open **Configuration → General → Manage Models & Disk Space**, beside **Selectable Generative Models**, or press **Alt+M**. Once disk usage is ready, **Models** lists generative models and finetunes, and **System** lists local Deepy and prompt enhancer variants, preprocessors, postprocessors, preview decoders and checkpoints reported by loaded plugins. Expand a family and select an entry to see its files. A file used by multiple models or variants stays **Shared** at every level and counts once per total. **Total Used** and the drive totals cover both tabs. **Delete Exclusive** removes only files that no entry outside the selected branch uses. The compact **Back to ...** link (or **Alt+M** again) returns to the screen you came from.
 
 Apps and plugins use the same Plugin system described below. Developer APIs, Plugin identifiers and installation folders keep their existing names.
 
@@ -101,6 +101,19 @@ Example:
 ```
 
 ### Reference Plugins and Specialized APIs
+
+**Reporting checkpoints to Models Manager.** Implement `query_checkpoint_inventory()` on the plugin or its registered processor. It lists **all** supported downloads, even when the extension is turned off or another variant is selected. Return or yield one entry per distinct set of checkpoints. Iterate the choices your extension offers and reuse the same per-variant definitions as the downloader. The manager must be able to call this offline without mutating settings, loading weights, or downloading anything.
+
+```python
+def query_checkpoint_inventory(self):
+    for label, model in self.MODEL_CHOICES:
+        for precision in self.PRECISIONS:
+            yield {"name": label, "variant": precision, "download_defs": [self.model_download_def(model, precision)]}
+```
+
+A fixed-checkpoint extension can keep its existing `query_download_def()` or `query_download_defs()`. The manager calls it only if the inventory hook is absent or returns `None`; an empty inventory explicitly declares no checkpoints. Legacy queries receive `enabled_only=False` if supported. That flag does **not** enumerate other configuration values: an extension with variant-dependent downloads must implement the inventory hook. Processors registered by a plugin are discovered automatically; the plugin need not repeat their declarations.
+
+`name` defaults to the owner's name, and `family` defaults to the processor category or **Plugin Extensions**. Set `variant` to group entries as **family → model → variant**. Entries without a variant appear directly under their family. Use `files` for exact checkpoint-relative or absolute file paths, including the individual files of a folder snapshot without a file list. Use `model_types` for WanGP models the processor reuses and `model_lora_keys` to map a model ID to model-definition keys for required LoRAs. Report only model assets that the user may remove through Models Manager.
 
 Reference Plugins:
 *   [Stable Diffusion 1.4 Model Plugin](https://github.com/deepbeepmeep/wan2gp-stable-diffusion-1-4): compact model Plugin template that adds Stable Diffusion 1.4 using MMGP-managed UNet, text encoder, and VAE components.
@@ -231,6 +244,29 @@ def setup_ui(self):
 
 #### `set_global(self, variable_name, new_value)`
 Allows your Plugin to safely modify a global variable in the main `wgp.py` application.
+
+#### `register_custom_settings(self, model_types, definitions)`
+Adds your own generation settings to existing models. Call it in `setup_ui`.
+
+*   `model_types`: one model type or a list of them. An architecture name (for example the base model type a family of finetunes shares) covers every model built on it.
+*   `definitions`: a list of settings, each a dictionary with a unique `id`, a `label` (shown in the form), a `name` (short label used in summaries), a `type` (`text`, `int`, `float` or `dropdown`) and a `default`. Numbers may add `min`, `max` and `inc` (the step) to appear as a slider, and a `dropdown` needs `choices` as `(label, value)` pairs. Optional `model_mode` / `model_mode_not` conditions show a setting only in some of the model's modes.
+
+```python
+def setup_ui(self):
+    self.register_custom_settings("my_architecture", [
+        {"id": "my_plugin_refine_steps", "label": "Refinement Steps", "name": "Refine Steps", "type": "int", "default": 4, "min": 1, "max": 12, "inc": 1},
+        {"id": "my_plugin_mode", "label": "Refinement Mode", "name": "Refine Mode", "type": "dropdown", "choices": [("Fast", "fast"), ("Full", "full")], "default": "fast"},
+    ])
+```
+
+The settings then behave like the model's own custom settings:
+
+*   The generation form shows them with the model's other custom settings, so your plugin needs no controls of its own for them.
+*   Their values are saved with the model's settings, in queues and in the metadata of generated files, and restored from them.
+*   Every generation task carries them in its `custom_settings` dictionary under each `id`, whether it comes from the form, the queue, Deepy, the API or an external agent. Read the values there rather than from your own interface state, so that a task always runs with its own values.
+*   Deepy and agents discover the settings with the model and can set them; a value they send is checked against the type, bounds and choices you declared.
+
+Limits: a model holds five custom settings in total, its own included. Settings that do not fit are ignored and reported in the console when WanGP starts, so prefix your ids with your plugin's name and keep to the settings you really need. An id the model already uses is left to the model.
 
 #### `register_data_hook(self, hook_name, callback)`
 Allows you to intercept and modify data at key points. For example, the `before_metadata_save` hook lets you add custom data to the metadata before it's saved to a file.
@@ -392,10 +428,11 @@ with self.deepy.run("Make it 6 s", session_dir="D:/my_plugin/sessions/trailer-12
 
 **Listing media.** `self.deepy.gallery(workspace=None, kind=None)` lists the media of a workspace, the one shown by default: dictionaries with `id`, `path`, `kind` (`image`, `video`, `audio` or `3d`), `name`, `selected` and `workspace`. `self.deepy.selected()` is the media selected in the shown gallery (or `None`) and `self.deepy.workspaces()` lists the workspaces with their `id`, `name`, `storage_mode` and whether the UI `shown` them. The `id` is a Gallery media id, the form Deepy tools and MCP agents use (for example `visual:3f2a91c04b7e`). `run()` accepts these ids from any workspace, and also the ids Deepy reports for media of the shown gallery.
 
-**`run(prompt, media=(), *, media_mode="copy", session_dir=None, workspace=None, title=None, instructions=None)`** returns a running `DeepyJob` at once. It raises an error when Deepy cannot run requests: check `self.deepy.unavailable_reason` (an empty string when Deepy is ready) beforehand to tell the user why, for example with `gr.Info`.
+**`run(prompt, media=(), *, media_mode="copy", session_dir=None, workspace=None, title=None, instructions=None, shared_memory=False)`** returns a running `DeepyJob` at once. It raises an error when Deepy cannot run requests: check `self.deepy.unavailable_reason` (an empty string when Deepy is ready) beforehand to tell the user why, for example with `gr.Info`.
 
 *   `prompt`: the request, sent as one message.
 *   `media`: Gallery media ids (from any workspace), items returned by `gallery()`, or paths to image, video, audio or 3D files. They are attached to this request only, never to a message the user is writing. A path does not need to be readable by Deepy's own file access: the Plugin imports the file into the job's gallery, as a browser upload does, and Deepy then uses it by its media id.
+    To attach a named reference, include `{"path": path, "reference_title": "Alba - original portrait"}` in `media`. Deepy receives its title and Gallery id. A named reference leaves the selection alone.
 *   `media_mode`: `"copy"` copies each file into the job's workspace, so the job keeps working if the Plugin deletes its file; media already in the job's gallery (for example the user's selection with `workspace="current"`) are used as they are. `"link"` uses the file where it is, without a copy; the Plugin must keep the file available. Linking needs a workspace with shared storage: it is refused for a workspace that keeps its media in its own folder (temporary workspaces, workspaces of a `session_dir`, and dedicated storage).
 *   `workspace`: where Deepy's work goes.
     *   The id of an existing workspace, for example one from `self.deepy.ensure_workspace(...)`: the job works there, and the workspace stays after the job.
@@ -405,6 +442,12 @@ with self.deepy.run("Make it 6 s", session_dir="D:/my_plugin/sessions/trailer-12
 *   `session_dir`: a folder holding the conversation (`session.json`, `context.json`, the chat journal) and, with an isolated workspace, its media. An empty or missing folder starts a new session; a folder holding a session resumes it, right after the previous job or days later. The folder must be outside Deepy's sessions folder, and the session belongs to the Deepy version (Zero or Prime) that created it. Plugin sessions are not listed in the Deepy session picker. Without `session_dir`, the job's conversation is discarded when the job is closed.
 *   `title`: the session (and isolated workspace) name; by default it is derived from the first request.
 *   `instructions`: standing rules for this job, added to Deepy Prime's system prompt while the job runs and removed when it ends; they never reach the user's conversation. Deepy Zero ignores them. Keep them short and the same from one job to the next (a changed text makes Deepy process the session's context again) and put what is specific to the request in `prompt`; a longer method belongs in a Plugin skill they name.
+*   `shared_memory`: the notes Deepy Prime keeps across sessions (preferences, recurring characters, corrections); Prime sees the first line of each note and may add, change or delete notes.
+    *   `False` (the default): none. The job's session still keeps its own notes, which last through context compaction and are saved with a `session_dir`.
+    *   `True`: the user's shared memory, when the user has enabled Shared Memory in Deepy's settings (none otherwise). Use it when the user's own preferences matter to the job.
+    *   A folder path: your Plugin's own memory, used whatever that setting, so that its sessions share what Deepy learns without mixing it with the user's notes, for example one folder per production or per character. The folder is created if missing; your Plugin keeps it and decides when to delete it. Notes are Markdown files in it, one topic each with a one-line summary on its first line, so your Plugin can also write notes there for Deepy to find.
+*   `engine` optionally selects a local Deepy Prime runtime for this job. Pass a `LocalEngine` from `shared.deepy.config`, for example `LocalEngine("qwen38_27b", "gguf_ptq1_25", 32000, "mtp")`. The plugin session uses that model, quantization, context length and speculative method. It summarizes without thinking. The default `None` follows WanGP Configuration. Jobs do not save overrides in server settings. The next caller loads its own runtime if needed.
+*   `yield_on_request=True` allows a held job to give Deepy back between turns when a chat request or another plugin needs it. A plugin tool that waits for user input within a turn should check `job.yield_requested.is_set()` periodically, cancel its own job and exit the wait when requested. A later `run()` on the same `session_dir` can continue the conversation.
 
 **Following a job.** `job.events(timeout=None)` yields `SessionEvent(kind, data)` objects until the job ends:
 
@@ -413,13 +456,18 @@ with self.deepy.run("Make it 6 s", session_dir="D:/my_plugin/sessions/trailer-12
 | `queued` | `None`: the job waits for Deepy to be idle. |
 | `started` | `{"session_dir", "workspace_id"}`: Deepy now shows the job. |
 | `status` | `{"kind", "text"}`: Deepy's status line (starting, thinking, paused...). |
-| `text` | `{"text", "delta"}`: Deepy's reply so far, and what was added. |
+| `text` | `{"text", "delta", "last"}`: all Deepy said so far, what was added, and its last message alone. |
+| `thought` | `{"id", "text", "delta", "streaming"}` while Deepy thinks, when its model does: one `id` per thought, the thought so far, what was added, and whether it is still being written. Up to three updates per second. |
+| `stats` | The line Deepy's chat shows, as `{"text"}`, with the numbers behind it. With a local model: `avg_prefill_tokens_per_second`, `avg_generated_tokens_per_second`, `consumed_tokens`, `max_tokens`, and `prefilling_tokens` while it reads that many tokens before writing. Up to three updates per second. |
 | `tool` | `{"id", "name", "label", "status", "status_text"}` when a Deepy action starts or changes state (`running`, `done`, `error`, `interrupted`); a failed action adds `"error"`, its reason. |
 | `progress` | A `ProgressUpdate` (`phase`, `status`, `progress` in percent, `current_step`, `total_steps`, `unit`) for generations run by the job. |
 | `output` | `{"id", "path", "kind", "name", "label"}` for each media file Deepy writes. |
+| `chat` | When you set `job.chat_events = True` right after `run`: each update of Deepy's chat, for Deepy's window in your page (see below). |
 | `done`, `cancelled`, `error` | The `DeepyResult`; always the last event. |
 
-`job.result(timeout=None)` waits for the `DeepyResult`: `status` (`"done"`, `"cancelled"` or `"error"`), `text` (Deepy's reply), `outputs` (as in `output` events), `session_dir` and `error`. The job ends once the user's conversation has been brought back. `job.cancel()` stops a job that is waiting, or interrupts Deepy's work on it; a stop from the Deepy chat ends the job as `cancelled` too. `job.close()` (or leaving a `with` block) cancels a job still running and deletes its private files, temporary workspace included.
+`job.result(timeout=None)` waits for the `DeepyResult`: `status` (`"done"`, `"cancelled"` or `"error"`), `text` (all Deepy said during the job), `reply` (its last message alone), `outputs` (as in `output` events), `session_dir` and `error`. The job ends once the user's conversation has been brought back. `job.cancel()` stops a job that is waiting, or interrupts Deepy's work on it; a stop from the Deepy chat ends the job as `cancelled` too. `job.close()` (or leaving a `with` block) cancels a job still running and deletes its private files, temporary workspace included.
+
+**Updating a named reference.** Call `job.update_reference(path, title)` to add or refresh an image during a job. In a dedicated workspace the file must already be in its media folder. Replace the contents at the same path to retain the Gallery id. The method returns the media id, title and type while the job owns the workspace, or `None` if it no longer owns it. Pass the updated reference to Deepy in the next tool result if it needs to know what changed.
 
 **Steering a running job.** `job.steer(text)` sends Deepy a message while it works on the job; Deepy applies it at its next step, as a message typed in the Deepy chat while it works. The reply and media that follow belong to the job's result. It raises an error once the job has ended: send the message with a new `run()` on the same `session_dir`.
 
@@ -465,6 +513,36 @@ def create_web_app(self):
 ```
 
 `register_web_app(path, factory)` serves `factory()`, an ASGI application such as a FastAPI app, at `path` from the WanGP server, behind its authentication. The factory runs once when the server starts, after WanGP's globals have been injected. If `app_url` uses that same path, embed the web page with `<iframe src="./my_plugin/?embedded=1">`; the embedded request reaches the web page while the public URL opens its WanGP tab. API and asset subpaths continue to reach the web app. Use relative URLs in the page so that it works wherever it is mounted. Wrap a full-height iframe in `<div class="wangp-addon-web-view">` to fit it to the shared fullscreen view. The bundled Showrunner Plugin is an example; Media Flow uses ordinary Gradio components and needs only the JSON declarations. Web apps without these declarations retain their existing independent URLs.
+
+A web page in an iframe can carry the Full Screen control in its own header, which saves the bar above the page. Each time the page draws its header, it calls `window.parent.WanGPAddonNavigation?.headerButton(window.frameElement, header, className)`: the header gets a button that opens Full Screen from the tab and goes back to WanGP from full screen, with its tooltip, and the bar goes away. `className` is optional and styles the button as the page's own. Pages that do not call it keep the bar.
+
+#### Deepy's Window in Your Page
+
+Your web page can show Deepy's chat window, with Deepy's own look, streaming and scrolling (it follows the latest words unless the reader scrolled up), in an iframe:
+
+```html
+<iframe src="../deepy/window?contour=0&input=0&avatars=0&wide=1"></iframe>
+```
+
+| Option | Effect |
+| --- | --- |
+| `contour=0` | No border around the window. |
+| `input=0` | No text input: the window only shows the conversation. |
+| `stats=0` | No line of speeds under the conversation. |
+| `avatars=0` | No name beside the messages. |
+| `stop=0` | No Pause and Stop on the status line. |
+| `actions=0` | No buttons on the messages. |
+| `compact=0` | Every step shown, instead of grouped under each answer. |
+| `wide=1` | Messages use the whole width, for a narrow panel. |
+| `font=0.84` | Text size. |
+| `theme=dark` | Dark colors, also with `DeepyWindow.theme("dark")`. |
+
+Once the iframe has loaded, your page drives it through `frame.contentWindow.DeepyWindow`:
+
+- `replay(events)` shows a conversation at once, from `shared.deepy.session_store.read_ui_updates(session_dir, after=0)`, which returns `events`, a `next` position to pass as `after` next time, and `restart` when the conversation was rewound.
+- `update(data)` applies one `chat` event of a running job.
+- `reset()` empties the window, `rejoin()` comes before `update` again after your page skipped some, and `shown()` puts the reader back in place when the iframe returns from being hidden.
+- `onGap` is called when an update could not be placed: read the saved conversation again. `onSubmit(text)` receives what the user typed in its input.
 
 ## Examples
 

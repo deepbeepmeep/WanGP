@@ -39,7 +39,7 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--settings", type=str, default="settings", help="Path to settings folder")
     add("--config", type=str, default="", help=f"Path to config folder for {config_filename} and queue.zip")
     add("--profile", type=str, default=-1, help="Profile No")
-    add("--verbose", type=str, default=1, help="Verbose level")
+    add("--verbose", type=str, default=1, help="Verbosity level (default: 1). Level 2 or higher shows WGPKernels autotuning details.")
     add("--debug-deepy", type=str, default=None, help="Enable Deepy verbose debug logging and write it to the given folder")
     add("--deepy-sessions-dir", type=str, default="", metavar="FOLDER", help="Store persistent Deepy sessions in FOLDER (default: ./deepy_sessions)")
     add("--workspaces-dir", type=str, default="", metavar="FOLDER", help="Workspace manifests and dedicated media folders (overrides Configuration / Outputs; default: ./workspaces)")
@@ -64,6 +64,9 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     # OTHERS GB of it used by the system and other programs (6 GB of RAM, 1.5 GB of VRAM on Windows by default)
     add("--ram-stress", type=str, default=None, metavar="GB[:OTHERS]", help=argparse.SUPPRESS)
     add("--vram-stress", type=str, default=None, metavar="GB[:OTHERS]", help=argparse.SUPPRESS)
+    # Development tool, not listed: no model weight is copied from its checkpoint mapping any more, whatever Direct Checkpoint Reads says:
+    # all are read through the file cache (buffered reads) or by the drive, so that the working set of the process holds none of them
+    add("--no-mmap-reads", action="store_true", help=argparse.SUPPRESS)
     add("--vram-allocator", choices=["default", "vmm", "vmm_spill"], default=None, help="VRAM allocator, applied at startup: vmm_spill (MMGP Optimized VRAM Allocator, the default, with RAM spilling: a generation slightly too large for the VRAM can finish, slowly), vmm (the same, an out of memory error when no VRAM is left) or default (PyTorch's). Overrides the Configuration setting")
     add("--prevent-power-throttling", action=argparse.BooleanOptionalAction, default=None, help="Windows: override Configuration / Performance to keep full CPU speed in the background (enabled by default; --no-prevent-power-throttling lets Windows save power instead)")
     add("--server-name", type=str, default="", help="Server name")
@@ -110,4 +113,10 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
         configure_llm_io(args.llm_io)
     if args.ask_deepy and not _arg_provided(argv, "--verbose"):
         args.verbose = "0"
+    try:
+        import wgpkernels
+    except ImportError:
+        pass  # Optional on installations using other kernel backends.
+    else:
+        wgpkernels.verbose_level = int(args.verbose)
     return args

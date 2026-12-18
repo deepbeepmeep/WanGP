@@ -22,7 +22,7 @@
     restore: icon('<rect x="5" y="5" width="14" height="14" rx="2"/>'),
   };
   const VIEWPORTS = [['Fit', ''], ['Desktop', '1280px'], ['Tablet', '820px'], ['Phone', '390px']];
-  let panel = null, current = null;
+  let panel = null, current = null, hostVisible = true;
 
   const button = (name, title, onClick) => {
     const node = document.createElement('button');
@@ -116,7 +116,7 @@
     if (!current) return;
     const modal = document.querySelector('dialog[open]:focus-within') || [...document.querySelectorAll('dialog[open]')].at(-1), box = panel.getBoundingClientRect();
     const full = document.fullscreenElement;
-    const hidden = pageHidden === true || document.hidden || !document.hasFocus() || panel.hidden || !panel.isConnected || panel.classList.contains('is-minimized')
+    const hidden = !hostVisible || pageHidden === true || document.hidden || !document.hasFocus() || panel.hidden || !panel.isConnected || panel.classList.contains('is-minimized')
       || (modal && !modal.contains(panel)) || (full && !panel.contains(full) && !full.contains(panel))
       || !box.width || !box.height || box.bottom <= 0 || box.top >= innerHeight || box.right <= 0 || box.left >= innerWidth
       || getComputedStyle(panel).visibility === 'hidden';
@@ -193,14 +193,18 @@
     return payload;
   }
 
-  async function open(link) {
+  // The gallery and chat use links. An embedded tool can pass the same registered
+  // package and an optional local composer callback without building a fake link.
+  async function open({appId, appName, appVersion = '', downloadUrl, download: filename, owner = null, onReport}) {
     if (!panel) build();
-    const appId = link.dataset.appId;
-    if (current && current.appId === appId && current.owner === link.closest('.wv-preview')) { panel.hidden = false; setLayout(panel.classList.contains('is-full') ? 'is-full' : ''); return true; }
+    if (current && current.appId === appId && current.owner === owner && current.version === appVersion) {
+      panel.hidden = false;
+      setLayout(panel.classList.contains('is-full') ? 'is-full' : '');
+      return;
+    }
     close();
-    const owner = link.closest('.wv-preview');
     (owner || document.body).append(panel);
-    current = {appId, owner, version: link.dataset.appVersion || '', errors: 0, userPaused: false, frame: null, token: '', name: link.dataset.appName || (link.querySelector('.chat__attachment-title') || link).textContent.trim()};
+    current = {appId, owner, version: appVersion, errors: 0, userPaused: false, frame: null, token: '', name: appName, onReport};
     panel.hidden = false; setLayout(panel.classList.contains('is-full') ? 'is-full' : '');
     panel.querySelector('.wangp-app-player__title').textContent = current.name;
     panel.querySelector('.wangp-app-player__fps').hidden = true;
@@ -209,8 +213,8 @@
     panel.querySelector('.wangp-app-player__console ol').replaceChildren();
     delete panel.querySelector('[data-action="console"]').dataset.count;
     const download = panel.querySelector('[data-action="download"]');
-    download.hidden = !link.dataset.downloadUrl;
-    if (link.dataset.downloadUrl) { download.href = link.dataset.downloadUrl; download.download = link.dataset.download || ''; }
+    download.hidden = !downloadUrl;
+    if (downloadUrl) { download.href = downloadUrl; download.download = filename || ''; }
     setPaused(false);
     notice('Starting…');
     const opening = current;
@@ -260,6 +264,11 @@
     const fps = panel.querySelector('.wangp-app-player__fps');
     const facts = [errors.length ? `${errors.length} error(s) in its console, the last: ${errors[errors.length - 1].slice(0, 300)}` : 'no error in its console', fps.hidden ? '' : `running at ${fps.textContent}`].filter(Boolean).join(', ');
     const text = `About the app "${current.name}" (${facts}; app_logs has the details): `;
+    if (current.onReport) {
+      setLayout('is-minimized');
+      current.onReport(text);
+      return;
+    }
     if (window.WAC && typeof WAC.setRequestInputValue === 'function') {
       WAC.setRequestInputValue(text);
       const input = WAC.requestInput && WAC.requestInput();
@@ -276,11 +285,23 @@
     }
   }
 
-  function openLink(link) {
-    if (!link || !link.dataset || !link.dataset.appId) return false;
-    open(link).catch(error => notice(error.message));
+  function openApp(app) {
+    if (!app?.appId) return false;
+    open(app).catch(error => notice(error.message));
     return true;
   }
 
-  window.WanGPAppPlayer = {open: openLink, close, closeOwner: owner => {if (current?.owner === owner) close();}, refresh: () => applyPause(), sync};
+  function openLink(link) {
+    if (!link?.dataset?.appId) return false;
+    const {appId, appName, appVersion, downloadUrl, download} = link.dataset;
+    return openApp({appId, appName: appName || (link.querySelector('.chat__attachment-title') || link).textContent.trim(),
+                    appVersion, downloadUrl, download, owner: link.closest('.wv-preview')});
+  }
+
+  function setHostVisible(visible) {
+    hostVisible = visible;
+    applyPause();
+  }
+
+  window.WanGPAppPlayer = {open: openLink, openApp, close, setHostVisible, closeOwner: owner => {if (current?.owner === owner) close();}, refresh: () => applyPause(), sync};
 })();

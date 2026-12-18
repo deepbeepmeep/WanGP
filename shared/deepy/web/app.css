@@ -144,7 +144,8 @@ h1 { font-size: 23px; margin: 0 0 7px; letter-spacing: -.6px; }
 #generation-bar::-webkit-progress-value { background: #0c6e9b; border-radius: 8px; transition: width .2s; }
 #generation-bar[hidden] { display: none; }
 #generation-progress.status-only .generation-caption { margin-bottom: 0; }
-#generation-bar:not([value]) { appearance: none; background: #c4d9e5 linear-gradient(90deg, transparent, #0c6e9b, transparent) -60% 0 / 35% 100% no-repeat; animation: generation-pulse 6s linear infinite; }
+#generation-bar:not([value]) { appearance: none; background: #c4d9e5 linear-gradient(90deg, transparent, #0c6e9b, transparent) -60% 0 / 35% 100% no-repeat; animation: generation-pulse 6s var(--wangp-progress-steps, steps(15)) infinite; }  /* by steps: a bar that moves at every frame takes GPU time from the generation it reports */
+:root.wangp-gpu-page { --wangp-progress-steps: steps(60); }  /* a page drawn with a GPU (page_gpu.js): a picture costs less */
 #generation-bar:not([value])::-webkit-progress-bar { background: transparent; }
 #generation-bar:not([value])::-moz-progress-bar { background: transparent; }
 @keyframes generation-pulse { to { background-position: 160% 0; } }
@@ -177,6 +178,7 @@ dialog button { width: 100%; padding: 12px; background: #0c5376; color: white; b
 #media-viewer .mesh-viewer-fallback { width: 100%; height: 100%; }
 #media-viewer .mesh-viewer-actions { position: absolute; top: max(12px, env(safe-area-inset-top)); left: max(12px, env(safe-area-inset-left)); }
 #media-viewer .mesh-viewer-actions button { display: grid; place-items: center; width: 44px; height: 44px; padding: 10px; background: #183749; }
+#media-viewer .mesh-viewer-actions button[aria-pressed="true"] { background: #2f7da8; }
 #media-viewer .mesh-viewer-actions svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.6; }
 #media-viewer #close-media-viewer, #media-viewer .wangp-image-zoom-controls button { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; padding: 9px; border: 1px solid #fff5; border-radius: 10px; background: #183749; color: white; }
 #media-viewer #close-media-viewer { position: absolute; z-index: 1; top: max(12px, env(safe-area-inset-top)); right: max(12px, env(safe-area-inset-right)); }

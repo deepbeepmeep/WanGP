@@ -32,6 +32,8 @@ except ValueError as exc:
     _fp16_conv3d = None
 
 _rms_rope_logged = _conv3d_logged = False
+# RTX 50 (12.0) and RTX Spark (12.1): Kitchen's sm_120 images run on both (on 12.1 its FP16 conv3d is 10-16x faster than cuDNN's)
+KITCHEN_CAPABILITIES = ((12, 0), (12, 1))
 
 
 class RotaryEmbedding(tuple):
@@ -41,7 +43,7 @@ class RotaryEmbedding(tuple):
 
 def prepare_rotary(cos, sin):
     if (not torch.compiler.is_compiling() and _rms_rope is not None and cos.is_cuda
-            and torch.cuda.get_device_capability(cos.device) == (12, 0)
+            and torch.cuda.get_device_capability(cos.device) in KITCHEN_CAPABILITIES
             and torch.is_inference_mode_enabled()):
         pair = RotaryEmbedding((cos, sin))
         c, s = cos[..., :cos.shape[-1] // 2], sin[..., :sin.shape[-1] // 2]
@@ -68,7 +70,7 @@ def available(x, norm, pad):
     batch, channels, frames, height, width = x.shape
     left, right, top, bottom, front = pad
     return (kernel_policy.allow_approximate() and _group_norm_silu_pad3d is not None and x.is_cuda
-            and torch.cuda.get_device_capability(x.device) == (12, 0)
+            and torch.cuda.get_device_capability(x.device) in KITCHEN_CAPABILITIES
             and torch.is_inference_mode_enabled()
             and x.dtype in (torch.float16, torch.bfloat16)
             and norm.weight.dtype == x.dtype and norm.bias.dtype == x.dtype
@@ -84,7 +86,7 @@ def group_norm_silu_pad3d(x, norm, pad):
 
 def can_conv3d(x, conv):
     return (kernel_policy.allow_approximate() and _fp16_conv3d is not None and x.is_cuda
-            and torch.cuda.get_device_capability(x.device) == (12, 0)
+            and torch.cuda.get_device_capability(x.device) in KITCHEN_CAPABILITIES
             and torch.is_inference_mode_enabled()
             and x.dtype == torch.float16 and conv.weight.dtype == torch.float16
             and conv.bias is not None and conv.bias.dtype == torch.float16 and conv.dilation == (1, 1, 1))

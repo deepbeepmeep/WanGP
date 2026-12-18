@@ -2,12 +2,13 @@
 import ast
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 from torch._subclasses.fake_tensor import is_fake
 from torch.utils import _pytree as pytree
 
-from shared.kernels import fp8_backend
+from shared.kernels import fp8_backend, fp8_rows
 
 from optimum.quanto import QModuleMixin
 from optimum.quanto.tensor.qtensor import QTensor
@@ -241,9 +242,14 @@ def _init_scaled_mm_support():
     _FP8_MM_PROBED = True
     if not torch.cuda.is_available():
         return
+    # On a thread of its own: cuBLAS workspaces stay per thread and stream, and the next thread inherits this one instead of allocating another.
+    with ThreadPoolExecutor(1) as thread:
+        _FP8_MM_SUPPORT.update(thread.submit(_probe_scaled_mm, torch.device("cuda", torch.cuda.current_device())).result())
+
+
+def _probe_scaled_mm(device):
     support = {torch.float8_e4m3fn: False, torch.float8_e5m2: False}
     try:
-        device = torch.device("cuda", torch.cuda.current_device())
         with torch.cuda.device(device):
             a = torch.randn(1, 16, device=device, dtype=torch.float16)
             b = torch.randn(16, 16, device=device, dtype=torch.float16)
@@ -258,7 +264,7 @@ def _init_scaled_mm_support():
                     support[fp8_dtype] = False
     except Exception:
         support = {torch.float8_e4m3fn: False, torch.float8_e5m2: False}
-    _FP8_MM_SUPPORT.update(support)
+    return support
 
 
 def _scaled_fp8_qfallback(callable, *args, **kwargs):
@@ -605,6 +611,11 @@ class QLinearScaledFP8(QModuleMixin, torch.nn.Linear):
         if getattr(qweight, "_mm_cpu_compute", False) and qweight._data.device.type == "cpu":  # a block that MMGP leaves on the CPU (cpuCompute)
             from shared.kernels import cpu_linear
             return cpu_linear.linear(qweight, input, self.bias, input.dtype)
+        if getattr(self, "_decode_rows", False):  # a projection of an LM (set by its loader)
+            out = fp8_rows.linear(qweight, input)  # the few rows of a decoding or verification pass: the weight read once for all of them
+            if out is not None:
+                return out if self.bias is None else out + self.bias.to(out.dtype)
+            qweight._force_full_precision_mm = True  # its other passes keep 16-bit activations (the FP8 tensor cores quantize them)
         return scaled_fp8_linear(qweight, input, self.bias)
 
     def _load_from_state_dict(

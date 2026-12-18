@@ -1,0 +1,8 @@
+{
+    "activated_loras": [],
+    "loras_multipliers": "|",
+    "num_inference_steps": 12,
+    "sample_solver": "euler",
+    "custom_settings": {"ideogram_mu": 1.25, "ideogram_std": 2.25, "ideogram_alpha": 0.25},
+    "help": "Back to the official Ideogram 4.6 settings: 12 steps without the TurboTime LoRA."
+}

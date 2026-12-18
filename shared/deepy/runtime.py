@@ -7,6 +7,7 @@ import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from shared.cuda_memory import release_ram_cache
 from shared.utils.gallery_sources import gallery_state_defaults
 from shared.utils.thread_utils import AsyncStream, async_run_in
 
@@ -100,6 +101,7 @@ class GenerationRuntime:
                     expected_args = set(inspect.signature(self._deps.generate_media).parameters.keys())
                     filtered_params = {key: value for key, value in params.items() if key in expected_args}
                     filtered_params.setdefault("client_id", "")
+                    filtered_params.setdefault("model_type", "")  # validation drops it from edit tasks (late post-processing, audio, remux), as in wgp.py's queues
                     plugin_data = task.get("plugin_data", {}) if isinstance(task, dict) else {}
                     self._deps.generate_media(task, task_stream.output_queue.push, plugin_data=plugin_data, **filtered_params)
                 except Exception as exc:
@@ -178,4 +180,5 @@ class GenerationRuntime:
             self._active_generation_client_id = ""
             self._state["gen"]["queue"].clear()
             self._gallery.sync_latest_generated(before_counts)
+            release_ram_cache()  # the queue is done, as in the web UI: freed RAM goes back to the system, then what the loaded models keep for a generation in progress
 

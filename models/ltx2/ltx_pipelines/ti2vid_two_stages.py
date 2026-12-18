@@ -271,7 +271,7 @@ class TI2VidTwoStagesPipeline:
             audio_connector,
             return_attention_masks=True,
         )
-        relay_conditioning = encode_prompt_relay(prompt, encode_fn_with_masks, self.text_encoder_cache, self.device, num_frames, frame_rate, text_encoder.tokenizer, visible_frame_offset=prompt_relay_frame_offset, epsilon=prompt_relay_epsilon)
+        relay_conditioning = encode_prompt_relay(prompt, encode_fn_with_masks, self.text_encoder_cache, self.device, num_frames, frame_rate, text_encoder.tokenizer, visible_frame_offset=prompt_relay_frame_offset, epsilon=prompt_relay_epsilon, negative_prompt=negative_prompt)
         if relay_conditioning is None:
             contexts = self.text_encoder_cache.encode(
                 encode_fn,
@@ -286,7 +286,7 @@ class TI2VidTwoStagesPipeline:
         else:
             v_context_p = relay_conditioning.video_context
             a_context_p = relay_conditioning.audio_context
-            context_n = self.text_encoder_cache.encode(encode_fn, [negative_prompt], device=self.device, parallel=True)[0]
+            context_n = relay_conditioning.negative_contexts
             v_context_p_mask_builder = relay_conditioning.video_mask_builder
             a_context_p_mask_builder = relay_conditioning.audio_mask_builder
 

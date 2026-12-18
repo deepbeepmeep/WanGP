@@ -1,0 +1,14 @@
+{
+  "model_type": "__system_image_postprocessing",
+  "model_label": "WanGP System Image Postprocessing",
+  "system_handler": "kandinsky_imagesr",
+  "media_type": "image",
+  "image_mode": 1,
+  "spatial_upsampling_method": "kandinsky_imagesr",
+  "target_ratio": "kandinsky_imagesr*2",
+  "prompt": "",
+  "process": {
+    "task": "upscale",
+    "summary": "Enlarges images by 2× or 4×. Higher Creativity allows the model to introduce more detail."
+  }
+}

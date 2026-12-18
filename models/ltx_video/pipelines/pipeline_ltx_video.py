@@ -1,5 +1,7 @@
 # Adapted from: https://github.com/huggingface/diffusers/blob/main/src/diffusers/pipelines/pixart_alpha/pipeline_pixart_alpha.py
-from shared.utils.phase_progress import control_video_encoding, text_encoding_prompts, text_encoding_progress
+from functools import partial
+from shared.utils.layerwise_encoding import encode_together
+from shared.utils.phase_progress import control_video_encoding, text_encoding_prompts
 import copy
 import inspect
 import math
@@ -264,6 +266,19 @@ class ConditioningItem:
     media_y: Optional[int] = None
 
 
+
+def _video_bytes(frames, size=None):
+    """Decoded frames in [-1, 1] as the bytes WanGP made of them, in their dtype as before: the image processor's (x * 0.5 + 0.5)
+    clamped to [0, 1], the multi-scale pipeline's bilinear resize to size (height, width) when given, the pipeline's (y - 0.5) * 2, then
+    WanGP's conversion (shared.utils.utils.convert_video_tensor_to_uint8_chunked: in FP16, + 1, * 127.5, clamped, truncated)."""
+    frames = (frames * 0.5 + 0.5).clamp(0, 1)
+    if size is not None and tuple(frames.shape[-2:]) != tuple(size):
+        count = frames.shape[2]
+        frames = rearrange(F.interpolate(rearrange(frames, "b c f h w -> (b f) c h w"), size=size, mode="bilinear", align_corners=False), "(b f) c h w -> b c f h w", f=count)
+    frames = frames.sub_(0.5).mul_(2)
+    return frames.to(torch.float16).sub_(-1).mul_(127.5).clamp_(0, 255).to(torch.uint8)
+
+
 class LTXVideoPipeline(DiffusionPipeline):
     r"""
     Pipeline for text-to-image generation using LTX-Video.
@@ -447,18 +462,23 @@ class LTXVideoPipeline(DiffusionPipeline):
                 prompt_attention_mask = text_inputs.attention_mask
                 prompt_attention_mask = prompt_attention_mask.to(text_enc_device)
                 prompt_attention_mask = prompt_attention_mask.to(device)
-                with text_encoding_progress(self.text_encoder.encoder.block, prompt_count=len(prompts)):
-                    prompt_embeds = self.text_encoder(text_input_ids.to(text_enc_device), attention_mask=prompt_attention_mask)[0]
+                text_input_ids = text_input_ids.to(text_enc_device)
+
+                def encode(row):
+                    return self.text_encoder(text_input_ids[row:row + 1], attention_mask=prompt_attention_mask[row:row + 1])[0][0]
+
+                prompt_embeds = encode_together([partial(encode, row) for row in range(len(prompts))], self.text_encoder.encoder.block)
                 return list(zip(prompt_embeds, prompt_attention_mask))
             if prompt_embeds is None:
                 assert (
                     self.text_encoder is not None
                 ), "You should provide either prompt_embeds or self.text_encoder should not be None,"
                 prompt_list = self._text_preprocessing(prompt)
-                cache_keys = [(max_length, p) for p in prompt_list]
+                pending = prompt_list + (self._text_preprocessing(negative_prompt) if do_classifier_free_guidance and negative_prompt_embeds is None else [])
+                # the negative prompt in the same pass: the call below reads the cache
                 prompt_contexts = self.text_encoder_cache.encode(
-                    encode_fn, prompt_list, device=device, cache_keys=cache_keys
-                )
+                    encode_fn, pending, device=device, cache_keys=[(max_length, p) for p in pending], parallel=True
+                )[:len(prompt_list)]
                 prompt_embeds = torch.stack([ctx[0] for ctx in prompt_contexts], dim=0)
                 prompt_attention_mask = torch.stack([ctx[1] for ctx in prompt_contexts], dim=0)
 
@@ -1350,15 +1370,20 @@ class LTXVideoPipeline(DiffusionPipeline):
             # torch.save(latents, "lala.pt")
             # latents = torch.load("lala.pt")
             latents = self.tone_map_latents(latents, tone_map_compression_ratio, start = prefix_latent_frames)            
-            image = vae_decode(
-                latents,
-                self.vae,
-                is_video,
-                vae_per_channel_normalize=kwargs["vae_per_channel_normalize"],
-                timestep=decode_timestep,
-            )
+            if output_type == "pt" and is_video:  # the video as WanGP's bytes, in RAM, piece by piece (see _video_bytes)
+                size = kwargs.get("video_bytes_size")  # (the multi-scale pipeline's final size)
+                to_ram = _video_bytes if size is None else lambda frames: _video_bytes(frames, size)
+                image = vae_decode(latents, self.vae, is_video, vae_per_channel_normalize=kwargs["vae_per_channel_normalize"], timestep=decode_timestep, to_ram=to_ram)
+            else:
+                image = vae_decode(
+                    latents,
+                    self.vae,
+                    is_video,
+                    vae_per_channel_normalize=kwargs["vae_per_channel_normalize"],
+                    timestep=decode_timestep,
+                )
 
-            image = self.image_processor.postprocess(image, output_type=output_type)
+                image = self.image_processor.postprocess(image, output_type=output_type)
 
         else:
             image = latents
@@ -1954,6 +1979,8 @@ class LTXMultiScalePipeline:
         if hw_tile > 0: 
             self.vae.enable_hw_tiling()
             self.vae.set_tiling_params(hw_tile)
+        else:  # (the choice now follows the output's size: a kept pipeline must not keep the tiles of its previous generation)
+            self.vae.disable_hw_tiling()
   
         ltxv_model = kwargs["ltxv_model"]
         text_encoder_max_tokens = 256
@@ -2023,12 +2050,13 @@ class LTXMultiScalePipeline:
         kwargs["pass_no"] = 2
 
         kwargs.update(**second_pass)
-        kwargs["num_inference_steps"] = kwargs["num_inference_steps2"] 
+        kwargs["num_inference_steps"] = kwargs["num_inference_steps2"]
+        kwargs["video_bytes_size"] = (original_height, original_width)  # (the bytes path resizes each decoded piece)
 
         result = video_pipeline(*args, **kwargs)
         if result == None:
             return None
-        if original_output_type != "latent":
+        if original_output_type != "latent" and result.dtype != torch.uint8:
             num_frames = result.shape[2]
             videos = rearrange(result, "b c f h w -> (b f) c h w")
 

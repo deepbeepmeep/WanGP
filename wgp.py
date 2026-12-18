@@ -1,8 +1,15 @@
 ############# WanGP Copyright DeepBeepMeep 2025-2026 #############
 import os, sys
+p = os.path.dirname(os.path.abspath(__file__))
+if p not in sys.path:
+    sys.path.insert(0, p)  # before any local import: an embedded Python with a ._pth file does not add the script's folder
+from installation.restart import request_restart, supervise
+_restart_launch = supervise() if __name__ == "__main__" else False
+# A pipe or a file defaults to the ANSI code page with strict errors: any other character in a print would raise
+for _stream in (sys.stdout, sys.stderr): _stream.reconfigure(encoding="utf-8", errors="replace")
 from tqdm import tqdm
 
-WanGP_version = "19.02"
+WanGP_version = "21.33"
 _welcome_message = f" WanGP v{WanGP_version} - Copyright (c) 2024-2026 DeepBeepMeep "
 tqdm.write(f"\033[1m\033[93m{_welcome_message:*^100}\033[0m")
 
@@ -13,14 +20,18 @@ os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
 # OpenBLAS (NumPy, SciPy) commits a 32 MiB buffer per thread at import: 1.5 GB with 24 threads, unused by WanGP's PyTorch computations
 os.environ.setdefault("OPENBLAS_NUM_THREADS", str(min(8, os.cpu_count() or 8)))
+# Set until now at startup by modules that load on first use (the Wan configs, SCAIL, sklearn): Hugging Face tokenizers without their
+# thread pool, and two OpenMP runtimes in one process allowed (else "OMP: Error #15" ends WanGP)
+for _name, _value in (("TOKENIZERS_PARALLELISM", "false"), ("KMP_DUPLICATE_LIB_OK", "TRUE"), ("KMP_INIT_AT_FORK", "FALSE")): os.environ.setdefault(_name, _value)
 if "--offline" in sys.argv:  # before any Hugging Face library reads it at import: no download, a missing file is an error (shared/utils/download.py)
     os.environ["HF_HUB_OFFLINE"] = "1"
-p = os.path.dirname(os.path.abspath(__file__))
-if p not in sys.path:
-    sys.path.insert(0, p)
-from shared.native_runtime import preload_preferred_libstdcxx
+from shared import startup_imports; startup_imports.install()  # before any library: parts of them WanGP does not use at startup load on first use
+import logging; logging.basicConfig()  # libraries log warnings and above to the console: one configuring INFO logging of its own (mcp's server) then leaves it as it is
+from shared.native_runtime import preload_preferred_libstdcxx, preload_sm121_cublas
 preload_preferred_libstdcxx()
 from shared.default_device import set_default_cuda_device_from_arg; set_default_cuda_device_from_arg("gpu")
+preload_sm121_cublas()  # before torch: on RTX Spark, PyTorch then uses the newer cuBLAS of the RTX_50 profile
+from shared.utils.power_throttling import apply_startup_power_throttling; apply_startup_power_throttling(sys.argv, "wgp_config.json")  # before the imports below, which a background console would run throttled
 # # os.environ.pop("TORCH_LOGS", None)  # make sure no env var is suppressing/overriding
 # os.environ["TORCH_LOGS"]= "recompiles"
 import torch._logging as tlog
@@ -29,12 +40,10 @@ import torch._logging as tlog
 # Ensure plugin-side `import wgp` resolves to this live module instance.
 if sys.modules.get("wgp") is not sys.modules.get(__name__):
     sys.modules["wgp"] = sys.modules[__name__]
-import asyncio
-if os.name == "nt":
-    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 if sys.platform.startswith("linux") and "NUMBA_THREADING_LAYER" not in os.environ:
     os.environ["NUMBA_THREADING_LAYER"] = "workqueue"
-from shared.asyncio_utils import silence_proactor_connection_reset
+from shared.asyncio_utils import silence_proactor_connection_reset, use_selector_event_loop
+use_selector_event_loop()
 silence_proactor_connection_reset()
 
 # ── Apple Silicon MPS patch: MUST come before mmgp import ──
@@ -52,13 +61,14 @@ from shared.utils.download_progress import DownloadCancelled, check_download_can
 from shared.utils.download import DownloadError, generation_downloads
 from shared.utils.media_control import MediaProcessingAborted, controlled_model_loading, media_abort_requested
 from shared.utils.default_device import call_with_default_device
-from shared.utils.power_throttling import prevent_power_throttling
 from shared.gradio import metadata_events
 from shared.utils.config_store import config_lock, read_config, write_config, write_config_deferred, update_config
 import warnings
 warnings.filterwarnings('ignore', message='Failed to find.*', module='triton')
 warnings.filterwarnings("ignore", message=r"Failed to launch Triton kernels, likely due to missing CUDA toolkit; falling back to a slower .* implementation\.\.\.", category=UserWarning, module=r"whisper\.timing")
-from mmgp import offload, safetensors2, profile_type , quant_router, cuda_graphs, transfer
+from mmgp import offload, safetensors2, profile_type , quant_router, cuda_graphs, transfer, memory_pressure
+from optimum.quanto import QModuleMixin
+from mmgp import runtime as mmgp_runtime, read_ahead as mmgp_read_ahead
 try:
     import triton
 except ImportError:
@@ -82,21 +92,24 @@ from shared.utils import notification_sound
 from shared.utils.setting_names import settings_error
 from shared.utils import generation_overrides
 from shared.utils.loras_mutipliers import preparse_loras_multipliers, parse_loras_multipliers
-from shared.utils.utils import convert_tensor_to_image, convert_video_tensor_to_uint8_chunked, save_image, get_video_info, get_file_creation_date, convert_image_to_video, calculate_new_dimensions, convert_image_to_tensor, calculate_dimensions_and_resize_image, rescale_and_crop, get_video_frame, resize_and_remove_background, rgb_bw_to_rgba_mask, image_editor_layer_to_rgb_mask, to_rgb_tensor, get_resampled_video_transparent, get_video_summary_extras
+from shared.utils.utils import convert_tensor_to_image, convert_video_tensor_to_uint8_chunked, save_image, get_video_info, get_video_real_fps, get_file_creation_date, convert_image_to_video, calculate_new_dimensions, convert_image_to_tensor, calculate_dimensions_and_resize_image, rescale_and_crop, get_video_frame, resize_and_remove_background, rgb_bw_to_rgba_mask, image_editor_layer_to_rgb_mask, to_rgb_tensor, get_resampled_video_transparent, get_video_summary_extras
 from shared.utils.utils import calculate_new_dimensions, get_outpainting_dims, get_outpainting_frame_location, get_outpainting_full_area_dimensions, resolve_outpainting_dims
 from shared.utils.utils import has_video_file_extension, has_image_file_extension, has_audio_file_extension, has_mesh_file_extension, has_world_file_extension, has_app_file_extension, MESH_IMPORT_EXTENSIONS, guide_to_float, guide_mask_to_float
 from shared.utils.audio_video import extract_audio_tracks, subtitle_stream_count, combine_video_with_audio_tracks, combine_and_concatenate_video_with_audio_tracks, cleanup_temp_audio_files, normalize_audio_volumes_to_temp_files, save_video, save_hdr_video, save_image, get_image_format, get_media_duration_and_audio_layouts
-from shared.utils.audio_video import append_sliding_window_audio, audio_overlap_repair_seconds, source_audio_repair_ms, read_image_metadata, extract_audio_track_to_wav, write_wav_file, save_audio_file, get_audio_codec_extension, create_silent_wav_file
+from shared.utils.audio_video import append_sliding_window_audio, audio_overlap_repair_seconds, source_audio_repair_ms, extract_audio_track_to_wav, write_wav_file, save_audio_file, get_audio_codec_extension, create_silent_wav_file
 from shared.utils.audio_video import truncate_audio, shift_audio_trim_ranges, trim_audio_ranges, trim_audio_file_ranges, slice_audio_window, resolve_mux_audio_sampling_rate
-from shared.utils.audio_metadata import read_audio_metadata, extract_creation_datetime_from_metadata, resolve_audio_creation_datetime
+from shared.utils.audio_metadata import extract_creation_datetime_from_metadata, resolve_audio_creation_datetime
 from shared.utils.media_recording import record_file_metadata as shared_record_file_metadata
 from shared.utils.settings_bundle import is_wangp_settings_filename
-from shared.utils.video_decode import decode_video_frames_ffmpeg, probe_video_stream_metadata
+from shared.utils.video_decode import decode_video_frames_ffmpeg, probe_video_stream_metadata, read_frame_count, virtual_own_frames
 from shared.utils.video_metadata import extract_source_images  # also a plugin global (Queue Editor)
-from shared.utils.virtual_media import get_virtual_image, get_virtual_media_entry, get_virtual_media_vsource, media_source_exists, parse_virtual_media_path, replace_virtual_media_source, strip_virtual_media_suffix
-from shared.utils.frame_scheduler import SLASH_BLOCK_RE, build_default_window_plan, build_extension_window, build_frame_scheduler, fit_video_length, floor_frame_count, has_slash_commands, normalize_frame_count, set_video_length_rounding, prepare_loras_mult_windows
+from shared.utils.virtual_media import get_virtual_image, get_virtual_media_entry, get_virtual_media_vsource, media_source_exists, padded_virtual_media, parse_virtual_media_path, replace_virtual_media_source, strip_virtual_media_suffix
+from shared.utils import video_continuation
+from shared.utils.background_save import BackgroundSaver
+from shared.utils.video_codecs import nvenc_in_use, set_hardware_video_encoding
+from shared.utils.frame_scheduler import resolve_window_geometry, SLASH_BLOCK_RE, build_default_window_plan, build_extension_window, build_frame_scheduler, fit_video_length, floor_frame_count, has_slash_commands, normalize_frame_count, set_video_length_rounding, prepare_loras_mult_windows
 from shared.match_archi import match_nvidia_architecture
-from shared.attention import ATTENTION_MODE_AVAILABILITY, get_attention_modes, get_supported_attention_modes, get_default_attention_mode, get_override_attention_modes, get_supported_override_attention_modes
+from shared.attention import ATTENTION_MODE_AVAILABILITY, sparsegp_backend, sagegp_ready, sage_gp_redirect, get_attention_modes, get_supported_attention_modes, get_default_attention_mode, get_override_attention_modes, get_supported_override_attention_modes
 from shared.utils.utils import truncate_for_filesystem, sanitize_file_name, process_images_multithread, get_default_workers, resize_lanczos_frames, expand_or_shrink_mask, prepare_binary_mask_frame
 from shared.utils.process_locks import (
     acquire_GPU_ressources,
@@ -111,7 +124,7 @@ from shared.utils.process_locks import (
 from shared.utils.model_unload import model_unload_guard, wait_for_model_unload
 from shared.deepy.config import DEEPY_KV_CACHE_QUANTIZATION_DEFAULT, DEEPY_KV_CACHE_QUANTIZATION_KEY, get_deepy_default_runtime_config, set_deepy_runtime_config, python_apps_level
 from shared.deepy.onboarding import apply_first_launch_deepy_prime_defaults
-from shared.remote_llm.config import LLM_CONFIG_KEY, is_remote_engine, normalize_llm_config, resolve_role_engine
+from shared.remote_llm.config import LLM_CONFIG_KEY, LM_ENGINE_ENHANCER_IDS, is_remote_engine, normalize_llm_config, resolve_role_engine
 from shared.loras_migration import migrate_loras_layout
 from shared.lora_paths import resolve_lora_dir
 from shared.utils.wgp_config_migration import migrate_extension_defaults
@@ -122,12 +135,13 @@ from shared.utils.self_refiner import normalize_self_refiner_plan, ensure_refine
 from shared.deepy import controller as deepy_controller
 from shared.deepy.hybrid import HybridService, SharedState, service_for
 from shared.utils.generation_state import set_generation_state
-from shared.utils.gallery_view import gallery_window
+from shared.utils.gallery_view import gallery_window, retain_entries
 from shared.gradio.gradio_media_response_patch import allow_listed_media
 from shared.gradio.import_files import ImportFiles
 from shared.deepy import filesystem as deepy_filesystem
 from shared.deepy import cli as deepy_cli
 from shared.deepy import voice as deepy_voice
+from shared.utils import live_stream
 from shared.deepy import gradio_ui as deepy_gradio_ui
 from shared.deepy import session_store as deepy_session_store
 from shared import extra_settings
@@ -135,6 +149,7 @@ from shared import config_groups as model_config_groups
 from shared import resolutions as resolution_utils
 import torch
 import gc
+import psutil
 import traceback
 import math 
 import typing
@@ -162,10 +177,8 @@ try:
 except ImportError:
     RangeSlider = None
 import re
-from transformers.utils import logging
-logging.set_verbosity_error
 import requests
-from shared.gradio.gallery import AdvancedMediaGallery, get_gradio_file_path
+from shared.gradio.gallery import AdvancedMediaGallery, gallery_click_index, get_gradio_file_path
 from shared.gradio.hierarchy_selector import HierarchySelector, build_choices_hierarchy
 from shared.ffmpeg_setup import download_ffmpeg
 from shared.api import apply_video_length_duration, get_api_output_options, store_api_output_artifact
@@ -174,14 +187,20 @@ from shared.utils import workspace_storage
 from shared.utils.plugins import PluginManager, WAN2GPApplication, SYSTEM_PLUGINS
 from shared.llm_engines.lmgp.vllm_support import resolve_lm_features, resolve_prompt_enhancer_lm_features
 resolve_prompt_enhancer_lm_features()
-from shared.gradio import assistant_chat, field_help, finetune_editor, gallery_files, local_file_picker, model_infos, model_output_filter, model_selector_toolbar, ui_studio
+from shared.gradio import assistant_chat, camera_picker, microphone_picker, field_help, finetune_editor, gallery_files, local_file_picker, model_infos, model_output_filter, model_selector_toolbar, ui_studio
 from shared.gradio.magic_mask import MagicMaskUI, video_mask_area_visible, video_mask_controls_visible, video_mask_dropdown_visible
 from shared import model_dropdowns
 from shared import settings_metadata
 from postprocessing import audio_processors as audio_processor_api
 from postprocessing import temporal_upsamplers as temporal_upsampler_api
 from postprocessing import spatial_upsamplers as upsampler_api
+from postprocessing import validation as processor_validation
+from postprocessing import chunking
 from postprocessing import parameter_ui
+from postprocessing import model_upsampling as model_upsampling_api
+from postprocessing.preview import SvgPreview, postprocess_preview
+from shared.utils.svg_files import image_input, is_svg, open_image
+from shared.utils.side_files import MAIN_MEDIA
 from shared.utils import mesh_postprocessing
 from postprocessing.lanczos import resize_lanczos_spatial
 from shared.cli_args import parse_wgp_args
@@ -203,8 +222,9 @@ CONFIG_FILENAME = "wgp_config.json"
 PROMPT_VARS_MAX = 10
 VIDEO_LENGTH_ROUNDING = "ceil"  # how a requested video length is fitted to the model's frame steps: "floor", "ceil" (never shorter than requested) or "nearest"
 set_video_length_rounding(VIDEO_LENGTH_ROUNDING)
-settings_version = 2.82
-max_source_video_frames = 3000
+settings_version = 2.87
+max_frames_in_memory = 3000  # the most video frames held in memory at once: a window, a Source Video that has to be loaded whole with the first window after it, a chunk of a video being post-processed
+max_audio_guide_frames = 3000  # the most frames of an audio guide handed whole to a model at each window
 prompt_enhancer_image_caption_model, prompt_enhancer_image_caption_processor, prompt_enhancer_llm_model, prompt_enhancer_llm_tokenizer = None, None, None, None
 image_names_list = ["image_start", "image_end", "image_refs"]
 CUSTOM_SETTINGS_MAX = 5
@@ -223,6 +243,11 @@ app = None
 ATTACHMENT_KEYS = ["image_start", "image_end", "image_refs", "image_guide", "image_mask",
                    "video_guide", "video_guide2", "video_guide3", "video_mask", "video_source", "audio_guide", "audio_guide2", "audio_guide3", "audio_source", "replace_voice_sample", "replace_voice_sample2", "custom_guide"]
 PRESERVE_MEDIA_ON_SETTINGS_IMPORT = True
+# The objects alive once a model is loaded (its modules, parameters, hooks: a very large number) leave Python's cyclic garbage collection
+# until the model is released (gc.freeze / gc.unfreeze): each gc.collect() then walks only what was made since, about 0.2 s less per
+# collection with H3 loaded. Every MMGP offload release unfreezes them, so that the models it releases are collected; they are set aside
+# again at the start of the next generation. Cyclic garbage of objects frozen that are not released through MMGP waits for that release.
+GC_FREEZE_LOADED_MODELS = True
 
 lock = threading.Lock()
 current_task_id = None
@@ -238,6 +263,7 @@ reload_needed = True
 _HANDLER_MODULES = [
     "shared.qtypes.scaled_fp8",
     "shared.qtypes.nvfp4",
+    "shared.qtypes.mxfp8",
     "shared.qtypes.bnb_nf4",
     "shared.qtypes.nunchaku_int4",
     "shared.qtypes.nunchaku_fp4",
@@ -288,10 +314,38 @@ def clear_gen_cache():
 
 
 _deepy_hybrid = None
+kept_loras = None  # the Loras the last task left loaded for the next one (keep_loras_loaded): their models, files and MMGP adapters
+
+def unload_task_loras(models):
+    global kept_loras
+    for model in models:
+        if model is not None: offload.unload_loras_from_model(model)
+    kept_loras = None
+
+def keep_loras_loaded():
+    mode = server_config.get("keep_loras_loaded", "auto")
+    if mode == "auto":
+        memory = psutil.virtual_memory()  # the RAM budget's figures when one is set
+        return memory.available >= 0.1 * memory.total
+    return mode == "on"
+
+def keeps_models_loaded(model_def):
+    """The models of a generation may stay in VRAM (parked) after each sample and for the next queued task of the same model: those whose
+    generation never swaps modules (no_model_swap), or any model with the experimental Keep Models in VRAM config, or on a shared-memory
+    PC (its VRAM and RAM are one memory: parked models move to reserved RAM when another one needs the VRAM, and come back at unpark)."""
+    return model_def.get("no_model_swap", False) or server_config.get("keep_models_loaded", False) or mmgp_runtime.shared_memory()
+
+def park_models(model_def):
+    """After a sample: park the models instead of unloading them (other models and processors take their VRAM back as they need it), when
+    they are kept loaded and, for the config, something is preloaded (without a VRAM Preload a streamed model keeps little in VRAM)."""
+    return keeps_models_loaded(model_def) and (model_def.get("no_model_swap", False) or offloadobj.preloaded_bytes() > 0) and offloadobj.park()
 
 def release_model():
     global wan_model, offloadobj, reload_needed
     released = transformer_type if wan_model is not None or offloadobj is not None else None
+    if kept_loras is not None: unload_task_loras(kept_loras["models"])
+    if GC_FREEZE_LOADED_MODELS:
+        gc.unfreeze()  # the model's objects are collected again: what the release leaves as cyclic garbage goes with the collection below
     wan_model = None
     clear_gen_cache()
     if "_cache" in offload.shared_state:
@@ -344,11 +398,16 @@ def format_generation_time(seconds):
     
     return f"{raw_seconds} ({human_readable})"
 
-def pil_to_base64_uri(pil_image, format="png", quality=75):
+QUEUE_THUMBNAIL_SIZE = 256  # longest side of the queue and running-task thumbnails (shown at 50-120 px, high-density screens included); a click shows the original
+
+def pil_to_base64_uri(pil_image, format="png", quality=75, max_size=None):
     if pil_image is None:
         return None
+    if isinstance(pil_image, SvgPreview):  # a post-processor's SVG preview: the browser draws it
+        return pil_image.data_uri()
 
     if isinstance(pil_image, str):
+        if pil_image.startswith(live_stream.CAMERA_PREFIX): pil_image = live_stream.camera_placeholder(pil_image)  # a camera's card
         virtual_image = get_virtual_image(pil_image)
         if virtual_image is not None:
             pil_image = virtual_image
@@ -357,13 +416,16 @@ def pil_to_base64_uri(pil_image, format="png", quality=75):
             from shared.utils.utils import get_video_frame
             pil_image = get_video_frame(pil_image, 0)
         elif has_image_file_extension(pil_image):
-            pil_image = Image.open(pil_image)
+            pil_image = open_image(pil_image)
         else:
             # Audio or unknown file type - can't convert to image
             return None
 
     if format.lower() == "jpeg" and (pil_image.mode in ("RGBA", "LA", "PA") or "transparency" in pil_image.info):
         format = "png"
+    if max_size is not None and max(pil_image.size) > max_size:
+        pil_image = pil_image.copy()
+        pil_image.thumbnail((max_size, max_size))
 
     buffer = io.BytesIO()
     try:
@@ -384,11 +446,24 @@ def pil_to_base64_uri(pil_image, format="png", quality=75):
         return None
 
 
+def write_media_file(path, content):
+    with open(path, "wb") as writer:
+        writer.write(content)
+    return path
+
 def _open_image_input(image):
     if not isinstance(image, str):
         return image
     virtual_image = get_virtual_image(image)
-    return virtual_image if virtual_image is not None else Image.open(strip_virtual_media_suffix(image))
+    return virtual_image if virtual_image is not None else open_image(strip_virtual_media_suffix(image))
+
+def is_number(n):
+    try:
+        float(n)
+    except ValueError:
+        return False
+    return True
+
 
 def is_integer(n):
     try:
@@ -412,12 +487,11 @@ def estimate_first_window_overlap_frames(image_start, video_source, keep_frames_
     if video_source is None:
         return 0
     try:
-        source_fps, _, _, source_frames = get_video_info(video_source)
-        source_frames = int(source_frames / source_fps * target_fps) if source_fps else int(source_frames)
+        source_frames = read_frame_count(video_source, target_fps)
     except Exception:
-        return max_source_video_frames
+        return max_frames_in_memory  # not readable here (the generation reports it): any overlap is taken as available
     try:
-        keep_frames = max_source_video_frames if len(str(keep_frames_video_source or "")) == 0 else int(keep_frames_video_source)
+        keep_frames = source_frames if len(str(keep_frames_video_source or "")) == 0 else int(keep_frames_video_source)
     except Exception:
         return source_frames
     source_frames = max(0, source_frames + keep_frames) if keep_frames < 0 else min(source_frames, keep_frames)
@@ -532,7 +606,8 @@ def process_prompt_and_add_tasks(state, current_gallery_tab, model_choice):
     inputs = inputs.copy()
     inputs["state"] =  state
     inputs["model_type"] = model_type
-    inputs.pop("lset_name", None)
+    for key in ["lset_name", "lset_filter", "lset_picks"]:
+        inputs.pop(key, None)
     if inputs == None:
         gr.Warning("Internal state error: Could not retrieve inputs for the model.")
         queue = gen.get("queue", [])
@@ -569,6 +644,7 @@ def process_prompt_and_add_tasks(state, current_gallery_tab, model_choice):
             )
         else:
             validation_error = "You must choose at least one Audio Post Processing Method"
+        validation_error = validation_error or processor_validation.validate_request(inputs)
         if validation_error:
             gr.Info(validation_error)
             return ret()
@@ -588,9 +664,10 @@ def process_prompt_and_add_tasks(state, current_gallery_tab, model_choice):
             gr.Info("You must select a Video or Image file")
             return ret()
         frames_count = 1 if has_image_file_extension(edit_media_source) or mesh_postprocessing.is_mesh_file(edit_media_source) else get_video_info(edit_media_source)[3]
-        if frames_count > max_source_video_frames:
-            gr.Info(f"Post processing is not supported on videos longer than {max_source_video_frames} frames. Output Video will be truncated")
-            # return
+        # a long video is processed a chunk at a time; only an upsampler that takes it in one piece is limited to what memory may hold
+        one_piece_reasons = chunking.whole_video_reasons(temporal_upsampler_api.normalize_temporal_upsampling_value(edit_overrides.get("temporal_upsampling", "")), upsampler_api.normalize_upsampling_value(edit_overrides.get("spatial_upsampling", ""))) if mode == "edit_postprocessing" and frames_count > max_frames_in_memory else []
+        if one_piece_reasons:
+            gr.Info(f"This video is processed in one piece because {' and '.join(one_piece_reasons)}: only its first {max_frames_in_memory} frames, the most that can be kept in memory, will be processed")
         for prop in ["state", "model_type", "mode"]:
             edit_overrides[prop] = inputs[prop]
         for k,v in inputs.items():
@@ -625,6 +702,7 @@ def process_prompt_and_add_tasks(state, current_gallery_tab, model_choice):
                 from postprocessing.film_grain import is_film_grain_enabled
                 if len(temporal_upsampling) == 0 and len(spatial_upsampling) == 0 and not is_film_grain_enabled(inputs.get("film_grain_intensity", 0)):
                     validation_error = "You must choose at least one Post Processing Method"
+            validation_error = validation_error or processor_validation.validate_request(inputs)
             if validation_error:
                 gr.Info(validation_error)
                 return ret()
@@ -661,6 +739,7 @@ def process_prompt_and_add_tasks(state, current_gallery_tab, model_choice):
                 )
             else:
                 validation_error = "You must choose at least one Remux Method"
+            validation_error = validation_error or processor_validation.validate_request(inputs)
             if validation_error:
                 gr.Info(validation_error)
                 return ret()
@@ -1128,6 +1207,16 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
     unknown_error = settings_error(inputs)
     if unknown_error:
         return err(unknown_error)
+    video_source = inputs.get("video_source")
+    if isinstance(video_source, (list, tuple)):
+        if len(video_source) > 1:
+            return err("Source Video accepts a single video file.")
+        video_source = video_source[0] if video_source else None
+    if isinstance(video_source, str) and not video_source.strip():
+        video_source = None
+    if video_source is not None and not isinstance(video_source, (str, os.PathLike)):
+        return err("Source Video must be a video file path.")
+    inputs["video_source"] = video_source
     model_def = get_model_def(model_type)
     overrides_error = get_overrides_error(model_def, inputs["overrides"])
     if overrides_error:
@@ -1177,7 +1266,7 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
     inputs.pop("frame_scheduler", None)
     frame_scheduler = None
     scheduler_supported = frame_scheduler_supported(model_type, model_def, inputs.get("image_mode", 0), is_edit_mode)
-    if not scheduler_supported and has_slash_commands(prompts):
+    if not scheduler_supported and has_slash_commands(prompts) and not model_def.get("prompt_segments", False):  # prompt_segments: the model follows them itself
         return err("Prompt slash window commands require a video model with Sliding Window support.")
     if scheduler_supported:
         schedule_fps = get_computed_fps(inputs.get("force_fps", ""), model_type, inputs.get("video_guide"), inputs.get("video_source"))
@@ -1249,7 +1338,7 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
                     return err(f"Custom Sigmas phase {index + 1} crosses a phase switch. This model uses one descending schedule across all phases.")
     # Explicit schedules have already validated their derived counts and switches.
     # Slider ranges constrain manual values, not custom sigma values (e.g. H3 < 0.7).
-    extra_settings_error = extra_settings.validate_inputs({key: value for key, value in inputs.items() if key not in sigma_overrides}, model_def, get_max_frames=get_max_frames)
+    extra_settings_error = extra_settings.validate_inputs({key: value for key, value in inputs.items() if key not in sigma_overrides}, model_def)
     if len(extra_settings_error) > 0:
         return err(extra_settings_error)
 
@@ -1328,6 +1417,8 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
     inheritance_error = prompt_enhancer_chaining.validate_alt_prompt_inheritance(prompt_enhancer_mode, len(prompts), model_def.get("alt_prompt_inherits_prompt_paragraphs", False)) if server_config.get("enhancer_enabled", 0) > 0 and server_config.get("enhancer_mode", 1) == 0 else ""
     if inheritance_error:
         return err(inheritance_error)
+    if server_config.get("enhancer_enabled", 0) > 0 and server_config.get("enhancer_mode", 1) == 0 and (enhancer_error := prompt_enhancer_images.missing_control_video(model_def, prompt_enhancer_mode, inputs["video_prompt_type"], inputs["video_guide"])):
+        return err(enhancer_error)
     alt_prompt_has_history = str(inputs.get("alt_prompt") or "").startswith(prompt_parser.PROMPT_UNIT_PREFIX)
     auto_dependent_alt_prompt = server_config.get("enhancer_enabled", 0) > 0 and server_config.get("enhancer_mode", 1) == 0 and prompt_enhancer_chaining.requires_alt_prompt_inheritance(prompt_enhancer_mode)
     if model_def.get("alt_prompt_inherits_prompt_paragraphs", False) and (alt_prompt_has_history or auto_dependent_alt_prompt):
@@ -1372,6 +1463,9 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
         if mesh_postprocessing_error:
             return err(mesh_postprocessing_error)
     else:
+        model_upsampling_error = model_upsampling_api.validate(model_def, spatial_upsampling, temporal_upsampling)
+        if model_upsampling_error:
+            return err(model_upsampling_error)
         if spatial_upsampling and upsampler_api.find_upsampler(spatial_upsampling) is None:
             return err(f"Spatial upsampling method '{spatial_upsampling}' is not supported by the current WanGP install")
         temporal_upsampling_error = temporal_upsampler_api.validate_temporal_upsampling(temporal_upsampling, source_is_image=image_mode > 0)
@@ -1461,7 +1555,7 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
                     if not is_integer(pos_str):
                         return err(f"Invalid Frame Position '{pos_str}'")
                     pos = int(pos_str)
-                    if pos <1 or pos > max_source_video_frames:
+                    if pos < 1:
                         return err(f"Invalid Frame Position Value'{pos_str}'")
     else:
         frames_positions = None
@@ -1550,6 +1644,9 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
             return err("Only one Reference Image is supported by this model mode")
     else:
         image_refs = None
+    window_refs = [ref for window in (frame_scheduler or {}).get("windows", []) for ref in window.get("refs") or []]
+    if window_refs and max(window_refs) > len(image_refs or []):
+        return err(f"[/refs] names reference image {max(window_refs)}, but {len(image_refs or [])} Reference Image{'' if len(image_refs or []) == 1 else 's'} {'is' if len(image_refs or []) == 1 else 'are'} given.")
 
     video_guides = video_guides_shown(model_def, inputs["image_mode"])
     if "V" in video_prompt_type:
@@ -1558,7 +1655,7 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
                 return err("You must provide a Control Image")
         else:
             if video_guide is None:
-                return err("You must provide a Control Video")
+                return err("You must provide a Control Video" + (", or click Start a Realtime Session in it to edit what a camera films" if model_def.get("camera_guide", False) else ""))
         if "+" in video_prompt_type and video_guide2 is None:
             return err("You must provide a second Control Video")
         if "*" in video_prompt_type and video_guide3 is None:
@@ -1659,6 +1756,30 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
         if "A" in video_prompt_type and any_letters(video_prompt_type, "YWZ"):
             return err("Aligned Pose transfer supports only Inpainting process outside the masked area")    
 
+    if video_source is not None and "V" in image_prompt_type and image_start is None and image_mode == 0 and not is_edit_mode:
+        # a Source Video that cannot stay in its file is loaded whole with the new frames
+        predicted_frames = frame_scheduler["predicted_total_frames"] if frame_scheduler is not None and frame_scheduler["active"] else video_length
+        loaded_source_plan = video_continuation.loaded_source_plan(video_source, keep_frames_video_source, get_computed_fps(force_fps, model_type, video_guide, video_source), predicted_frames, max_frames_in_memory, first_window_frames=sliding_window_size if test_any_sliding_window(model_type) else 0, processing=chunking.whole_video_reasons(temporal_upsampling, spatial_upsampling), hdr="&" in video_prompt_type)
+        loaded_frames_error = video_continuation.frames_limit_error(loaded_source_plan)
+        if loaded_frames_error:
+            return err(loaded_frames_error)
+
+    if image_mode == 0 and not is_edit_mode and not model_def.get("audio_only", False):
+        total_frames = frame_scheduler["predicted_total_frames"] if frame_scheduler is not None and frame_scheduler["active"] else video_length
+        window_frames = min(total_frames, sliding_window_size) if test_any_sliding_window(model_type) else total_frames
+        if "&" in video_prompt_type and total_frames > max_frames_in_memory:
+            return err(f"An HDR video stays in memory until it is complete: its {total_frames} frames are more than the {max_frames_in_memory} frames that can be kept in memory. Generate fewer frames.")
+        # a model that records its output to a file (streaming_output) keeps no frames in memory, unless a processor needs the whole video
+        streamed = model_def.get("streaming_output", False) and not chunking.whole_video_reasons(temporal_upsampling, spatial_upsampling)
+        if window_frames > max_frames_in_memory and not streamed:
+            return err(f"A window of {window_frames} frames is more than the {max_frames_in_memory} frames that can be kept in memory. Use a shorter {'Sliding Window' if test_any_sliding_window(model_type) else 'video'}.")
+    if model_def.get("camera_guide", False) and live_stream.camera_address(video_guide) is not None:
+        film_grain = float(inputs.get("film_grain_intensity", 0) or 0) > 0
+        model_upsampling = "model_upsamplers" in model_def  # (the model upsamples the frames it shows)
+        if (len(temporal_upsampling) > 0 or len(spatial_upsampling) > 0) and not model_upsampling or film_grain or len(postprocess_audio) > 0:
+            return err(("Film Grain and Audio Post Processing are" if model_upsampling else "Post Processing is") + " not available for a live camera edit: the edit is shown as it is made. Edit a video file to post-process it, or post-process the recording afterwards (Late Post Processing).")
+    if model_def.get("streaming_output", False) and len(postprocess_audio) > 0:  # its recording is post-processed from its file, video only
+        return err("Audio Post Processing is not available during this model's edits: apply it to the saved video afterwards (Late Post Processing).")
     if test_any_sliding_window(model_type) and image_mode == 0:
         if frame_scheduler is not None and frame_scheduler["active"]:
             extra = f", which is more than the original number of frames {video_length}" if frame_scheduler["predicted_total_frames"] > video_length else ""
@@ -1744,6 +1865,17 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
             return err(str(error))
         if sigma_schedules[0] is not None and not model_def.get("custom_sigmas_continuous", False):
             inputs["num_inference_steps"] = len(sigma_schedules[0])
+    processor_requests = (inputs,)
+    image_count = len(image_start or image_end or [])
+    if "W" not in multi_prompts_gen_type and image_count > 1:
+        processor_requests = (
+            dict(inputs, image_start=image_start[i] if image_start else None, image_end=image_end[i] if image_end else None)
+            for i in range(image_count)
+        )
+    for request in processor_requests:
+        validation_error = processor_validation.validate_request(request, model_def=model_def, fit_canvas=server_config.get("fit_canvas", 0))
+        if validation_error:
+            return err(validation_error)
     inputs.pop("frame_scheduler", None)
     if not silent:
         _, warning = resolution_utils.resolution_advice(model_def, inputs["resolution"], guidance_phases, video_prompt_type)
@@ -1804,8 +1936,8 @@ def add_video_task(**inputs):
         "end_image_labels": end_image_labels,
         "start_image_data": start_image_data,
         "end_image_data": end_image_data,
-        "start_image_data_base64": [pil_to_base64_uri(img, format="jpeg", quality=70) for img in start_image_data] if start_image_data != None else None,
-        "end_image_data_base64": [pil_to_base64_uri(img, format="jpeg", quality=70) for img in end_image_data] if end_image_data != None else None
+        "start_image_data_base64": [pil_to_base64_uri(img, format="jpeg", quality=70, max_size=QUEUE_THUMBNAIL_SIZE) for img in start_image_data] if start_image_data != None else None,
+        "end_image_data_base64": [pil_to_base64_uri(img, format="jpeg", quality=70, max_size=QUEUE_THUMBNAIL_SIZE) for img in end_image_data] if end_image_data != None else None
     })
 
 def update_task_thumbnails(task,  inputs):
@@ -1814,8 +1946,8 @@ def update_task_thumbnails(task,  inputs):
     task.update({
         "start_image_labels": start_labels,
         "end_image_labels": end_labels,
-        "start_image_data_base64": [pil_to_base64_uri(img, format="jpeg", quality=70) for img in start_image_data] if start_image_data != None else None,
-        "end_image_data_base64": [pil_to_base64_uri(img, format="jpeg", quality=70) for img in end_image_data] if end_image_data != None else None
+        "start_image_data_base64": [pil_to_base64_uri(img, format="jpeg", quality=70, max_size=QUEUE_THUMBNAIL_SIZE) for img in start_image_data] if start_image_data != None else None,
+        "end_image_data_base64": [pil_to_base64_uri(img, format="jpeg", quality=70, max_size=QUEUE_THUMBNAIL_SIZE) for img in end_image_data] if end_image_data != None else None
     })
 
 def move_task(queue, old_index_str, new_index_str):
@@ -1941,6 +2073,7 @@ def _save_queue_to_zip(queue, output):
                 params_copy.pop("model_type", None)
                 params_copy.pop("base_model_type", None)
             else:
+                migrate_model_config(params_copy["model_type"], params_copy)
                 params_copy['base_model_type'] = get_base_model_type(params_copy["model_type"])
 
             manifest_entry = {"id": task.get('id'), "params": params_copy}
@@ -2030,6 +2163,9 @@ def _load_task_attachments(params, media_base_path, cache_dir=None, log_prefix="
                 loaded_items.append(filename)
                 print(f"{log_prefix} Using virtual source: {filename}")
                 continue
+            if filename.startswith(live_stream.CAMERA_PREFIX):  # a live camera, read by the model (model def camera_guide)
+                loaded_items.append(filename)
+                continue
             source_name = virtual_spec.source_path if virtual_spec is not None else filename
 
             if os.path.isabs(source_name):
@@ -2056,7 +2192,7 @@ def _load_task_attachments(params, media_base_path, cache_dir=None, log_prefix="
                 print(f"{log_prefix} Using path: {final_path}")
             elif has_image_file_extension(final_path):
                 try:
-                    with Image.open(final_path) as loaded_image:
+                    with open_image(final_path) as loaded_image:
                         loaded_items.append(loaded_image.copy())
                     print(f"{log_prefix} Loaded image: {final_path}")
                 except Exception as e:
@@ -2079,8 +2215,8 @@ def _build_runtime_task(task_id_val, params, plugin_data=None):
     """Build a runtime task dict from params."""
     primary_preview, secondary_preview, primary_labels, secondary_labels = get_preview_images(params)
 
-    start_b64 = [pil_to_base64_uri(primary_preview[0], format="jpeg", quality=70)] if isinstance(primary_preview, list) and primary_preview else None
-    end_b64 = [pil_to_base64_uri(secondary_preview[0], format="jpeg", quality=70)] if isinstance(secondary_preview, list) and secondary_preview else None
+    start_b64 = [pil_to_base64_uri(primary_preview[0], format="jpeg", quality=70, max_size=QUEUE_THUMBNAIL_SIZE)] if isinstance(primary_preview, list) and primary_preview else None
+    end_b64 = [pil_to_base64_uri(secondary_preview[0], format="jpeg", quality=70, max_size=QUEUE_THUMBNAIL_SIZE)] if isinstance(secondary_preview, list) and secondary_preview else None
 
     return {
         "id": task_id_val,
@@ -2316,7 +2452,18 @@ def _pop_runtime_task_priority(task):
     raw_value = params.pop("priority", None) if isinstance(params, dict) else None
     if raw_value is None:
         raw_value = task.pop("priority", None)
-    return _normalize_inline_queue_priority(raw_value)
+    priority = _normalize_inline_queue_priority(raw_value)
+    if priority:
+        task["queue_priority"] = True
+    return priority
+
+
+def _admit_priority_tasks(queue, tasks):
+    """After the running task and the priority tasks already waiting: they keep their order, ahead of the tasks added by hand."""
+    position = 1
+    while position < len(queue) and queue[position].get("queue_priority"):
+        position += 1
+    queue[position:position] = tasks
 
 
 def load_queue_action(filepath, state, evt:gr.EventData):
@@ -2412,7 +2559,7 @@ def load_queue_action(filepath, state, evt:gr.EventData):
             task_id = max_existing_id + len(newly_loaded_queue) + 1
             with lock:
                 if priority_tasks:
-                    original_queue[1:1] = priority_tasks
+                    _admit_priority_tasks(original_queue, priority_tasks)
                 if regular_tasks:
                     original_queue.extend(regular_tasks)
                 gen["queue"] = original_queue
@@ -2517,13 +2664,10 @@ def quit_application():
     os.kill(os.getpid(), signal.SIGINT)
 
 def restart_application():
-    print("Restart requested...")
+    tqdm.write("Restart requested...")
     clear_startup_lock()
     autosave_queue()
-    import sys
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(42)
+    request_restart()
 
 def start_quit_process():
     return 5, gr.update(visible=False), gr.update(visible=True)
@@ -2725,18 +2869,22 @@ def update_generation_status(html_content):
     if(html_content):
         return gr.update(value=html_content)
 
-family_handlers = ["models.wan.wan_handler", "models.wan.ovi_handler", "models.wan.df_handler", "models.hyvideo.hunyuan_handler", "models.ltx_video.ltxv_handler", "models.ltx2.ltx2_handler", "models.ltx2.ltx_audio_tts_handler", "models.longcat.longcat_handler", "models.minimax_h3.minimax_h3_handler", "models.flux.flux_handler", "models.qwen.qwen_handler", "models.ming_image.ming_handler", "models.kandinsky5.kandinsky_handler", "models.kandinsky6.kandinsky6_handler",  "models.z_image.z_image_handler", "models.hidream.hidream_handler", "models.ideogram4.ideogram4_handler", "models.krea2.krea2_handler", "models.magi_human.magi_human_handler", "models.sensenova_u1.sensenova_u1_handler", "models.hunyuan3d.hunyuan3d_handler", "models.trellis2.trellis2_handler", "models.triposg.triposg_handler", "models.animate_any_mesh.animate_any_mesh_handler", "models.triposplat.triposplat_handler", "models.worldmirror.worldmirror_handler", "models.recon3d.recon3d_handler",  "models.TTS.ace_step_handler", "models.TTS.chatterbox_handler", "models.TTS.qwen3_handler", "models.TTS.heartmula_handler", "models.TTS.kugelaudio_handler", "models.TTS.index_tts2_handler", "models.TTS.stable_audio3_handler", "models.TTS.omnivoice_handler", "models.TTS.minimax_music3.minimax_music3_handler", "models.TTS.auk.auk_handler", "models.TTS.yue2.yue2_handler"]
+family_handlers = ["models.wan.wan_handler", "models.wan.ovi_handler", "models.wan.df_handler", "models.hyvideo.hunyuan_handler", "models.ltx_video.ltxv_handler", "models.ltx2.ltx2_handler", "models.ltx2.ltx_audio_tts_handler", "models.longcat.longcat_handler", "models.minimax_h3.minimax_h3_handler", "models.flux.flux_handler", "models.qwen.qwen_handler", "models.ming_image.ming_handler", "models.kandinsky5.kandinsky_handler", "models.kandinsky6.kandinsky6_handler",  "models.z_image.z_image_handler", "models.hidream.hidream_handler", "models.ideogram4.ideogram4_handler", "models.krea2.krea2_handler", "models.magi_human.magi_human_handler", "models.magi2.magi2_handler", "models.vidu_s3.vidu_s3_handler","models.sensenova_u1.sensenova_u1_handler", "models.hunyuan3d.hunyuan3d_handler", "models.trellis2.trellis2_handler", "models.triposg.triposg_handler", "models.animate_any_mesh.animate_any_mesh_handler", "models.triposplat.triposplat_handler", "models.worldmirror.worldmirror_handler", "models.recon3d.recon3d_handler",  "models.TTS.ace_step_handler", "models.TTS.chatterbox_handler", "models.TTS.qwen3_handler", "models.TTS.heartmula_handler", "models.TTS.kugelaudio_handler", "models.TTS.index_tts2_handler", "models.TTS.stable_audio3_handler", "models.TTS.omnivoice_handler", "models.TTS.minimax_music3.minimax_music3_handler", "models.TTS.auk.auk_handler", "models.TTS.yue2.yue2_handler"]
 family_handlers.append("models.prism.prism_handler")
 family_handlers.append("models.flux3.flux3_handler")
 family_handlers.append("models.moss_image.moss_image_handler")
 family_handlers.append("models.fibo2.fibo2_handler")
 family_handlers.append("models.TTS.fish_audio.fish_audio_handler")
+family_handlers.append("models.TTS.zonos3.zonos3_handler")
 family_handlers.append("models.TTS.moss_tts.moss_tts_handler")
 family_handlers.append("models.hy_nomas.hy_nomas_handler")
 family_handlers.append("models.evoke.evoke_handler")
+family_handlers.append("models.abot_world.iris_handler")
 family_handlers.append("models.hi3d.hi3d_handler")
 family_handlers.append("models.supratex.supratex_handler")
 family_handlers.append("models.TTS.nemotron_transcribe.nemotron_transcribe_handler")
+family_handlers.append("models.TTS.ace_music.ace_music_handler")
+family_handlers.append("models.glb_coder.glb_coder_handler")
 DEFAULT_LORA_ROOT = "loras" #"models.cosmos3.cosmos3_handler",
 
 def get_lora_root():
@@ -2854,18 +3002,24 @@ if not Path(config_load_filename).is_file():
         "text_encoder_quantization" : "int8",
         "save_path": "outputs",  
         "image_save_path": "outputs",  
-        "compile" : "disabled",
+        "compile" : "cudagraph",
         "metadata_type": "metadata",
         "boost" : 1,
         "int8_kernels": "auto",
         "fp8_kernels": "auto",
         "kernel_precision": "fast",
-        "attention_head_split": 0,
+        "sage2_first_step_precise": kernel_policy.SAGE2_FIRST_STEP_PRECISE_DEFAULT,
+        attention_kit.CHUNKER_CONFIG_KEY: attention_kit.CHUNKER_DEFAULT,
         "clear_file_list" : 5,
         "keep_intermediate_sliding_windows": 1,
+        "video_hardware_encoding": "auto",
+        "background_video_save": False,
         "keep_resolution_on_model_switch": True,
         "enable_4k_resolutions": 0,
         "max_reserved_loras": -1,
+        "keep_loras_loaded": "auto",
+        "direct_checkpoint_reads": "auto_cache",
+        "keep_models_loaded": False,
         "video_preload_mode": "default",
         "image_preload_mode": "default",
         "audio_preload_mode": "default",
@@ -2883,7 +3037,6 @@ if not Path(config_load_filename).is_file():
         "queue_color_scheme": "pastel",
         "process_queues_when_browser_unfocused": 1,
         "multi_prompts_gen_type": prompt_parser.DEFAULT_MULTI_PROMPTS_MODE,
-        "model_hierarchy_type": 1,
         upsampler_api.UPSAMPLER_CONFIG_KEY: upsampler_api.default_config_sections(),
         audio_processor_api.AUDIO_PROCESSOR_CONFIG_KEY: audio_processor_api.default_config_sections(),
         temporal_upsampler_api.TEMPORAL_UPSAMPLER_CONFIG_KEY: temporal_upsampler_api.default_config_sections(),
@@ -2896,6 +3049,7 @@ if not Path(config_load_filename).is_file():
         "prompt_enhancer_randomize_seed": True,
         "audio_save_path": "outputs",
         **notifications.default_config(),
+        "welcome_popup": {"new_user": True},
     }
     apply_first_launch_deepy_prime_defaults(server_config)
 
@@ -2903,9 +3057,7 @@ if not Path(config_load_filename).is_file():
 else:
     server_config = read_config(config_load_filename)
 
-server_config.setdefault("prevent_power_throttling", True)
-if args.prevent_power_throttling is None: args.prevent_power_throttling = server_config["prevent_power_throttling"]
-if args.prevent_power_throttling: prevent_power_throttling()
+server_config.setdefault("prevent_power_throttling", True)  # applied at the start of this file (apply_startup_power_throttling)
 
 server_config.setdefault("clear_file_list", 5)
 server_config.setdefault("prompt_enhancer_quantization", "quanto_int8")
@@ -2927,11 +3079,13 @@ gradio_model_switch_patch.install(verbose=ui_perf_debug)
 gradio_startup_patch.install()
 gradio_event_context_patch.install()
 deepy_voice.install_gradio_routes(get_service=lambda: _deepy_hybrid, language=args.deepy_voice_language)
+live_stream.install_gradio_routes()
 
 checkpoints_paths = server_config.get("checkpoints_paths", None)
 if checkpoints_paths is None: checkpoints_paths = server_config["checkpoints_paths"] = fl.default_checkpoints_paths
 fl.set_checkpoints_paths(checkpoints_paths)
-three_levels_hierarchy = server_config.get("model_hierarchy_type", 1) == 1
+from preprocessing.rembg.assets import configure as configure_background_removal
+configure_background_removal(server_config)
 
 if app is None:
     app = WAN2GPApplication()
@@ -2951,7 +3105,7 @@ from shared.utils import offload_registry
 upsampler_api.register_spatial_upsamplers(server_config, fl)
 audio_processor_api.register_audio_processors(server_config, fl)
 temporal_upsampler_api.register_temporal_upsamplers(server_config, fl)
-migrate_extension_defaults(server_config, server_config_filename, workspace_root=args.workspaces_dir or server_config.get('workspaces_dir') or os.path.join(wgp_root, 'workspaces'))
+migrate_extension_defaults(server_config, server_config_filename, workspace_root=args.workspaces_dir or server_config.get('workspaces_dir') or os.path.join(wgp_root, 'workspaces'), family_handlers=family_handlers)
 
 def _normalize_profile_defaults(config):
     if "profile" not in config:
@@ -3181,21 +3335,27 @@ def get_model_fps(model_type):
     return fps
 
 def get_computed_fps(force_fps, base_model_type , video_guide, video_source ):
+    # A video's real rate, 23.976 and not 24: the audio of every window and the recording are counted in seconds, and a rounded rate drifts away from them
     if force_fps == "auto":
         if video_source != None:
-            fps,  _, _, _ = get_video_info(video_source)
+            fps = get_video_real_fps(video_source)
         elif video_guide != None:
-            fps,  _, _, _ = get_video_info(video_guide)
+            fps = get_video_real_fps(video_guide)
         else:
             fps = get_model_fps(base_model_type)
     elif force_fps == "control" and video_guide != None:
-        fps,  _, _, _ = get_video_info(video_guide)
+        fps = get_video_real_fps(video_guide)
     elif force_fps == "source" and video_source != None:
-        fps,  _, _, _ = get_video_info(video_source)
+        fps = get_video_real_fps(video_source)
     elif len(force_fps) > 0 and is_integer(force_fps) :
         fps = int(force_fps)
+    elif len(force_fps) > 0 and is_number(force_fps) and float(force_fps) > 0:
+        fps = float(force_fps)
     else:
         fps = get_model_fps(base_model_type)
+        control = video_source if video_source is not None else video_guide
+        if control is not None and not has_image_file_extension(strip_virtual_media_suffix(control)) and abs(get_video_real_fps(control) - fps) < 0.1:  # a control video at 23.976 for a model at 24: every frame kept, on its own clock
+            fps = get_video_real_fps(control)
     return fps
 
 def get_model_name(model_type, description_container = [""]):
@@ -3239,6 +3399,13 @@ def get_model_recursive_prop(model_type, prop = "URLs", sub_prop_name = None, re
 
 def get_model_config_groups(model_type, model_def=None):
     return [get_model_recursive_prop(model_type, key, return_list=False, model_def=model_def) or {} for key in model_config_groups.CONFIG_KEYS]
+
+
+def migrate_model_config(model_type, settings, model_def=None):
+    # Before 2.86 config was positional. Also accept that syntax in unversioned presets and API requests.
+    if model_config_groups.is_legacy_selection(settings.get("config")):
+        groups = get_model_config_groups(model_type, model_def)
+        settings["config"] = model_config_groups.normalize_config_selection(groups, settings["config"])
 
 
 def get_model_filename(model_type, quantization ="int8", dtype_policy = "", module_type = None, submodel_no = 1, URLs = None, stack=[], model_def = None):
@@ -3351,8 +3518,15 @@ def fix_settings(model_type, ui_defaults, min_settings_version = 0):
             if legacy_name in ui_defaults:
                 override_values[name] = ui_defaults.pop(legacy_name) or generation_overrides.OVERRIDE_DEFAULTS[name]
         ui_defaults["overrides"] = generation_overrides.format_overrides(override_values)
+    if settings_version < 2.84 and ui_defaults.get("overrides"):  # removed attention modes (sol, xformers, radial) become their aliases
+        try:
+            ui_defaults["overrides"] = generation_overrides.format_overrides(generation_overrides.parse_overrides(ui_defaults["overrides"]))
+        except ValueError:
+            pass  # malformed: the generation's validation reports it
     model_def = get_model_def(model_type)
     base_model_type = get_base_model_type(model_type)
+    if model_def.get("image_outputs", False) and ui_defaults.get("image_mode", 0) == 0:
+        ui_defaults["image_mode"] = 1
     duration_conversion = apply_video_length_duration(ui_defaults, model_def)
     if duration_conversion is not None:
         print(f"WanGP settings converted video_length={duration_conversion['input']!r} to {duration_conversion['frames']} frames at {duration_conversion['fps']:g} fps for {model_type}")
@@ -3487,6 +3661,8 @@ def fix_settings(model_type, ui_defaults, min_settings_version = 0):
     if hasattr(model_handler, "fix_settings"):
         model_handler.fix_settings(base_model_type, settings_version, model_def, ui_defaults)
 
+    # Older family migrations first restore the positional layout used in 2.85.
+    migrate_model_config(model_type, ui_defaults, model_def)
     ui_defaults["settings_version"] = settings_version
 
 def get_default_prompt(i2v):
@@ -3503,6 +3679,7 @@ def get_factory_settings(model_type):
     apply_custom_settings_defaults(model_def, ui_defaults)
     ui_defaults.update({
         "settings_version": settings_version,
+        "image_mode": 1 if model_def.get("image_outputs", False) else 0,
         "prompt": get_default_prompt(i2v),
         "resolution": "1280x720" if "720" in base_model_type else "832x480",
         "flow_shift": 7.0 if "720" not in base_model_type and i2v else 5.0,
@@ -3511,6 +3688,7 @@ def get_factory_settings(model_type):
     model_settings = model_def.get("settings")
     if model_settings is not None:
         ui_defaults.update(copy.deepcopy(model_settings))
+    migrate_model_config(model_type, ui_defaults, model_def)
     if len(ui_defaults.get("prompt", "")) == 0:
         ui_defaults["prompt"] = get_default_prompt(i2v)
     # needs to implement settings md version for defaults/finetunes
@@ -3527,7 +3705,14 @@ def get_default_settings(model_type):
     else:
         with open(defaults_filename, "r", encoding="utf-8") as f:
             ui_defaults = json.load(f)
-        fix_settings(model_type, ui_defaults)            
+        # Persist only the converted choice. Leave other settings and their version for their own migrations.
+        original = copy.deepcopy(ui_defaults) if model_config_groups.is_legacy_selection(ui_defaults.get("config")) and not args.lock_config else None
+        fix_settings(model_type, ui_defaults)
+        if original is not None and ui_defaults.get("config"):
+            try:
+                write_config(dict(original, config=ui_defaults["config"]), defaults_filename)
+            except OSError as exc:
+                tqdm.write(f"Could not save migrated model config for {model_type}: {exc}")
     
     default_seed = args.seed
     if default_seed > -1:
@@ -3559,6 +3744,7 @@ def init_model_def(model_type, model_def):
     plugin_id = model_plugin_ids_by_architecture.get(base_model_type, "")
     if plugin_id:
         default_model_def["_plugin_id"] = plugin_id
+    app.plugin_manager.add_custom_settings(model_type, base_model_type, default_model_def)
     return _store_model_metadata(model_type, default_model_def)
 
 
@@ -3659,7 +3845,8 @@ if args.bf16:
 text_encoder_quantization =server_config.get("text_encoder_quantization", "int8")
 attention_mode = server_config["attention_mode"]
 if len(args.attention)> 0:
-    if args.attention in ["auto", "sdpa", "sage", "sage2", "flash", "xformers"]:
+    args.attention = generation_overrides.ATTENTION_MODE_ALIASES.get(args.attention, args.attention)
+    if args.attention in ["auto", "sdpa", "sage", "sage2", "flash"]:
         attention_mode = args.attention
         server_config["attention_mode"] = attention_mode
         lock_ui_attention = True
@@ -3671,42 +3858,54 @@ default_profile_image = force_profile_no if force_profile_no >= 0 else server_co
 default_profile_audio = force_profile_no if force_profile_no >= 0 else server_config["audio_profile"]
 default_profile = default_profile_video
 loaded_profile = force_profile_no = -1
-compile = server_config.get("compile", "disabled")
+def _graph_compile(value):
+    """"auto" (CUDA graphs where they save time, a choice that existed before graphs were always captured) saved in a config or an
+    override is "cudagraph" now."""
+    return "cudagraph" if value == "auto" else value
+
+
+compile = server_config["compile"] = _graph_compile(server_config.get("compile", "cudagraph"))
 transformer_quantization_choices = [("Scaled Int8 (recommended)", "int8"), ("Scaled Fp8", "fp8"), ("16-bit (no quantization)", "bf16")]
 text_encoder_quantization_choices = [("16-bit (more RAM, better quality)", "bf16"), ("8-bit (less RAM, slightly lower quality)", "int8")]
-compile_choices = [("Disabled", "disabled"),("CUDA Graph (faster short steps, the first steps of a new resolution are slightly slower)", "cudagraph"), ("PyTorch Compilation (up to 10% faster, very slow compilation, requires Triton, to be deprecated)", "transformer")]
+compile_choices = [("Disabled", "disabled"), ("CUDA Graph (faster short steps, the first steps of a new resolution are slightly slower)", "cudagraph"), ("PyTorch Compilation (up to 10% faster, very slow compilation, requires Triton, to be deprecated)", "transformer")]
 if args.compile:
     compile="transformer"
     lock_ui_compile = True
 if is_mps: compile = "disabled"
 boost = server_config.get("boost", 1)
+kernel_policy.configure(server_config.get("kernel_precision", "fast"))  # before the INT8 backend: Auto skips Comfy Kitchen with Preserve Precision
+kernel_policy.configure_sage2_first_step_precise(server_config.get("sage2_first_step_precise", kernel_policy.SAGE2_FIRST_STEP_PRECISE_DEFAULT))
 int8_kernels = server_config.get("int8_kernels", "auto")
 apply_int8_kernel_setting(int8_kernels)
 fp8_kernels = server_config.get("fp8_kernels", "auto")
 apply_fp8_kernel_setting(fp8_kernels)
-kernel_policy.configure(server_config.get("kernel_precision", "fast"))
-attention_kit.configure(server_config.get("attention_head_split", 0))
+mmgp_read_ahead.set_direct_mode("auto_cache" if mmgp_runtime.shared_memory() else server_config.get("direct_checkpoint_reads", "auto_cache"))  # a shared-memory PC always reads directly
+if args.no_mmap_reads: mmgp_read_ahead.set_mapped_copies(False)
+attention_kit.configure(server_config.get(attention_kit.CHUNKER_CONFIG_KEY, attention_kit.CHUNKER_DEFAULT))
 # the global states that change what the blocks of a CUDA graph compute are part of the keys of their graphs
-cuda_graphs.register_key(lambda: (offload.shared_state.get("_attention"), attention_kit.head_split, kernel_policy.precision, int8_backend.revision, fp8_backend.revision))
+cuda_graphs.register_key(lambda: (offload.shared_state.get("_attention"), attention_kit.chunker, kernel_policy.precision, int8_backend.revision, fp8_backend.revision))
 # CUDA Graph mode: the attention modes and the classes of quantized weights / layers whose kernels were validated in captured graphs
-CUDA_GRAPH_ATTENTION_MODES = {"sdpa", "flash", "sage", "sage2", "radial", "sol"}
+CUDA_GRAPH_ATTENTION_MODES = {"sdpa", "flash", "sage", "sage2", "sol3"}
 CUDA_GRAPH_WEIGHT_TYPES = {"WeightQBytesTensor", "ScaledFP8WeightTensor", "Int8ConvRotWeightTensor", "GGUFWeightTensor", "GGUFSourceTensor", "BNBNF4WeightTensor", "AsymW4A8Int8WeightTensor",
                            "NunchakuSVDQWeightTensor", "NunchakuAWQWeightTensor", "NVFP4WeightTensor", "BlockScaledWeight",
-                           "QEmbedding"}  # Quanto embedding: a lookup in its WeightQBytesTensor (graph replay equal to eager, 2026-10-20)
+                           # quantized layers that are not weight wrappers (device-side lookups / transforms, no host sync)
+                           "GGUFFirstRowsLinear", "Int8TensorwiseEmbedding", "PrismHadamard"}
 cuda_graphs.register_gate(lambda: None if offload.shared_state.get("_attention") in CUDA_GRAPH_ATTENTION_MODES else
                           f"the attention mode '{offload.shared_state.get('_attention')}' is not supported by them (supported: {', '.join(sorted(CUDA_GRAPH_ATTENTION_MODES))})")
 
 
-def check_cuda_graph_weights(offloadobj):
+def check_cuda_graph_weights(offloadobj, model_def):
     """The graphed models whose quantized weights or layers have not been validated with CUDA graphs run their blocks eagerly."""
     for model_id, graphs in offloadobj.cuda_graphs.items():
         model = offloadobj.models[model_id]
         kinds = {type(t).__name__ for t in list(model.parameters()) + list(model.buffers()) if type(t) not in (torch.Tensor, torch.nn.Parameter)}
-        kinds |= {type(module).__name__ for module in model.modules() if type(module).__module__.startswith(("shared.qtypes", "optimum.quanto"))}
-        unknown = sorted(kinds - CUDA_GRAPH_WEIGHT_TYPES)
+        # quantized layer wrappers (QLinearInt8ConvRot, QLinearGGUF, Quanto's QEmbedding...) run their weights' kernels: judged by those weight types
+        kinds |= {type(module).__name__ for module in model.modules() if type(module).__module__.startswith(("shared.qtypes", "optimum.quanto")) and not isinstance(module, QModuleMixin)}
+        validated = model_def.get("cuda_graph_weight_types", {}).get(model_id, ())
+        unknown = sorted(kinds.difference(CUDA_GRAPH_WEIGHT_TYPES, validated))
         if unknown:
             graphs.disabled = f"its weights of type {', '.join(unknown)} have not been validated with them"
-            print(f"[CUDA Graphs] Off for '{model_id}': {graphs.disabled}.")
+            tqdm.write(f"[CUDA Graphs] Off for '{model_id}': {graphs.disabled}.")
 vae_config = server_config.get("vae_config", 0)
 if len(args.vae_config) > 0:
     vae_config = int(args.vae_config)
@@ -3717,6 +3916,9 @@ image_save_path = server_config.get("image_save_path", os.path.join(os.getcwd(),
 audio_save_path = server_config.get("audio_save_path", save_path)
 mesh_save_path = server_config.get("mesh_save_path", save_path)
 if not "video_output_codec" in server_config: server_config["video_output_codec"]= "libx264_8"
+if not "video_hardware_encoding" in server_config: server_config["video_hardware_encoding"]= "auto"
+if not "background_video_save" in server_config: server_config["background_video_save"]= False
+set_hardware_video_encoding(server_config["video_hardware_encoding"])
 if not "hdr_video_crf" in server_config: server_config["hdr_video_crf"] = 8
 if not "video_container" in server_config: server_config["video_container"]= "mp4"
 if not "embed_source_images" in server_config: server_config["embed_source_images"]= False
@@ -4189,12 +4391,30 @@ def get_default_profile(output_type):
         return default_profile_audio
     return default_profile_video
 
-def compute_profile(override_profile, output_type="video"):
+main_profile_hold = None  # see hold_main_profile
+
+
+def hold_main_profile(profile, keep=()):
+    """For an extension running models of its own beside the queue (the Avatar's conversations): the memory profile of every model loaded in
+    the main slot until it is set back to None (3.5: none of the reserved RAM that keeps the extension's models). Unless a generation is in
+    progress, the models loaded meanwhile leave now (the main model, the extensions' registered in offload_registry: upsamplers, refiners;
+    keep: the registry names of the extension's own), before the extension loads its own. Call it holding the GPU (process_locks): no
+    generation then starts meanwhile."""
+    global main_profile_hold
+    main_profile_hold = profile
+    if profile is not None and not gen_in_progress:
+        if wan_model is not None:
+            release_model()
+        offload_registry.release_all([name for name in offload_registry.registered_names() if name not in keep])
+
+
+def compute_profile(override_profile, output_type="video", main=False):
+    if main and main_profile_hold is not None: return main_profile_hold
     return override_profile if override_profile != -1 else get_default_profile(output_type)
 
 
 def compute_compile(override_compile, default_compile):
-    return "disabled" if is_mps else override_compile or default_compile
+    return "disabled" if is_mps else _graph_compile(override_compile) or default_compile
 
 def compute_quantization(overrides):
     return overrides.get("transformer_quantization") or transformer_quantization, overrides.get("text_encoder_quantization") or text_encoder_quantization
@@ -4215,6 +4435,11 @@ def preload_mode(output_type):
     # "dynamic" (the preload follows the VRAM left by each workload, the profile default until measured; mmgp says when it cannot apply it:
     # without an MMGP VRAM allocator, or with Profile 4+, which sends one part at a time)
     return "manual" if int(args.preload) > 0 else server_config[f"{_normalize_output_type(output_type)}_preload_mode"]
+
+def preload_budget(output_type):
+    if preload_mode(output_type) != "manual":
+        return 0
+    return int(args.preload) or server_config.get(f"{_normalize_output_type(output_type)}_preload_in_VRAM", 0)
 
 def world_memory_profile(model_type):
     # the memory profile of a world model's explorations, and whether it keeps blocks in VRAM (profiles 0 to 3, or a VRAM Preload): the needs
@@ -4244,9 +4469,7 @@ def init_pipe(pipe, kwargs, profile, output_type="video", extension=None):
         profile = configure(kwargs, server_config)
         preload = kwargs["minimumBudget"]
     else:
-        preload = int(args.preload)
-        if preload == 0 and preload_mode(output_type) == "manual":
-            preload = server_config.get(f"{_normalize_output_type(output_type)}_preload_in_VRAM", 0)
+        preload = preload_budget(output_type)
     kwargs["preloadExperts"] = preload > 0
     kwargs["perc_reserved_mem_max"] = args.perc_reserved_mem_max or server_config.get("perc_reserved_mem_max", 0) / 100 # 0: mmgp's environment variable or default
 
@@ -4280,6 +4503,7 @@ def init_pipe(pipe, kwargs, profile, output_type="video", extension=None):
     return mmgp_profile
 
 reset_prompt_enhancer_requested = False
+prompt_enhancer_engine_key = None
 def unload_prompt_enhancer_runtime():
     deepy_controller._unload_prompt_enhancer_runtime(prompt_enhancer_image_caption_model, prompt_enhancer_llm_model)
 
@@ -4300,10 +4524,12 @@ def reset_prompt_enhancer():
     reset_prompt_enhancer_requested = True
 
 def reset_prompt_enhancer_if_requested():
+    global prompt_enhancer_engine_key
     global reset_prompt_enhancer_requested, prompt_enhancer_image_caption_model, prompt_enhancer_image_caption_processor, prompt_enhancer_llm_model, prompt_enhancer_llm_tokenizer, enhancer_offloadobj
     if not reset_prompt_enhancer_requested:
         return
     reset_prompt_enhancer_requested = False
+    prompt_enhancer_engine_key = None
     unload_prompt_enhancer_runtime()
     prompt_enhancer_image_caption_model = None
     prompt_enhancer_image_caption_processor = None
@@ -4313,18 +4539,18 @@ def reset_prompt_enhancer_if_requested():
         enhancer_offloadobj.release()
         enhancer_offloadobj = None
 
-def setup_prompt_enhancer(pipe, kwargs, gen=None):
+def setup_prompt_enhancer(pipe, kwargs, config, gen=None):
     global prompt_enhancer_image_caption_model, prompt_enhancer_image_caption_processor, prompt_enhancer_llm_model, prompt_enhancer_llm_tokenizer
-    model_no = server_config.get("enhancer_enabled", 0) 
+    model_no = config.get("enhancer_enabled", 0)
     if model_no != 0:
         from shared.prompt_enhancer import load_prompt_enhancer_runtime
 
         runtime = load_prompt_enhancer_runtime(
             partial(process_files_def, gen=gen),
             enhancer_enabled=model_no,
-            qwen_backend=server_config.get("prompt_enhancer_quantization", "quanto_int8"),
-            speculative_decoding=normalize_prompt_enhancer_speculative_decoding(server_config.get(PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT)),
-            deepy_kv_cache_quantization=server_config.get(DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_KV_CACHE_QUANTIZATION_DEFAULT),
+            qwen_backend=config.get("prompt_enhancer_quantization", "quanto_int8"),
+            speculative_decoding=normalize_prompt_enhancer_speculative_decoding(config.get(PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT)),
+            deepy_kv_cache_quantization=config.get(DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_KV_CACHE_QUANTIZATION_DEFAULT),
         )
         prompt_enhancer_image_caption_model = runtime.image_caption_model
         prompt_enhancer_image_caption_processor = runtime.image_caption_processor
@@ -4339,26 +4565,31 @@ def setup_prompt_enhancer(pipe, kwargs, gen=None):
         reset_prompt_enhancer()
 
 
-def ensure_prompt_enhancer_loaded(override_profile=-1, progress=None, send_cmd=None, gen=None):
-    global enhancer_offloadobj
-
-    reset_prompt_enhancer_if_requested()
+def ensure_prompt_enhancer_loaded(override_profile=-1, progress=None, send_cmd=None, gen=None, name="Prompt Enhancer"):
+    global enhancer_offloadobj, prompt_enhancer_engine_key
+    from shared.deepy.config import engine_config, engine_key
     check_download_cancelled(gen)
+    config = engine_config(server_config)
+    requested = engine_key(config)
+    if enhancer_offloadobj is not None and prompt_enhancer_engine_key != requested:
+        reset_prompt_enhancer()
+    reset_prompt_enhancer_if_requested()
     if enhancer_offloadobj is None:
         from shared.prompt_enhancer import download_prompt_enhancer_assets
 
         download_prompt_enhancer_assets(
-            enhancer_enabled=server_config.get("enhancer_enabled", 0),
-            qwen_backend=server_config.get("prompt_enhancer_quantization", "quanto_int8"),
-            speculative_decoding=normalize_prompt_enhancer_speculative_decoding(server_config.get(PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT)),
+            enhancer_enabled=config.get("enhancer_enabled", 0),
+            qwen_backend=config.get("prompt_enhancer_quantization", "quanto_int8"),
+            speculative_decoding=normalize_prompt_enhancer_speculative_decoding(config.get(PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT)),
             send_cmd=send_cmd,
             progress=progress,
+            status_text=f"Downloading {name} model files...",
             gen=gen,
         )
         if progress is not None:
-            progress(0, "Please Wait While Loading Prompt Enhancer")
+            progress(0, f"Please Wait While Loading {name}")
         def loading_progress(phase, completed, total, model_id):
-            progress((completed, total), desc=f"Loading - {phase} Prompt Enhancer", unit="items")
+            progress((completed, total), desc=f"Loading - {phase} {name}", unit="items")
 
         loading_callback = offload.LoadingCallback(lambda: gen is not None and gen.get("abort", False), loading_progress) if progress is not None else None
         with model_unload_guard():
@@ -4367,20 +4598,22 @@ def ensure_prompt_enhancer_loaded(override_profile=-1, progress=None, send_cmd=N
                     with offload.loading_context(loading_callback):
                         kwargs = {}
                         pipe = {}
-                        setup_prompt_enhancer(pipe, kwargs, gen=gen)
+                        setup_prompt_enhancer(pipe, kwargs, config, gen=gen)
                         llm_model = pipe.get("llm_model")
                         mmgp_engine = getattr(llm_model, "_lm_engine_mmgp", False)
                         # an LLM on MMGP's engine runs with profile 0 whatever the model's profile: as many of its blocks in VRAM as fit beside
                         # its KV cache and activations (dynamic preload), the blocks it streams pinned while it runs, in reserved RAM shared with
-                        # the other models (the profile's); with CPU compute, the CPU processes the blocks out of VRAM while decoding when faster
+                        # the other models (the profile's); with CPU compute, the CPU processes the blocks out of VRAM while decoding when faster.
                         mmgp_profile = init_pipe(pipe, kwargs, 0 if mmgp_engine else compute_profile(override_profile, "video"))
                         kwargs["pinnedMemory"] = False
                         if mmgp_engine:
                             cpu_compute = server_config.get("llm_cpu_compute", "auto")
                             kwargs.update(cudaGraphs=["llm_model"] if llm_model._lm_engine_mmgp_graphs else False, autoPreload=True, smartPinning=0,
                                           cpuCompute=["llm_model"] if cpu_compute != "off" else False, cpuComputeForce=cpu_compute == "on")
-                        enhancer_offloadobj = offload.profile(pipe, profile_no=mmgp_profile, loading_callback=loading_callback, **kwargs)
-                except (DownloadCancelled, offload.LoadingCancelled, InterruptedError):
+                        # residencyClass: under VRAM pressure Deepy / the prompt enhancer gives way after postprocessors (0), before the generation model (2)
+                        enhancer_offloadobj = offload.profile(pipe, profile_no=mmgp_profile, loading_callback=loading_callback, residencyClass=1, **kwargs)
+                        prompt_enhancer_engine_key = requested
+                except Exception:
                     reset_prompt_enhancer()
                     reset_prompt_enhancer_if_requested()
                     raise
@@ -4512,7 +4745,10 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
 
 
     check_download_cancelled(gen)
-    profile = 0 if extension is not None else compute_profile(override_profile, output_type)
+    profile = 0 if extension is not None else compute_profile(override_profile, output_type, main=track_as_main)
+    if extension is None and model_def.get("camera_guide"):
+        # Profile 4+ transfers one part at a time, so only a manual preload applies there.
+        model_kwargs["vram_preload"] = preload_budget(output_type) > 0 or (profile != 4.5 and dynamic_preload(profile, output_type))
     # an LM decoder uses every optimization the installation supports (CUDA graphs with any memory profile, Triton, FlashAttention 2)
     lm_features = resolve_lm_features() if model_def.get("lm_decoder") else None
     if lm_features is not None:
@@ -4559,6 +4795,9 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
             loras_transformer += ["transformer"]
         if "transformer2" in pipe:
             loras_transformer += ["transformer2"]
+        for name in ("transformer", "transformer2"):
+            if pipe.get(name) is not None:
+                kernel_policy.install_first_block_policy(pipe[name])
         compile_modules = model_def.get("compile", compilation) if compilation == "transformer" else False
         custom_compile = compilation == "transformer" and hasattr(wan_model, "custom_compile")
         int8_backend.prepare_compile_cache(compile_modules or custom_compile)
@@ -4574,9 +4813,10 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         # kwargs["pinnedMemory"] = "text_encoder"
         if "prefetch_window" in server_config: kwargs["prefetchWindow"] = server_config["prefetch_window"]
         if server_config.get("smart_memory_pinning", True): kwargs["smartPinning"] = 0 # the models processed block by block that the profile does not pin cross a staging ring
-        offloadobj = offload.profile(pipe, profile_no= mmgp_profile, compile = compile_modules, quantizeTransformer = False, loras = loras_transformer, vram_safety_coefficient = vram_safety_coefficient , convertWeightsFloatTo = transformer_dtype, loading_callback=loading_callback, **kwargs)
+        # residencyClass 2: under VRAM pressure the generation model gives way last (Deepy / prompt enhancer 1, postprocessors 0)
+        offloadobj = offload.profile(pipe, profile_no= mmgp_profile, compile = compile_modules, quantizeTransformer = False, loras = loras_transformer, vram_safety_coefficient = vram_safety_coefficient , convertWeightsFloatTo = transformer_dtype, loading_callback=loading_callback, residencyClass=2, **kwargs)
         if kwargs.get("cudaGraphs"):
-            check_cuda_graph_weights(offloadobj)
+            check_cuda_graph_weights(offloadobj, model_def)
     offloadobj.tiny_vae = preview_decoder
     if len(args.gpu) > 0:
         torch.set_default_device(args.gpu)
@@ -4584,9 +4824,12 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         transformer_type = model_type
         loaded_profile = profile
         loaded_output_type = output_type
-        loaded_config = config_id or ""
+        loaded_config = model_config_groups.normalize_config_selection(config_groups, config_id) if config_id else ""
         loaded_compile = compilation
         loaded_quantization = (transformer_qtype, text_encoder_qtype)
+    if GC_FREEZE_LOADED_MODELS:
+        gc.collect()  # the loading's garbage first, then what stays alive is set aside
+        gc.freeze()
     return wan_model, offloadobj
 
 if not "P" in preload_model_policy:
@@ -4601,7 +4844,7 @@ else:
         transformer = get_transformer_model(wan_model)
         if hasattr(wan_model, "get_trans_lora"):
             transformer, _ = wan_model.get_trans_lora()
-        setup_loras(transformer_type, transformer,  get_lora_dir(transformer_type), "", None)
+        setup_loras(transformer_type, transformer, get_lora_dir(transformer_type), "", getattr(transformer, "split_linear_modules_map", None))
         exit()
 
 gen_in_progress = False
@@ -4623,17 +4866,20 @@ def generate_model_description(model_type):
 
 
 def generate_header(model_type, compile, attention_mode, overrides="", guidance_phases=1, video_prompt_type=""):
+    return generate_model_description(model_type), generate_attention_header(model_type, compile, attention_mode, overrides, guidance_phases, video_prompt_type)
+
+def generate_attention_header(model_type, compile, attention_mode, overrides="", guidance_phases=1, video_prompt_type=""):
     overrides = generation_overrides.parse_overrides(overrides)
     override_attention = overrides.get("attention_mode", "")
     compile = compute_compile(overrides.get("compilation", ""), compile)
-    description = generate_model_description(model_type)
     model_def = get_model_def(model_type) or {}
     full_filename = get_model_filename(model_type, compute_quantization(overrides)[0], transformer_dtype_policy)
     model_filename = os.path.basename(full_filename)
     model_attention = get_overridden_attention(model_type)
     overridden_attention = override_attention or model_attention
     attn_mode = attention_mode if overridden_attention is None else overridden_attention
-    header = "<DIV style='align:right;width:100%'><FONT SIZE=2>Attention mode <B>" + (attn_mode if attn_mode!="auto" else "auto/" + get_auto_attention() )
+    shown = (lambda mode: {"sage2": "sage2 gp", "sage3": "sage3 gp", "sageadaptative": "sage 2/3 adaptative gp"}.get(mode, mode)) if sagegp_ready else (lambda mode: mode)
+    header = "<DIV style='align:right;width:100%'><FONT SIZE=2>Attention mode <B>" + (shown(attn_mode) if attn_mode!="auto" else "auto/" + shown(get_auto_attention()))
     custom_attention = model_def.get("custom_attention_modes", {}).get(attn_mode)
     if custom_attention is not None:
         custom_status = ATTENTION_MODE_AVAILABILITY.get(attn_mode, {})
@@ -4674,7 +4920,7 @@ def generate_header(model_type, compile, attention_mode, overrides="", guidance_
         header += f", Max Recommended Res.: <B>{maximum}</B>"
     header += "</DIV>"
 
-    return description,header
+    return header
 
 def release_RAM():
     if gen_in_progress:
@@ -4690,12 +4936,16 @@ def get_gen_info(state):
         state["gen"] = cache
     return cache
 
-def queued_model_type_after(gen, task):
-    # the model type of the task queued after this one (the UI, API and CLI runners keep the running task first in gen["queue"]), None at
-    # the end of the queue or for a runner that keeps no queue there
+def queued_task_after(gen, task):
+    # the task queued after this one (the UI, API and CLI runners keep the running task first in gen["queue"]), None at the end of the queue
+    # or for a runner that keeps no queue there
     queue = list(gen.get("queue", []))
     position = next((index for index, entry in enumerate(queue) if entry is task), None)
-    return None if position is None or position + 1 >= len(queue) else queue[position + 1]["params"].get("model_type")
+    return None if position is None or position + 1 >= len(queue) else queue[position + 1]
+
+def queued_model_type_after(gen, task):
+    next_task = queued_task_after(gen, task)
+    return None if next_task is None else next_task["params"].get("model_type")
 
 def build_callback(state, pipe, send_cmd, status, num_inference_steps, preview_meta=None, tiny_preview=None):
     gen = get_gen_info(state)
@@ -4703,9 +4953,35 @@ def build_callback(state, pipe, send_cmd, status, num_inference_steps, preview_m
     generation_start_time = last_refresh_time = time.time()
     denoising_start_time = None
     estimated_total_time = None
+    preview_writer = None
+
+    def preview_to_ram(tensor, deliver):
+        # the preview latents leave the GPU without the generation waiting for it (a blocking copy synchronizes at every step): MMGP's
+        # RamWriter lands them from its helper thread, asleep until the copy is done, which then calls deliver with the RAM copy
+        nonlocal preview_writer
+        if preview_writer is None:
+            from mmgp.transfer import RamWriter
+            preview_writer = RamWriter("preview latents", depth=2)
+        ram = torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu")
+        preview_writer.write(ram, tensor, lambda: deliver(ram))
+
+    def close(cancel=False):
+        # the last previews delivered (dropped on cancel), the writer's thread ended and its locked RAM released
+        nonlocal preview_writer
+        if preview_writer is not None:
+            preview_writer.close(abandon=cancel)
+            preview_writer = None
+
     def callback(step_idx = -1, latent = None, force_refresh = True, read_state = False, override_num_inference_steps = -1, pass_no = -1, preview_meta=preview_meta, denoising_extra ="", progress_unit = None, status_prefix = "", progress_title = None):
         nonlocal denoising_start_time, estimated_total_time, last_refresh_time
+        if isinstance(latent, live_stream.StreamPreview):  # a live stream: its gallery item plays it until the recording takes its place
+            record_file_metadata(latent.gallery_file, None, False, False, gen, write_metadata=False, notify_generation=False)
+            gen[VIDEO.last_selected_key] = True  # the gallery shows the stream, whatever item was selected
+            send_cmd("output")
+            latent = None
         step_completed = step_idx >= 0
+        if progress_title is None and not read_state and (step_completed or force_refresh):  # the denoising step computed next
+            kernel_policy.set_denoising_step(step_idx + 1 if step_completed else 0, override_num_inference_steps if override_num_inference_steps > 0 else gen.get("num_inference_steps", 0))
         in_pause = False
         with gen_lock:
             process_status = gen.get("process_status", None)
@@ -4799,6 +5075,8 @@ def build_callback(state, pipe, send_cmd, status, num_inference_steps, preview_m
                     phase = "Denoising Third Phase"
                 else:
                     phase = f"Denoising {pass_no}th Phase"
+                if step_idx == 0 and offloadobj is not None and offloadobj.pins_pending() > 0.1:  # the first step also pins the model: each part is copied to Reserved RAM as the step reaches it
+                    phase = ("Denoising First Step" if pass_no <= 0 else phase) + " - Pinning Model to Reserved RAM"
 
                 if len(denoising_extra) > 0: phase += " | " + denoising_extra
 
@@ -4838,18 +5116,21 @@ def build_callback(state, pipe, send_cmd, status, num_inference_steps, preview_m
                 if torch.is_tensor(lat):
                     if preview_meta is not None and preview_meta.get("first_latent_only", False) and lat.ndim == 4:
                         lat = lat[:, :1]
-                    data["latents"] = lat.to("cpu")
+                    preview_to_ram(lat, lambda ram: send_cmd("preview", {**data, "latents": ram}))
+                    return
                 payload = data
             elif torch.is_tensor(payload):
                 if preview_meta is not None and preview_meta.get("first_latent_only", False) and payload.ndim == 4:
                     payload = payload[:, :1]
-                payload = payload.to("cpu")
+                preview_to_ram(payload, lambda ram: send_cmd("preview", ram))
+                return
             if payload is not None:
                 send_cmd("preview", payload)
             
         # gen["progress_args"] = progress_args
             
     callback.checkpoint = lambda: callback(-1, None, False, True)
+    callback.close = close
     callback.tiny_vae = tiny_preview is not None
     return callback
 
@@ -4994,6 +5275,14 @@ def can_extend_sample(params):
     preprocess_all = resolve_model_preprocess_all(model_def, base_model_type=base_model_type, video_prompt_type=params.get("video_prompt_type", ""), image_prompt_type=params.get("image_prompt_type", ""), audio_prompt_type=params.get("audio_prompt_type", ""), custom_settings=params.get("custom_settings", {}), params=params)
     return test_any_sliding_window(base_model_type) and not preprocess_all
 
+
+def refresh_gallery_outside_view(state):
+    """refresh_gallery for callbacks outside the shared view refresh: that refresh alone renders the galleries
+    (gallery, last choice, strip galleries), with the view its clicks resolve through."""
+    updates = refresh_gallery(state)
+    if service_for(state) is None:
+        return updates
+    return *updates[:2], *[gr.update()] * (2 + 3 * len(STRIP_SOURCES)), *updates[4 + 3 * len(STRIP_SOURCES):]
 
 def refresh_gallery(state): #, msg
     service = service_for(state)
@@ -5307,6 +5596,7 @@ def format_media_info(file_name, configs):
             img = _open_image_input(file_name)
             width, height = img.size
             is_image = True
+            image_type = " (SVG)" if is_svg(file_name) else ""
             frames_count = fps = 1
         else:
             fps, width, height, frames_count = get_video_info(file_name)
@@ -5387,7 +5677,7 @@ def format_media_info(file_name, configs):
                 labels += ["Prompt"]
             video_creation_date = "Deleted" if is_deleted else resolve_media_creation_date(file_name, configs)
             if is_image:
-                values += [f"{width}x{height}"]
+                values += [f"{width}x{height}{image_type}"]
                 labels += ["Resolution"]
             elif is_video:
                 values += [f"{width}x{height}", f"{frames_count} frames (duration={frames_count/fps:.1f}s, fps={round(fps)})"]
@@ -5408,7 +5698,7 @@ def format_media_info(file_name, configs):
             if is_audio:
                 pass
             elif is_image:
-                values += [f"{width}x{height}"]
+                values += [f"{width}x{height}{image_type}"]
                 labels += ["Resolution"]
             elif is_video:
                 values += [f"{width}x{height}",  f"{frames_count} frames (duration={frames_count/fps:.1f}s, fps={round(fps)})"]
@@ -5776,7 +6066,7 @@ def format_media_info(file_name, configs):
             values += [ video_creation_date, video_generation_time ]
             labels += [ "Creation Date", "Generation Time" ]
         if configs_summary:
-            values += [configs_summary]
+            values += [html.escape(configs_summary)]
             labels += ["Configs"]
         labels = [label for value, label in zip(values, labels) if value is not None]
         values = [value for value in values if value is not None]
@@ -5815,10 +6105,9 @@ def select_media(state, current_gallery_tab, input_file_list, file_selected, str
     if source == VIDEO.id:
         files, settings_list = get_file_list(state, input_file_list)
         data = event_data._data if event_data is not None else None
-        if not shared_gallery and data!=None and isinstance(data, dict):
-            choice = data.get("index",0)
-        else:
-            choice = gen.get("selected", file_selected)
+        choice = gen.get("selected", file_selected)
+        if not shared_gallery:
+            choice = gallery_click_index(files, input_file_list, data, choice, server_config['clear_file_list'])
     else:
         files, settings_list = get_file_list(state, None, source)
         choice = strip_selected if not shared_gallery and strip_selected >= 0 else gen.get(gallery_source(source).selected_key, -1)
@@ -5874,6 +6163,10 @@ def select_media(state, current_gallery_tab, input_file_list, file_selected, str
     # a late tab the selected media does not offer (a splat after a mesh, an image after a video) gives way to the media information
     tab_updates = [gr.Tabs(selected="video_info"), "video_info"] if not late_tabs.get(video_info_tab, True) else [gr.update(), video_info_tab]
     return choice if source == VIDEO.id else gr.update(), html_content, *action_rows, *deleted_rows, gr.update(visible=visible and is_audio), gr.update(visible=visible and (is_video or is_image or is_mesh)) , gr.update(visible=visible and is_video), post_temporal_update,post_temporal_method_update, post_temporal_multiplier_update, post_spatial_update, post_spatial_method_update, post_spatial_ratio_update, *late_parameter_updates, *tab_updates
+
+def select_shared_media(selection, state, current_gallery_tab, input_file_list, file_selected, current_spatial_upsampling, current_spatial_parameters, current_temporal_parameters, spatial_help_target_id, current_temporal_upsampling, video_info_tab):
+    """`selection`: the media the shared gallery shows, set by its refresh once a selection is applied."""
+    return select_media(state, current_gallery_tab, input_file_list, file_selected, -1, json.loads(selection)["source"], current_spatial_upsampling, current_spatial_parameters, current_temporal_parameters, spatial_help_target_id, current_temporal_upsampling, video_info_tab, None)
 
 def convert_image(image, keep_alpha=False):
 
@@ -6344,10 +6637,16 @@ def perform_temporal_upsampling(sample, previous_last_frame, temporal_upsampling
     return temporal_upsampler_api.temporal_upsample(temporal_upsampling, sample, previous_last_frame, fps, main_offloadobj=offloadobj, loaded_model_context=get_loaded_model_context(), processing_device=processing_device, to_uint8_callback=convert_video_tensor_to_uint8_chunked, process_files=process_files_def, init_pipe=partial(init_pipe, extension=temporal_upsampler_api), profile=0, abort_callback=abort_callback, progress_callback=progress_callback)
 
 
-def perform_spatial_upsampling(sample, spatial_upsampling, seed=0, flashvsr_continue_cache=None, return_flashvsr_continue_cache=False, vae_tile_size=None, still_image=False, abort_callback=None, progress_callback=None, fps=24.0, frame_offset=0, prompt="", negative_prompt="", audio_waveform=None, audio_sample_rate=0, source_audio_path=None, reference_images=None, image_refs_relative_size=100.0, parameter_values=None):
+def perform_spatial_upsampling(sample, spatial_upsampling, seed=0, flashvsr_continue_cache=None, return_flashvsr_continue_cache=False, vae_tile_size=None, still_image=False, abort_callback=None, progress_callback=None, fps=24.0, frame_offset=0, prompt="", negative_prompt="", audio_waveform=None, audio_sample_rate=0, source_audio_path=None, reference_images=None, image_refs_relative_size=100.0, parameter_values=None, audio_frame_offset=0, side_files=None, preview=None):
+    """side_files: a dict the processor fills with the companions of its output (suffix -> bytes), for processors declaring "side_files";
+    preview: (send, is_open) of the generation's Preview panel, for processors declaring "preview_interval" (postprocessing.preview)."""
     wait_for_model_unload()
     edit_upsampler = upsampler_api.find_postprocessing_upsampler(spatial_upsampling)
     if edit_upsampler is not None:
+        handler_def = edit_upsampler.query_upsampler_def()
+        extra = {} if side_files is None or not handler_def.get("side_files", False) else {"side_files": side_files}
+        if preview is not None and (preview_callback := postprocess_preview(handler_def, *preview)) is not None:
+            extra["preview_callback"] = preview_callback
         profile_type = upsampler_api.profile_type_for_handler(edit_upsampler)
         if profile_type == upsampler_api.UPSAMPLER_PROFILE_IMAGE:
             profile = get_default_profile("image")
@@ -6355,9 +6654,33 @@ def perform_spatial_upsampling(sample, spatial_upsampling, seed=0, flashvsr_cont
             profile = get_default_profile("audio")
         else:
             profile = loaded_profile if loaded_profile >= 0 else get_default_profile("video")
-        sample, upsampler_cache = upsampler_api.upscale_postprocessing(edit_upsampler, sample, spatial_upsampling, main_offloadobj=offloadobj, loaded_model_context=get_loaded_model_context(), seed=seed, continue_cache=flashvsr_continue_cache, return_continue_cache=return_flashvsr_continue_cache, vae_tile_size=vae_tile_size, process_files=process_files_def, vae_config=vae_config, init_pipe=partial(init_pipe, output_type=profile_type, extension=upsampler_api), profile=profile, still_image=still_image, fps=fps, frame_offset=frame_offset, prompt=prompt, negative_prompt=negative_prompt, audio_waveform=audio_waveform, audio_sample_rate=audio_sample_rate, source_audio_path=source_audio_path, reference_images=reference_images, image_refs_relative_size=image_refs_relative_size, abort_callback=abort_callback, progress_callback=progress_callback, parameter_values=parameter_values)
+        sample, upsampler_cache = upsampler_api.upscale_postprocessing(edit_upsampler, sample, spatial_upsampling, main_offloadobj=offloadobj, loaded_model_context=get_loaded_model_context(), seed=seed, continue_cache=flashvsr_continue_cache, return_continue_cache=return_flashvsr_continue_cache, vae_tile_size=vae_tile_size, process_files=process_files_def, vae_config=vae_config, init_pipe=partial(init_pipe, output_type=profile_type, extension=upsampler_api), profile=profile, still_image=still_image, fps=fps, frame_offset=frame_offset, prompt=prompt, negative_prompt=negative_prompt, audio_waveform=audio_waveform, audio_sample_rate=audio_sample_rate, source_audio_path=source_audio_path, audio_frame_offset=audio_frame_offset, reference_images=reference_images, image_refs_relative_size=image_refs_relative_size, abort_callback=abort_callback, progress_callback=progress_callback, parameter_values=parameter_values, **extra)
         return (sample, upsampler_cache) if return_flashvsr_continue_cache else sample
     raise ValueError(f"No spatial upsampler registered for '{spatial_upsampling}'")
+
+
+def chunked_postprocessing(read_frames, frames_count, width, height, fps, temporal_upsampling, spatial_upsampling, film_grain_intensity, film_grain_saturation, spatial_options, gen, progress_callback, label=""):
+    """A video of frames_count frames gone through Temporal Upsampling, Spatial Upsampling and Film Grain a chunk at a time, as save_video
+    reads it (chunking.ProcessedVideo): it is never held whole in memory. Only for upsamplers without chunking.whole_video_reasons.
+    read_frames(start, count) gives its frames (frames, H, W, C) at fps; spatial_options: what perform_spatial_upsampling receives
+    beside the frames, their place in the video and the cache carried from chunk to chunk; label opens the progress texts."""
+    from postprocessing.film_grain import add_film_grain
+    chunk_label = [label]
+    abort_callback = lambda: media_abort_requested(gen)
+    def chunk_started(chunk_no, chunks):
+        chunk_label[0] = label + (f"Chunk {chunk_no}/{chunks} - " if chunks > 1 else "")
+    def chunk_progress(phase, current_step=None, total_steps=None, unit=None):
+        progress_callback(chunk_label[0] + str(phase), current_step, total_steps, unit)
+    def processed(frames, cache=None):
+        if gen.get("abort", False) or frames is None: return None, None
+        return (frames if frames.dtype == torch.uint8 else convert_video_tensor_to_uint8_chunked(frames)), cache
+    def run_temporal(frames, start_frame, cache, return_cache):
+        return processed(perform_temporal_upsampling(frames, None, temporal_upsampling, fps, abort_callback=abort_callback, progress_callback=chunk_progress)[0])
+    def run_spatial(frames, start_frame, cache, return_cache):
+        result = perform_spatial_upsampling(frames, spatial_upsampling, flashvsr_continue_cache=cache, return_flashvsr_continue_cache=return_cache, frame_offset=start_frame, audio_frame_offset=start_frame, abort_callback=abort_callback, progress_callback=chunk_progress, **spatial_options)
+        return processed(*result) if return_cache else processed(result)
+    return chunking.ProcessedVideo(read_frames, frames_count, width, height, max_frames=max_frames_in_memory, temporal=(temporal_upsampling, run_temporal) if len(temporal_upsampling) > 0 else None, spatial=(spatial_upsampling, run_spatial) if len(spatial_upsampling) > 0 else None,
+                                   per_frame=(lambda frames: add_film_grain(frames, film_grain_intensity, film_grain_saturation)) if film_grain_intensity > 0 else None, progress=chunk_started)
 
 
 def perform_mesh_postprocessing(data, spatial_upsampling, temporal_upsampling, *, spatial_values=None, temporal_values=None, reference_image=None, seed=0, abort_callback=None, progress_callback=None):
@@ -6370,15 +6693,23 @@ def perform_mesh_postprocessing(data, spatial_upsampling, temporal_upsampling, *
                                            process_files=process_files_def)
 
 
-def perform_image_spatial_upsampling(sample, spatial_upsampling, seed=0, vae_tile_size=None, abort_callback=None, progress_callback=None, fps=24.0, prompt="", negative_prompt="", parameter_values=None):
+def perform_image_spatial_upsampling(sample, spatial_upsampling, seed=0, vae_tile_size=None, abort_callback=None, progress_callback=None, fps=24.0, prompt="", negative_prompt="", parameter_values=None, side_files=None, preview=None):
     edit_upsampler = upsampler_api.find_postprocessing_upsampler(spatial_upsampling)
     if edit_upsampler is None or sample.shape[1] <= 1 or getattr(edit_upsampler, "batch_image_inputs", False):
-        return perform_spatial_upsampling(sample, spatial_upsampling, seed=seed, vae_tile_size=vae_tile_size, still_image=True, fps=fps, prompt=prompt, negative_prompt=negative_prompt, parameter_values=parameter_values, abort_callback=abort_callback, progress_callback=progress_callback)
+        sample = perform_spatial_upsampling(sample, spatial_upsampling, seed=seed, vae_tile_size=vae_tile_size, still_image=True, fps=fps, prompt=prompt, negative_prompt=negative_prompt, parameter_values=parameter_values, abort_callback=abort_callback, progress_callback=progress_callback, side_files=side_files, preview=preview)
+        if side_files is not None and isinstance(side_files.get(MAIN_MEDIA), tuple):
+            side_files[MAIN_MEDIA] = {0: side_files[MAIN_MEDIA]}
+        return sample
     frames = []
     for frame_no in range(sample.shape[1]):
         if abort_callback is not None and abort_callback():
             return None
-        frames.append(perform_spatial_upsampling(sample[:, frame_no:frame_no + 1], spatial_upsampling, seed=seed, vae_tile_size=vae_tile_size, still_image=True, fps=fps, prompt=prompt, negative_prompt=negative_prompt, parameter_values=parameter_values, abort_callback=abort_callback, progress_callback=progress_callback))
+        frame_files = None if side_files is None else {}
+        frames.append(perform_spatial_upsampling(sample[:, frame_no:frame_no + 1], spatial_upsampling, seed=seed, vae_tile_size=vae_tile_size, still_image=True, fps=fps, prompt=prompt, negative_prompt=negative_prompt, parameter_values=parameter_values, abort_callback=abort_callback, progress_callback=progress_callback, side_files=frame_files, preview=preview))
+        if frame_files and MAIN_MEDIA in frame_files:
+            side_files.setdefault(MAIN_MEDIA, {})[frame_no] = frame_files.pop(MAIN_MEDIA)
+        if frame_files:  # beside the image saved as <name>_<frame_no>
+            side_files.update({(f"_{frame_no}" if frame_no else "") + suffix: content for suffix, content in frame_files.items()})
     return torch.cat(frames, dim=1)
 
 
@@ -6402,6 +6733,42 @@ def get_available_filename(target_path, video_source, suffix = "", force_extensi
         if not os.path.exists(full_path):
             return full_path
         counter += 1
+
+def encode_video_output(continued_video, frames, path, fps, hdr, container):
+    """The call that encodes the new frames of an output to path (the video made so far for a generation gathered in a file, whose path it
+    returns, None when the user stopped the post-processing of its Source Video). The list of frames is copied: a generation keeping its
+    frames in memory adds the next window's to it while this one is saved."""
+    if hdr:
+        return partial(save_hdr_video, tensor=list(frames), save_file=path, fps=fps, codec_type=server_config.get("hdr_video_crf", 8), container=container)
+    encode = partial(continued_video.append, frames) if continued_video is not None else partial(save_video, tensor=list(frames), save_file=path, fps=fps, nrow=1, normalize=True, value_range=(-1, 1), codec_type=server_config.get("video_output_codec", None), container=container)
+    if not nvenc_in_use(server_config.get("video_output_codec", None)):
+        return encode
+    def nvenc_encode():  # NVENC's session takes VRAM outside the allocator, which parked models give first
+        memory_pressure.make_room_parked(NVENC_SESSION_VRAM, torch.cuda.current_device())
+        return encode()
+    return nvenc_encode
+
+NVENC_SESSION_VRAM = 1 << 30  # measured 490-570 MB at 720p-1080p, 800-960 MB at 4K
+
+def copy_video_output(encode_output, video_path, from_continued_video):
+    """Write a video without sound: False when the user stopped the post-processing of the Source Video."""
+    encoded_path = encode_output()
+    if from_continued_video:
+        if encoded_path is None:
+            return False
+        shutil.copyfile(encoded_path, video_path)
+    return True
+
+def mux_video_output(encode_output, video_tmp_path, from_continued_video, mux_output, temp_audio_files, temp_audio_tracks):
+    """Mux the pictures of video_tmp_path (encoded first by encode_output when given) with the sound, then remove the working files."""
+    if encode_output is not None:
+        encoded_path = encode_output()
+        if from_continued_video:
+            video_tmp_path = encoded_path
+    mux_output(video_tmp_path)
+    if not from_continued_video: os.remove(video_tmp_path)
+    for path in temp_audio_files: os.remove(path)
+    cleanup_temp_audio_files(temp_audio_tracks)
 
 def set_seed(seed):
     import random
@@ -6581,19 +6948,24 @@ def edit_media(
         media_info = get_video_info_details(video_source)
         fps = float(media_info["fps_float"] or media_info["fps"])
         width, height, frames_count = media_info["display_width"], media_info["display_height"], media_info["frame_count"]
-    frames_count = min(frames_count, max_source_video_frames)
-    sample = None
+    source_frames_count = frames_count
+    frames_count = min(frames_count, max_frames_in_memory)
+    sample = chunked_video = None
+    postprocess_side_files = {}  # companions of a processed image filled by its processor (an SVG drawing), saved beside it
 
     if mode == "edit_postprocessing":
+        by_chunks = False
         if len(temporal_upsampling) > 0 or len(spatial_upsampling) > 0 or film_grain_intensity > 0:
             spatial_status = upsampler_api.method_progress_label(spatial_upsampling)
             send_cmd("progress", [0, get_latest_status(state, spatial_status if len(temporal_upsampling) > 0 or len(spatial_upsampling) > 0 else "Adding Film Grain")])
+            # a video goes through its upsamplers a chunk at a time, unless one of them takes it in one piece or the caller makes the chunks itself
+            by_chunks = not (source_is_image or api_return_video_uint8 or return_flashvsr_continue_cache or flashvsr_continue_cache is not None or upsampler_frame_offset) and not chunking.whole_video_reasons(temporal_upsampling, spatial_upsampling)
             if source_is_image:
                 sample = torch.from_numpy(np.array(image).astype(np.uint8)).unsqueeze(0).permute(-1,0,1,2)
-            else:
-                sample = get_resampled_video(video_source, 0, max_source_video_frames, None)
+            elif not by_chunks:
+                sample = get_resampled_video(video_source, 0, max_frames_in_memory, None)
                 sample = sample.permute(-1,0,1,2)
-            frames_count = sample.shape[1] 
+            if sample is not None: frames_count = sample.shape[1]
 
         output_fps = fps
         def upsampler_progress(phase, current_step=None, total_steps=None, unit=None):
@@ -6604,17 +6976,26 @@ def edit_media(
                 send_cmd("progress", [(int(current_step), int(total_steps)), status_msg, int(total_steps)] + ([unit] if unit else []))
             else:
                 send_cmd("progress", [0, status_msg])
+        if by_chunks:
+            frames_growth = chunking.growth(temporal_upsampling)[0]
+            output_fps = fps * frames_growth
+            spatial_options = dict(seed=seed, fps=output_fps, prompt=spatial_upsampling_prompt, negative_prompt=str(configs.get("negative_prompt", "")), source_audio_path=conditioning_audio_path, reference_images=reference_images, image_refs_relative_size=image_refs_relative_size, parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images))
+            process_video = lambda count: chunked_postprocessing(lambda start, frames: get_resampled_video(video_source, start, frames, None), count, width, height, fps, temporal_upsampling, spatial_upsampling, film_grain_intensity, film_grain_saturation, spatial_options, gen, upsampler_progress)
+            chunked_video = process_video(source_frames_count)  # whatever its length: no chunk holds more frames than memory may
+            frames_count = round((chunked_video.frames_count - 1) * frames_growth) + 1
         if len(temporal_upsampling) > 0:
-            sample, previous_last_frame, output_fps = perform_temporal_upsampling(sample, None, temporal_upsampling, fps, abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress)
-            if gen.get("abort", False) or sample is None:
-                return
+            if sample is not None:
+                sample, previous_last_frame, output_fps = perform_temporal_upsampling(sample, None, temporal_upsampling, fps, abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress)
+                if gen.get("abort", False) or sample is None:
+                    return
+                frames_count = sample.shape[1]
             configs.update(temporal_upsampling=temporal_upsampling, temporal_postprocessing_parameters=dict(temporal_postprocessing_parameters or {}))
-            frames_count = sample.shape[1] 
 
 
-        if len(spatial_upsampling) > 0:
+        if len(spatial_upsampling) > 0 and sample is not None:
             if source_is_image:
-                sample = perform_image_spatial_upsampling(sample, spatial_upsampling, seed=seed, fps=output_fps, prompt=spatial_upsampling_prompt, negative_prompt=str(configs.get("negative_prompt", "")), parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images), abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress)
+                sample = perform_image_spatial_upsampling(sample, spatial_upsampling, seed=seed, fps=output_fps, prompt=spatial_upsampling_prompt, negative_prompt=str(configs.get("negative_prompt", "")), parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images), abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress,
+                                                          side_files=postprocess_side_files, preview=(lambda image: send_cmd("preview", image), lambda: gen.get("preview_open", False)))
                 flashvsr_continue_cache = None
             else:
                 sample = perform_spatial_upsampling(sample, spatial_upsampling, seed=seed, flashvsr_continue_cache=flashvsr_continue_cache, return_flashvsr_continue_cache=return_flashvsr_continue_cache, fps=output_fps, frame_offset=upsampler_frame_offset, prompt=spatial_upsampling_prompt, negative_prompt=str(configs.get("negative_prompt", "")), source_audio_path=conditioning_audio_path, reference_images=reference_images, image_refs_relative_size=image_refs_relative_size, parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images), abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress)
@@ -6622,12 +7003,14 @@ def edit_media(
                 sample, flashvsr_continue_cache = sample
             if gen.get("abort", False) or sample is None:
                 return
+        if len(spatial_upsampling) > 0:
             configs["spatial_upsampling"] = spatial_upsampling
             configs.update(spatial_postprocessing_parameters=dict(spatial_postprocessing_parameters or {}), postprocessing_reference_images=list(postprocessing_reference_images or []))
 
         if film_grain_intensity > 0:
-            from postprocessing.film_grain import add_film_grain
-            sample = add_film_grain(sample, film_grain_intensity, film_grain_saturation) 
+            if sample is not None:
+                from postprocessing.film_grain import add_film_grain
+                sample = add_film_grain(sample, film_grain_intensity, film_grain_saturation)
             configs["film_grain_intensity"] = film_grain_intensity
             configs["film_grain_saturation"] = film_grain_saturation
     else:
@@ -6645,17 +7028,20 @@ def edit_media(
     saved_video_duration = None
     any_change = False
     api_video_tensor = None
-    if sample != None:
+    if sample != None or chunked_video is not None:
         if source_is_image:
             image_extension = get_image_format(server_config.get("image_output_codec", None), rgba=sample.shape[0] == 4)["ext"]
             image_path = get_available_filename(image_save_path, video_source, "_post", force_extension=image_extension)
             image_paths = []
             set_saving_file_status(state, gen, send_cmd, image_path)
+            media = postprocess_side_files.pop(MAIN_MEDIA, {})  # files a processor gives instead of its raster (an SVG drawing)
             for no, img in enumerate(sample.transpose(1,0)):
-                img_path = get_available_filename(image_save_path, image_path, "" if no == 0 else f"_{no}")
-                image_paths.append(save_image(img, save_file=img_path, quality=server_config.get("image_output_codec", None)))
+                img_path = get_available_filename(image_save_path, image_path, "" if no == 0 else f"_{no}", force_extension=media[no][0] if no in media else None)
+                image_paths.append(write_media_file(img_path, media[no][1]) if no in media else save_image(img, save_file=img_path, quality=server_config.get("image_output_codec", None)))
             video_path = image_paths if len(image_paths) > 1 else image_paths[0]
             print(f"Postprocessed image saved to Path: {video_path}")
+            if postprocess_side_files:
+                process_side_files(image_paths[0], postprocess_side_files)
             configs["generation_time"] = round(time.time() - operation_start_time)
             record_file_metadata(video_path, configs, True, False, gen)
             if api_return_video_uint8 or api_return_audio or return_flashvsr_continue_cache:
@@ -6665,8 +7051,13 @@ def edit_media(
             return
         video_path = get_available_filename(save_path, video_source, "_tmp", force_extension=video_extension) if any_soundtrack_processor or has_already_audio or has_subtitles else get_available_filename(save_path, video_source, "_post", force_extension=video_extension)
         set_saving_file_status(state, gen, send_cmd, video_path)
-        video_path = save_video( tensor=sample[None], save_file=video_path, fps=output_fps, nrow=1, normalize=True, value_range=(-1, 1), codec_type= server_config.get("video_output_codec", None), container=server_config.get("video_container", "mp4"))
-        saved_video_duration = sample.shape[1] / output_fps
+        video_path = save_video( tensor=sample[None] if chunked_video is None else chunked_video, save_file=video_path, fps=output_fps, nrow=1, normalize=True, value_range=(-1, 1), codec_type= server_config.get("video_output_codec", None), container=server_config.get("video_container", "mp4"))
+        if chunked_video is not None:  # the frames went from their file to the encoder a chunk at a time
+            if chunked_video.aborted or gen.get("abort", False):
+                if video_path is not None and os.path.isfile(video_path): os.remove(video_path)
+                return
+            frames_count = chunked_video.frames
+        saved_video_duration = frames_count / output_fps
         api_video_tensor = sample if api_return_video_uint8 else None
         if api_video_tensor is None:
             sample = None
@@ -6983,6 +7374,7 @@ def process_prompt_enhancer(model_type, model_def, prompt_enhancer, original_pro
                 prompt_images,
                 instructions=prompt_enhancer_instructions or "",
                 max_output_tokens=text_encoder_max_tokens,
+                image_contexts=image_contexts,
                 prompt_durations=prompt_durations,
                 template_context=template_context,
                 inject_duration=inject_duration,
@@ -7022,6 +7414,7 @@ def process_prompt_enhancer(model_type, model_def, prompt_enhancer, original_pro
             duration_instructions=duration_instructions,
             thinking_enabled = "K" in prompt_enhancer_mode,
             generation_callbacks=(enhancer_kwargs or {}).get("generation_callbacks"),
+            vision=prompt_enhancer_images.vision_settings(model_def, prompt_enhancer_mode),
         )
         return prompt_enhancer_images.restore_window_commands(prompts, window_commands)
 
@@ -7165,12 +7558,34 @@ def _normalize_generated_prompt_lines(prompt, multi_prompts_gen_type, multi_prom
         return prompt
     return re.sub(r"[\r\n]+", " ", prompt).strip()
 
+def usable_enhanced_prompts(enhanced, originals, label="prompt"):
+    """(prompts, enhanced): an enhancer can end without a final prompt; such a slot keeps its original prompt, and all of them when none
+    is usable (enhanced False)."""
+    if not any(str(value).strip() for value in enhanced):
+        print(f"[Prompt Enhancer] The enhanced {label} is not usable (empty): the original {label} is used.")
+        return list(originals), False
+    usable = []
+    for index, value in enumerate(enhanced):
+        if not str(value).strip():
+            print(f"[Prompt Enhancer] The enhanced {label} {index + 1} is not usable (empty): the original {label} is used.")
+            value = originals[min(index, len(originals) - 1)]
+        usable.append(value)
+    return usable, True
+
+def enhancer_fallback_notice(failures, kept_all):
+    """The user's notice for prompts the enhancer gave back without a prompt, kept as they were (failures: why, as the enhancer reported it)."""
+    reason = failures[0] if failures else "returned no usable prompt"
+    return f"The Prompt Enhancer {reason}: your prompt was kept." if kept_all else f"For some prompts the Prompt Enhancer {reason}: they were kept as they were."
+
 def enhance_prompt(state, prompt, alt_prompt, prompt_enhancer, multi_images_gen_type, multi_prompts_gen_type, overrides, video_prompt_type, image_prompt_type, audio_prompt_type, progress=WangpProgress()):
     override_profile = generation_overrides.get_override(overrides, "memory_profile")
     model_type = get_state_model_type(state)
     inputs = get_model_settings(state, model_type)
     model_def = get_model_def(model_type)
     original_prompts = inputs["prompt"]
+    if enhancer_error := prompt_enhancer_images.missing_control_video(model_def, prompt_enhancer, inputs["video_prompt_type"], inputs["video_guide"]):
+        gr.Info(enhancer_error)
+        return gr.update(), gr.update(), gr.update()
 
     if not model_def.get("skip_prompt_template", False):
         original_prompts, errors = prompt_parser.process_template(
@@ -7206,8 +7621,8 @@ def enhance_prompt(state, prompt, alt_prompt, prompt_enhancer, multi_images_gen_
         if "I" in prompt_enhancer and not image_start and inputs["video_source"] is not None:
             progress(0, desc="Reading Continuation Start Image")
             fps = get_computed_fps(inputs["force_fps"], get_base_model_type(model_type), inputs["video_guide"], inputs["video_source"])
-            continuation_image = prompt_enhancer_images.continuation_start_image(inputs["video_source"], inputs["keep_frames_video_source"], fps, max_source_video_frames)
-    if multi_image_enhancer or has_slash_commands(original_prompts) or continuation_image is not None:
+            continuation_image = prompt_enhancer_images.continuation_start_image(inputs["video_source"], inputs["keep_frames_video_source"], fps)
+    if multi_image_enhancer or has_slash_commands(original_prompts) and not model_def.get("prompt_segments", False) or continuation_image is not None:
         fps = get_computed_fps(inputs["force_fps"], get_base_model_type(model_type), inputs["video_guide"], inputs["video_source"])
         source_frames = estimate_first_window_overlap_frames(image_start, inputs["video_source"] if any_letters(image_prompt_type, "VL") else None, inputs["keep_frames_video_source"], fps)
         original_prompts, image_contexts = prompt_enhancer_images.prepare_manual(original_prompts, inputs, model_def, fps=fps, source_frames=source_frames, open_image=convert_image, multi_prompt_output=multi_prompt_output, continuation_image=continuation_image)
@@ -7245,7 +7660,7 @@ def enhance_prompt(state, prompt, alt_prompt, prompt_enhancer, multi_images_gen_
     audio_only = model_def.get("audio_only", False)
     enhancer_kwargs = {"image_prompt_type": image_prompt_type, "video_prompt_type": video_prompt_type, "audio_prompt_type": audio_prompt_type, "audio_guide": inputs["audio_guide"] if "A" in audio_prompt_type else None, "duration_seconds": inputs["duration_seconds"]}
     enhancer_kwargs["resolution"] = inputs["resolution"]
-    enhancer_kwargs["control_image"] = prompt_enhancer_images.control_image_input(inputs)
+    enhancer_kwargs["control_image"] = prompt_enhancer_images.control_image_input(inputs, model_def)
     enhancer_kwargs["caption_input_info"] = prompt_enhancer_images.caption_input_info((inputs["image_start"] if "S" in image_prompt_type else None) or continuation_image, inputs["image_end"] if "E" in image_prompt_type else None, original_image_refs, enhancer_kwargs["control_image"], "K" in video_prompt_type)
     if image_contexts is not None:
         enhancer_kwargs["image_contexts"] = image_contexts
@@ -7258,17 +7673,28 @@ def enhance_prompt(state, prompt, alt_prompt, prompt_enhancer, multi_images_gen_
 
     progress.check_cancelled()
 
+    results = []  # whether each requested field came back usable: when none did, the user's text stays as it was
     if routed:
         if enhanced.prompt_changed:
-            output_prompts = [normalize_generated_prompt_lines(value, multi_prompts_gen_type, multi_prompt_output=multi_prompt_output) for value in enhanced.prompts]
-            prompt = prompt_parser.serialize_prompt_blocks_with_prefix(output_prompts, original_prompts)
+            output_prompts, usable = usable_enhanced_prompts([normalize_generated_prompt_lines(value, multi_prompts_gen_type, multi_prompt_output=multi_prompt_output) for value in enhanced.prompts], original_prompts)
+            if usable:
+                prompt = prompt_parser.serialize_prompt_blocks_with_prefix(output_prompts, original_prompts)
+            results.append(usable)
         if enhanced.alt_prompt_changed:
-            output_alt_prompts = [normalize_generated_prompt_lines(value, multi_prompts_gen_type) for value in enhanced.alt_prompts]
-            alt_prompt = prompt_parser.serialize_prompt_blocks_with_prefix(output_alt_prompts, prompt_enhancer_chaining.originals_for_outputs(original_alt_prompts, len(output_alt_prompts)))
+            alt_originals = prompt_enhancer_chaining.originals_for_outputs(original_alt_prompts, len(enhanced.alt_prompts))
+            output_alt_prompts, usable = usable_enhanced_prompts([normalize_generated_prompt_lines(value, multi_prompts_gen_type) for value in enhanced.alt_prompts], alt_originals, "alt prompt")
+            if usable:
+                alt_prompt = prompt_parser.serialize_prompt_blocks_with_prefix(output_alt_prompts, alt_originals)
+            results.append(usable)
     else:
-        output_prompts = [normalize_generated_prompt_lines(value[0], multi_prompts_gen_type, multi_prompt_output=multi_prompt_output) for value in enhanced if value is not None]
-        prompt = prompt_parser.serialize_prompt_blocks_with_prefix(output_prompts, original_prompts)
-    if num_prompts > 1:
+        output_prompts, usable = usable_enhanced_prompts([normalize_generated_prompt_lines(value[0], multi_prompts_gen_type, multi_prompt_output=multi_prompt_output) for value in enhanced if value is not None], original_prompts)
+        if usable:
+            prompt = prompt_parser.serialize_prompt_blocks_with_prefix(output_prompts, original_prompts)
+        results.append(usable)
+    failures = enhancer_kwargs["generation_callbacks"]["enhancement_progress"].failures
+    if not any(results) or failures:  # also a chain whose steps all came back unusable
+        gr.Warning(enhancer_fallback_notice(failures, not any(results)))
+    elif num_prompts > 1:
         gr.Info(f'{num_prompts} Prompts have been Enhanced')
     else:
         gr.Info("Prompt enhancement completed")
@@ -7357,10 +7783,10 @@ def get_output_filepath(file_path, is_image, audio_only):
     return get_available_filename(base_path, file_path)
 
 
-def record_file_metadata(video_path, configs, is_image, audio_only, gen, embedded_images=None, replace_last_file=False, notify_generation=True, write_metadata=True, record_notification=True, output_role="final"):
-    shared_record_file_metadata(video_path, configs, is_image, audio_only, gen, get_processed_queue=get_processed_queue, metadata_choice=server_config.get("metadata_type", "metadata"), embedded_images=embedded_images, replace_last_file=replace_last_file, lock=lock, verbose_level=verbose_level, write_metadata=write_metadata, output_role=output_role)
+def record_file_metadata(video_path, configs, is_image, audio_only, gen, embedded_images=None, replaced_file=None, notify_generation=True, write_metadata=True, record_notification=True, output_role="final"):
+    shared_record_file_metadata(video_path, configs, is_image, audio_only, gen, get_processed_queue=get_processed_queue, metadata_choice=server_config.get("metadata_type", "metadata"), embedded_images=embedded_images, replaced_file=replaced_file, lock=lock, verbose_level=verbose_level, write_metadata=write_metadata, output_role=output_role)
     if record_notification:
-        notifications.record_generation(server_config, gen, video_path, configs, replace_last=replace_last_file, notify=notify_generation)
+        notifications.record_generation(server_config, gen, video_path, configs, replace_last=replaced_file is not None, notify=notify_generation)
 
 
 @workspace_storage.workspace_generation(headless=lambda state: workspace_storage.HeadlessWorkspaceHost(state, args.workspaces_dir or server_config.get('workspaces_dir') or os.path.join(wgp_root, 'workspaces'), lambda path: get_settings_from_file(state, path, False, False, False)[0], output_override=bool(args.output_dir)))
@@ -7491,6 +7917,7 @@ def generate_media(
     spatial_postprocessing_parameters=None,
     temporal_postprocessing_parameters=None,
     postprocessing_reference_images=None,
+    sol3_tau=None,
 ):
     filename_formatter = None
     if output_filename:
@@ -7510,8 +7937,13 @@ def generate_media(
         gen["progress_phase"] = (phase_text, -1)
         send_cmd("progress", [0, get_latest_status(state, phase_text)])
 
-    global wan_model, offloadobj, reload_needed, loaded_config
+    global wan_model, offloadobj, reload_needed, loaded_config, kept_loras
     gen = get_gen_info(state)
+    # videos saved while the next window, sample or queued task is generated; the previous task's last outputs may still be saved
+    saver = gen.get("background_saver")
+    if saver is not None and (not server_config.get("background_video_save", False) or saver.writes_any(task["params"].values())):
+        saver.wait(raise_error=False)  # turned off, or this task reads one of them
+    saver = gen.setdefault("background_saver", BackgroundSaver()) if server_config.get("background_video_save", False) else None
     output_paths = workspace_storage.output_config(server_config, state=state)
     save_path, image_save_path, audio_save_path, mesh_save_path = (output_paths[key] for key in workspace_storage.OUTPUT_KEYS)
     api_return_video_uint8, api_return_audio = get_api_output_options(plugin_data)
@@ -7561,6 +7993,8 @@ def generate_media(
         video_prompt_type = add_to_sequence(video_prompt_type, set_video_prompt_type)
     reference_videos = "-" in video_prompt_type
     preprocess_video_guide2 = model_def.get("preprocess_video_guide2", False)
+    camera_guide = live_stream.camera_address(video_guide) if model_def.get("camera_guide", False) else None  # a camera: the model reads it, WanGP leaves the Control Video alone
+    if camera_guide is not None: video_guide = None
     if is_image:
         image_batch_size_max = max(1, int(model_def.get("image_batch_size_max", 16)))
         if batch_size > image_batch_size_max:
@@ -7598,14 +8032,24 @@ def generate_media(
 
     from preprocessing.processors import prepare_generation_assets
     prepare_generation_assets(model_def, base_model_type, locals(), server_config, process_map_video_guide, process_map_outside_mask)
+    if audio_only or (is_image and not mesh_outputs):  # 3D models use image mode and the temporal slot holds their Texturer
+        temporal_upsampling = ""
     download_requested_postprocessing_assets(
         send_cmd,
         postprocess_audio=postprocess_audio if not (is_image or audio_only) else "",
-        temporal_upsampling=temporal_upsampling if not (is_image or audio_only) else "",
+        temporal_upsampling=temporal_upsampling,
         spatial_upsampling=spatial_upsampling if not audio_only else "",
         replace_voice_method=replace_voice_method if not (is_image or audio_only) else "",
         gen=gen,
     )
+    # a model that records its output to a file (streaming_output): the video post-processing runs on that file once saved, a chunk at a time
+    # as Late Post Processing does, not on frames in memory
+    # a model running its own upsamplers (model def "model_upsamplers") receives the chosen ones as model_upsampling; WanGP does not run them
+    model_upsampling, spatial_upsampling, temporal_upsampling = model_upsampling_api.take(model_def, spatial_upsampling if not audio_only else "", temporal_upsampling,
+                                                                                        parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images), parameter_ui.runtime_values(temporal_postprocessing_parameters, postprocessing_reference_images))
+    late_postprocessing = None
+    if model_def.get("streaming_output", False) and (len(temporal_upsampling) > 0 or len(spatial_upsampling) > 0 or film_grain_intensity > 0):
+        late_postprocessing, temporal_upsampling, spatial_upsampling, film_grain_intensity = (temporal_upsampling, spatial_upsampling, film_grain_intensity), "", "", 0
 
     if "P" in preload_model_policy and not "U" in preload_model_policy:
         while wan_model == None:
@@ -7617,14 +8061,16 @@ def generate_media(
     if new_model_vae_upsampling:
         model_kwargs.update(upsampler_api.model_load_kwargs_for_vae_upsampling(spatial_upsampling, base_model_type, model_def, image_mode))
     output_type = get_profile_type_for_model(model_type, image_mode)
-    profile = compute_profile(override_profile, output_type)
+    profile = compute_profile(override_profile, output_type, main=True)
     compilation = compute_compile(override_values.get("compilation", ""), compile)
     if model_type != transformer_type or reload_needed or profile != loaded_profile or config != loaded_config or compilation != loaded_compile or compute_quantization(override_values) != loaded_quantization:
+        if saver is not None and saver.pending() and nvenc_in_use(server_config.get("video_output_codec", None)):
+            saver.wait(raise_error=False)  # NVENC's VRAM would be read as another program's by the loading decisions (preload)
         release_model()
         send_cmd("status", "Loading...")
         def loading_progress(phase, completed, total, model_id):
             component = " ".join(word.upper() if word.lower() in ("vae", "clip", "llm", "t5") else word.capitalize() for word in model_id.replace("_", " ").split())
-            subtask = f"Pinning Model{' ' + component if component else ''} to Reserved RAM" if phase == "Pinning" else phase + (f" {component} Model" if component else "")
+            subtask = f"Pinning Model{' ' + component if component else ''} to Reserved RAM" if phase == "Pinning" else phase + (f" {'for ' if phase == 'Planning Reserved RAM' else ''}{component} Model" if component else "")
             title = f"Loading - {subtask}"
             send_cmd("progress", [(completed, total), title, total, "blocks" if phase == "Pinning" else "phases"])
 
@@ -7678,6 +8124,9 @@ def generate_media(
         perturbation_layers = None
 
     offload.shared_state["_attention_fallback"] = get_auto_attention() if attention_mode == "auto" else attention_mode
+    attn, kernel_policy.sage2_quality_override = sage_gp_redirect(attn)  # SageGP: sage3 and sageadaptative run its Fast and Adaptive modes
+    kernel_policy.set_denoising_step(None)
+    offload.shared_state["_sol3_tau"] = float(sol3_tau) if attn == "sol3" and sol3_tau is not None else None
     offload.shared_state["_attention"] =  attn
     offload.shared_state["_sage_v_scaling"] = model_def.get("sage_v_scaling", False)
     device_mem_capacity = torch.cuda.get_device_properties(0).total_memory / 1048576
@@ -7720,7 +8169,7 @@ def generate_media(
     display_alt_prompts = alt_prompts.copy()
     display_original_alt_prompts = prompt_parser.split_prompt_units(str(alt_prompt or ""), alt_prompt_mode, originals=True) if alt_prompt_has_history else display_alt_prompts.copy()
     frames_minimum, frames_steps, latent_size = get_model_min_frames_and_step(model_type)
-    parsed_keep_frames_video_source= max_source_video_frames if len(keep_frames_video_source) ==0 else int(keep_frames_video_source) 
+    parsed_keep_frames_video_source= max_frames_in_memory if len(keep_frames_video_source) ==0 else int(keep_frames_video_source) 
     transformer_loras_filenames, transformer_loras_multipliers  = get_transformer_loras(model_type)
     lora_dir = get_lora_dir(model_type)
     if guidance_phases < 1: guidance_phases = 1
@@ -7753,6 +8202,26 @@ def generate_media(
         errors = check_loras_exist(model_type, loras_selected, True, send_cmd, gen=gen)
         if len(errors) > 0 : raise gr.Error(errors)
         loras_selected = [ get_lora_local_path(lora_dir, lora) for lora in loras_selected]
+        lora_files = [(path, os.stat(path).st_size, os.stat(path).st_mtime_ns) for path in loras_selected]
+        # the first files are those the previous task loaded first too, unchanged and still in the model (another loader, such as a
+        # post-processor's, replaces MMGP's adapters): they stay loaded
+        keep_loras = 0
+        if kept_loras is not None and kept_loras["models"] == (trans_lora, trans2_lora) and kept_loras["pinning"] == server_config.get("max_reserved_loras", -1) and trans_lora._loras_adapters is kept_loras["adapters"]:
+            while keep_loras < min(len(lora_files), len(kept_loras["files"])) and lora_files[keep_loras] == kept_loras["files"][keep_loras]:
+                keep_loras += 1
+        reuse_loras = keep_loras > 0 and keep_loras == len(lora_files) == len(kept_loras["files"])
+    else:
+        keep_loras, reuse_loras = 0, False
+    if keep_loras == 0:
+        unload_task_loras((trans_lora, trans2_lora))
+    elif not reuse_loras and trans2_lora is not None:  # the second transformer holds the adapters of the first (sync_models_loras)
+        offload.unload_loras_from_model(trans2_lora, keep=set(list(trans_lora._loras_adapters)[:keep_loras]))
+    if reuse_loras:
+        offload.activate_loras(trans_lora, list(trans_lora._loras_adapters), loras_list_mult_choices_nums)
+        if trans2_lora is not None:
+            offload.sync_models_loras(trans_lora, trans2_lora)
+    elif len(loras_selected) > 0:
+        kept_loras = None  # recorded again once the load completes: a load interrupted by an abort leaves partial adapters, unloaded at the end of the task
         pinnedLora = not is_mps and loaded_profile !=5  # and transformer_loras_filenames == None False # # #
         preprocess_target = trans_lora if trans_lora is not None else trans
         split_linear_modules_map = getattr(preprocess_target, "split_linear_modules_map", None)
@@ -7765,6 +8234,7 @@ def generate_media(
             pinnedLora=pinnedLora,
             maxReservedLoras=server_config.get("max_reserved_loras", -1),
             split_linear_modules_map=split_linear_modules_map,
+            keep_loras=keep_loras,
         )
         errors = trans_lora._loras_errors
         if len(errors) > 0:
@@ -7772,17 +8242,17 @@ def generate_media(
             raise gr.Error("Error while loading Loras: " + ", ".join(error_files))
         if trans2_lora is not None: 
             offload.sync_models_loras(trans_lora, trans2_lora)
-        if model_def.get("no_model_swap", False):  # blocks kept in VRAM by the previous task (only the LoRAs changed): their GPU copies
+        if keeps_models_loaded(model_def):  # blocks kept in VRAM by the previous task: the GPU copies of the Loras loaded since
             for lora_model in (trans_lora, trans2_lora):
                 if lora_model is not None:
                     offloadobj.refresh_loras(lora_model)
+        kept_loras = {"models": (trans_lora, trans2_lora), "files": lora_files, "pinning": server_config.get("max_reserved_loras", -1), "adapters": trans_lora._loras_adapters}
         
     seed = None if seed == -1 else seed
     # negative_prompt = "" # not applicable in the inference
     model_filename = get_model_filename(base_model_type)  
 
     frames_offset = model_def.get("frames_offset", 1)
-    video_length = fit_video_length(video_length, frames_minimum, latent_size, frames_offset)
     if sliding_window_size !=0:
         sliding_window_size = floor_frame_count(sliding_window_size, frames_minimum, latent_size, frames_offset)
     sliding_window_defaults = model_def.get("sliding_window_defaults", {})
@@ -7798,7 +8268,6 @@ def generate_media(
         discard_step = sliding_window_defaults.get("discard_step", latent_size)  # 1 for models that recycle no latents
         sliding_window_discard_last_frames = sliding_window_discard_last_frames // discard_step * discard_step
 
-    current_video_length = video_length
     # VAE Tiling
     device_mem_capacity = torch.cuda.get_device_properties(None).total_memory / 1048576
     outpainting_dims = get_outpainting_dims(video_guide_outpainting, video_guide_outpainting_ratio)
@@ -7828,11 +8297,19 @@ def generate_media(
     if "L" in image_prompt_type:
         video_source = prompt_enhancer_images.resolve_continue_video(video_source, image_prompt_type, get_processed_queue(gen)[VIDEO.id][0], save_path)
     fps = 1 if is_image else get_computed_fps(force_fps, base_model_type , video_guide, video_source )
+    # A virtual control video keeps its own length, in frames at the output rate, whatever lengths the model renders: the render pads it up to the next one, and the output is trimmed back.
+    # Asked for more than that rounding, it is a shorter control video like any other: temporal outpainting
+    guide_own_frames = virtual_own_frames(video_guide, fps) if image_mode == 0 and "-" not in video_prompt_type else None
+    if guide_own_frames is not None and fit_video_length(video_length, frames_minimum, latent_size, frames_offset) > normalize_frame_count(guide_own_frames, frames_minimum, latent_size, frames_offset):
+        guide_own_frames = None
+    video_length = min(video_length, guide_own_frames) if guide_own_frames is not None else fit_video_length(video_length, frames_minimum, latent_size, frames_offset)
+    window_output_policy = "exact" if guide_own_frames is not None else model_def.get("frame_scheduler_output_policy")
+    current_video_length = video_length
     gen_state = {}
     frame_scheduler = None
     first_window_available_overlap = estimate_first_window_overlap_frames(None if fake_start_image else image_start, video_source, keep_frames_video_source, fps)
     scheduler_supported = frame_scheduler_supported(model_type, model_def, image_mode)
-    if not scheduler_supported and has_slash_commands(prompts):
+    if not scheduler_supported and has_slash_commands(prompts) and not model_def.get("prompt_segments", False):
         raise gr.Error("Prompt slash window commands require a video model with Sliding Window support.")
     if scheduler_supported:
         frame_scheduler, frame_scheduler_error = build_frame_scheduler(
@@ -7847,7 +8324,7 @@ def generate_media(
             overlap_offset=model_def.get("sliding_window_defaults", {}).get("overlap_offset", 1),
             max_overlap=model_def.get("sliding_window_defaults", {}).get("overlap_max"),
             preserve_exact_output_frames=model_def.get("image_end_frame_position", False),
-            output_frame_policy=model_def.get("frame_scheduler_output_policy"),
+            output_frame_policy=window_output_policy,
             supported_model_commands=model_def.get("prompt_slash_commands", []),
             allow_new_shot=image_prompt_types_allow_t2v(model_def, image_mode),
             first_window_overlap_frames=first_window_available_overlap,
@@ -7879,12 +8356,32 @@ def generate_media(
             except Exception as e:
                 print(f"Unable to extract Audio track from Control Video #{index + 1}: {e}")
         audio_guide, audio_guide2, audio_guide3 = extracted_guides
+    audio_inputs = [audio_guide, audio_guide2, audio_guide3, audio_source]
+    for index, audio_input in enumerate(audio_inputs):
+        if parse_virtual_media_path(audio_input) is not None:  # a part of a file (song.wav|start_s=...) or a view: its own file for what reads audio below, removed with the other temporary files
+            audio_inputs[index] = extract_audio_track_to_wav(audio_input, get_available_filename(save_path, audio_input, suffix="_part", force_extension=".wav"))
+            temp_filenames_list.append(audio_inputs[index])
+    audio_guide, audio_guide2, audio_guide3, audio_source = audio_inputs
     if video_source is not None:
         source_audio_tracks, source_audio_metadata = extract_audio_tracks(video_source, temp_format="wav")
         video_fps, _, _, video_frames_count = get_video_info(video_source)
         video_source_duration = video_frames_count / video_fps
     else:
         video_source_duration = 0
+    # A continued Source Video stays in its file, only its last frames being read, unless its frames are processed with the new ones
+    loaded_source_plan = continued_video = None
+    continued_source = video_source is not None and image_start is None and not (is_image or audio_only)
+    if continued_source:
+        loaded_source_plan =video_continuation.loaded_source_plan(video_source, keep_frames_video_source, fps, video_length, max_frames_in_memory, first_window_frames=sliding_window_size if test_any_sliding_window(model_type) else 0, processing=chunking.whole_video_reasons(temporal_upsampling, spatial_upsampling), hdr="&" in video_prompt_type, frames_returned=api_return_video_uint8 or return_flashvsr_continue_cache)
+        if loaded_source_plan is not None:
+            loaded_frames_error = video_continuation.frames_limit_error(loaded_source_plan)
+            if loaded_frames_error: raise gr.Error(loaded_frames_error)
+            loaded_source_plan["window_frames"] = max(1, sliding_window_size - sliding_window_overlap - sliding_window_discard_last_frames) if loaded_source_plan["kept"] and test_any_sliding_window(model_type) else 0  # a window saved alone adds nothing to what memory holds
+            if get_virtual_media_entry(video_source) is None:
+                tqdm.write(video_continuation.loading_notice(loaded_source_plan, video_source, width, height))
+    gen["loaded_source_plan"] = loaded_source_plan
+    if loaded_source_plan is None and not (is_image or audio_only) and (api_return_video_uint8 or return_flashvsr_continue_cache) and video_length > max_frames_in_memory:
+        raise gr.Error(f"The output frames are returned to the caller and stay in memory until the video is complete: its {video_length} frames are more than the {max_frames_in_memory} frames that can be kept in memory. Generate fewer frames.")
 
     if "A" in audio_prompt_type and audio_guide is None:
         audio_guide = create_silent_wav_file(save_path, video_length / fps, audio_sampling_rate)
@@ -7900,7 +8397,7 @@ def generate_media(
     # Output Video Ratio Priorities:
     # Source Video or Start Image > Control Video > Image Ref (background or positioned frames only) >  UI Width, Height
     # Image Ref (non background and non positioned frames) are boxed in a white canvas in order to keep their own width/height ratio
-    frames_to_inject = []
+    frames_to_inject = {}  # injected frame of each position that has one
     any_background_ref  = 0
     custom_frames_injection = model_def.get("custom_frames_injection", False) and "F" in video_prompt_type and image_refs is not None and len(image_refs) > 0
     if "K" in video_prompt_type: 
@@ -7998,22 +8495,22 @@ def generate_media(
             output_new_audio_filepath = original_audio_guide
         video_length_limited_by_audio = not model_def.get("video_length_not_limited_by_audio", False) or control_video_trim 
         if "F" in audio_prompt_type:
-            full_audio_guide_waveform, full_audio_guide_sample_rate = slice_audio_window(audio_guide, 0, max_source_video_frames, fps, save_path, suffix=f"_full", pad_head=False, pad_tail=False)
+            full_audio_guide_waveform, full_audio_guide_sample_rate = slice_audio_window(audio_guide, 0, max_audio_guide_frames, fps, save_path, suffix=f"_full", pad_head=False, pad_tail=False)
         elif video_length_limited_by_audio:
             current_video_length = min(normalize_frame_count(int(fps * duration) + latent_size, frames_minimum, latent_size, frames_offset), current_video_length)
         if fantasy:
             from models.wan.fantasytalking.infer import parse_audio
-            # audio_proj_split_full, audio_context_lens_full = parse_audio(audio_guide, num_frames= max_source_video_frames, fps= fps,  padded_frames_for_embeddings= (reuse_frames if reset_control_aligment else 0), device= processing_device  )
+            # audio_proj_split_full, audio_context_lens_full = parse_audio(audio_guide, num_frames= max_audio_guide_frames, fps= fps,  padded_frames_for_embeddings= (reuse_frames if reset_control_aligment else 0), device= processing_device  )
             if audio_scale is None:
                 audio_scale = 1.0
         elif multitalk:
             from models.wan.multitalk.multitalk import get_full_audio_embeddings
             # pad audio_proj_full if aligned to beginning of window to simulate source window overlap
             min_audio_duration =  current_video_length/fps if reset_control_aligment else video_source_duration + current_video_length/fps
-            audio_proj_full, output_new_audio_data = get_full_audio_embeddings(audio_guide1 = audio_guide, audio_guide2= audio_guide2, combination_type= combination_type , num_frames= max_source_video_frames, sr= audio_sampling_rate, fps =fps, padded_frames_for_embeddings = (reuse_frames if reset_control_aligment else 0), min_audio_duration = min_audio_duration) 
+            audio_proj_full, output_new_audio_data = get_full_audio_embeddings(audio_guide1 = audio_guide, audio_guide2= audio_guide2, combination_type= combination_type , sr= audio_sampling_rate, fps =fps, padded_frames_for_embeddings = (reuse_frames if reset_control_aligment else 0), min_audio_duration = min_audio_duration) 
             if output_new_audio_data is not None: # not none if modified
                 if clean_audio_files: # need to rebuild the sum of audios with original audio
-                    _, output_new_audio_data = get_full_audio_embeddings(audio_guide1 = original_audio_guide, audio_guide2= original_audio_guide2, combination_type= combination_type , num_frames= max_source_video_frames, sr= audio_sampling_rate, fps =fps, padded_frames_for_embeddings = (reuse_frames if reset_control_aligment else 0), min_audio_duration = min_audio_duration, return_sum_only= True) 
+                    _, output_new_audio_data = get_full_audio_embeddings(audio_guide1 = original_audio_guide, audio_guide2= original_audio_guide2, combination_type= combination_type , sr= audio_sampling_rate, fps =fps, padded_frames_for_embeddings = (reuse_frames if reset_control_aligment else 0), min_audio_duration = min_audio_duration, return_sum_only= True) 
                 output_new_audio_filepath=  None # need to build original speaker track if it changed size (due to padding at the end) or if it has been combined
 
     if hunyuan_custom_edit and video_guide != None:
@@ -8042,12 +8539,12 @@ def generate_media(
         default_windows_template = []
     elif any_sliding_window:
         first_window_overlap = min(max(1, default_reuse_frames), first_window_available_overlap) if video_source is not None else min(1, first_window_available_overlap)
-        default_windows_template = build_default_window_plan(total_frames=current_video_length, window_size=sliding_window_size, default_overlap=default_reuse_frames, discard_last_frames=sliding_window_discard_last_frames, minimum=frames_minimum, step=frames_steps, frame_offset=frames_offset, overlap_offset=sliding_window_defaults.get("overlap_offset", 1), max_overlap=sliding_window_defaults.get("overlap_max"), first_window_overlap=first_window_overlap, first_window_available_overlap=first_window_available_overlap, initial_shared_frames=1 if first_window_overlap > 0 else 0, preserve_exact_output_frames=model_def.get("image_end_frame_position", False), output_frame_policy=model_def.get("frame_scheduler_output_policy"))
+        default_windows_template = build_default_window_plan(total_frames=current_video_length, window_size=sliding_window_size, default_overlap=default_reuse_frames, discard_last_frames=sliding_window_discard_last_frames, minimum=frames_minimum, step=frames_steps, frame_offset=frames_offset, overlap_offset=sliding_window_defaults.get("overlap_offset", 1), max_overlap=sliding_window_defaults.get("overlap_max"), first_window_overlap=first_window_overlap, first_window_available_overlap=first_window_available_overlap, initial_shared_frames=1 if first_window_overlap > 0 else 0, preserve_exact_output_frames=model_def.get("image_end_frame_position", False), output_frame_policy=window_output_policy)
     else:
-        default_windows_template = [{"output_frames": current_video_length, "overlap_frames": 0, "discard_last_frames": 0, "trim_last_frames": 0, "frame_num": current_video_length}]
+        default_windows_template = [resolve_window_geometry(current_video_length, 0, 0, frames_minimum, frames_steps, frame_offset=frames_offset, output_frame_policy="exact")] if guide_own_frames is not None else [{"output_frames": current_video_length, "overlap_frames": 0, "discard_last_frames": 0, "trim_last_frames": 0, "frame_num": current_video_length}]
     default_windows = [dict(window) for window in default_windows_template]
     if not scheduler_active:
-        sliding_window = len(default_windows) > 1 or default_windows[0]["overlap_frames"] > 0
+        sliding_window = len(default_windows) > 1 or default_windows[0]["overlap_frames"] > 0 or default_windows[0]["trim_last_frames"] > 0  # that path trims a window to its length
     seed = set_seed(seed)
 
     torch.set_grad_enabled(False) 
@@ -8055,6 +8552,8 @@ def generate_media(
     os.makedirs(image_save_path, exist_ok=True)
     os.makedirs(audio_save_path, exist_ok=True)
     gc.collect()
+    if GC_FREEZE_LOADED_MODELS and gc.get_freeze_count() == 0:
+        gc.freeze()  # set aside again once a release (MMGP's offload release unfreezes) has let its models be collected
     torch.cuda.empty_cache()
     wan_model._interrupt = False
     abort = False
@@ -8075,6 +8574,10 @@ def generate_media(
         current_video_length = default_windows[0]["frame_num"]
 
     first_window_video_length = current_video_length
+    guide_frames_needed = video_length + (scheduled_windows if scheduler_active else default_windows)[-1]["trim_last_frames"]
+    if guide_own_frames is not None and guide_frames_needed > guide_own_frames:
+        guide_source_frames = virtual_own_frames(video_guide)  # padding counts the file's frames, at its own rate
+        video_guide = padded_virtual_media(video_guide, guide_source_frames, math.ceil(guide_frames_needed * guide_source_frames / guide_own_frames))
     original_prompts = display_original_prompts.copy()
     original_alt_prompts = display_original_alt_prompts.copy()
     gen["sliding_window"] = sliding_window 
@@ -8096,6 +8599,9 @@ def generate_media(
             default_windows = [dict(window) for window in default_windows_template]
         src_video = src_video2 = src_video3 = src_mask = src_mask2 = src_faces = sparse_video_image = full_generated_audio =None
         prefix_video = pre_video_frame = None
+        source_stays_in_file = False # the Source Video is continued from its file: only its last frames are loaded
+        if continued_video is not None: (continued_video.start_sample() if saver is None else saver.submit(continued_video.start_sample, output=False))
+        if loaded_source_plan is not None and loaded_source_plan["kept"]: loaded_source_plan["new_frames"] = video_length
         source_video_overlap_frames_count = 0 # number of frames overalapped in source video for first window
         source_video_frames_count = 0  # number of frames to use in source video (processing starts source_video_overlap_frames_count frames before )
         frames_already_processed = []
@@ -8107,6 +8613,7 @@ def generate_media(
         overlapped_latents = None
         pre_video_guide_is_hdr = False
         context_scale = None
+        previous_window_path = None  # the file saved for the previous window of this sample
         window_no = 0
         end_frame_no = 0
         extra_windows = 0
@@ -8134,7 +8641,7 @@ def generate_media(
             enhancer_kwargs = {"image_prompt_type":  image_prompt_type, "video_prompt_type":  video_prompt_type, "audio_prompt_type":  audio_prompt_type}
             enhancer_kwargs["resolution"] = resolution
             enhancer_kwargs["duration_seconds"] = duration_seconds
-            enhancer_kwargs["control_image"] = video_guide if is_image and "V" in video_prompt_type and not video_guides_shown(model_def, image_mode) else None
+            enhancer_kwargs["control_image"] = video_guide if is_image and "V" in video_prompt_type and not video_guides_shown(model_def, image_mode) else None if is_image else prompt_enhancer_images.control_video_frame(camera_guide or video_guide, video_prompt_type, model_def)
             enhancer_kwargs["generation_callbacks"] = {"stop_requested": lambda: gen.get("abort", False), "enhancement_progress": EnhancementProgress(lambda value, desc, total, unit: send_cmd("progress", [value, get_latest_status(state, desc), total, unit]))}
             if not is_image and not audio_only:
                 frames = min(video_length, sliding_window_size) if model_def.get("sliding_window", False) else video_length
@@ -8147,7 +8654,7 @@ def generate_media(
                 enhancer_windows = scheduled_windows if scheduler_active else default_windows
                 if "I" in prompt_enhancer and not is_image and not audio_only and image_start is None and video_source is not None and not enhancer_windows[0].get("new_shot", False):
                     send_cmd("progress", [0, get_latest_status(state, "Reading Continuation Start Image")])
-                    continuation_image = prompt_enhancer_images.continuation_start_image(video_source, keep_frames_video_source, fps, max_source_video_frames)
+                    continuation_image = prompt_enhancer_images.continuation_start_image(video_source, keep_frames_video_source, fps)
                 enhancer_start = image_start if image_start is not None else continuation_image
                 enhancer_kwargs["caption_input_info"] = prompt_enhancer_images.caption_input_info(enhancer_start, image_end, original_image_refs, enhancer_kwargs["control_image"], "K" in video_prompt_type)
                 if "W" in prompt_enhancer:
@@ -8158,7 +8665,7 @@ def generate_media(
                     if enhancer_kwargs["source_audio_transcript"] is None:
                         prompt_enhancer = prompt_enhancer.replace("W", "")
                 ensure_prompt_enhancer_loaded(override_profile=override_profile, send_cmd=send_cmd, gen=gen)
-                if prompt_enhancer_images.enabled(server_config, prompt_enhancer) or has_slash_commands(original_prompts):
+                if prompt_enhancer_images.enabled(server_config, prompt_enhancer) or has_slash_commands(original_prompts) and not model_def.get("prompt_segments", False):
                     original_prompts, enhancer_kwargs["image_contexts"] = prompt_enhancer_images.prepare_auto(original_prompts, None if fake_start_image else image_start, image_end, original_image_refs, windows=scheduled_windows if scheduler_active else default_windows, fps=fps, window_size=sliding_window_size, positions=frames_positions, source_frames=first_window_available_overlap, reset_alignment=reset_control_aligment, model_def=model_def, discard_frames=sliding_window_discard_last_frames, reuse_frames=default_reuse_frames, multi_prompt_output=multi_prompt_output, video=not is_image and not audio_only, video_prompt_type=video_prompt_type, control_image=enhancer_kwargs["control_image"], continuation_image=continuation_image)
                     prompts_to_enhance = original_prompts[:1] if multi_prompt_output else original_prompts
                 if routed:
@@ -8168,28 +8675,41 @@ def generate_media(
             finally:
                 release_prompt_enhancer()
             if enhanced is not None:
+                results = []  # whether each enhanced field came back usable, as in enhance_prompt
                 if routed:
                     if enhanced.prompt_changed:
-                        prompts = [normalize_generated_prompt_lines(value, multi_prompts_gen_type, multi_prompt_output=multi_prompt_output) for value in enhanced.prompts]
-                        task["prompt"] = prompt_parser.ENHANCED_PROMPT_PREFIX + prompt_parser.serialize_prompt_units("", prompts, multi_prompts_gen_type)
-                        prompt_was_enhanced = True
+                        enhanced_prompts, usable = usable_enhanced_prompts([normalize_generated_prompt_lines(value, multi_prompts_gen_type, multi_prompt_output=multi_prompt_output) for value in enhanced.prompts], prompts)
+                        results.append(usable)
+                        if usable:
+                            prompts = enhanced_prompts
+                            task["prompt"] = prompt_parser.ENHANCED_PROMPT_PREFIX + prompt_parser.serialize_prompt_units("", prompts, multi_prompts_gen_type)
+                            prompt_was_enhanced = True
                     if enhanced.alt_prompt_changed:
-                        alt_prompts = [normalize_generated_prompt_lines(value, multi_prompts_gen_type) for value in enhanced.alt_prompts]
-                        task["alt_prompt"] = prompt_parser.serialize_prompt_blocks_with_prefix(alt_prompts, prompt_enhancer_chaining.originals_for_outputs(original_alt_prompts, len(alt_prompts)))
-                        alt_prompt_was_enhanced = True
+                        enhanced_alt_prompts, usable = usable_enhanced_prompts([normalize_generated_prompt_lines(value, multi_prompts_gen_type) for value in enhanced.alt_prompts], alt_prompts, "alt prompt")
+                        results.append(usable)
+                        if usable:
+                            alt_prompts = enhanced_alt_prompts
+                            task["alt_prompt"] = prompt_parser.serialize_prompt_blocks_with_prefix(alt_prompts, prompt_enhancer_chaining.originals_for_outputs(original_alt_prompts, len(alt_prompts)))
+                            alt_prompt_was_enhanced = True
                     print(f"Enhanced prompts: {prompts}; enhanced alt prompts: {alt_prompts}")
                 else:
                     enhanced_prompts = enhanced
                     print(f"Enhanced prompts: {enhanced_prompts}" )
                     if multi_prompt_output:
-                        enhanced_prompt = normalize_generated_prompt_lines(enhanced_prompts[0], multi_prompts_gen_type, multi_prompt_output=True)
+                        enhanced_prompt = normalize_generated_prompt_lines(enhanced_prompts[0] if enhanced_prompts else "", multi_prompts_gen_type, multi_prompt_output=True)
                         enhanced_prompts = prompt_parser.split_prompt_units(enhanced_prompt, multi_prompts_gen_type)
                     else:
                         enhanced_prompts = [normalize_generated_prompt_lines(one_prompt, multi_prompts_gen_type) for one_prompt in enhanced_prompts]
-                    # On-the-fly enhancement keeps task prompts clean; originals are saved in metadata.
-                    task["prompt"] = prompt_parser.ENHANCED_PROMPT_PREFIX + prompt_parser.serialize_prompt_units("", enhanced_prompts, multi_prompts_gen_type)
-                    prompts = enhanced_prompts
-                    prompt_was_enhanced = True
+                    enhanced_prompts, usable = usable_enhanced_prompts(enhanced_prompts, prompts)
+                    results.append(usable)
+                    if usable:
+                        # On-the-fly enhancement keeps task prompts clean; originals are saved in metadata.
+                        task["prompt"] = prompt_parser.ENHANCED_PROMPT_PREFIX + prompt_parser.serialize_prompt_units("", enhanced_prompts, multi_prompts_gen_type)
+                        prompts = enhanced_prompts
+                        prompt_was_enhanced = True
+                failures = enhancer_kwargs["generation_callbacks"]["enhancement_progress"].failures
+                if not any(results) or failures:
+                    send_cmd("info", enhancer_fallback_notice(failures, not any(results)))
                 workspace_storage.recording_gallery(gen)["last_gallery_source"] = "audio" if audio_only else MESH.id if model_def.get("mesh_outputs", False) else WORLD.id if model_def.get("world_outputs", False) else VIDEO.id
                 send_cmd("output")
                 if scheduler_active:
@@ -8203,10 +8723,11 @@ def generate_media(
             with gen_lock:
                 new_extra_windows = gen.get("extra_windows",0)
                 gen["extra_windows"] = 0
+                if loaded_source_plan is not None: loaded_source_plan["new_frames"] += new_extra_windows * loaded_source_plan["window_frames"]
             extra_windows += new_extra_windows
             if scheduler_active:
                 for _ in range(new_extra_windows):
-                    scheduled_windows.append(build_extension_window(scheduled_windows[-1]["prompt"], window_size=sliding_window_size, overlap_frames=default_reuse_frames, discard_last_frames=default_discard_last_frames, minimum=frames_minimum, step=frames_steps, frame_offset=frames_offset, preserve_exact_output_frames=model_def.get("image_end_frame_position", False), output_frame_policy=model_def.get("frame_scheduler_output_policy")))
+                    scheduled_windows.append(build_extension_window(scheduled_windows[-1]["prompt"], window_size=sliding_window_size, overlap_frames=default_reuse_frames, discard_last_frames=default_discard_last_frames, minimum=frames_minimum, step=frames_steps, frame_offset=frames_offset, preserve_exact_output_frames=model_def.get("image_end_frame_position", False), output_frame_policy=window_output_policy))
                     requested_frames_to_generate += scheduled_windows[-1]["output_frames"]
                 if window_no >= len(scheduled_windows):
                     break
@@ -8220,7 +8741,7 @@ def generate_media(
             else:
                 frame_window_options, current_loras_slists, new_shot, discard_last_frames = None, loras_slists, False, default_discard_last_frames
                 for _ in range(new_extra_windows):
-                    default_windows.append(build_extension_window("", window_size=sliding_window_size, overlap_frames=default_reuse_frames, discard_last_frames=default_discard_last_frames, minimum=frames_minimum, step=frames_steps, frame_offset=frames_offset, preserve_exact_output_frames=model_def.get("image_end_frame_position", False), output_frame_policy=model_def.get("frame_scheduler_output_policy")))
+                    default_windows.append(build_extension_window("", window_size=sliding_window_size, overlap_frames=default_reuse_frames, discard_last_frames=default_discard_last_frames, minimum=frames_minimum, step=frames_steps, frame_offset=frames_offset, preserve_exact_output_frames=model_def.get("image_end_frame_position", False), output_frame_policy=window_output_policy))
                     requested_frames_to_generate += default_windows[-1]["output_frames"]
                 if window_no >= len(default_windows):
                     break
@@ -8230,7 +8751,7 @@ def generate_media(
                 if "requested_output_frames" in default_window and abs(default_window["requested_output_frames"] - default_window["output_frames"]) > 1:
                     print(f"Requested frame contribution adjusted from {default_window['requested_output_frames']} to {default_window['output_frames']} for model-compatible scheduling (Sliding Window {window_no + 1}).")
                 prompt =  prompts[window_no] if window_no < len(prompts) else prompts[-1]
-                sliding_window = len(default_windows) > 1 or reuse_frames > 0
+                sliding_window = len(default_windows) > 1 or reuse_frames > 0 or automatic_trim_last_frames > 0  # that path trims a window to its length
             gen["sliding_window"] = sliding_window
             current_alt_prompt = alt_prompts[window_no] if window_no < len(alt_prompts) else alt_prompts[-1]
             if scheduler_active:
@@ -8266,10 +8787,24 @@ def generate_media(
                     pre_video_guide =  prefix_video = image_start_tensor.unsqueeze(1)
                 else:
                     prefix_video_is_hdr = "&" in video_prompt_type and _video_input_is_hdr(video_source)
-                    prefix_video  = preprocess_video(width=width, height=height,video_in=video_source, max_frames= parsed_keep_frames_video_source , start_frame = 0, fit_canvas= sample_fit_canvas, fit_crop = fit_crop, target_fps = fps, block_size = block_size, preserve_hdr=prefix_video_is_hdr )
+                    if continued_source and loaded_source_plan is None:  # the frames the model reads, at the place a whole read gives them; the others stay in the file
+                        read_source_frames = lambda start, count, fit_canvas=sample_fit_canvas: preprocess_video(width=width, height=height, video_in=video_source, max_frames=count, start_frame=start, fit_canvas=fit_canvas, fit_crop=fit_crop, target_fps=fps, block_size=block_size)
+                        prefix_video, source_video_frames_count = video_continuation.read_source_tail(read_source_frames, video_continuation.source_frames_count(video_source, keep_frames_video_source, fps), max(reuse_frames, 1) + 5)
+                        source_stays_in_file = source_video_frames_count > 1
+                    else:
+                        prefix_video  = preprocess_video(width=width, height=height,video_in=video_source, max_frames= parsed_keep_frames_video_source , start_frame = 0, fit_canvas= sample_fit_canvas, fit_crop = fit_crop, target_fps = fps, block_size = block_size, preserve_hdr=prefix_video_is_hdr )
                     prefix_video  = prefix_video.permute(3, 0, 1, 2)
+                    if source_stays_in_file and continued_video is None:
+                        frames_growth = chunking.growth(temporal_upsampling)[0]
+                        encode_video_frames = lambda frames, path, hardware: save_video(tensor=frames, save_file=path, fps=fps * frames_growth, nrow=1, normalize=True, value_range=(-1, 1), codec_type=server_config.get("video_output_codec", None), container=server_config.get("video_container", "mp4"), hardware=hardware)
+                        # the Source Video goes through the post-processing of the generation a chunk at a time, unless it already went through it
+                        process_source_video = lambda read_frames, frames_count, source_width=prefix_video.shape[-1], source_height=prefix_video.shape[-2]: chunked_postprocessing(read_frames, frames_count, source_width, source_height, fps, temporal_upsampling, spatial_upsampling, film_grain_intensity, film_grain_saturation,
+                            dict(seed=seed, vae_tile_size=VAE_tile_size, fps=fps * frames_growth, prompt=prompt, negative_prompt=negative_prompt, source_audio_path=source_audio_tracks[0] if source_audio_tracks else None, reference_images=original_image_refs[nb_frames_positions:] if original_image_refs is not None else None, image_refs_relative_size=image_refs_relative_size, parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images)),
+                            gen, upsampler_progress, label="Source Video - ")
+                        continued_video = video_continuation.ContinuedVideo(video_source, source_video_frames_count, fps * frames_growth, read_source_frames, encode_video_frames, save_path, server_config.get("video_container", "mp4"), temp_filenames_list, notify=tqdm.write,
+                                                                            process=process_source_video if len(temporal_upsampling) > 0 or len(spatial_upsampling) > 0 or film_grain_intensity > 0 else None, copied_frames=round((source_video_frames_count - 1) * frames_growth) + 1)
 
-                    if fit_crop or "L" in image_prompt_type: refresh_preview["video_source"] = convert_tensor_to_image(prefix_video, 0) 
+                    if fit_crop or "L" in image_prompt_type: refresh_preview["video_source"] = convert_tensor_to_image(read_source_frames(0, 1).permute(3, 0, 1, 2) if source_stays_in_file else prefix_video, 0)
 
                     new_height, new_width = prefix_video.shape[-2:]
                     source_overlap = 0 if new_shot else min(prefix_video.shape[1], reuse_frames if reuse_frames > 0 else 1)
@@ -8281,12 +8816,12 @@ def generate_media(
                             pre_video_guide = pre_video_guide.div_(127.5).sub_(1.) # c, f, h, w
                 pre_video_frame = convert_tensor_to_image(prefix_video[:, -1])
                 source_video_overlap_frames_count = source_overlap if video_source is not None else pre_video_guide.shape[1]
-                source_video_frames_count = prefix_video.shape[1]
+                if not source_stays_in_file: source_video_frames_count = prefix_video.shape[1]
 
                 if sample_fit_canvas != None: 
                     image_size = (pre_video_guide if pre_video_guide is not None else prefix_video).shape[-2:]
                     sample_fit_canvas = None
-                guide_start_frame =  prefix_video.shape[1]
+                guide_start_frame = source_video_frames_count
                 if fake_start_image:
                     source_video_overlap_frames_count = source_video_frames_count = guide_start_frame = 0
             if image_end is not None and not (frame_window_options is not None and frame_window_options.get("no_end_image", False)):
@@ -8354,9 +8889,7 @@ def generate_media(
                 frames_positions_list = prompt_enhancer_images.resolve_injected_positions(frames_positions, len(image_refs), windows=scheduled_windows if scheduler_active else default_windows, source_frames=source_video_frames_count, source_overlap=source_video_overlap_frames_count, window_size=sliding_window_size, discard_frames=sliding_window_discard_last_frames, reuse_frames=default_reuse_frames, alignment_shift=alignment_shift)
                 nb_frames_positions = len(frames_positions_list) 
                 if nb_frames_positions > 0:
-                    frames_to_inject = [None] * (max(frames_positions_list) + 1)
-                    for i, pos in enumerate(frames_positions_list):
-                        frames_to_inject[pos] = image_refs[i] 
+                    frames_to_inject = {pos: image_refs[i] for i, pos in enumerate(frames_positions_list)}
 
             video_guide_processed = video_mask_processed = video_guide_processed2 = video_mask_processed2 = video_guide_processed3 = sparse_video_image = None
             skip_video_guide_preprocess = model_def.get("skip_video_guide_preprocess", False)  # True, or video_prompt_type letters that make the model read the guide itself
@@ -8538,7 +9071,7 @@ def generate_media(
                     send_cmd, model_def, custom_settings, image_start_tensor=image_start_tensor, pre_video_frame=pre_video_frame
                 )
 
-            frames_to_inject_parsed = frames_to_inject[ window_start_frame if extract_guide_from_window_start else guide_start_frame: guide_end_frame]
+            frames_to_inject_parsed = [frames_to_inject.get(frame_no) for frame_no in range(window_start_frame if extract_guide_from_window_start else guide_start_frame, min(guide_end_frame, max(frames_to_inject, default=-1) + 1))]
             if (video_guide is not None and not skip_video_guide_preprocess) or len(frames_to_inject_parsed) > 0 and not custom_frames_injection or model_def.get("forced_guide_mask_inputs", False):
                 any_mask = video_mask is not None or model_def.get("forced_guide_mask_inputs", False)
                 any_guide_padding = model_def.get("pad_guide_video", False)
@@ -8587,6 +9120,14 @@ def generate_media(
                     if src_mask is not None and video_mask is not None and not model_def.get("no_mask_refresh", False):                        
                         refresh_preview["video_mask"] = convert_tensor_to_image(src_mask, preview_frame_no, mask_levels = True)
 
+            # [/refs=...]: this window's reference images only (positions among those the model receives, from 1), in the preview too
+            window_refs = frame_window_options.get("refs") if scheduler_active else None
+            window_ref_images, window_ref_masks = src_ref_images, src_ref_masks
+            if window_refs is not None and src_ref_images is not None:
+                if any(ref > len(src_ref_images) for ref in window_refs):
+                    raise gr.Error(f"Sliding window {window_no}: [/refs] names reference image {max(window_refs)}, but the model receives {len(src_ref_images)}.")
+                window_ref_images = [src_ref_images[ref - 1] for ref in window_refs] or None
+                window_ref_masks = None if src_ref_masks is None or window_ref_images is None else [src_ref_masks[ref - 1] for ref in window_refs]
             if src_ref_images is not None or nb_frames_positions:
                 if len(frames_to_inject_parsed):
                     if custom_frames_injection:
@@ -8596,8 +9137,8 @@ def generate_media(
                         new_image_refs = [convert_tensor_to_image(src_video, frame_no + (0 if extract_guide_from_window_start else (aligned_guide_start_frame - aligned_window_start_frame)) ) for frame_no, inject in enumerate(frames_to_inject_parsed) if inject]
                 else:
                     new_image_refs = []
-                if src_ref_images is not None:
-                    new_image_refs +=  [convert_tensor_to_image(img) if torch.is_tensor(img) else img for img in src_ref_images  ]
+                if window_ref_images is not None:
+                    new_image_refs +=  [convert_tensor_to_image(img) if torch.is_tensor(img) else img for img in window_ref_images  ]
                 refresh_preview["image_refs"] = new_image_refs
                 new_image_refs = None
 
@@ -8674,14 +9215,14 @@ def generate_media(
                     input_frames = src_video,
                     input_frames2 = src_video2,
                     input_frames3 = src_video3,
-                    input_ref_images=  src_ref_images,
-                    input_ref_masks = src_ref_masks,
+                    input_ref_images=  window_ref_images,
+                    input_ref_masks = window_ref_masks,
                     input_masks = src_mask,
                     input_masks2 = src_mask2,
                     input_video= input_video_for_model,
                     input_faces = src_faces,
                     input_custom = custom_guide,
-                    video_guide= video_guide,
+                    video_guide= camera_guide or video_guide,
                     video_guide2=video_guide2,
                     video_guide3=video_guide3,
                     denoising_strength=denoising_strength,
@@ -8764,7 +9305,7 @@ def generate_media(
                     set_header_text= set_header_text,
                     pre_video_frame = pre_video_frame,
                     prefix_video = prefix_video_for_model,
-                    original_input_ref_images = original_image_refs[nb_frames_positions:] if original_image_refs is not None else [],
+                    original_input_ref_images = (original_image_refs[nb_frames_positions:] if window_refs is None else [original_image_refs[nb_frames_positions + ref - 1] for ref in window_refs]) if original_image_refs is not None else [],
                     image_refs_relative_size = image_refs_relative_size,
                     outpainting_dims = model_outpainting_dims,
                     face_arc_embeds = face_arc_embeds,
@@ -8791,16 +9332,20 @@ def generate_media(
                     gen_cache=gen_cache,
                     vae_upsampler=vae_upsampler_session,
                     save_masks=args.save_masks,
+                    **({"model_upsampling": model_upsampling} if model_upsampling is not None else {}),
                 )
                 if tiny_preview is not None:
                     tiny_preview.close()
+                callback.close()
                 upsampler_api.release_vae_upsampler(vae_upsampler_handler, vae_upsampler_session)
                 vae_upsampler_session = None
             except Exception as e:
                 if tiny_preview is not None:
                     tiny_preview.close(cancel=True)
+                callback.close(cancel=True)
                 upsampler_api.release_vae_upsampler(vae_upsampler_handler, vae_upsampler_session)
                 vae_upsampler_session = None
+                if saver is not None: saver.wait(raise_error=False)  # the save in progress reads the working files removed below
                 if len(control_audio_tracks) > 0 or len(source_audio_tracks) > 0:
                     cleanup_temp_audio_files(control_audio_tracks + source_audio_tracks)
                 remove_temp_filenames(temp_filenames_list)
@@ -8810,9 +9355,7 @@ def generate_media(
                 trans.cache = None 
                 if trans2 is not None: 
                     trans2.cache = None 
-                offload.unload_loras_from_model(trans_lora)
-                if trans2_lora is not None: 
-                    offload.unload_loras_from_model(trans2_lora)
+                unload_task_loras((trans_lora, trans2_lora))
                 skip_steps_cache = None
                 # if compile:
                 #     cache_size = torch._dynamo.config.cache_size_limit                                      
@@ -8856,7 +9399,7 @@ def generate_media(
             drop_generated_audio = False
             audio_repair_samples = 0
             side_files = {}
-            meshes = splats = video_file = None
+            meshes = splats = video_file = image_suffixes = None
             post_decode_pre_trim = 0
             output_audio_sampling_rate= audio_sampling_rate
             sample_is_hdr = False
@@ -8868,13 +9411,14 @@ def generate_media(
                     generated_audio = samples.get("audio", generated_audio)
                     overridden_inputs = samples.get("overridden_inputs", None)
                     output_audio_sampling_rate = samples.get("audio_sampling_rate", audio_sampling_rate)
-                    input_fills_window = input_waveform is not None and input_waveform.shape[0] >= int(round(current_video_length * input_waveform_sample_rate / fps))
+                    input_fills_window = input_waveform is not None and input_waveform.shape[0] >= int(round((current_video_length - automatic_trim_last_frames) * input_waveform_sample_rate / fps)) - round(input_waveform_sample_rate / 2000)  # the frames trimmed away need no sound; a slice cut to a length rounded to the millisecond (up to 0.5 ms short) fills it
                     if generated_audio is not None:
                         if keep_input_audio and input_fills_window:
                             drop_generated_audio = True
                         elif input_fills_window:
                             output_new_audio_filepath = None
                     post_decode_pre_trim = samples.get("post_decode_pre_trim", 0) 
+                    image_suffixes = samples.get("image_suffixes", None)  # an image model's filename suffix per output image (e.g. "_fixed")
                     meshes = samples.get("meshes", None)
                     splats = samples.get("splats", None)
                     video_file = samples.get("video_file", None)  # a finished video made by the model (a temporary file it hands over), saved instead of "x"
@@ -8886,7 +9430,7 @@ def generate_media(
             clear_gen_cache()
             # a model whose generation never swaps models stays loaded (parked: other models and programs reclaim its VRAM as they need it)
             # for the next sample of this task, or for the next queued task of the same model (decided at the end of the task)
-            if not (model_def.get("no_model_swap", False) and offloadobj.park()):
+            if not park_models(model_def):
                 offloadobj.unload_all()
             gc.collect()
             torch.cuda.empty_cache()
@@ -8895,6 +9439,8 @@ def generate_media(
             if samples == None:
                 abort = True
                 state["prompt"] = ""
+                if model_def.get("streaming_output", False):  # an aborted live edit leaves no item (Early Stop keeps what was made)
+                    live_stream.forget_gallery_items(get_processed_queue(gen)[VIDEO.id])
                 send_cmd("output")  
             else:
                 sample = samples
@@ -8935,14 +9481,14 @@ def generate_media(
                     else:
                         pre_audio_guide, pre_audio_guide_sample_rate = None, 0
 
-                    pre_video_guide = transfer.move(sample[:, -next_overlap_frames:], "cpu") if next_overlap_frames > 0 else None if scheduler_active else transfer.move(sample[:, max_source_video_frames:], "cpu")
+                    pre_video_guide = transfer.move(sample[:, -next_overlap_frames:], "cpu") if next_overlap_frames > 0 else None if scheduler_active else transfer.move(sample[:, sample.shape[1]:], "cpu")
                     pre_video_guide_is_hdr = sample_is_hdr
                     if pre_video_guide is not None and pre_video_guide.dtype == torch.uint8:
                         pre_video_guide =  pre_video_guide.float().div_(127.5).sub_(1.0)
                     window_overlap_frames = source_video_overlap_frames_count if window_no == 1 else reuse_frames
                     trim_first_frames = min(sliding_window_trim_first_frames, max(0, sample.shape[1] - 1)) if window_overlap_frames == 0 else 0
                     if trim_first_frames > 0:
-                        audio_trim_start_frame = retained_video_frames + (prefix_video.shape[1] if prefix_video is not None and window_no == 1 else 0)
+                        audio_trim_start_frame = retained_video_frames + ((source_video_frames_count if source_stays_in_file else prefix_video.shape[1]) if prefix_video is not None and window_no == 1 else 0)
                         external_audio_trim_ranges.append((audio_trim_start_frame, trim_first_frames))
                         sample = sample[:, trim_first_frames:]
                         if generated_audio is not None:
@@ -8960,7 +9506,10 @@ def generate_media(
                     if video_source is not None and window_no == 1:
                         source_audio_repair_seconds = audio_repair_samples / output_audio_sampling_rate
                 if prefix_video != None and window_no == 1 :
-                    if sample_is_hdr:
+                    if source_stays_in_file:  # the Source Video's frames are in its file: as for a later window, only the new frames are kept
+                        sample = sample[: , source_video_overlap_frames_count:]
+                        previous_last_frame = prefix_video[:, -1:]  # Temporal Upsampling goes on from the last frame of the Source Video
+                    elif sample_is_hdr:
                         prefix_was_uint8 = prefix_video.dtype == torch.uint8
                         prefix_video = prefix_video.float()
                         if prefix_was_uint8:
@@ -8973,7 +9522,7 @@ def generate_media(
                             prefix_video = convert_video_tensor_to_uint8_chunked(prefix_video)
                         elif prefix_video.dtype == torch.uint8:
                             prefix_video = prefix_video.float().div_(127.5).sub_(1.0)
-                    if prefix_video.shape[1] > 1:
+                    if prefix_video.shape[1] > 1 and not source_stays_in_file:
                         if prefix_video.shape[-2:] != sample.shape[-2:]: # a VAE upsampler enlarged the generated frames
                             prefix_video = resize_lanczos_spatial(prefix_video, None, size=sample.shape[-2:])
                         # remove sliding window overlapped frames at the beginning of the generation
@@ -9017,7 +9566,7 @@ def generate_media(
                         full_generated_audio = np.concatenate([full_generated_audio, generated_audio], axis=0)
                     output_new_audio_data = full_generated_audio
                 if not (audio_only or is_image):
-                    retained_video_frames += sample.shape[1]
+                    retained_video_frames += sample.shape[1] + (source_video_frames_count if source_stays_in_file and window_no == 1 else 0)
 
 
                 if len(temporal_upsampling) > 0 or len(spatial_upsampling) > 0 and not upsampler_api.is_vae_upsampling(spatial_upsampling):
@@ -9034,14 +9583,14 @@ def generate_media(
                     else:
                         send_cmd("progress", [0, status_msg])
                 if len(temporal_upsampling) > 0 and not mesh_outputs:
-                    sample, previous_last_frame, output_fps = perform_temporal_upsampling(sample, previous_last_frame if sliding_window and window_no > 1 else None, temporal_upsampling, fps, abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress)
+                    sample, previous_last_frame, output_fps = perform_temporal_upsampling(sample, previous_last_frame if sliding_window and window_no > 1 or source_stays_in_file else None, temporal_upsampling, fps, abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress)
                     if gen.get("abort", False) or sample is None:
                         abort = True
                         break
 
                 if mesh_outputs and splats is None and mesh_postprocessing.selected(spatial_upsampling, temporal_upsampling):
                     processed = [perform_mesh_postprocessing(asset, spatial_upsampling, temporal_upsampling, spatial_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images), temporal_values=parameter_ui.runtime_values(temporal_postprocessing_parameters, postprocessing_reference_images),
-                                                             reference_image=original_image_refs[0] if original_image_refs else None,
+                                                             reference_image=original_image_refs,
                                                              seed=seed, abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress) for asset in meshes]
                     if gen.get("abort", False):
                         abort = True
@@ -9050,7 +9599,9 @@ def generate_media(
                     del processed
                 elif len(spatial_upsampling) > 0 and not upsampler_api.is_vae_upsampling(spatial_upsampling):
                     if is_image:
-                        sample = perform_image_spatial_upsampling(sample, spatial_upsampling, seed=seed, vae_tile_size=VAE_tile_size, fps=output_fps, prompt=prompt, negative_prompt=negative_prompt, parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images), abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress)
+                        side_files = dict(side_files)  # the processor's companions join the model's
+                        sample = perform_image_spatial_upsampling(sample, spatial_upsampling, seed=seed, vae_tile_size=VAE_tile_size, fps=output_fps, prompt=prompt, negative_prompt=negative_prompt, parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images), abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress,
+                                                                  side_files=side_files, preview=(lambda image: send_cmd("preview", image), lambda: gen.get("preview_open", False)))
                         flashvsr_continue_cache = None
                     else:
                         late_upsampler = upsampler_api.find_postprocessing_upsampler(spatial_upsampling)
@@ -9082,6 +9633,13 @@ def generate_media(
                     output_frame_count = None
                     any_soundtrack_processor = False
                 else:
+                    if continued_video is None and not (sample_is_hdr or api_return_video_uint8 or return_flashvsr_continue_cache):
+                        # no Source Video kept in its file: the windows are gathered in a file all the same, each one encoded alone and joined to the video made so far
+                        continued_video = video_continuation.ContinuedVideo(None, 0, output_fps, None, lambda frames, path, hardware, segment_fps=output_fps: save_video(tensor=frames, save_file=path, fps=segment_fps, nrow=1, normalize=True, value_range=(-1, 1), codec_type=server_config.get("video_output_codec", None), container=server_config.get("video_container", "mp4"), hardware=hardware),
+                                                                            save_path, server_config.get("video_container", "mp4"), temp_filenames_list, notify=tqdm.write)
+                    if continued_video is not None:  # the frames before this window are in that file: memory keeps none of them
+                        frames_already_processed = []
+                        if source_stays_in_file and window_no == 1: frames_already_processed_count = continued_video.copied_frames
                     frames_already_processed.append(sample)
                     frames_already_processed_count += sample.shape[1]
                     output_video_frames = frames_already_processed
@@ -9123,9 +9681,18 @@ def generate_media(
                     prompt_name = sanitize_file_name(truncate_for_filesystem(save_prompt)).strip()
                     file_name = f"{time_flag}_seed{seed}{'_' + prompt_name if prompt_name else ''}.{extension}"
                 video_path = os.path.join(output_dir, file_name)
+                # a video is encoded, muxed and recorded on the save thread while the next window or sample is generated; outputs whose saving runs models or that are returned to an API caller stay here
+                background_save = saver is not None and not (is_image or audio_only or mesh_outputs or world_only or video_file is not None or any_soundtrack_processor or api_return_video_uint8 or api_return_audio or return_flashvsr_continue_cache) \
+                    and not (continued_video is not None and continued_video.process is not None and continued_video.source_file is None)  # the Source Video goes through the post-processing with the first window
+                if background_save:
+                    video_path = saver.reserve(video_path)
+                    file_name = os.path.basename(video_path)
+                elif saver is not None:
+                    saver.wait()
+                write_output = None  # what the save thread writes before recording the output
                 saving_status = f"Saving File {file_name if len(file_name) <= 50 else file_name[:12] + '...' + file_name[-35:]}"
 
-                if not is_image:
+                if not is_image and not background_save:
                     set_progress_status(saving_status)
                 if video_file is not None:
                     os.makedirs(output_dir, exist_ok=True)
@@ -9155,21 +9722,26 @@ def generate_media(
                     image_path = os.path.join(output_dir, file_name)
                     sample =  sample.transpose(1,0)  #c f h w -> f c h w 
                     new_image_path = []
+                    media = side_files.pop(MAIN_MEDIA, {})  # files a processor gives instead of its raster (an SVG drawing)
                     for no, img in enumerate(sample):  
-                        img_path = get_available_filename(output_dir, image_path, "" if no == 0 else f"_{no}")
+                        img_path = get_available_filename(output_dir, image_path, image_suffixes[no] if image_suffixes is not None else "" if no == 0 else f"_{no}", force_extension=media[no][0] if no in media else None)
                         img_name = os.path.basename(img_path)
                         set_progress_status(f"Saving File {img_name if len(img_name) <= 50 else img_name[:12] + '...' + img_name[-35:]}")
-                        new_image_path.append(save_image(img, save_file = img_path, quality = server_config.get("image_output_codec", None)))
+                        new_image_path.append(write_media_file(img_path, media[no][1]) if no in media else save_image(img, save_file = img_path, quality = server_config.get("image_output_codec", None)))
 
                     video_path= new_image_path
                 elif len(control_audio_tracks) > 0 or len(source_audio_tracks) > 0 or output_new_audio_filepath is not None or any_soundtrack_processor or output_new_audio_data is not None or audio_source is not None:
                     video_path = os.path.join(save_path, file_name)
                     save_path_tmp = video_path.rsplit('.', 1)[0] + f"_tmp.{container}"
-                    if sample_is_hdr:
-                        save_hdr_video(tensor=output_video_frames, save_file=save_path_tmp, fps=output_fps, codec_type=server_config.get("hdr_video_crf", 8), container=container)
-                    else:
-                        save_video( tensor=output_video_frames, save_file=save_path_tmp, fps=output_fps, nrow=1, normalize=True, value_range=(-1, 1), codec_type = server_config.get("video_output_codec", None), container=container)
-                    output_new_audio_temp_filepath = None
+                    encode_output = encode_video_output(continued_video, output_video_frames, save_path_tmp, output_fps, sample_is_hdr, container)
+                    if not background_save:
+                        encoded_path = encode_output()
+                        if continued_video is not None:  # the new frames are encoded alone and follow the video made so far, kept in a file of its own
+                            if encoded_path is None:  # stopped while the Source Video was post-processed
+                                abort = True
+                                break
+                            save_path_tmp = encoded_path
+                    output_new_audio_temp_filepath = written_audio_path = None  # written_audio_path: the audio written below at output_audio_sampling_rate
                     new_audio_tracks_are_pretrimmed = False
                     saved_audio_tail_seconds = 0.0
                     new_audio_added_from_audio_start = reset_control_aligment or (full_generated_audio is not None and len(control_audio_tracks) == 0) # if not beginning of audio will be skipped
@@ -9219,6 +9791,7 @@ def generate_media(
                         if full_generated_audio is not None and audio_tail is not None and len(audio_tail):
                             audio_data_to_write, saved_audio_tail_seconds = np.concatenate([audio_data_to_write, audio_tail]), len(audio_tail) / output_audio_sampling_rate
                         write_wav_file(output_new_audio_filepath, audio_data_to_write, output_audio_sampling_rate)
+                        written_audio_path = output_new_audio_filepath
                     if output_new_audio_filepath is not None:
                         new_audio_tracks = [output_new_audio_filepath]
                     else:
@@ -9230,33 +9803,27 @@ def generate_media(
                     if replace_voice_method and replace_voice_sample is not None and len(new_audio_tracks) > 0:
                         new_audio_tracks, replace_voice_temp_audio_tracks = audio_processor_api.replace_voice_tracks(replace_voice_method, new_audio_tracks, voice_sample=replace_voice_sample, output_dir=save_path, prefix=f"tmp{time_flag}", process_files=process_files_def, profile_no=server_config.get("audio_profile", 4), verbose_level=verbose_level, init_pipe=partial(init_pipe, output_type="audio", extension=audio_processor_api), voice_sample2=replace_voice_sample2, status_callback=lambda status: send_cmd("progress", [0, get_latest_status(state, status)]))
                     if generated_audio is not None: output_new_audio_filepath = None
-                    mux_audio_sampling_rate = resolve_mux_audio_sampling_rate(output_audio_sampling_rate, source_audio_metadata, new_audio_tracks)
+                    if full_generated_audio is None and output_new_audio_filepath is not None and model_def.get("audio_tail_ms"):  # a kept soundtrack runs on past the last frame as a generated one does: a cut there (a merge, a continuation) falls inside real sound
+                        saved_audio_tail_seconds = model_def["audio_tail_ms"] / 1000
+                    mux_audio_sampling_rate = resolve_mux_audio_sampling_rate(output_audio_sampling_rate, source_audio_metadata, [path for path in new_audio_tracks if path != written_audio_path])
 
-                    set_progress_status(saving_status)
-                    combine_and_concatenate_video_with_audio_tracks(
-                        video_path,
-                        save_path_tmp,
-                        source_audio_tracks,
-                        new_audio_tracks,
-                        source_audio_duration,
-                        mux_audio_sampling_rate,
-                        new_audio_from_start=new_audio_added_from_audio_start,
-                        source_audio_metadata=source_audio_metadata,
-                        audio_codec_key=server_config.get("audio_output_codec", "aac_128"),
-                        pad_audio_to_video=audio_window_alignment and full_generated_audio is not None,
-                        verbose=verbose_level >= 2,
-                        audio_tail_seconds=saved_audio_tail_seconds,
-                    )
-                    os.remove(save_path_tmp)
-                    if output_new_audio_temp_filepath is not None: os.remove(output_new_audio_temp_filepath)
-                    cleanup_temp_audio_files(trimmed_mux_audio_tracks)
-                    cleanup_temp_audio_files(replace_voice_temp_audio_tracks)
+                    mux_output = partial(combine_and_concatenate_video_with_audio_tracks, video_path, source_audio_tracks=list(source_audio_tracks), new_audio_tracks=list(new_audio_tracks), source_audio_duration=source_audio_duration,
+                                         audio_sampling_rate=mux_audio_sampling_rate, new_audio_from_start=new_audio_added_from_audio_start, source_audio_metadata=source_audio_metadata, audio_codec_key=server_config.get("audio_output_codec", "aac_128"),
+                                         pad_audio_to_video=audio_window_alignment and full_generated_audio is not None, verbose=verbose_level >= 2, audio_tail_seconds=saved_audio_tail_seconds)
+                    temp_audio_files = [output_new_audio_temp_filepath] if output_new_audio_temp_filepath is not None else []
+                    write_output = partial(mux_video_output, None if not background_save else encode_output, save_path_tmp, continued_video is not None, mux_output, temp_audio_files, trimmed_mux_audio_tracks + replace_voice_temp_audio_tracks)
+                    if not background_save:
+                        set_progress_status(saving_status)
+                        write_output()
+                        write_output = None
 
                 else:
-                    if sample_is_hdr:
-                        video_path = save_hdr_video(tensor=output_video_frames, save_file=video_path, fps=output_fps, codec_type=server_config.get("hdr_video_crf", 8), container=container)
-                    else:
-                        save_video( tensor=output_video_frames, save_file=video_path, fps=output_fps, nrow=1, normalize=True, value_range=(-1, 1),  codec_type= server_config.get("video_output_codec", None), container= container)
+                    write_output = partial(copy_video_output, encode_video_output(continued_video, output_video_frames, video_path, output_fps, sample_is_hdr, container), video_path, continued_video is not None)
+                    if not background_save:
+                        if not write_output():  # stopped while the Source Video was post-processed
+                            abort = True
+                            break
+                        write_output = None
 
                 end_time = time.time()
 
@@ -9296,51 +9863,69 @@ def generate_media(
                 configs["creation_timestamp"] = int(end_time)
                 # if sample_is_image: configs["is_image"] = True
                 keep_intermediate_windows = server_config.get("keep_intermediate_sliding_windows", 1)
-                record_file_metadata(video_path, configs, is_image, audio_only and video_file is None, gen, embedded_images=embedded_images, replace_last_file=sliding_window and window_no > 1 and not keep_intermediate_windows, notify_generation=not sliding_window or keep_intermediate_windows or window_no == total_windows, output_role="intermediate" if sliding_window and window_no < total_windows else "final")
-                output_side_files = process_side_files(video_path[0] if isinstance(video_path, list) else video_path, side_files, return_files=api_return_side_files)
-                for side_name in output_side_files:  # a saved world file joins the Worlds gallery
-                    side_path = os.path.join(os.path.dirname(video_path[0] if isinstance(video_path, list) else video_path), side_name)
-                    if has_world_file_extension(side_name) and os.path.isfile(side_path):
-                        record_file_metadata(side_path, configs, False, False, gen, notify_generation=False, record_notification=False)
-                if api_return_video_uint8 or api_return_audio or return_flashvsr_continue_cache or (api_return_side_files and output_side_files):
-                    media_type = "audio" if audio_only and video_file is None else "3d" if mesh_outputs else "world" if world_only else ("image" if is_image else "video")
-                    artifact_audio = output_new_audio_data if api_return_audio else None
-                    if artifact_audio is None and api_return_audio and audio_only and sample is not None:
-                        artifact_audio = sample.squeeze(0).detach().cpu().float().numpy()
-                    artifact_video = output_video_frames if api_return_video_uint8 else None
-                    store_api_output_artifact(gen, client_id, video_path, media_type, artifact_video, artifact_audio, output_audio_sampling_rate, output_fps if not audio_only else None, hdr=bool(sample_is_hdr), flashvsr_continue_cache=flashvsr_continue_cache if return_flashvsr_continue_cache else None, side_files=output_side_files if api_return_side_files else None)
-                side_files = output_side_files = None
-                embedded_images = None
-                # Play notification sound for single video
-                try:
-                    if server_config.get("notification_sound_enabled", 0):
-                        volume = server_config.get("notification_sound_volume", 50)
-                        notification_sound.notify_video_completion(
-                            video_path=video_path, 
-                            volume=volume
-                        )
-                except Exception as e:
-                    print(f"Error playing notification sound for individual video: {e}")
-
-                send_cmd("output")
+                record_kwargs = dict(embedded_images=embedded_images, replaced_file=live_stream.gallery_file(video_file) or (None if keep_intermediate_windows else previous_window_path), notify_generation=not sliding_window or keep_intermediate_windows or window_no == total_windows, output_role="intermediate" if sliding_window and window_no < total_windows else "final")
+                if sliding_window: previous_window_path = video_path  # removed once the next window's file is written, unless every window is kept
+                def record_output(write_output=write_output, video_path=video_path, configs=configs, record_kwargs=record_kwargs, side_files=side_files, output_video_frames=output_video_frames, sample=sample, output_new_audio_data=output_new_audio_data, flashvsr_continue_cache=flashvsr_continue_cache):
+                    if write_output is not None: write_output()
+                    record_file_metadata(video_path, configs, is_image, audio_only and video_file is None, gen, **record_kwargs)
+                    output_side_files = process_side_files(video_path[0] if isinstance(video_path, list) else video_path, side_files, return_files=api_return_side_files)
+                    for side_name in output_side_files:  # a saved world file joins the Worlds gallery
+                        side_path = os.path.join(os.path.dirname(video_path[0] if isinstance(video_path, list) else video_path), side_name)
+                        if has_world_file_extension(side_name) and os.path.isfile(side_path):
+                            record_file_metadata(side_path, configs, False, False, gen, notify_generation=False, record_notification=False)
+                    if api_return_video_uint8 or api_return_audio or return_flashvsr_continue_cache or (api_return_side_files and output_side_files):
+                        media_type = "audio" if audio_only and video_file is None else "3d" if mesh_outputs else "world" if world_only else ("image" if is_image else "video")
+                        artifact_audio = output_new_audio_data if api_return_audio else None
+                        if artifact_audio is None and api_return_audio and audio_only and sample is not None:
+                            artifact_audio = sample.squeeze(0).detach().cpu().float().numpy()
+                        artifact_video = output_video_frames if api_return_video_uint8 else None
+                        store_api_output_artifact(gen, client_id, video_path, media_type, artifact_video, artifact_audio, output_audio_sampling_rate, output_fps if not audio_only else None, hdr=bool(sample_is_hdr), flashvsr_continue_cache=flashvsr_continue_cache if return_flashvsr_continue_cache else None, side_files=output_side_files if api_return_side_files else None)
+                    # Play notification sound for single video
+                    try:
+                        if server_config.get("notification_sound_enabled", 0):
+                            volume = server_config.get("notification_sound_volume", 50)
+                            notification_sound.notify_video_completion(
+                                video_path=video_path,
+                                volume=volume
+                            )
+                    except Exception as e:
+                        print(f"Error playing notification sound for individual video: {e}")
+                    send_cmd("output")
+                if background_save:
+                    saver.submit(record_output, video_path)
+                else:
+                    record_output()
+                side_files = embedded_images = record_output = write_output = None
+                if late_postprocessing is not None and video_file is not None and not gen.get("abort", False):
+                    edit_media(send_cmd, state, "edit_postprocessing", video_path, seed, *late_postprocessing, film_grain_saturation, "", "", "", 1, None, "", None, None, prompt=prompt,
+                               spatial_postprocessing_parameters=spatial_postprocessing_parameters, temporal_postprocessing_parameters=temporal_postprocessing_parameters,
+                               postprocessing_reference_images=postprocessing_reference_images, client_id=client_id, plugin_data=plugin_data)
 
         seed = set_seed(-1)
     gen_state = plugin_data = None
+    gen["loaded_source_plan"] = None
     clear_status(state)
     trans.cache = None
-    offload.unload_loras_from_model(trans_lora)
-    if not trans2_lora is None:
-        offload.unload_loras_from_model(trans2_lora)
+    if kept_loras is None or not keep_loras_loaded():  # an aborted task keeps the Loras it loaded completely (kept_loras): the next one reuses them
+        unload_task_loras((trans_lora, trans2_lora))
 
     if not trans2 is None:
        trans2.cache = None
-    if model_def.get("no_model_swap", False) and (gen.get("abort", False) or queued_model_type_after(gen, task) != model_type):
+    if keeps_models_loaded(model_def) and (gen.get("abort", False) or queued_model_type_after(gen, task) != model_type):
         offloadobj.unload_all()  # kept loaded only for the next queued task of the same model
  
-    if len(control_audio_tracks) > 0 or len(source_audio_tracks) > 0:
-        cleanup_temp_audio_files(control_audio_tracks + source_audio_tracks)
-
-    remove_temp_filenames(temp_filenames_list)
+    def remove_generation_files(audio_tracks=control_audio_tracks + source_audio_tracks, temp_filenames_list=temp_filenames_list):
+        cleanup_temp_audio_files(audio_tracks)
+        remove_temp_filenames(temp_filenames_list)
+    next_task = queued_task_after(gen, task)
+    if saver is not None and not client_id and not gen.get("abort", False) and next_task is not None and next_task.get("workspace_id") == task.get("workspace_id") and not task.get("workspace_background"):
+        # the next queued task starts while the last outputs of this one are saved (a task of an API caller ends with its files written), in the
+        # same workspace: another one would take the gallery lists these outputs are recorded in
+        saver.submit(remove_generation_files, output=False)  # the working files they read are removed after them
+        saver.detach()
+    else:
+        if saver is not None: saver.wait()  # the last saves read the sound tracks and working files removed here
+        remove_generation_files()
     return True
 
 def prepare_generate_media(state):
@@ -9357,9 +9942,8 @@ def prepare_generate_media(state):
 
 
 def generate_preview(model_type, payload):
-    if isinstance(payload, (Image.Image, VideoPreview)):
+    if isinstance(payload, (Image.Image, VideoPreview, SvgPreview)):
         return payload
-    import einops
     if payload is None:
         return None
     if isinstance(payload, dict):
@@ -9385,28 +9969,22 @@ def generate_preview(model_type, payload):
     else:
         return None
     if latent_rgb_factors is None: return None
-    latents = latents.unsqueeze(0) 
-    nb_latents = latents.shape[2]
-    latents_to_preview = 4
-    latents_to_preview = min(nb_latents, latents_to_preview)
-    skip_latent =  nb_latents / latents_to_preview
-    latent_no = 0
-    selected_latents = []
+    # with NumPy, on this thread alone: PyTorch's CPU ops wake its pool of threads, which then spin and slow the denoising step running meanwhile
+    nb_latents = latents.shape[1]
+    skip_latent = nb_latents / min(nb_latents, 4)
+    latent_no, selected = 0, []
     while latent_no < nb_latents:
-        selected_latents.append( latents[:, : , int(latent_no): int(latent_no)+1])
-        latent_no += skip_latent 
-
-    latents = torch.cat(selected_latents, dim = 2)
-    weight = torch.tensor(latent_rgb_factors, device=latents.device, dtype=latents.dtype).transpose(0, 1)[:, :, None, None, None]
-    bias = torch.tensor(latent_rgb_factors_bias, device=latents.device, dtype=latents.dtype)
-
-    images = torch.nn.functional.conv3d(latents, weight, bias=bias, stride=1, padding=0, dilation=1, groups=1)
-    images = images.add_(1.0).mul_(127.5)
-    images = images.detach().cpu()
-    if images.dtype == torch.bfloat16:
-        images = images.to(torch.float16)
-    images = images.numpy().clip(0, 255).astype(np.uint8)
-    images = einops.rearrange(images, 'b c t h w -> (b h) (t w) c')
+        selected.append(int(latent_no))
+        latent_no += skip_latent
+    latents = latents.detach()
+    if latents.dtype == torch.bfloat16:  # NumPy has no BF16: its bits are the upper half of the FP32 value
+        latents = (latents.view(torch.int16).numpy()[:, selected].view(np.uint16).astype(np.uint32) << 16).view(np.float32)
+    else:
+        latents = latents.numpy()[:, selected].astype(np.float32)
+    images = np.einsum("cthw,cr->rthw", latents, np.asarray(latent_rgb_factors, dtype=np.float32)) + np.asarray(latent_rgb_factors_bias, dtype=np.float32)[:, None, None, None]
+    images = ((images + 1.0) * 127.5).clip(0, 255).astype(np.uint8)
+    channels, frames, h, w = images.shape
+    images = images.transpose(2, 1, 3, 0).reshape(h, frames * w, channels)
     h, w, _ = images.shape
     scale = 200 / h
     images= Image.fromarray(images)
@@ -9613,7 +10191,7 @@ def _process_tasks(state):
                     current_model_type = queue[0]["params"].get("model_type")
             
             try:
-                if not isinstance(data, (Image.Image, VideoPreview)):
+                if not isinstance(data, (Image.Image, VideoPreview, SvgPreview)):
                     torch.cuda.current_stream().synchronize()
                 preview = None if data is None else generate_preview(current_model_type, data) 
                 gen["preview"] = preview
@@ -9645,6 +10223,13 @@ def _process_tasks(state):
     notifications.finish_queue(server_config, gen, notification_run, end_time - start_time)
     set_generation_state(gen, status=status, status_display=False)
     release_gen()
+
+
+def _is_world_exploration(model_type, inputs):
+    """An exploration of a world of the Worlds gallery (shared.utils.world_exploration): its world file sets everything, so the
+    settings of a new generation (start image, references, lengths) are not checked."""
+    from shared.utils.world_exploration import EXPLORE_PROMPT
+    return (get_model_def(model_type) or {}).get("world_outputs", False) and bool(inputs.get("custom_guide")) and str(inputs.get("prompt", "")).strip() == EXPLORE_PROMPT
 
 
 def validate_task(task, state, skip_validate_settings=False):
@@ -9710,6 +10295,7 @@ def validate_task(task, state, skip_validate_settings=False):
                 validation_error = "You must choose at least one Audio Post Processing Method"
         else:
             validation_error = f"Unknown edit mode: {mode}"
+        validation_error = validation_error or processor_validation.validate_request(inputs)
         if validation_error:
             return None, validation_error
         return inputs, ""
@@ -9722,7 +10308,7 @@ def validate_task(task, state, skip_validate_settings=False):
     clean_settings(model_type, inputs)
 
     inputs.setdefault('mode', "")
-    if skip_validate_settings:
+    if skip_validate_settings or _is_world_exploration(model_type, inputs):
         return inputs, ""
     if "api" in task.get("plugin_data", {}) or str(inputs.get("client_id", "")).startswith("ai_"):
         try:
@@ -9734,6 +10320,22 @@ def validate_task(task, state, skip_validate_settings=False):
         return None, validation_error or "Task failed validation."
     inputs.update(override_inputs)
     return inputs, ""
+
+
+class StatusLineStream:
+    """The headless console: its status line is rewritten in place (it starts with a carriage return and has no line end). Whatever
+    else is printed while it is shown, from any thread, starts on a line of its own."""
+    def __init__(self, stream):
+        self.stream, self.status_shown = stream, False
+
+    def write(self, text):
+        if text:
+            if self.status_shown and text[0] not in "\r\n": self.stream.write("\n")
+            self.status_shown = text[0] == "\r" and text[-1] != "\n"
+        return self.stream.write(text)
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
 
 
 def process_tasks_cli(queue, state):
@@ -9955,10 +10557,15 @@ def one_more_sample(state):
 
 def one_more_window(state):
     gen = get_gen_info(state)
-    with gen_lock:
-        extra_windows = gen.get("extra_windows", 0) + 1
-        gen["extra_windows"] = extra_windows
     in_progress = gen.get("in_progress", False)
+    with gen_lock:
+        loaded_frames_error = video_continuation.frames_limit_error(gen.get("loaded_source_plan"), gen.get("extra_windows", 0) + 1) if in_progress else ""
+        if not loaded_frames_error:
+            extra_windows = gen.get("extra_windows", 0) + 1
+            gen["extra_windows"] = extra_windows
+    if loaded_frames_error:
+        gr.Info(loaded_frames_error)
+        return state
     if not in_progress :
         return state
     total_windows = gen.get("total_windows", 0) + extra_windows
@@ -9968,8 +10575,15 @@ def one_more_window(state):
 
     return state 
 
-def get_new_preset_msg(advanced = True):
-    if advanced:
+LSET_USER_FILTER = "user_settings"
+LSET_FILTERS = {LSET_USER_FILTER: "User Settings", "accelerator_profiles": "Accelerators", "preset_settings": "Presets"}
+
+def get_new_preset_msg(advanced = True, lset_filter = LSET_USER_FILTER):
+    if lset_filter == "accelerator_profiles":
+        return "Choose an Accelerator Profile in this List"
+    elif lset_filter == "preset_settings":
+        return "Choose a Preset in this List"
+    elif advanced:
         return "Enter here a Name for a Lora Preset or a Settings or Choose one"
     else:
         return "Choose a Lora Preset or a Settings file in this List"
@@ -10033,7 +10647,32 @@ def _get_builtin_lset_type(model_type, lset_name):
     return None
 
 
-def compute_lset_choices(model_type, loras_presets):
+def get_state_lset_filter(state):
+    return state.get("lset_filter", {}).get(state.get("active_form", "add"), LSET_USER_FILTER)
+
+
+def resolve_lset(model_type, loras_presets, lset_name, lset_filter):
+    """Filter and name to show: a selected file opens its own list; when it no longer exists, the wanted list is shown with nothing selected."""
+    builtin_lset_type = _get_builtin_lset_type(model_type, lset_name)
+    if builtin_lset_type is not None:
+        return builtin_lset_type, lset_name
+    if lset_name in loras_presets or lset_name and not (is_wangp_settings_filename(lset_name) or lset_name.endswith(".lset")):
+        return LSET_USER_FILTER, lset_name
+    return lset_filter if any(group_id == lset_filter for group_id, _, _ in _get_builtin_lset_groups(model_type)) else LSET_USER_FILTER, ""
+
+
+def get_lset_dropdown_props(state, model_type, lset_filter, lset_name):
+    loras_presets = state["loras_presets"]
+    message = get_new_preset_msg(state["advanced"], lset_filter)
+    found_filter, lset_name = resolve_lset(model_type, loras_presets, lset_name, lset_filter)
+    user_list = lset_filter == LSET_USER_FILTER  # the only list where a new name can be typed
+    value = lset_name if found_filter == lset_filter else ""
+    return {"choices": compute_lset_choices(model_type, loras_presets, lset_filter) + [(message, "")], "value": value or (message if user_list else ""), "allow_custom_value": user_list}
+
+
+def compute_lset_choices(model_type, loras_presets, lset_filter=LSET_USER_FILTER):
+    if lset_filter != LSET_USER_FILTER:
+        return [(os.path.splitext(os.path.basename(path))[0], path) for group_id, _, paths in _get_builtin_lset_groups(model_type) if group_id == lset_filter for path in paths]
     lset_list = []
     settings_list = []
     for item in loras_presets:
@@ -10042,23 +10681,10 @@ def compute_lset_choices(model_type, loras_presets):
         else:
             settings_list.append(item)
 
-    sep = '\u2500' 
-    indent = chr(160) * 4
-    lset_choices = []
-    for group_id, title, paths in _get_builtin_lset_groups(model_type):
-        header_value = f">{group_id}"
-        left_sep = 12 if group_id == "accelerator_profiles" else 17
-        right_sep = 13 if group_id == "accelerator_profiles" else 17
-        lset_choices += [((sep * left_sep) + title + (sep * right_sep), header_value)]
-        lset_choices += [(indent + os.path.splitext(os.path.basename(preset))[0], preset) for preset in paths]
-    if len(settings_list) > 0:
-        settings_list.sort()
-        lset_choices += [( (sep*16) +"Settings" + (sep*17), ">settings")]
-        lset_choices += [ ( indent   + os.path.splitext(preset)[0], preset) for preset in settings_list ]
-    if len(lset_list) > 0:
-        lset_list.sort()
-        lset_choices += [( (sep*18) + "Lsets" + (sep*18), ">lset")]
-        lset_choices += [ ( indent   + os.path.splitext(preset)[0], preset) for preset in lset_list ]
+    lset_choices = [(os.path.splitext(preset)[0], preset) for preset in sorted(settings_list)]
+    if len(settings_list) > 0 and len(lset_list) > 0:
+        lset_choices += [(("\u2500" * 18) + "Lsets" + ("\u2500" * 18), ">lset")]
+    lset_choices += [(os.path.splitext(preset)[0], preset) for preset in sorted(lset_list)]
     return lset_choices
 
 def get_lset_name(state, lset_name):
@@ -10066,7 +10692,7 @@ def get_lset_name(state, lset_name):
     if len(lset_name) == 0 or lset_name.startswith(">") or lset_name== get_new_preset_msg(True) or lset_name== get_new_preset_msg(False): return ""
     if lset_name in presets: return lset_name
     model_type = get_state_model_type(state)
-    choices = compute_lset_choices(model_type, presets)
+    choices = compute_lset_choices(model_type, presets, get_state_lset_filter(state))
     for label, value in choices:
         if label == lset_name: return value
     return lset_name
@@ -10215,6 +10841,7 @@ def get_updated_loras_dropdown(loras, loras_choices):
     return new_loras, build_choices_hierarchy(new_loras)
 
 def refresh_lora_list(state, lset_name, loras_choices):
+    lset_name = get_lset_name(state, lset_name)
     model_type= get_state_model_type(state)
     lora_dir = get_lora_dir(model_type)
     loras, loras_presets, _, _, _, _  = setup_loras(model_type, None, lora_dir, lora_preselected_preset, None)
@@ -10224,12 +10851,8 @@ def refresh_lora_list(state, lset_name, loras_choices):
     loras_choices = [] if loras_choices is None else loras_choices
     loras, new_loras_hierarchy = get_updated_loras_dropdown(loras, loras_choices)
     state["loras"] = loras
-    model_type = get_state_model_type(state)    
-    lset_choices = compute_lset_choices(model_type, loras_presets)
-    lset_choices.append((get_new_preset_msg( state["advanced"]), "")) 
-    if not lset_name in loras_presets:
-        lset_name = ""
-    
+    model_type = get_state_model_type(state)
+
     if wan_model != None:
         trans_err = get_transformer_model(wan_model)
         if hasattr(wan_model, "get_trans_lora"):
@@ -10242,7 +10865,20 @@ def refresh_lora_list(state, lset_name, loras_choices):
             gr.Info("LoRAs List and Settings List have been refreshed")
 
 
-    return gr.Dropdown(choices=lset_choices, value= lset_name), gr.update(hierarchy=new_loras_hierarchy, value=loras_choices) 
+    return gr.Dropdown(**get_lset_dropdown_props(state, model_type, get_state_lset_filter(state), lset_name)), gr.update(hierarchy=new_loras_hierarchy, value=loras_choices)
+
+def get_lset_filter_buttons(model_type, lset_filter):
+    available = {LSET_USER_FILTER, *(group_id for group_id, _, _ in _get_builtin_lset_groups(model_type))}
+    return [{"variant": "primary" if filter_id == lset_filter else "secondary", "visible": filter_id in available} for filter_id in LSET_FILTERS]
+
+def switch_lset_filter(state, lset_filter, lset_name):
+    model_type = get_state_model_type(state)
+    picks = state.setdefault("lset_picks", {}).setdefault(model_type, {})
+    picks[get_state_lset_filter(state)] = get_lset_name(state, lset_name)
+    state.setdefault("lset_filter", {})[state.get("active_form", "add")] = lset_filter
+    props = get_lset_dropdown_props(state, model_type, lset_filter, picks.get(lset_filter, ""))
+    save_row_visible = lset_filter == LSET_USER_FILTER and (state["advanced"] or not only_allow_edit_in_advanced)
+    return [gr.Dropdown(**props), *[gr.Button(**button) for button in get_lset_filter_buttons(model_type, lset_filter)], gr.Row(visible=save_row_visible), *cancel_lset()[:-1], gr.Dropdown(value=update_lset_type(state, props["value"]), visible=False)]
 
 def update_lset_type(state, lset_name):
     if lset_name.endswith(".lset"):
@@ -10444,19 +11080,16 @@ def switch_prompt_type(state, wizard_prompt_activated_var, wizard_variables_name
 visible= False
 def switch_advanced(state, new_advanced, lset_name):
     state["advanced"] = new_advanced
-    loras_presets = state["loras_presets"]
-    model_type = get_state_model_type(state)    
-    lset_choices = compute_lset_choices(model_type, loras_presets)
-    lset_choices.append((get_new_preset_msg(new_advanced), ""))
+    model_type = get_state_model_type(state)
+    lset_filter = get_state_lset_filter(state)
+    lset_dropdown = gr.Dropdown(**get_lset_dropdown_props(state, model_type, lset_filter, get_lset_name(state, lset_name)))
     update_config(server_config, server_config_filename, {"last_advanced_choice": new_advanced})
 
-    if lset_name== get_new_preset_msg(True) or lset_name== get_new_preset_msg(False) or lset_name=="":
-        lset_name =  get_new_preset_msg(new_advanced)
-
+    user_list = lset_filter == LSET_USER_FILTER
     if only_allow_edit_in_advanced:
-        return  gr.Row(visible=new_advanced), gr.Row(visible=new_advanced), gr.Button(visible=new_advanced), gr.Row(visible= not new_advanced), gr.Dropdown(choices=lset_choices, value= lset_name)
+        return  gr.Row(visible=new_advanced), gr.Row(visible=new_advanced and user_list), gr.Button(visible=new_advanced), gr.Row(visible= not new_advanced), lset_dropdown
     else:
-        return  gr.Row(visible=new_advanced), gr.Row(visible=True), gr.Button(visible=True), gr.Row(visible= False), gr.Dropdown(choices=lset_choices, value= lset_name)
+        return  gr.Row(visible=new_advanced), gr.Row(visible=user_list), gr.Button(visible=True), gr.Row(visible= False), lset_dropdown
 
 
 def prepare_inputs_dict(target, inputs, model_type = None, model_filename = None ):
@@ -10475,6 +11108,7 @@ def prepare_inputs_dict(target, inputs, model_type = None, model_filename = None
     lora_dir = get_lora_dir(model_type)    
     inputs["activated_loras"] = [get_lora_URL(lora_dir, lora) for lora in loras_choices]
     model_def = get_model_def(model_type)
+    migrate_model_config(model_type, inputs, model_def)
     custom_settings = get_model_custom_settings(model_def)
     parsed_custom_settings, _ = collect_custom_settings_from_inputs(model_def, inputs, strict=False)
     inputs["custom_settings"] = parsed_custom_settings if len(custom_settings) > 0 else None
@@ -10482,7 +11116,13 @@ def prepare_inputs_dict(target, inputs, model_type = None, model_filename = None
     inputs["guidance_phases"], inputs["video_prompt_type"] = normalize_phase_2_tiling_selection(model_def, inputs["guidance_phases"], inputs["video_prompt_type"])
     inputs.pop("pace", None)
     inputs.pop("exaggeration", None)
-    
+    for key in ["lset_filter", "lset_picks"]:
+        inputs.pop(key, None)
+    if target in ["state", "settings"]:
+        inputs["lset_filter"] = get_state_lset_filter(state)  # the list shown in the form, and below the last file chosen in each list
+    if target == "state":
+        inputs["lset_picks"] = state.get("lset_picks", {}).get(model_type, {})
+
     if target in ["state", "edit_state"]:
         inputs["settings_version"] = settings_version
         return inputs
@@ -10567,26 +11207,26 @@ def image_to_ref_image_add(state, input_file_list, choice, target, target_name):
     one_image_ref_only = model_def.get("one_image_ref_only", False) and "I" in video_prompt_type and (model_def.get("one_image_ref_only_with_background", False) or not any_letters(video_prompt_type, "KF"))
     if model_def.get("one_image_ref_needed", False) or one_image_ref_only:
         gr.Info(f"Selected Image was set to {target_name}")
-        target =[file_list[choice]]
+        target =[image_input(file_list[choice])]
     else:
         gr.Info(f"Selected Image was added to {target_name}")
         if target == None:
             target =[]
-        target.append( file_list[choice])
+        target.append(image_input(file_list[choice]))
     return gr.update(value=target, selected_index=len(target) - 1)
 
 def image_to_ref_image_set(state, input_file_list, choice, target, target_name):
     file_list, file_settings_list = get_file_list(state, input_file_list)
     if len(file_list) == 0 or choice == None or choice < 0 or choice > len(file_list): return gr.update()
     gr.Info(f"Selected Image was copied to {target_name}")
-    return file_list[choice]
+    return image_input(file_list[choice])
 
 def image_to_ref_image_guide(state, input_file_list, choice):
     file_list, file_settings_list = get_file_list(state, input_file_list)
     if len(file_list) == 0 or choice == None or choice < 0 or choice > len(file_list): return gr.update(), gr.update(), gr.update()
     ui_settings = get_current_model_settings(state)
     gr.Info(f"Selected Image was copied to Control Image")
-    new_image = file_list[choice]
+    new_image = image_input(file_list[choice])
     if ui_settings.get("image_mode",0)==2 or True:
         return new_image, new_image, None
     else:
@@ -10686,6 +11326,7 @@ def apply_post_processing(state, input_file_list, choice, PP_temporal_upsampling
         from postprocessing.film_grain import is_film_grain_enabled
         if len(PP_temporal_upsampling or "") == 0 and len(PP_spatial_upsampling or "") == 0 and not is_film_grain_enabled(PP_film_grain_intensity):
             validation_error = "You must choose at least one Post Processing Method"
+    validation_error = validation_error or processor_validation.validate_request(overrides, mode="edit_postprocessing", source=media_file)
     if validation_error:
         gr.Info(validation_error)
         return gr.update(), gr.update(), gr.update()
@@ -10726,6 +11367,7 @@ def remux_audio(state, input_file_list, choice, PP_postprocess_audio, PP_postpro
         validation_error = audio_processor_api.validate_method(postprocess_audio, audio_processor_api.AUDIO_PROCESSOR_TYPE_VOICE_REPLACEMENT, voice_sample=PP_replace_voice_sample, voice_sample2=PP_replace_voice_sample2)
     else:
         validation_error = "You must choose at least one Remux Method"
+    validation_error = validation_error or processor_validation.validate_request(overrides, mode="edit_remux", source=video_source)
     if validation_error:
         gr.Info(validation_error)
         return gr.update(), gr.update(), gr.update()
@@ -10744,6 +11386,12 @@ def postprocess_audio_file(state, audio_files_paths, choice, PP_late_audio_postp
     choice = int(choice)
     audio_path = file_list[choice]
     postprocess_audio = audio_processor_api.normalize_method(PP_late_audio_postprocess or "")
+    overrides = {
+        "postprocess_audio": postprocess_audio,
+        "replace_voice_sample": PP_late_audio_replace_voice_sample,
+        "replace_voice_sample2": PP_late_audio_replace_voice_sample2,
+        "repeat_generation": 1,
+    }
     validation_error = ""
     if not media_source_exists(audio_path):
         validation_error = "Selected audio file is missing"
@@ -10753,16 +11401,12 @@ def postprocess_audio_file(state, audio_files_paths, choice, PP_late_audio_postp
         validation_error = audio_processor_api.validate_method(postprocess_audio, audio_processor_api.AUDIO_PROCESSOR_TYPE_AUDIO_EDIT, voice_sample=PP_late_audio_replace_voice_sample, voice_sample2=PP_late_audio_replace_voice_sample2)
     else:
         validation_error = "You must choose at least one Audio Post Processing Method"
+    validation_error = validation_error or processor_validation.validate_request(overrides, mode="edit_audio", source=audio_path)
     if validation_error:
         gr.Info(validation_error)
         return gr.update(), gr.update(), gr.update()
     gen["edit_audio_source"] = audio_path
-    gen["edit_overrides"] = {
-        "postprocess_audio": postprocess_audio,
-        "replace_voice_sample": PP_late_audio_replace_voice_sample,
-        "replace_voice_sample2": PP_late_audio_replace_voice_sample2,
-        "repeat_generation": 1,
-    }
+    gen["edit_overrides"] = overrides
     in_progress = gen.get("in_progress", False)
     return "edit_audio", get_unique_id() if not in_progress else gr.update(), get_unique_id() if in_progress else gr.update()
 
@@ -10770,25 +11414,16 @@ def clear_deleted_files(state, source_id):
     gen = get_gen_info(state)
     source = gallery_source(source_id)
     with lock:
-        file_list = gen.get(source.files_key, [])
-        file_settings_list = gen.get(source.settings_key, [])
-        selected_key = source.selected_key
-        choice = gen.get(selected_key, -1)
-        selected_path = file_list[choice] if 0 <= choice < len(file_list) else None
-        new_file_list = []
-        new_file_settings_list = []
-        for file_path, file_settings in zip(file_list, file_settings_list):
-            if os.path.isfile(file_path):
-                new_file_list.append(file_path)
-                new_file_settings_list.append(file_settings)
-        changed = len(file_list) != len(new_file_list)
-        file_list[:]=new_file_list 
-        file_settings_list[:]=new_file_settings_list 
-        if changed:
-            gen[selected_key] = new_file_list.index(selected_path) if selected_path in new_file_list else min(choice, len(new_file_list) - 1)
-            gen[source.last_selected_key] = gen[selected_key] + 1 >= len(new_file_list)
+        if source.files_key not in gen:
+            return
+        file_list = gen[source.files_key]
+        retained = [i for i, path in enumerate(file_list) if os.path.isfile(path)]
+        if len(retained) == len(file_list) == len(gen.get(source.settings_key, [])):
+            return
+        gen.setdefault(source.settings_key, [])
+        retain_entries(gen, source.prefix, retained, inplace=True)
     service = service_for(state)
-    if changed and service is not None:
+    if service is not None:
         service.host_changed()
 
 def eject_video_from_gallery(state, input_file_list, choice):
@@ -10808,7 +11443,10 @@ def eject_video_from_gallery(state, input_file_list, choice):
         file_settings_list.extend(extend_list)
         choice = min(choice, len(file_list) - 1)
     set_file_choice(gen, file_list, choice)
-    return gallery_update(file_list, choice), gr.update() if len(file_list) >0 else get_default_video_info(), gr.Row(visible= len(file_list) > 0)
+    service = service_for(state)
+    if service is not None:
+        service.host_changed()  # the shared view refresh renders the gallery
+    return gallery_update(file_list, choice) if service is None else gr.update(), gr.update() if len(file_list) >0 else get_default_video_info(), gr.Row(visible= len(file_list) > 0)
 
 def eject_from_strip_gallery(state, source_id, input_file_list, choice):
     gen = get_gen_info(state)
@@ -10826,7 +11464,10 @@ def eject_from_strip_gallery(state, source_id, input_file_list, choice):
         file_settings_list.extend(extend_list)
         choice = min(choice, len(file_list)-1)
     set_file_choice(gen, file_list, choice, source_id)
-    return *pack_strip_gallery_state(file_list, choice), gr.update() if len(file_list) >0 else get_default_video_info(), gr.Row(visible= len(file_list) > 0)
+    service = service_for(state)
+    if service is not None:
+        service.host_changed()  # the shared view refresh renders the gallery
+    return *(pack_strip_gallery_state(file_list, choice) if service is None else [gr.update()] * 3), gr.update() if len(file_list) >0 else get_default_video_info(), gr.Row(visible= len(file_list) > 0)
 
 
 def _import_source(file_path):
@@ -10911,8 +11552,12 @@ def add_videos_to_gallery(state, input_file_list, choice, files_to_load):
     gen['current_gallery_source'] = last_source.id
     service = service_for(state)
     if service is not None:
+        # The shared view refresh renders the galleries with the view its clicks resolve through.
         service.host_changed()
-    return *gallery_tab_updates(last_source.id), gallery_update(gen.get("file_list", []), choices[VIDEO.id], preview=True), *pack_strip_galleries(gen, choices), gr.Files(value=[]),  gr.Tabs(selected="video_info"), last_source.id
+        galleries = [gr.update()] * (1 + 3 * len(STRIP_SOURCES))
+    else:
+        galleries = [gallery_update(gen.get("file_list", []), choices[VIDEO.id], preview=True), *pack_strip_galleries(gen, choices)]
+    return *gallery_tab_updates(last_source.id), *galleries, gr.Files(value=[]),  gr.Tabs(selected="video_info"), last_source.id
 
 def get_model_settings(state, model_type):
     all_settings = state.get("all_settings", None)    
@@ -10923,21 +11568,26 @@ def set_model_settings(state, model_type, settings):
     if all_settings == None:
         all_settings = {}
         state["all_settings"] = all_settings
+    if "lset_filter" in all_settings.get(model_type, {}):
+        settings.setdefault("lset_filter", all_settings[model_type]["lset_filter"])  # loading settings keeps the filter chosen in the form
     all_settings[model_type] = settings
     
 def collect_current_model_settings(state):
     model_type = get_state_model_type(state)
-    settings = get_model_settings(state, model_type)
+    settings = get_model_settings(state, model_type).copy()
     settings["state"] = state
     settings = prepare_inputs_dict("metadata", settings)
+    settings.pop("client_id", None)  # one run's id (kept in output metadata): a saved settings file must not hand it to later tasks
     settings["model_filename"] = get_model_filename(model_type, transformer_quantization, transformer_dtype_policy)
-    settings["model_type"] = model_type 
-    return settings 
+    settings["model_type"] = model_type
+    return settings
 
 
 def collect_current_model_settings_with_media(state):
     model_type = get_state_model_type(state)
     settings = (get_model_settings(state, model_type) or {}).copy()
+    for key in ["client_id", "lset_filter", "lset_picks"]:
+        settings.pop(key, None)
     settings["model_filename"] = get_model_filename(model_type, transformer_quantization, transformer_dtype_policy)
     settings["model_type"] = model_type
     return settings
@@ -10957,16 +11607,25 @@ def extract_and_apply_source_images(file_path, current_settings):
     from shared.utils.mesh_outputs import extract_mesh_source_images
     from shared.utils.video_metadata import extract_source_images
     if not os.path.isfile(file_path): return 0
-    extracted_files = extract_mesh_source_images(file_path) if has_mesh_file_extension(file_path) else extract_source_images(file_path)
-    if not extracted_files: return 0
-    applied_count = 0
-    for name in image_names_list:
-        if name in extracted_files:
-            img = extracted_files[name]
-            img = img if isinstance(img,list) else [img]
-            applied_count += len(img)
-            current_settings[name] = img        
-    return applied_count
+    extract = extract_mesh_source_images if has_mesh_file_extension(file_path) else extract_source_images
+    cache_dir = gr.utils.get_upload_folder()
+    restored = {}
+    with tempfile.TemporaryDirectory() as temp_dir:
+        extraction_dir = Path(temp_dir).resolve()
+        extracted = extract(file_path, temp_dir)
+        for name in image_names_list:
+            paths = extracted.get(name, [])
+            if not isinstance(paths, list):
+                paths = [paths]
+            # Only publish images from this extraction, through Gradio's normal media cache.
+            images = [
+                gr.processing_utils.save_file_to_cache(path, cache_dir) for path in paths
+                if Path(path).resolve().parent == extraction_dir and has_image_file_extension(path)
+            ]
+            if images:
+                restored[name] = images
+    current_settings.update(restored)
+    return sum(len(images) for images in restored.values())
 
 
 def use_video_settings(state, input_file_list, choice, source):
@@ -11059,11 +11718,14 @@ def update_loras_url_cache(lora_dir, loras_selected, return_URLs = False):
 
 
 def get_settings_from_file(state, file_path, allow_json, merge_with_defaults, switch_type_if_compatible, min_settings_version = 0, merge_loras = None, skip_validate_settings=False, merge_factory_defaults=False):
+    from shared.utils.media_settings import has_wangp_settings, read_media_settings
+    from shared.utils.utils import get_media_kind
+
     configs = None
     any_image_or_video = False
     any_audio = False
     state["_last_settings_file_error"] = None
-    file_path = getattr(file_path, "name", file_path)
+    file_path = os.fspath(file_path) if isinstance(file_path, os.PathLike) else getattr(file_path, "name", file_path)
     file_path = str(file_path or "")
     file_path_lower = file_path.lower()
     if file_path_lower.endswith(".json") and allow_json:
@@ -11079,50 +11741,19 @@ def get_settings_from_file(state, file_path, allow_json, merge_with_defaults, sw
             configs = (loaded_queue[0].get("params", {}) or {}).copy()
             if source_task_count > 1:
                 configs["_settings_bundle_task_count"] = source_task_count
-    elif file_path_lower.endswith((".mp4", ".mkv", ".mov")):
-        from shared.utils.video_metadata import read_metadata_from_video
-        try:
-            configs = read_metadata_from_video(file_path)
-            if configs:
-                any_image_or_video = True
-        except:
-            pass
-    elif has_image_file_extension(file_path):
-        try:
-            configs = read_image_metadata(file_path)
-            any_image_or_video = True
-        except:
-            pass
-    elif has_audio_file_extension(file_path):
-        try:
-            configs = read_audio_metadata(file_path)
-            any_audio = True
-        except:
-            pass
-    elif has_mesh_file_extension(file_path):
-        from shared.utils.mesh_outputs import read_mesh_metadata
-        try:
-            configs = read_mesh_metadata(file_path)
-        except:
-            pass
-    elif has_world_file_extension(file_path):
-        from shared.utils.world_outputs import read_world_metadata
-        try:
-            configs = read_world_metadata(file_path)
-        except:
-            pass
-    if configs is None: return None, False, False
-    try:
-        if isinstance(configs, dict):
-            if (not merge_with_defaults) and not "WanGP" in configs.get("type", ""): configs = None 
-        else:
-            configs = None
-    except:
-        configs = None
-    if configs is None: return None, False, False
+    elif media_kind := get_media_kind(file_path):
+        configs = read_media_settings(file_path, media_kind)
+        if media_kind == "app" and not has_wangp_settings(configs):
+            return None, False, False
+        any_image_or_video = media_kind in ("image", "video")
+        any_audio = media_kind == "audio"
+    if not isinstance(configs, dict) or (not merge_with_defaults and not has_wangp_settings(configs)):
+        return None, False, False
     if is_deepy_display_metadata(configs):
         return configs, any_image_or_video, any_audio
 
+    for key in ["lset_filter", "lset_picks"]:
+        configs.pop(key, None)
     profile_merge_loras = configs.pop("merge_loras", None)
     if profile_merge_loras is not None:
         if profile_merge_loras not in ("merge before", "merge after"):
@@ -11238,6 +11869,7 @@ def load_settings_from_file(state, file_path):
     prompt = configs.get("prompt", "")
     is_image = configs.get("is_image", False)
     settings_bundle_task_count = configs.pop("_settings_bundle_task_count", 0)
+    configs["client_id"] = ""  # the id of the run that made the file: the form's next generations are new runs
 
     # Extract and apply embedded source images from video files
     extracted_images = 0
@@ -11447,6 +12079,7 @@ def save_inputs(
             min_frames_if_references,
             overrides,
             attention_sparsity,
+            sol3_tau,
             temperature,
             custom_setting_1,
             custom_setting_2,
@@ -11570,7 +12203,6 @@ def change_model(state, model_choice, *, refresh_header=True):
         recorded = service.load_model_form(model_choice)
         if recorded is not None:
             set_model_settings(state, model_choice, recorded)
-    model_filename = get_model_filename(model_choice, transformer_quantization, transformer_dtype_policy)
     with config_lock:
         last_model_per_family = state["last_model_per_family"]
         last_model_per_family[get_model_family(model_choice, for_ui= True)] = model_choice
@@ -12007,6 +12639,11 @@ def refresh_video_prompt_type_video_custom_checkbox(state, video_prompt_type, vi
     return video_prompt_type
 
 
+# a new live preview (its <img> loaded) replaces the enlarged Preview's picture when that is open, keeping its zoom (WanGPImageZoom.update); inline,
+# so that a page left open across a server restart (its scripts not reloaded) still follows the preview
+PREVIEW_MODAL_SYNC = ("const m = document.querySelector('#image-modal-container img[data-wangp-preview]'); "
+                      "if (m &amp;&amp; m.src !== this.src) window.WanGPImageZoom.update ? window.WanGPImageZoom.update(m, this.src) : (m.src = this.src);")
+
 def refresh_preview(state):
     gen = get_gen_info(state)
     placeholder = '<div style="text-align: center; color: var(--body-text-color-subdued); padding: 16px 0;">Preview not yet Available</div>'
@@ -12024,7 +12661,7 @@ def refresh_preview(state):
     <div style="display: flex; justify-content: center; align-items: center; cursor: pointer;" onclick="showImageModal('preview_0')">
         <img src="{preview_base64}"
              style="display: block; height: auto; max-height: 200px; max-width: 100%; object-fit: contain;"
-             alt="Preview">
+             alt="Preview" onload="{PREVIEW_MODAL_SYNC}">
     </div>
     """
     return html_content
@@ -12038,12 +12675,17 @@ def init_process_queue_if_any(state):
         return gr.Button(visible=True), gr.Button(visible=False), gr.Column(visible=False), gr.Button(visible=False), gr.Button(visible=False)
 
 def get_modal_image(image_base64, label):
+    # the enlarged Preview follows the live preview (the preview <img> onload -> WanGPImageZoom.update), its zoom kept: an SVG preview is its own
+    # full-resolution source
+    mount = "window.WanGPImageZoom.mount(this, {source: this.src})" if label == "Preview" else "window.WanGPImageZoom.mount(this)"
+    marker = " data-wangp-preview" if label == "Preview" else ""
+    fill = " modal-fill" if label == "Preview" else ""  # the enlarged Preview takes the whole window, its picture fitted inside
     return f"""
     <div class="modal-flex-container" onclick="closeImageModal()">
-        <div class="modal-content-wrapper" onclick="event.stopPropagation()">
+        <div class="modal-content-wrapper{fill}" onclick="event.stopPropagation()">
             <div class="modal-close-btn" onclick="closeImageModal()">×</div>
             <div class="modal-label">{label}</div>
-            <div class="modal-image-viewport"><img src="{image_base64}" class="modal-image" alt="{label}" onload="window.WanGPImageZoom.mount(this)"></div>
+            <div class="modal-image-viewport"><img src="{image_base64}" class="modal-image" alt="{label}"{marker} onload="{mount}"></div>
         </div>
     </div>
     """
@@ -12085,20 +12727,13 @@ def show_modal_image(state, action_string):
         return gr.HTML(), gr.Column(visible=False)
 
     task_item = queue[task_index]
-    image_data = None
-    label_data = None
+    start_images, end_images, _, _ = get_preview_images(task_item["params"])  # the originals: the task keeps thumbnails only
+    images, labels = {'start': (start_images, task_item.get('start_image_labels')), 'end': (end_images, task_item.get('end_image_labels'))}.get(img_type, (None, None))
 
-    if img_type == 'start':
-        image_data = task_item.get('start_image_data_base64')
-        label_data = task_item.get('start_image_labels')
-    elif img_type == 'end':
-        image_data = task_item.get('end_image_data_base64')
-        label_data = task_item.get('end_image_labels')
-
-    if not image_data or not label_data or img_index >= len(image_data):
+    if not images or not labels or img_index >= len(images):
         return gr.HTML(), gr.Column(visible=False)
 
-    html_content = get_modal_image(image_data[img_index], label_data[img_index])
+    html_content = get_modal_image(pil_to_base64_uri(images[img_index], format="jpeg", quality=90), labels[img_index])
     return gr.HTML(value=html_content), gr.Column(visible=True)
 
 def get_prompt_labels(multi_prompts_gen_type, model_def, image_outputs = False, audio_only = False):
@@ -12123,7 +12758,7 @@ def get_prompt_infos(model_def):
 PROMPT_ADVANCED_ELEM_ID = "wangp-prompt-advanced"
 PROMPT_WIZARD_ELEM_ID = "wangp-prompt-wizard"
 RESOLUTION_ELEM_ID = "wangp-resolution"
-PROMPT_TOOLS_ATTACH_JS = "() => { requestAnimationFrame(() => requestAnimationFrame(() => { window.wangpPromptTools?.attach?.(document); window.wangpRefreshInputModes(); window.wangpRefreshSettingsTools(); window.wangpRefreshActionBars(); window.__wangpMagicMaskNS.scheduleMount(); })); }"
+PROMPT_TOOLS_ATTACH_JS = "() => window.wangpRefreshFormTools()"
 
 def get_prompt_helper_popup_id(model_type, prompt_id):
     safe_model = re.sub(r"[^A-Za-z0-9_-]", "-", str(model_type or "model")).strip("-").lower()
@@ -12288,24 +12923,33 @@ memory_profile_choices= [   ("Profile 0, AutoRAM_AutoVRAM: Profile 4 that reserv
 def check_attn(mode):
     if mode not in attention_modes_installed: return " (NOT INSTALLED)"
     if mode not in attention_modes_supported: return " (NOT SUPPORTED)"
-    return ""
+    return " (AVAILABLE)"
 
 attention_modes_choices= [
     ("Auto: Best available (sage2 > sage > sdpa)", "auto"),
     ("sdpa: Default, always available", "sdpa"),
     (f'flash{check_attn("flash")}: High quality, requires manual install', "flash"),
-    (f'xformers{check_attn("xformers")}: Good quality, less VRAM, requires manual install', "xformers"),
     (f'sage{check_attn("sage")}: ~30% faster, requires manual install', "sage"),
+] + ([  # SageGP on an RTX 50xx: its kernels take priority over SageAttention 2 and 3 (shared.attention.sage_gp_redirect)
+    (f'sage2 gp{check_attn("sage2")}: ~50% faster, (recommended, extra optims when used)', "sage2"),
+    (f'sage 2/3 adaptative gp{check_attn("sageadaptative")}: ~50%-70% , (less precise, adapt to model), RTX50xx only', "sageadaptative"),
+] if sagegp_ready else [
+    (f'SageGP Adaptive{check_attn("sageadaptative")}: Requires SageGP on RTX 50 series', "sageadaptative"),
     (f'sage2/sage2++{check_attn("sage2")}: ~40% faster, (recommended, extra optims when used) requires manual install', "sage2"),
-] + ([(f'radial{check_attn("radial")}: Experimental, may be faster, requires manual install', "radial")] if args.betatest else []) + [
-    (f'sage3{check_attn("sage3")}: >50% faster, may have quality trade-offs, requires manual install', "sage3"),
+]) + [
+    (f'sage3 gp{check_attn("sage3")}: >70% faster, may have quality trade-offs but more precise than original sage3', "sage3") if sagegp_ready else
+    (f'sage3{check_attn("sage3")}: >70% faster, may have quality trade-offs, requires manual install, RTX50xx only', "sage3"),
+    (f'sol3{check_attn("sol3")}: sparse INT8 attention' + (f" ({sparsegp_backend.upper()})" if sparsegp_backend else ""), "sol3"),
 ]
 
 def refresh_attention_header(state, overrides, guidance_phases=1, video_prompt_type=""):
-    return generate_header(get_state_model_type(state), compile, attention_mode, overrides, guidance_phases, video_prompt_type)[1]
+    return generate_attention_header(get_state_model_type(state), compile, attention_mode, overrides, guidance_phases, video_prompt_type)
 
 def serialize_overrides(*values):
     return generation_overrides.format_overrides(dict(zip(generation_overrides.OVERRIDE_DEFAULTS, values)))
+
+def serialize_model_config(state, *values):
+    return model_config_groups.serialize_config_selection(get_model_config_groups(get_state_model_type(state)), *values)
 
 def get_attention_override_choices(model_def, selected_attention):
     choices = [("Default Attention Mode", "")] + attention_modes_choices if model_def.get("default_attention_modes_supported", True) else []
@@ -12315,6 +12959,7 @@ def get_attention_override_choices(model_def, selected_attention):
         supported = definition.get("supported", status.get("supported", installed))
         status_label = "AVAILABLE" if supported else ("NOT SUPPORTED" if installed else "NOT INSTALLED")
         choices.append((f"{mode} ({status_label}): {definition['label']}", mode))
+    choices.sort(key=lambda choice: choice[1] == "sol3")
     return selected_attention if any(value == selected_attention for _, value in choices) else choices[0][1], choices
 
 def get_overrides_error(model_def, overrides):
@@ -12338,8 +12983,10 @@ def get_quantization_overridable(model_type, model_def):
     return len(transformer_files) > 1 or model_def.get("auto_quantize", False), len(text_encoder_files) > 1
 
 def refresh_attention_sparsity(state, override_attention):
-    modes = get_model_def(get_state_model_type(state)).get("custom_attention_modes", {})
-    return gr.update(visible=modes.get(override_attention, {}).get("supports_sparsity", False))
+    model_type = get_state_model_type(state)
+    modes = get_model_def(model_type).get("custom_attention_modes", {})
+    effective = override_attention or get_overridden_attention(model_type) or attention_mode
+    return gr.update(visible=modes.get(effective, {}).get("supports_sparsity", False)), gr.update(visible=effective == "sol3")
 
 def detect_auto_save_form(state, evt:gr.SelectData):
     last_tab_id = state.get("last_tab_id", 0)
@@ -12368,6 +13015,8 @@ def refresh_video_length_label(state, current_video_length, force_fps, video_gui
 def video_input_label_with_info(base_label, video_path):
     if video_path is None:
         return base_label
+    if (camera := live_stream.camera_address(video_path)) is not None:
+        return f"{base_label} ({live_stream.camera_label(camera)})"
     try:
         fps, width, height, frames_count = get_video_info(video_path)
         fps = float(fps or 0)
@@ -12534,10 +13183,10 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
     preset_to_load = lora_preselected_preset if lora_preset_model == model_type else "" 
 
     def get_setting_def(key, **context):
-        return extra_settings.get_def(key, model_def, model_type=model_type, get_max_frames=get_max_frames, **context)
+        return extra_settings.get_def(key, model_def, model_type=model_type, **context)
 
     def get_container_def(key, **context):
-        return extra_settings.get_container_def(key, model_def, model_type=model_type, get_max_frames=get_max_frames, **context)
+        return extra_settings.get_container_def(key, model_def, model_type=model_type, **context)
 
     def setting_slider(key, *, value=None, visible=None, label=None, minimum=None, maximum=None, step=None, setting_context=None, respect_setting_visibility=True, **kwargs):
         setting_def = get_setting_def(key, **({} if setting_context is None else setting_context))
@@ -12571,7 +13220,10 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
 
     if len(launch_preset) == 0:
         launch_preset = ui_defaults.get("lset_name","")
-    launch_preset = get_lset_name(state_dict, launch_preset)
+    lset_filter_value, launch_preset = resolve_lset(model_type, loras_presets, launch_preset, ui_defaults.get("lset_filter", ""))
+    state_dict.setdefault("lset_filter", {})["edit" if edit_mode else "add"] = lset_filter_value
+    if "lset_picks" in ui_defaults:
+        state_dict.setdefault("lset_picks", {}).setdefault(model_type, ui_defaults["lset_picks"])
     if len(launch_prompt) == 0:
         launch_prompt = ui_defaults.get("prompt","")
     if len(launch_loras) == 0:
@@ -12587,9 +13239,12 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 modal_action_trigger = gr.Button(elem_id="modal_action_trigger", visible=False)
                 close_modal_trigger_btn = gr.Button(elem_id="modal_close_trigger_btn", visible=False)
             with gr.Row(visible= True): #len(loras)>0) as presets_column:
-                lset_choices = compute_lset_choices(model_type, loras_presets) + [(get_new_preset_msg(advanced_ui), "")]
                 with gr.Column(scale=6):
-                    lset_name = gr.Dropdown(show_label=False, allow_custom_value= True, scale=6, filterable=True, choices= lset_choices, value=launch_preset)
+                    with gr.Row(elem_classes=["wangp-lset-picker"]):
+                        lset_filter_buttons_props = get_lset_filter_buttons(model_type, lset_filter_value)
+                        with gr.Row(visible=sum(button["visible"] for button in lset_filter_buttons_props) > 1, elem_classes=["wangp-lset-filters"]) as lset_filters_row:
+                            lset_filter_buttons = [gr.Button(title, size="sm", scale=0, min_width=0, elem_classes=["wangp-lset-filter", f"is-{filter_id}"], **button) for (filter_id, title), button in zip(LSET_FILTERS.items(), lset_filter_buttons_props)]
+                        lset_name = gr.Dropdown(show_label=False, scale=6, filterable=True, elem_classes=["wangp-lset-name"], **get_lset_dropdown_props(state_dict, model_type, lset_filter_value, launch_preset))
                 with gr.Column(scale=1):
                     with gr.Row(height=17): 
                         apply_lset_btn = gr.Button("Apply", size="sm", min_width= 1)
@@ -12609,7 +13264,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     with gr.Row(height=17, visible=False) as refresh2_row:
                         refresh_lora_btn2 = gr.Button("Refresh", size="sm", min_width= 1)
 
-                    with gr.Row(height=17, visible=advanced_ui or not only_allow_edit_in_advanced) as preset_buttons_rows:
+                    with gr.Row(height=17, visible=lset_filter_value == LSET_USER_FILTER and (advanced_ui or not only_allow_edit_in_advanced)) as preset_buttons_rows:
                         confirm_save_lset_btn = gr.Button("Go Ahead Save it !", size="sm", min_width= 1, visible=False) 
                         confirm_delete_lset_btn = gr.Button("Go Ahead Delete it !", size="sm", min_width= 1, visible=False) 
                         save_lset_btn = gr.Button("Save", size="sm", min_width= 1, visible = True)
@@ -12906,7 +13561,9 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 image_guide = gr.Image(label= "Control Image", height = 800, type ="pil", visible= image_mode_value==1 and not video_guides_shown(model_def, image_mode_value) and "V" in video_prompt_type_value and ("U" in video_prompt_type_value or "A" not in video_prompt_type_value ) , value= ui_defaults.get("image_guide", None))
                 video_guide_label = model_def.get("video_guide_label", "Control Video")
                 video_guide_value = ui_defaults.get("video_guide", None)
-                video_guide = gr.Video(label= video_input_label_with_info(video_guide_label, video_guide_value), height = gallery_height, visible= video_guides_shown(model_def, image_mode_value) and "V" in video_prompt_type_value, value= video_guide_value, elem_id="video_input")
+                with gr.Column(elem_classes=["wangp-camera-anchor"]):
+                    video_guide = gr.Video(label= video_input_label_with_info(video_guide_label, video_guide_value), height = gallery_height, visible= video_guides_shown(model_def, image_mode_value) and "V" in video_prompt_type_value, value= video_guide_value, elem_id="video_input")
+                    camera_picker_button, camera_picker_choice = camera_picker.render(video_guide, model_def.get("camera_guide", False), update_form, main_tabs if tab_id == 'generate' else None)
                 video_guide2_label = model_def.get("video_guide2_label", "Control Video 2")
                 video_guide2_value = ui_defaults.get("video_guide2", None)
                 video_guide2 = gr.Video(label=video_input_label_with_info(video_guide2_label, video_guide2_value), height=gallery_height, visible=video_guides_shown(model_def, image_mode_value) and "+" in video_prompt_type_value, value=video_guide2_value, elem_id="video_input2")
@@ -13071,7 +13728,9 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
 
             with gr.Row(visible=audio_inputs_visible["audio_guide_row"]) as audio_guide_row:
                 any_audio_guide = any_audio_prompt and not image_outputs
-                audio_guide = gr.Audio(value= ui_defaults.get("audio_guide", None), type="filepath", label= model_def.get("audio_guide_label","Voice to follow"), show_download_button= True, visible=audio_inputs_visible["audio_guide"])
+                with gr.Column(elem_classes=["wangp-microphone-anchor"]):
+                    audio_guide = gr.Audio(value= ui_defaults.get("audio_guide", None), type="filepath", label= model_def.get("audio_guide_label","Voice to follow"), show_download_button= True, visible=audio_inputs_visible["audio_guide"])
+                    microphone_picker_button, microphone_picker_choice = microphone_picker.render(audio_guide, model_def.get("microphone_guide", False) and audio_inputs_visible["audio_guide"], update_form)
                 audio_guide2 = gr.Audio(value= ui_defaults.get("audio_guide2", None), type="filepath", label=model_def.get("audio_guide2_label","Voice to follow #2"), show_download_button= True, visible=audio_inputs_visible["audio_guide2"])
                 audio_guide3 = gr.Audio(value= ui_defaults.get("audio_guide3", None), type="filepath", label=model_def.get("audio_guide3_label","Voice to follow #3"), show_download_button= True, visible=audio_inputs_visible["audio_guide3"])
             custom_guide_def = model_def.get("custom_guide", None)
@@ -13138,7 +13797,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 prompt_enhancer_values = [value for _, value in prompt_enhancer_choices]
                 prompt_enhancer_mode_value = prompt_enhancer_chaining.normalize_choice(prompt_enhancer_value, prompt_enhancer_values, prompt_enhancer_default, require_choice=on_demand_prompt_enhancer)
 
-                prompt_enhancer_think_visible = server_config.get("enhancer_enabled", 0) in (3, 4, 5, 6)
+                prompt_enhancer_think_visible = server_config.get("enhancer_enabled", 0) in LM_ENGINE_ENHANCER_IDS
                 prompt_enhancer_think_value = prompt_enhancer_think_visible and "K" in prompt_enhancer_value and len(prompt_enhancer_mode_value) > 0
                 prompt_enhancer_value = build_prompt_enhancer_value(prompt_enhancer_mode_value, prompt_enhancer_think_value)
                 prompt_enhancer_think_classes = "cbx_centered" if on_demand_prompt_enhancer else "cbx_bottom"
@@ -13479,6 +14138,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                             # each slot in its section: its selector, then its processor's parameters
                             with gr.Group(visible=mesh_kind or not image_outputs, elem_classes=["wangp-postprocessing-slot"]) as temporal_section:
                                 temporal_ui = temporal_upsampler_api.create_generation_temporal_ui(gr, temporal_upsampling, visible=mesh_kind or not image_outputs, late_postprocessing=late_postprocessing, elem_classes=element_class, update_form=update_form, field_help=field_help,
+                                                                                                   allowed_methods=None if late_postprocessing else model_upsampling_api.allowed_methods(model_def, "temporal"),
                                                                                                    media_kind=media_kind or temporal_upsampler_api.MEDIA_VIDEO, help_target_id=f"wangp-{tab_id}-{'late-' if late_postprocessing else ''}temporal-upsampling")
                                 temporal_parts = parameter_ui.create_slot(gr, parameter_ui.TEMPORAL, temporal_ui["method"], temporal_ui["value"], temporal_ui["method_value"], parameter_values.get(parameter_ui.SETTINGS[parameter_ui.TEMPORAL]),
                                                                           ui_context=ui_context, late_postprocessing=late_postprocessing, update_form=update_form)
@@ -13489,8 +14149,10 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                             image_mode_for_choices = 1 if image_outputs else 0
                             vae_choices = [] if late_postprocessing or mesh_kind else upsampler_api.query_model_vae_method_choices(base_model_type, model_def, image_mode_for_choices)
                             excluded_methods = set() if late_postprocessing else set(model_def.get("excluded_spatial_upsamplers", ()))
+                            model_spatial = None if late_postprocessing else model_upsampling_api.allowed_methods(model_def, "spatial")
                             with gr.Group(elem_classes=["wangp-postprocessing-slot"]):
-                                spatial_ui = upsampler_api.create_generation_spatial_ui(gr, spatial_upsampling, image_outputs=image_outputs, late_postprocessing=late_postprocessing, vae_choices=vae_choices, excluded_methods=excluded_methods, elem_classes=element_class, update_form=update_form, field_help=field_help, help_target_id=f"wangp-{tab_id}-{'late-' if late_postprocessing else ''}spatial-upsampling", media_kind=media_kind)
+                                spatial_ui = upsampler_api.create_generation_spatial_ui(gr, spatial_upsampling, image_outputs=image_outputs, late_postprocessing=late_postprocessing, vae_choices=vae_choices, excluded_methods=excluded_methods, elem_classes=element_class,
+                                                                                         exclude_method_fn=None if model_spatial is None else (lambda method, allowed=frozenset(model_spatial): method not in allowed), update_form=update_form, field_help=field_help, help_target_id=f"wangp-{tab_id}-{'late-' if late_postprocessing else ''}spatial-upsampling", media_kind=media_kind)
                                 spatial_parts = parameter_ui.create_slot(gr, parameter_ui.SPATIAL, spatial_ui["method"], spatial_ui["value"], spatial_ui["method_value"], parameter_values.get(parameter_ui.SETTINGS[parameter_ui.SPATIAL]),
                                                                          ui_context=ui_context, late_postprocessing=late_postprocessing, update_form=update_form)
                             spatial_upsampling = spatial_ui["value"]
@@ -13637,21 +14299,22 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                                         refiner_range = RangeSlider(minimum=1, maximum=100, value=(1, 10), step=1, label="Step Range", info="Start - End", scale=3)
                                     else:
                                         refiner_range = gr.Textbox(value="1-10", label="Step Range", info="Start-End", scale=3)
-                                    refiner_mult = gr.Slider(label="Iterations", value=3, minimum=1, maximum=5, step=1, scale=2)
+                                    refiner_mult = gr.Slider(label="Iterations", value=3, minimum=1, maximum=5, step=1, scale=2, show_reset_button=False)
+                                    refiner_strength = gr.Slider(label="Strength", value=1.0, minimum=0.05, maximum=1.0, step=0.05, scale=2, show_reset_button=False)
                                     refiner_add_btn = gr.Button("➕ Add", variant="primary", scale=0, min_width=100)
-                                
+
                                 if not update_form:
-                                    refiner_add_btn.click(fn=add_refiner_rule, inputs=[self_refiner_plan, refiner_range, refiner_mult], outputs=[self_refiner_plan])
+                                    refiner_add_btn.click(fn=add_refiner_rule, inputs=[self_refiner_plan, refiner_range, refiner_mult, refiner_strength], outputs=[self_refiner_plan])
                                     self_refiner_setting.input(fn=lambda s: gr.update(visible=s > 0), inputs=[self_refiner_setting], outputs=[self_refiner_rules_ui])
 
                                     @gr.render(inputs=self_refiner_plan)
                                     def render_refiner_rules(rules):
                                         if not rules:
-                                            gr.Markdown("<I style='padding: 8px;'>No rules defined. Using defaults: Steps 2-5 (3x), Steps 6-13 (1x).</I>")
+                                            gr.Markdown("<I style='padding: 8px;'>No rules: automatic. Each generation picks its steps from its noise schedule (3 predictions on steps starting at noise 0.97-0.995, 2 at 0.92-0.97) and records the plan with its output.</I>")
                                             return
                                         for i, rule in enumerate(rules):
                                             with gr.Row(elem_classes="rule-row"):
-                                                text_display = f"Steps **{rule['start']} - {rule['end']}** : **{rule['steps']}x** iterations"
+                                                text_display = f"Steps **{rule['start']} - {rule['end']}** : **{rule['steps']}x** iterations" + (f", strength **{rule['strength']:g}**" if rule.get("strength", 1.0) < 1.0 else "")
                                                 gr.Markdown(text_display, elem_classes="rule-card")
                                                 gr.Button("✖", variant="stop", scale=0, elem_classes="delete-btn").click(
                                                     fn=remove_refiner_rule, 
@@ -13670,19 +14333,19 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                         gr.Markdown("<B>A Sliding Window allows you to generate video with a duration not limited by the Model</B>")
                         gr.Markdown("<B>It is automatically turned on if the number of frames to generate is higher than the Window Size</B>")
                         if diffusion_forcing:
-                            sliding_window_size = setting_slider("sliding_window_size", minimum=37, maximum=get_max_frames(257), value=ui_defaults.get("sliding_window_size", 129), step=20, label="  (recommended to keep it at 97)", visible=True, respect_setting_visibility=False)
+                            sliding_window_size = setting_slider("sliding_window_size", minimum=37, value=ui_defaults.get("sliding_window_size", 129), step=20, label="  (recommended to keep it at 97)", visible=True, respect_setting_visibility=False)
                             sliding_window_overlap = setting_slider("sliding_window_overlap", minimum=17, maximum=97, value=ui_defaults.get("sliding_window_overlap", 17), step=20, visible=True, respect_setting_visibility=False)
                             sliding_window_color_correction_strength = setting_slider("sliding_window_color_correction_strength", value=0, visible=False)
                             sliding_window_overlap_noise = setting_slider("sliding_window_overlap_noise", value=ui_defaults.get("sliding_window_overlap_noise", 20), maximum=100, visible=True)
                             sliding_window_discard_last_frames = setting_slider("sliding_window_discard_last_frames", value=ui_defaults.get("sliding_window_discard_last_frames", 0), visible=False)
                         elif ltxv:
-                            sliding_window_size = setting_slider("sliding_window_size", minimum=41, maximum=get_max_frames(257), value=ui_defaults.get("sliding_window_size", 129), step=8, visible=True, respect_setting_visibility=False)
+                            sliding_window_size = setting_slider("sliding_window_size", minimum=41, value=ui_defaults.get("sliding_window_size", 129), step=8, visible=True, respect_setting_visibility=False)
                             sliding_window_overlap = setting_slider("sliding_window_overlap", minimum=1, maximum=97, value=ui_defaults.get("sliding_window_overlap", 9), step=8, visible=True, respect_setting_visibility=False)
                             sliding_window_color_correction_strength = setting_slider("sliding_window_color_correction_strength", value=0, visible=False)
                             sliding_window_overlap_noise = setting_slider("sliding_window_overlap_noise", value=ui_defaults.get("sliding_window_overlap_noise", 20), maximum=100, visible=False)
                             sliding_window_discard_last_frames = setting_slider("sliding_window_discard_last_frames", value=ui_defaults.get("sliding_window_discard_last_frames", 0), step=8, visible=True)
                         elif hunyuan_video_custom_edit:
-                            sliding_window_size = setting_slider("sliding_window_size", minimum=5, maximum=get_max_frames(257), value=ui_defaults.get("sliding_window_size", 129), step=4, visible=True, respect_setting_visibility=False)
+                            sliding_window_size = setting_slider("sliding_window_size", minimum=5, value=ui_defaults.get("sliding_window_size", 129), step=4, visible=True, respect_setting_visibility=False)
                             sliding_window_overlap = setting_slider("sliding_window_overlap", minimum=1, maximum=97, value=ui_defaults.get("sliding_window_overlap", 5), step=4, visible=True, respect_setting_visibility=False)
                             sliding_window_color_correction_strength = setting_slider("sliding_window_color_correction_strength", value=0, visible=False)
                             sliding_window_overlap_noise = setting_slider("sliding_window_overlap_noise", value=ui_defaults.get("sliding_window_overlap_noise", 20), visible=False)
@@ -13761,17 +14424,18 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     override_values = generation_overrides.parse_overrides(ui_get("overrides"))
                     profile_type = get_profile_type_for_model(base_model_type, image_mode_value)
                     profile_type = profile_type[0].upper() + profile_type[1:]
-                    gr.Markdown("<B>You can set a more agressive Memory Profile if you generate only Short Videos or Images<B>")
+                    gr.Markdown("<B>You can set a more agressive Memory Profile if you generate only Short Videos or Images<B>", visible=not mmgp_runtime.shared_memory())
                     memory_profile_override = gr.Dropdown(
                         choices=[(f"Default {profile_type} Memory Profile", -1)] + memory_profile_choices,
                         value=override_values.get("memory_profile", -1),
-                        label=f"Override Memory Profile"
+                        label=f"Override Memory Profile",
+                        visible=not mmgp_runtime.shared_memory(),  # a shared-memory PC fills VRAM first whatever the profile
                     )
 
                     gr.Markdown("<B>You can override Transformer Compilation for this generation. Default uses the current Config choice.</B>")
                     compilation_override = gr.Dropdown(
                         choices=[("Default", "")] + compile_choices,
-                        value=override_values.get("compilation", ""),
+                        value=_graph_compile(override_values.get("compilation", "")),
                         label="Override Compilation"
                     )
 
@@ -13783,7 +14447,9 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                         interactive=len(override_attention_choices) > 1,
                         label=f"Override Attention Mode"
                     )
-                    attention_sparsity = setting_slider("attention_sparsity", visible=model_def.get("custom_attention_modes", {}).get(selected_attention, {}).get("supports_sparsity", False))
+                    effective_attention = selected_attention or get_overridden_attention(model_type) or attention_mode
+                    attention_sparsity = setting_slider("attention_sparsity", visible=model_def.get("custom_attention_modes", {}).get(effective_attention, {}).get("supports_sparsity", False))
+                    sol3_tau = setting_slider("sol3_tau", visible=effective_attention == "sol3")
 
                     transformer_quantization_overridable, text_encoder_quantization_overridable = get_quantization_overridable(model_type, model_def)
                     with gr.Column(visible=transformer_quantization_overridable or text_encoder_quantization_overridable) as quantization_overrides_col:
@@ -13808,7 +14474,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     config_groups = get_model_config_groups(model_type, model_def)
                     grouped_model_configs = [model_config_groups.get_config_items(configs) for configs in config_groups]
                     config_value = model_config_groups.normalize_config_selection(config_groups, ui_get("config"))
-                    config_group_values = model_config_groups.split_config_selection(config_value)
+                    config_group_values = model_config_groups.split_config_selection(config_groups, config_value)
                     config_group_labels = [model_config_groups.get_config_name(configs) for configs in config_groups]
                     config_group_default_labels = [model_config_groups.get_default_label(configs) for configs in config_groups]
                     with gr.Column(visible=any(grouped_model_configs)) as config_column:
@@ -13869,7 +14535,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     header_refresh = dict(fn=refresh_attention_header, inputs=[state, overrides, guidance_phases, video_prompt_type], outputs=[header], show_progress="hidden")
                     overrides_event.then(**header_refresh)
                     gr.on(triggers=[guidance_phases.change, video_prompt_type.change], **header_refresh)
-                attention_mode_override.input(fn=refresh_attention_sparsity, inputs=[state, attention_mode_override], outputs=[attention_sparsity], show_progress="hidden")
+                attention_mode_override.input(fn=refresh_attention_sparsity, inputs=[state, attention_mode_override], outputs=[attention_sparsity, sol3_tau], show_progress="hidden")
                 gen_status = WangpProgress.component(visible=True, value=render_idle_generation_status(state_dict))
                 main_bridge_elem_ids = tab_id == 'generate'
                 status_trigger = gr.Text(interactive= False, visible=False)  # unbound: plugins whose queue chains still output to it
@@ -14010,7 +14676,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                             earlystop_btn = gr.Button("Early Stop", visible = False, size='md', min_width=1)
                     add_to_queue_btn = gr.Button("Add New Prompt To Queue", visible=False)
                 with gr.Column(elem_classes=["wangp-generation-details"]) if floating_generate_button else current_gen_column:
-                    with gr.Accordion("Preview", open=False):
+                    with gr.Accordion("Preview", open=False) as preview_accordion:
                         preview = gr.HTML(value=refresh_preview(state_dict), label="Preview", show_label= False)
                         preview_trigger = gr.Text(visible= False)
                     with gr.Accordion("Current Prompt and Media", open=True, visible=False) as gen_info_accordion:
@@ -14037,7 +14703,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                         single_hidden_trigger_btn = gr.Button("trigger_countdown", visible=False, elem_id="trigger_info_single_btn")
 
         extra_inputs = prompt_vars + [wizard_prompt, wizard_variables_var, wizard_prompt_activated_var, prompt_info_label, wizard_prompt_info_label, video_prompt_column, image_prompt_column, image_prompt_type_group, image_prompt_type_radio, image_prompt_type_endcheckbox,
-                                      prompt_column_advanced, prompt_column_wizard_vars, prompt_column_wizard, alt_prompt_row, lset_name, save_lset_prompt_drop, advanced_row, speed_tab, audio_tab, postprocess_audio_prompt_col, quality_tab,
+                                      prompt_column_advanced, prompt_column_wizard_vars, prompt_column_wizard, alt_prompt_row, lset_name, lset_filters_row, *lset_filter_buttons, preset_buttons_rows, save_lset_prompt_drop, advanced_row, speed_tab, audio_tab, postprocess_audio_prompt_col, quality_tab,
                                       sliding_window_tab, sub_parallel_window_row, misc_tab, prompt_enhancer_row, inference_steps_row, perturbation_row, audio_guide_row, custom_guide_row, RIFLEx_setting_col,
                                       video_prompt_type_video_guide, video_prompt_type_video_guide_alt, video_prompt_type_video_mask, video_prompt_type_image_refs, video_prompt_type_video_custom_dropbox, video_prompt_type_video_custom_checkbox,
                                       apg_col, audio_prompt_type_sources, postprocess_audio_control_col, postprocess_audio_source_col, replace_voice_col, replace_voice_method, replace_voice_sample_row, replace_voice_sample2_row, force_fps_col,
@@ -14050,11 +14716,11 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                                       NAG_col, audio_options_row, remove_background_sound, normalize_audio_volumes, audio_prompt_type_custom_option, speakers_locations_row, embedded_guidance_row, guidance_phases_row, guidance_row, resolution_group, cfg_free_guidance_col, control_net_weights_row, guide_selection_row, image_mode_tabs, prompt_enhancer_mode_dropdown, prompt_enhancer_think, force_control_video_trim,
                                       min_frames_if_references_col, motion_amplitude_col, video_prompt_type_alignment, prompt_enhancer_btn, tab_inpaint, tab_t2v, resolution_row, loras_tab, post_processing_tab, postprocessing_header, temporal_upsampling_method, temporal_upsampling_multiplier, spatial_upsampling_method, spatial_upsampling_ratio, temperature_row, *spatial_upsampler_extra, *postprocessing_parameter_extra, film_grain_row,*custom_settings_rows, *custom_setting_extra_inputs, top_pk_row,
                                       number_frames_row, negative_prompt_row, config_column, *config_group_dropdowns, *config_group_help, *overrides_inputs, quantization_overrides_col,
-                                      self_refiner_col, self_refiner_rules_ui, pause_row, world_output_row, resolution_picker_toggle, resolution_presets_row, resolution_mp_row, resolution_ratio, resolution_mp, custom_sigmas_help, loras_multipliers_help]+\
+                                      self_refiner_col, self_refiner_rules_ui, pause_row, world_output_row, resolution_picker_toggle, resolution_presets_row, resolution_mp_row, resolution_ratio, resolution_mp, custom_sigmas_help, loras_multipliers_help, camera_picker_button, camera_picker_choice, microphone_picker_button, microphone_picker_choice]+\
                                       image_start_extra + image_end_extra + image_refs_extra #  presets_column,
         if tab_id == 'generate':
             # Restore the header with the effective performance settings in the same update.
-            extra_inputs.append(gr.update(value=generate_header(model_type, compile, attention_mode, overrides_value, ui_get("guidance_phases"), video_prompt_type_value)[1]) if update_form else header)
+            extra_inputs.append(gr.update(value=generate_attention_header(model_type, compile, attention_mode, overrides_value, ui_get("guidance_phases"), video_prompt_type_value)) if update_form else header)
         if update_form:
             locals_dict = locals()
             gen_inputs = build_form_refresh_outputs(inputs_names, locals_dict, state_dict, plugin_data, extra_inputs)
@@ -14071,15 +14737,26 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             resolution_picker_toggle.click(fn=change_resolution_picker, inputs=[state], outputs=[resolution_picker_toggle, resolution_presets_row, resolution_mp_row], show_progress="hidden")
             resolution_mp.input(fn=preview_resolution_mp, inputs=[state, resolution_mp, resolution_ratio], outputs=[resolution_mp], show_progress="hidden", trigger_mode="always_last")
             gr.on(triggers=[resolution_mp.release, resolution_ratio.input], fn=commit_resolution_mp, inputs=[state, resolution_mp, resolution_ratio], outputs=[resolution, resolution_group, resolution_mp], show_progress="hidden")
-            gr.on(triggers=[dropdown.input for dropdown in config_group_dropdowns], fn=model_config_groups.serialize_config_selection, inputs=config_group_dropdowns, outputs=config, show_progress="hidden")
+            gr.on(triggers=[dropdown.input for dropdown in config_group_dropdowns], fn=serialize_model_config, inputs=[state, *config_group_dropdowns], outputs=config, show_progress="hidden")
             force_control_video_trim.input(fn=change_force_control_video_trim, inputs= [state, video_prompt_type, force_control_video_trim], outputs = video_prompt_type)
             # Media information refreshed by select_media: action rows per media kind (MEDIA_ACTION_KINDS), deleted file rows per gallery (GALLERY_SOURCES)
             select_media_outputs = [last_choice, video_info, video_buttons_row, image_buttons_row, audio_buttons_row, mesh_buttons_row, world_buttons_row, app_buttons_row, deleted_video_buttons_row, deleted_audio_buttons_row, deleted_mesh_buttons_row, deleted_world_buttons_row, deleted_app_buttons_row, audio_postprocessing_tab, video_postprocessing_tab, audio_remuxing_tab, PP_temporal_upsampling, PP_temporal_upsampling_method, PP_temporal_upsampling_multiplier, PP_spatial_upsampling, PP_spatial_upsampling_method, PP_spatial_upsampling_ratio, *PP_spatial_upsampler_media_outputs, *PP_postprocessing_parameter_media_outputs, PP_film_grain_row, video_info_tabs, video_info_tab]
-            video_info_add_videos_btn.click(fn=add_videos_to_gallery, inputs =[state, output, last_choice, files_to_load], outputs = [gallery_tabs, current_gallery_tab, output, *strip_states, files_to_load, video_info_tabs, gallery_source] ).then(
-                fn=select_media, inputs=[state, current_gallery_tab, output, last_choice, gr.State(-1), gallery_source, PP_spatial_upsampling, PP_spatial_postprocessing_parameters, PP_temporal_postprocessing_parameters, PP_spatial_upsampler_help_target, PP_temporal_upsampling, video_info_tab], outputs=select_media_outputs, show_progress="hidden").then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
+            media_imported = video_info_add_videos_btn.click(fn=add_videos_to_gallery, inputs=[state, output, last_choice, files_to_load], outputs=[gallery_tabs, current_gallery_tab, output, *strip_states, files_to_load, video_info_tabs, gallery_source])
             video_info_tabs.select(fn=set_video_info_tab, outputs=[video_info_tab], show_progress="hidden")
-            gallery_tabs.select(fn=set_gallery_tab, inputs=[state, video_info_tab], outputs=[current_gallery_tab, gallery_source, video_info_tabs, video_info_tab]).then(
-                fn=select_media, inputs=[state, current_gallery_tab, output, last_choice, gr.State(-1), gallery_source, PP_spatial_upsampling, PP_spatial_postprocessing_parameters, PP_temporal_postprocessing_parameters, PP_spatial_upsampler_help_target, PP_temporal_upsampling, video_info_tab], outputs=select_media_outputs, show_progress="hidden").then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
+            gallery_tab_selected = gallery_tabs.select(fn=set_gallery_tab, inputs=[state, video_info_tab], outputs=[current_gallery_tab, gallery_source, video_info_tabs, video_info_tab])
+            media_info_options = [PP_spatial_upsampling, PP_spatial_postprocessing_parameters, PP_temporal_postprocessing_parameters, PP_spatial_upsampler_help_target, PP_temporal_upsampling, video_info_tab]
+            # The shared gallery updates the panel after accepting the selection. Even a
+            # page callback returning gr.skip() would briefly dim the previous item's info.
+            if service_for(state.value) is None:
+                def bind_page_media(event, selected, source, **kwargs):
+                    event(fn=select_media, inputs=[state, current_gallery_tab, output, last_choice, selected, source, *media_info_options], outputs=select_media_outputs, show_progress="hidden", **kwargs).then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
+
+                keep_selection = gr.State(-1)
+                bind_page_media(media_imported.then, keep_selection, gallery_source)
+                bind_page_media(gallery_tab_selected.then, keep_selection, gallery_source)
+                bind_page_media(gr.on, keep_selection, gr.State("video"), triggers=[output.change, output.select])
+                for strip_source, strip_gallery in zip(STRIP_SOURCES, strip_galleries.values()):
+                    bind_page_media(strip_gallery.state_selected.change, strip_gallery.state_selected, gr.State(strip_source.id))
             gr.on(triggers=[video_length.release, force_fps.change, video_guide.change, video_source.change], fn=refresh_video_length_label, inputs=[state, video_length, force_fps, video_guide, video_source] , outputs = video_length, trigger_mode="always_last", show_progress="hidden"  )
             video_source.change(fn=refresh_video_input_label, inputs=[video_source, gr.State(video_source_label)], outputs=video_source, show_progress="hidden")
             video_guide.change(fn=refresh_video_input_label, inputs=[video_guide, gr.State(video_guide_label)], outputs=video_guide, show_progress="hidden")
@@ -14122,12 +14799,10 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             video_guide_outpainting_checkbox.input(fn=refresh_video_guide_outpainting_row, inputs=[video_guide_outpainting_checkbox, video_guide_outpainting], outputs= [video_guide_outpainting_row, video_guide_outpainting_ratio, video_guide_outpainting])
             show_advanced.change(fn=switch_advanced, inputs=[state, show_advanced, lset_name], outputs=[advanced_row, preset_buttons_rows, refresh_lora_btn, refresh2_row ,lset_name]).then(
                 fn=switch_prompt_type, inputs = [state, wizard_prompt_activated_var, wizard_variables_var, prompt, wizard_prompt, *prompt_vars], outputs = [wizard_prompt_activated_var, wizard_variables_var, prompt, wizard_prompt, prompt_column_advanced, prompt_column_wizard, prompt_column_wizard_vars, *prompt_vars]).then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
-            gr.on( triggers=[output.change, output.select],fn=select_media, inputs=[state, current_gallery_tab, output, last_choice, gr.State(-1), gr.State("video"), PP_spatial_upsampling, PP_spatial_postprocessing_parameters, PP_temporal_postprocessing_parameters, PP_spatial_upsampler_help_target, PP_temporal_upsampling, video_info_tab], outputs=select_media_outputs, show_progress="hidden").then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
-            # gr.on( triggers=[output.change, output.select], fn=select_media, inputs=[state, output, last_choice, audio_files_paths, audio_file_selected, gr.State("video")], outputs=[last_choice, video_info, video_buttons_row, image_buttons_row, audio_buttons_row, video_postprocessing_tab, audio_remuxing_tab], show_progress="hidden")
-            for strip_source, strip_gallery in zip(STRIP_SOURCES, strip_galleries.values()):
-                strip_gallery.state_selected.change(fn=select_media, inputs=[state, current_gallery_tab, output, last_choice, strip_gallery.state_selected, gr.State(strip_source.id), PP_spatial_upsampling, PP_spatial_postprocessing_parameters, PP_temporal_postprocessing_parameters, PP_spatial_upsampler_help_target, PP_temporal_upsampling, video_info_tab], outputs=select_media_outputs, show_progress="hidden").then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
-
             preview_trigger.change(refresh_preview, inputs= [state], outputs= [preview], show_progress="hidden")
+            # post-processors build their previews only while the panel is open (postprocessing.preview)
+            preview_accordion.expand(lambda state: get_gen_info(state).update(preview_open=True), inputs=[state], show_progress="hidden", queue=False)
+            preview_accordion.collapse(lambda state: get_gen_info(state).update(preview_open=False), inputs=[state], show_progress="hidden", queue=False)
             WangpProgress.bind(download_lora_btn.click, download_lora, inputs=[state, lora_url], outputs=[lora_url], component=lora_progress).then(fn=refresh_lora_list, inputs=[state, lset_name,loras_choices], outputs=[lset_name, loras_choices], show_progress="hidden")
             def activate_status(state):
                 if state.get("validate_success",0) != 1:
@@ -14139,11 +14814,12 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
 
             if tab_id == 'generate':
                 from shared.deepy.hybrid_ui import bind_gallery_sync
-                bind_gallery_sync(_deepy_hybrid, state, refresh_gallery, [gallery_tabs, current_gallery_tab, output, last_choice, *strip_states, gen_info, generate_btn, add_to_queue_btn, current_gen_column, current_gen_buttons_row, queue_html, abort_btn, earlystop_btn, onemorewindow_btn, gen_info_accordion], gallery=output, strip_states=strip_states, main=main)
+                shared_selection = bind_gallery_sync(_deepy_hybrid, state, refresh_gallery, [gallery_tabs, current_gallery_tab, output, last_choice, *strip_states, gen_info, generate_btn, add_to_queue_btn, current_gen_column, current_gen_buttons_row, queue_html, abort_btn, earlystop_btn, onemorewindow_btn, gen_info_accordion], gallery=output, strip_states=strip_states, main=main)
+                shared_selection.change(fn=select_shared_media, inputs=[shared_selection, state, current_gallery_tab, output, last_choice, *media_info_options], outputs=select_media_outputs, show_progress="hidden").then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
                 from shared.gradio import world_explorer
                 world_explorer.bind(state, lambda state_value: workspace_storage.output_config(server_config, state=state_value)['save_path'], get_model_def, get_model_handler, explore_world_outside_queue,
                                     server_config, lambda choices: update_config(server_config, server_config_filename, {"world_explorer": choices}), world_memory_profile)
-                output_trigger.change(refresh_gallery,
+                output_trigger.change(refresh_gallery_outside_view,
                     inputs = [state], 
                     outputs = [gallery_tabs, current_gallery_tab, output, last_choice, *strip_states, gen_info, generate_btn, add_to_queue_btn, current_gen_column, current_gen_buttons_row, queue_html, abort_btn, earlystop_btn, onemorewindow_btn, gen_info_accordion],
                     show_progress="hidden"
@@ -14352,6 +15028,8 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             refresh_lora_btn2.click(refresh_lora_list, inputs=[state, lset_name,loras_choices], outputs=[lset_name, loras_choices])
 
             lset_name.select(fn=update_lset_type, inputs=[state, lset_name], outputs=save_lset_prompt_drop)
+            for filter_id, filter_button in zip(LSET_FILTERS, lset_filter_buttons):
+                filter_button.click(fn=switch_lset_filter, inputs=[state, gr.State(filter_id), lset_name], outputs=[lset_name, *lset_filter_buttons, preset_buttons_rows, apply_lset_btn, refresh_lora_btn, delete_lset_btn, save_lset_btn, confirm_delete_lset_btn, confirm_save_lset_btn, cancel_lset_btn, save_lset_prompt_drop], show_progress="hidden", queue=False)
             export_settings_from_file_btn.click(fn=validate_wizard_prompt,
                 inputs= [state, wizard_prompt_activated_var, wizard_variables_var,  prompt, wizard_prompt, *prompt_vars] ,
                 outputs= [prompt],
@@ -14691,7 +15369,6 @@ def _get_dropdown_deps():
         transformer_types=transformer_types,
         displayed_model_types=displayed_model_types,
         transformer_type=transformer_type,
-        three_levels_hierarchy=three_levels_hierarchy,
         families_infos=families_infos,
         server_config=server_config,
         transformer_quantization=transformer_quantization,
@@ -14704,7 +15381,6 @@ def _get_dropdown_deps():
         get_lora_dir=get_lora_dir,
         get_lora_local_path=get_lora_local_path,
         get_parent_model_type=get_parent_model_type,
-        get_base_model_type=get_base_model_type,
         get_model_family=get_model_family,
         get_model_name=get_model_name,
         get_transformer_dtype=get_transformer_dtype,
@@ -14717,7 +15393,6 @@ def _get_finetune_editor_deps():
         families_infos=families_infos,
         transformer_types=transformer_types,
         displayed_model_types=displayed_model_types,
-        three_levels_hierarchy=three_levels_hierarchy,
         get_model_def=get_model_def,
         get_model_name=get_model_name,
         get_base_model_type=get_base_model_type,
@@ -14743,25 +15418,25 @@ def create_models_hierarchy(rows):
 def create_models_selector_hierarchy(dropdown_types=None):
     return model_dropdowns.create_models_selector_hierarchy(_get_dropdown_deps(), dropdown_types)
 
-def get_sorted_dropdown(dropdown_types, current_model_family, current_model_type, three_levels = True):
-    return model_dropdowns.get_sorted_dropdown(_get_dropdown_deps(), dropdown_types, current_model_family, current_model_type, three_levels)
+def get_sorted_dropdown(dropdown_types, current_model_family, current_model_type):
+    return model_dropdowns.get_sorted_dropdown(_get_dropdown_deps(), dropdown_types, current_model_family, current_model_type)
 
 def generate_dropdown_model_list(current_model_type, state=None):
     return model_dropdowns.generate_dropdown_model_list(_get_dropdown_deps(), current_model_type, state)
 
 def change_model_family_target(state, evt: gr.SelectData):
     current_model_family = evt.value
-    _, model_choice_update = model_dropdowns.change_model_family(_get_dropdown_deps(), state, current_model_family)
-    target = model_choice_update.constructor_args["value"]
-    model_dropdowns.debug_model_selector_event("selector.family.select", family=current_model_family, target=target, filter=model_dropdowns.get_model_output_filter(_get_dropdown_deps(), state))
+    deps = _get_dropdown_deps()
+    target = model_dropdowns.change_model_family(deps, state, current_model_family, target_only=True)
+    model_dropdowns.debug_model_selector_event("selector.family.select", family=current_model_family, target=target, filter=model_dropdowns.get_model_output_filter(deps, state))
     return _model_choice_target_value(target)
 
 def change_model_base_types_target(state, evt: gr.SelectData):
     model_base_type_choice = evt.value
-    current_model_family = _get_dropdown_deps().get_model_family(model_base_type_choice, for_ui=True)
-    _, model_choice_update = model_dropdowns.change_model_base_types(_get_dropdown_deps(), state, current_model_family, model_base_type_choice)
-    target = model_choice_update.constructor_args["value"]
-    model_dropdowns.debug_model_selector_event("selector.base.select", family=current_model_family, base=model_base_type_choice, target=target, filter=model_dropdowns.get_model_output_filter(_get_dropdown_deps(), state))
+    deps = _get_dropdown_deps()
+    current_model_family = deps.get_model_family(model_base_type_choice, for_ui=True)
+    target = model_dropdowns.change_model_base_types(deps, state, current_model_family, model_base_type_choice, target_only=True)
+    model_dropdowns.debug_model_selector_event("selector.base.select", family=current_model_family, base=model_base_type_choice, target=target, filter=model_dropdowns.get_model_output_filter(deps, state))
     return _model_choice_target_value(target)
 
 def change_model_choice_target(evt: gr.SelectData):
@@ -14853,6 +15528,7 @@ def create_ui():
     css += "\n" + model_output_filter.get_css()
     css += "\n" + model_selector_toolbar.get_css()
     css += "\n" + finetune_editor.get_css()
+    css += "\n" + camera_picker.get_css() + microphone_picker.get_css() + live_stream.GALLERY_CSS
     local_file_picker.configure_last_directory_store(server_config)
     UI_theme = server_config.get("UI_theme", "default")
     UI_theme  = args.theme if len(args.theme) > 0 else UI_theme
@@ -14863,6 +15539,7 @@ def create_ui():
     with open(js_path, "r", encoding="utf-8") as f:
         js = f.read()
     js += StripGallery.get_javascript()
+    js += "\n" + camera_picker.get_javascript() + "\n"
     js += MagicMaskUI.get_javascript()
     js += assistant_chat.get_javascript()
     js += model_infos.get_javascript()
@@ -14900,14 +15577,13 @@ def create_ui():
             with gr.Tab("Media Generator", id="media_gen") as media_generator_tab:
                 model_toolbar = None
                 model_filter = None
-                with gr.Row():
-                    if args.lock_model:    
-                        gr.Markdown("<div class='title-with-lines'><div class=line></div><h2>" + get_model_name(transformer_type) + "</h2><div class=line></div>")
-                        model_family = gr.Dropdown(visible=False, value= "")
-                        model_choice = gr.Dropdown(visible=False, value= transformer_type, choices= [transformer_type])
-                    else:
+                if args.lock_model:
+                    gr.Markdown("<div class='title-with-lines'><div class=line></div><h2>" + get_model_name(transformer_type) + "</h2><div class=line></div>")
+                with gr.Row(visible=not args.lock_model):
+                    if not args.lock_model:
                         model_filter = model_output_filter.create_filter(model_dropdowns.get_model_output_filter(_get_dropdown_deps()), model_dropdowns.available_output_filters(_get_dropdown_deps()))
-                        model_family, model_base_type_choice, model_choice = generate_dropdown_model_list(transformer_type)
+                    model_family, model_base_type_choice, model_choice = generate_dropdown_model_list(transformer_type)
+                    if not args.lock_model:
                         model_toolbar = model_selector_toolbar.create_toolbar(is_finetune_editor=finetune_editor.is_finetune_model(_get_finetune_editor_deps(), transformer_type))
                 if model_toolbar is not None:
                     model_selector_toolbar.create_search_panel(model_toolbar)
@@ -15223,6 +15899,7 @@ if __name__ == "__main__":
         state["gen"]["queue"] = queue
 
         try:
+            sys.stdout = StatusLineStream(sys.stdout)
             success = process_tasks_cli(queue, state)
             sys.exit(0 if success else 1)
         except KeyboardInterrupt:
@@ -15294,7 +15971,7 @@ if __name__ == "__main__":
         server_name = os.getenv("SERVER_NAME", "localhost")
     demo = create_ui()
     clear_startup_lock()
-    if args.open_browser:
+    if args.open_browser and not _restart_launch:
         import webbrowser
         if server_name.startswith("http"):
             url = server_name
@@ -15302,6 +15979,7 @@ if __name__ == "__main__":
             url = "http://" + server_name
         webbrowser.open(url + ":" + str(server_port), new = 0, autoraise = True)
     from shared.deepy.hybrid import launch_gradio
+    startup_imports.end_startup()
     launch_gradio(demo, _deepy_hybrid, args,
         favicon_path="favicon.png",
         server_name=server_name,

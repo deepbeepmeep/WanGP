@@ -1,0 +1,29 @@
+{
+    "model": {
+        "name": "Qwen Image 2.1 TextImage2Image Turbo DWD 7B",
+        "architecture": "qwen_image_21_7B",
+        "group": "qwen_image_2",
+        "qwen21_variant": "turbo",
+        "qwen21_dwd": 4,
+        "accelerated": "native",
+        "description": "Images from text or up to 10 reference images in 8 steps, with the last step writing the pixels directly: no VAE decoding, so it is faster and lighter than Turbo, most at 2K. Pictures are nearly identical to Turbo's, with slightly softer fine textures; masks, outpainting and RGBA are not available.",
+        "URLs": "qwen_image_21_turbo_7B",
+        "modules": [
+            [
+                "https://huggingface.co/DeepBeepMeep/Qwen_image_2/resolve/main/qwen_image_21_turbo_dwd_tail_bf16.safetensors",
+                "https://huggingface.co/DeepBeepMeep/Qwen_image_2/resolve/main/qwen_image_21_turbo_dwd_tail_int8_convrot.safetensors"
+            ]
+        ]
+    },
+    "image_mode": 1,
+    "resolution": "1024x1024",
+    "custom_settings": {"qwen21_kv_cache": "Disabled"},
+    "prompt": "A red fox in fresh snow at sunrise, soft golden light, detailed wildlife photograph.",
+    "negative_prompt": " ",
+    "num_inference_steps": 8,
+    "sample_solver": "qwen21_turbo",
+    "guidance_scale": 1.0,
+    "batch_size": 1,
+    "remove_background_images_ref": 0,
+    "prompt_enhancer": ""
+}

@@ -3,6 +3,7 @@ from shared.gradio.progress import WangpProgress
 import json
 import os
 import traceback
+from html import escape
 from shared.utils.config_store import config_lock, write_config, update_config
 from shared.utils.plugins import INSTALLED_REMOTE_PLUGINS_KEY, WAN2GPPlugin, compare_release_metadata, is_wangp_compatible, normalize_plugin_types, plugin_id_from_url
 from . import discovery
@@ -44,7 +45,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         )
 
     def _build_navigation_html(self):
-        return self.app.app_bar.render()
+        return self.app.app_bar.refresh_default()
 
     def information_cards_html(self):
         catalog = dict(getattr(self, '_community_plugins_cache', None) or {})
@@ -81,10 +82,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
                     return JSON.stringify(Object.assign({ nonce: `${Date.now()}-${Math.random()}` }, data));
                 }
 
-                function makeSortable() {
-                    const root = pluginRoot();
-                    const userPluginList = root.querySelector('#user-plugin-list');
-                    if (!userPluginList) return;
+                function makeSortable(userPluginList) {
                     if (userPluginList.dataset.sortableBound === '1') return;
                     userPluginList.dataset.sortableBound = '1';
 
@@ -157,26 +155,16 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
                     }
                 }
                 
-                function observeUserPluginList() {
-                    const root = pluginRoot();
-                    if (!root) {
-                        setTimeout(observeUserPluginList, 400);
-                        return;
-                    }
-                    if (root.dataset.pluginSortableObserver === '1') {
-                        makeSortable();
-                        return;
-                    }
-                    root.dataset.pluginSortableObserver = '1';
-                    const observer = new MutationObserver(() => {
-                        makeSortable();
-                    });
-                    observer.observe(root, { childList: true, subtree: true });
-                    makeSortable();
+                const root = pluginRoot();
+                if (!root.__wangpPluginDragBound) {
+                    root.__wangpPluginDragBound = true;
+                    // The catalog can replace the list. Bind the current list
+                    // before the first dragstart bubbles to it.
+                    root.addEventListener('dragstart', event => {
+                        const list = event.target.closest?.('#user-plugin-list');
+                        if (list) makeSortable(list);
+                    }, true);
                 }
-                
-                setTimeout(observeUserPluginList, 200);
-                setTimeout(makeSortable, 500);
 
                 window.handlePluginAction = function(button, action) {
                     const pluginItem = button.closest('.plugin-item');
@@ -206,18 +194,58 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
                     if (!restart) window.WanGPAppBar?.order(enabledUserPlugins);
                     const payload = makePayload({ restart: restart, enabled_plugins: enabledUserPlugins });
                     updateGradioInput('save_action_input', payload);
-
-                    if (restart) {
-                        setTimeout(() => {
-                            document.body.innerHTML = "<div style='display:flex;justify-content:center;align-items:center;height:100vh;background-color:#0b0f19;color:#e5e7eb;font-family:sans-serif;text-align:center;'><h2>WanGP is restarting...<br><br>You can safely close this tab.<br>A new tab will open shortly.</h2></div>";
-                            window.open('', '_self', '');
-                            window.close();
-                        }, 1000);
-                    }
                 };
 
                 window.handleRestart = function() {
                     handlePluginOrderSave(true, false);
+                };
+
+                window.waitForPluginRestart = async function(restart) {
+                    if (!restart) {
+                        window.WanGPAppBar?.changed();
+                        return;
+                    }
+                    if (document.getElementById('wangp-plugin-restarting')) return;
+                    const notice = document.createElement('div');
+                    notice.id = 'wangp-plugin-restarting';
+                    notice.setAttribute('role', 'status');
+                    notice.style.cssText = 'position:fixed;inset:0;z-index:10002;display:flex;flex-direction:column;gap:24px;justify-content:center;align-items:center;background:#0b0f19;color:#e5e7eb;font:20px sans-serif;text-align:center';
+                    notice.textContent = 'WanGP is restarting. This page will reconnect automatically.';
+                    document.body.append(notice);
+                    const config = window.gradio_config;
+                    const url = new URL(config.root.replace(/\/$/, '') + '/config', location.href);
+                    // A stopped server cannot send a ready event. Poll only for
+                    // this requested restart, once a second for at most 10 minutes.
+                    const deadline = Date.now() + 600000;
+                    while (Date.now() < deadline) {
+                        await new Promise(resolve => setTimeout(resolve, 1000));
+                        const controller = new AbortController();
+                        const timeout = setTimeout(() => controller.abort(), 3000);
+                        try {
+                            const response = await fetch(url, {cache: 'no-store', signal: controller.signal});
+                            // Authentication sessions expire with the old process.
+                            if (response.status === 401) {
+                                location.reload();
+                                return;
+                            }
+                            if (response.ok) {
+                                const current = await response.json();
+                                if (current.auth_required || (current.app_id != null && current.app_id !== config.app_id)) {
+                                    location.reload();
+                                    return;
+                                }
+                            }
+                        } catch (_) {
+                            // The old listener is gone and its replacement is starting.
+                        } finally {
+                            clearTimeout(timeout);
+                        }
+                    }
+                    notice.textContent = 'WanGP has not reconnected. Check its console for startup errors, then reload this page.';
+                    const reload = document.createElement('button');
+                    reload.textContent = 'Reload Page';
+                    reload.onclick = () => location.reload();
+                    notice.append(reload);
                 };
             }
         """
@@ -251,11 +279,11 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         required_version = required_version.strip() if isinstance(required_version, str) else str(required_version).strip()
         if not required_version or is_wangp_compatible(required_version, self.WanGP_version):
             return required_version, False, ""
-        text = f"Need WanGP v{required_version}"
+        text = f"Need WanGP v{escape(required_version)}"
         return required_version, True, f"<span class='plugin-incompatible-badge' title='{text}'>{text}</span>"
 
     def _requirement_actions_html(self, required_version):
-        return f"<div class='plugin-item-actions'><span class='plugin-requirements-not-met'>Need WanGP v{required_version}</span></div>"
+        return f"<div class='plugin-item-actions'><span class='plugin-requirements-not-met'>Need WanGP v{escape(required_version)}</span></div>"
 
     def _empty_community_message(self, plugin_type):
         if plugin_type is None:
@@ -283,9 +311,6 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         items_html = ""
         for plugin in community_plugins:
             name = plugin.get('name')
-            author = plugin.get('author') or "Unknown"
-            version = plugin.get('version', 'N/A')
-            description = plugin.get('description') or "No description provided."
             type_badges_html = self._build_type_badges_html(plugin)
             url = plugin.get('url')
 
@@ -294,12 +319,11 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             if not name:
                 name = plugin_id_from_url(url) or "Unknown Plugin"
             
-            safe_url = url.replace("'", "\\'")
             required_version, incompatible, incompat_html = self._wan2gp_requirement_html(plugin)
             actions_container_html = self._requirement_actions_html(required_version) if incompatible else f"""
                 <div class="plugin-item-actions">
                     <div class="plugin-action-row">
-                        <button class="plugin-action-btn" onclick="handleStoreInstall(this, '{safe_url}')">Download</button>
+                        <button class="plugin-action-btn" data-plugin-url="{escape(url)}" onclick="handleStoreInstall(this, this.dataset.pluginUrl)">Download</button>
                     </div>
                 </div>
             """
@@ -307,10 +331,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             items_html += f"""
             <div class="plugin-item{' plugin-important' if plugin.get('important') else ''}">
                 {discovery.card_header(dict(plugin, name=name), type_badges_html + incompat_html)}
-                <div class="plugin-item-info">
-                    <span class="version">version {version} by {author}</span>
-                    <span class="description">{description}</span>
-                </div>
+                {discovery.card_metadata(plugin)}
                 {actions_container_html}
             </div>
             """
@@ -334,14 +355,13 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             plugin for plugin in plugins_info
             if not plugin.get('system') and plugin.get('id') not in enabled_user_plugins and (plugin_type is None or plugin_type in normalize_plugin_types(plugin.get('type')))
         ]
-        local_plugins.sort(key=lambda p: (not p.get('important'), (p.get('name') or p.get('id') or '').lower()))
+        local_plugins.sort(key=lambda p: (not (p.get('important') or p.get('id') in FEATURED_APPS), (p.get('name') or p.get('id') or '').lower()))
         if not local_plugins:
             return f"<p style='text-align:center; color: var(--text-color-secondary);'>{self._empty_local_available_message(plugin_type)}</p>"
 
         items_html = ""
         for plugin in local_plugins:
             plugin_id = plugin['id']
-            author = plugin.get('author') or "Unknown"
             type_badges_html = self._build_type_badges_html(plugin)
             is_bundled = not plugin.get('uninstallable', True)
             bundled_badge_html = '<span class="plugin-bundled-badge" title="Included with WanGP, cannot be uninstalled">Included</span>' if is_bundled else ''
@@ -359,14 +379,11 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
                     </div>
                 </div>
             """
-            item_class = ("plugin-item incompatible" if incompatible else "plugin-item") + (" plugin-important" if plugin.get('important') else "")
+            item_class = ("plugin-item incompatible" if incompatible else "plugin-item") + (" plugin-important" if plugin.get('important') or plugin.get('id') in FEATURED_APPS else "")
             items_html += f"""
-            <div class="{item_class}" data-plugin-id="{plugin_id}">
+            <div class="{item_class}" data-plugin-id="{escape(plugin_id)}">
                 {discovery.card_header(plugin, bundled_badge_html + type_badges_html + incompat_html)}
-                <div class="plugin-item-info">
-                    <span class="version">version {plugin['version']} by {author}</span>
-                    <span class="description">{plugin.get('description', 'No description provided.')}</span>
-                </div>
+                {discovery.card_metadata(plugin)}
                 {actions_container_html}
             </div>
             """
@@ -475,7 +492,6 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             for plugin in user_plugins:
                 plugin_id = plugin['id']
                 uninstallable = plugin.get('uninstallable', True)
-                author = plugin.get('author') or "Unknown"
                 type_badges_html = self._build_type_badges_html(plugin)
                 
                 update_notice_html = ''
@@ -485,7 +501,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
                     if compare_release_metadata(remote_entry, plugin) > 0:
                         remote_version = remote_entry.get('version') or remote_entry.get('date') or "unknown"
                         update_notice_html = (
-                            f'<span class="update-available-notice">New version {remote_version} is available !</span>'
+                            f'<span class="update-available-notice">New version {escape(str(remote_version))} is available !</span>'
                         )
                         item_classes.append('update-available')
 
@@ -514,12 +530,9 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
                     actions_container_html = f'<div class="plugin-item-actions">{actions_html}</div>'
                 
                 user_items_html += f"""
-                <div class="plugin-item {' '.join(item_classes)}" data-plugin-id="{plugin_id}" draggable="true">
+                <div class="plugin-item {' '.join(item_classes)}" data-plugin-id="{escape(plugin_id)}" draggable="true">
                     {discovery.card_header(plugin, bundled_badge_html + type_badges_html + update_notice_html + incompat_html)}
-                    <div class="plugin-item-info">
-                        <span class="version">version {plugin['version']} by {author}</span>
-                        <span class="description">{plugin.get('description', 'No description provided.')}</span>
-                    </div>
+                    {discovery.card_metadata(plugin)}
                     {actions_container_html}
                 </div>
                 """
@@ -569,6 +582,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             with gr.Column(visible=False):
                 self.plugin_action_input = gr.Textbox(elem_id="plugin_action_input")
                 self.save_action_input = gr.Textbox(elem_id="save_action_input")
+                self.restart_result = gr.JSON()
                 self.catalog_refresh_input = gr.Textbox(elem_id="app_catalog_refresh")
 
         js = self._get_js_script_html()
@@ -586,7 +600,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         )
 
         # Saving an order changes nothing on this page: the dragged list and the app bar already show it.
-        self.save_action_input.change(fn=self._handle_save_action, inputs=[self.save_action_input], show_progress="hidden").then(fn=None, js=catalog_changed_js)
+        self.save_action_input.change(fn=self._handle_save_action, inputs=[self.save_action_input], outputs=[self.restart_result], show_progress="hidden").success(fn=None, inputs=[self.restart_result], js="restart => { window.waitForPluginRestart(restart); }")
         
         WangpProgress.bind(self.plugin_action_input.change, self._handle_plugin_action_from_json,
             inputs=[self.plugin_action_input],
@@ -681,25 +695,24 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         return result_message
 
     def _save_and_restart(self, enabled_plugins: list):
+        if not callable(self.restart_application):
+            raise gr.Error("Restart hook is unavailable. Please restart WanGP manually.")
         update_config(self.server_config, self.server_config_filename, {"enabled_plugins": enabled_plugins})
         gr.Info("Settings saved. Restarting application...")
-        if callable(getattr(self, "restart_application", None)):
-            self.restart_application()
-            return
-        elif callable(getattr(self, "quit_application", None)):            
-            gr.Warning("Restart hook is unavailable. WAN2GP will now quit. Please start WAN2GP again manually.")
-            self.quit_application()
-            return
+        self.restart_application()
+        return True
 
     def _handle_save_action(self, payload_str: str):
         if not payload_str:
-            return
+            return False
         payload = json.loads(payload_str)
         enabled_plugins = self.server_config.get("enabled_plugins", []) if payload["enabled_plugins"] is None else payload["enabled_plugins"]
         if payload["restart"]:
-            self._save_and_restart(enabled_plugins)
+            return self._save_and_restart(enabled_plugins)
         else:  # a new order needs no restart: the app bar follows it
             update_config(self.server_config, self.server_config_filename, {"enabled_plugins": enabled_plugins})
+            self.app.app_bar.refresh_default()
+            return False
 
     def _install_plugin_and_refresh(self, url, progress=WangpProgress()):
         progress(0, desc="Starting installation...")

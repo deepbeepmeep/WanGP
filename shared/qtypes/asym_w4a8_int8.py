@@ -99,8 +99,9 @@ def _collect_specs(state_dict, metadata=None):
         convrot_group_size = int(config.get("convrot_groupsize", 256))
         if group_size != inferred_group_size:
             raise ValueError(f"W4A8 group size mismatch for '{base}': metadata={group_size}, tensors={inferred_group_size}")
-        if logical_k % group_size != 0 or logical_k % convrot_group_size != 0:
-            raise ValueError(f"Invalid W4A8 grouping for '{base}': K={logical_k}, group={group_size}, ConvRot={convrot_group_size}")
+        if logical_k % group_size != 0 or logical_k % convrot_group_size != 0:  # K counts two 4-bit weights per byte
+            raise ValueError(f"Unsupported quantized checkpoint: '{base}' is not in WanGP's asymmetric W4A8 layout (read as 4-bit weights: K={logical_k}, "
+                             f"group={group_size}, ConvRot={convrot_group_size}). Other formats, such as W6A8, are not supported.")
         if correction is not None and tuple(correction.shape) != (logical_k // group_size, weight.shape[0]):
             raise ValueError(f"Invalid W4A8 correction shape for '{base}': {tuple(correction.shape)}")
         specs.append({"name": base, "weight": weight, "s_rel": s_rel, "s_channel": s_channel, "codebook": codebook,
@@ -122,7 +123,8 @@ def convert_to_quanto(state_dict, default_dtype, verboseLevel=1, detection=None,
     for spec in specs:
         base = spec["name"]
         state_dict[base + ".weight._data"] = state_dict.pop(base + ".weight")
-        state_dict[base + ".weight._s_rel"] = state_dict.pop(base + ".weight_s_rel")
+        s_rel = state_dict.pop(base + ".weight_s_rel")  # relative group scales are E4M3: some exporters store their bytes as U8, which a numeric cast reads as 0-255
+        state_dict[base + ".weight._s_rel"] = s_rel.view(torch.float8_e4m3fn) if s_rel.dtype == torch.uint8 else s_rel
         state_dict[base + ".weight._s_channel"] = state_dict.pop(base + ".weight_s_channel")
         if spec["codebook"] is not None:
             state_dict[base + ".weight._codebook"] = state_dict.pop(base + ".weight_codebook")
@@ -326,9 +328,34 @@ def _w4a8_rows(prepared, weight, bias, first, last):
     return output
 
 
+def w4_kernels():
+    """Whether W4A8 layers run on the WGPKernels W4 GEMM (the INT8 backend is WGPKernels, a library with W4 weights): about 1.25x an INT8
+    layer's time, where the Triton path takes 2-5x as long as the W4 GEMM."""
+    from shared.kernels import int8_backend
+    return int8_backend._backend == "wgpkernels" and getattr(int8_backend._wgp, "w4_supported", lambda: False)()
+
+
+def _wgp_w4(weight, x):
+    """The WGPKernels form of a W4A8 weight for input x (its W4 GEMM decodes the 4-bit weights to their INT8 values in the GEMM, with the
+    activations of WanGP's INT8 ConvRot layers: rotated, INT8 by blocks of 128), or None: another INT8 backend, a library without W4
+    weights, groups other than 16, offsets (correction), a K or a rotation its kernels do not take, or an input they do not take."""
+    from shared.kernels import int8_backend
+    if (not w4_kernels() or weight._group_size != 16
+            or weight._correction is not None or weight.shape[1] % 64 or weight._convrot_group_size not in (16, 64, 256)
+            or weight._s_channel.dtype != torch.float32 or not int8_backend._wgp_supports(x, weight)):
+        return None
+    return int8_backend._wgp.W4Weight(weight._data, weight._s_rel, weight._codebook)
+
+
 def _w4a8_linear(input, weight, bias=None):
     if _is_fake_tensor(input):
         return input.new_empty((*input.shape[:-1], weight.shape[0]))
+    w4 = _wgp_w4(weight, input)
+    if w4 is not None:
+        from shared.kernels import int8_backend
+        x = input.reshape(-1, input.shape[-1])
+        bias = None if bias is None else bias.to(x.dtype)
+        return int8_backend._wgp_linear(x, w4, weight._s_channel, bias, weight._convrot_group_size, False).reshape(*input.shape[:-1], weight.shape[0])
     prepared = _prepare_w4a8_input(input, weight)
     return _w4a8_rows(prepared, weight, bias, 0, weight.shape[0]).reshape(*input.shape[:-1], weight.shape[0])
 
@@ -515,10 +542,49 @@ class _W4A8RowProjection:
     def rows(module, prepared, start, stop):
         return _w4a8_rows(prepared, module.weight, module.bias, start, stop)
 
+    @staticmethod
+    def slice_input(prepared, start, stop):  # rows of the input (offload.linear_input_rows): activations quantized per row
+        activation, activation_scale, correction_input, dtype = prepared
+        return activation[start:stop], activation_scale[start:stop], None if correction_input is None else correction_input[start:stop], dtype
+
+
+class _W4A8WgpRowProjection:
+    """MMGP row ranges of W4A8 layers computed with the WGPKernels W4 GEMM (_wgp_w4): the input is prepared once (rotated and quantized for
+    the path chosen with the first module's weight) for the modules of the same rotation and output width; each range of output rows is the
+    GEMM of a view of the packed weight rows."""
+    @staticmethod
+    def supports(module, x):
+        weight = getattr(module, "weight", None)
+        return (isinstance(weight, AsymW4A8Int8WeightTensor) and not _is_fake_tensor(x) and x.is_contiguous() and x.data_ptr() % 16 == 0
+                and _wgp_w4(weight, x) is not None)
+
+    @staticmethod
+    def key(module):
+        return "wgp_w4a8", module.weight._convrot_group_size, module.out_features
+
+    @staticmethod
+    def prepare(module, x):
+        from shared.kernels import int8_backend
+        weight = module.weight
+        path = int8_backend._wgp.choose_path(x, _wgp_w4(weight, x), weight._s_channel, None, weight._convrot_group_size)
+        return int8_backend._wgp.prepare(x, weight._convrot_group_size, path)
+
+    @staticmethod
+    def rows(module, prepared, start, stop):
+        from shared.kernels import int8_backend
+        weight, bias = module.weight, module.bias
+        w4 = int8_backend._wgp.W4Weight(weight._data[start:stop], weight._s_rel[start:stop], weight._codebook)
+        return int8_backend._wgp.linear_prepared(prepared, w4, weight._s_channel[start:stop], None if bias is None else bias[start:stop].to(prepared.dtype))
+
+    @staticmethod
+    def slice_input(prepared, start, stop):  # rows of the input (offload.linear_input_rows): activations quantized per row and block
+        return prepared.rows(start, stop)
+
 
 from mmgp import offload
 
 _W4A8_ROW_PROJECTION = _W4A8RowProjection()
 offload.register_row_projection(_W4A8_ROW_PROJECTION)
+offload.register_row_projection(_W4A8WgpRowProjection())  # registered last: asked first
 
 __all__ = ["AsymW4A8Int8WeightTensor", "QLinearAsymW4A8Int8", "convert_to_quanto", "detect"]
