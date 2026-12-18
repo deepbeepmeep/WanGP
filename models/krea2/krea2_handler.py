@@ -85,12 +85,13 @@ class family_handler:
         if edit:
             result.update({
                 "specialities": [{"name": "identity-preserving edits", "aliases": ["identity preservation"]}, {"name": "subject placement"}],
-                "infos": "Edit images with the built-in Identity Edit LoRA by combining the Text Prompt (`prompt`) with Reference Images (`image_refs`). One reference supplies the image to edit; with two, use the scene first and the person or object second, and identify their roles in the prompt. Reference mode `KI` keeps the first image as the main scene; `I` treats references as people or objects. Text-only generation is also available.\n\nInpainting combines a Control Image and mask with the prompt; choose Masked Denoising or a LanPaint method. A Control Image is placed before other references, so it becomes image 1 in the prompt. Outpainting extends the source canvas using the selected margins. Enable background removal only for references whose surrounding scene should be discarded.",
+                "infos": "Edit images with the built-in Identity Edit LoRA by combining the Text Prompt (`prompt`) with Reference Images (`image_refs`). One reference supplies the image to edit; with two, use the scene first and the person or object second, and identify their roles in the prompt. Reference mode `KI` keeps the first image as the main scene; `I` treats references as people or objects. Text-only generation is also available.\n\nInpainting combines a Control Image and mask with the prompt; choose Masked Denoising or a LanPaint method. The Control Image is image 1. Select People / Objects to add one reference as image 2. Outpainting extends the source canvas using the selected margins. Enable background removal only for references whose surrounding scene should be discarded.",
                 "prompt_infos": 'Use a short, direct editing instruction and name what must remain unchanged. For example: "Change the car to matte black; keep its shape, camera angle, lighting and surroundings." For two-image composition: "Place the person from image 2 at the table in image 1; preserve their face and clothing, and match the scene lighting." Image numbers follow input order, including a Control Image placed first.\n\nState identity, pose, clothing or background constraints explicitly when they matter. For inpainting, identify the replacement inside the mask; for outpainting, describe the scene continuing into the new area. Quote exact visible text. For text-only generation, describe the finished image instead of referring to a source.',
-                "deepy_infos": "Identity Edit combines `prompt` and ordered `image_refs`: one source, or scene first + person/object second. `KI` keeps the first image as the main scene; `I` uses people/objects. A Control Image is prepended as image 1. Inpainting uses source + mask with Masked Denoising or LanPaint; outpainting extends the canvas. Text-only generation is supported.",
+                "deepy_infos": "Identity Edit combines `prompt` and ordered `image_refs`: one source, or scene first + person/object second. `KI` keeps the first image as the main scene; `I` uses people/objects. Inpainting uses a Control Image (image 1) and mask with Masked Denoising or LanPaint. Add `I` to include one optional reference as image 2. Outpainting extends the canvas. Text-only generation is supported.",
                 "deepy_prompt_infos": "Give a direct edit instruction and preservation constraints: 'Place the person from image 2 at the table in image 1; keep their face/clothing and match scene lighting.' Number inputs in order, including any Control Image first. Describe masked replacements or continuation into outpainted margins; quote exact lettering. Text-only: describe the finished image.",
                 "inpaint_support": True,
                 "inpaint_video_prompt_type": "VAG",
+                "inpaint_with_image_ref": True,
                 "image_ref_choices": {
                     "choices": [
                         ("None",""),
@@ -230,6 +231,8 @@ class family_handler:
         if base_model_type in (_RAW_EDIT_MODEL_TYPE, _TURBO_EDIT_MODEL_TYPE):
             max_refs = 1 if inputs.get("image_mode") == 2 else 2
             if len(inputs.get("image_refs") or []) > max_refs:
+                if max_refs == 1:
+                    return "Krea 2 Edit inpainting uses the Control Image as image 1 and supports one additional Reference Image."
                 return "Krea 2 Edit supports at most two Reference Images."
         model_mode_int = family_handler.normalize_lanpaint_strengths(inputs)
         if inputs.get("denoising_strength", 1) < 1 and model_mode_int != 0:

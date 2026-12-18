@@ -4,8 +4,11 @@ from __future__ import annotations
 import html
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any, Callable
 
 import gradio as gr
@@ -20,7 +23,7 @@ from shared.gradio import assistant_chat
 _TEMPLATE_TOOL_LAYOUT = deepy_ui_settings.TEMPLATE_TOOL_LAYOUT
 _TEMPLATE_TOOL_ORDER = tuple(tool_name for row in _TEMPLATE_TOOL_LAYOUT for tool_name in row)
 _TEMPLATE_TOOL_UI_KEY = deepy_ui_settings.TEMPLATE_TOOL_UI_KEY
-_TEMPLATE_ADD_SELECTION_ERROR = "Please Select User Settings in the Lora / Settings Dropdown Box"
+_TEMPLATE_ADD_SELECTION_ERROR = "Select your saved settings in the preset list at the top of the generator first (type a name and press Save there to create them), then press + again"
 _TEMPLATE_DELETE_BUILTIN_ERROR = "You cant delete a Built in Template"
 _TEMPLATE_CAPTURE_JS = """() => {
   const selection = window.WAC && typeof window.WAC.getWanGpSettingsSelection === 'function'
@@ -620,7 +623,13 @@ def bind_deepy_chat_ui(
 
         session = get_or_create_assistant_session(state_value)
         try:
-            prefill_tokens, replay_stream = handlers.prefill_restored_session_context(state_value, replay_pending=True)
+            updates = SimpleQueue()
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="Deepy session prefill") as worker:
+                result = worker.submit(copy_context().run, handlers.prefill_restored_session_context, state_value, replay_pending=True, on_status=updates.put)
+                result.add_done_callback(lambda _: updates.put(None))
+                for event in iter(updates.get, None):
+                    yield event, gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
+                prefill_tokens, replay_stream = result.result()
         except Exception as exc:
             reason = str(exc).strip() or exc.__class__.__name__
             warning = f"Deepy session could not be restored: {reason}"

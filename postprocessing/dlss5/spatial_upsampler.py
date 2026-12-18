@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from postprocessing import spatial_upsamplers as api
-from .runtime import DEPTH_RESOLUTION_DIVISORS, MOTION_VECTOR_METHODS, NR_MODES, USE_DEPTH_GUIDE, configure_depth_estimator, neural_render, release_flow_model, unavailable_reason
+from .runtime import DEPTH_RESOLUTION_DIVISORS, MOTION_VECTOR_METHODS, NR_MODES, USE_DEPTH_GUIDE, NeuralRenderStream, configure_depth_estimator, neural_render, release_flow_model, unavailable_reason, validate_nr_dimensions
 
 
 class DLSS5SpatialUpsampler(api.SimpleScaleSuffixMixin):
@@ -31,6 +31,14 @@ class DLSS5SpatialUpsampler(api.SimpleScaleSuffixMixin):
 
     def config(self):
         return api.read_config_section(self.server_config, self)
+
+    def query_checkpoint_inventory(self):
+        from preprocessing.processors import depth_checkpoint_inventory, query_preprocessor_download_def
+
+        if USE_DEPTH_GUIDE:
+            for entry in depth_checkpoint_inventory():
+                yield {"name": "DLSS 5", "variant": f"{entry['name']} {entry['variant']}", "download_defs": entry["download_defs"]}
+        yield {"name": "DLSS 5", "variant": "RAFT Optical Flow", "download_defs": [query_preprocessor_download_def("flow")]}
 
     def query_download_defs(self, enabled_only=True):
         from preprocessing.processors import query_preprocessor_download_def
@@ -66,6 +74,7 @@ class DLSS5SpatialUpsampler(api.SimpleScaleSuffixMixin):
         label = "DLSS 5 Neural Rendering" + (f" ({reason})" if reason else "")
         return {
             "name": "DLSS 5 Neural Rendering",
+            "realtime": True,
             "upsampler_types": (api.UPSAMPLER_TYPE_POSTPROCESSING,),
             "media": ("video", "image"),
             "profile": api.UPSAMPLER_PROFILE_VIDEO,
@@ -78,9 +87,14 @@ class DLSS5SpatialUpsampler(api.SimpleScaleSuffixMixin):
             "postprocessing_category": api.POSTPROCESSING_CATEGORY_UPSAMPLER,
             "description": "DLSS 5 Neural Rendering. At x1 it refines at native resolution; higher modes refine and upscale. Requires Windows and a compatible NVIDIA RTX GPU. WSL can use the Windows worker through Windows interoperability; this is not native Linux Neural Rendering.",
             "method_parameters": {cls.METHOD: [
-                {"name": "spatial_upsampler_dlss_strength", "setting": "intensity", "type": "number", "component": "slider", "ui": (api.PARAMETER_UI_POSTPROCESSING, api.PARAMETER_UI_LATE_POSTPROCESSING, api.PARAMETER_UI_MEDIA_FLOW), "required": False, "default": 1.0, "minimum": 0.0, "maximum": 2.0, "step": 0.05, "label": "DLSS 5 NR Intensity", "description": "Controls the native Neural Rendering intensity. 1 is the native default; values up to 2 strengthen the effect."},
+                {"name": "dlss_strength", "setting": "intensity", "type": "number", "component": "slider", "ui": (api.PARAMETER_UI_POSTPROCESSING, api.PARAMETER_UI_LATE_POSTPROCESSING, api.PARAMETER_UI_MEDIA_FLOW), "required": False, "default": 1.0, "minimum": 0.0, "maximum": 2.0, "step": 0.05, "label": "DLSS 5 NR Intensity", "description": "Controls the native Neural Rendering intensity. 1 is the native default; values up to 2 strengthen the effect."},
             ]},
         }
+
+    def query_chunking(self, spatial_upsampling):
+        """How a long video goes through this upsampler a chunk at a time (postprocessing.chunking)."""
+        from postprocessing.system_upsampler_handler import DLSS5_HANDLER
+        return DLSS5_HANDLER
 
     def validate_upsampling(self, spatial_upsampling, image_mode):
         split = self.split_value(spatial_upsampling)
@@ -89,6 +103,13 @@ class DLSS5SpatialUpsampler(api.SimpleScaleSuffixMixin):
         reason = unavailable_reason(temporal=False)
         return f"DLSS 5 Neural Rendering is unavailable: {reason}. See docs/DLSS5.md." if reason else ""
 
+    def validate_request(self, value, context):
+        size = context.input_size()
+        if size is None:
+            return ""
+        _, scale = self.split_value(value)
+        return validate_nr_dimensions(*size, scale)
+
     def upscale(self, sample, spatial_upsampling, *, still_image=False, intensity=1.0, abort_callback=None, progress_callback=None, **kwargs):
         error = self.validate_upsampling(spatial_upsampling, int(still_image))
         if error:
@@ -96,6 +117,17 @@ class DLSS5SpatialUpsampler(api.SimpleScaleSuffixMixin):
         config = self.config()
         output = neural_render(sample, self.split_value(spatial_upsampling)[1], still_image=still_image, depth_resolution=config["depth_resolution"], motion_vector=config["motion_vector"], intensity=intensity, abort_callback=abort_callback, progress_callback=progress_callback)
         return output, None
+
+    def open_stream(self, spatial_upsampling, width, height, fps, parameter_values=None):
+        """A stream of frames a model renders through DLSS 5 itself, a chunk at a time (postprocessing.model_upsampling)."""
+        scale = self.split_value(spatial_upsampling)[1]
+        error = self.validate_upsampling(spatial_upsampling, 0) or validate_nr_dimensions(width, height, scale)
+        if error:
+            raise RuntimeError(error)
+        config = self.config()
+        # (a live stream: no depth model beside the model making the frames, whose VRAM plan it would upset)
+        return NeuralRenderStream(width, height, scale, depth_resolution=config["depth_resolution"], motion_vector=config["motion_vector"], intensity=float((parameter_values or {}).get("intensity", 1.0)),
+                                  estimate_depth=False)
 
     def release_vram(self):
         release_flow_model()

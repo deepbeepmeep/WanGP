@@ -2,8 +2,10 @@ from shared.utils.phase_progress import text_encoding_prompts
 import os
 os.environ["TOKENIZERS_PARALLELISM"] = "False"
 
+import math
 import torch
-from tqdm import tqdm 
+from mmgp import runtime
+from tqdm import tqdm
 
 from .models.utils import fast_sta_nabla
 import torchvision.transforms.functional as F
@@ -96,7 +98,7 @@ def get_velocity(
     joint_pass=False,
 ):
     with torch._dynamo.utils.disable_cache_limit():
-        if joint_pass and abs(guidance_weight - 1.0) > 1e-6:
+        if joint_pass and abs(guidance_weight - 1.0) > 1e-6 and runtime.joint_pass_useful(dit, x.numel() // x.shape[-1] // math.prod(dit.patch_size), dit.model_dim):
             outputs = dit(
                 [x, x],
                 [text_embeds["text_embeds"], null_text_embeds["text_embeds"]],
@@ -261,6 +263,12 @@ def encode_video(data, vae, image_vae): # batch, channels, time, h, w
     return data.permute(0, 2, 3, 4, 1) # batch, time, h, w, channels
 
 
+
+def _video_bytes(frames):
+    """Decoded frames as Kandinsky 5's bytes: ((x clamped to [-1, 1]) + 1) * 127.5, truncated, in the decoder's dtype."""
+    return ((frames.clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8)
+
+
 def generate_sample(
     shape,
     caption,
@@ -293,11 +301,8 @@ def generate_sample(
         type_of_content = "video"
 
     with torch.no_grad(), text_encoding_prompts(sum((type_of_content, p) not in text_embedder.text_encoder_cache._entries for p in dict.fromkeys([caption, negative_caption]))):
-        bs_text_embed, text_cu_seqlens, attention_mask = text_embedder.encode(
-            [caption], type_of_content=type_of_content
-        )
-        bs_null_text_embed, null_text_cu_seqlens, null_attention_mask = text_embedder.encode(
-            [negative_caption], type_of_content=type_of_content
+        (bs_text_embed, text_cu_seqlens, attention_mask), (bs_null_text_embed, null_text_cu_seqlens, null_attention_mask) = text_embedder.encode_each(
+            [caption, negative_caption], type_of_content=type_of_content
         )
 
     for key in bs_text_embed:
@@ -358,8 +363,7 @@ def generate_sample(
             )
             images = images.to(device=vae_device)
             images = (images / vae.config.scaling_factor).permute(0, 4, 1, 2, 3)
-            images = vae.decode(images).sample
-            images = ((images.clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8)
+            images = vae.decode(images, to_ram=_video_bytes).sample  # (the bytes, in RAM, piece by piece)
 
 
     return images
@@ -414,11 +418,8 @@ def generate_sample_ti2i(
         img = torch.cat([img, edit_latent],dim=-1)
     
     with torch.no_grad(), text_encoding_prompts(2 if image is not None else sum((type_of_content, p) not in text_embedder.text_encoder_cache._entries for p in dict.fromkeys([caption, negative_caption]))):
-        bs_text_embed, text_cu_seqlens, attention_mask = text_embedder.encode(
-            [caption], type_of_content=type_of_content, images=image
-        )
-        bs_null_text_embed, null_text_cu_seqlens, null_attention_mask = text_embedder.encode(
-            [negative_caption], type_of_content=type_of_content, images=image
+        (bs_text_embed, text_cu_seqlens, attention_mask), (bs_null_text_embed, null_text_cu_seqlens, null_attention_mask) = text_embedder.encode_each(
+            [caption, negative_caption], type_of_content=type_of_content, images=image
         )
 
     for key in bs_text_embed:
@@ -481,8 +482,10 @@ def generate_sample_ti2i(
             images = (images / vae.config.scaling_factor).permute(0, 4, 1, 2, 3)
             if image_vae:
                 images = images[:,:,0]
-            images = vae.decode(images).sample
-            images = ((images.clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8)
+                images = vae.decode(images).sample
+                images = _video_bytes(images)
+            else:
+                images = vae.decode(images, to_ram=_video_bytes).sample  # (the bytes, in RAM, piece by piece)
 
 
     return images
@@ -520,11 +523,8 @@ def generate_sample_i2v(
         type_of_content = "video"
         
     with torch.no_grad(), text_encoding_prompts(sum((type_of_content, p) not in text_embedder.text_encoder_cache._entries for p in dict.fromkeys([caption, negative_caption]))):
-        bs_text_embed, text_cu_seqlens, attention_mask = text_embedder.encode(
-            [caption], type_of_content=type_of_content
-        )
-        bs_null_text_embed, null_text_cu_seqlens, null_attention_mask = text_embedder.encode(
-            [negative_caption], type_of_content=type_of_content
+        (bs_text_embed, text_cu_seqlens, attention_mask), (bs_null_text_embed, null_text_cu_seqlens, null_attention_mask) = text_embedder.encode_each(
+            [caption, negative_caption], type_of_content=type_of_content
         )
 
     for key in bs_text_embed:
@@ -591,8 +591,7 @@ def generate_sample_i2v(
             )
             images = images.to(device=vae_device)
             images = (images / vae.config.scaling_factor).permute(0, 4, 1, 2, 3)
-            images = vae.decode(images).sample
-            images = ((images.clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8)
+            images = vae.decode(images, to_ram=_video_bytes).sample  # (the bytes, in RAM, piece by piece)
 
 
     return images

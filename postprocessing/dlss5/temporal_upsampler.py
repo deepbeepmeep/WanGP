@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from postprocessing import spatial_upsamplers as spatial_api
 from postprocessing import temporal_upsamplers as api
-from .runtime import DLSSG_LINUX, dlssg_capabilities, frame_generate, is_rtx_50_series, release_flow_model, unavailable_reason
+from .runtime import DLSSG_LINUX, FrameGenerationStream, dlssg_capabilities, frame_generate, is_rtx_50_series, release_flow_model, unavailable_reason
 from .spatial_upsampler import DLSS5SpatialUpsampler
 
 
@@ -18,6 +18,11 @@ class DLSSGTemporalUpsampler(api.SimpleScaleSuffixMixin):
 
     def config(self):
         return DLSS5SpatialUpsampler.normalize_config_section(spatial_api.read_config_section_by_key(self.server_config, "dlss5"))
+
+    def query_checkpoint_inventory(self):
+        from preprocessing.processors import query_preprocessor_download_def
+
+        return [{"name": "DLSS 5", "variant": "Frame Generation - RAFT Optical Flow", "download_defs": [query_preprocessor_download_def("flow")]}]
 
     def query_download_defs(self, enabled_only=True):
         from preprocessing.processors import query_preprocessor_download_def
@@ -53,6 +58,7 @@ class DLSSGTemporalUpsampler(api.SimpleScaleSuffixMixin):
         label = "DLSS Frame Generation" + (f" ({reason})" if reason else "")
         return {
             "name": "DLSS Frame Generation",
+            "realtime": True,
             "config_key": "dlssg",
             "pos": 10_000,
             "method_pos": {self.METHOD: 10_000},
@@ -61,6 +67,11 @@ class DLSSGTemporalUpsampler(api.SimpleScaleSuffixMixin):
             "default_temporal_upsampling": "dlssg*2",
             "description": "NVIDIA DLSS Frame Generation using video motion estimation. Linux supports experimental x2 with the NVIDIA Vulkan driver and a compatible RTX GPU. Windows supports x2-x4 and capability-gated x5/x6 on RTX 50 series, and requires Windows 11, HAGS, and RTX 40 or newer.",
         }
+
+    def query_chunking(self, temporal_upsampling):
+        """How a long video goes through this upsampler a chunk at a time (postprocessing.chunking)."""
+        from postprocessing.system_upsampler_handler import DLSSG_HANDLER
+        return DLSSG_HANDLER
 
     def validate_upsampling(self, temporal_upsampling, *, source_is_image=False):
         split = self.split_value(temporal_upsampling)
@@ -90,6 +101,13 @@ class DLSSGTemporalUpsampler(api.SimpleScaleSuffixMixin):
             raise RuntimeError(error)
         scale = int(self.split_value(temporal_upsampling)[1])
         return frame_generate(sample, previous_last_frame, fps, scale, motion_vector=self.config()["motion_vector"], abort_callback=abort_callback, progress_callback=progress_callback)
+
+    def open_stream(self, temporal_upsampling, width, height, fps, parameter_values=None):
+        """A stream of frames a model interpolates through DLSS Frame Generation itself, a chunk at a time (postprocessing.model_upsampling)."""
+        error = self.validate_upsampling(temporal_upsampling)
+        if error:
+            raise RuntimeError(error)
+        return FrameGenerationStream(width, height, fps, int(self.split_value(temporal_upsampling)[1]), motion_vector=self.config()["motion_vector"])
 
     def release_vram(self):
         release_flow_model()

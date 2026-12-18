@@ -1,4 +1,5 @@
-from shared.utils.phase_progress import text_encoding_progress
+from functools import partial
+from shared.utils.layerwise_encoding import encode_together
 import os
 from functools import lru_cache
 from typing import List
@@ -98,24 +99,20 @@ class Qwen3Embedder(nn.Module):
 
             model_inputs = self.tokenizer(
                 text,
-                return_tensors="pt",
                 padding="max_length",
                 truncation=True,
                 max_length=self.max_length,
             )
-            all_input_ids.append(model_inputs["input_ids"])
-            all_attention_masks.append(model_inputs["attention_mask"])
+            all_input_ids.append(torch.tensor(model_inputs["input_ids"], dtype=torch.long, device="cpu").unsqueeze(0))
+            all_attention_masks.append(torch.tensor(model_inputs["attention_mask"], dtype=torch.long, device="cpu").unsqueeze(0))
 
-        input_ids = torch.cat(all_input_ids, dim=0).to(self.model.device)
-        attention_mask = torch.cat(all_attention_masks, dim=0).to(self.model.device)
+        device = runtime.execution_device(self.model)
+        input_ids = torch.cat(all_input_ids, dim=0).to(device)
+        attention_mask = torch.cat(all_attention_masks, dim=0).to(device)
 
-        with text_encoding_progress(self.model.model.layers, prompt_count=len(txt)):
-            output = self.model.model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                output_hidden_states=True,
-                use_cache=False,
-            )
+        def encode(row):
+            output = self.model.model(input_ids=input_ids[row:row + 1], attention_mask=attention_mask[row:row + 1], output_hidden_states=True, use_cache=False)
+            return torch.stack([output.hidden_states[k] for k in OUTPUT_LAYERS], dim=1)
 
-        out = torch.stack([output.hidden_states[k] for k in OUTPUT_LAYERS], dim=1)
+        out = torch.cat(encode_together([partial(encode, row) for row in range(len(txt))], self.model.model.layers, hidden_states=OUTPUT_LAYERS))
         return rearrange(out, "b c l d -> b l (c d)")

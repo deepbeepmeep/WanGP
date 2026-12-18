@@ -2,6 +2,7 @@
 <!-- Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) -->
 <html lang="en">
 <head>
+  <script defer src="diagnostics/panel.js"></script>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="theme-color" content="#0c4b69">
@@ -14,10 +15,13 @@
   <link rel="stylesheet" href="assets/app.css">
   <link rel="stylesheet" href="assets/image_zoom.css">
   <link rel="stylesheet" href="assets/workspaces.css">
+  <link rel="stylesheet" href="assets/app_player.css">
+  <!-- PAGE GPU -->
   <script defer src="assets/transport.js"></script>
   <script defer src="assets/form_sync.js"></script>
   <script defer src="assets/workspaces.js"></script>
   <script defer src="assets/media_view.js"></script>
+  <script defer src="assets/app_player.js"></script>
   <script defer src="assets/image_zoom.js"></script>
   <script defer src="assets/mesh_viewer.js"></script>
   <script defer src="assets/app.js"></script>
@@ -55,7 +59,7 @@
     </section>
     <section id="audio-view" class="view gallery-view" aria-label="Audio" hidden>
       <div class="gallery-browser">
-      <div class="gallery-header"><div><h1>Audio</h1><p>Voices, music and sound references.</p></div><label class="upload-button">＋ Import<input id="audio-upload" type="file" accept="audio/*" multiple hidden></label></div>
+      <div class="gallery-header"><div><h1>Audio</h1><p>Voices, music and sound references.</p></div><label class="upload-button">＋ Import<input id="audio-upload" type="file" accept=".wav,.mp3,.aac,.flac,.m4a,.ogg,.opus,.wma" multiple hidden></label></div>
       <div id="audio-gallery" class="media-grid audio-grid"></div>
       </div>
       <div class="gallery-divider" role="separator" tabindex="0" aria-label="Resize audio gallery and information panes" aria-orientation="horizontal" aria-valuemin="20" aria-valuemax="80" aria-valuenow="50"><button class="gallery-details-toggle" type="button" aria-label="Hide media information" title="Hide media information" aria-expanded="true" aria-controls="audio-details"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button></div>
@@ -70,14 +74,19 @@
       <section id="mesh-details" class="gallery-details" aria-label="Selected 3D asset information"><h2>Media information</h2><iframe id="mesh-info" title="Selected 3D asset details" sandbox></iframe></section>
     </section>
     <section id="settings-view" class="view settings-view" aria-label="Deepy settings" hidden>
-      <header class="settings-header"><h1>Settings</h1><p>Choose defaults and existing settings templates for Deepy.</p></header>
+      <header class="settings-header"><h1>Settings</h1><p>Choose defaults and existing settings templates for Deepy.</p><button type="button" data-performance-diagnostics="Deepy">Performance Diagnostics</button></header>
       <div class="settings-tabs" role="tablist" aria-label="Settings categories">
         <button id="properties-tab" type="button" role="tab" data-settings-tab="properties" aria-controls="properties-settings" aria-selected="true">Default properties</button>
         <button id="templates-tab" type="button" role="tab" data-settings-tab="templates" aria-controls="templates-settings" aria-selected="false" tabindex="-1">Settings templates</button>
       </div>
       <form id="deepy-settings-form">
         <div class="settings-panels">
-          <section id="properties-settings" role="tabpanel" aria-labelledby="properties-tab"><div id="property-mode"></div><div id="property-fields" class="settings-fields"></div></section>
+          <section id="properties-settings" role="tabpanel" aria-labelledby="properties-tab">
+            <label class="chat__compact-preference" title="Collapse each turn by default, keeping generated media and the latest statement visible. Shared between Gradio and the Web app.">
+              <input type="checkbox" data-deepy-compact-actions checked><span>Compacted View of Thoughts and Actions</span><span role="alert"></span>
+            </label>
+            <div id="property-mode"></div><div id="property-fields" class="settings-fields"></div>
+          </section>
           <section id="templates-settings" role="tabpanel" aria-labelledby="templates-tab" hidden><p>Select the existing settings template used by each tool.</p><div id="template-fields" class="settings-fields"></div></section>
         </div>
         <footer class="settings-footer"><span id="settings-status" role="status"></span><button id="save-settings" type="submit" disabled>Save settings</button></footer>

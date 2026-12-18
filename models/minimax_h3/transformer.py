@@ -17,6 +17,8 @@ from shared.utils.media_control import inference_checkpoint
 # Modified for WanGP: raw-checkpoint names, MMGP QKV splitting/offload, pruned
 # AdaLN curves, shared attention backends, chunked FFNs, and early tensor release.
 
+from bisect import bisect_right
+import contextlib
 import math
 import time
 
@@ -28,12 +30,13 @@ from tqdm import tqdm
 from shared import attention_kit
 from shared.attention import pay_attention
 
+from .hyperflow import LORA_ADALN_PREFIX, DroppedBlock, row_runs, two_time_rows
 from .interrupt import GenerationInterrupted
 from shared.kernels import ops as kernels
 from shared.utils.lora_mapping import convert_lora_keys
-from .pdd import MiniMaxH3ParallelHead
-from .sol_attention import MiniMaxH3SolAttention
-from mmgp import cuda_graphs
+from shared.utils.pdd import ParallelHead
+from shared.sol_core import Layout as SolLayout
+from mmgp import cuda_graphs, offload, runtime
 from .components.packing import (
     MINIMAX_H3_AUDIO_TAG,
     MINIMAX_H3_KEYFRAME_NOISE_AUG,
@@ -74,15 +77,15 @@ def _keyframe_timesteps(keyframes, rows_per_frame):
     return spans
 
 
-def _grouped_video_timestep_rows(timestep, timestep_indices, video_start, target_video_rows, fixed_rows, active):
-    current_row = int(timestep_indices[video_start])
-    if not active or not fixed_rows:
+def _grouped_video_timestep_rows(timestep, timestep_indices, video_slot, video_start, target_video_rows, fixed_rows):
+    current_row = int(timestep_indices[video_slot])
+    if not fixed_rows:
         return timestep, timestep_indices, current_row, [(video_start, video_start + target_video_rows,
                                                           current_row * 3 + MINIMAX_H3_VIDEO_TAG)]
     timestep_count = timestep.shape[0]
     timestep, remap = torch.unique(torch.cat((timestep, timestep.new_tensor([VISUAL_COND_TIMESTEP]))), sorted=True, return_inverse=True)
     timestep_indices = remap[:timestep_count][timestep_indices]
-    current_row, fixed_row = int(timestep_indices[video_start]), int(remap[-1])
+    current_row, fixed_row = int(timestep_indices[video_slot]), int(remap[-1])
     head_rows = [(0, fixed_rows, fixed_row)]
     block_rows = [(video_start, video_start + fixed_rows, fixed_row * 3 + MINIMAX_H3_VIDEO_TAG)]
     if fixed_rows < target_video_rows:
@@ -101,7 +104,85 @@ def _frame_video_timestep_rows(timestep, timestep_indices, sigma_video, target_v
     frame_rows = remap[-frame_timesteps.numel():]
     rows_per_frame = target_video_rows // frame_timesteps.numel()
     head_rows = [(index * rows_per_frame, (index + 1) * rows_per_frame, int(row)) for index, row in enumerate(frame_rows)]
-    return timestep, timestep_indices, head_rows, frame_rows
+    return timestep, timestep_indices, head_rows
+
+
+def _modulation_layout(layout, indices, cuts):
+    """Cache CPU spans by the packed roles and any extra boundaries where video timing can change."""
+    cache = layout.__dict__.setdefault("_modulation_layouts", {})
+    key = (indices, cuts)  # build_row_timesteps reuses the same CPU indices for each keyframe layout
+    if key not in cache:
+        tags = layout.token_tags.clamp_min(0)
+        segments = row_runs(indices * 3 + tags, 0, layout.sequence_length)
+        starts = sorted({start for start, _, _ in segments}.union(cuts))
+        cache[key] = starts, indices[starts], tags[starts], segments
+    return cache[key]
+
+
+def _timestep_plan(layout, sigma_video, sigma_audio, payload, latent_t, rows_per_frame, audio_t, hyperflow, forecasting):
+    """Plan AdaLN and both heads on the CPU. Dynamic remaps only need one representative per constant run."""
+    length = layout.sequence_length
+    video_rows = latent_t * rows_per_frame
+    video_start = length - video_rows
+    audio_index = video_start - audio_t * 2 + min(layout.num_target_condition_audio_latents, max(audio_t - 1, 0))
+    keyframes = _keyframe_timesteps(payload.get("keyframes"), rows_per_frame)
+    grouped = payload.get("target_video_order") is not None
+    fixed = payload.get("target_video_fixed_rows", 0) if grouped and payload.get("target_video_mask_active") else 0
+    per_frame = not grouped and sigma_video.numel() == latent_t and (latent_t > 1 or not forecasting)
+    if not (fixed or per_frame or hyperflow):
+        # The table has a fixed order even when two roles happen to have equal times.
+        # A nearly clean anchor must not set the prefix's noise level.
+        video_time = 1.0 - (sigma_video[0] if sigma_video.numel() == 1 else sigma_video.max())
+        timestep, indices = build_row_timesteps(
+            layout, video_time, 1.0 - sigma_audio.flatten()[0], video_time.clamp_min(VISUAL_COND_TIMESTEP),
+            AUDIO_COND_TIMESTEP, keyframe_timesteps=keyframes)
+        _, _, _, segments = _modulation_layout(layout, indices, ())
+        if grouped:  # an inactive mask still uses the first target row for the whole video
+            segments = [seg for seg in segments if seg[0] < video_start]
+            segments.append((video_start, length, int(indices[video_start]) * 3 + MINIMAX_H3_VIDEO_TAG))
+        return timestep, None, int(indices[video_start]), int(indices[audio_index]), segments
+
+    # These variants sort by actual times. Read the small schedule together, before projecting the input.
+    schedule = [sigma_video, sigma_audio.flatten()[:1]]
+    if hyperflow:
+        schedule.extend(value.reshape(1) for value in payload["endpoint_sigmas"])
+    times = torch.cat(schedule).cpu()
+    sigma_video = times[:sigma_video.numel()]
+    video_time = float(1.0 - sigma_video.max())
+    condition_time = max(video_time, VISUAL_COND_TIMESTEP)
+    timestep, indices = build_row_timesteps(
+        layout, video_time, float(1.0 - times[sigma_video.numel()]), condition_time, AUDIO_COND_TIMESTEP, keyframe_timesteps=keyframes)
+    cuts = ()
+    if hyperflow:
+        if per_frame:
+            cuts = tuple(range(video_start, length, rows_per_frame))
+        else:
+            cuts = (video_start, video_start + fixed) if 0 < fixed < video_rows else (video_start,)
+    starts, rows, tags, _ = _modulation_layout(layout, indices, cuts)
+    video_slot = bisect_right(starts, video_start) - 1
+    video_head = int(rows[video_slot])
+    overrides = []
+    if grouped:
+        timestep, rows, video_head, overrides = _grouped_video_timestep_rows(
+            timestep, rows, video_slot, video_start, video_rows, fixed)
+    elif per_frame:
+        timestep, rows, video_head = _frame_video_timestep_rows(timestep, rows, sigma_video, video_rows)
+        overrides = [(video_start + start, video_start + stop, row * 3 + MINIMAX_H3_VIDEO_TAG) for start, stop, row in video_head]
+    endpoints = None
+    if hyperflow:
+        pinned = [(start, stop, value) for start, stop, row in overrides if (value := float(timestep[row // 3])) != video_time]
+        timestep, endpoints, rows = two_time_rows(
+            layout, timestep, rows, (1.0 - float(times[-2]), 1.0 - float(times[-1])), condition_time, keyframes, pinned, row_starts=starts)
+    # Equal times can merge neighboring spans. Keep explicit frame and mask overrides separate on the single-time path.
+    bounds = starts + [length]
+    segments = [(bounds[a], bounds[b], row) for a, b, row in row_runs(rows * 3 + tags, 0, len(starts))]
+    if hyperflow:
+        runs = [(bounds[a + video_slot] - video_start, bounds[b + video_slot] - video_start, row)
+                for a, b, row in row_runs(rows, video_slot, len(starts))]
+        video_head = runs[0][2] if len(runs) == 1 else runs
+    elif overrides:
+        segments = [seg for seg in segments if seg[0] < video_start] + overrides
+    return timestep, endpoints, video_head, int(rows[bisect_right(starts, audio_index) - 1]), segments
 
 
 def pack_audio(latent):
@@ -168,12 +249,12 @@ class MLP(nn.Module):
         self.fc1 = nn.Linear(hidden, 2 * ffn, bias=False, dtype=dtype, device=device)
         self.fc2 = nn.Linear(ffn, hidden, bias=False, dtype=dtype, device=device)
 
-    def forward(self, x_list, residual=None, gate=None, segments=None):
+    def forward(self, x_list, residual=None, gate=None, segments=None, lora_rows=None):
         """fc2(swiglu(fc1(x))) by chunks (kernels.mlp), written over x; with a residual, added to it per segment (start, stop, row)
-        scaled by gate[row] and written there."""
+        scaled by gate[row] and written there. lora_rows: the rows of the model's own LoRA (an mmgp offload.InternalLoraRows)."""
         if residual is None:
-            return kernels.mlp(x_list, self.fc1, self.fc2, "swiglu")
-        return kernels.mlp(x_list, self.fc1, self.fc2, "swiglu", residual=residual, segments=[(start, stop, gate[row]) for start, stop, row in segments])
+            return kernels.mlp(x_list, self.fc1, self.fc2, "swiglu", lora_rows=lora_rows)
+        return kernels.mlp(x_list, self.fc1, self.fc2, "swiglu", residual=residual, segments=[(start, stop, gate[row]) for start, stop, row in segments], lora_rows=lora_rows)
 
 
 class Attention(nn.Module):
@@ -207,71 +288,64 @@ class Attention(nn.Module):
             return kernels.gated_linear(self.out_proj, output_list, residual, gate, segments)
         return self.out_proj(output)
 
-    def forward(self, x_list, rope=None, transformer_options=None, residual=None, gate=None, segments=None, input_again=None):
+    def forward(self, x_list, rope=None, transformer_options=None, residual=None, gate=None, segments=None, input_again=None, lora_rows=None):
+        solar = self.__dict__.get("solar")  # SolarWM's passes (solarwm.SolarHistory): its camera, window and history
+        if lora_rows is not None and (solar is not None or hasattr(self, "vdn") or not hasattr(self, "q_proj")):  # lora_rows: the rows of the model's own LoRA (an mmgp offload.InternalLoraRows)
+            raise NotImplementedError("A LoRA on a range of rows needs split q / k / v projections, without VDN or SolarWM")
+        if solar is not None:
+            return solar(self, x_list, residual, gate, segments)
         x = _take(x_list)
-        vdn_input = x if hasattr(self, "vdn") else None
-        seq_len = x.shape[0]
-        use_sol = not hasattr(self, "vdn") and self.sol_attention is not None and self.sol_attention.use_for_layer(seq_len)
-        use_veda = hasattr(self, "veda") and self.veda.policy.enabled
-        use_vsa = hasattr(self, "vsa") and self.vsa.policy.enabled
+        seq_len = x.rows() if isinstance(x, offload.RowSource) else x.shape[0]  # a RowSource (1, rows, dim): attention_kit.EXTREME_LOW_VRAM
         packed_rope = None
         if isinstance(rope, tuple):
             rope, packed_rope = rope
-        allow_fusion = not use_sol and not hasattr(self, "vdn")
+        # several images of one layout have their rows one after the other; the rope table covers one of them
+        batch = 1 if rope is None else seq_len // rope.shape[1]
+        tokens = seq_len // batch
+        use_veda = hasattr(self, "veda") and self.veda.policy.enabled and self.veda.layer not in self.veda.policy.full_layers
+        use_vsa = hasattr(self, "vsa") and self.vsa.policy.enabled
+        allow_fusion = not hasattr(self, "vdn")
         split_qkv = hasattr(self, "q_proj")
-        if split_qkv and not use_sol and not hasattr(self, "vdn"):
-            x_list, x = [x], None
+        if isinstance(x, offload.RowSource) and not (split_qkv and not hasattr(self, "vdn") and batch == 1):
+            x = x.materialize().view(seq_len, -1)  # read whole by the paths other than the kit's
+        vdn_input = x if hasattr(self, "vdn") else None
+        if split_qkv and not hasattr(self, "vdn"):
+            x_list, x = [x.view(batch, tokens, x.shape[-1]) if batch > 1 else x], None
             # VSA: q, k, v and the gate are projected by head groups from one prepared input, so the tiled copies stay bounded
-            attention = attention_kit.qkv_attention(x_list, self.q_proj, self.k_proj, self.v_proj, self.heads, self.head_dim,
+            # the kit applies out_proj: with the heads split, it reads each group's output as its weight format allows (INT8: one byte)
+            output = attention_kit.qkv_attention(x_list, self.q_proj, self.k_proj, self.v_proj, self.heads, self.head_dim,
                                                     lambda query, key, group: self._norm_rope_(query, key, rope, packed_rope, allow_fusion),
                                                     fused_quant=(lambda query, key, group, core, settings:
                                                                  kernels.split_half_norm_rope_quant_(query, key, rope, self.q_norm, self.k_norm, core, settings)) if allow_fusion else None,
+                                                    sample_query=(lambda q, ids, core: kernels.norm_rope_query_sample(q, ids, rope, self.q_norm, core)) if allow_fusion else None,
                                                     attention_fn=self.vsa if use_vsa else self.veda if use_veda else None,
-                                                    extra_proj=self.gate_proj if use_vsa else None, head_split_level=VSA_HEAD_SPLIT_LEVEL if use_vsa else None)
-            attention_list, attention = [attention], None
-            return self._out_projection(attention_list, seq_len, residual, gate, segments)
+                                                    sol_tau=self.sol_attention.tau if self.sol_attention is not None else None,
+                                                    sol3_prefix_tokens=self.sol_attention.sink_tokens if self.sol_attention is not None else 0,
+                                                    sol_blocks=self.sol_attention.blocks if self.sol_attention is not None else None,
+                                                    extra_proj=self.gate_proj if use_vsa else None, head_split_level=VSA_HEAD_SPLIT_LEVEL if use_vsa else None,
+                                                    out_proj=self.out_proj, residual=residual, gate=gate, segments=segments, lora_rows=lora_rows)
+            return output if residual is not None else output.view(seq_len, -1)
         vsa_gate = [self.gate_proj(x).view(1, seq_len, self.heads, self.head_dim)] if use_vsa else None
         if split_qkv and hasattr(self, "vdn"):  # VDN projects q, k and v when it needs them: its linear branch reads them raw
             x_list, x, vdn_input = [x], None, None
             return self.vdn(x_list, (self.q_proj, self.k_proj, self.v_proj), lambda query, key: self._norm_rope_(query, key, rope, packed_rope, False),
                             self.out_proj, input_again)
-        if split_qkv and use_sol and self.sol_attention.staged(x, (self.q_proj, self.k_proj, self.v_proj)):
-            x_list, x = [x], None
-            attention = self.sol_attention.attention(x_list, (self.q_proj, self.k_proj, self.v_proj), (self.q_norm, self.k_norm), rope,
-                                                     self.q_norm.eps, self.heads, self.head_dim)
-            attention_list, attention = [attention], None
-            return self._out_projection(attention_list, seq_len, residual, gate, segments)
-        if split_qkv:
-            projections = (self.q_proj, self.k_proj, self.v_proj)
-            x_list, x = [x], None
-            query, key, value = kernels.project_many(projections, x_list)
-            x = None  # only the projections read it: released before the norms, at the peak of the block
-            query = query.view(1, seq_len, self.heads, self.head_dim)
-            key = key.view(1, seq_len, self.heads, self.head_dim)
-            value = value.view(1, seq_len, self.heads, self.head_dim)
+        qkv = self.qkv_proj(x)
+        x = None
+        if self.qkv_interleaved:
+            query, key, value = qkv.view(batch, tokens, self.heads, 3, self.head_dim).unbind(3)
         else:
-            qkv = self.qkv_proj(x)
-            x = None
-            if self.qkv_interleaved:
-                query, key, value = qkv.view(seq_len, self.heads, 3, self.head_dim).unbind(2)
-            else:
-                query, key, value = qkv.split(self.heads * self.head_dim, dim=-1)
-                query = query.view(seq_len, self.heads, self.head_dim)
-                key = key.view(seq_len, self.heads, self.head_dim)
-                value = value.view(seq_len, self.heads, self.head_dim)
-            query, key, value = query.unsqueeze(0), key.unsqueeze(0), value.unsqueeze(0)
-            if not use_sol:
-                value = value.clone()
-            del qkv
+            query, key, value = qkv.split(self.heads * self.head_dim, dim=-1)
+            query = query.view(batch, tokens, self.heads, self.head_dim)
+            key = key.view(batch, tokens, self.heads, self.head_dim)
+            value = value.view(batch, tokens, self.heads, self.head_dim)
+        value = value.clone()
+        del qkv
         if hasattr(self, "vdn"):  # fused q/k/v projection: k gets storage of its own, normalized in place
             x_handoff, qkv = [vdn_input], [query, key.contiguous(), value]
             vdn_input = query = key = value = None
             return self.vdn(x_handoff, qkv, lambda query, key: self._norm_rope_(query, key, rope, packed_rope, False), self.out_proj)
-        if use_sol:
-            kernels.sol_rms_rope_(query, self.q_norm.weight, rope, self.q_norm.eps)
-            kernels.sol_rms_rope_(key, self.k_norm.weight, rope, self.k_norm.eps)
-        else:
-            self._norm_rope_(query, key, rope, packed_rope, allow_fusion)
+        self._norm_rope_(query, key, rope, packed_rope, allow_fusion)
         qkv_list = [query, key, value]
         del query, key, value
         if use_vsa:
@@ -280,7 +354,10 @@ class Attention(nn.Module):
         elif use_veda:
             attention = self.veda(qkv_list, attention_kit.HeadGroup(range(self.heads), range(self.heads), None))
         else:
-            attention = pay_attention(qkv_list, recycle_q=True) if self.sol_attention is None else self.sol_attention(qkv_list, use_sol)
+            attention = pay_attention(qkv_list, recycle_q=True,
+                                      sol3_prefix_tokens=self.sol_attention.sink_tokens if self.sol_attention is not None else 0,
+                                      sol_tau=self.sol_attention.tau if self.sol_attention is not None else None,
+                                      sol_blocks=self.sol_attention.blocks if self.sol_attention is not None else None)
         attention_list, attention = [attention], None
         return self._out_projection(attention_list, seq_len, residual, gate, segments)
 
@@ -326,10 +403,15 @@ class AdalnProj(nn.Module):
         self.linear = nn.Linear(time_dim, expand * modalities * hidden, bias=True, dtype=dtype, device=device)
 
     def forward(self, temb):
+        offset = None
+        if temb.shape[-1] != self.linear.in_features:  # HyperFlow LoRA on pruned curves: the rows' AdaLN offsets follow their curve
+            temb, offset = temb.split((self.linear.in_features, temb.shape[-1] - self.linear.in_features), dim=-1)
         if self.apply_silu:
             temb = F.silu(temb)
-        output = self.linear(temb.to(self.linear.weight.dtype)).view(-1, self.expand * self.hidden)
-        return output.chunk(self.expand, dim=-1)
+        output = self.linear(temb.to(self.linear.weight.dtype))
+        if offset is not None:
+            output = output.add_(offset.to(output.dtype))
+        return output.view(-1, self.expand * self.hidden).chunk(self.expand, dim=-1)
 
 
 def _norm_modulate(norm, hidden, shift_scale, segments):
@@ -337,6 +419,15 @@ def _norm_modulate(norm, hidden, shift_scale, segments):
     shift, scale = shift_scale
     shift_scale.clear()
     return kernels.norm_modulate([hidden], norm, shift, scale, segments)
+
+
+def _norm_modulate_rows(norm, hidden, shift_scale, segments, shape=None):
+    """_norm_modulate as an mmgp RowSource made by ranges of rows of hidden (rows, dim), of the given shape ((1, rows, dim) for the
+    attention kit), for an FFN that reads it chunk by chunk (kernels.mlp) or an attention that makes it again by head group: never
+    whole beside the residual (kernels.norm_modulate_rows, its INT8 form made in one pass for the attention)."""
+    shift, scale = shift_scale
+    shift_scale.clear()
+    return kernels.norm_modulate_rows(hidden, norm, shift, scale, segments, shape)
 
 
 def _gated_residual(hidden_list, gate_list, branch_list, segments):
@@ -371,16 +462,31 @@ class DiTBlock(nn.Module):
             signature.add_(sampled)
         return hidden, signature
 
-    def forward(self, x_list, temb, segments, rope, residual_signature_elements=0):
+    def forward(self, x_list, temb, segments, rope, residual_signature_elements=0, lora_rows=None):
         residual_list = [_take(x_list)]
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(temb)
-        h_list = [_norm_modulate(self.norm1, residual_list[0], [shift_msa, scale_msa], segments)]
-        if (not residual_signature_elements and not hasattr(self.attn, 'vdn')
-                and kernels.can_linear(self.attn.out_proj, residual_list[0])
-                and kernels.can_linear(self.mlp.fc2, residual_list[0])):
+        if lora_rows is not None:  # (adapter, first row, last row + 1, multiplier) of a LoRA the model applies itself (mmgp offload.own_lora) and the rows it applies to
+            if residual_signature_elements or hasattr(self.attn, 'vdn'):
+                raise NotImplementedError("A LoRA on a range of rows is not supported with VDN or the first block cache")
+            lora_rows = offload.InternalLoraRows(self.attn.out_proj, *lora_rows)
+        if not residual_signature_elements and not hasattr(self.attn, 'vdn'):
+            # The attention and the FFN add their outputs to the residual themselves, on and off the INT8 kernels' fused path (a
+            # LoRA, 16-bit weights): the attention by parts of rows where the kit keeps out_proj's input by head groups, the FFN chunk
+            # by chunk (with a LoRA, its output pass and the update in one kernel), so that no whole branch sits beside the residual.
+            # Extreme low VRAM: the attention's and the FFN's inputs given by ranges of rows (RowSources), never whole beside the
+            # residual: the attention makes its input again for each head group, the FFN chunk by chunk as it reads it (more kernels
+            # in a block's graph: the FFN alone 33 nodes on H3 at 1080p 15 s)
+            extreme, residual = attention_kit.extreme_low_vram(), residual_list[0]
+            h_list = [_norm_modulate_rows(self.norm1, residual, [shift_msa, scale_msa], segments, (1, *residual.shape)) if extreme
+                      else _norm_modulate(self.norm1, residual, [shift_msa, scale_msa], segments)]
+            if lora_rows is not None:
+                hidden = self.attn(h_list, rope=rope, residual=residual_list[0], gate=gate_msa, segments=segments, lora_rows=lora_rows)
+                h_list = [(_norm_modulate_rows if extreme else _norm_modulate)(self.norm2, hidden, [shift_mlp, scale_mlp], segments)]
+                return self.mlp(h_list, residual=hidden, gate=gate_mlp, segments=segments, lora_rows=lora_rows)
             hidden = self.attn(h_list, rope=rope, residual=residual_list[0], gate=gate_msa, segments=segments)
-            h_list = [_norm_modulate(self.norm2, hidden, [shift_mlp, scale_mlp], segments)]
+            h_list = [(_norm_modulate_rows if extreme else _norm_modulate)(self.norm2, hidden, [shift_mlp, scale_mlp], segments)]
             return self.mlp(h_list, residual=hidden, gate=gate_mlp, segments=segments)
+        h_list = [_norm_modulate(self.norm1, residual_list[0], [shift_msa, scale_msa], segments)]
         if not residual_signature_elements:  # VDN computes its input again rather than keeping it (input_again)
             input_again = (lambda: _norm_modulate(self.norm1, residual_list[0], [shift_msa, scale_msa], segments)) if hasattr(self.attn, 'vdn') else None
             residual_list = [_gated_residual(residual_list, [gate_msa], [self.attn(h_list, rope=rope, input_again=input_again)], segments)]
@@ -413,6 +519,16 @@ def _chunk_rows(start, stop, chunk=CONTROL_ROW_CHUNK):
     return ((offset, min(stop, offset + chunk)) for offset in range(start, stop, chunk))
 
 
+PATCH_PROJ_ROWS = 16384  # rows per call of the FP32 patch projections: their FP32 output never whole (1080p 361f: 4.3 GB beside its 16-bit copy)
+
+
+def _project_into(hidden, indices, projection, rows, dtype):
+    """hidden[indices] = projection(rows).to(dtype), by chunks of PATCH_PROJ_ROWS rows (each row on its own)."""
+    for start in range(0, rows.shape[0], PATCH_PROJ_ROWS):
+        stop = min(rows.shape[0], start + PATCH_PROJ_ROWS)
+        hidden.index_copy_(0, indices[start:stop], projection(rows[start:stop]).to(dtype))
+
+
 class InputPreparation(nn.Module):
     def __init__(self, model):
         super().__init__()
@@ -433,41 +549,55 @@ class InputPreparation(nn.Module):
             video_rows = torch.cat((cond_video, video_rows))
         if cond_audio is not None:
             audio_rows = torch.cat((cond_audio, audio_rows))
-        video_embeds = self.video_patch_proj(video_rows).to(dtype)
-        del video_rows
-        audio_embeds = self.audio_patch_proj(audio_rows).to(dtype)
-        del audio_rows
         hidden = torch.empty((sequence_length, self.hidden_size), device=video_x.device, dtype=dtype)
         hidden.index_copy_(0, text_indices, text_embeds)
-        hidden.index_copy_(0, video_indices, video_embeds)
-        hidden.index_copy_(0, audio_indices, audio_embeds)
+        _project_into(hidden, video_indices, self.video_patch_proj, video_rows, dtype)
+        del video_rows
+        if self.audio_patch_proj is not None:  # H3-Image has no audio stream
+            _project_into(hidden, audio_indices, self.audio_patch_proj, audio_rows, dtype)
         return hidden
+
+
+FINAL_CHUNK_ROWS = 8192  # rows of the final layer per chunk while the attention heads are split
 
 
 class FinalLayer(nn.Module):
     def __init__(self, hidden, time_dim, video_dim, audio_dim, eps, apply_silu=True,
-                 adaln_dtype=None, pdd_num_steps=None, dtype=None, device=None):
+                 adaln_dtype=None, pdd_num_steps=None, audio=True, dtype=None, device=None):
         super().__init__()
+        self.audio_dim = audio_dim
         self.norm = nn.RMSNorm(hidden, eps=eps, dtype=dtype, device=device)
         self.adaln_proj = AdalnProj(time_dim, hidden, 2, modalities=1, apply_silu=apply_silu,
                                     dtype=adaln_dtype or dtype, device=device)
         if pdd_num_steps is None:
             self.video_out = nn.Linear(hidden, video_dim, bias=True, dtype=torch.float32, device=device)
-            self.audio_out = nn.Linear(hidden, audio_dim, bias=True, dtype=torch.float32, device=device)
+            self.audio_out = nn.Linear(hidden, audio_dim, bias=True, dtype=torch.float32, device=device) if audio else None
         else:
-            self.video_out = MiniMaxH3ParallelHead(hidden, video_dim, pdd_num_steps, device=device)
-            self.audio_out = MiniMaxH3ParallelHead(hidden, audio_dim, pdd_num_steps, device=device)
+            self.video_out = ParallelHead(hidden, video_dim, pdd_num_steps, device=device)
+            self.audio_out = ParallelHead(hidden, audio_dim, pdd_num_steps, device=device) if audio else None
 
     def _head(self, h_list, shift, scale, row, output):
-        rows = row if isinstance(row, list) else [(0, h_list[0].shape[0], row)]
-        value = kernels.norm_modulate(h_list, self.norm, shift, scale, rows, dtype=scale.dtype).to(torch.float32)
-        return output(value)
+        hidden = _take(h_list)
+        rows = row if isinstance(row, list) else [(0, hidden.shape[0], row)]
+        whole = hidden.shape[0] * hidden.shape[1] * (scale.element_size() + 4)  # the norm output and its FP32 copy
+        if hidden.shape[0] <= FINAL_CHUNK_ROWS or not attention_kit.chunking_needed(hidden.device, whole, ("h3 final", hidden.shape[0], hidden.shape[1])):
+            return output(kernels.norm_modulate([hidden], self.norm, shift, scale, rows, dtype=scale.dtype).to(torch.float32))
+        # Smart Inputs Chunker: the norm output and its FP32 copy by chunks of rows, where the whole stream's would be the
+        # generation's VRAM peak. Same time; cuBLAS sums the FP32 output linear in another order per row count.
+        parts = []
+        for start in range(0, hidden.shape[0], FINAL_CHUNK_ROWS):
+            stop = min(start + FINAL_CHUNK_ROWS, hidden.shape[0])
+            spans = [(max(first, start) - start, min(last, stop) - start, index) for first, last, index in rows if first < stop and last > start]
+            parts.append(output(kernels.norm_modulate([hidden[start:stop]], self.norm, shift, scale, spans, dtype=scale.dtype).to(torch.float32)))
+        return torch.cat(parts)
 
     def forward(self, x_list, temb, video_segment, audio_segment):
-        # PDD heads read a sampling plan changed by the scheduler outside this call.
+        # PDD heads read a sampling plan changed by the scheduler outside this call: eager, on the idle memory of the graph pool, whose
+        # chunks would otherwise stay beside the ordinary ones its temporaries take (the reserved VRAM would be their sum)
         with cuda_graphs.scope():
-            return cuda_graphs.run(self, x_list, temb, video_segment, audio_segment, method="_forward",
-                                   enabled=not isinstance(self.video_out, MiniMaxH3ParallelHead))
+            if isinstance(self.video_out, ParallelHead):
+                return cuda_graphs.pooled(self, self._forward, x_list, temb, video_segment, audio_segment)
+            return cuda_graphs.run(self, x_list, temb, video_segment, audio_segment, method="_forward")
 
     def _forward(self, x_list, temb, video_segment, audio_segment):
         hidden = _take(x_list)
@@ -478,7 +608,8 @@ class FinalLayer(nn.Module):
         del hidden
         audio_list = [h_list[0][a0:a1]]
         video_list = [_take(h_list)[v0:v1]]
-        audio = self._head(audio_list, shift, scale, arow, self.audio_out)
+        audio = (video_list[0].new_empty((0, self.audio_dim), dtype=torch.float32) if self.audio_out is None
+                 else self._head(audio_list, shift, scale, arow, self.audio_out))
         video = self._head(video_list, shift, scale, vrow, self.video_out)
         return video, audio
 
@@ -496,17 +627,26 @@ def _prepared_references(refs):
             latent_height=ref.get("latent_h", 0),
             latent_width=ref.get("latent_w", 0),
             num_audio_latents=ref.get("ref_audio_t", 0),
+            spatial_context=ref.get("spatial_context"),
+            keep=ref.get("keep"),
         ))
     return prepared
 
 
 class MiniMaxH3Model(nn.Module):
     def preprocess_loras(self, model_type, state_dict):
+        from .lora_tables import pop_source_tag
+
+        source_package = pop_source_tag(state_dict)
+        for key in [key for key in state_dict if key.startswith(LORA_ADALN_PREFIX)]:  # the HyperFlow LoRA's AdaLN offsets: read by the pipeline
+            state_dict.pop(key)
         attention = self.blocks[0].attn
         split_map = get_linear_split_map(self.attention_inner_size, attention.heads, attention.head_dim)
         modules = dict(self.named_modules())
-        state_dict = convert_lora_keys(state_dict, modules,
-                                      fused_split_map=split_map, split_linear_modules_map=split_map)
+        names = set(modules)
+        if self.audio_patch_proj is None:  # H3-Image: audio adapters resolve whatever their naming, and are skipped below
+            names |= {"audio_patch_proj", "final_layer.audio_out", "final_layer.audio_out.linear"}
+        state_dict = convert_lora_keys(state_dict, names, fused_split_map=split_map, split_linear_modules_map=split_map)
         state_dict = {key.removeprefix("diffusion_model."): value for key, value in state_dict.items()}
         # ComfyUI bundles per-layer backend preferences as uint8 JSON tensors.
         # Keep WanGP's attention selection and leave other unknown keys for MMGP to reject.
@@ -556,7 +696,7 @@ class MiniMaxH3Model(nn.Module):
                                                     ".lora.up.weight", ".lora.up.default.weight")):
                     value = torch.cat(value.chunk(2, dim=0)[::-1], dim=0).contiguous()
             converted[key] = value
-        if self.pdd_num_steps:  # PDD: a base-model head LoRA applies to every head through the base projection
+        if self.pdd_num_steps or self.step_heads:  # PDD / per-step heads: a base-model head LoRA applies to every head through the base projection
             for wrapper in ("", "diffusion_model.", "transformer."):
                 for head in ("final_layer.video_out.", "final_layer.audio_out."):
                     prefix = wrapper + head
@@ -564,20 +704,42 @@ class MiniMaxH3Model(nn.Module):
                         converted[prefix + "linear." + key[len(prefix):]] = converted.pop(key)
         from .lora_affine import convert_adaln_loras
 
-        if self.use_adaln_curves:
-            ignored = sorted(key for key in converted if key.startswith("time_embedder."))
+        if self.use_adaln_curves or self.endpoint_gate is not None:
+            ignored = sorted(key for key in converted if key.startswith(("time_embedder.", "endpoint_time_embedder.")))
             for key in ignored:
                 converted.pop(key)
             if ignored:
                 tqdm.write("MiniMax H3 LoRA: ignored unsupported pruned timestep tensors: " + ", ".join(ignored))
+        if self.dropped_blocks:
+            ignored = [key for key in converted if key.startswith("blocks.") and int(key.split(".", 2)[1]) in self.dropped_blocks]
+            for key in ignored:
+                converted.pop(key)
+            if ignored:
+                tqdm.write(f"MiniMax H3 LoRA: skipped {len(ignored)} tensors of the blocks this model removed ({', '.join(map(str, self.dropped_blocks))})")
+        if self.audio_patch_proj is None:  # H3-Image: no audio stream for these adapters to act on
+            ignored = [key for key in converted if key.startswith(("audio_patch_proj.", "final_layer.audio_out."))]
+            for key in ignored:
+                converted.pop(key)
+            if ignored:
+                tqdm.write(f"MiniMax H3 LoRA: skipped {len(ignored)} tensors of the audio stream this model does not have")
+        if self.endpoint_gate is not None:
+            from .hyperflow import convert_adaln_loras as convert_two_time_adaln_loras
+
+            start = time.perf_counter()
+            count = convert_two_time_adaln_loras(self, model_type, converted, source_package)
+            if count:
+                tqdm.write(f"MiniMax H3 LoRA: moved {count} AdaLN adapters onto HyperFlow's two-time AdaLN input in {time.perf_counter() - start:.2f}s (fitted, approximate)")
+            return converted
 
         start = time.perf_counter()
         count, architecture, source_width, target_width = convert_adaln_loras(
             model_type, converted, self.adaln_t_table if self.use_adaln_curves else None,
-            self.hybrid_ref2va_blocks, self.ref2va_adaln_t_table if self.hybrid_ref2va_blocks is not None else None)
+            self.hybrid_ref2va_blocks, self.ref2va_adaln_t_table if self.hybrid_ref2va_blocks is not None else None,
+            source_package=source_package, target_package=self.h3_lora_affine_package, checkpoint_checked=self.h3_lora_map_checked)
         if count:
-            source = f"full AdaLN width {source_width}" if source_width == 2688 else f"{architecture.upper()} pruned AdaLN width {source_width}"
-            target_architecture = "hybrid FL2VA/REF2VA" if self.hybrid_ref2va_blocks is not None else architecture.upper()
+            source_architecture = source_package.name if source_package is not None else architecture.upper()
+            source = f"full AdaLN width {source_width}" if source_width == 2688 else f"{source_architecture} pruned AdaLN width {source_width}"
+            target_architecture = "hybrid FL2VA/REF2VA" if self.hybrid_ref2va_blocks is not None else (self.h3_lora_affine_package.name if self.h3_lora_affine_package is not None else architecture.upper())
             target = f"full AdaLN width {target_width}" if target_width == 2688 else f"{target_architecture} pruned AdaLN width {target_width}"
             tqdm.write(f"MiniMax H3 LoRA: converted {count} AdaLN adapters from {source} to {target} in {time.perf_counter() - start:.2f}s")
         if hasattr(self.blocks[0].attn, "q_proj"):
@@ -613,7 +775,8 @@ class MiniMaxH3Model(nn.Module):
                  final_norm_eps=1e-5, sigma_shift_video=12.0, sigma_shift_audio=3.0,
                  adaln_curve_grid=None, adaln_dtype=torch.float32, image_model=None,
                  hybrid_ref2va_blocks=None, pdd_num_steps=None, pdd_block_size=None, vdn=False, vsa=False,
-                 control_layers=(), control_in_dim=0, dtype=None, device=None, **kwargs):
+                 control_layers=(), control_in_dim=0, dropped_blocks=(), endpoint_gate=None, step_heads=None, audio_enabled=True,
+                 dwd_head=False, dtype=None, device=None, **kwargs):
         super().__init__()
         self._interrupt = False
         self.cache = None
@@ -624,12 +787,15 @@ class MiniMaxH3Model(nn.Module):
         self.latents_dim = latents_dim
         self.audio_latents_dim = audio_latents_dim
         self.use_adaln_curves = adaln_curve_grid is not None
+        self.h3_lora_affine_package = None
+        self.h3_lora_map_checked = False
         self.hybrid_ref2va_blocks = hybrid_ref2va_blocks
         self.pdd_num_steps = pdd_num_steps
         self.pdd_block_size = pdd_block_size
+        self.step_heads = step_heads  # H3-Image: one output head per step of its fixed schedule
         video_dim = latents_dim * math.prod(self.patch_size)
         self.video_patch_proj = nn.Linear(video_dim, hidden_size, bias=True, dtype=torch.float32, device=device)
-        self.audio_patch_proj = nn.Linear(audio_latents_dim, hidden_size, bias=True, dtype=torch.float32, device=device)
+        self.audio_patch_proj = nn.Linear(audio_latents_dim, hidden_size, bias=True, dtype=torch.float32, device=device) if audio_enabled else None
         self.condition_proj = nn.Linear(text_dim, hidden_size, bias=True, dtype=dtype, device=device)
         if self.use_adaln_curves:
             self.register_buffer("adaln_t_table", torch.empty(adaln_curve_grid, time_embed_dim, dtype=adaln_dtype, device=device))
@@ -638,26 +804,40 @@ class MiniMaxH3Model(nn.Module):
         else:
             self.time_embedder = TimeEmbedder(timestep_input_dim, time_embed_hidden_size, time_embed_dim,
                                               dtype=torch.float32, device=device)
+        self.endpoint_gate = endpoint_gate  # HyperFlow: AdaLN reads temb(t, r), r the time each step lands on
+        if endpoint_gate is not None:
+            self.endpoint_time_embedder = TimeEmbedder(timestep_input_dim, time_embed_hidden_size, time_embed_dim,
+                                                       dtype=torch.float32, device=device)
         self.rope = RotaryEmbedding(rope_inv_freq_len, rope_theta, device=device)
         self.token_refiner = TokenRefiner(token_refiner_num_layers, hidden_size, num_attention_heads,
                                           attention_head_dim, ffn_hidden_size, norm_eps, qk_norm_eps,
                                           final_norm_eps, dtype=dtype, device=device)
-        self.sol_attention = MiniMaxH3SolAttention()
+        self.sol_attention = SolLayout()
         curve = {"apply_silu": not self.use_adaln_curves,
                  "adaln_dtype": adaln_dtype if self.use_adaln_curves else dtype}
-        self.blocks = nn.ModuleList([DiTBlock(hidden_size, num_attention_heads, attention_head_dim, ffn_hidden_size,
-                                               time_embed_dim, norm_eps, qk_norm_eps, **curve,
-                                               sol_attention=self.sol_attention, vdn=vdn, vsa=vsa,
-                                               dtype=dtype, device=device) for _ in range(num_layers)])
-        self.final_layer = FinalLayer(hidden_size, time_embed_dim, video_dim, audio_latents_dim,
-                                      final_norm_eps, **curve, pdd_num_steps=pdd_num_steps, dtype=dtype, device=device)
+        self.blocks = nn.ModuleList([DroppedBlock() if index in dropped_blocks else
+                                     DiTBlock(hidden_size, num_attention_heads, attention_head_dim, ffn_hidden_size,
+                                              time_embed_dim, norm_eps, qk_norm_eps, **curve,
+                                              sol_attention=self.sol_attention, vdn=vdn, vsa=vsa,
+                                              dtype=dtype, device=device) for index in range(num_layers)])
+        self.dropped_blocks = tuple(dropped_blocks)
+        self.own_lora_rows = None  # set at each forward: (adapter, first row, last row + 1, multiplier) of a LoRA the model applies itself (mmgp offload.own_lora) to these rows of the packed sequence only
+        self.kept_blocks = [index for index in range(num_layers) if index not in dropped_blocks]
+        self.final_layer = FinalLayer(hidden_size, time_embed_dim, video_dim, audio_latents_dim, final_norm_eps, **curve,
+                                      pdd_num_steps=pdd_num_steps or step_heads, audio=audio_enabled, dtype=dtype, device=device)
         self.control_layers = tuple(control_layers)
         for index, layer in enumerate(self.control_layers):
             self.blocks[layer].control = ControlBlock(hidden_size, num_attention_heads, attention_head_dim, ffn_hidden_size,
                                                       time_embed_dim, norm_eps, qk_norm_eps, **curve, first=index == 0,
                                                       sol_attention=self.sol_attention,
                                                       dtype=dtype, device=device)
-        fp32_modules = [self.video_patch_proj, self.audio_patch_proj, self.final_layer.video_out, self.final_layer.audio_out]
+        fp32_modules = [module for module in (self.video_patch_proj, self.audio_patch_proj, self.final_layer.video_out, self.final_layer.audio_out) if module is not None]
+        self.dwd_head = None
+        if dwd_head:  # pi-H3 Decoding Without Decoder: the last step's video rows go to a pixel head instead of the latent to the VAE
+            from .dwd import MiniMaxH3DWDHead
+            self.dwd_head = MiniMaxH3DWDHead(hidden_size)
+            fp32_modules += [self.dwd_head.adaln_proj, self.dwd_head.refiner.norm_out, self.dwd_head.refiner.proj_out, self.dwd_head.refiner.first_frame_proj_out]
+            runtime.next_block(self.dwd_head.refiner.transformer_blocks[-1], None)  # the refiner ends the generation's last step
         if self.control_layers:
             self.control_patch_proj = nn.Linear(control_in_dim * math.prod(self.patch_size), hidden_size, bias=True, dtype=torch.float32, device=device)
             fp32_modules.append(self.control_patch_proj)
@@ -666,10 +846,16 @@ class MiniMaxH3Model(nn.Module):
             for module in (*adaln_modules, self.final_layer.adaln_proj.linear):
                 module._lock_dtype = adaln_dtype
         else:
-            fp32_modules.extend((self.time_embedder.proj_in, self.time_embedder.proj_out))
+            fp32_modules.append(self.time_embedder)  # the container too: MMGP converts a direct child's float32 arguments to its lock dtype
+        if endpoint_gate is not None:
+            fp32_modules.append(self.endpoint_time_embedder)
         for module in fp32_modules:
             for submodule in module.modules():
                 submodule._lock_dtype = torch.float32
+        # These hold no weights themselves: their locks only keep MMGP from converting their float32 arguments to BF16 (the model's
+        # sigmas, its latents for the FP32 patch projections, the final layer's FP32 AdaLN input)
+        self.final_layer._lock_dtype = torch.float32
+        self._lock_dtype = torch.float32
 
     def preprocess_text_embeds(self, text_states):
         if text_states.shape[-1] == self.hidden_size:
@@ -691,11 +877,12 @@ class MiniMaxH3Model(nn.Module):
                      payload.get("target_video_condition_frames", 0),
                      tuple((k["anchor"], k["latent_frame_count"], k.get("frame_index")) for k in payload.get("keyframes") or ()),
                      tuple((k["anchor"], k["latent_frame_count"]) for k in payload.get("audio_keyframes") or ()),
-                     tuple((r["kind"], r.get("latent_t"), r.get("latent_h"), r.get("latent_w"), r.get("ref_audio_t"))
+                     tuple((r["kind"], r.get("latent_t"), r.get("latent_h"), r.get("latent_w"), r.get("ref_audio_t"), r.get("spatial_context"), None if r.get("keep") is None else id(r["keep"]))
                            for r in payload.get("refs") or ()))
         if payload.get("layout_signature") == signature:
             return payload["layout"]
         with torch.device("cpu"):
+            text_tags = text_tags.cpu()
             video_time_scale = 24.0 / payload["fps"]
             anchors = tuple((keyframe["anchor"], keyframe["latent_frame_count"], keyframe.get("frame_index"))
                             for keyframe in payload.get("keyframes") or ())
@@ -739,7 +926,10 @@ class MiniMaxH3Model(nn.Module):
             for start, stop in _chunk_rows(first, last):
                 kernels.linear_residual_(after_proj, [stream[start:stop]], hidden[start:stop], scale)
 
-    def _time_embedding(self, timesteps, table=None):
+    def _time_embedding(self, timesteps, table=None, endpoints=None):
+        if endpoints is not None:
+            current = self.time_embedder(timesteps)
+            return current.add_(self.endpoint_time_embedder(endpoints).sub_(current), alpha=self.endpoint_gate)
         if not self.use_adaln_curves:
             return self.time_embedder(timesteps)
         table = self.adaln_t_table if table is None else table
@@ -747,13 +937,37 @@ class MiniMaxH3Model(nn.Module):
         lower = position.floor().long().clamp(max=table.shape[0] - 2)
         return torch.lerp(table[lower], table[lower + 1], (position - lower).unsqueeze(1).to(table.dtype))
 
+    def _batched_input(self, video_x, audio_x, context, payload, layout, dtype):
+        """Several images sharing one layout, prompt and references: their packed sequences one after the other, (images * rows, hidden)."""
+        device, length = video_x.device, layout.sequence_length
+        text_embeds = context[0]
+        if text_embeds.shape[-1] != self.hidden_size:
+            text_embeds = self.preprocess_text_embeds(context)[0]
+        cond_video, cond_audio = payload.get("cond_video_rows"), payload.get("cond_audio_rows")
+        text_indices, video_indices, audio_indices = (index.to(device) for index in (layout.text_indices, layout.video_indices, layout.audio_indices))
+        hidden = torch.empty(video_x.shape[0] * length, self.hidden_size, dtype=dtype, device=device)
+        for item in range(video_x.shape[0]):
+            rows = hidden[item * length:(item + 1) * length]
+            rows.index_copy_(0, text_indices, text_embeds)
+            video_rows = patchify_video(video_x[item:item + 1].to(torch.float32), self.patch_size)
+            if cond_video is not None:
+                video_rows = torch.cat((cond_video.to(device), video_rows))
+            _project_into(rows, video_indices, self.video_patch_proj, video_rows, dtype)
+            if self.audio_patch_proj is not None:
+                audio_rows = pack_audio(audio_x[item:item + 1].to(torch.float32))
+                if cond_audio is not None:
+                    audio_rows = torch.cat((cond_audio.to(device), audio_rows))
+                _project_into(rows, audio_indices, self.audio_patch_proj, audio_rows, dtype)
+            del video_rows
+        return hidden
+
     def _prepare_graph_input(self, video_x, audio_x, context, payload, layout, dtype):
         with cuda_graphs.scope():
-            if not cuda_graphs.is_enabled(self):
-                return None
             stage = self.__dict__.get("_input_preparation")
             if stage is None:
                 stage = self.__dict__["_input_preparation"] = InputPreparation(self)
+            if not cuda_graphs.is_enabled(self, stage):
+                return None
             text_embeds = context[0]
             if text_embeds.shape[-1] != self.hidden_size:
                 text_embeds = self.preprocess_text_embeds(context)[0]
@@ -767,60 +981,58 @@ class MiniMaxH3Model(nn.Module):
             return cuda_graphs.run(stage, video_x, audio_x, text_embeds, *indices[1:], *optional, layout.sequence_length, dtype, owner=self)
 
     def forward(self, video_x, audio_x, sigma_video, sigma_audio, context, payload, spectrum=None, first_block_cache=None):
+        output_lora_steps = payload.get("output_lora_steps")
+        if output_lora_steps is not None:
+            offload.set_step_no_for_lora(self, output_lora_steps[0])
         device, dtype = video_x.device, self.dtype or next(self.blocks.parameters()).dtype
         video_dtype, audio_dtype = video_x.dtype, audio_x.dtype
-        _, _, latent_t, latent_h, latent_w = video_x.shape
+        batch, _, latent_t, latent_h, latent_w = video_x.shape
+        if batch > 1 and (spectrum is not None or first_block_cache is not None or payload.get("target_video_order") is not None or payload.get("control_rows") is not None
+                          or self.endpoint_gate is not None or payload.get("hyperflow_lora") or hasattr(self, "veda_attention") or hasattr(self, "vsa_attention")
+                          or hasattr(self.blocks[0].attn, "vdn")):
+            raise ValueError("MiniMax H3 generates several images at once with the standard attention, without step skipping, masks, ControlNet or HyperFlow")
+        if self.dwd_head is not None:  # what follows the last block: the head's refiner at the last step, else the next step's first block
+            weighted = [block for block in self.blocks if not isinstance(block, DroppedBlock)]
+            runtime.next_block(weighted[-1], self.dwd_head.refiner.transformer_blocks[0] if "dwd_convert" in payload else weighted[0])
         sigma_video = sigma_video.flatten()
         if sigma_video.numel() not in (1, latent_t):
             raise ValueError(f"MiniMax H3 received {sigma_video.numel()} video sigmas for {latent_t} latent frames")
-        if not self.control_layers and sigma_video.numel() > 1 and not bool((sigma_video == sigma_video[0]).all()):
-            raise ValueError("MiniMax H3 requires one uniform video sigma")
-        # A clean first-frame ControlNet anchor must not set the text/audio prefix's noise level.
-        base_video_sigma = sigma_video.max() if self.control_layers else sigma_video[0]
         audio_t = audio_x.shape[-1]
-        text_tags = payload["text_token_tags"].view(-1).cpu()
+        text_tags = payload["text_token_tags"].view(-1)
         layout = self._layout(text_tags, latent_t, latent_h, latent_w, audio_t, payload)
+        # reference compression: the model's own LoRA on the rows of the pruned references' pictures and videos
+        reference_lora = payload.get("reference_lora")
+        self.own_lora_rows = None
+        if reference_lora is not None and layout.reference_visual_span is not None and offload.own_lora_multiplier(self, reference_lora):
+            self.own_lora_rows = (reference_lora, *layout.reference_visual_span, offload.own_lora_multiplier(self, reference_lora))
         target_video_order = payload.get("target_video_order")
         target_video_inverse_order = payload.get("target_video_inverse_order")
-        target_video_fixed_rows = payload.get("target_video_fixed_rows", 0)
-        target_video_mask_active = payload.get("target_video_mask_active", False)
-
-        if spectrum is not None and spectrum.forecasting:
-            timestep, timestep_indices = build_row_timesteps(
-                layout,
-                float(1.0 - base_video_sigma),
-                float(1.0 - sigma_audio.flatten()[0]),
-                max(float(1.0 - base_video_sigma), VISUAL_COND_TIMESTEP),
-                AUDIO_COND_TIMESTEP,
-                keyframe_timesteps=_keyframe_timesteps(payload.get("keyframes"), latent_h // self.patch_size[1] * (latent_w // self.patch_size[2])),
-            )
-            timestep, timestep_indices = timestep.to(device), timestep_indices.to(device)
-            target_video_rows = latent_t * (latent_h // self.patch_size[1]) * (latent_w // self.patch_size[2])
-            target_audio_rows = audio_t * 2
-            video_start = layout.sequence_length - target_video_rows
-            audio_start = video_start - target_audio_rows
-            if target_video_order is None:
-                video_row = int(timestep_indices[video_start])
-            else:
-                timestep, timestep_indices, video_row, _ = _grouped_video_timestep_rows(
-                    timestep, timestep_indices, video_start, target_video_rows,
-                    target_video_fixed_rows, target_video_mask_active)
-            if self.control_layers and target_video_order is None and sigma_video.numel() > 1:
-                timestep, timestep_indices, video_row, _ = _frame_video_timestep_rows(timestep, timestep_indices, sigma_video, target_video_rows)
+        rows_per_frame = (latent_h // self.patch_size[1]) * (latent_w // self.patch_size[2])
+        target_video_rows, target_audio_rows = latent_t * rows_per_frame, audio_t * 2
+        video_start = layout.sequence_length - target_video_rows
+        audio_start = video_start - target_audio_rows
+        forecasting = spectrum is not None and spectrum.forecasting
+        lora_offsets = payload.get("hyperflow_lora")
+        hyperflow = not forecasting and (self.endpoint_gate is not None or lora_offsets is not None)
+        timestep, endpoints, video_head_row, audio_row, segments = _timestep_plan(
+            layout, sigma_video, sigma_audio, payload, latent_t, rows_per_frame, audio_t, hyperflow, forecasting)
+        offset_rows = lora_offsets[0].rows(timestep, endpoints) if hyperflow and lora_offsets is not None else None
+        timestep = timestep.to(device, non_blocking=True)
+        if endpoints is not None and lora_offsets is None:
+            endpoints = endpoints.to(device, non_blocking=True)
+        if forecasting:
             temb = self._time_embedding(timestep)
-            audio_row = int(timestep_indices[audio_start + min(layout.num_target_condition_audio_latents,
-                                                               max(audio_t - 1, 0))])
             hidden = spectrum.predict(device, dtype, self._check_interrupt)
-            video, audio = self.final_layer([hidden], temb, (target_audio_rows, target_audio_rows + target_video_rows, video_row),
+            video, audio = self.final_layer([hidden], temb, (target_audio_rows, target_audio_rows + target_video_rows, video_head_row),
                                             (0, target_audio_rows, audio_row))
-            del temb, timestep_indices
+            del temb
             if target_video_inverse_order is not None:
                 video = video.index_select(0, target_video_inverse_order)
             video = _to_dtype([video], video_dtype)
             audio = _to_dtype([audio], audio_dtype)
             return (unpatchify_video_tokens(video, latent_t, latent_h, latent_w, self.latents_dim, self.patch_size),
                     unpack_audio(audio))
-        hidden = self._prepare_graph_input(video_x, audio_x, context, payload, layout, dtype)
+        hidden = self._batched_input(video_x, audio_x, context, payload, layout, dtype) if batch > 1 else self._prepare_graph_input(video_x, audio_x, context, payload, layout, dtype)
         if hidden is None:
             video_x = video_x.to(torch.float32)
             video_rows = patchify_video(video_x, self.patch_size)
@@ -835,55 +1047,30 @@ class MiniMaxH3Model(nn.Module):
                 video_rows = torch.cat((cond_video.to(device), video_rows))
             if cond_audio is not None:
                 audio_rows = torch.cat((cond_audio.to(device), audio_rows))
-            video_embeds = self.video_patch_proj(video_rows).to(dtype)
-            del video_rows
-            audio_embeds = self.audio_patch_proj(audio_rows).to(dtype)
-            del audio_rows
-
             text_embeds = context[0]
             if text_embeds.shape[-1] != self.hidden_size:
                 text_embeds = self.preprocess_text_embeds(context)[0]
             hidden = torch.empty(layout.sequence_length, self.hidden_size, dtype=dtype, device=device)
             hidden.index_copy_(0, layout.text_indices.to(device), text_embeds)
-            hidden.index_copy_(0, layout.video_indices.to(device), video_embeds)
-            hidden.index_copy_(0, layout.audio_indices.to(device), audio_embeds)
-            del text_embeds, video_embeds, audio_embeds
+            del text_embeds
+            _project_into(hidden, layout.video_indices.to(device), self.video_patch_proj, video_rows, dtype)
+            del video_rows
+            if self.audio_patch_proj is not None:
+                _project_into(hidden, layout.audio_indices.to(device), self.audio_patch_proj, audio_rows, dtype)
+            del audio_rows
         else:
             video_x = audio_x = None
 
-        timestep, timestep_indices = build_row_timesteps(
-            layout,
-            float(1.0 - base_video_sigma),
-            float(1.0 - sigma_audio.flatten()[0]),
-            max(float(1.0 - base_video_sigma), VISUAL_COND_TIMESTEP),
-            AUDIO_COND_TIMESTEP,
-            keyframe_timesteps=_keyframe_timesteps(payload.get("keyframes"), latent_h // self.patch_size[1] * (latent_w // self.patch_size[2])),
-        )
-        timestep, timestep_indices = timestep.to(device), timestep_indices.to(device)
-        target_video_rows = latent_t * (latent_h // self.patch_size[1]) * (latent_w // self.patch_size[2])
-        video_start = layout.sequence_length - target_video_rows
-        video_head_row = int(timestep_indices[video_start])
-        frame_rows = grouped_segments = None
-        if target_video_order is not None:
-            timestep, timestep_indices, video_head_row, grouped_segments = _grouped_video_timestep_rows(
-                timestep, timestep_indices, video_start, target_video_rows,
-                target_video_fixed_rows, target_video_mask_active)
-        elif sigma_video.numel() == latent_t:
-            timestep, timestep_indices, video_head_row, frame_rows = _frame_video_timestep_rows(timestep, timestep_indices, sigma_video, target_video_rows)
-        adaln_indices = timestep_indices * 3 + layout.token_tags.to(device).clamp_min(0)
-        changes = torch.cat((torch.ones(1, dtype=torch.bool, device=device), adaln_indices[1:] != adaln_indices[:-1],
-                             torch.ones(1, dtype=torch.bool, device=device))).nonzero().flatten()
-        segments = [(int(changes[index]), int(changes[index + 1]), int(adaln_indices[changes[index]]))
-                    for index in range(changes.numel() - 1)]
-        if frame_rows is not None:
-            segments = [segment for segment in segments if segment[0] < video_start]
-            rows_per_frame = target_video_rows // latent_t
-            segments.extend((video_start + index * rows_per_frame, video_start + (index + 1) * rows_per_frame,
-                             int(row) * 3 + MINIMAX_H3_VIDEO_TAG) for index, row in enumerate(frame_rows))
-        elif grouped_segments is not None:
-            segments = [segment for segment in segments if segment[0] < video_start]
-            segments.extend(grouped_segments)
-        temb = self._time_embedding(timestep)
+        if batch > 1:  # the same spans in the rows of every image
+            segments = [(start + item * layout.sequence_length, stop + item * layout.sequence_length, row) for item in range(batch) for start, stop, row in segments]
+        block_offsets = final_temb = None
+        if lora_offsets is not None:  # the pruned curve at t, each block's AdaLN offsets of the rows' (t, r) pairs in extra columns
+            temb = self._time_embedding(timestep)
+            block_offsets, final_offsets = lora_offsets[0].gather(offset_rows, lora_offsets[1], device)
+            final_temb = torch.cat((temb, final_offsets.to(temb.dtype)), dim=1)
+            del final_offsets
+        else:
+            temb = self._time_embedding(timestep, endpoints=endpoints)
         ref2va_temb = self._time_embedding(timestep, self.ref2va_adaln_t_table) if self.hybrid_ref2va_blocks is not None else None
         rope = payload.get("rope")
         if rope is None:
@@ -896,15 +1083,14 @@ class MiniMaxH3Model(nn.Module):
                 del target_rope
             payload["rope"] = rope
             del positions, frequencies
-        del adaln_indices, changes
-        target_audio_rows = audio_t * 2
-        audio_start = video_start - target_audio_rows
-        self.sol_attention.begin_forward(layout, device, dtype, payload["attention_sparsity"], target_video_order is not None)
+        mode = offload.shared_state.get("_attention")
+        self.sol_attention.update(layout.video_indices[layout.num_condition_video_rows], payload["attention_sparsity"], mode,
+                                  (latent_t, latent_h // self.patch_size[1], latent_w // self.patch_size[2]), device, self)
         if hasattr(self, "veda_attention"):
             self.veda_attention.begin_forward(layout, (latent_t, latent_h // self.patch_size[1], latent_w // self.patch_size[2]), payload, device, dtype)
         if hasattr(self, "vsa_attention"):
             self.vsa_attention.begin_forward(layout, (latent_t, latent_h // self.patch_size[1], latent_w // self.patch_size[2]), payload, device, dtype)
-        if not hasattr(self.blocks[0].attn, "vdn"):  # Sol layers ignore the Kitchen table; shorter sequences use it
+        if not hasattr(self.blocks[0].attn, "vdn"):
             rope = kernels.prepare_split_half_rope(rope)
         if vdn := getattr(self.blocks[0].attn, "vdn", None):
             for block in self.blocks:
@@ -933,30 +1119,41 @@ class MiniMaxH3Model(nn.Module):
             nonlocal control_list
             block = self.blocks[block_index]
             block_temb = ref2va_temb if ref2va_temb is not None and self.hybrid_ref2va_blocks[0] <= block_index <= self.hybrid_ref2va_blocks[1] else temb
+            if block_offsets is not None:
+                block_temb = torch.cat((temb, block_offsets[block_index].to(temb.dtype)), dim=1)
             control = block.control if control_list is not None and hasattr(block, "control") else None
             if control is not None:
                 control_list = [control(control_list, block_temb, segments, rope)]
                 self._check_interrupt()
-            output = block(h_list, block_temb, segments, rope, residual_signature_elements) if residual_signature_elements else block(h_list, block_temb, segments, rope)
+            if self.own_lora_rows is not None:  # a LoRA on a range of rows: (adapter, first row, last row + 1, multiplier), among the block's arguments (its CUDA graph's key)
+                output = block(h_list, block_temb, segments, rope, residual_signature_elements, lora_rows=self.own_lora_rows)
+            else:
+                output = block(h_list, block_temb, segments, rope, residual_signature_elements) if residual_signature_elements else block(h_list, block_temb, segments, rope)
             if control is not None:
                 self._add_control_skip(output[0] if residual_signature_elements else output, control_list[0], control.after_proj, control_row_ranges, control_scale)
                 if block_index == self.control_layers[-1]:
                     control_list = None
             return output
 
-        with cuda_graphs.scope():
+        # Smart Inputs Chunker Auto: the extreme mode where the chunked attention would not fit (its inputs given by ranges of rows)
+        attn = self.blocks[self.kept_blocks[0]].attn
+        extreme = (attention_kit.plan_extreme(attn, device, hidden.dtype, hidden.shape[0], hidden.shape[-1], attn.heads, attn.heads, attn.head_dim,
+                                              (attn.q_proj, attn.k_proj, attn.v_proj), attn.out_proj)
+                   if batch == 1 and hasattr(attn, "q_proj") and not hasattr(attn, "vdn")
+                   else contextlib.nullcontext())
+        with extreme, cuda_graphs.scope():
             if first_block_cache is None:
-                for block_index in range(len(self.blocks)):
+                for block_index in self.kept_blocks:
                     self._check_interrupt()
                     h_list = [hidden]
                     hidden = None
                     hidden = run_block(block_index, h_list)
             else:
                 self._check_interrupt()
-                hidden, signature = run_block(0, [hidden], first_block_cache.MAX_SIGNATURE_ELEMENTS)
+                hidden, signature = run_block(self.kept_blocks[0], [hidden], first_block_cache.MAX_SIGNATURE_ELEMENTS)
                 if first_block_cache.should_compute(signature):
                     head_output = first_block_cache.capture_head_output(hidden[audio_start:])
-                    for block_index in range(1, len(self.blocks)):
+                    for block_index in self.kept_blocks[1:]:
                         self._check_interrupt()
                         h_list = [hidden]
                         hidden = None
@@ -966,21 +1163,36 @@ class MiniMaxH3Model(nn.Module):
                     first_block_cache.apply_tail_residual(hidden[audio_start:])
                 control_list = None
 
-        audio_row = int(timestep_indices[audio_start + min(layout.num_target_condition_audio_latents,
-                                                           max(audio_t - 1, 0))])
         if spectrum is not None:
             spectrum.observe(hidden[audio_start:], target_audio_rows, self._check_interrupt)
+        dwd_convert = payload.pop("dwd_convert", None)  # the last step of a DWD model: its head reads the video rows the final layer is about to consume
+        dwd_features = None if dwd_convert is None else self.dwd_head.features(hidden[video_start:layout.sequence_length], timestep, video_head_row, dtype)
         h_list = [hidden]
         hidden = None
-        video, audio = self.final_layer(h_list, temb, (video_start, layout.sequence_length, video_head_row),
-                                        (audio_start, video_start, audio_row))
-        del temb, ref2va_temb, rope, timestep_indices
+        final_input, length = temb if final_temb is None else final_temb, layout.sequence_length
+        if output_lora_steps is not None:
+            offload.set_step_no_for_lora(self, output_lora_steps[1])
+        if batch == 1:
+            video, audio = self.final_layer(h_list, final_input, (video_start, length, video_head_row), (audio_start, video_start, audio_row))
+            audios = [audio]
+        else:  # one image at a time, each reading its rows in place
+            rows = _take(h_list)
+            outputs = [self.final_layer([rows[item * length:(item + 1) * length]], final_input, (video_start, length, video_head_row), (audio_start, video_start, audio_row))
+                       for item in range(batch)]
+            rows = None
+            video, audios = torch.cat([output[0] for output in outputs]), [output[1] for output in outputs]
+            del outputs
+        del temb, ref2va_temb, rope, block_offsets, final_temb, final_input
         if target_video_inverse_order is not None:
             video = video.index_select(0, target_video_inverse_order)
         video = _to_dtype([video], video_dtype)
-        audio = _to_dtype([audio], audio_dtype)
-        return (unpatchify_video_tokens(video, latent_t, latent_h, latent_w, self.latents_dim, self.patch_size),
-                unpack_audio(audio))
+        audio = torch.cat([unpack_audio(_to_dtype([audio], audio_dtype)) for audio in audios])
+        if dwd_features is not None:
+            if target_video_inverse_order is not None:
+                dwd_features = dwd_features.index_select(0, target_video_inverse_order)
+            features_list, dwd_features = [dwd_features], None
+            payload["dwd_video"] = self.dwd_head.decode(features_list, (latent_t, latent_h // self.patch_size[1], latent_w // self.patch_size[2]), dwd_convert, self._interrupt)
+        return unpatchify_video_tokens(video, latent_t, latent_h, latent_w, self.latents_dim, self.patch_size), audio
 
 
 __all__ = ["AUDIO_COND_TIMESTEP", "Attention", "DiTBlock", "MLP", "MiniMaxH3Model", "TimeEmbedder",

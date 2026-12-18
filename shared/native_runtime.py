@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import importlib.util
 import os
 import sys
 from pathlib import Path
@@ -81,3 +82,39 @@ def preload_preferred_libstdcxx() -> str | None:
         _PRELOADED_LIBSTDCXX = path
         return path
     return None
+
+
+def _cuda_capabilities() -> list[tuple[int, int]]:
+    """Compute capabilities of the visible NVIDIA GPUs, read from the driver before PyTorch loads (none without a CUDA driver)."""
+    try:
+        driver = ctypes.WinDLL("nvcuda.dll")
+    except OSError:
+        return []
+    count, device, major, minor = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+    if driver.cuInit(0) or driver.cuDeviceGetCount(ctypes.byref(count)):
+        return []
+    capabilities = []
+    for index in range(count.value):
+        driver.cuDeviceGet(ctypes.byref(device), index)
+        driver.cuDeviceGetAttribute(ctypes.byref(major), 75, device)  # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR
+        driver.cuDeviceGetAttribute(ctypes.byref(minor), 76, device)
+        capabilities.append((major.value, minor.value))
+    return capabilities
+
+
+def preload_sm121_cublas() -> str | None:
+    """RTX Spark (sm_121) on Windows: the cuBLAS 13.0 bundled with PyTorch 2.10 runs large BF16 GEMMs at about half the speed of later
+    cuBLAS 13 releases on this GPU. The RTX_50 profile installs a later one (nvidia-cublas wheel, kernel cublas_sm121); loaded before torch,
+    it is the one PyTorch uses (Windows reuses a loaded DLL of the same name; cuBLAS 13.x keeps the 13.0 ABI). Only these two DLLs are
+    loaded, by full path: their folder is not added to the DLL search path. Other GPUs keep PyTorch's own cuBLAS."""
+    if os.name != "nt" or "torch" in sys.modules:
+        return None
+    spec = importlib.util.find_spec("nvidia")
+    folders = [Path(location) / "cu13" / "bin" / "x86_64" for location in (spec.submodule_search_locations or [])] if spec else []
+    folder = next((folder for folder in folders if (folder / "cublas64_13.dll").is_file()), None)
+    if folder is None or (12, 1) not in _cuda_capabilities():
+        return None
+    for name in ("cublasLt64_13.dll", "cublas64_13.dll"):
+        ctypes.WinDLL(str(folder / name), winmode=0x1100)  # LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+    print(f"[CUDA] sm_121: using cuBLAS from {folder}")
+    return str(folder)

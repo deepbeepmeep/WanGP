@@ -12,6 +12,12 @@ PROCESSOR_STATUS_UNKNOWN = "unknown"
 PROCESSOR_STATUSES = (PROCESSOR_STATUS_ENABLED, PROCESSOR_STATUS_DISABLED, PROCESSOR_STATUS_UNKNOWN)
 
 
+def handler_realtime(handler: Any, definition: dict[str, Any]) -> bool:
+    """Live video capability is independent of installation and hardware availability."""
+    return (definition.get("realtime") is True and "video" in definition.get("media", ("video",))
+            and callable(getattr(handler, "open_stream", None)))
+
+
 def handler_method_available(handler: Any, method: str) -> bool:
     return not hasattr(handler, "method_available") or handler.method_available(method)
 

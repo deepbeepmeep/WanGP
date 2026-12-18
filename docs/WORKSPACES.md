@@ -183,7 +183,12 @@ The workspace and session reappear if their referenced media still exist.
 
 Workspace definitions are stored under **Configuration > Outputs > Workspaces Root**, normally `workspaces/`, with readable filenames such as `My Project.json`. Names receive a numbered suffix only when needed. On upgrade, existing workspace JSON files, including archived ones, are renamed automatically. Existing dedicated media folders and workspace associations remain unchanged. Deepy session folders receive readable names separately; links from shared workspaces follow the session.
 
-Missing files and unavailable Deepy sessions are skipped when opening a gallery. Saving the gallery retains those references, so restoring the files or session makes them available again when you reopen the workspace. The manager also handles files that disappear while it is open. Storage conversion reports missing media and waits for it to be restored; it does not silently discard it. Explicitly deleting media through the manager still removes its references.
+Missing files and unavailable Deepy sessions are skipped when opening a gallery. What happens to their references depends on why the media is missing:
+
+- **Its folder cannot be reached** (an unplugged or offline drive, a folder moved away) or **its Deepy session is unavailable:** the workspace keeps the reference. Reconnect the drive, or restore the folder or the session, and the media returns at its place when you reopen the workspace.
+- **Its folder is there and the file is not:** the file was deleted. Its reference is removed the next time the gallery is saved, so workspaces do not accumulate entries for media that no longer exists. A file restored later must be imported again and is added at the end of its gallery.
+
+The manager also handles files that disappear while it is open. Storage conversion reports the missing media a workspace still references and waits for it to be restored; it does not silently discard it. Explicitly deleting media through the manager still removes its references.
 
 `--workspaces-dir FOLDER` overrides the configured root for Gradio, Deepy Web and standalone MCP. Move the complete root before changing its location and restart WanGP. Include archives and agent context records.
 

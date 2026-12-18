@@ -13,18 +13,27 @@ from tqdm import tqdm
 from mmgp import offload, runtime
 from shared.utils import files_locator as fl
 
+import numpy as np
+from PIL import Image
+
 from models.flux.modules.autoencoder_flux2 import AutoencoderKLFlux2, AutoEncoderParamsFlux2
-from .constants import IMAGE_POSITION_OFFSET, LLM_TOKEN_INDICATOR, OUTPUT_IMAGE_INDICATOR, QWEN3_VL_ACTIVATION_LAYERS, SEQUENCE_PADDING_INDICATOR
+from . import captions
+from .constants import IMAGE_POSITION_OFFSET, INPUT_IMAGE_LATENT_INDICATOR, LLM_TOKEN_INDICATOR, OUTPUT_IMAGE_INDICATOR, QWEN3_VL_ACTIVATION_LAYERS, SEQUENCE_PADDING_INDICATOR
 from .latent_norm import get_latent_norm
 from .modeling_ideogram4 import Ideogram4Config, Ideogram4Transformer, get_linear_split_map
 from .qwen3_vl_configuration import Qwen3VLConfig, register_qwen3_vl_config
 from .qwen3_vl_transformers import Qwen3VLTextModel
 from .sampler_configs import PRESETS
 from .scheduler import get_schedule_for_resolution, make_step_intervals
+from .snapback import snapback as diff_snapback
 
 _DEFAULT_PRESET = "V4_DEFAULT_20"
 _TRANSFORMER_WRAPPER_PREFIX = "model.diffusion_model."
 _SAMPLE_SOLVERS = {"euler", "res_2m", "res_2s"}
+# Ideogram 4.6 reference images: one token per 4x4 latent patch (32x32 pixels), at most 4096x4096 pixels each, 20480 tokens in all
+REFERENCE_PATCH_SIZE = 4
+MAX_REFERENCE_PIXELS = 4096 * 4096
+MAX_REFERENCE_TOKENS = 20480
 
 
 def _res_phi(order: int, neg_h: float) -> float:
@@ -110,8 +119,28 @@ def _strip_transformer_wrapper(state_dict, quantization_map=None, tied_weights_m
     return strip_mapping(state_dict), strip_mapping(quantization_map), strip_mapping(tied_weights_map)
 
 
-def _load_transformer(filename: str, dtype: torch.dtype) -> Ideogram4Transformer:
-    config = Ideogram4Config()
+def _snap_reference_size(width: int, height: int) -> tuple[int, int]:
+    pixels = 8 * REFERENCE_PATCH_SIZE
+    scale = min(1.0, (MAX_REFERENCE_PIXELS / float(width * height)) ** 0.5)
+    return max(pixels, int(width * scale) // pixels * pixels), max(pixels, int(height * scale) // pixels * pixels)
+
+
+def _reference_position_ids(grids: list[tuple[int, int]], start_position: int) -> torch.Tensor:
+    """(t, h, w) positions of the reference tokens, as Qwen-VL mRoPE places [vision_start, image tokens] runs: each grid one position
+    past the end of the previous one, the run shifted to start at start_position (right after the text positions)."""
+    blocks, next_start = [], 0
+    for grid_h, grid_w in grids:
+        offset = next_start + 1
+        h_idx = torch.arange(grid_h, device="cpu").view(-1, 1).expand(grid_h, grid_w).reshape(-1)
+        w_idx = torch.arange(grid_w, device="cpu").view(1, -1).expand(grid_h, grid_w).reshape(-1)
+        blocks.append(torch.stack([torch.zeros_like(h_idx), h_idx, w_idx], dim=1) + offset)
+        next_start = offset + max(grid_h, grid_w)
+    position_ids = torch.cat(blocks, dim=0)
+    return position_ids - int(position_ids.min()) + start_position
+
+
+def _load_transformer(filename: str, dtype: torch.dtype, ref_in_channels: int | None = None) -> Ideogram4Transformer:
+    config = Ideogram4Config(ref_in_channels=ref_in_channels)
     split_map = get_linear_split_map(config.emb_dim)
     with init_empty_weights(include_buffers=True):
         transformer = Ideogram4Transformer(config)
@@ -172,9 +201,9 @@ class Ideogram4WanPipeline:
     def runtime_device(self) -> torch.device:
         return torch.device("cuda" if torch.cuda.is_available() else self.device)
 
-    def _tokenize(self, prompt: str) -> tuple[torch.Tensor, int]:
-        messages = [{"role": "user", "content": [{"type": "text", "text": prompt}]}]
-        text = self.text_tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+    def _tokenize(self, prompt: str, add_generation_prompt: bool = True) -> tuple[torch.Tensor, int]:
+        # Qwen3-VL's chat template for one user text message (identical tokens); Ideogram 4.6 omits the assistant turn for edits
+        text = f"<|im_start|>user\n{prompt}<|im_end|>\n" + ("<|im_start|>assistant\n" if add_generation_prompt else "")
         encoded = self.text_tokenizer(text, return_tensors="pt", add_special_tokens=False)
         token_ids = encoded["input_ids"][0]
         num_text_tokens = int(token_ids.shape[0])
@@ -182,8 +211,42 @@ class Ideogram4WanPipeline:
             raise ValueError(f"prompt has {num_text_tokens} tokens, exceeds max_text_tokens={self.max_text_tokens}")
         return token_ids, num_text_tokens
 
-    def _build_inputs(self, prompts: list[str], height: int, width: int) -> dict[str, torch.Tensor | int]:
-        tokenized = [self._tokenize(p) for p in prompts]
+    def _encode_references(self, images: list[Image.Image]) -> tuple[torch.Tensor, list[tuple[int, int]]]:
+        """Ideogram 4.6 reference tokens: each image snapped to the 32-pixel token grid, encoded (latent mean), normalized with the latent
+        statistics of the 2x2 packing and packed by 4x4 latent patches (patch row, patch column, channel), one token per 32x32 pixels."""
+        device, patch, reference_patch = self.runtime_device, self.patch_size, REFERENCE_PATCH_SIZE
+        sizes = [_snap_reference_size(*image.size) for image in images]
+        for index, (width, height) in enumerate(sizes):
+            if min(width, height) < 256 or max(width, height) > 6 * min(width, height):
+                raise ValueError(f"Reference image {index + 1} is {width}x{height} once fitted to the 32-pixel grid: Ideogram 4.6 needs sides of at least 256 pixels and an aspect ratio of at most 6:1.")
+        num_tokens = sum((width // 32) * (height // 32) for width, height in sizes)
+        if num_tokens > MAX_REFERENCE_TOKENS:
+            raise ValueError(f"The {len(images)} reference images need {num_tokens} tokens, more than the {MAX_REFERENCE_TOKENS} Ideogram 4.6 accepts: use fewer or smaller reference images.")
+        encoder = self.autoencoder.encoder
+        vae_dtype = next(encoder.parameters()).dtype
+        latents, grids = [], []
+        for image, size in zip(images, sizes):
+            image = image.convert("RGB")
+            if image.size != size:
+                image = image.resize(size, Image.Resampling.BICUBIC)
+            pixels = torch.from_numpy(np.asarray(image)).to(device).permute(2, 0, 1).unsqueeze(0).float().div_(127.5).sub_(1.0)
+            z = encoder(pixels.to(vae_dtype)).float()
+            del pixels
+            channels = z.shape[1] // 2
+            z = z[:, :channels]  # the encoder's mean (its log variances follow)
+            latent_h, latent_w = z.shape[-2:]
+            tiles = (1, latent_h // patch, latent_w // patch)
+            shift = self.latent_shift.to(device).view(patch, patch, channels).permute(2, 0, 1).repeat(tiles)
+            scale = self.latent_scale.to(device).view(patch, patch, channels).permute(2, 0, 1).repeat(tiles)
+            z = (z - shift) / scale
+            grid_h, grid_w = latent_h // reference_patch, latent_w // reference_patch
+            z = z.view(1, channels, grid_h, reference_patch, grid_w, reference_patch).permute(0, 2, 4, 3, 5, 1).reshape(grid_h * grid_w, channels * reference_patch * reference_patch)
+            latents.append(z)
+            grids.append((grid_h, grid_w))
+        return torch.cat(latents, dim=0), grids
+
+    def _build_inputs(self, prompts: list[str], height: int, width: int, ref_grids: list[tuple[int, int]] | None = None) -> dict[str, torch.Tensor | int]:
+        tokenized = [self._tokenize(p, add_generation_prompt=not ref_grids) for p in prompts]
         batch_size = len(prompts)
         patch = self.patch_size * self.ae_scale_factor
         if height % patch != 0 or width % patch != 0:
@@ -192,7 +255,9 @@ class Ideogram4WanPipeline:
         grid_w = width // patch
         num_image_tokens = grid_h * grid_w
         max_text_tokens = max(num_text for _, num_text in tokenized)
-        total_seq_len = max_text_tokens + num_image_tokens
+        num_ref_tokens = sum(gh * gw for gh, gw in ref_grids or [])
+        cond_len = max_text_tokens + num_ref_tokens  # [left padding][text][reference tokens], then the image tokens
+        total_seq_len = cond_len + num_image_tokens
 
         h_idx = torch.arange(grid_h, device="cpu").view(-1, 1).expand(grid_h, grid_w).reshape(-1)
         w_idx = torch.arange(grid_w, device="cpu").view(1, -1).expand(grid_h, grid_w).reshape(-1)
@@ -214,10 +279,13 @@ class Ideogram4WanPipeline:
             text_pos_3d = torch.stack([text_pos, text_pos, text_pos], dim=1)
             text_position_ids[batch_idx, offset:offset + num_text] = text_pos_3d
             position_ids[batch_idx, offset:offset + num_text] = text_pos_3d
-            position_ids[batch_idx, offset + num_text:] = image_pos
+            position_ids[batch_idx, cond_len:] = image_pos
             indicator[batch_idx, offset:offset + num_text] = LLM_TOKEN_INDICATOR
-            indicator[batch_idx, offset + num_text:] = OUTPUT_IMAGE_INDICATOR
-            segment_ids[batch_idx, offset:offset + total_unpadded] = 1
+            indicator[batch_idx, cond_len:] = OUTPUT_IMAGE_INDICATOR
+            if num_ref_tokens:
+                position_ids[batch_idx, max_text_tokens:cond_len] = _reference_position_ids(ref_grids, start_position=num_text)
+                indicator[batch_idx, max_text_tokens:cond_len] = INPUT_IMAGE_LATENT_INDICATOR
+            segment_ids[batch_idx, offset:offset + total_unpadded + num_ref_tokens] = 1
 
         device = self.runtime_device
         return {
@@ -231,6 +299,7 @@ class Ideogram4WanPipeline:
             "grid_h": grid_h,
             "grid_w": grid_w,
             "max_text_tokens": max_text_tokens,
+            "cond_len": cond_len,
         }
 
     def _encode_text(self, token_ids: torch.Tensor, text_position_ids: torch.Tensor, indicator: torch.Tensor) -> torch.Tensor | None:
@@ -288,8 +357,13 @@ class Ideogram4WanPipeline:
         with vae_decoding_progress(1, self.autoencoder.decoder):
             return self.autoencoder.decoder(z.to(vae_dtype)).float().clamp(-1.0, 1.0)
 
-    def _decode(self, z: torch.Tensor, grid_h: int, grid_w: int) -> torch.Tensor:
-        return self._decode_image(z, grid_h, grid_w).cpu().transpose(0, 1)
+    def _decode(self, z: torch.Tensor, grid_h: int, grid_w: int, snapback_reference: Image.Image | None = None) -> torch.Tensor:
+        images = self._decode_image(z, grid_h, grid_w).cpu()
+        if snapback_reference is not None:  # the official pipeline's rounding to bytes, the unchanged pixels taken from the reference
+            reference = np.asarray(snapback_reference.convert("RGB"))
+            pixels = images.add(1.0).mul_(127.5).round_().to(torch.uint8).permute(0, 2, 3, 1).numpy()
+            images = torch.from_numpy(np.stack([diff_snapback(image, reference) for image in pixels])).permute(0, 3, 1, 2).float().div_(127.5).sub_(1.0)
+        return images.transpose(0, 1)
 
     def _unpack_vae_latents(self, z: torch.Tensor, grid_h: int, grid_w: int) -> torch.Tensor:
         z = self._normalize_packed_latents(z)
@@ -330,6 +404,7 @@ class Ideogram4WanPipeline:
         guidance_schedule=None,
         mu: float = 0.0,
         std: float = 1.75,
+        alpha: float = 0.5,
         sample_solver: str = "euler",
         flow_shift: float = 1.0,
         guide_phases: int = 1,
@@ -341,14 +416,18 @@ class Ideogram4WanPipeline:
         vae_upsampler=None,
         set_progress_status=None,
         set_header_text=None,
+        reference_images: list[Image.Image] | None = None,
+        snapback: bool = False,
     ) -> torch.Tensor | None:
+        """reference_images (Ideogram 4.6): the images an edit reads, image 1 first. snapback: the pixels the edit did not change are
+        taken from image 1 when the output has its size."""
         if isinstance(prompts, str):
             prompts = [prompts]
         sample_solver = (sample_solver or "euler").lower()
         if sample_solver not in _SAMPLE_SOLVERS:
             raise ValueError(f"Unsupported Ideogram 4 sampler '{sample_solver}'.")
         device = self.runtime_device
-        schedule = get_schedule_for_resolution((height, width), known_mean=mu, std=std)
+        schedule = get_schedule_for_resolution((height, width), known_mean=mu, std=std, alpha=alpha)
         step_intervals = make_step_intervals(num_steps, device)
         time_points = schedule(step_intervals).to(device)
         sigma_points = 1.0 - time_points
@@ -374,7 +453,9 @@ class Ideogram4WanPipeline:
         if len(phase_description) > 0 and callable(set_header_text):
             set_header_text(phase_description)
 
-        inputs = self._build_inputs(prompts, height=height, width=width)
+        reference_images = reference_images or []
+        ref_latents, ref_grids = self._encode_references(reference_images) if reference_images else (None, None)
+        inputs = self._build_inputs(prompts, height=height, width=width, ref_grids=ref_grids)
         if self._interrupt:
             return None
         batch_size = len(prompts)
@@ -382,7 +463,10 @@ class Ideogram4WanPipeline:
         grid_h = inputs["grid_h"]
         grid_w = inputs["grid_w"]
         max_text_tokens = inputs["max_text_tokens"]
+        cond_len = inputs["cond_len"]
         latent_dim = self.conditional_transformer.config.in_channels
+        if ref_latents is not None:
+            ref_latents = ref_latents.unsqueeze(0).expand(batch_size, -1, -1)
 
         llm_features = self._encode_text(
             inputs["token_ids"],
@@ -402,8 +486,8 @@ class Ideogram4WanPipeline:
         if seed is not None and seed >= 0:
             generator.manual_seed(int(seed))
         z = torch.randn(batch_size, num_image_tokens, latent_dim, dtype=torch.float32, device=device, generator=generator)
-        pos_z = torch.empty(batch_size, max_text_tokens + num_image_tokens, latent_dim, dtype=torch.float32, device=device)
-        pos_z[:, :max_text_tokens].zero_()
+        pos_z = torch.empty(batch_size, cond_len + num_image_tokens, latent_dim, dtype=torch.float32, device=device)
+        pos_z[:, :cond_len].zero_()
 
         if callback is not None:
             callback(-1, None, True, override_num_inference_steps=num_steps, denoising_extra=_phase_label(0, int(guide_phases), phase_switch_step, phase_switch_step2))
@@ -411,7 +495,7 @@ class Ideogram4WanPipeline:
         def predict_velocity(current_z: torch.Tensor, t_val: float, guidance: torch.Tensor) -> torch.Tensor | None:
             model_t_val = _flow_model_timestep(t_val, float(flow_shift))
             t = torch.full((batch_size,), model_t_val, dtype=torch.float32, device=device)
-            pos_z[:, max_text_tokens:].copy_(current_z)
+            pos_z[:, cond_len:].copy_(current_z)
             pos_out = self.conditional_transformer(
                 llm_features=llm_features,
                 x=pos_z,
@@ -419,10 +503,11 @@ class Ideogram4WanPipeline:
                 position_ids=inputs["position_ids"],
                 segment_ids=inputs["segment_ids"],
                 indicator=inputs["indicator"],
+                **({} if ref_latents is None else {"ref_latents": ref_latents}),
             )
             if pos_out is None:
                 return None
-            pos_v = pos_out[:, max_text_tokens:]
+            pos_v = pos_out[:, cond_len:]
             if self.unconditional_transformer is None:
                 return pos_v
 
@@ -478,7 +563,8 @@ class Ideogram4WanPipeline:
         if self._interrupt:
             return None
         if vae_upsampler is None:
-            return self._decode(z, grid_h=grid_h, grid_w=grid_w)
+            snapback_reference = reference_images[0] if snapback and reference_images and reference_images[0].size == (width, height) else None
+            return self._decode(z, grid_h=grid_h, grid_w=grid_w, snapback_reference=snapback_reference)
 
         def _vae_upsampler_progress(_phase, current_step=None, total_steps=None):
             if callable(set_progress_status):
@@ -539,7 +625,8 @@ class model_factory:
         text_config_path = fl.locate_file(os.path.join(text_encoder_folder, "config.json"))
         vae_filename = fl.locate_file("flux2_vae.safetensors")
 
-        self.conditional_transformer = _load_transformer(model_filename[0], dtype)
+        self.reference_images = model_def.get("ref_in_channels") is not None  # Ideogram 4.6: edits from reference images, CFG free
+        self.conditional_transformer = _load_transformer(model_filename[0], dtype, model_def.get("ref_in_channels"))
         self.unconditional_transformer = None if conditional_only else _load_transformer(model_filename[1], dtype)
         self.transformer = self.conditional_transformer
         self.model = self.conditional_transformer
@@ -587,6 +674,7 @@ class model_factory:
         set_progress_status=None,
         set_header_text=None,
         callback=None,
+        input_ref_images=None,
         **kwargs,
     ):
         preset = PRESETS.get(model_mode)
@@ -595,6 +683,14 @@ class model_factory:
         mu = _custom_float(custom_settings, "ideogram_mu", preset.mu if preset is not None else 0.0)
         std = _custom_float(custom_settings, "ideogram_std", preset.std if preset is not None else 1.75)
         guidance_schedule = preset.guidance_schedule if preset is not None and len(custom_settings) == 0 else None
+        alpha, snapback = 0.5, False
+        if self.reference_images:  # Ideogram 4.6: its text encoder reads the captions as they were trained (compact JSON in schema order)
+            alpha = _custom_float(custom_settings, "ideogram_alpha", 0.25)
+            snapback = custom_settings.get("ideogram_snapback", 1) not in (0, "0", False, None)
+            notes = []
+            input_prompt = captions.encoder_prompt(input_prompt, notes)
+            for note in notes:
+                tqdm.write(f"Ideogram 4.6 prompt: {note}.")
 
         prompts = [input_prompt] * int(batch_size)
         return self.pipeline(
@@ -608,6 +704,7 @@ class model_factory:
             guidance_schedule=guidance_schedule,
             mu=mu,
             std=std,
+            alpha=alpha,
             sample_solver=sample_solver,
             flow_shift=float(shift),
             guide_phases=guide_phases,
@@ -619,6 +716,8 @@ class model_factory:
             vae_upsampler=vae_upsampler,
             set_progress_status=set_progress_status,
             set_header_text=set_header_text,
+            reference_images=input_ref_images if self.reference_images else None,
+            snapback=snapback,
         )
 
     @property

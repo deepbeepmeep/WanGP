@@ -10,31 +10,10 @@ from pathlib import Path
 
 from shared.utils.downloads import register_download, register_file_download, stream_writer
 from shared.utils.gallery_sources import GALLERY_SOURCES, SOURCES
-from shared.utils.gallery_view import gallery_offset
+from shared.utils.gallery_view import gallery_offset, retain_entries
 from shared.utils.config_store import update_config
 from shared.utils.workspaces import ARCHIVE_AFTER_DAYS_KEY, ARCHIVE_PERIODS, media_available
 from shared.utils.workspace_storage import bundle_files
-
-
-def retain_entries(gallery, prefix, indices, *, inplace=False):
-    paths = gallery[prefix + 'file_list']
-    selected = gallery[prefix + 'selected']
-    retained = [paths[i] for i in indices]
-    if inplace:
-        paths[:] = retained
-    else:
-        gallery[prefix + 'file_list'] = retained
-    settings_key = prefix + 'file_settings_list'
-    if settings_key in gallery:
-        # Reordering/ejecting entries must not read their media metadata.
-        retained_settings = type(gallery[settings_key])()
-        retained_settings.extend(list.__getitem__(gallery[settings_key], i) for i in indices)
-        if inplace:
-            gallery[settings_key][:] = list.__iter__(retained_settings)
-        else:
-            gallery[settings_key] = retained_settings
-    gallery[prefix + 'selected'] = indices.index(selected) if selected in indices else min(selected, len(indices) - 1)
-    gallery[prefix + 'last_selected'] = gallery[prefix + 'selected'] == len(indices) - 1
 
 
 class WorkspaceViewer:
@@ -110,7 +89,7 @@ class WorkspaceViewer:
                 except OSError:
                     download = None
                 item = {'key': entry['key'], 'index': entry['index'], 'name': Path(path).name, 'kind': kind, 'visible': entry['index'] >= offset, 'url': download['url'] if download else None, 'size': download['size_bytes'] if download else None}
-                if download and kind in ('image', 'video', '3d'):
+                if download and kind in ('image', 'video', '3d', 'world', 'app'):
                     item['thumbnail'] = 'deepy_api/workspace_viewer/thumbnail?' + urlencode({'workspace': workspace, 'source': source, 'key': entry['key'], 'v': stamp})
                 items.append(item)
             record = self.service.workspaces.get(workspace)
@@ -158,6 +137,21 @@ class WorkspaceViewer:
     def thumbnail_path(self, workspace, source, key):
         with self.service._mutation_lock:
             return self._entry(workspace, source, key)['path']
+
+    def player(self, workspace, source, key):
+        from shared.gradio.strip_gallery import AppGallery, MeshGallery, WorldGallery, gradio_file_url
+
+        path = self.thumbnail_path(workspace, source, key)
+        kind = self.service.gallery._detect_media_type(path)
+        if kind == '3d':
+            html = MeshGallery.viewer_html(path, gradio_file_url(path))
+        elif kind == 'world':
+            html = WorldGallery.viewer_html(path)
+        elif kind == 'app':
+            html = AppGallery.viewer_html(path)
+        else:
+            raise ValueError('This media uses the browser media player.')
+        return {'html': html}
 
     def action(self, action, payload):
         service = self.service

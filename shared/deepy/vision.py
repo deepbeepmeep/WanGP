@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 import math
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
 from PIL import Image
 
-from shared.llm_engines.lmgp.models.qwen3_5 import Qwen3_5ForCausalLM
-from shared.prompt_enhancer.qwen35_vl import _prepare_multimodal_vllm_prompt
+from shared.deepy.image_channels import upright
 from shared.utils.video_decode import decode_video_frame_indices_ffmpeg
 
 
@@ -29,12 +28,15 @@ VISION_VIDEO_MAX_SAMPLES_PER_SECOND = 2
 VISION_VIDEO_SHORT_RANGE_SECONDS, VISION_VIDEO_SHORT_RANGE_SAMPLES_PER_SECOND = 3.0, 8  # joins and cuts need dense frames
 VISION_VIDEO_DECODE_BATCH_SIZE = 8
 VISION_QA_SYSTEM_PROMPT = "Answer the user's question about the labeled visual inputs accurately and concisely. Inputs may be images or ordered frames from one or more videos. If the answer is uncertain, say so."
-_TEXT_MODEL_ID = "prompt_enhancer_llm_model"
-_VISION_MODEL_ID = "prompt_enhancer_image_caption_vision_tower_model"
 
 
 def can_keep_text_resident(runtime, manager) -> bool:
-    if runtime is None or manager is None or not isinstance(runtime.model, Qwen3_5ForCausalLM):
+    # the model classes and the Qwen 3.5 VL helpers load with the first model: imported at Deepy's import, they would load every LM engine at startup
+    from shared.llm_engines.lmgp.models.inkling2 import Inkling2ForCausalLM
+    from shared.llm_engines.lmgp.models.qwen3_5 import Qwen3_5ForCausalLM
+    from shared.llm_engines.lmgp.models.qwen4_exp import Qwen4ExpForCausalLM
+    from shared.prompt_enhancer.qwen35_vl import TEXT_MODEL_ID as _TEXT_MODEL_ID, VISION_MODEL_ID as _VISION_MODEL_ID
+    if runtime is None or manager is None or not isinstance(runtime.model, (Qwen3_5ForCausalLM, Qwen4ExpForCausalLM, Inkling2ForCausalLM)):
         return False
     if manager.models.get(_TEXT_MODEL_ID) is not runtime.model or _TEXT_MODEL_ID not in manager.active_models_ids:
         return False
@@ -57,49 +59,41 @@ def can_keep_text_resident(runtime, manager) -> bool:
     return cache_bytes >= vision_bytes
 
 
+def engine_idle(runtime):
+    """While the vision tower encodes, the assistant's engine is not used: MMGP may release its KV cache if VRAM runs short (Deepy saves its
+    context first, restored at its next segment)."""
+    engine = None if runtime is None else getattr(runtime.model, "_prompt_enhancer_vllm_engine", None)
+    return nullcontext() if engine is None else engine.idle()
+
+
 @contextmanager
 def resident_inspection(runtime, caption_model, manager):
-    """Lend the assistant's cache memory to vision without moving its weights."""
+    """The vision tower beside the assistant's language model, whose weights and context stay. With the dynamic preload (MMGP VRAM
+    allocator) the tower takes only the VRAM it needs: the idle model's blocks, then its KV cache (engine_idle), and the answer runs beside the
+    live context when the free pages of the cache hold it (Qwen35AssistantRuntime.generate_embedded_answer). Without it, the cache's memory
+    is lent to the tower: the context goes to RAM and comes back afterwards."""
+    from mmgp import runtime as mmgp_runtime
     from shared.prompt_enhancer.qwen35_assistant_runtime import _ASSISTANT_PREFILL_CHUNK_TOKENS
+    from shared.prompt_enhancer.qwen35_vl import vision_beside_text
 
     model = runtime.model
-    snapshot = runtime.snapshot_context()
+    lend = not mmgp_runtime.dynamic_preload(model)
+    snapshot = runtime.snapshot_context() if lend else None
     min_model_len = model._prompt_enhancer_min_model_len_hint
     prefill_chunk_tokens = model.__dict__.get("_prefill_chunk_tokens")
-    cotenants = manager.cotenants_map
-    adapter = caption_model.model.language_model
-    input_embedding = adapter._input_embedding_model
-
-    def unload_vision():
-        if _VISION_MODEL_ID not in manager.active_models_ids:
-            return
-        torch.cuda.synchronize()
-        # MMGP owns the CPU originals, including any streamed vision blocks.
-        prefix = _VISION_MODEL_ID + "/"
-        for name in manager.blocks_of_modules:
-            if name == _VISION_MODEL_ID or name.startswith(prefix):
-                manager.gpu_unload_blocks(_VISION_MODEL_ID, None if name == _VISION_MODEL_ID else name[len(prefix):])
-        index = manager.active_models_ids.index(_VISION_MODEL_ID)
-        manager.active_models_ids.pop(index)
-        manager.active_models.pop(index)
-        torch.cuda.empty_cache()
-
     try:
-        # Teardown synchronizes in-flight graphs and releases their KV/state pointers.
-        # The tower has no decoder cache; allocate the smaller QA cache after encoding.
-        model._prompt_enhancer_vllm_engine.close()
-        model._prompt_enhancer_min_model_len_hint = VISION_MIN_MODEL_LEN
+        if lend:
+            # Teardown synchronizes in-flight graphs and releases their KV/state pointers.
+            # The tower has no decoder cache; allocate the smaller QA cache after encoding.
+            model._prompt_enhancer_vllm_engine.close()
+            model._prompt_enhancer_min_model_len_hint = VISION_MIN_MODEL_LEN
         model._prefill_chunk_tokens = _ASSISTANT_PREFILL_CHUNK_TOKENS
-        manager.cotenants_map = {**cotenants, _TEXT_MODEL_ID: [*cotenants.get(_TEXT_MODEL_ID, []), _VISION_MODEL_ID], _VISION_MODEL_ID: [*cotenants.get(_VISION_MODEL_ID, []), _TEXT_MODEL_ID]}
-        # The enhancer's separate MMGP embedding alias would load a second copy.
-        object.__setattr__(adapter, "_input_embedding_model", model.token_embd)
-        runtime._log("Inspection: keeping Qwen weights resident; lending assistant cache memory to vision (and Qwen blocks if it needs more).")
-        yield unload_vision
+        with vision_beside_text(caption_model, manager) as unload_vision:
+            runtime._log("Inspection: keeping Qwen weights resident; " + ("lending assistant cache memory to vision (and Qwen blocks if it needs more)." if lend else "the vision tower takes Qwen blocks, then its cache, only if VRAM runs short."))
+            yield unload_vision
     finally:
-        unload_vision()
-        object.__setattr__(adapter, "_input_embedding_model", input_embedding)
-        manager.cotenants_map = cotenants
-        model._prompt_enhancer_vllm_engine.close()
+        if lend:
+            model._prompt_enhancer_vllm_engine.close()
         model._prompt_enhancer_min_model_len_hint = min_model_len
         if prefill_chunk_tokens is None:
             del model._prefill_chunk_tokens
@@ -129,7 +123,7 @@ def normalize_inspection_bbox(bbox: Any) -> list[int] | None:
 
 
 def prepare_inspection_image(image: Any, max_edge: int | None = None, max_pixels: int | None = None, bbox: list[int] | None = None) -> Image.Image:
-    prepared = image.convert("RGB")
+    prepared = upright(image).convert("RGB")
     if bbox is not None:
         x_min, y_min, x_max, y_max = bbox
         width, height = prepared.size
@@ -138,12 +132,23 @@ def prepare_inspection_image(image: Any, max_edge: int | None = None, max_pixels
         right = max(left + 1, min(width, math.ceil(x_max * width / 1000)))
         bottom = max(top + 1, min(height, math.ceil(y_max * height / 1000)))
         prepared = prepared.crop((left, top, right, bottom))
+    prepared.info["inspection_source_size"] = prepared.size  # before any shrink: how much detail the inspector loses (resize and thumbnail keep info)
     if max_pixels is not None and prepared.width * prepared.height > int(max_pixels):
         scale = math.sqrt(int(max_pixels) / (prepared.width * prepared.height))
         prepared = prepared.resize((max(1, math.floor(prepared.width * scale)), max(1, math.floor(prepared.height * scale))), Image.Resampling.LANCZOS)
     elif max_edge is not None:
         prepared.thumbnail((int(max_edge), int(max_edge)), Image.Resampling.LANCZOS)
     return prepared
+
+
+def inspection_shrink(images: list[Image.Image], max_pixels: int | None = None) -> float:
+    """The largest linear shrink from a prepared image's source region to what the inspector reads (at most max_pixels each)."""
+    shrinks = [math.sqrt(math.prod(image.info.get("inspection_source_size", image.size)) / min(image.width * image.height, max_pixels or math.inf)) for image in images]
+    return round(max(shrinks, default=1.0), 2)
+
+
+def local_inspection_pixels(processor: Any, max_pixels_per_image: int | None = None) -> int:
+    return _inspection_image_size(processor, max_pixels_per_image)[0]["longest_edge"]
 
 
 def resize_inspection_image(image: Any, max_edge: int) -> Image.Image:
@@ -181,6 +186,7 @@ def _inspection_image_size(processor: Any, max_pixels_per_image: int | None = No
 
 
 def build_image_question_prompt(caption_model: Any, processor: Any, image: Any, question: str, system_prompt: str | None = None, image_labels: list[str] | None = None, *, max_images: int = VISION_MAX_IMAGES, max_pixels_per_image: int | None = None, resident: bool = False):
+    from shared.prompt_enhancer.qwen35_vl import _prepare_multimodal_vllm_prompt
     question = str(question or "").strip()
     if len(question) == 0:
         raise ValueError("Vision question is empty.")
@@ -200,6 +206,12 @@ def build_image_question_prompt(caption_model: Any, processor: Any, image: Any, 
         content.append({"type": "image", "image": current_image})
     content.append({"type": "text", "text": question})
     messages.append({"role": "user", "content": content})
+    if hasattr(caption_model, "image_prompt"):
+        # a wrapper that writes the prompt and sizes the images itself (one token per cell of its tower): the same cap per image, and the
+        # pixel budget as the cells of a square of that many pixels (the caller's pictures already fit it)
+        from shared.prompt_enhancer.inkling2 import CELL_SIZE
+        max_visual_tokens = VISION_MAX_VISUAL_TOKENS_PER_IMAGE if max_pixels_per_image is None else min(VISION_MAX_VISUAL_TOKENS_PER_IMAGE, math.ceil(math.sqrt(int(max_pixels_per_image)) / CELL_SIZE) ** 2)
+        return caption_model.image_prompt(messages, max_tokens=max_visual_tokens)[:4]
     text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
     image_size, merge_size, max_visual_tokens = _inspection_image_size(processor, max_pixels_per_image=max_pixels_per_image)
     model_inputs = processor(

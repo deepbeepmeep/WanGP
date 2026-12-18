@@ -1,7 +1,9 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from __future__ import annotations
 
+import contextlib
 import gc
+import glob
 import json
 import os
 import re
@@ -15,21 +17,24 @@ from mmgp import offload, runtime
 from tqdm.auto import tqdm
 
 from shared.llm_io import known_token_ids, llm_io_enabled, log_llm_io
-from shared.deepy.config import DEEPY_CONTEXT_TOKENS_KEY, DEEPY_REPETITION_PENALTY_DEFAULT, DEEPY_REPETITION_PENALTY_KEY, get_deepy_config_value, normalize_deepy_context_tokens, normalize_deepy_repetition_penalty
+from shared.deepy.config import DEEPY_CONTEXT_TOKENS_KEY, DEEPY_FAST_CONTEXT_READING_KEY, DEEPY_REPETITION_PENALTY_DEFAULT, DEEPY_REPETITION_PENALTY_KEY, get_deepy_config_value, normalize_deepy_context_tokens, normalize_deepy_repetition_penalty
 from shared.utils import files_locator as fl
 from shared.llm_engines.lmgp import SamplingParams
 from shared.llm_engines.lmgp.models.qwen3_5 import Qwen3_5ForCausalLM, clear_qwen35_runtime_caches
 from shared.llm_engines.lmgp.layers.attention import reset_attention_backend_logs
 from shared.llm_engines.lmgp.utils.context import reset_context
-from shared.llm_engines.lmgp.vllm_support import TextEngine, resolve_lm_features
-from shared.qtypes.gguf import GGUFFirstRowsLinear, GGUFWeightTensor, materialize_module_source_tensors
+from shared.llm_engines.lmgp.vllm_support import TextEngine, resolve_prompt_enhancer_lm_features
+from shared.qtypes.gguf import GGUFCandidateRowsLinear, GGUFFirstRowsLinear, GGUFWeightTensor, draft_candidates_supported, materialize_module_source_tensors
 try:
     from optimum.quanto.tensor.weights.qbytes import WeightQBytesTensor
 except Exception:  # pragma: no cover
     WeightQBytesTensor = None
 
+from . import chat_formats
+from .assets import INKLING2_MINI_DRAFTER_FILENAME, QWEN_CHECKPOINTS, qwen_draft_key, qwen_extra_files
 from .qwen3_5 import register_qwen35_config
 from .qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+from .vram_fit import lm_fit, safetensors_sizes
 from .qwen35_vl import (
     enhancer_quantization_GGUF,
     enhancer_quantization_QUANTO_INT8,
@@ -46,12 +51,18 @@ from .qwen35_vl import (
 
 # Debug only: comma-separated features the LLM engine must not use (graphs, triton, flash), e.g. WGP_LLM_DISABLE=graphs to compare with eager runs
 QWEN35_LLM_DISABLE_ENV = "WGP_LLM_DISABLE"
+QWEN35_GROW_KV_ENV = "WGP_DEEPY_GROW_KV"  # internal comparison only, 1 starts the assistant with a smaller paged cache
+QWEN35_INITIAL_CACHE_TOKENS = 12288
 QWEN35_LLM_PLANNED_CONTEXT = 32768  # tokens of KV cache planned beside the LLM's weights (MMGP cpuCompute pinning share)
 QWEN35_LLM_MAX_PRELOAD_MB = 0  # tests of partial residency: most VRAM the LLM's weights may keep (base, blocks, slots of the streamed ones); 0: all that fit
 QWEN35_LLM_PRELOAD_MARGIN_MB = 256  # VRAM the dynamic preload leaves free beyond the LLM's measured peaks, half of MMGP's default: its decode passes replay in CUDA graphs and vary less (16 GB cards near the edge: 35 -> 65 tk/s); None: MMGP's default
 # the input token table, unless the head shares it, in reserved RAM read by the GPU in place (MMGP runtime.map_in_ram): out of VRAM, same outputs
 QWEN35_LLM_MAPPED_TOKEN_TABLE = True
 QWEN35_LLM_ACTIVATIONS_MB = 512  # speculative decoding Auto: VRAM the LLM's passes take beside its weights and KV cache (about 330 MB measured for the 27B)
+QWEN4_EXP_PREFILL_CHUNK_TOKENS = 4096  # Qwen3.8 Flash-Next reads prompts by chunks: bounded activations and sparse attention, and each expert out of VRAM crosses the bus once per chunk
+INKLING2_PREFILL_CHUNK_TOKENS = 2048  # Inkling 2 reads prompts by chunks: bounded activations and attention scores
+QWEN4_EXP_NATIVE_PREFILL_ROWS = 0  # Qwen4 NVFP4 (ModelOpt W4A4 experts): every prompt pass of its routed experts on LightX2V's kernels (RTX 5090: 2.2x faster at 32 tokens, 4.4x at 4,096)
+QWEN4_EXP_EXPERT_MARGIN_MB = 3072  # its experts fill the VRAM: left free for the CUDA graphs of its passes, captured later
 
 QWEN35_GGUF_LLAMACPP_ENV = "WGP_GGUF_LLAMACPP_CUDA"
 QWEN35_PROMPT_MIN_NEW_TOKENS = 4
@@ -66,6 +77,7 @@ QWEN35_PROMPT_SUPPRESS_LOGITS_BIAS = -1e4
 QWEN35_PROMPT_ENABLE_THINKING = False
 QWEN35_PROMPT_THINKING_EXTRA_TOKENS = 3000
 QWEN35_PROMPT_THINKING_MAX_TOKENS = 2000
+QWEN35_PROMPT_THINKING_CEILING = 4000  # cap on using spare cache room; a longer requested answer sets a higher minimum
 # Applied only to variants that ship a native MTP block.
 QWEN35_PROMPT_ENABLE_SPECULATIVE_DECODING = False
 QWEN35_PROMPT_SPECULATIVE_TOKENS = 2
@@ -115,7 +127,7 @@ def _add_qwen35_mtp_shared_weights(state_dict, quantization_map=None, tied_weigh
 
 def _resolve_gguf_linear_attention_layout_from_filename(model_path: str) -> tuple[bool, bool, bool]:
     filename = os.path.basename(str(model_path or "")).strip().lower().replace("_", "-")
-    if filename in {
+    if filename.startswith("qwen3.8-flash-next-") or filename in {
         "qwen3.5-9b-abliterated-text-q4-k-m-bis.gguf",
         "qwen3.8-27b-uncensored-q4-k-m.gguf",
         "qwen3.8-27b-uncensored-nomtp-iq3-s.gguf",
@@ -132,22 +144,36 @@ def _resolve_gguf_linear_attention_layout_from_filename(model_path: str) -> tupl
     return False, False, True
 
 
-def _qwen35_kv_bytes(config, kv_cache_layout: str, tokens: int) -> int:
-    # the KV cache of the full-attention layers for tokens: BF16, or the body and exact overlays of a Deepy layout
+def _qwen35_kv_bytes(config, kv_cache_layout: str, tokens: int, row_rings: bool = False) -> int:
+    # the KV cache of the full-attention layers for tokens: BF16, or the body and exact overlays of a Deepy layout (row_rings: a model with _lm_engine_ring_rows)
     layers = sum(layer_type == "full_attention" for layer_type in config.layer_types)
-    kv_heads, head_dim = int(config.num_key_value_heads), int(getattr(config, "head_dim", int(config.hidden_size) // int(config.num_attention_heads)))
-    if not kv_cache_layout:
-        return layers * 2 * kv_heads * head_dim * 2 * tokens
-    from shared.llm_engines.lmgp.layers.kv_formats import parse_layout
-    layout = parse_layout(kv_cache_layout)
-    return layout.body_bytes_per_token(layers, kv_heads, head_dim) * tokens + layout.overlay_bytes(layers, kv_heads, head_dim, 256, 1)
+    from shared.llm_engines.lmgp.layers.kv_formats import paged_kv_bytes
+    return paged_kv_bytes(layers, int(config.num_key_value_heads), int(getattr(config, "head_dim", int(config.hidden_size) // int(config.num_attention_heads))), tokens, kv_cache_layout, row_rings=row_rings)
+
+
+def _qwen35_checkpoint_quantization(spec, model_path):
+    # the quantization whose checkpoint the file is, None for a file of another name
+    name = os.path.basename(str(model_path or "")).lower()
+    return next((quantization for quantization, (key, _) in QWEN_CHECKPOINTS.items() if str(spec.get(key, "")).lower() == name), None)
 
 
 def _qwen35_mtp_filename(spec, backend, model_path, prism_metadata):
-    # the MTP drafter's own checkpoint, None when the text checkpoint holds it
-    q3_filename = spec.get("text_gguf_q3_filename")
-    uses_separate_q3_mtp = backend == enhancer_quantization_GGUF and q3_filename and os.path.basename(str(model_path or "")).lower() == q3_filename.lower()
-    return spec["text_gguf_ptq1_mtp_filename"] if prism_metadata else spec.get("text_gguf_q3_mtp_filename" if uses_separate_q3_mtp else "text_mtp_filename")
+    # the MTP drafter's own checkpoint, None when the text checkpoint holds it: Bonsai 2.5 has its own head, other Bonsai files take Bonsai 2's
+    quantization = _qwen35_checkpoint_quantization(spec, model_path) if backend == enhancer_quantization_GGUF else None
+    if prism_metadata:
+        return spec[qwen_draft_key(quantization if quantization == "gguf_ptq1_25" else "gguf_ptq1")]
+    return spec.get("text_gguf_q3_mtp_filename" if quantization == "gguf_q3" else "text_mtp_filename")
+
+
+def _install_refusal_projection(model, path, use_triton):
+    # the uncensoring direction of a checkpoint, removed at the output of every block's attention and FFN (DirectionProjection)
+    from safetensors import safe_open
+    from shared.llm_engines.lmgp.models.qwen3_5 import DirectionProjection
+    with safe_open(path, framework="pt", device="cpu") as reader:
+        direction, scale = reader.get_tensor("direction"), float(reader.metadata()["scale"])
+    for block in model.blk:
+        block.refusal_projection = DirectionProjection(direction.clone(), scale, use_triton)
+    print(f"[Qwen3.5VL] Uncensored: refusal direction projected out of {2 * len(model.blk)} residual writers (scale {scale:g}).")
 
 
 def qwen35_mtp_fit(assets_dir: str | None, variant: str | None, backend: str, model_path: str | None, kv_cache_layout: str):
@@ -155,7 +181,11 @@ def qwen35_mtp_fit(assets_dir: str | None, variant: str | None, backend: str, mo
     bytes. The weights are the GGUF tensors the GPU holds (the token table is read in place from RAM), beside the KV cache of Deepy's
     context, the activations and the margins of MMGP's dynamic preload; the drafter adds its layer and its own BF16 KV cache. None when the
     checkpoint is not GGUF or not downloaded yet."""
-    from mmgp import allocator, auto_preload, memory_pressure
+    return _architecture(get_qwen35_variant_spec(variant)).mtp_fit(assets_dir, variant, backend, model_path, kv_cache_layout)
+
+
+def _qwen35_gguf_mtp_fit(assets_dir, variant, backend, model_path, kv_cache_layout):
+    """qwen35_mtp_fit for the Qwen3.5 / 3.8 GGUF checkpoints (dense and Flash-Next)."""
     from shared.qtypes import gguf
     from shared.qtypes.prism import get_prism_metadata
     if backend != enhancer_quantization_GGUF:
@@ -171,25 +201,62 @@ def qwen35_mtp_fit(assets_dir: str | None, variant: str | None, backend: str, mo
         return None
     config = _load_text_config(config_path)
     drafter = lambda name: name.startswith(f"blk.{int(config.num_hidden_layers)}.") or name.startswith("mtp.")  # the MTP layer follows the model's
-    tensors = [(info.name, info.n_bytes) for info in gguf._gguf_get_index(model_path).tensor_infos]
+    from .qwen35_vl import split_components
+    components = split_components(spec, model_path)  # a model by components: every file of the set (the drafter layer's is counted as the drafter's below)
+    paths = [model_path] if components is None else [components["base"], components["dense"], *components["head"], components["experts"], components["mtp"]]
+    tensors = [(info.name, info.n_bytes) for path in paths for info in gguf._gguf_get_index(path).tensor_infos]
+    if components is not None and components["mtp_head"]:  # the head MTP drafts add to the model's
+        tensors += [(f"mtp.{info.name}", info.n_bytes) for info in gguf._gguf_get_index(components["mtp_head"]).tensor_infos]
     in_ram = "token_embd.weight" if QWEN35_LLM_MAPPED_TOKEN_TABLE and not spec.get("tie_word_embeddings", False) else None
     weights = sum(nbytes for name, nbytes in tensors if not drafter(name) and name != in_ram)
     mtp = sum(nbytes for name, nbytes in tensors if drafter(name))
     mtp_filename = _qwen35_mtp_filename(spec, backend, model_path, get_prism_metadata(model_path))
     if mtp_filename:
-        mtp_path = _resolve_qwen35_checkpoint_file(assets_dir, mtp_filename, variant=variant)
+        mtp_path = _resolve_qwen35_checkpoint_file(assets_dir, mtp_filename, variant=variant, error_if_none=False)
         if not mtp_path or not os.path.isfile(mtp_path):
             return None
-        mtp += sum(info.n_bytes for info in gguf._gguf_get_index(mtp_path).tensor_infos if info.name != "token_embd.weight")
+        mtp += os.path.getsize(mtp_path) if mtp_path.endswith(".safetensors") else sum(info.n_bytes for info in gguf._gguf_get_index(mtp_path).tensor_infos if info.name != "token_embd.weight")
     tokens = normalize_deepy_context_tokens(get_deepy_config_value(DEEPY_CONTEXT_TOKENS_KEY))
     kv_heads, head_dim = int(config.num_key_value_heads), int(getattr(config, "head_dim", int(config.hidden_size) // int(config.num_attention_heads)))
-    work = _qwen35_kv_bytes(config, kv_cache_layout, tokens) + (QWEN35_LLM_ACTIVATIONS_MB << 20)
-    margin = (auto_preload.MARGIN if QWEN35_LLM_PRELOAD_MARGIN_MB is None else QWEN35_LLM_PRELOAD_MARGIN_MB << 20) + memory_pressure.HEADROOM + int(auto_preload.MARGIN_SHARE * work)
-    if allocator.active == "vmm":
-        available = allocator.stats()["reserved"] + allocator.room()
+    return lm_fit(weights, _qwen35_kv_bytes(config, kv_cache_layout, tokens), QWEN35_LLM_ACTIVATIONS_MB << 20, mtp + 2 * kv_heads * head_dim * 2 * tokens, _qwen35_preload_margin())
+
+
+def _qwen35_preload_margin():
+    return None if QWEN35_LLM_PRELOAD_MARGIN_MB is None else QWEN35_LLM_PRELOAD_MARGIN_MB << 20
+
+
+# Measured (specs/INKLING2_VRAM_20261122, INKLING2_DRAFT_SPEED_20261122 section 17): with the drafter's 0.87 GiB taken from the experts, a 12 GB card keeps 37 % of them and decodes
+# 51-74 tokens/s against 42-49 without the drafter; an 8 GB card keeps 8 % and decodes 23-39 against 33-36
+INKLING2_DRAFT_EXPERT_SHARE = 0.25
+
+
+def _inkling2_mtp_fit(assets_dir, spec, kv_cache_layout, model_path):
+    """qwen35_mtp_fit for Inkling 2: the language model's tensors of its checkpoint (the vision tower has its own file), the paged KV cache
+    and the window rings; its drafter adds its file, its head table and its context cache. None when a file is missing."""
+    from shared.llm_engines.lmgp.models import inkling2, inkling2_draft
+    paths = [_resolve_qwen35_checkpoint_file(assets_dir, name, error_if_none=False) for name in (spec["text_safetensors_filename"], spec.get("text_mtp_filename", INKLING2_MINI_DRAFTER_FILENAME))]
+    if model_path:
+        paths[0] = model_path
+    config_path = os.path.join(assets_dir, "config.json")
+    if not all(path and os.path.isfile(path) for path in (*paths, config_path)):
+        return None
+    with open(config_path, "r", encoding="utf-8") as reader:
+        config = inkling2.Inkling2EngineConfig(json.load(reader))
+    if paths[0].lower().endswith(".gguf"):
+        from shared.qtypes.gguf import _gguf_get_index
+        tensors = _gguf_get_index(paths[0]).tensor_infos
+        sizes = {t.name: t.n_bytes if t.name != "output.weight" else 2 * t.n_elements for t in tensors}
+        experts = sum(size for name, size in sizes.items() if "_exps.weight" in name)
     else:
-        available = torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved()
-    return weights + work + margin, mtp + 2 * kv_heads * head_dim * 2 * tokens, available
+        sizes = safetensors_sizes(paths[0], "model.llm.")
+        experts = sum(size for name, size in sizes.items() if ".mlp.experts." in name)
+    # the experts follow the VRAM left (the others run on the CPU): the drafter pays while it leaves this share of them in VRAM
+    weights = sum(sizes.values()) - experts + int(INKLING2_DRAFT_EXPERT_SHARE * experts)
+    tokens, c, draft = normalize_deepy_context_tokens(get_deepy_config_value(DEEPY_CONTEXT_TOKENS_KEY)), config.core, config.mtp_config
+    row = 2 * draft["num_key_value_heads"] * draft["head_dim"] * 2  # keys and values of a position of a drafter layer
+    ring = min(tokens, draft["sliding_window_size"] + inkling2_draft.REWIND_ROWS)
+    mtp = os.path.getsize(paths[1]) + c.vocab * (draft["markov_rank"] + 1) * 2 + row * ((draft["num_hidden_layers"] - len(draft["local_layer_ids"])) * tokens + len(draft["local_layer_ids"]) * ring)
+    return lm_fit(weights, inkling2.kv_cache_bytes(c, kv_cache_layout, tokens), QWEN35_LLM_ACTIVATIONS_MB << 20, mtp, _qwen35_preload_margin())
 
 
 def _map_qwen35_token_table(model) -> None:
@@ -199,7 +266,7 @@ def _map_qwen35_token_table(model) -> None:
     raw = lambda tensor: tensor._data if hasattr(tensor, "_data") else tensor
     if raw(model.output.weight).data_ptr() == raw(model.token_embd.weight).data_ptr():
         return
-    runtime.map_in_ram(model.token_embd, *([] if model.mtp is None else [model.mtp.embed_tokens]))
+    runtime.map_in_ram(model.token_embd, *([] if model.mtp is None or model._block_draft else [model.mtp.embed_tokens]))  # block drafters read the target's table
 
 
 def _load_text_config(config_path: str) -> Qwen3_5TextConfig:
@@ -385,10 +452,25 @@ def _resolve_prompt_runtime_extra_tokens(model, thinking_enabled: bool | None = 
         return 0
 
 
-def _print_thinking_process(message_index: int, total_messages: int, thinking_text: str) -> None:
+def _prompt_thinking_budget(model, prompt_len: int, max_new_tokens: int) -> tuple[int, int]:
+    """Reserve at least one answer's worth of thinking, growing the KV cache when needed.
+    Shorter requests may use spare room under the cache floor, independent of prior requests."""
+    minimum = model._prompt_enhancer_thinking_max_tokens
+    margin = model._prompt_enhancer_thinking_extra_tokens - minimum
+    spare = QWEN35_PROMPT_MIN_MODEL_LEN - prompt_len - max_new_tokens - margin
+    cap = max(minimum, max_new_tokens, min(QWEN35_PROMPT_THINKING_CEILING, spare))
+    return cap, max_new_tokens + cap + margin
+
+
+def _console_tag(spec: dict) -> str:
+    """The console prefix of a model's messages: the Qwen family's with the model's name, or the model's own name."""
+    return f"[{spec['display_name']}]" if _architecture(spec).own_console_tag else f"[Qwen3.5VL][{spec['display_name']}]"
+
+
+def _print_thinking_process(message_index: int, total_messages: int, thinking_text: str, tag: str = "[Qwen3.5VL]") -> None:
     if len(thinking_text) == 0:
         return
-    print(f"[Qwen3.5VL][Thinking {message_index + 1}/{total_messages}]")
+    print(f"{tag}[Thinking {message_index + 1}/{total_messages}]")
     try:
         print(thinking_text)
     except UnicodeEncodeError:
@@ -497,13 +579,7 @@ class _ThinkingBudgetState:
 
 
 def _build_chat_prompt(tokenizer, message, enable_thinking: bool = False):
-    text = tokenizer.apply_chat_template(
-        message,
-        tokenize=False,
-        add_generation_prompt=True,
-        enable_thinking=bool(enable_thinking),
-    )
-    return text.rstrip() + "\n"
+    return chat_formats.of(tokenizer).render_prompt(tokenizer, message, enable_thinking)
 
 
 def _resolve_prompt_penalty_mode(model) -> str:
@@ -708,7 +784,7 @@ def _resolve_llm_features(backend: str) -> dict:
     """What the LLM engine uses: the LM decoder optimizations the installation supports, each on its own (resolve_lm_features: CUDA
     graphs, MMGP's, the weights stay under its management; the Triton kernels: fused norms, activations, cache writes, GDN, sampling;
     FlashAttention 2), and the GGUF CUDA kernels."""
-    lm = resolve_lm_features()
+    lm = resolve_prompt_enhancer_lm_features()
     if backend == enhancer_quantization_GGUF:
         from shared.qtypes.gguf import _gguf_cuda_module
         native = _gguf_cuda_module()
@@ -775,7 +851,7 @@ def _get_or_create_vllm_engine(model, usage_mode: str | None = None):
     engine = getattr(model, "_prompt_enhancer_vllm_engine", None)
     active_mode = getattr(model, "_prompt_enhancer_vllm_mode", None)
     if engine is not None and usage_mode is not None and active_mode not in (None, usage_mode):
-        try:
+        try:  # its close saves the live context of an owner away (Deepy parked)
             engine.close()
         except Exception:
             pass
@@ -803,6 +879,7 @@ def _get_or_create_vllm_engine(model, usage_mode: str | None = None):
         graph_pool_handle=graph_pool_handle,
         kv_cache_int8=bool(getattr(model, "_deepy_kv_cache_int8", False)),
         kv_cache_layout=str(getattr(model, "_deepy_kv_cache_layout", "") or "int8"),
+        initial_context_tokens=getattr(model, "_assistant_initial_context", 0) if usage_mode == "assistant" else 0,
     )
     model._prompt_enhancer_vllm_engine = engine
     model._prompt_enhancer_vllm_mode = usage_mode
@@ -842,16 +919,16 @@ def _generate_messages_vllm(
     if len(messages) == 0:
         return []
 
-    engine = _get_or_create_vllm_engine(self, usage_mode="text")
+    engine = getattr(self, "_prompt_enhancer_vllm_engine", None)
+    # an assistant's context in the engine (Deepy kept loaded): each prompt runs beside it, in the free pages of its cache (LLMEngine.aside)
+    beside = engine is not None and engine.has_live_context()
+    if not beside:
+        engine = _get_or_create_vllm_engine(self, usage_mode="text")
     outputs = []
     apply_repetition_penalty = normalize_deepy_repetition_penalty(get_deepy_config_value(DEEPY_REPETITION_PENALTY_KEY, DEEPY_REPETITION_PENALTY_DEFAULT))
     thinking_enabled = _prompt_enhancer_thinking_enabled(self, thinking_enabled=thinking_enabled)
-    runtime_extra_tokens = _resolve_prompt_runtime_extra_tokens(self, thinking_enabled=thinking_enabled)
-    progress_desc = "Qwen3.5 prompt enhancement"
+    progress_desc = getattr(self, "_prompt_enhancer_progress_label", "Qwen3.5 prompt enhancement")
     for idx, message in enumerate(tqdm(messages, total=len(messages), desc=progress_desc, dynamic_ncols=True, leave=False)):
-        if enhancement_progress is not None:
-            enhancement_progress.prompt(idx, len(messages), int(max_new_tokens) + runtime_extra_tokens)
-            stream_callback = enhancement_progress.tokens
         prompt = _build_chat_prompt(tokenizer, message, enable_thinking=thinking_enabled)
         try:
             prompt_token_ids = [int(token_id) for token_id in tokenizer.encode(prompt)]
@@ -859,10 +936,18 @@ def _generate_messages_vllm(
         except Exception:
             prompt_token_ids = []
             prompt_len = 0
-        generation_max_tokens = int(max_new_tokens) + runtime_extra_tokens
-        # its own minimum: Deepy, which shares the model, leaves its context window in _prompt_enhancer_min_model_len_hint
-        engine.reserve_runtime(prompt_len=prompt_len, max_tokens=generation_max_tokens, cfg_scale=1.0, min_model_len=QWEN35_PROMPT_MIN_MODEL_LEN)
-        engine._ensure_llm()
+        thinking_tokens, generation_max_tokens = _prompt_thinking_budget(self, prompt_len, int(max_new_tokens)) if thinking_enabled else (0, int(max_new_tokens))
+        if enhancement_progress is not None:
+            enhancement_progress.prompt(idx, len(messages), generation_max_tokens)
+            stream_callback = enhancement_progress.tokens
+        if beside and not engine._llm.can_aside(prompt_len + generation_max_tokens):
+            engine.save_context()  # no room beside it: its owner saves it to RAM (restored at its next use), the prompts run as alone
+            beside = False
+            engine = _get_or_create_vllm_engine(self, usage_mode="text")
+        if not beside:
+            # its own minimum: Deepy, which shares the model, leaves its context window in _prompt_enhancer_min_model_len_hint
+            engine.reserve_runtime(prompt_len=prompt_len, max_tokens=generation_max_tokens, cfg_scale=1.0, min_model_len=QWEN35_PROMPT_MIN_MODEL_LEN)
+            engine._ensure_llm()
         if engine._llm is None:
             raise RuntimeError("Qwen3.5 prompt enhancer vLLM runtime is not available.")
         temp, normalized_top_p, normalized_top_k = _normalize_vllm_sampling(
@@ -873,7 +958,7 @@ def _generate_messages_vllm(
         )
         logits_bias = _build_suppressed_token_logits_bias(self, thinking_enabled=thinking_enabled)
         sample_seed = None if seed is None else int(seed) + idx
-        logits_processor, logits_processor_update_state = _build_prompt_logits_processor(self, thinking_enabled=thinking_enabled)
+        logits_processor, logits_processor_update_state = _build_prompt_logits_processor(self, thinking_enabled=thinking_enabled, max_thinking_tokens_override=thinking_tokens)
         sampling_params = SamplingParams(
             temperature=temp,
             max_tokens=generation_max_tokens,
@@ -896,20 +981,22 @@ def _generate_messages_vllm(
                 "messages": message,
                 "input_token_ids": prompt_token_ids,
                 "known_token_ids": known_token_ids(tokenizer),
-                "generation": {"max_new_tokens": generation_max_tokens, "temperature": temp, "top_p": normalized_top_p, "top_k": normalized_top_k, "seed": sample_seed, "thinking_enabled": thinking_enabled},
+                "generation": {"max_new_tokens": generation_max_tokens, "temperature": temp, "top_p": normalized_top_p, "top_k": normalized_top_k, "seed": sample_seed, "thinking_enabled": thinking_enabled, "max_thinking_tokens": thinking_tokens},
             }, prompt_number=idx + 1)
 
         try:
-            response = generate_prompt(
-                engine._llm,
-                prompt,
-                sampling_params=sampling_params,
-                stop_token_ids=self._prompt_enhancer_stop_token_ids,
-                close_think_token_id=self._prompt_enhancer_close_think_token_id if thinking_enabled else None,
-                max_thinking_tokens=self._prompt_enhancer_thinking_max_tokens,
-                stop_requested=stop_requested,
-                stream_callback=stream_callback,
-            )
+            with engine._llm.aside() if beside else contextlib.nullcontext():
+                response = generate_prompt(
+                    engine._llm,
+                    prompt,
+                    sampling_params=sampling_params,
+                    stop_token_ids=self._prompt_enhancer_stop_token_ids,
+                    close_think_token_id=self._prompt_enhancer_close_think_token_id if thinking_enabled else None,
+                    max_thinking_tokens=thinking_tokens,
+                    stop_requested=stop_requested,
+                    stream_callback=stream_callback,
+                    decode=None if chat_formats.of(tokenizer) is chat_formats.QWEN else (lambda token_ids: chat_formats.of(tokenizer).decode(tokenizer, token_ids, prompt_token_ids[-1:])),
+                )
             raw_text = response["text"]
             log_llm_io("IN", "local-prompt-enhancer", "qwen-generation", response, prompt_number=idx + 1)
             # The template supplies the opening <think>; generated text starts
@@ -917,27 +1004,32 @@ def _generate_messages_vllm(
             thinking_open = thinking_enabled
             for marker in re.finditer(r"</?think>", raw_text, flags=re.IGNORECASE):
                 thinking_open = marker.group().lower() == "<think>"
-            if thinking_open:
-                raise RuntimeError("Prompt Enhancement Ended With Unfinished Thinking. Please Try Again.")
-            if response["stop_reason"] != "stop_token":
-                raise RuntimeError(f"Prompt Enhancement Did Not Finish ({response['stop_reason']}). Please Try Again.")
             thinking_text, answer_text = _split_generated_text(raw_text)
-            if not answer_text.strip():
-                raise RuntimeError("Prompt Enhancement Returned No Final Prompt. Please Try Again.")
-            engine._last_failure_reason = ""
+            # A generation that ends without a final prompt is no error: its caller keeps the original prompt of this slot and tells the user why
+            failure = (f"ran out of its {thinking_tokens} thinking tokens before writing a prompt" if thinking_open else
+                       f"stopped before finishing its prompt ({response['stop_reason']})" if response["stop_reason"] != "stop_token" else
+                       "returned no prompt" if not answer_text.strip() else "")
+            if failure:
+                tqdm.write(f"[Prompt Enhancer] The enhancer {failure}: the enhanced prompt {idx + 1} is not usable.")
+                if enhancement_progress is not None:
+                    enhancement_progress.failures.append(failure)
+                answer_text = ""
+            engine._last_failure_reason = failure
         except BaseException as exc:
             engine._last_failure_reason = str(exc)
-            # Discard failed/cancelled runtime state before another enhancement.
-            try:
-                _unload_prompt_enhancer_text_runtime(self)
-            except Exception as cleanup_error:
-                tqdm.write(f"Prompt Enhancer Cleanup Failed: {cleanup_error}")
+            # Discard failed/cancelled runtime state before another enhancement (beside a live context, aside() already discarded the
+            # prompt's own and gave the context back)
+            if not beside:
+                try:
+                    _unload_prompt_enhancer_text_runtime(self)
+                except Exception as cleanup_error:
+                    tqdm.write(f"Prompt Enhancer Cleanup Failed: {cleanup_error}")
             raise
         finally:
             reset_context()
 
         if thinking_enabled:
-            _print_thinking_process(idx, len(messages), thinking_text)
+            _print_thinking_process(idx, len(messages), thinking_text, getattr(self, "_prompt_enhancer_console_tag", "[Qwen3.5VL]"))
         outputs.append(answer_text)
     return outputs
 
@@ -975,6 +1067,15 @@ def _generate_messages(
     raise RuntimeError("Qwen3.5 prompt enhancer text runtime is not configured with an available decode engine.")
 
 
+def _suspend_prompt_enhancer_text_runtime(self):
+    # model.unload: the engine stays with its graphs and gives its VRAM back (engine.suspend), resumed at the next request
+    engine = getattr(self, "_prompt_enhancer_vllm_engine", None)
+    if engine is not None:
+        engine.suspend()
+    _release_linear_state_staging(self)
+    _release_text_runtime_caches()
+
+
 def _unload_prompt_enhancer_text_runtime(self):
     engine = getattr(self, "_prompt_enhancer_vllm_engine", None)
     if engine is not None:
@@ -984,6 +1085,18 @@ def _unload_prompt_enhancer_text_runtime(self):
             self._prompt_enhancer_vllm_engine = None
             self._prompt_enhancer_vllm_mode = None
     self._prompt_enhancer_assistant_graph_pool_handle = None
+    _release_linear_state_staging(self)
+    _release_text_runtime_caches()
+
+
+def _release_linear_state_staging(model):
+    # the locked staging of the assistant runtime's recurrent-state snapshots (Qwen35AssistantRuntime._snapshot_linear_states): unlocked at MMGP's next quiet point
+    staging = getattr(model, "_linear_state_staging", None)
+    if staging is not None:
+        staging.release()
+
+
+def _release_text_runtime_caches():
     try:
         clear_qwen35_runtime_caches()
     except Exception:
@@ -1003,6 +1116,188 @@ def _unload_prompt_enhancer_text_runtime(self):
             torch.cuda.ipc_collect()
         except Exception:
             pass
+
+
+QWEN4_EXP_TAIL_SKIPPED = 3  # the experts of a token with the three lowest weights (7 of Flash-Next's 10)
+
+
+def _qwen4_dense_fp8(model_path):
+    """The file holding the dense projections of a Qwen4 checkpoint as row-scaled FP8 (beside the GGUF file, *dense-fp8*.safetensors), where the decoding kernel
+    that reads such a weight once for all the rows of a pass runs (shared.kernels.fp8_rows: RTX 50 so far); else None: the GGUF file's own projections are used.
+    Opt-in, WGP_FN_ENABLE=fp8_dense: measured 6-8 % slower than the GGUF projections at every window size on an RTX 5090 (2026-12-06: more bytes than Q5_K, no fused
+    SwiGLU, and the GGUF path's own cost was elsewhere), for 189 MiB more VRAM."""
+    from shared.kernels import fp8_rows
+    if "fp8_dense" not in os.environ.get("WGP_FN_ENABLE", "").split(",") or not torch.cuda.is_available() or not fp8_rows.available(torch.device("cuda", torch.cuda.current_device())):
+        return None
+    files = sorted(glob.glob(os.path.join(os.path.dirname(model_path), "*dense-fp8*.safetensors")))
+    return files[0] if files else None
+
+
+def _qwen4_parts(model_path):
+    """The file holding the weights of a Qwen4 checkpoint in the layouts of the LM decoding parts (beside the GGUF file, *dense-parts*.safetensors) where these run
+    (shared.kernels.lm_parts: RTX 50 so far, opt-in while its steps are validated one by one); else None."""
+    from shared.kernels import lm_parts
+    if not lm_parts.SWITCH or not torch.cuda.is_available() or not lm_parts.available(torch.device("cuda", torch.cuda.current_device())):
+        return None
+    files = sorted(glob.glob(os.path.join(os.path.dirname(model_path), "*dense-parts*.safetensors")))
+    return files[0] if files else None
+
+
+def _load_qwen4_exp_model(model_path: str, config_path: str, assets_dir: str, spec: dict, features: dict, mtp_modules: list | None, enable_mtp: bool = False):
+    """Qwen3.8 Flash-Next and Qwen4 from their first GGUF shard (the weights, their stored types kept and read in place), with the n-gram table of the second shard left on the
+    drive and the drafter's weights in their own file, or in the GGUF file as an extra layer (newer llama.cpp conversions, whose fused projections are split into row views)."""
+    from functools import partial
+    from shared.deepy.config import DEEPY_FAST_CPU_EXPERTS_KEY, DEEPY_QWEN4_UNCENSORED_KEY, DEEPY_ROUTE_TAIL_SKIP_KEY, get_deepy_runtime_config
+    from shared.llm_engines.lmgp.layers import expert_placement
+    from shared.llm_engines.lmgp.models import qwen4_exp
+    from shared.llm_engines.lmgp.models.qwen4_exp import Qwen4ExpForCausalLM, draft_shared_weights, fused_split_map, gguf_has_drafter, gguf_state_dict_names, open_ngram_table
+    config = _load_text_config(config_path)
+    config._prompt_enhancer_safe_legacy = not features["triton"]
+    config._prompt_enhancer_flash_attention = False  # its sparse attention reads the cache itself
+    from .qwen35_vl import split_components
+    components, files = split_components(spec, model_path), []  # a model stored by components: model_path is its experts file
+    if components is not None:
+        drafter_layer = enable_mtp and not mtp_modules
+        files = [components["dense"], *components["head"], components["experts"], *([components["mtp"], *filter(None, [components["mtp_head"]])] if drafter_layer else [])]
+        model_path = components["base"]  # the main file: the metadata
+        config._parts_head = "fp8" in components["formats"]["head"]
+        config._gguf_head = "q6_k" in components["formats"]["head"] or drafter_layer  # the Q6_K head: the model's without the kernels, else only the drafter layer's
+    config._parts_checkpoint = any(qwen4_exp.gguf_parts_checkpoint(path) for path in (model_path, *files))
+    if config._parts_checkpoint or getattr(config, "_parts_head", False):
+        from shared.kernels import lm_parts
+        if not (torch.cuda.is_available() and lm_parts.available(torch.device("cuda", torch.cuda.current_device()))):
+            raise RuntimeError(f"{spec['display_name']}: {os.path.basename(model_path)} holds its weights for the LM decoding kernels, which this GPU or installation does not have")
+    drafter_in_file = not mtp_modules and enable_mtp and gguf_has_drafter(model_path)
+    config._prompt_enhancer_enable_mtp_speculative = bool(mtp_modules) or drafter_in_file
+    if enable_mtp and not config._prompt_enhancer_enable_mtp_speculative:
+        raise FileNotFoundError(f"{spec['display_name']}: no drafter in {model_path}")
+    with torch.device("meta"):
+        # BF16 modules: the compute dtype of the quantized linears; the float32 norm weights keep their stored dtype (precision-locked modules)
+        model = Qwen4ExpForCausalLM(config, use_triton=features["triton"]).to(torch.bfloat16)
+        if drafter_in_file:
+            model.mtp.join_projections()
+    for block in model.blk:
+        if block.ple is not None:
+            block.ple.conv._lock_dtype = None  # the convolution's kernel stays as stored (FP16), read in float32
+    preprocess = partial(gguf_state_dict_names, layers=int(config.num_hidden_layers), drafter=drafter_in_file)
+    dense_fp8 = _qwen4_dense_fp8(model_path) if spec.get("dense_fp8", True) and not config._parts_checkpoint else None  # read after the GGUF file: its projections replace the GGUF ones of the same modules
+    if dense_fp8:
+        mtp_modules = [*(mtp_modules or ()), dense_fp8]
+    if files:
+        mtp_modules = [*files, *(mtp_modules or ())]
+    offload.load_model_data(model, model_path, preprocess_sd=preprocess, postprocess_sd=draft_shared_weights if config._prompt_enhancer_enable_mtp_speculative else None, modules=mtp_modules,
+                            fused_split_map=fused_split_map(config), writable_tensors=False, default_dtype=None)
+    for moe in (module for module in model.modules() if isinstance(module, qwen4_exp.Qwen4ExpMoE)):
+        for router in (moe.router, moe.shared_router):
+            if router is not None and router.weight.dtype == torch.float32:
+                router._lock_dtype = torch.float32  # stored in float32 (newer llama.cpp conversions): kept so, read with float32 rows
+        if moe.experts.format.name == "nvfp4_rows":  # its checkpoint quantizes the experts' activations to NVFP4 (W4A4): prompt passes on the block-scaled tensor cores where available
+            moe.experts.native_prefill_rows = QWEN4_EXP_NATIVE_PREFILL_ROWS
+    refusal = spec.get("refusal_filename") if qwen4_exp.UNCENSORED and get_deepy_runtime_config().get(DEEPY_QWEN4_UNCENSORED_KEY, True) else None
+    if refusal:  # the uncensoring as a correction of the layers' outputs (qwen4_exp.Qwen4RefusalEdit): every checkpoint and kernel kept as it is; downloaded with the model
+        qwen4_exp.install_refusal_edit(model, fl.locate_file(f"{spec['gguf_repo_subfolder']}/{refusal}"))
+    usage = spec.get("expert_usage", "qwen4_exp_expert_usage.json")
+    if usage:  # measured routing shares, per byte (an expert in VRAM saves about the same CPU time whatever its format), comparable across the layers
+        expert_placement.set_expert_priorities([block.moe.experts for block in model.blk], expert_placement.load_usage(os.path.join(os.path.dirname(qwen4_exp.__file__), usage)))
+    if get_deepy_runtime_config().get(DEEPY_ROUTE_TAIL_SKIP_KEY, False):
+        for block in model.blk:
+            block.moe.experts.tail_rank = block.moe.top_k - QWEN4_EXP_TAIL_SKIPPED
+    if get_deepy_runtime_config().get(DEEPY_FAST_CPU_EXPERTS_KEY, False):  # the CPU's experts with 8-bit activations, not the GPU's arithmetic (8 GB card, IQ2_XS experts: 107-157 tok/s against 82-101)
+        from mmgp.expert_compute import RoutedExperts
+        for experts in (module for module in model.modules() if isinstance(module, RoutedExperts)):
+            experts.exact_pairs = False
+    if os.environ.get("WGP_FN_PROFILE"):  # TEMPORARY, comparison of the rankings: a ranked list of (layer, expert) pairs
+        import numpy as np
+        raw = open(os.environ["WGP_FN_PROFILE"], "rb").read()
+        ranked = int(np.frombuffer(raw, dtype=np.uint32, count=6)[5])
+        pairs = np.frombuffer(raw, dtype=np.uint16, offset=24, count=2 * ranked).reshape(-1, 2)
+        for block in model.blk:
+            block.moe.experts.expert_priority = [0.0] * block.moe.experts.num_experts
+        for rank, (layer, expert) in enumerate(pairs.tolist()):
+            model.blk[layer].moe.experts.expert_priority[expert] = 2.0 - rank / ranked
+    if config._prompt_enhancer_enable_mtp_speculative:
+        # all the drafter's experts in VRAM, before those of the layers: its passes must stay short
+        model.mtp.block.moe.experts.expert_priority = [1e3] * model.mtp.block.moe.experts.num_experts
+        model.mtp.block.moe.experts.keep_resident = True
+    model._convertWeightsFloatTo = None  # the float32 norm and SSM weights stay float32
+    model._model_dtype = torch.bfloat16
+    model._mm_expert_margin = QWEN4_EXP_EXPERT_MARGIN_MB << 20
+    use_optimized = not bool(getattr(config, "_prompt_enhancer_safe_legacy", False)) and torch.version.hip is None
+    for projection in model.modules():  # the GGUF CUDA kernels' decode paths, as the Qwen3.5 models have them: typed outputs (no conversion launch), shared input quantization, fused SwiGLU
+        if isinstance(getattr(projection, "weight", None), GGUFWeightTensor):
+            projection._use_optimized_kernels = use_optimized
+        elif dense_fp8 and getattr(getattr(projection, "weight_qtype", None), "name", "").startswith("scaled_float8"):
+            projection._decode_rows = True  # row-scaled FP8: the rows kernel for decoding and verification passes, 16-bit activations for the others
+    parts_file = None if config._parts_checkpoint else _qwen4_parts(model_path)
+    if config._parts_checkpoint:
+        qwen4_exp.finish_parts_checkpoint(model)
+    if parts_file:
+        qwen4_exp.attach_parts(model, parts_file, torch.device("cuda", torch.cuda.current_device()))
+    if torch.cuda.is_available():  # before any pass: no probe runs while MMGP records the blocks' graphs
+        model.prepare_kernel_plans(torch.device("cuda", torch.cuda.current_device()))
+    table_path = _resolve_qwen35_checkpoint_file(assets_dir, spec["ngram_table_filename"])
+    for block in model.blk:
+        if block.ple is not None:
+            block.ple.table = open_ngram_table(table_path, model_path, config)
+            block.ple.table.declare(block.ple)  # its cache of rows grows into the reserved RAM left on a GPU sharing the system's memory
+    return model
+
+
+def _load_inkling2_model(model_path: str, config_path: str, features: dict, mtp_modules: list | None = None):
+    """Load the Inkling 2 text checkpoint, retaining its packed experts and precision-sensitive queries and biases.
+    mtp_modules: its DSpark drafter's file, read with it (speculative decoding). The vision tower has its own file and loader."""
+    from shared.deepy.config import DEEPY_LOOP_CONTRAST_KEY, get_deepy_runtime_config
+    from shared.llm_engines.lmgp.models import inkling2, inkling2_draft
+    with open(config_path, "r", encoding="utf-8") as reader:
+        config = inkling2.Inkling2EngineConfig(json.load(reader))
+    config._prompt_enhancer_safe_legacy = not features["triton"]
+    packed_head = model_path.lower().endswith(".gguf")
+    with torch.device("meta"):
+        model = inkling2.Inkling2ForCausalLM(config, use_triton=features["triton"])
+        if packed_head:
+            from shared.llm_engines.lmgp.models import inkling2_gguf
+            model.unembed = inkling2_gguf.PackedHead(model.c)
+        if mtp_modules:
+            model.mtp = inkling2_draft.Inkling2Draft(config.mtp_config, model, packed_head=packed_head)
+    preprocess = inkling2.llm_state_dict
+    if packed_head:
+        try:
+            from llamacpp_gguf_cuda import routed_iq
+            routed_iq.require_native()
+        except (ImportError, OSError) as exc:
+            raise RuntimeError("Inkling 2 Mini Q2_K_XL requires GGUF kernels 1.0.31 or newer for your PyTorch GPU stack. See docs/INSTALLATION.md.") from exc
+        preprocess = inkling2_gguf.preprocess(model)
+        for block in model.layers:
+            block.attn.module_projections = True
+    offload.load_model_data(model, model_path, preprocess_sd=preprocess, postprocess_sd=inkling2_draft.draft_head_tensors(config.vocab_size, packed=packed_head) if mtp_modules else None, modules=mtp_modules,
+                            writable_tensors=False, default_dtype=None)
+    if packed_head:
+        model.unembed.bind_weight()
+    else:
+        for block in model.layers:
+            block.attn.module_output_projection = type(block.attn.wo_ud) is not torch.nn.Linear
+    # the token table (0.86 GiB, its own tensor: the head has another) is read from mapped RAM on every card: same outputs and same speed as in VRAM
+    if "table" not in os.environ.get("WGP_INKLING2_DISABLE", "").split(","):  # comparison switch
+        runtime.map_in_ram(model.embed)
+    if mtp_modules:  # a block drafter of the engine: its 7 drafts come from one pass, with no confidence of their own
+        model._block_draft, model._block_draft_max_tokens = True, model.mtp.block_size - 1
+        if packed_head:
+            model.mtp.bind_packed_head(model.unembed.proj)
+        elif inkling2_draft.CANDIDATES:  # its head through a one-bit copy (as Qwen3.8's drafter heads), when the GGUF kernel package selects candidates on this GPU
+            from shared.qtypes.gguf import dense_head_candidates
+            candidates = dense_head_candidates(model.unembed.weight, inkling2_draft.CANDIDATE_ROWS)
+            if candidates is not None:
+                model.mtp.use_candidates(*candidates)
+                tqdm.write(f"[Inkling 2 Mini] Draft head: 1024 candidate rows of {inkling2_draft.CANDIDATE_ROWS} scored at each draft (one-bit copy of the head, {candidates[0].numel() * candidates[0].element_size() >> 20} MB).")
+        model._lm_engine_measured_drafts = True  # an automatic count: the drafts of each window follow the measured passes and acceptance (0 where none pays)
+    if get_deepy_runtime_config().get(DEEPY_LOOP_CONTRAST_KEY, False):
+        model.loop_contrast = inkling2.LOOP_CONTRAST
+    if inkling2.ROUTED:
+        inkling2.set_expert_priorities(model)  # the experts kept in VRAM first
+        model._mm_expert_margin = QWEN4_EXP_EXPERT_MARGIN_MB << 20
+    model._convertWeightsFloatTo = None  # the float32 queries and biases stay float32
+    model._model_dtype = torch.bfloat16
+    return model
 
 
 def _load_local_text_model(
@@ -1254,6 +1549,98 @@ def _apply_qwen35_projection_fusions(model, *, prism=False, optimize_prism=True)
         if isinstance(getattr(projection, "weight", None), GGUFWeightTensor):
             projection._use_optimized_kernels = use_optimized
 
+class _Architecture:
+    """What load_qwen35_text_prompt_enhancer and qwen35_mtp_fit do differently per model architecture (the variant spec's "architecture"),
+    so that a new architecture adds one adapter instead of branches through the loader. The defaults are the Qwen3.5 / 3.8 dense models'
+    (GGUF or Quanto INT8, native MTP drafter, gated DeltaNet layers)."""
+    chat_format = None  # the tokenizer's chat format when the model has its own (chat_formats)
+    own_console_tag = False  # console messages under the model's own name, not under the Qwen family's
+    drafter_label = "native MTP"
+    prefill_chunk_tokens = None  # a fixed prompt chunk (else the runner's, or the model's lm_engine_prefill_chunk)
+    projection_fusions = True  # q/k/v and gate projections fused at load (_apply_qwen35_projection_fusions)
+    maps_token_table = True  # the loader maps the token table in RAM (_map_qwen35_token_table); False when the model's own loader does
+    gguf_layout = None  # (value heads tiled, SSM parameters reordered, alpha / beta interleaved) of its GGUF files, else read from the file name
+    gdn_decode = False  # the fused GDN decoding kernels (validated on the 27B and Flash-Next)
+
+    def supports_drafter(self, spec):
+        return spec.get("supports_mtp", False)
+
+    def drafter_filename(self, spec, backend, model_path, prism_metadata):
+        return _qwen35_mtp_filename(spec, backend, model_path, prism_metadata)
+
+    def default_checkpoint(self, assets_dir, spec, variant):
+        """The checkpoint of a non-GGUF backend when none is given."""
+        return get_qwen35_text_quanto_int8_path(assets_dir, variant=variant)
+
+    def load(self, model_path, config_path, assets_dir, spec, features, mtp_modules, **options):
+        return _load_local_text_model(model_path, config_path, modules=mtp_modules, **options)
+
+    def finish(self, model, spec, enable_mtp):
+        """Settings of the loaded model beside the shared ones (after its drafter is installed)."""
+
+    def kv_bytes(self, model, kv_cache_layout, tokens):
+        return _qwen35_kv_bytes(model.config, kv_cache_layout, tokens)
+
+    def mtp_fit(self, assets_dir, variant, backend, model_path, kv_cache_layout):
+        return _qwen35_gguf_mtp_fit(assets_dir, variant, backend, model_path, kv_cache_layout)
+
+
+class _FlashNextArchitecture(_Architecture):
+    """Qwen3.8 Flash-Next: MoE with hyper-connections and an n-gram layer, GGUF only."""
+    prefill_chunk_tokens = QWEN4_EXP_PREFILL_CHUNK_TOKENS
+    projection_fusions = False
+    gguf_layout = (True, True, False)  # llama.cpp converts every qwen4exp checkpoint with its value heads tiled and its SSM parameters reordered, alpha and beta apart
+    gdn_decode = True
+
+    def load(self, model_path, config_path, assets_dir, spec, features, mtp_modules, **options):
+        return _load_qwen4_exp_model(model_path, config_path, assets_dir, spec, features, mtp_modules, options.get("enable_mtp", False))
+
+    def kv_bytes(self, model, kv_cache_layout, tokens):
+        return _qwen35_kv_bytes(model.config, kv_cache_layout, tokens, row_rings=True)  # Qwen4ExpForCausalLM._lm_engine_ring_rows
+
+
+class _Inkling2Architecture(_Architecture):
+    """Inkling 2: looped MoE with packed NVFP4 / MXFP8 experts in safetensors, its DSpark block drafter."""
+    chat_format = "inkling2"
+    own_console_tag = True
+    drafter_label = "DSpark drafts"
+    prefill_chunk_tokens = INKLING2_PREFILL_CHUNK_TOKENS
+    projection_fusions = False
+    maps_token_table = False
+
+    def supports_drafter(self, spec):
+        return True
+
+    def drafter_filename(self, spec, backend, model_path, prism_metadata):
+        return spec.get("text_mtp_filename", INKLING2_MINI_DRAFTER_FILENAME)
+
+    def default_checkpoint(self, assets_dir, spec, variant):
+        return _resolve_qwen35_checkpoint_file(assets_dir, spec["text_safetensors_filename"], variant=variant, error_if_none=False)
+
+    def load(self, model_path, config_path, assets_dir, spec, features, mtp_modules, **options):
+        return _load_inkling2_model(model_path, config_path, features, mtp_modules)
+
+    def finish(self, model, spec, enable_mtp):
+        if enable_mtp:  # a block drafter: its windows' draft counts are its own (MeasuredDrafts / ConfidentDrafts)
+            model._prompt_enhancer_speculative_tokens = model._prompt_enhancer_speculative_sampling_tokens = model._block_draft_max_tokens
+            model._prompt_enhancer_speculative_confidence = 0.0
+        model._prompt_enhancer_console_tag, model._prompt_enhancer_progress_label = _console_tag(spec), f"{spec['display_name']} Prompt Enhancement"
+
+    def kv_bytes(self, model, kv_cache_layout, tokens):
+        from shared.llm_engines.lmgp.models.inkling2 import kv_cache_bytes
+        return kv_cache_bytes(model.c, kv_cache_layout, tokens)
+
+    def mtp_fit(self, assets_dir, variant, backend, model_path, kv_cache_layout):
+        return _inkling2_mtp_fit(_resolve_qwen35_assets_dir(assets_dir, variant=variant), get_qwen35_variant_spec(variant), kv_cache_layout, model_path)
+
+
+_ARCHITECTURES = {"qwen3_5": _Architecture(), "qwen4_exp": _FlashNextArchitecture(), "inkling2": _Inkling2Architecture()}
+
+
+def _architecture(spec: dict) -> _Architecture:
+    return _ARCHITECTURES[spec.get("architecture", "qwen3_5")]
+
+
 def load_qwen35_text_prompt_enhancer(
     model_path: str | None = None,
     assets_dir: str | None = None,
@@ -1271,6 +1658,8 @@ def load_qwen35_text_prompt_enhancer(
 
     assets_dir = _resolve_qwen35_assets_dir(assets_dir, variant=variant)
     spec = get_qwen35_variant_spec(variant)
+    from shared.qtypes.gguf import decode_window_rows
+    decode_window_rows(0 if "window_rows" in os.environ.get("WGP_FN_DISABLE", "").split(",") else spec.get("gguf_window_rows", 0))  # (before the model's graphs: they keep their kernels)
     text_assets_dir = assets_dir
     tokenizer_json = _resolve_qwen35_asset_file(assets_dir, "tokenizer.json", variant=variant, error_if_none=False) or os.path.join(assets_dir, "tokenizer.json")
     tokenizer_config = _resolve_qwen35_asset_file(assets_dir, "tokenizer_config.json", variant=variant, error_if_none=False) or os.path.join(assets_dir, "tokenizer_config.json")
@@ -1280,6 +1669,9 @@ def load_qwen35_text_prompt_enhancer(
             raise FileNotFoundError(f"Missing Qwen3.5 text prompt enhancer asset: {required_file}")
 
     tokenizer = _load_qwen35_tokenizer(assets_dir)
+    architecture = _architecture(spec)
+    if spec.get("chat_format") or architecture.chat_format:
+        tokenizer.chat_format = spec.get("chat_format") or architecture.chat_format  # its messages, tool calls and end of turn (chat_formats)
     chat_template_path = _resolve_qwen35_asset_file(text_assets_dir, "chat_template.jinja", error_if_none=False) or os.path.join(text_assets_dir, "chat_template.jinja")
     if os.path.isfile(chat_template_path):
         with open(chat_template_path, "r", encoding="utf-8") as reader:
@@ -1294,15 +1686,17 @@ def load_qwen35_text_prompt_enhancer(
         prism_metadata = get_prism_metadata(model_path)
     from .config import BLOCK_DRAFT_METHODS
     block_draft_method = speculative_decoding if speculative_decoding in BLOCK_DRAFT_METHODS else None
-    if block_draft_method is not None and (variant != "27b" or not (features["triton"] and features["flash"])):
-        raise ValueError("DSpark and DFlash2 require Qwen3.8/Bonsai 27B, Triton and FlashAttention 2.")
-    enable_mtp = bool(speculative_decoding and block_draft_method is None and spec.get("supports_mtp", False))
-    mtp_filename = _qwen35_mtp_filename(spec, backend, model_path, prism_metadata) if enable_mtp else None
+    from .block_draft import BLOCK_DRAFT_VARIANTS
+    if block_draft_method is not None and (block_draft_method not in BLOCK_DRAFT_VARIANTS.get(variant, ()) or not (features["triton"] and features["flash"])):
+        raise ValueError("DSpark, DFlash2 and DSpine require Qwen3.8/Bonsai 27B (Qwen4-35B-A3B: DFlash2), Triton and FlashAttention 2.")
+    enable_mtp = bool(speculative_decoding and block_draft_method is None and architecture.supports_drafter(spec))
+    mtp_filename = architecture.drafter_filename(spec, backend, model_path, prism_metadata) if enable_mtp else None
     mtp_modules = [_resolve_qwen35_checkpoint_file(assets_dir, mtp_filename, variant=variant)] if mtp_filename else None
     postprocess_sd = _add_qwen35_mtp_shared_weights if enable_mtp else None
-    if backend == enhancer_quantization_GGUF:
+    qwen_gguf = backend == enhancer_quantization_GGUF and architecture.chat_format != "inkling2"
+    if qwen_gguf:
         model_path = _resolve_gguf_model_path(model_path, assets_dir, variant=variant)
-        gguf_v_head_reordered, gguf_ssm_param_reordered, gguf_interleave_ssm_ab = _resolve_gguf_linear_attention_layout_from_filename(model_path)
+        gguf_v_head_reordered, gguf_ssm_param_reordered, gguf_interleave_ssm_ab = architecture.gguf_layout or _resolve_gguf_linear_attention_layout_from_filename(model_path)
         if prism_metadata:
             gguf_v_head_reordered, gguf_ssm_param_reordered, gguf_interleave_ssm_ab = True, True, False
         quanto_log_ssm_a = False
@@ -1317,15 +1711,15 @@ def load_qwen35_text_prompt_enhancer(
         gguf_ssm_param_reordered = False
         gguf_interleave_ssm_ab = False
         if model_path is None:
-            model_path = get_qwen35_text_quanto_int8_path(assets_dir, variant=variant)
-        quanto_log_ssm_a = _resolve_quanto_log_ssm_a(model_path, spec)
+            model_path = architecture.default_checkpoint(assets_dir, spec, variant)
+        quanto_log_ssm_a = architecture.chat_format != "inkling2" and _resolve_quanto_log_ssm_a(model_path, spec)
         preprocess_sd = None
         runtime_model_path = text_assets_dir
 
     if not os.path.isfile(model_path):
         raise FileNotFoundError(f"Qwen3.5 text checkpoint not found: {model_path}")
-    print(f"[Qwen3.5VL][{spec['display_name']}][{backend}] Loading text checkpoint: {model_path}")
-    if backend == enhancer_quantization_GGUF:
+    tqdm.write(f"{_console_tag(spec)}[{backend}] Loading text checkpoint: {model_path}")
+    if qwen_gguf:
         print(
             "[Qwen3.5VL]"
             f"[{spec['display_name']}][gguf] Linear-attention layout flags: "
@@ -1336,22 +1730,12 @@ def load_qwen35_text_prompt_enhancer(
     elif quanto_log_ssm_a:
         print(f"[Qwen3.5VL][{spec['display_name']}][quanto_int8] SSM A parameters are stored in log form.")
 
-    model = _load_local_text_model(
-        model_path,
-        text_config_path,
-        preprocess_sd=preprocess_sd,
-        default_dtype=default_dtype,
-        safe_legacy_mode=safe_legacy_mode,
-        materialize_source_tensors=backend != enhancer_quantization_GGUF,
-        enable_mtp=enable_mtp,
-        modules=mtp_modules,
-        postprocess_sd=postprocess_sd,
-        preserve_native_dtypes=bool(prism_metadata),
-        flash_attention=features["flash"],
-    )
+    model = architecture.load(model_path, text_config_path, assets_dir, spec, features, mtp_modules, preprocess_sd=preprocess_sd, default_dtype=default_dtype, safe_legacy_mode=safe_legacy_mode,
+                              materialize_source_tensors=backend != enhancer_quantization_GGUF, enable_mtp=enable_mtp, postprocess_sd=postprocess_sd, preserve_native_dtypes=bool(prism_metadata),
+                              flash_attention=features["flash"])
     if backend == enhancer_quantization_QUANTO_INT8 and spec.get("text_int8_tie_word_embeddings", False):
         _tie_qwen35_output_to_embeddings(model)
-    if backend == enhancer_quantization_GGUF:
+    if qwen_gguf:
         _configure_qwen35_text_model(
             model,
             default_dtype,
@@ -1361,16 +1745,20 @@ def load_qwen35_text_prompt_enhancer(
         )
     elif quanto_log_ssm_a:
         _configure_qwen35_text_model(model, log_ssm_a=True)
-    _apply_qwen35_projection_fusions(model, prism=bool(prism_metadata))
+    if architecture.projection_fusions:
+        _apply_qwen35_projection_fusions(model, prism=bool(prism_metadata))
     if prism_metadata:
         from shared.qtypes.prism import install_prism_transforms
         install_prism_transforms(model, prism_metadata)
         if features["triton"]:
             from shared.qtypes.prism import install_prism_decode
             install_prism_decode(model)
+        refusal_files = [name for name in qwen_extra_files(spec, _qwen35_checkpoint_quantization(spec, model_path) or "gguf") if name.endswith("-direction.safetensors")]
+        if refusal_files:
+            _install_refusal_projection(model, _resolve_qwen35_checkpoint_file(assets_dir, refusal_files[0], variant=variant), features["triton"])
     # The sm80+ decode fusions were validated on the 27B GGUF; Turing's recurrence takes head counts, layouts and A / log A from the blocks
     # (27B, 9B, 4B; GGUF and Quanto INT8)
-    if features["triton"] and (backend == enhancer_quantization_GGUF and variant == "27b" or torch.cuda.get_device_capability(0) < (8, 0)):
+    if architecture.chat_format != "inkling2" and features["triton"] and (backend == enhancer_quantization_GGUF and (variant == "27b" or architecture.gdn_decode) or torch.cuda.get_device_capability(0) < (8, 0)):
         from shared.kernels.qwen_gdn import install_gdn_decode
         install_gdn_decode(model)
     mtp_draft_vocab_size = spec.get("mtp_draft_vocab_size")
@@ -1379,6 +1767,8 @@ def load_qwen35_text_prompt_enhancer(
         if prism_metadata:
             from shared.qtypes.prism import PrismFirstRowsLinear
             model.mtp.lm_head = PrismFirstRowsLinear(model.mtp.lm_head, mtp_draft_vocab_size)
+        elif draft_candidates_supported(model.mtp.lm_head, mtp_draft_vocab_size):
+            model.mtp.lm_head = GGUFCandidateRowsLinear(model.mtp.lm_head, mtp_draft_vocab_size)
         else:
             model.mtp.lm_head = GGUFFirstRowsLinear(model.mtp.lm_head, mtp_draft_vocab_size)
         model.mtp.draft_vocab_size = mtp_draft_vocab_size
@@ -1389,7 +1779,7 @@ def load_qwen35_text_prompt_enhancer(
     model._prompt_enhancer_log_ssm_a = bool(quanto_log_ssm_a)
     model._prompt_enhancer_thinking_extra_tokens = QWEN35_PROMPT_THINKING_EXTRA_TOKENS
     model._prompt_enhancer_thinking_max_tokens = QWEN35_PROMPT_THINKING_MAX_TOKENS
-    model._prompt_enhancer_close_think_token_id = tokenizer.convert_tokens_to_ids("</think>")
+    model._prompt_enhancer_close_think_token_id = tokenizer.convert_tokens_to_ids(chat_formats.of(tokenizer).think_close)
     model._prompt_enhancer_stop_token_ids = _collect_stop_token_ids(tokenizer, model.config)
     set_qwen35_prompt_enhancer_thinking(model, QWEN35_PROMPT_ENABLE_THINKING)
     model._prompt_enhancer_suppress_logits_bias = None
@@ -1424,24 +1814,53 @@ def load_qwen35_text_prompt_enhancer(
     model._prompt_enhancer_speculative_tokens = spec.get("mtp_speculative_tokens", QWEN35_PROMPT_SPECULATIVE_TOKENS)
     model._prompt_enhancer_speculative_sampling_tokens = spec.get("mtp_speculative_sampling_tokens", QWEN35_PROMPT_SPECULATIVE_SAMPLING_TOKENS)
     model._prompt_enhancer_speculative_confidence = spec.get("mtp_speculative_confidence", 0.30)
+    model._prompt_enhancer_speculative_sampling_confidence = spec.get("mtp_speculative_sampling_confidence", 0.0)
+    model._lm_engine_greedy_gpu_chain = spec.get("mtp_gpu_chain", False)  # greedy windows without a confidence gate drafted in one graph, as sampled ones (model_runner._chain_drafts)
+    model._prompt_enhancer_speculative_long_tokens = 0  # Auto sets it (shared.prompt_enhancer.config.mtp_auto_long_drafts)
+    model._prompt_enhancer_long_chain_key = ""  # of this machine's verdict on the long chain (lmgp chain_verdicts), set with it
+    model._prompt_enhancer_dense_prefill = bool(get_deepy_config_value(DEEPY_FAST_CONTEXT_READING_KEY, False))  # the attention layers' opt-in dense prefill
     if block_draft_method is not None:
         from .block_draft import install_block_draft
-        install_block_draft(model, block_draft_method, bonsai=bool(prism_metadata))
+        install_block_draft(model, block_draft_method, bonsai=bool(prism_metadata), variant=variant)
+        if variant == "qwen4_35b_a3b":  # its DFlash2 drafts over the first rows of the head, as its MTP head (Han and the special tokens verified without drafts): 98,304 rows of 248,320 read per proposal
+            from shared.llm_engines.lmgp.models import block_draft_parts
+            if block_draft_parts.HeadRows.serves(model, spec["mtp_draft_vocab_size"]):  # the model's own head, as the LM decoding parts read it
+                model.mtp.use_head(block_draft_parts.HeadRows(model.output, spec["mtp_draft_vocab_size"]))
+            else:
+                model.mtp.use_head(GGUFFirstRowsLinear(model.output.head, spec["mtp_draft_vocab_size"]))
+    architecture.finish(model, spec, enable_mtp)
     model._prompt_enhancer_use_vllm = features["cuda"]  # the LM engine with each optimization where supported, else (Apple GPUs) the legacy runner
     model._prompt_enhancer_use_legacy_cuda_runner = not features["cuda"]
-    # MMGP manages the weights: its graphs replay the decoding passes, its dynamic preload keeps in VRAM all the blocks that fit beside the
-    # KV cache and the activations (all of them at first: without its VRAM allocator, the budgets of the profile apply)
+    # MMGP manages the weights: its dynamic preload keeps in VRAM all the blocks that fit beside the KV cache and the activations (all of
+    # them at first: without its VRAM allocator, the budgets of the profile apply), with CUDA graphs its graphs replay the decoding passes
+    model._lm_engine_mmgp = features["cuda"]
     model._lm_engine_mmgp_graphs = features["graphs"]
-    if QWEN35_LLM_MAPPED_TOKEN_TABLE:
+    if QWEN35_LLM_MAPPED_TOKEN_TABLE and architecture.maps_token_table:
         _map_qwen35_token_table(model)
     from mmgp import allocator
     if allocator.active == "vmm":
         model._budget = 2 * os.path.getsize(model_path)  # beyond the model: every block preloaded
     # MMGP cpuCompute (decoding computes the blocks out of VRAM on the CPU): what the runtime needs beside the weights, for its pinning share
-    kv_bytes = _qwen35_kv_bytes(model.config, model._deepy_kv_cache_layout if kv_cache_int8 else "", QWEN35_LLM_PLANNED_CONTEXT)
-    model._mm_cpu_compute_reserve = kv_bytes + (2 << 30)  # KV cache, activations, vision tower
+    model._mm_cpu_compute_reserve = architecture.kv_bytes(model, model._deepy_kv_cache_layout if kv_cache_int8 else "", QWEN35_LLM_PLANNED_CONTEXT) + (2 << 30)  # KV cache, activations, vision tower
+    context, config = normalize_deepy_context_tokens(get_deepy_config_value(DEEPY_CONTEXT_TOKENS_KEY)), model.config
+    small_gpu = (bool(prism_metadata) and not enable_mtp and block_draft_method is None and allocator.active == "vmm"
+                 and features["graphs"] and runtime.vram_capacity() < 10 * 2**30)
+    if small_gpu and os.environ.get(QWEN35_GROW_KV_ENV) == "1":
+        model._assistant_initial_context = QWEN35_INITIAL_CACHE_TOKENS
+        context = min(context, model._assistant_initial_context)
+    model._mm_runtime_vram = architecture.kv_bytes(model, model._deepy_kv_cache_layout if kv_cache_int8 else "", context)  # allocated once the weights are loaded: their first load leaves it free
+    if small_gpu:
+        model._assistant_large_cache_chunk = 512
+        # The first graph recording cannot reclaim weights. Leave room at load for the
+        # recurrent state, graph pools, BLAS workspaces and prefill before MMGP has a
+        # measured workload. Dynamic preload can still keep every layer during decode.
+        model._mm_runtime_vram += QWEN35_LLM_ACTIVATIONS_MB << 20
+    if enable_mtp and hasattr(config, "num_key_value_heads"):  # and the drafter's BF16 cache
+        model._mm_runtime_vram += 4 * int(config.num_key_value_heads) * int(getattr(config, "head_dim", int(config.hidden_size) // int(config.num_attention_heads))) * context
     if QWEN35_LLM_MAX_PRELOAD_MB:
         model._budget = model._auto_preload_max = QWEN35_LLM_MAX_PRELOAD_MB << 20
+    if architecture.prefill_chunk_tokens:
+        model._prefill_chunk_tokens = architecture.prefill_chunk_tokens
     model._mm_graph_keys = 32  # its decoding passes: one token, then 2 to 9 for the speculative verifications
     model._mm_graph_placement_key = True  # only MMGP moves its weights: the key of a whole-model graph is checked in constant time
     model._mm_graph_check_once = True  # its passes of any length read the same state: reads checked, cuBLAS use found, at the first capture
@@ -1451,10 +1870,10 @@ def load_qwen35_text_prompt_enhancer(
     for block in model.blk:
         block._mm_graph_keys = 32
     reset_attention_backend_logs()
-    speculative = f"{block_draft_method} drafts" if block_draft_method else ("native MTP" if enable_mtp else "")
-    print(f"[Qwen3.5VL][{spec['display_name']}] LLM engine: {_describe_llm_features(features, kv_cache_int8, speculative, model._deepy_kv_cache_layout)}")
+    speculative = f"{block_draft_method} drafts" if block_draft_method else (architecture.drafter_label if enable_mtp else "")
+    print(f"{_console_tag(spec)} LLM engine: {_describe_llm_features(features, kv_cache_int8, speculative, model._deepy_kv_cache_layout)}")
     model.generate_messages = types.MethodType(_generate_messages, model)
-    model.unload = types.MethodType(_unload_prompt_enhancer_text_runtime, model)
+    model.unload = types.MethodType(_suspend_prompt_enhancer_text_runtime, model)
     model._offload_hooks = ["forward"]
     model.eval()
     return model

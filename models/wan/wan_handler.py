@@ -78,7 +78,7 @@ def test_bernini(base_model_type):
 class family_handler():
     @staticmethod
     def query_supported_types():
-        return ["multitalk", "infinitetalk", "fantasy", "vace_14B", "vace_14B_2_2", "vace_multitalk_14B", "vace_standin_14B", "vace_lynx_14B",
+        return ["wearact", "multitalk", "infinitetalk", "fantasy", "vace_14B", "vace_14B_2_2", "vace_multitalk_14B", "vace_standin_14B", "vace_lynx_14B",
                     "t2v_1.3B", "standin", "lynx_lite", "lynx", "t2v", "t2v_2_2", "vace_1.3B", "vace_ditto_14B", "phantom_1.3B", "phantom_14B",
                     "recam_1.3B", "animate", "animate2", "alpha", "alpha2", "alpha_lynx", "chrono_edit", "shotplan_t2v", "shotplan_t2v_2_2",
                     "i2v", "i2v_2_2", "i2v_2_2_multitalk", "ti2v_2_2", "lucy_edit", "kiwi_edit", "flf2v_720p", "fun_inp_1.3B", "fun_inp", "mocha", "steadydancer", "wanmove", "scail", "scail2_14B", "scail2_1.3B", "vista4d", "i2v_2_2_svi2pro", "bernini", "bernini_1.3B", "fun_camera_1.3B", "uni3c"]
@@ -122,6 +122,8 @@ class family_handler():
 
     @staticmethod
     def get_lora_dir(base_model_type):
+        if base_model_type == "wearact":
+            return base_model_type
         if test_shotplan(base_model_type):
             return "wan_shotplan_2_2" if base_model_type == "shotplan_t2v_2_2" else "wan_shotplan"
         i2v = test_class_i2v(base_model_type) and not test_i2v_2_2(base_model_type)
@@ -187,6 +189,9 @@ class family_handler():
 
     @staticmethod
     def query_model_def(base_model_type, model_def):
+        if base_model_type == "wearact":
+            from .wearact import definition
+            return definition(model_def)
         extra_model_def = {}
         extra_model_def["device_explicit"] = base_model_type in ["t2v", "t2v_1.3B", "t2v_2_2", "i2v", "i2v_2_2", "flf2v_720p", "fun_inp", "fun_inp_1.3B", "ti2v_2_2", "i2v_2_2_svi2pro", "bernini_1.3B", "kiwi_edit", "vace_14B_2_2", "bernini", "steadydancer", "scail", "scail2_14B", "wanmove",
                                                                  "lynx", "standin", "vace_14B", "vace_ditto_14B", "vace_lynx_14B", "vace_standin_14B", "infinitetalk", "fun_camera_1.3B", "uni3c"]
@@ -263,6 +268,7 @@ class family_handler():
         extra_model_def["i2v_2_2"] = i2v_2_2 = test_i2v_2_2(base_model_type)
         if base_model_type == "kiwi_edit":
             extra_model_def.update(get_kiwi_variant_model_def(model_def))
+            extra_model_def["prompt_enhancer_def"] = {"selection": [], "labels": {}, "default": ""}  # its prompt is a short edit instruction
             text_encoder_folder = override_text_encoder_folder or extra_model_def["kiwi_text_encoder_folder"]
             kiwi_mllm_repo_id = extra_model_def["kiwi_mllm_repo_id"]
             if override_text_encoder_urls is None:
@@ -351,6 +357,10 @@ class family_handler():
         "sliding_window" : not shotplan and (base_model_type in ["multitalk", "infinitetalk", "t2v", "t2v_2_2", "fantasy", "animate", "lynx"] or test_class_i2v(base_model_type) or test_wan_5B(base_model_type) or vace_class),  #"ti2v_2_2",
         "multiple_submodels" : multiple_submodels,
         "guidance_max_phases" : 3,
+        "custom_sigmas": True,
+        "custom_sigmas_continuous": True,
+        "custom_sigmas_switch_scale": 1000.0,
+        "custom_sigmas_schedulers": ["", "unipc", "euler", "dpm++"],
         "perturbation" : True,
         "flow_shift": True,
         "cfg_zero" : True,
@@ -980,17 +990,29 @@ class family_handler():
         guidance = wan_help(base_model_type, {**extra_model_def, **model_def})
         if base_model_type in ("vace_ditto_14B", "bernini_1.3B", "vace_standin_14B", "vace_lynx_14B", "vace_multitalk_14B"):
             extra_model_def["infos"] = guidance["infos"]
-        return merge_help(extra_model_def, guidance)
+        result = merge_help(extra_model_def, guidance)
+        result["infos"] += "\n\n**Custom Sigmas:** leave empty for the normal schedule. Separate values with commas and phase slots with `;`, using two semicolons for three phases. Blank phases keep normal schedule points within their switches. Each explicit later phase sets its switch from its first sigma. The complete schedule must descend across all phases. Supported schedulers: Euler, UniPC and DPM++. See the **i** beside the field for examples."
+        result["deepy_infos"] += " `custom_sigmas` defaults to empty. Commas separate positive descending values below 1; use exactly `guidance_phases - 1` semicolons. Blank slots retain default schedule points in their phase range; trailing zero is ignored. This is one continuous schedule: explicit phase 2/3 sets `switch_threshold`/`switch_threshold2` to its first sigma times 1000, and every phase must stay within its boundaries. `num_inference_steps` builds the automatic schedule; explicit slots replace those points and change the actual total. Compatible schedulers: `euler`, `unipc`, `dpm++` and default."
+        return result
         
 
     @staticmethod
     def get_rgb_factors(base_model_type ):
         from shared.RGB_factors import get_rgb_factors
-        if test_wan_5B(base_model_type): base_model_type = "ti2v_2_2"
+        if test_wan_5B(base_model_type) or base_model_type == "wearact": base_model_type = "ti2v_2_2"
         if base_model_type == "animate2": base_model_type = "i2v"
         latent_rgb_factors, latent_rgb_factors_bias = get_rgb_factors("wan", base_model_type)
         return latent_rgb_factors, latent_rgb_factors_bias
     
+    @staticmethod
+    def query_retired_files(model_type):
+        """Checkpoints that earlier releases of a model type downloaded and its current definition no longer names (Models Manager
+        lists them with the model, to delete them)."""
+        return {
+            "i2v_2_2": ["WAN22.XX_Palingenesis_high_i2v_fix.safetensors", "WAN22.XX_Palingenesis_low_i2v_fix.safetensors"],
+            "t2v_2_2": ["WAN22.XX_Palingenesis_high_t2v.safetensors", "WAN22.XX_Palingenesis_low_t2v.safetensors", "Wan2.2-T2V-A14B-4steps-250928-dyno-high-lightx2v.safetensors"],
+        }.get(model_type, [])
+
     @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
         download_def = []
@@ -1008,7 +1030,10 @@ class family_handler():
                 "fileList" : [ ["special_tokens_map.json", "spiece.model", "tokenizer.json", "tokenizer_config.json"] ]   
             }]
 
-        if test_wan_5B(base_model_type):
+        if base_model_type == "wearact":
+            from .wearact import vae_files
+            download_def.extend(vae_files(model_def or {}))
+        if test_wan_5B(base_model_type) or base_model_type == "wearact":
             download_def += [    {
                 "repoId" : "DeepBeepMeep/Wan2.2", 
                 "sourceFolderList" :  [""],
@@ -1045,6 +1070,10 @@ class family_handler():
             from preprocessing.depth_anything_v3.assets import query_download_def as query_depth_files
 
             download_def.append(query_depth_files(metric=True))
+        elif test_lynx(base_model_type):
+            from preprocessing.face_analysis.assets import query_download_def as query_face_files
+
+            download_def.append(query_face_files(("detection", "recognition_ir_se50")))
 
         return download_def
 
@@ -1094,6 +1123,10 @@ class family_handler():
 
     @staticmethod
     def load_model(model_filename, model_type, base_model_type, model_def, quantizeTransformer = False, text_encoder_quantization = None, dtype = torch.bfloat16, VAE_dtype = torch.float32, mixed_precision_transformer = False, save_quantized= False, submodel_no_list = None, text_encoder_filename = None, VAE_upsampling = None, **kwargs):
+        if base_model_type == "wearact":
+            from .wearact.pipeline import load
+            return load(model_filename, model_type, model_def, text_encoder_filename, VAE_dtype, save_quantized,
+                        profile=kwargs.get("profile"), vram_preload=kwargs.get("vram_preload"))
         from .configs import WAN_CONFIGS
 
         if test_class_i2v(base_model_type):
@@ -1138,6 +1171,13 @@ class family_handler():
 
     @staticmethod
     def fix_settings(base_model_type, settings_version, model_def, ui_defaults):
+        if base_model_type == "wearact":
+            # Only "full" in the first slot unambiguously identifies the old decoder-first order.
+            selection = str(ui_defaults.get("config", ""))
+            if selection.partition(",")[0] == "full":
+                first, second, third, user = (selection.split(",") + [""] * 4)[:4]
+                ui_defaults["config"] = ",".join((second, first, third, user)).rstrip(",")
+            return
         if ui_defaults.get("sample_solver", "") == "": 
             ui_defaults["sample_solver"] = "unipc"
         
@@ -1230,6 +1270,10 @@ class family_handler():
 
     @staticmethod
     def update_default_settings(base_model_type, model_def, ui_defaults):
+        if base_model_type == "wearact":
+            ui_defaults.update(video_prompt_type="UVI", num_inference_steps=2, guidance_scale=1, multi_prompts_gen_type="FG", force_fps="control",
+                               custom_settings={entry["id"]: entry["default"] for entry in model_def["custom_settings"]})
+            return
         ui_defaults.update({
             "sample_solver": "unipc",
         })
@@ -1439,6 +1483,18 @@ class family_handler():
     
     @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):
+        if base_model_type == "wearact":
+            flags = inputs.get("video_prompt_type") or ""
+            if not all(letter in flags for letter in "UVI"):
+                return "WearAct needs a video or camera and one garment reference image."
+            settings = inputs.get("custom_settings") or {}
+            for entry in model_def["custom_settings"]:
+                if settings.get(entry["id"], entry["default"]) not in {value for _, value in entry["choices"]}:
+                    return f"Invalid WearAct setting for {entry['name']}."
+            from shared.utils.live_edit import prepare_fps
+            prepare_fps(inputs)
+            inputs.update(num_inference_steps=2, guidance_scale=1)
+            return
         if base_model_type == "animate2":
             image_prompt_type = inputs.get("image_prompt_type", "") or ""
             video_prompt_type = inputs.get("video_prompt_type", "") or ""
@@ -1481,3 +1537,12 @@ class family_handler():
             model_mode = inputs["model_mode"]
             inputs["video_length"] = 5 if model_mode==0 else 29
             inputs["image_mode"] = 0 if model_mode==2 else 1
+
+        if model_def.get("self_refiner", False):  # an enabled Self Refiner without rules takes the plan suggested for this schedule
+            from shared.utils.self_refiner import fill_automatic_plan, shifted_grid_sigmas
+            slots = [slot.strip() for slot in (inputs.get("custom_sigmas") or "").split(";")]
+            try:  # a fully explicit custom schedule is the schedule; otherwise the shifted grid of the default schedulers
+                sigmas = [float(value) for slot in slots for value in slot.split(",") if value.strip()] if all(slots) else shifted_grid_sigmas(inputs["num_inference_steps"], inputs["flow_shift"])
+            except ValueError:  # malformed custom sigmas: WanGP reports them
+                return None
+            return fill_automatic_plan(inputs, sigmas)

@@ -1,0 +1,21 @@
+{
+    "settings_version": 2.84,
+    "model_type": "ideogram4_6",
+    "type": "Ideogram v4.6 Dev",
+    "prompt_enhancer": "",
+    "prompt": "",
+    "image_mode": 1,
+    "resolution": "1024x1024",
+    "num_inference_steps": 12,
+    "guidance_scale": 0,
+    "batch_size": 1,
+    "remove_background_images_ref": 0,
+    "multi_prompts_gen_type": "FG",
+    "custom_settings": {
+        "ideogram_mu": 1.25,
+        "ideogram_std": 2.25,
+        "ideogram_alpha": 0.25,
+        "ideogram_snapback": "1"
+    },
+    "video_prompt_type": ""
+}

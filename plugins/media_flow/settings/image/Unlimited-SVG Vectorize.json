@@ -1,0 +1,14 @@
+{
+  "model_type": "__system_image_postprocessing",
+  "model_label": "WanGP System Image Postprocessing",
+  "system_handler": "unlimited_svg",
+  "media_type": "image",
+  "image_mode": 1,
+  "spatial_upsampling_method": "unlimited_svg",
+  "target_ratio": "unlimited_svg",
+  "prompt": "",
+  "process": {
+    "task": "vectorize",
+    "summary": "Redraws images as editable SVG drawings, saved beside an image of the drawing. Best on logos, icons, diagrams and illustrations."
+  }
+}

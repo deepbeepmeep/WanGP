@@ -4,7 +4,7 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import nn
-from mmgp import cuda_graphs
+from mmgp import cuda_graphs, offload, runtime
 from shared import attention_kit
 from shared.kernels import ops as kernels
 from shared.utils.phase_progress import GenerationAborted
@@ -142,7 +142,7 @@ class DiT(nn.Module):
         if self._interrupt:
             raise GenerationAborted
 
-    def forward(self, image, texts, reference, frequencies, timestep, target_timestep=None):
+    def forward(self, image, texts, reference, frequencies, timestep, target_timestep=None, output_lora_step=None):
         branches = len(texts)
         modes = ['image'] + (['image_cond'] if reference is not None else []) + ['text']
         dtype = texts[0].dtype
@@ -158,6 +158,11 @@ class DiT(nn.Module):
         if reference is not None:
             x['image_cond'] = [self.emb_in['image_cond'](reference) for _ in texts]
         spans = {m: [[(0, item.shape[0], early[m])] for item in x[m]] for m in modes}
+        # the towers of the modes interleave depth by depth (image_cond only with a reference), then the single blocks: the blocks MMGP loads ahead
+        chain = [self.txt_mode_blocks[depth] if mode == 'text' else self.content_mode_blocks[mode][depth] for depth in range(self.depth) for mode in modes]
+        for block, following in zip(chain, chain[1:] + [self.single_blocks[0]]):
+            runtime.next_block(block, following)
+        runtime.next_block(self.single_blocks[-1], chain[0])
         with cuda_graphs.scope():
             for depth in range(self.depth):
                 for mode in modes:
@@ -177,4 +182,6 @@ class DiT(nn.Module):
             for block in self.single_blocks:
                 combined = block(combined, frequencies['single'], mods)
                 self.check_abort()
+        if output_lora_step is not None:
+            offload.set_step_no_for_lora(self, output_lora_step)
         return [self.final_layer['image'](item[:image.shape[0]], vec['image']) for item in combined]
