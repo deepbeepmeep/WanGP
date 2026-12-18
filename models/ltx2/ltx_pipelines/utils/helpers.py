@@ -136,6 +136,7 @@ def video_conditionings_by_keyframe(
     device: torch.device,
     tiling_config: TilingConfig | None = None,
     continuous_conditioning_and_guide: bool = False,
+    start_frame_strength: float | None = None,
 ) -> list[ConditioningItem]:
     conditionings = []
     for entry in video_conditioning:
@@ -171,8 +172,10 @@ def video_conditionings_by_keyframe(
             latent_stride = int(getattr(getattr(video_encoder, "video_downscale_factors", None), "time", 8))
             split_latent = _pixel_to_latent_index(split_frame, latent_stride)
             if split_latent > 0:
+                # The continuous guide also supplies the start latent after image conditioning.
+                prefix_strength = start_frame_strength if split_frame == 1 and start_frame_strength is not None else strength
                 conditionings += latent_conditionings_by_latent_sequence(
-                    encoded_video[:, :, :split_latent], strength=strength, start_index=0
+                    encoded_video[:, :, :split_latent], strength=prefix_strength, start_index=0
                 )
             if split_latent < encoded_video.shape[2]:
                 conditionings.append(
@@ -272,6 +275,7 @@ def video_conditionings_by_control_video(
     downscale_factor: int = 1,
     tiling_config: TilingConfig | None = None,
     continuous_conditioning_and_guide: bool = False,
+    start_frame_strength: float | None = None,
 ) -> list[ConditioningItem]:
     from ...msr import MSRReferenceImages
 
@@ -300,6 +304,7 @@ def video_conditionings_by_control_video(
             device=device,
             tiling_config=tiling_config,
             continuous_conditioning_and_guide=continuous_conditioning_and_guide,
+            start_frame_strength=start_frame_strength,
         )
 
 
