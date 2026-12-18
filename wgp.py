@@ -3819,7 +3819,7 @@ refresh_model_defs()
 transformer_types = []
 for model_entry in dict.fromkeys(map(retired_model_selection, server_config.get("transformer_types", []))):
     model_level, model_key = model_dropdowns.parse_model_selection(model_entry)
-    if get_model_def(model_key) is None if model_level == 3 else len(model_dropdowns.expand_model_selection([model_entry], displayed_model_types, get_parent_model_type, get_model_family)) == 0:
+    if get_model_def(model_key) is None if model_level == 3 else len(model_dropdowns.expand_model_selection([model_entry], displayed_model_types, get_parent_model_type, get_model_family, get_model_def=get_model_def)) == 0:
         print(f"Model '{model_entry}' is missing. Either install it in the finetune folder or remove this model from key 'transformer_types' in {CONFIG_FILENAME}")
     else:
         transformer_types.append(model_entry)
@@ -3831,8 +3831,12 @@ last_resolution = server_config.get("last_resolution_choice", None)
 if args.advanced: advanced = True 
 
 if transformer_type != None and not transformer_type in model_types and not transformer_type in models_def: transformer_type = None
-if transformer_type == None:
-    selected_model_types = model_dropdowns.expand_model_selection(transformer_types, displayed_model_types, get_parent_model_type, get_model_family)
+if server_config.get(model_dropdowns.INVERT_MODEL_SELECTION_CONFIG_KEY, False):
+    selected_model_types = model_dropdowns.expand_model_selection(transformer_types, displayed_model_types, get_parent_model_type, get_model_family, inverted=True, get_model_def=get_model_def)
+    if transformer_type not in selected_model_types:
+        transformer_type = selected_model_types[0] if len(selected_model_types) > 0 else "t2v"
+elif transformer_type == None:
+    selected_model_types = model_dropdowns.expand_model_selection(transformer_types, displayed_model_types, get_parent_model_type, get_model_family, get_model_def=get_model_def)
     transformer_type = selected_model_types[0] if len(selected_model_types) > 0 else "t2v"
 
 transformer_quantization =server_config.get("transformer_quantization", "int8")
@@ -15421,8 +15425,8 @@ def create_models_selector_hierarchy(dropdown_types=None):
 def get_sorted_dropdown(dropdown_types, current_model_family, current_model_type):
     return model_dropdowns.get_sorted_dropdown(_get_dropdown_deps(), dropdown_types, current_model_family, current_model_type)
 
-def generate_dropdown_model_list(current_model_type, state=None):
-    return model_dropdowns.generate_dropdown_model_list(_get_dropdown_deps(), current_model_type, state)
+def generate_dropdown_model_list(current_model_type, state=None, select_visible_model=False):
+    return model_dropdowns.generate_dropdown_model_list(_get_dropdown_deps(), current_model_type, state, select_visible_model=select_visible_model)
 
 def change_model_family_target(state, evt: gr.SelectData):
     current_model_family = evt.value
@@ -15582,7 +15586,7 @@ def create_ui():
                 with gr.Row(visible=not args.lock_model):
                     if not args.lock_model:
                         model_filter = model_output_filter.create_filter(model_dropdowns.get_model_output_filter(_get_dropdown_deps()), model_dropdowns.available_output_filters(_get_dropdown_deps()))
-                    model_family, model_base_type_choice, model_choice = generate_dropdown_model_list(transformer_type)
+                    model_family, model_base_type_choice, model_choice = generate_dropdown_model_list(transformer_type, select_visible_model=True)
                     if not args.lock_model:
                         model_toolbar = model_selector_toolbar.create_toolbar(is_finetune_editor=finetune_editor.is_finetune_model(_get_finetune_editor_deps(), transformer_type))
                 if model_toolbar is not None:
