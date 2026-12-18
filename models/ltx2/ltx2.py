@@ -56,6 +56,7 @@ from .inpainting import (
     _merge_ltx2_masks,
     _normalize_outpainting_dims,
     _pad_ltx2_masked_control_video_tail,
+    _restore_outpaint_source,
 )
 from .lora_utils import is_ic_lora_filename, phase2_ic_lora_name
 from .ltx2_runtime import (
@@ -65,7 +66,8 @@ from .ltx2_runtime import (
     LTX2_INPAINTING_SANITIZE_LAPLACIAN_SOURCE,
     LTX2_OUTPAINTING_LAPLACIAN_BLEND,
     LTX2_OUTPAINTING_LAPLACIAN_MASK_LOW_RES_DILATION,
-    LTX2_OUTPAINTING_METHOD,
+    resolve_outpainting_method,
+    use_stage_one_outpaint_guide,
     LTX2_PAD_MASKED_CONTROL_VIDEO_TAIL,
 )
 from .ltx_pipelines.distilled import DistilledPipeline
@@ -1351,9 +1353,10 @@ class LTX2:
         if any(letter in video_prompt_type for letter in control_map):
             _append_system_lora("union_control", 1.0, "union-control")
         any_outpainting = get_outpainting_dims(outpainting_setting, outpainting_ratio) is not None
-        if _ltx2_main_loras_compatible(resolved_base_model_type) and any_outpainting and LTX2_OUTPAINTING_METHOD == 1:
+        outpainting_method = resolve_outpainting_method(kwargs.get("custom_settings"))
+        if _ltx2_main_loras_compatible(resolved_base_model_type) and any_outpainting and outpainting_method == 1:
             _append_system_lora("outpaint", 1.0, "ic-lora-outpaint")
-        if _ltx2_main_loras_compatible(resolved_base_model_type) and (_ltx2_inpainting_enabled(video_prompt_type) or any_outpainting and LTX2_OUTPAINTING_METHOD == 2):
+        if _ltx2_main_loras_compatible(resolved_base_model_type) and (_ltx2_inpainting_enabled(video_prompt_type) or any_outpainting and outpainting_method == 2):
             _append_system_lora("inpaint", 1.0, "in-outpainting")
         if not (model_def.get("ltx2_msr", False) or model_def.get("ltx2_layout_to_render", False)) and _ltx2_main_ingredients_enabled(resolved_base_model_type, video_prompt_type):
             _append_system_lora("ingredients", 1.4, "ic-lora-ingredients")
@@ -1507,12 +1510,13 @@ class LTX2:
         outpainting_dims = _normalize_outpainting_dims(outpainting_dims)
         any_outpainting = outpainting_dims is not None and "V" in video_prompt_type
         ltx2_inpainting = _ltx2_inpainting_enabled(video_prompt_type)
-        new_outpainting = any_outpainting and LTX2_OUTPAINTING_METHOD == 2
+        outpainting_method = resolve_outpainting_method(custom_settings)
+        new_outpainting = any_outpainting and outpainting_method == 2
         self_refiner_max_plans = self.model_def.get("self_refiner_max_plans", 1)
-        requested_outpaint_gamma_roundtrip = _ltx2_main_loras_compatible(self.base_model_type) and any_outpainting and LTX2_OUTPAINTING_METHOD == 1
+        requested_outpaint_gamma_roundtrip = _ltx2_main_loras_compatible(self.base_model_type) and any_outpainting and outpainting_method == 1
         if hdr_enabled:
             requested_outpaint_gamma_roundtrip = False
-        if any_outpainting and LTX2_OUTPAINTING_METHOD == 1:
+        if any_outpainting and outpainting_method == 1:
             guide_phases = 1
         if new_outpainting:
             input_masks = _merge_ltx2_masks(input_masks, _build_outpainting_mask_cthw(input_frames, outpainting_dims))
@@ -1845,7 +1849,13 @@ class LTX2:
         skip_stage_2 = guide_phases <= 1
         phase2_ic_lora = phase2_ic_lora_name(loras_selected, loras_slists, force_phase2_control=editanything, force_name="EditAnything") if video_conditioning else None
         if video_conditioning and (phase2_ic_lora is not None or (force_stage2_ref_video_conditioning and not skip_stage_2)):
-            video_conditioning_stage2 = video_conditioning
+            if not hdr_enabled and use_stage_one_outpaint_guide(self.base_model_type, self.model_def, new_outpainting):
+                # Keep only the clean overlap for continued windows. The start image has its own conditioning.
+                if continuous_conditioning_and_guide and not is_start_image_only and prefix_frames_count > 0:
+                    prefix = input_frames[:, :prefix_frames_count]
+                    video_conditioning_stage2 = [(UInt8Guide(prefix) if prefix.dtype == torch.uint8 else prefix, -prefix_frames_count, control_strength)]
+            else:
+                video_conditioning_stage2 = video_conditioning
         if audio_cfg_scale is None:
             effective_audio_cfg_scale = LTX2_ID_LORA_AUDIO_CFG_SCALE if "1" in audio_prompt_type else float(guide_scale)
         else:
@@ -1865,6 +1875,12 @@ class LTX2:
         if int(window_no or 1) > 1 or (input_video is not None and not is_start_image_only):
             prompt_relay_frame_offset = max(0, int(prefix_frames_count or 0))
         ltx2_22B_class = self.model_def.get("ltx2_22B_class", False)
+
+        blend_inpainting = ltx2_inpainting and LTX2_INPAINTING_LAPLACIAN_BLEND
+        restore_rect = None
+        blend_outpainting = new_outpainting and LTX2_OUTPAINTING_LAPLACIAN_BLEND
+        blend_source = input_frames if input_frames is not None else input_frames2
+        blend_mask = input_masks if input_masks is not None else input_masks2
 
         def run_ltx2_pipeline(**pipeline_kwargs):
             pipeline_kwargs["custom_sigmas"] = custom_sigmas
@@ -1935,6 +1951,13 @@ class LTX2:
             )
         else:
             distilled_kwargs = {}
+            if new_outpainting and distill and ltx25 and not hdr_enabled:
+                if is_start_image_only:
+                    distilled_kwargs["start_frame_strength"] = input_video_strength
+                if blend_outpainting and not skip_stage_2 and blend_source is not None and blend_mask is not None and frozen_control_video is None:
+                    distilled_kwargs["outpaint_blend"] = (blend_source, blend_mask)
+                    if self.base_model_type == "ltx2_25_22B" and not ltx2_inpainting:
+                        restore_rect = _get_outpainting_inner_rect(height, width, outpainting_dims)
             if distill:
                 distilled_kwargs.update(
                     {
@@ -2036,13 +2059,12 @@ class LTX2:
             else:
                 corrected = video_tensor.to(dtype=torch.float32).add_(1.0).mul_(0.5).clamp_(0.0, 1.0).pow_(exponent)
                 video_tensor.copy_(corrected.mul_(2.0).sub_(1.0).to(dtype=video_tensor.dtype))
-        blend_inpainting = ltx2_inpainting and LTX2_INPAINTING_LAPLACIAN_BLEND
-        blend_outpainting = new_outpainting and LTX2_OUTPAINTING_LAPLACIAN_BLEND
         if blend_inpainting or blend_outpainting:
-            blend_source = input_frames if input_frames is not None else input_frames2
-            blend_mask = input_masks if input_masks is not None else input_masks2
             mask_low_res_dilation = LTX2_OUTPAINTING_LAPLACIAN_MASK_LOW_RES_DILATION if blend_outpainting else LTX2_INPAINTING_LAPLACIAN_MASK_LOW_RES_DILATION
-            video_tensor = _apply_ltx2_mask_blend(video_tensor, blend_source, blend_mask, output_frame_num, height, width, mask_low_res_dilation=mask_low_res_dilation, sanitize_masked_source=blend_inpainting and LTX2_INPAINTING_SANITIZE_LAPLACIAN_SOURCE)
+            video_tensor = _apply_ltx2_mask_blend(video_tensor, blend_source, blend_mask, output_frame_num, height, width, mask_low_res_dilation=mask_low_res_dilation, sanitize_masked_source=blend_outpainting or (blend_inpainting and LTX2_INPAINTING_SANITIZE_LAPLACIAN_SOURCE))
+            if restore_rect is not None:
+                prefix = 1 if is_start_image_only else prefix_frames_count
+                _restore_outpaint_source(video_tensor, blend_source, blend_mask, restore_rect, prefix)
         if image_mode > 0:
             video_tensor = video_tensor[:, :1]
         audio_np = None if image_mode > 0 or hdr_enabled else audio.detach().float().cpu().numpy() if audio is not None else None

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .infos import LTX2_25_DEEPY_INFOS, LTX2_25_INFOS, LTX2_25_MSR_INFOS, LTX2_INFOS, LTX2_MSR_INFOS, LTX2_MSR_V2_INFOS
 from .lora_utils import control_video_phase2_message
-from .ltx2_runtime import LTX2_OUTPAINTING_METHOD
+from .ltx2_runtime import LTX2_OUTPAINTING_METHOD, resolve_outpainting_method, use_stage_one_outpaint_guide
 
 _GEMMA_FOLDER_URL = "https://huggingface.co/DeepBeepMeep/LTX-2/resolve/main/gemma-3-12b-it-qat-q4_0-unquantized/"
 _GEMMA_FOLDER = "gemma-3-12b-it-qat-q4_0-unquantized"
@@ -194,10 +194,6 @@ def _supports_main_22b_loras(base_model_type: str | None) -> bool:
     return base_model_type == "ltx2_22B" or _is_ltx25(base_model_type)
 
 
-def _ltx2_outpainting_method() -> int:
-    return LTX2_OUTPAINTING_METHOD
-
-
 def ltx2_uint8_guides(video_prompt_type, audio_prompt_type, any_outpainting):
     # outpainting edits the float control video in place (gamma, continuation frames) and the audio from the control video returns it as
     # the output video: float control videos for these modes, so that no uint8 copy stays alongside
@@ -205,7 +201,7 @@ def ltx2_uint8_guides(video_prompt_type, audio_prompt_type, any_outpainting):
 
 
 def ltx2_guide_inpaint_color(video_prompt_type, any_outpainting, extra_settings):
-    if "M" in (video_prompt_type or "") or (any_outpainting and LTX2_OUTPAINTING_METHOD == 2):
+    if "M" in (video_prompt_type or "") or (any_outpainting and resolve_outpainting_method(extra_settings) == 2):
         return "66FF00"
     return 0
 
@@ -449,7 +445,7 @@ def _notify_control_video_phase2(base_model_type, model_def, inputs, any_outpain
     lora_dir = wgp.get_lora_dir(base_model_type) if wgp is not None and hasattr(wgp, "get_lora_dir") else None
     selected = {os.path.basename(lora).lower() for lora in inputs.get("activated_loras", []) or []}
     spec = _get_arch_spec(base_model_type)
-    outpainting_method = _ltx2_outpainting_method()
+    outpainting_method = resolve_outpainting_method(inputs.get("custom_settings"))
     new_outpainting = any_outpainting and outpainting_method == 2
     builtins = [
         spec.get("hdr_lora") if _supports_main_22b_loras(base_model_type) and "&" in video_prompt_type else None,
@@ -468,7 +464,10 @@ def _notify_control_video_phase2(base_model_type, model_def, inputs, any_outpain
         return f"Error parsing Loras: {errors}"
     loras_selected = extra_loras + activated_loras
     layout = model_def.get("ltx2_layout_to_render", False)
-    msg = control_video_phase2_message(loras_selected, loras_slists, force_phase2_control=layout or _is_editanything_model(model_def), force_name="Layout to Render" if layout else "EditAnything")
+    if use_stage_one_outpaint_guide(base_model_type, model_def, new_outpainting):
+        msg = "The masked outpainting video guide is applied in phase 1 only. Phase 2 retains the selected LoRA schedule."
+    else:
+        msg = control_video_phase2_message(loras_selected, loras_slists, force_phase2_control=layout or _is_editanything_model(model_def), force_name="Layout to Render" if layout else "EditAnything")
     print(msg)
     gr.Info(msg)
     return ""
@@ -624,6 +623,16 @@ class family_handler:
 
             extra_model_def["video_guide_outpainting"] = [0,1]
             extra_model_def["video_guide_outpainting_label"] = "Enable Spatial Outpainting on Control Video using LTX2 Outpainting IC-LoRA"
+            if base_model_type == "ltx2_25_22B" and distilled and not (joy or editanything_ref):
+                extra_model_def["custom_settings"].append({
+                    "id": "ltx2_outpainting_method",
+                    "name": "Outpainting Method",
+                    "label": "Spatial Outpainting Method",
+                    "type": "dropdown",
+                    "default": LTX2_OUTPAINTING_METHOD,
+                    "choices": [("Outpainting IC-LoRA", 1), ("Masked In/Outpainting IC-LoRA", 2)],
+                    "video_prompt_type": "V",
+                })
             extra_model_def["guide_inpaint_color"] = ltx2_guide_inpaint_color
             extra_model_def["background_removal_color"] = ltx2_background_removal_color
 
@@ -1051,11 +1060,11 @@ class family_handler:
                     return "LTX2 outpainting on Control Video is not compatible with the ID-LoRA option."
                 if "F" in video_prompt_type :
                     return "LTX2 outpainting is not yet compatible with Inject Frames."
-                if "A" in video_prompt_type and _ltx2_outpainting_method() == 1:
+                if "A" in video_prompt_type and resolve_outpainting_method(inputs.get("custom_settings")) == 1:
                     return "LTX2 outpainting doesnt support Video Mask."
 
         guide_phases = inputs.get("guidance_phases", 1)
-        if guide_phases !=1 and "V" in video_prompt_type and any_outpainting and _ltx2_outpainting_method() == 1:
+        if guide_phases !=1 and "V" in video_prompt_type and any_outpainting and resolve_outpainting_method(inputs.get("custom_settings")) == 1:
             inputs["guidance_phases"]=  1            
             gr.Info("Number of Phases has been set to 1 as Outpainting is enabled")
         if "2" not in audio_prompt_type:

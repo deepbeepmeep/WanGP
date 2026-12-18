@@ -18,6 +18,7 @@ from ..ltx_core.conditioning import AudioConditionByLatent, AudioConditionByRefe
 from ..ltx_core.loader import LoraPathStrengthAndSDOps
 from ..ltx_core.model.audio_vae import decode_audio as vae_decode_audio
 from ..ltx_core.model.upsampler import upsample_video
+from ..inpainting import prepare_outpaint_refinement
 from ..ltx_core.model.video_vae import TilingConfig, encode_video as vae_encode_video, get_video_chunks_number
 from ..ltx_core.model.video_vae import decode_video_to_tensor as vae_decode_video_to_tensor
 from ..ltx_core.text_encoders.gemma import encode_text, postprocess_text_embeddings, resolve_text_connectors
@@ -615,6 +616,8 @@ class DistilledPipeline:
         ltx2_22B_class: bool = False,
         use_ancestral_sampler: bool = False,
         layout_to_render: bool = False,
+        outpaint_blend: tuple[torch.Tensor, torch.Tensor] | None = None,
+        start_frame_strength: float | None = None,
     ) -> tuple[Iterator[torch.Tensor], torch.Tensor]:
         joyai_echo = self._joyai_echo or {}
         return_joyai_memory = bool(joyai_echo.get("return_latents"))
@@ -886,6 +889,7 @@ class DistilledPipeline:
                 downscale_factor=video_conditioning_downscale_factor,
                 tiling_config=tiling_config,
                 continuous_conditioning_and_guide=continuous_conditioning_and_guide,
+                start_frame_strength=start_frame_strength,
             )
         stage_1_conditionings += memory_video_conditionings
         stage_1_audio_conditionings = list(audio_conditionings or []) + memory_audio_conditionings
@@ -950,6 +954,7 @@ class DistilledPipeline:
             latent_slice = None
             if return_latent_slice is not None:
                 latent_slice = video_state.latent[:, :, return_latent_slice].detach().to("cpu")
+        if skip_stage_2 or outpaint_blend is not None:
             if frozen_output_video is None:
                 video_latent = [video_state.latent]
                 video_state = None
@@ -967,6 +972,7 @@ class DistilledPipeline:
                 )
             else:
                 decoded_video = frozen_output_video[:, :num_frames, :height, :width].permute(1, 2, 3, 0)
+        if skip_stage_2:
             decoded_audio = None
             if audio_state is not None:
                 decoded_audio = vae_decode_audio(
@@ -983,11 +989,21 @@ class DistilledPipeline:
         stage_2_sigmas = torch.Tensor(stage_2_sigma_values).to(self.device)
         if custom_sigmas and len(custom_sigmas) > 1 and custom_sigmas[1] is not None:
             stage_2_sigmas = torch.tensor([*custom_sigmas[1], 0.0], dtype=torch.float32, device=self.device)
-        upscaled_video_latent = upsample_video(
-            latent=video_state.latent[:1],
-            video_encoder=video_encoder,
-            upsampler=self._get_model("spatial_upsampler"),
-        )
+        if outpaint_blend is not None:
+            if decoded_video is None or (interrupt_check is not None and interrupt_check()):
+                return None, None
+            pixels = prepare_outpaint_refinement(decoded_video, *outpaint_blend, height, width, interrupt_check)
+            del decoded_video
+            if pixels is None or (interrupt_check is not None and interrupt_check()):
+                return None, None
+            upscaled_video_latent = vae_encode_video(pixels, video_encoder, tiling_config, device=self.device, dtype=dtype)
+            del pixels
+        else:
+            upscaled_video_latent = upsample_video(
+                latent=video_state.latent[:1],
+                video_encoder=video_encoder,
+                upsampler=self._get_model("spatial_upsampler"),
+            )
 
         torch.cuda.synchronize()
         cleanup_memory()
@@ -1120,6 +1136,7 @@ class DistilledPipeline:
                 downscale_factor=video_conditioning_downscale_factor,
                 tiling_config=tiling_config,
                 continuous_conditioning_and_guide=continuous_conditioning_and_guide,
+                start_frame_strength=start_frame_strength,
             )
         stage_2_conditionings += stage_2_memory_video_conditionings
         mask_context = prepare_mask_injection(
