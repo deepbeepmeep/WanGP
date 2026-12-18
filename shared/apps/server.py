@@ -28,6 +28,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 from shared.apps import bundles
+from shared.utils.files_locator import is_safe_filename
 
 STORE_BYTES = 5 << 20  # an app's saved data (high scores, saves, settings)
 LOG_ENTRIES = 300
@@ -81,7 +82,12 @@ def register_dev(folder: Path) -> str:
     folder = Path(folder).resolve()
     manifest = bundles.read_manifest(folder)
     app_id = _app_id("dev", folder)
-    store = folder.parents[1] / "tmp" / "app_data" / f"{manifest.get('id') or folder.name}.json"
+    store_id = manifest.get("id") or folder.name
+    if not is_safe_filename(store_id):
+        raise ValueError("Invalid app id in app.json.")
+    store = folder.parents[1] / "tmp" / "app_data" / f"{store_id}.json"
+    if store.resolve() != store:
+        raise ValueError("App storage cannot use a linked path.")
     with _lock:
         _apps[app_id] = AppEntry("dev", folder, manifest["entry"], manifest["name"], store)
     return app_id

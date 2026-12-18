@@ -17,7 +17,7 @@ def load_gauss_mask(mask_path):
     abs_path = os.path.abspath(mask_path)
     mask = _gauss_mask_cache.get(abs_path)
     if mask is None:
-        mask = torch.load(abs_path, weights_only=False, map_location="cpu")
+        mask = torch.load(abs_path, weights_only=True, map_location="cpu")
         if not torch.is_tensor(mask):
             mask = torch.tensor(mask)
         _gauss_mask_cache[abs_path] = mask

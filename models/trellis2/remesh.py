@@ -123,10 +123,11 @@ def _crossing_cells(corners, value):
     return [torch.cat(parts) for parts in zip(*found)]
 
 
-def remesh_narrow_band(mesh, resolution, band=1.0):
+def remesh_narrow_band(mesh, resolution, band=1.0, keep_inner=False):
     """Closed surface at `band` voxels from the mesh (vertices in [-0.5, 0.5]^3, resolution voxels across), triangulated quads of dual
-    contouring with outward windings; components of negative volume (inner offsets of solids) are removed. mesh: [vertices, faces],
-    handed over (the list is emptied) so that the input is released once the distances are splatted."""
+    contouring with outward windings; components of negative volume (inner offsets of solids) are removed unless keep_inner (scenes
+    seen from inside: the inner shell is the room's visible side). mesh: [vertices, faces], handed over (the list is emptied) so that
+    the input is released once the distances are splatted."""
     vertices, faces = mesh
     mesh.clear()
     device = vertices.device
@@ -191,6 +192,8 @@ def remesh_narrow_band(mesh, resolution, band=1.0):
     del triangles
     vertices, faces = compact(dual / resolution - 0.5, faces)
     del dual
+    if keep_inner:
+        return vertices, faces
     # drop the inner offset shells (and empty components): signed volume of each component, by chunks of faces
     component, count = face_components(len(vertices), faces)
     volume = torch.zeros(count, dtype=torch.float64, device=device)

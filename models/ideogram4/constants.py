@@ -2,6 +2,7 @@ SEQUENCE_PADDING_INDICATOR = -1
 
 OUTPUT_IMAGE_INDICATOR = 2
 LLM_TOKEN_INDICATOR = 3
+INPUT_IMAGE_LATENT_INDICATOR = 5
 
 # Image grid coordinates start at this offset so they never collide with text token indices
 # (text positions start at 0 and never exceed max_text_tokens, which is well below this).

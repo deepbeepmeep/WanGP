@@ -9,9 +9,10 @@ import time
 import traceback
 import uuid
 from collections import OrderedDict, deque
+from contextlib import contextmanager
 
 from shared.deepy import chat, media_registry, session_store, ui_settings
-from shared.deepy.config import DEEPY_GALLERY_MEDIA_VIEWER_DEFAULT, DEEPY_GALLERY_MEDIA_VIEWER_KEY
+from shared.deepy.config import DEEPY_GALLERY_MEDIA_VIEWER_DEFAULT, DEEPY_GALLERY_MEDIA_VIEWER_KEY, engine_scope
 from shared.deepy.drivers import AppGallery
 from shared.deepy.errors import DeepyBusy, error_payload
 from shared.deepy.engine import get_or_create_assistant_session
@@ -135,8 +136,23 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
         self.publish("settings", result)
         return result
 
-    def submit(self, text, submission_id, *, steering=False, media=None, author="You"):
-        with self._mutation_lock:
+    @contextmanager
+    def _submission_slot(self, plugin_job):
+        """A UI request to a yielding job belongs in the user's restored session. Let the job restore it outside the lock."""
+        while True:
+            with self._mutation_lock:
+                active = self._plugin_job
+                if plugin_job is not None and active is not plugin_job:
+                    raise DeepyBusy("This plugin's Deepy session has ended.")
+                if active is plugin_job or getattr(active, "yield_requested", None) is None:
+                    yield
+                    return
+                active.yield_requested.set()
+            if not active._done.wait(30):
+                raise DeepyBusy(f"{active.owner} is finishing its Deepy turn. Please retry once it finishes.")
+
+    def submit(self, text, submission_id, *, steering=False, media=None, author="You", plugin_job=None):
+        with self._submission_slot(plugin_job):
             if self._closing:
                 raise ValueError("Deepy is shutting down.")
             if submission_id in self._submissions:
@@ -177,6 +193,10 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
                         self._finish_restoration()
 
     def _run_request(self, text, submission_id, steering, media=None, author="You"):
+        with engine_scope(self._session.plugin_engine):
+            self._run_scoped_request(text, submission_id, steering, media, author)
+
+    def _run_scoped_request(self, text, submission_id, steering, media, author):
         with self._condition:
             self._condition.wait_for(lambda: self._closing or (not (self._restoration and self._restoration['pending']) and (not self._restoration_submissions or self._restoration_submissions[0] == submission_id)))
             queued = submission_id in self._restoration_submissions
@@ -205,7 +225,7 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
 
     def _resume_session(self):
         try:
-            self._deps.controller.prefill_restored_session_context(self._state)
+            self._deps.controller.prefill_restored_session_context(self._state, on_status=partial(self.publish, "chat"))
         finally:
             self.publish("chat", chat.build_status_event(None, visible=False, session=self._session))
         def resumed_command(command, data=None):
@@ -264,7 +284,7 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
     def control(self, action, payload):
         started = time.perf_counter()
         self.require_restored()
-        if action in {"reset", "resume", "delete", "rename"} and self._plugin_job is not None:
+        if action in {"delete", "rename"} and self._plugin_job is not None:
             raise DeepyBusy(f"{self._plugin_job.owner} is using Deepy. Change conversation once it finishes.")
         controller = self._deps.controller
         if action == "abort":
@@ -299,8 +319,11 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
                 self.publish_sessions()
             return self.snapshot()
         elif action in {"reset", "resume"}:
-            with self._mutation_lock:
+            with self._submission_slot(None):
                 locked = time.perf_counter()
+                if self._plugin_job is not None:
+                    raise DeepyBusy(f"{self._plugin_job.owner} is using Deepy. Change conversation once it finishes.")
+                self.require_restored()
                 self.require_idle()
                 if action == "reset":
                     result = controller.reset_ai(self._state)
@@ -360,7 +383,7 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
                 path = self.workspaces.adopt(self.workspace_id, [str(path)])[0]
             result = self.gallery.add_path(str(path))
             record = media_registry.mark_media_access(result["record"], "read")
-            entry = {"media_id": record["settings"]["gallery_media_ids"][0], "title": record["label"], "media_type": record["media_type"]}
+            entry = {"media_id": record["settings"]["gallery_media_ids"][0], "title": record["label"], "media_type": record["media_type"], "path": record["path"]}
             with self._session.turn_lock:
                 pending = self._session.pending_chat_media
                 existing = next((item for item in pending if item['media_id'] == entry['media_id']), None)
@@ -375,7 +398,8 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
             self.save_session()
             return self.gallery.media_id(result["record"]["path"])
 
-    def remove_last_chat_upload(self, chat_session_id):
+    def remove_chat_upload(self, chat_session_id, media_id=None):
+        """Detach the given pending chat upload, or the last one."""
         with self._mutation_lock:
             self.require_restored()
             if chat_session_id != self._session.chat_session_id:
@@ -383,7 +407,7 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
             with self._session.turn_lock:
                 pending = self._session.pending_chat_media
                 for index in range(len(pending) - 1, -1, -1):
-                    if pending[index].get('chat_upload'):
+                    if pending[index].get('chat_upload') and media_id in (None, pending[index]['media_id']):
                         pending.pop(index)
                         break
             event = chat.build_pending_upload_event(self._session)

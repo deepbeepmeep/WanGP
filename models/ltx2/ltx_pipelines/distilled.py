@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 import torch
+from mmgp import runtime
 
 from ..ltx_core.components.diffusion_steps import EulerAncestralDiffusionStep, EulerCFGPPDiffusionStep, EulerDiffusionStep
 from ..ltx_core.components.guiders import MultiModalGuider, MultiModalGuiderParams
@@ -482,7 +483,7 @@ class DistilledPipeline:
         plan = build_plan(self.device)
         channels = components.video_latent_channels
         storage_bytes = plan.frames * plan.height * plan.width * channels * 6 + len(plan.windows) * plan.tile_frames * plan.height * plan.width * channels * 2
-        if storage_bytes > torch.cuda.mem_get_info(self.device)[0] * REFINE_CANVAS_FREE_RATIO:
+        if storage_bytes > (torch.cuda.mem_get_info(self.device)[0] + runtime.reclaimable_vram()) * REFINE_CANVAS_FREE_RATIO:
             plan = build_plan(torch.device("cpu"))
         storage = plan.weights.device
         video_encoder = self._get_model("video_encoder")
@@ -515,7 +516,7 @@ class DistilledPipeline:
         bind_interrupt_check(transformer, interrupt_check)
         if tiles_per_call <= 0:
             tile_bytes = 2 * plan.tile_frames * plan.tile_height * plan.tile_width * transformer.velocity_model.inner_dim * torch.finfo(dtype).bits // 8
-            tiles_per_call = int(min(REFINE_TILE_BATCH_MAX_BYTES, torch.cuda.mem_get_info(self.device)[0] * REFINE_TILE_BATCH_FREE_RATIO) // tile_bytes)
+            tiles_per_call = int(min(REFINE_TILE_BATCH_MAX_BYTES, (torch.cuda.mem_get_info(self.device)[0] + runtime.reclaimable_vram()) * REFINE_TILE_BATCH_FREE_RATIO) // tile_bytes)
         tiles_per_call = max(1, min(plan.tiles_per_step, tiles_per_call))
 
         denoise_fn = tiled_fusion_denoising_func(transformer=transformer, video_context=video_context, plan=plan, references=references, patchifier=components.video_patchifier, scale_factors=scale, fps=frame_rate, device=self.device, tiles_per_call=tiles_per_call, callback=callback, previous_x0=fusion_previous, export_x0=exported, export_latents=fusion_export)
@@ -696,15 +697,14 @@ class DistilledPipeline:
                 audio_connector,
                 return_attention_masks=True,
             )
-            relay_conditioning = encode_prompt_relay(prompt, encode_fn_with_masks, self.text_encoder_cache, self.device, num_frames, frame_rate, text_encoder.tokenizer, visible_frame_offset=prompt_relay_frame_offset, epsilon=prompt_relay_epsilon)
+            relay_conditioning = encode_prompt_relay(prompt, encode_fn_with_masks, self.text_encoder_cache, self.device, num_frames, frame_rate, text_encoder.tokenizer, visible_frame_offset=prompt_relay_frame_offset, epsilon=prompt_relay_epsilon, negative_prompt=negative_prompt if float(NAG_scale) > 1.0 else None)
             if relay_conditioning is not None:
                 video_context = relay_conditioning.video_context
                 audio_context = None if skip_audio else relay_conditioning.audio_context
                 video_context_mask_builder = relay_conditioning.video_mask_builder
                 audio_context_mask_builder = None if skip_audio else relay_conditioning.audio_mask_builder
                 if float(NAG_scale) > 1.0:
-                    context_n = self.text_encoder_cache.encode(encode_fn, [negative_prompt], device=self.device, parallel=True)[0]
-                    contexts = [(video_context, audio_context), context_n]
+                    contexts = [(video_context, audio_context), relay_conditioning.negative_contexts]
                 else:
                     contexts = [(video_context, audio_context)]
             elif float(NAG_scale) > 1.0:

@@ -19,7 +19,7 @@ NON_SETTING_KEYS = frozenset({
     "priority", "frame_scheduler", "send_cmd", "task", "target", "image_mask_guide", "loras_choices", "plugin_data",
     "profile_priority", "help", "creation_date", "creation_timestamp", "generation_time", "is_image", "window_no", "custom_guide_used", "_settings_bundle_task_count",
     "image_quality", "video_quality", "hdr", "hdr_video_crf", "modules", "transformer_loras_filenames", "transformer_loras_multipliers",
-    "gallery_media_ids", "deepy_media_id", "deepy_media_fingerprint", "deepy_session_id",
+    "lset_filter", "gallery_media_ids", "deepy_media_id", "deepy_media_fingerprint", "deepy_session_id",
 })
 
 DEPRECATED_SETTING_KEYS = frozenset({
@@ -38,6 +38,7 @@ SETTING_HINTS = {
     "sampler": "sample_solver", "scheduler": "sample_solver", "solver": "sample_solver",
     "frames": "video_length", "num_frames": "video_length", "duration": "duration_seconds", "negative": "negative_prompt",
     "lora": "activated_loras", "loras": "activated_loras", **dict.fromkeys(("name", "filename", "output_name"), "output_filename"),
+    **dict.fromkeys(("image", "images", "reference_image", "reference_images"), "image_refs, a list of reference pictures, or image_start for an opening frame"), "mesh": "custom_guide",
     **dict.fromkeys(("accelerator", "accelerator_profile", "profile"), "an accelerator profile's settings"),
 }
 # Model information returned beside template settings and in model metadata: never a setting.

@@ -14,6 +14,7 @@ from PIL import Image, ImageOps
 from shared.deepy.gallery import _VIDEO_EXTENSIONS
 from shared.deepy.video_tools import get_video_thumbnail_data_url
 from shared.utils.utils import has_mesh_file_extension
+from shared.utils.svg_files import open_image
 
 
 # Preview work cannot occupy all Gradio/API workers or spawn dozens of ffmpeg
@@ -50,7 +51,7 @@ def _thumbnail(path, mtime_ns, size, preview_stamp=None):
         else:
             from shared.utils.mesh_outputs import render_asset_views
             return _encode_thumbnail(render_asset_views(path, [(35, 20)], 256)[0])
-    with Image.open(path) as source:
+    with open_image(path) as source:
         source.draft('RGB', (512, 384))
         return _encode_thumbnail(source)
 

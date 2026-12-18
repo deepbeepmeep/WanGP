@@ -87,7 +87,7 @@ def subsample(count, max_points, seed, device):
     return torch.randperm(count, generator=generator, device=device)[:max_points].sort().values
 
 
-def cameras_json(intrinsics, poses, image_size, sources):
+def cameras_json(intrinsics, poses, image_size, sources, *, units="metres"):
     """_cameras.json bytes: per view the pixel intrinsics (OpenCV convention, pixel centres at integer coordinates, of the processed
     image) and the camera-to-world matrix in glTF conventions (camera +X right, +Y up, looking down -Z; world +Y up), the world being
     the frame of the first camera."""
@@ -99,7 +99,7 @@ def cameras_json(intrinsics, poses, image_size, sources):
         fx, fy, cx, cy = matrix[0][0], matrix[1][1], matrix[0][2], matrix[1][2]
         cameras.append({"index": index, "source": sources[index], "width": width, "height": height, "fx": fx, "fy": fy, "cx": cx, "cy": cy,
                         "fov_y_degrees": math.degrees(2 * math.atan(height / (2 * fy))), "camera_to_world": pose})
-    record = {"world": "glTF axes (+Y up, +Z towards the viewer), metres, origin and axes of the first camera",
+    record = {"world": f"glTF axes (+Y up, +Z towards the viewer), {units}, origin and axes of the first camera",
               "camera_to_world": "row-major 4x4, glTF/OpenGL camera axes (+X right, +Y up, looking down -Z)",
               "intrinsics": "pixels of the processed image, OpenCV convention (pixel centres at integer coordinates)", "cameras": cameras}
     return json.dumps(record, indent=1).encode("utf-8")

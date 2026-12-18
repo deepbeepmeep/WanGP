@@ -9,8 +9,6 @@ from .modules import model as wan_model  # partially initialized here when model
 from .modules.posemb_layers import apply_rotary_emb, apply_rotary_emb_single
 
 
-_attention_backends = {}
-
 
 # The KV cache of the driving-video branch (animate2_kv_cache): the branch is modulated at a fixed timestep and never attends the
 # generation, so each block's reference input and keys / values are the same at every step. Kept on the GPU as the exact hidden states
@@ -29,19 +27,7 @@ def load_cached(entry, device, dtype):
 
 
 def _attention_with_lse(q, k, v):
-    q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-    backend_key = (q.device, q.dtype, q.shape[-1])
-    backend = _attention_backends.get(backend_key)
-    if backend is None:
-        can_use_cudnn = getattr(torch.backends.cuda, "can_use_cudnn_attention", None)
-        backend = "cudnn" if can_use_cudnn is not None and can_use_cudnn(torch.backends.cuda.SDPAParams(q, k, v, None, 0.0, False, False)) else "efficient"
-        _attention_backends[backend_key] = backend
-        print(f"[Wan Animate 2] Exact attention backend: {backend}")
-    if backend == "cudnn":
-        output, lse, *_ = torch.ops.aten._scaled_dot_product_cudnn_attention.default(q, k, v, None, True, 0.0, False, False, scale=None)
-        return output.transpose(1, 2), lse.squeeze(-1)
-    output, lse, *_ = torch.ops.aten._scaled_dot_product_efficient_attention.default(q, k, v, None, True, 0.0, False, scale=None)
-    return output.transpose(1, 2), lse[..., :q.shape[2]]
+    return attention_kit.attention_with_lse([q, k, v])  # cuDNN where PyTorch accepts the call, else the memory-efficient kernel
 
 
 def _generation_attention(qkv_list, ref_kv_list, frames, tokens_per_frame, log_scale):

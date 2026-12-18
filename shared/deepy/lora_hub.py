@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
+from shared.utils.files_locator import is_safe_filename
+
 CIVITAI_API = "https://civitai.com/api/v1"
 HF_API = "https://huggingface.co/api"
 PAGE_SIZE = 6
@@ -404,7 +406,9 @@ class LoraHub:
         info = self._resolve(str(arguments["id"]), profile)
         if info.get("compatible") is False and not force:
             raise ValueError(f"{info['name']} is made for {info.get('base_model') or 'another base model'} ({info['fits']}), not for {profile['name']} ({profile['family_label']}). Pick a LoRA for that model, use a model it fits, or pass force=true to install it anyway.")
-        name = str(arguments.get("name") or info["file"])
+        name = arguments.get("name") or info["file"]
+        if not is_safe_filename(name):
+            raise ValueError("A LoRA file name must be a single name without a path.")
         archive = name.lower().endswith(".zip")
         if not archive and not name.lower().endswith((".safetensors", ".sft")):
             name += ".safetensors"
@@ -462,6 +466,8 @@ class LoraHub:
             names = []
             for member in members:
                 name = member.filename.replace(chr(92), "/").rsplit("/", 1)[-1]
+                if not is_safe_filename(name):
+                    raise ValueError("Invalid LoRA file name in the zip.")
                 target = folder / name
                 if not target.exists() or force:
                     partial = target.with_name(name + ".part")

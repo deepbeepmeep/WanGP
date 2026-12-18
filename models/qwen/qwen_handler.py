@@ -230,6 +230,8 @@ class family_handler():
 
     @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):
+        if model_def.get("qwen21_dwd"):  # its head was trained without CFG
+            inputs["guidance_scale"] = 1.0
         if base_model_type in ["qwen_image_20B", "qwen_image_edit_20B", "qwen_image_edit_plus_20B", "qwen_image_edit_plus2_20B"]:
             model_mode = inputs["model_mode"]
             denoising_strength = inputs["denoising_strength"]

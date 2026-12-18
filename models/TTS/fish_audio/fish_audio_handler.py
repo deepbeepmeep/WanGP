@@ -41,7 +41,7 @@ class family_handler:
             "group": "tts", "audio_only": True, "image_outputs": False, "sliding_window": False,
             "device_explicit": True, "dtype": "bf16", "auto_quantize": False,
             "no_negative_prompt": True, "inference_steps": False, "guidance_max_phases": 0,
-            "temperature": True, "compile": False, "cuda_graphs": True, "supports_early_stop": True,
+            "temperature": True, "top_k_slider": True, "compile": False, "cuda_graphs": True, "supports_early_stop": True,
             "profiles_dir": [ARCHITECTURE], "lm_decoder": True,
             "image_prompt_types_allowed": "", "any_audio_prompt": True, "audio_prompt_choices": True,
             "audio_prompt_type_sources": {"selection": ["", "A", "AB", "ABD"], "default": "", "letters_filter": "ABD",
@@ -79,14 +79,14 @@ class family_handler:
             "coTenantsMap": {"transformer": ["transformer2"], "transformer2": ["transformer"]}}
         if int(profile) in (0, 2, 4, 5):
             # Both stages run at every audio frame: streaming them would cost a full transfer of their weights per frame. They stay
-            # whole in VRAM, also with a VRAM preload (their routed experts stay on the CPU).
+            # whole in VRAM; their routed experts take what a VRAM Preload leaves beyond them, or the free VRAM with a dynamic preload.
             offload_def["budgets"] = {"transformer": 0, "transformer2": 0}
         return pipeline, offload_def
 
     @staticmethod
     def update_default_settings(base_model_type, model_def, ui_defaults):
         ui_defaults.update(prompt=DEFAULT_PROMPT, alt_prompt="", audio_prompt_type="",
-            duration_seconds=60, temperature=0.8, top_k=30, top_p=0.95, prompt_enhancer="", guidance_scale=1.0,
+            duration_seconds=60, temperature=0.8, top_k=0, top_p=0.95, prompt_enhancer="", guidance_scale=1.0,
             num_inference_steps=1, video_length=0, repeat_generation=1, multi_prompts_gen_type="FG")
 
     @staticmethod

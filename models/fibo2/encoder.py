@@ -108,8 +108,26 @@ class FiboEncoder(nn.Module):
 
     get_rope_index = Qwen3VLModel.get_rope_index
 
-    def forward(self, inputs):
+    def forward(self, prompts):
         self.language_model._interrupt = self.visual._interrupt = self._interrupt
+        selected = sorted({layer for bundle in LAYERS for layer in bundle})
+        calls = [self._prepare(inputs, selected) for inputs in prompts]  # every image first
+        with text_encoding_progress(self.language_model.layers, prompt_count=len(calls), calls=len(calls)):
+            outputs = self.language_model(prompts=calls)
+        if self._interrupt or any(output.last_hidden_state is None for output in outputs):
+            raise GenerationAborted
+        calls.clear()
+        results = []
+        for output in outputs:
+            normalized = {}
+            for layer, states in zip(selected, output.mid_results):
+                value = states.float()
+                normalized[layer] = (value * torch.rsqrt(value.square().mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16)
+            output.mid_results = None
+            results.append(torch.stack([torch.cat([normalized[layer] for layer in bundle], -1) for bundle in LAYERS], 1))
+        return results
+
+    def _prepare(self, inputs, selected):
         device = runtime.execution_device(self)
         inputs = inputs.to(device)
         ids, mask = inputs["input_ids"], inputs["attention_mask"]
@@ -125,17 +143,6 @@ class FiboEncoder(nn.Module):
             positions, _ = self.get_rope_index(ids, image_grid_thw=inputs["image_grid_thw"], attention_mask=mask)
         else:
             positions = mask.long().cumsum(-1) - 1
-        selected = sorted({layer for bundle in LAYERS for layer in bundle})
-        with text_encoding_progress(self.language_model.layers):
-            output = self.language_model(input_ids=ids if embeddings is None else None, inputs_embeds=embeddings,
-                                         attention_mask=mask, position_ids=positions, use_cache=False,
-                                         visual_pos_masks=visual_mask, deepstack_visual_embeds=deepstack,
-                                         return_mid_results_layers=[layer - 1 for layer in selected])
-        if self._interrupt or output.last_hidden_state is None:
-            raise GenerationAborted
-        normalized = {}
-        for layer, states in zip(selected, output.mid_results):
-            value = states.float()
-            normalized[layer] = (value * torch.rsqrt(value.square().mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16)
-        del output, embeddings, deepstack, inputs
-        return torch.stack([torch.cat([normalized[layer] for layer in bundle], -1) for bundle in LAYERS], 1)
+        return {"input_ids": ids if embeddings is None else None, "inputs_embeds": None if embeddings is None else [embeddings],
+                "attention_mask": mask, "position_ids": positions, "use_cache": False, "visual_pos_masks": visual_mask,
+                "deepstack_visual_embeds": deepstack, "return_mid_results_layers": [layer - 1 for layer in selected]}

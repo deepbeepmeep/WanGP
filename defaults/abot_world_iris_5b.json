@@ -1,0 +1,17 @@
+{
+    "model": {
+        "name": "ABot-World 0.5 Iris 5B",
+        "architecture": "abot_world_iris_5b",
+        "description": "Explore a world with movement controls, character actions and text events. A new world needs a scene description and a start image. Place the character in that image at the intended position, facing direction and camera angle. Optional references show the same character in gallery order, starting with a front-facing head-and-shoulders close-up, then full-body front, left, right and back views. You can stop after any view. Any background color is fine. A saved world already contains its images.",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/Worlds/resolve/main/abot_world_iris_5b_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Worlds/resolve/main/abot_world_iris_5b_int8_convrot.safetensors"
+        ]
+    },
+    "prompt": "A hiker follows a trail through a redwood forest.\n[Forward 3s]\n[Look_Left]",
+    "num_inference_steps": 4,
+    "guidance_scale": 1,
+    "video_length": 49,
+    "resolution": "1280x704",
+    "image_prompt_type": "S"
+}

@@ -74,8 +74,9 @@ def compose_linear_lokr_factors(state_dict):
     return state_dict
 
 
-def convert_lora_keys(state_dict, module_names, target="wangp", fused_split_map=None, split_linear_modules_map=None, *, compose_lokr=False):
-    """Normalize adapter names, optionally composing linear LoKr factors for loading."""
+def convert_lora_keys(state_dict, module_names, target="wangp", fused_split_map=None, split_linear_modules_map=None,
+                      *, compose_lokr=False, module_aliases=None):
+    """Normalize adapter names. Optional module aliases map source names to native module names."""
     if target not in ("wangp", "diffusers", "kohya"):
         raise ValueError(f"Unknown LoRA naming format: {target}")
     if compose_lokr:
@@ -92,6 +93,8 @@ def convert_lora_keys(state_dict, module_names, target="wangp", fused_split_map=
             for split in spec["mapped_modules"]:
                 if name == split or name.endswith("." + split):
                     module_names.add(name[:-len(split)] + fused)
+    aliases = module_aliases or {}
+    module_names.update(aliases)
     encoded = {}
     for name in module_names:
         key = name.replace(".", "_")
@@ -101,6 +104,9 @@ def convert_lora_keys(state_dict, module_names, target="wangp", fused_split_map=
     result = {}
     suffixes = (".lora_A.weight", ".lora_B.weight", ".lora_down.weight", ".lora_up.weight", ".alpha", ".dora_scale", ".lokr_w1", ".lokr_w2")
     suffixes += tuple("." + suffix for suffix in _DECOMPOSED_LOKR)
+    if aliases:
+        # Full-weight adapter differences can target the same aliases as the factors.
+        suffixes += (".diff", ".diff_b")
     for key, value in state_dict.items():
         normalized = key.replace(".lora.", ".lora_").replace(".default.weight", ".weight")
         if normalized.endswith((".lora_A", ".lora_B")):
@@ -125,6 +131,7 @@ def convert_lora_keys(state_dict, module_names, target="wangp", fused_split_map=
                         break
                 else:
                     break
+        module = aliases.get(module, module)
         if target == "kohya":
             suffix = suffix.replace(".lora_A.", ".lora_down.").replace(".lora_B.", ".lora_up.")
             destination = "lora_unet_" + module.replace(".", "_") + suffix

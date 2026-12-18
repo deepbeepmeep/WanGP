@@ -24,9 +24,12 @@ def model_family(model_type, for_ui=False):
 def load_helpers():
     # Load the real selection functions without importing Gradio or starting inference.
     tree = ast.parse((ROOT / "shared/model_dropdowns.py").read_text(encoding="utf-8"))
-    names = {"parse_model_selection", "expand_model_selection", "get_dropdown_model_types", "generate_dropdown_model_list"}
+    names = {"parse_model_selection", "expand_model_selection", "get_dropdown_model_types", "_selector_parent", "generate_dropdown_model_list",
+             "get_model_output_filter_for_model_type", "_main_outputs_for_model_type", "_get_model_defs_by_type",
+             "_record_main_outputs", "_model_output_filter_from_outputs"}
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    namespace = {"INVERT_MODEL_SELECTION_CONFIG_KEY": "invert_model_selection"}
+    namespace = {"INVERT_MODEL_SELECTION_CONFIG_KEY": "invert_model_selection", "SimpleNamespace": SimpleNamespace}
+    namespace.update({f"MODEL_OUTPUT_FILTER_{kind.upper()}": kind for kind in ("video", "world", "image", "audio", "3d")})
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "shared/model_dropdowns.py", "exec"), namespace)
     return SimpleNamespace(**namespace)
 
@@ -35,8 +38,7 @@ def make_deps(selection=(), inverted=None, current="image"):
     return SimpleNamespace(
         transformer_types=list(selection), displayed_model_types=list(MODEL_TYPES),
         transformer_type=current, server_config={} if inverted is None else {"invert_model_selection": inverted},
-        get_parent_model_type=parent_model, get_base_model_type=parent_model,
-        get_model_family=model_family, three_levels_hierarchy=True,
+        get_parent_model_type=parent_model, get_model_family=model_family, get_model_def=lambda model_type: {},
     )
 
 
@@ -61,6 +63,15 @@ class ModelSelectionTests(unittest.TestCase):
         for selection in (["1:wan"], ["2:t2v"], ["1:wan", "2:t2v", "wan_finetune"]):
             with self.subTest(selection=selection):
                 self.assertEqual(self.helpers.get_dropdown_model_types(make_deps(selection, True, current="t2v")), MODEL_TYPES[3:])
+
+    def test_inverted_folders_use_the_displayed_parent_across_output_types(self):
+        deps = make_deps(["2:world"], True)
+        deps.displayed_model_types = ["t2v", "wan_finetune", "world"]
+        deps.get_parent_model_type = lambda model_type: "t2v"
+        deps.get_model_def = lambda model_type: {"metadata": {"main_output": "world" if model_type == "world" else "video"}}
+        self.assertEqual(self.helpers.get_dropdown_model_types(deps), ["t2v", "wan_finetune"])
+        deps.transformer_types = ["2:t2v"]
+        self.assertEqual(self.helpers.get_dropdown_model_types(deps), ["world"])
 
     def test_all_models_can_be_hidden(self):
         self.assertEqual(self.helpers.get_dropdown_model_types(make_deps(MODEL_TYPES, True)), [])
@@ -100,7 +111,7 @@ class ModelSelectionTests(unittest.TestCase):
             gr=SimpleNamespace(Dropdown=lambda **kwargs: kwargs),
             get_model_output_filter=lambda *args: "video",
             get_filtered_dropdown_model_types=lambda deps, model_filter, types: types,
-            get_sorted_dropdown=lambda deps, types, family, current, three_levels: ([(family, family)], [(parent_model(current), parent_model(current))], [(current, current)]),
+            get_sorted_dropdown=lambda deps, types, family, current: ([(family, family)], [(parent_model(current), parent_model(current))], [(current, current)]),
             get_family_dropdown_model_types=lambda deps, family, types: types,
             get_model_download_status_maps=lambda *args: ({}, {}),
             decorate_dropdown_choices_with_status=lambda choices, statuses: choices,

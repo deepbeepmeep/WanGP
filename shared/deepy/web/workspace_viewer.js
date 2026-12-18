@@ -50,7 +50,10 @@
       this.dialog.querySelector('[data-retention]').onclick = () => this.action('retention').catch(error => this.notice(error.message));
       this.dialog.onclose = () => {this.requestId++; this.detailRequest?.abort(); this.grid.replaceChildren(); this.hidePreview(); this.modal.close(); clearTimeout(this.refreshTimer); clearTimeout(this.pageHover); cancelAnimationFrame(this.rubberFrame);};
       this.dialog.addEventListener('cancel', () => {this.hidePreview();});
-      this.dialog.addEventListener('close', () => document.dispatchEvent(new Event('wangp-viewer-scope')));
+      this.dialog.addEventListener('close', () => {
+        document.documentElement.classList.toggle('wangp-workspace-viewer-open', !!document.querySelector('.wangp-workspace-viewer[open]'));
+        document.dispatchEvent(new Event('wangp-viewer-scope'));
+      });
       this.dialog.querySelector('[data-import]').onclick = () => this.dialog.querySelector('[data-files]').click();
       this.dialog.querySelector('[data-files]').onchange = event => this.importFiles([...event.target.files]);
       this.dialog.querySelector('[data-refresh]').onclick = () => this.load(this.state?.page || 0);
@@ -112,6 +115,7 @@
     }
     open() {
       this.dialog.showModal();
+      document.documentElement.classList.add('wangp-workspace-viewer-open');
       if (this.previewItem?.kind === 'app' && this.workspace === this.picker.state.selected && this.state) this.load(this.page);
       else this.resetWorkspace();
       document.dispatchEvent(new Event('wangp-viewer-scope'));

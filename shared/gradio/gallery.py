@@ -9,11 +9,26 @@ import time
 from PIL import Image as PILImage
 from . import metadata_events
 from .gradio_save_image_cache_patch import save_image_by_content
+from shared.utils.gallery_view import gallery_offset
 
 FilePath = str
 ImageLike = Union["PIL.Image.Image", Any]
 
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".pjpeg", ".PNG", ".JPG", ".JPEG", ".BMP", ".GIF", ".WEBP", ".TIF", ".TIFF", ".JFIF", ".PJPEG"}
+
+def _extract_svg_content(image_file):
+    """Gradio's SVG reader with UTF-8 (its own open() takes the system encoding: non-ASCII drawings garbled or refused on Windows)."""
+    from gradio.image_utils import is_http_url_like
+    if is_http_url_like(str(image_file)):
+        return _gradio_extract_svg_content(image_file)
+    with open(image_file, encoding="utf-8") as file:
+        return file.read()
+
+
+from gradio import image_utils as _gradio_image_utils
+_gradio_extract_svg_content = _gradio_image_utils.extract_svg_content
+_gradio_image_utils.extract_svg_content = _extract_svg_content  # SVG drawings shown inline by the galleries
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".pjpeg", ".svg", ".PNG", ".JPG", ".JPEG", ".BMP", ".GIF", ".WEBP", ".TIF", ".TIFF", ".JFIF", ".PJPEG"}
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".mpeg", ".mpg", ".ogv", ".MP4", ".MOV", ".AVI", ".MKV", ".WEBM", ".M4V", ".MPEG", ".MPG", ".OGV" }
 
 def get_state(state):
@@ -35,6 +50,28 @@ def get_gradio_file_path(item: Any) -> Optional[str]:
         item = urllib.parse.unquote(urllib.parse.urlparse(item).path)
         if os.name == "nt" and len(item) > 2 and item[0] == "/" and item[2] == ":": item = item[1:]
     return os.path.abspath(os.path.normpath(item))
+
+def gallery_click_index(paths, displayed, event, selected, limit):
+    """Resolve a page-local click even if a new output shifted the visible window."""
+    local = event.get("index") if isinstance(event, dict) else None
+    if not isinstance(local, int) or not 0 <= local < len(displayed or []):
+        return selected
+    index = gallery_offset(len(paths), limit) + local
+    value = event.get("value") or {}
+    media = (value.get("video") or value.get("image") or {}) if isinstance(value, dict) else {}
+    name = media.get("orig_name") if isinstance(media, dict) else None
+    # Gradio may hand back a cache copy or video preview. Its original name survives both.
+    for target, key in ((get_gradio_file_path(displayed[local]), os.path.abspath), (name, os.path.basename)):
+        if not target:
+            continue
+        target = os.path.normcase(target)
+        if index < len(paths) and os.path.normcase(key(paths[index])) == target:
+            return index
+        matches = [i for i, path in enumerate(paths) if os.path.normcase(key(path)) == target]
+        if len(matches) == 1:
+            return matches[0]
+    return index if not name and index < len(paths) else selected
+
 
 def record_last_action(st, last_action):
     st["last_action"] = last_action

@@ -24,8 +24,14 @@ from shared.deepy.config import (
     DEEPY_DEFAULT_GEN_3D,
     DEEPY_DEFAULT_GEN_WORLD,
     DEEPY_DEFAULT_TEXTURE_3D,
+    DEEPY_DEFAULT_SWAP_VIDEO,
+    DEEPY_DEFAULT_EDIT_VIDEO,
+    DEEPY_DEFAULT_GEN_VIDEO_FROM_MOCKUP,
     DEEPY_TEMPLATE_CONFIG_MIGRATIONS,
     DEEPY_TOOL_EDIT_IMAGE_KEY,
+    DEEPY_TOOL_EDIT_VIDEO_KEY,
+    DEEPY_TOOL_GEN_VIDEO_FROM_MOCKUP_KEY,
+    DEEPY_TOOL_SWAP_VIDEO_KEY,
     DEEPY_TOOL_GEN_IMAGE_KEY,
     DEEPY_TOOL_GEN_SONG_KEY,
     DEEPY_TOOL_GEN_VIDEO_WITH_REFS_KEY,
@@ -48,6 +54,9 @@ from shared.deepy.config import (
     normalize_deepy_tool_gen_3d,
     normalize_deepy_tool_gen_world,
     normalize_deepy_tool_texture_3d,
+    normalize_deepy_tool_swap_video,
+    normalize_deepy_tool_edit_video,
+    normalize_deepy_tool_gen_video_from_mockup,
 )
 
 
@@ -70,6 +79,9 @@ TOOL_DISPLAY_NAMES = {
     "gen_world": "World Generator",
     "gen_3d": "3D Generator",
     "texture_3d": "3D Texturer",
+    "swap_video": "Video Person Replacer",
+    "edit_video": "Video Editor",
+    "gen_video_from_mockup": "Video From 3D Mockup",
 }
 _TOOL_TEMPLATE_VALIDATION_ERRORS = {
     "gen_video": "The settings should generate a video",
@@ -83,6 +95,9 @@ _TOOL_TEMPLATE_VALIDATION_ERRORS = {
     "gen_world": "The settings should generate an explorable world",
     "gen_3d": "The settings should generate a 3D asset",
     "texture_3d": "The settings should texture a mesh",
+    "swap_video": "The settings should generate a video from a Control Video",
+    "edit_video": "The settings should generate a video from a Control Video",
+    "gen_video_from_mockup": "The model should generate a video and follow a 3D mockup given as Control Video",
 }
 # The template tasks, in the order of the settings pickers: a new one needs an entry here (config key, built-in default, ui_key: its field
 # in the Deepy tool settings), a display name, a validation rule and its templates folder; the settings forms, the CLI and the MCP catalog
@@ -115,6 +130,9 @@ _TOOL_CONFIG_SPECS = {
     "gen_3d": {"key": DEEPY_TOOL_GEN_3D_KEY, "default": DEEPY_DEFAULT_GEN_3D, "normalize": normalize_deepy_tool_gen_3d, "ui_key": "generator_3d_variant"},
     "texture_3d": {"key": DEEPY_TOOL_TEXTURE_3D_KEY, "default": DEEPY_DEFAULT_TEXTURE_3D, "normalize": normalize_deepy_tool_texture_3d, "ui_key": "texturer_3d_variant"},
     "gen_world": {"key": DEEPY_TOOL_GEN_WORLD_KEY, "default": DEEPY_DEFAULT_GEN_WORLD, "normalize": normalize_deepy_tool_gen_world, "ui_key": "world_generator_variant"},
+    "swap_video": {"key": DEEPY_TOOL_SWAP_VIDEO_KEY, "default": DEEPY_DEFAULT_SWAP_VIDEO, "normalize": normalize_deepy_tool_swap_video, "ui_key": "video_swapper_variant"},
+    "edit_video": {"key": DEEPY_TOOL_EDIT_VIDEO_KEY, "default": DEEPY_DEFAULT_EDIT_VIDEO, "normalize": normalize_deepy_tool_edit_video, "ui_key": "video_editor_variant"},
+    "gen_video_from_mockup": {"key": DEEPY_TOOL_GEN_VIDEO_FROM_MOCKUP_KEY, "default": DEEPY_DEFAULT_GEN_VIDEO_FROM_MOCKUP, "normalize": normalize_deepy_tool_gen_video_from_mockup, "ui_key": "mockup_video_variant"},
 }
 _PRESET_SOURCE_BUILTIN = "builtin"
 _PRESET_SOURCE_LINKED = "linked"
@@ -127,12 +145,16 @@ _LEGACY_VARIANT_ALIASES = {
     "gen_image": {"Z_Image_Turbo": "Z Image Turbo", **DEEPY_TEMPLATE_CONFIG_MIGRATIONS[DEEPY_TOOL_GEN_IMAGE_KEY]},
     "gen_video": {"ltx2_22B_distilled": "LTX-2 2.3 Distilled 1.0", "LTX-2 2.3 Distilled": "LTX-2 2.3 Distilled 1.0", **DEEPY_TEMPLATE_CONFIG_MIGRATIONS[DEEPY_TOOL_GEN_VIDEO_KEY]},
     "gen_video_with_speech": {"LTX-2.3 Distilled With Sound": "LTX-2.3 Distilled 1.0 With Sound", **DEEPY_TEMPLATE_CONFIG_MIGRATIONS[DEEPY_TOOL_GEN_VIDEO_WITH_SPEECH_KEY]},
+    "gen_video_with_refs": DEEPY_TEMPLATE_CONFIG_MIGRATIONS[DEEPY_TOOL_GEN_VIDEO_WITH_REFS_KEY],
     "gen_3d": DEEPY_TEMPLATE_CONFIG_MIGRATIONS[DEEPY_TOOL_GEN_3D_KEY],
 }
 _LIVE_FILE_PRESET_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
-GENERATION_TOOL_IDS = tuple(_TOOL_CONFIG_SPECS.keys())
-TOOL_UI_KEYS = {tool: spec["ui_key"] for tool, spec in _TOOL_CONFIG_SPECS.items()}  # field of each task's template in the tool settings
-TOOL_CONFIG_KEYS = {tool: spec["key"] for tool, spec in _TOOL_CONFIG_SPECS.items()}  # its wgp_config key
+# Tasks kept in code but hidden from every picker, catalog and agent until they are reliable: 3D screenplays (Deepy's render_3d_screenplay
+# action and skill, Showrunner's 3D screenplay choice) go with gen_video_from_mockup.
+HIDDEN_TOOL_IDS = ("gen_video_from_mockup",)
+GENERATION_TOOL_IDS = tuple(tool for tool in _TOOL_CONFIG_SPECS if tool not in HIDDEN_TOOL_IDS)
+TOOL_UI_KEYS = {tool: _TOOL_CONFIG_SPECS[tool]["ui_key"] for tool in GENERATION_TOOL_IDS}  # field of each task's template in the tool settings
+TOOL_CONFIG_KEYS = {tool: _TOOL_CONFIG_SPECS[tool]["key"] for tool in GENERATION_TOOL_IDS}  # its wgp_config key
 # Deepy Zero's tasks, in the order its tools list them (part of its schemas): the others are tasks of Deepy Prime and MCP agents only
 ZERO_GENERATION_TOOL_IDS = ("gen_image", "edit_image", "gen_video", "gen_video_with_speech", "gen_song", "gen_video_with_refs", "gen_speech_from_description",
                             "gen_speech_from_sample")
@@ -377,6 +399,7 @@ def _load_wangp_settings_payload(source_path: Path) -> dict[str, Any]:
             payload = json.load(reader)
     if not isinstance(payload, dict):
         raise TypeError(f"WanGP settings file '{Path(source_path).name}' must contain a JSON object.")
+    payload.pop("client_id", None)  # the id of the run the file was saved from: every task built on it would get that run's output back
     return payload
 
 
@@ -507,6 +530,9 @@ def validate_wangp_settings_payload_for_tool(tool_name: str, payload: dict[str, 
         "gen_video_with_speech": image_mode == 0 and accepts_audio_prompt,
         "gen_song": audio_only and isinstance(model_def, dict) and str(model_def.get("group", "") or "").strip() == "music",
         "gen_video_with_refs": image_mode == 0 and (has_image_refs or (isinstance(model_def, dict) and model_def.get("reference_video_enabled", False))),
+        "swap_video": image_mode == 0 and "V" in payload.get("video_prompt_type", ""),
+        "edit_video": image_mode == 0 and "V" in payload.get("video_prompt_type", ""),
+        "gen_video_from_mockup": image_mode == 0 and "V" in payload.get("video_prompt_type", "") and isinstance(model_def, dict) and model_def.get("mockup_guide") is not None,
         "gen_image": image_mode == 1,
         "edit_image": image_mode == 1 and has_image_refs,
         "gen_speech_from_description": audio_only,
@@ -636,6 +662,7 @@ def _load_static_tool_preset(tool_name: str, variant: str) -> dict[str, Any]:
         payload = json.load(reader)
     if not isinstance(payload, dict):
         raise TypeError(f"Deepy preset '{preset_path.name}' must contain a JSON object.")
+    payload.pop("client_id", None)  # a saved run's id: tasks built on the template would get that run's output back
     return payload
 
 
@@ -820,6 +847,21 @@ def build_generation_task(
     return task
 
 
+def rename_saved_templates(server_config: dict[str, Any], renames: dict[str, dict[str, str]], settings_root: str | None = None) -> bool:
+    """Built-in templates renamed ({task: {old name: new name}}), for a model family's migrate_config: the choice saved in Deepy's settings and
+    the references Showrunner saved (in WanGP's settings folder: --settings unless given). Returns whether server_config changed."""
+    from plugins.showrunner.store import rename_templates, settings_folder
+    changed = False
+    for task, names in renames.items():
+        key = TOOL_CONFIG_KEYS[task]
+        if server_config.get(key) in names:
+            server_config[key] = names[server_config[key]]
+            changed = True
+    rename_templates(settings_folder(sys.modules["wgp"].args.settings if settings_root is None else settings_root),
+                     {f"{task}/{old}": f"{task}/{new}" for task, names in renames.items() for old, new in names.items()})
+    return changed
+
+
 __all__ = [
     "AGENT_TOOL_IDS",
     "GENERATION_TOOL_IDS",
@@ -852,6 +894,7 @@ __all__ = [
     "normalize_tool_loras",
     "load_tool_preset",
     "refresh_tool_presets",
+    "rename_saved_templates",
     "resolve_tool_variant",
     "resolve_wangp_settings_file",
     "validate_wangp_settings_for_tool",

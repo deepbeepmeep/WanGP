@@ -108,6 +108,11 @@ def _resolve_model_def(configs: dict[str, Any] | None, model_def: dict[str, Any]
     return _MODEL_DEF_PROVIDER(model_type) if len(model_type) > 0 else None
 
 
+def model_def_of_settings(configs: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The model def of the model named in saved settings; None when they name none or that model is gone."""
+    return _resolve_model_def(configs)
+
+
 def _with_data_context(data: dict[str, Any] | None, **context: Any) -> dict[str, Any]:
     merged = dict(context)
     if isinstance(data, dict):
@@ -116,11 +121,6 @@ def _with_data_context(data: dict[str, Any] | None, **context: Any) -> dict[str,
         if len(model_type) > 0 and "model_type" not in merged:
             merged["model_type"] = model_type
     return merged
-
-
-def _get_context_get_max_frames(context: dict[str, Any]) -> Callable[[int], int]:
-    callback = context.get("get_max_frames", None)
-    return callback if callable(callback) else (lambda frames: int(frames))
 
 
 def _context_model_type(context: dict[str, Any]) -> str:
@@ -339,14 +339,13 @@ def _sliding_window_size_min(model_def: dict[str, Any] | None, _context: dict[st
         return 5
 
 
-def _sliding_window_size_max(model_def: dict[str, Any] | None, context: dict[str, Any]) -> int:
+def _sliding_window_size_max(model_def: dict[str, Any] | None, _context: dict[str, Any]) -> int:
     defaults = _sliding_window_defaults(model_def)
     raw_max = defaults.get("window_max", 257)
     try:
-        raw_max = int(raw_max)
+        return int(raw_max)
     except Exception:
-        raw_max = 257
-    return int(_get_context_get_max_frames(context)(raw_max))
+        return 257
 
 
 def _sliding_window_size_step(model_def: dict[str, Any] | None, _context: dict[str, Any]) -> int:
@@ -550,6 +549,7 @@ _add_setting("control_net_weight_alt", _control_net_alt_label, "number", min=0.0
 _add_setting("motion_amplitude", "Motion Amplitude", "number", min=1.0, max=1.4, step=0.01, visible=_show_if_flag("motion_amplitude"), containers=("motion_amplitude_col",))
 _add_setting("mask_expand", "Expand / Shrink Mask Area", "integer", min=-10, max=50, step=1, visible=_show_if(_guide_setting_visible))
 _add_setting("input_video_strength", _model_setting_label("input_video_strength", "Input Video Strength"), "number", min=0.0, max=1.0, step=0.01, visible=_show_if_model_setting_label("input_video_strength"))
+_add_setting("sol3_tau", "Sol3 Tau (higher keeps fewer full blocks)", "number", min=0.0, max=4.0, step=0.05)
 _add_setting("attention_sparsity", _model_setting_label("attention_sparsity", "Attention Sparsity"), "number", min=_model_setting_bound("attention_sparsity", "start", 0.0), max=_model_setting_bound("attention_sparsity", "end", 4.0), step=_model_setting_bound("attention_sparsity", "inc", 0.05), visible=_show_if(lambda model_def: any(mode.get("supports_sparsity", False) for mode in model_def.get("custom_attention_modes", {}).values())))
 _add_setting("image_refs_relative_size", _model_setting_label("image_refs_relative_size", "Rescale Internaly Image Ref (% in relation to Output Video) to change Output Composition"), "integer", min=_model_setting_bound("image_refs_relative_size", "min", 20), max=_model_setting_bound("image_refs_relative_size", "max", 100), step=_model_setting_bound("image_refs_relative_size", "step", 1), visible=_show_if_flag("any_image_refs_relative_size"))
 _add_setting("sliding_window_size", "Sliding Window Size", "integer", min=_sliding_window_size_min, max=_sliding_window_size_max, step=_sliding_window_size_step, visible=_show_if(_sliding_window_visible))

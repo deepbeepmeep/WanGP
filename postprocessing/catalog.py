@@ -8,7 +8,7 @@ import math
 from typing import Any
 
 from postprocessing import audio_processors, parameter_ui, spatial_upsamplers, temporal_upsamplers
-from postprocessing.processor_status import PROCESSOR_STATUS_DISABLED, PROCESSOR_STATUS_ENABLED, PROCESSOR_STATUS_UNKNOWN, handler_method_available
+from postprocessing.processor_status import PROCESSOR_STATUS_DISABLED, PROCESSOR_STATUS_ENABLED, PROCESSOR_STATUS_UNKNOWN, handler_method_available, handler_realtime
 
 
 PROCESS_TYPE_SPATIAL_UPSAMPLING = "spatial_upsampling"
@@ -118,7 +118,10 @@ def _spatial_processes(media_type: str, enabled_only: bool) -> list[dict[str, An
             inferred = [_multiplier_parameter(multipliers)] if multipliers else []
             description = _method_description(handler_def, method, f"Spatially upscale the {media_type} with {display_label}.")
             category = spatial_upsamplers.method_category(method)
-            processes.append((_method_position(handler_def, method), _process(method, display_label, description, PROCESS_TYPE_SPATIAL_UPSAMPLING, media, _merge_parameters(inferred, _method_parameters(handler_def, method)), category, status=status, reason_disabled=reason_disabled)))
+            process = _process(method, display_label, description, PROCESS_TYPE_SPATIAL_UPSAMPLING, media,
+                               _merge_parameters(inferred, _method_parameters(handler_def, method)), category, status=status, reason_disabled=reason_disabled)
+            process["realtime"] = handler_realtime(handler, handler_def)
+            processes.append((_method_position(handler_def, method), process))
     return [process for _, process in sorted(processes, key=lambda item: (item[0], item[1]["label"].casefold(), item[1]["id"]))]
 
 
@@ -140,7 +143,10 @@ def _temporal_processes(media_type: str, enabled_only: bool) -> list[dict[str, A
             fallback = f"Paint the PBR textures of the 3D asset with {label}." if media_type == "3d" else f"Increase the video frame rate with {label} frame interpolation."
             description = _method_description(handler_def, method, fallback)
             category = temporal_upsamplers.method_category(method) if media_type == "3d" else None
-            processes.append((_method_position(handler_def, method), _process(method, label, description, PROCESS_TYPE_TEMPORAL_UPSAMPLING, media, _merge_parameters(inferred, _method_parameters(handler_def, method)), category, status=status, reason_disabled=reason_disabled)))
+            process = _process(method, label, description, PROCESS_TYPE_TEMPORAL_UPSAMPLING, media,
+                               _merge_parameters(inferred, _method_parameters(handler_def, method)), category, status=status, reason_disabled=reason_disabled)
+            process["realtime"] = handler_realtime(handler, handler_def)
+            processes.append((_method_position(handler_def, method), process))
     return [process for _, process in sorted(processes, key=lambda item: (item[0], item[1]["label"].casefold(), item[1]["id"]))]
 
 

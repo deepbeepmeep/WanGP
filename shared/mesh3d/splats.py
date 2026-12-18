@@ -167,14 +167,15 @@ def splat_file_stats(source) -> dict:
     return {"format": "ply", "gaussians": count, "sh_degree": degree, "file_size": size}
 
 
-def points_to_splats(points: torch.Tensor, colors: torch.Tensor, scale: float | None = None, *, opacity: float = 0.99) -> dict:
+def points_to_splats(points: torch.Tensor, colors: torch.Tensor, scale: float | torch.Tensor | None = None, *, opacity: float = 0.99) -> dict:
     """Splat dict of small isotropic Gaussians for a point cloud: colors [N, 3] in 0..1 (sRGB) become sh_dc (degree 0),
     rotations identity, opacity `opacity`. scale None estimates each point's scale as the 3DGS initialisation does: the
     root mean square distance to its 3 nearest neighbours (k-d tree on the CPU), at least 1e-4 of the bounding box
-    diagonal and at most the 98th percentile of these distances; otherwise every point gets `scale`. Tensors are on the device of points."""
-    from scipy.spatial import cKDTree
+    diagonal and at most the 98th percentile of these distances. A scalar gives every point the same radius. An (N, 1) tensor provides
+    one radius per point. Tensors are on the device of points."""
     device, count = points.device, len(points)
     if scale is None:
+        from scipy.spatial import cKDTree
         if count < 2:
             raise ValueError("Estimating splat scales needs at least two points")
         array = _array(points, np.float64)
@@ -183,6 +184,8 @@ def points_to_splats(points: torch.Tensor, colors: torch.Tensor, scale: float | 
         sigma = np.maximum(sigma, 1e-4 * np.linalg.norm(array.max(0) - array.min(0)))
         sigma = np.minimum(sigma, np.percentile(sigma, 98))  # isolated points would otherwise become large blobs
         scales = torch.from_numpy(np.repeat(sigma[:, None], 3, 1).astype(np.float32)).to(device)
+    elif isinstance(scale, torch.Tensor) and scale.ndim:
+        scales = scale.to(device=device, dtype=torch.float32).expand(count, 3)
     else:
         scales = torch.full((count, 3), float(scale), dtype=torch.float32, device=device)
     rotations = torch.zeros(count, 4, dtype=torch.float32, device=device)

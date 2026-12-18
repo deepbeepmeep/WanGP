@@ -69,23 +69,37 @@ class FeatureFusionBlock(nn.Module):
         return self.out_conv(x)
 
 
-def uv_embedding(height, width, channels, aspect_ratio, device):
-    """create_uv_grid + position_grid_to_embed (sinusoids computed in FP64, rounded to FP32) times the 0.1 ratio: (channels, height, width)
-    FP32, computed by rows of positions (each position is independent)."""
+def uv_embedding_axes(height, width, channels, aspect_ratio, device, dtype=torch.float32):
+    """The two broadcastable halves of DPT's UV embedding, rounded to FP32 before the 0.1 scale."""
     diagonal = (aspect_ratio ** 2 + 1.0) ** 0.5
     span_x, span_y = aspect_ratio / diagonal, 1.0 / diagonal
     xs = torch.linspace(-span_x * (width - 1) / width, span_x * (width - 1) / width, steps=width, dtype=torch.float32, device=device)
     ys = torch.linspace(-span_y * (height - 1) / height, span_y * (height - 1) / height, steps=height, dtype=torch.float32, device=device)
-    grid = torch.stack(torch.meshgrid(xs, ys, indexing="xy"), dim=-1).reshape(-1, 2)
     omega = torch.arange(channels // 4, dtype=torch.float64, device=device)
     omega /= channels / 4.0
     omega = 1.0 / 100 ** omega
-    table = torch.empty(height * width, channels, dtype=torch.float32, device=device)
-    for start in range(0, len(grid), 65536):
-        rows = grid[start:start + 65536]
-        out_x, out_y = torch.einsum("m,d->md", rows[:, 0], omega), torch.einsum("m,d->md", rows[:, 1], omega)
-        table[start:start + 65536] = torch.cat([out_x.sin(), out_x.cos(), out_y.sin(), out_y.cos()], dim=1)
-    return (table * 0.1).T.reshape(channels, height, width)
+    def axis(coords):
+        angles = coords[:, None] * omega
+        return torch.cat((angles.sin(), angles.cos()), dim=1).float().mul_(0.1)
+    return axis(xs).to(dtype).T[:, None, :], axis(ys).to(dtype).T[:, :, None]
+
+
+def uv_embedding(height, width, channels, aspect_ratio, device, dtype=torch.float32):
+    x, y = uv_embedding_axes(height, width, channels, aspect_ratio, device, dtype)
+    table = torch.empty(height, width, channels, dtype=dtype, device=device)
+    table[..., :channels // 2].copy_(x.permute(1, 2, 0))
+    table[..., channels // 2:].copy_(y.permute(1, 2, 0))
+    return table.permute(2, 0, 1)
+
+
+def _add_positions(features, positions):
+    if isinstance(positions, tuple):
+        x, y = features.chunk(2, dim=1)
+        x.add_(positions[0])
+        y.add_(positions[1])
+    else:
+        features.add_(positions)
+    return features
 
 
 class DPTHead(nn.Module):
@@ -108,16 +122,19 @@ class DPTHead(nn.Module):
         self.scratch.output_conv2 = nn.Sequential(nn.Conv2d(features // 2, 32, 3, 1, 1), nn.ReLU(inplace=True), nn.Conv2d(32, output_dim, 1))
         self.input_merger = nn.Sequential(nn.Conv2d(3, features // 2, 7, 1, 3), nn.ReLU()) if merge_image else None
 
-    def forward(self, token_list, images, frames, patch_start, positions):
+    def project_tokens(self, index, tokens, patches_h, patches_w):
+        x = self.norm(tokens)
+        return self.projects[index](x.transpose(1, 2).reshape(len(x), -1, patches_h, patches_w))
+
+    def forward(self, token_list, images, frames, patch_start, positions, *, preprojected=False):
         """token_list: 4 x (views, tokens, dim_in); images: the (n, 3, H, W) views of `frames` (a slice) in [0, 1]; positions(h, w, c,
         aspect) returns the cached uv embedding. Returns the raw output channels (n, output_dim, H, W) [and the merged features]."""
         height, width = images.shape[-2:]
         patches_h, patches_w = height // self.patch_size, width // self.patch_size
         features = []
-        for project, resize, tokens in zip(self.projects, self.resize_layers, token_list):
-            x = self.norm(tokens[frames, patch_start:])
-            x = project(x.transpose(1, 2).reshape(len(x), -1, patches_h, patches_w))
-            features.append(resize(x.add_(positions(patches_h, patches_w, x.shape[1], width / height))))
+        for index, (resize, tokens) in enumerate(zip(self.resize_layers, token_list)):
+            x = tokens if preprojected else self.project_tokens(index, tokens[frames, patch_start:], patches_h, patches_w)
+            features.append(resize(_add_positions(x, positions(patches_h, patches_w, x.shape[1], width / height))))
             del x
         scratch = self.scratch
         layers = [getattr(scratch, f"layer{index + 1}_rn")(feature) for index, feature in enumerate(features)]
@@ -129,7 +146,7 @@ class DPTHead(nn.Module):
         del layers
         fused = F.interpolate(scratch.output_conv1(out), size=(height, width), mode="bilinear", align_corners=True)
         del out
-        fused.add_(positions(height, width, fused.shape[1], width / height))
+        _add_positions(fused, positions(height, width, fused.shape[1], width / height))
         raw = scratch.output_conv2(fused)
         if self.input_merger is None:
             return raw

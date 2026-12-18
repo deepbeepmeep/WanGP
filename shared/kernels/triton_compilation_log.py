@@ -4,12 +4,17 @@ from __future__ import annotations
 from typing import Any
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import wraps
+from functools import lru_cache, wraps
+from pathlib import Path
+import inspect
+import sysconfig
 from time import perf_counter
 
 
 _LOGGER_MARKER = "_wangp_triton_compilation_logger"
 _TUNING = ContextVar("wangp_triton_tuning", default=None)
+# First CUDA release whose ptxas targets the GPU architectures that triton-windows' bundled ptxas (CUDA 12.8) cannot
+_PTXAS_MINIMUM = {121: (12, 9)}  # RTX Spark (sm_121)
 
 
 class _CompilationGroup:
@@ -96,11 +101,37 @@ def _compile_variant(source: Any) -> str:
     return " ".join(parts)
 
 
+def _install_ptxas_routing():
+    """Architectures that Triton's ptxas cannot target compile with the CUDA 12.9 ptxas of the nvidia-cuda-nvcc-cu12 wheel (kernel ptxas_cu129
+    of the RTX_50 profile); the others keep Triton's own. The compilation cache keys include the ptxas version."""
+    try:
+        from triton.backends.nvidia import compiler
+    except ImportError:  # Triton builds without the NVIDIA backend (ROCm)
+        return
+    previous = getattr(compiler, "get_ptxas", None)  # Triton 3.2 / 3.3 have none, 3.4 one without arch: none of them targets sm_121
+    if previous is None or "arch" not in inspect.signature(previous).parameters or getattr(previous, _LOGGER_MARKER, False):
+        return
+    newer = lru_cache(None)(lambda: compiler.knobs.NvidiaTool.from_path(str(Path(compiler.__file__).parents[3] / "nvidia" / "cuda_nvcc" / "bin" /("ptxas" + (sysconfig.get_config_var("EXE") or "")))))
+
+    def get_ptxas(arch):
+        tool = previous(arch)
+        minimum = _PTXAS_MINIMUM.get(arch)
+        if minimum is None or tuple(map(int, tool.version.split("."))) >= minimum:
+            return tool
+        if newer() is None:
+            raise RuntimeError(f"Triton's ptxas (CUDA {tool.version}) cannot compile for sm_{arch}: install the CUDA {'.'.join(map(str, minimum))}+ ptxas of the RTX_50 profile (pip install nvidia-cuda-nvcc-cu12==12.9.86)")
+        return newer()
+
+    setattr(get_ptxas, _LOGGER_MARKER, True)
+    compiler.get_ptxas = get_ptxas
+
+
 def install_triton_compilation_logger() -> bool:
     try:
         import triton
     except Exception:
         return False
+    _install_ptxas_routing()
 
     knobs = getattr(triton, "knobs", None)
     compilation = getattr(knobs, "compilation", None)

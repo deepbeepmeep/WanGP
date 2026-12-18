@@ -49,10 +49,11 @@ def _rowmap_gemm(X, W, B, OUT, M, N, K, START, SLOT_OFFSET, STRIDE_XM, STRIDE_WN
 import torch
 from shared.kernels.triton_tuner import LaunchTuner
 
-_TUNER = LaunchTuner("wan2gp_rowmap_linear", 2, "Row Views")
+_TUNER = LaunchTuner("wan2gp_rowmap_linear", 3, "Row Views")
 # (BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M, warps, stages); the first is the static configuration of calls too short to tune
 _CONFIGS = [(128, 128, 32, 8, 4, 3), (128, 128, 32, 8, 4, 4), (128, 128, 64, 8, 4, 3), (128, 128, 64, 8, 8, 3), (256, 128, 32, 8, 8, 3),
-            (128, 64, 64, 8, 4, 4), (64, 128, 64, 8, 4, 4), (128, 64, 32, 8, 4, 4)]
+            (128, 64, 64, 8, 4, 4), (64, 128, 64, 8, 4, 4), (128, 64, 32, 8, 4, 4),
+            (256, 64, 32, 8, 8, 3), (128, 64, 64, 8, 4, 3)]  # the last two: heads of 64 at width 2048 (video VAE decoders)
 _TUNE_ROWS = 4096  # calls with fewer rows use the static configuration until a longer one tunes it
 _SCRATCH_ROWS = 16384
 

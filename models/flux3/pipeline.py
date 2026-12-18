@@ -10,10 +10,12 @@ from tqdm import tqdm
 from transformers import AutoTokenizer
 
 from shared.utils import files_locator as fl
+from shared.utils.anyflow2 import anyflow2_body_steps, raw_schedule
+from shared.utils.loras_mutipliers import update_loras_slists
 from shared.utils.phase_progress import generation_progress, set_phase_status, GenerationAborted
 from shared.utils.text_encoder_cache import TextEncoderCache
 from .transformer import DiT, rope_embed
-from .text_encoder import TextEncoder, Qwen3VLConfig, encode_prompt
+from .text_encoder import TextEncoder, Qwen3VLConfig, encode_prompts
 from .vae import Flux3VAE
 
 
@@ -49,9 +51,12 @@ class Flux3Pipeline:
     @torch.inference_mode()
     def generate(self, input_prompt='', n_prompt='', seed=0, sampling_steps=16, width=1024, height=1024, guide_scale=1.0,
                  batch_size=1, input_ref_images=None, callback=None, VAE_tile_size=None,
-                 set_progress_status=None, **kwargs):
+                 set_progress_status=None, loras_selected=None, loras_slists=None, **kwargs):
         self.transformer._interrupt = self.text_encoder._interrupt = self._interrupt
         device = runtime.execution_device(self.transformer)
+        anyflow = anyflow2_body_steps(loras_selected, loras_slists, 'flux3_klein_base', sampling_steps)
+        if anyflow and (self.transformer.flow_map or guide_scale != 1):
+            raise ValueError("AnyFlow 2.0 requires FLUX.3 Klein Base at guidance 1.")
         tiled, tile_size = VAE_tile_size if VAE_tile_size is not None else (True, 1024)
         tile_size = tile_size if tiled else 0
         references, reference_ids = [], []
@@ -71,41 +76,58 @@ class Flux3Pipeline:
         del references, reference_ids
         use_cfg = not self.transformer.flow_map and guide_scale != 1
         prompts = [n_prompt or '', input_prompt] if use_cfg else [input_prompt]
-        texts = self.text_encoder_cache.encode(lambda items: [encode_prompt(self.text_encoder, self.tokenizer, p) for p in items], prompts, device=device)
+        texts = self.text_encoder_cache.encode(lambda items: encode_prompts(self.text_encoder, self.tokenizer, items), prompts, device=device, parallel=True)
         set_phase_status('Preparing Timesteps')
         h, w = height // 16, width // 16
         ids = image_ids(h, w, device)
-        frequencies = {'image': [rope_embed(ids)] * len(texts), 'text': [], 'single': []}
-        if reference is not None:
-            frequencies['image_cond'] = [rope_embed(ref_ids)] * len(texts)
-        for text in texts:
-            txt_ids = torch.zeros((text.shape[0], 4), device=device, dtype=torch.float32)
-            txt_ids[:, 3] = torch.arange(text.shape[0], device=device)
-            frequencies['text'].append(rope_embed(txt_ids))
-            frequencies['single'].append(rope_embed(torch.cat([ids] + ([ref_ids] if ref_ids is not None else []) + [txt_ids])))
+        def rope_tables():
+            frequencies = {'image': [rope_embed(ids)] * len(texts), 'text': [], 'single': []}
+            if reference is not None:
+                frequencies['image_cond'] = [rope_embed(ref_ids)] * len(texts)
+            for text in texts:
+                txt_ids = torch.zeros((text.shape[0], 4), device=device, dtype=torch.float32)
+                txt_ids[:, 3] = torch.arange(text.shape[0], device=device)
+                frequencies['text'].append(rope_embed(txt_ids))
+                frequencies['single'].append(rope_embed(torch.cat([ids] + ([ref_ids] if ref_ids is not None else []) + [txt_ids])))
+            return frequencies
         # The released schedule and random generator run on CPU, independent of
         # PyTorch's default device; Euler state remains FP32 between steps.
-        schedule = torch.linspace(1, 0, sampling_steps + 1, device='cpu')
-        schedule = 16.0 * schedule / (1 + 15.0 * schedule)
+        schedule = raw_schedule(1.0, 'cpu') if anyflow else torch.linspace(1, 0, sampling_steps + 1, device='cpu')
+        shift = 6.93 if anyflow else 16.0
+        schedule = shift * schedule / (1 + (shift - 1) * schedule)
         schedule_device = schedule.to(device)
+        if loras_slists:
+            update_loras_slists(self.transformer, loras_slists, sampling_steps, sampling_steps, sampling_steps)
         results = []
         for image_no in range(batch_size):
             generator = torch.Generator(device='cpu').manual_seed(seed + image_no)
-            latents = torch.randn((h * w, 128), device='cpu', generator=generator).bfloat16().float().to(device)
+            if anyflow:
+                # The AnyFlow release draws the initial noise in channel-first order and keeps the Euler state in FP32.
+                latents = torch.randn((128, h, w), device='cpu', generator=generator).flatten(1).T.contiguous().to(device)
+            else:
+                latents = torch.randn((h * w, 128), device='cpu', generator=generator).bfloat16().float().to(device)
+            # per image, dropped before the VAE decodes: they take the input buffers of the transformer's CUDA graphs, kept only when no one holds them
+            frequencies = rope_tables()
             if callback is not None:
                 callback(-1, None, True)
             with torch.autocast('cuda', dtype=torch.bfloat16):
                 for step in tqdm(range(sampling_steps), desc='Denoising', mininterval=1/3):
                     if self._interrupt:
                         raise GenerationAborted
-                    predictions = self.transformer(latents, texts, reference, frequencies, schedule_device[step], schedule_device[step + 1] if self.transformer.flow_map else None)
+                    if loras_slists:
+                        offload.set_step_no_for_lora(self.transformer, anyflow[step] if anyflow else step)
+                    predictions = self.transformer(latents, texts, reference, frequencies, schedule_device[step],
+                                                   schedule_device[step + 1] if self.transformer.flow_map else None, output_lora_step=step if anyflow else None)
                     velocity = predictions[0] + guide_scale * (predictions[1] - predictions[0]) if use_cfg else predictions[0]
+                    if anyflow:
+                        velocity = velocity.float()
                     latents = latents + (schedule[step + 1] - schedule[step]).item() * velocity
                     if callback is not None:
                         preview = latents.reshape(h, w, 128).permute(2, 0, 1).unsqueeze(0)
                         preview = preview * self.preview_std.to(preview) + self.preview_mean.to(preview)
                         preview = preview.reshape(1, 32, 2, 2, h, w).permute(0, 1, 4, 2, 5, 3).reshape(1, 32, h * 2, w * 2).transpose(0, 1)
                         callback(step, preview, False)
+            del frequencies
             z = latents.reshape(h, w, 128).permute(2, 0, 1).unsqueeze(0)
             set_phase_status('VAE Decoding')
             with torch.autocast('cuda', dtype=torch.bfloat16):

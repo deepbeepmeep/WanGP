@@ -9,7 +9,7 @@ from functools import lru_cache
 import numpy as np
 import torch
 
-from .virtual_media import clamp_virtual_frame_range, get_virtual_media_entry, parse_virtual_media_path, strip_virtual_media_suffix
+from .virtual_media import bounced_frame, clamp_virtual_frame_range, get_virtual_media_entry, in_frames, parse_virtual_media_path, strip_virtual_media_suffix
 
 _ZSCALE_TRANSFER_MAP = {"smpte2084": "smpte2084", "arib-std-b67": "arib-std-b67", "bt709": "bt709", "bt2020-10": "2020_10", "bt2020-12": "2020_12"}
 _ZSCALE_PRIMARIES_MAP = {"bt2020": "2020", "bt709": "709", "smpte170m": "170m", "bt470bg": "470bg"}
@@ -86,26 +86,100 @@ def _resample_frame_indices(video_fps, video_frames_count, max_target_frames_cou
     return frame_ids[:max_target_frames_count]
 
 
-def _resolve_media_binary(binary_name: str):
+def _media_binary_candidates(binary_name: str):
     env_map = {"ffmpeg": "FFMPEG_BINARY", "ffprobe": "FFPROBE_BINARY", "ffplay": "FFPLAY_BINARY"}
     binary_path = os.environ.get(env_map.get(binary_name, ""), "")
-    if len(binary_path) > 0 and os.path.isfile(binary_path):
-        return binary_path
+    if os.path.isfile(binary_path):
+        yield os.path.abspath(binary_path)
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    candidate = os.path.join(repo_root, "ffmpeg_bins", binary_name + (".exe" if os.name == "nt" else ""))
+    executable = binary_name + (".exe" if os.name == "nt" else "")
+    candidate = os.path.join(repo_root, "ffmpeg_bins", executable)
     if os.path.isfile(candidate):
-        return candidate
-    return shutil.which(binary_name + (".exe" if os.name == "nt" else "")) or shutil.which(binary_name)
+        yield candidate
+    if candidate := shutil.which(executable) or shutil.which(binary_name):
+        yield os.path.abspath(candidate)
+    # A second installation further down PATH may supply an optional filter.
+    for directory in os.get_exec_path():
+        candidate = os.path.join(os.path.abspath(directory), executable)
+        if shutil.which(candidate):
+            yield candidate
+
+
+def _resolve_media_binary(binary_name: str):
+    return next(_media_binary_candidates(binary_name), None)
 
 
 def resolve_media_binary(binary_name: str):
     return _resolve_media_binary(binary_name)
 
 
+def _hdr_ffmpeg_candidates():
+    yield from _media_binary_candidates("ffmpeg")
+    import imageio_ffmpeg
+    try:
+        candidate = imageio_ffmpeg.get_ffmpeg_exe()
+    except RuntimeError:
+        return
+    if resolved := shutil.which(candidate):
+        yield os.path.abspath(resolved)
+
+
+@lru_cache(maxsize=16)
+def _has_zscale(path, mtime_ns):
+    # FFmpeg can exit successfully for an unknown filter. Check its help header.
+    try:
+        probe = subprocess.run([path, "-hide_banner", "-h", "filter=zscale"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0 and b"Filter zscale" in probe.stdout.splitlines()
+
+
+
+@lru_cache(maxsize=16)
+def _passthrough_option(path, mtime_ns):
+    # -fps_mode arrived with FFmpeg 5.1: FFmpeg 4 (the system FFmpeg of Ubuntu 22.04, which WanGP uses on Linux) only knows -vsync, which
+    # later releases deprecate. An unknown option fails at once, before any decoding.
+    probe = subprocess.run([path, "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "nullsrc=s=16x16:d=0.04", "-fps_mode", "passthrough", "-f", "null", "-"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    return "-fps_mode" if probe.returncode == 0 else "-vsync"
+
+
+def frame_passthrough_args(ffmpeg_path):
+    """The options of this FFmpeg that keep the decoded frames as they come (none dropped or repeated)."""
+    return [_passthrough_option(ffmpeg_path, os.stat(ffmpeg_path).st_mtime_ns), "passthrough"]
+
+def resolve_hdr_ffmpeg():
+    checked = {}
+    for path in _hdr_ffmpeg_candidates():
+        key = os.path.normcase(os.path.normpath(path))
+        if key in checked:
+            continue
+        checked[key] = path
+        try:
+            modified = os.stat(path).st_mtime_ns
+        except OSError:
+            continue
+        if _has_zscale(path, modified):
+            return path
+    locations = ", ".join(checked.values()) or "no executable found"
+    raise RuntimeError(f"HDR processing requires FFmpeg with the zscale filter (libzimg). "
+                       f"Install a zscale-enabled build in ffmpeg_bins. Checked: {locations}.")
+
+
+def picture_duration(video_path):
+    """Seconds a video's picture lasts: its sound may run past its last frame (a model's audio tail, codec padding). mkv/webm keep it
+    in a stream tag; a file stating neither gives only its whole length."""
+    command = [_resolve_media_binary("ffprobe"), "-v", "error", "-show_entries", "stream=codec_type,duration:stream_tags=DURATION:format=duration", "-of", "json", os.fspath(video_path)]
+    probe = json.loads(subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=True).stdout)
+    video = next((stream for stream in probe.get("streams", []) if stream.get("codec_type") == "video"), {})
+    return _parse_media_duration(video.get("duration") or (video.get("tags") or {}).get("DURATION") or (probe.get("format") or {}).get("duration"), 0.0) or None
+
+
 def _augment_virtual_metadata(video_path, metadata):
     spec = parse_virtual_media_path(video_path)
     if spec is None or metadata is None:
         return metadata
+    spec = in_frames(spec, float(metadata.get("fps_float") or metadata.get("fps") or 0))  # a part named in seconds: its frames at the file's real rate
     total_frames = int(metadata.get("frame_count") or 0)
     start_frame, end_frame = clamp_virtual_frame_range(spec, total_frames)
     virtual_metadata = dict(metadata)
@@ -114,7 +188,8 @@ def _augment_virtual_metadata(video_path, metadata):
     virtual_metadata["virtual_end_frame"] = end_frame
     if end_frame is None:
         return virtual_metadata
-    virtual_frame_count = max(0, end_frame - start_frame + 1)
+    virtual_metadata["virtual_own_frames"] = max(0, end_frame - start_frame + 1)
+    virtual_frame_count = virtual_metadata["virtual_own_frames"] + spec.pad_frames  # a padded view is that long to its readers
     virtual_metadata["frame_count"] = virtual_frame_count
     fps_float = float(virtual_metadata.get("fps_float") or 0.0)
     fps = int(virtual_metadata.get("fps") or 0)
@@ -182,17 +257,18 @@ def _probe_mkv_sparse_frame_count(source_path, ffprobe_path, duration, start_tim
     candidate = int(round(max(0.0, duration - max(0.0, start_time)) * fps_float))
     if candidate <= 0:
         return 0
-    tail_frames = 64
-    tail_start = max(0.0, start_time + max(0, candidate - tail_frames) / fps_float)
-    probe_cmd = [ffprobe_path, "-v", "error", "-select_streams", "v:0", "-read_intervals", f"{tail_start:.6f}%+#96", "-show_entries", "frame=best_effort_timestamp_time,pts_time,pkt_pts_time", "-of", "json", source_path]
-    probe = subprocess.run(probe_cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
+    # The time of the last picture tells the count. The file is read from its last pictures to its end, without decoding: the read
+    # starts at the key frame before them, any number of pictures earlier, so a fixed number of pictures would stop short of the end.
+    tail_start = max(0.0, start_time + max(0, candidate - 64) / fps_float)
+    probe_cmd = [ffprobe_path, "-v", "error", "-select_streams", "v:0", "-read_intervals", f"{tail_start:.6f}%", "-show_entries", "packet=pts_time", "-of", "json", source_path]
+    probe = subprocess.run(probe_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
     if probe.returncode != 0:
         return candidate
     try:
-        timestamps = [timestamp for timestamp in (_frame_timestamp(frame) for frame in (json.loads(probe.stdout).get("frames") or [])) if timestamp is not None]
+        timestamps = [timestamp for timestamp in (_frame_timestamp(packet) for packet in (json.loads(probe.stdout).get("packets") or [])) if timestamp is not None]
     except (json.JSONDecodeError, TypeError, ValueError):
         return candidate
-    if not timestamps or min(timestamps) < tail_start - tail_frames / fps_float:
+    if not timestamps:
         return candidate
     return max(1, int(round((max(timestamps) - start_time) * fps_float)) + 1)
 
@@ -208,7 +284,7 @@ def probe_video_stream_metadata(video_path, *, file_version=None):
     if ffprobe_path is None:
         return None
     probe_cmd = [ffprobe_path, "-v", "error", "-select_streams", "v:0", "-show_streams", "-show_format", "-of", "json", source_path]
-    probe = subprocess.run(probe_cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
+    probe = subprocess.run(probe_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
     if probe.returncode != 0:
         return None
     try:
@@ -275,6 +351,7 @@ def probe_video_stream_metadata(video_path, *, file_version=None):
     return _augment_virtual_metadata(video_path, {
         "codec_name": codec_name,
         "codec_profile": codec_profile,
+        "pix_fmt": stream.get("pix_fmt") or "",
         "width": width,
         "height": height,
         "display_width": display_width,
@@ -313,8 +390,7 @@ def _decode_virtual_media_frames(video_path, metadata, entry, start_frame, max_f
             start_index = max(0, int(start_frame))
             frames = tensor[:, start_index:start_index + max(0, int(max_frames))].permute(1, 2, 3, 0)
         else:
-            source_fps = metadata["fps"] if metadata["fps"] > 0 else max(1, int(round(metadata["fps_float"] or 0)))
-            frame_nos = _resample_frame_indices(source_fps, frame_count, int(max_frames), float(target_fps), int(start_frame))
+            frame_nos = _resample_frame_indices(_read_rate(metadata, target_fps), frame_count, int(max_frames), float(target_fps), int(start_frame))
             frames = tensor[:, frame_nos].permute(1, 2, 3, 0) if len(frame_nos) > 0 else tensor[:, :0].permute(1, 2, 3, 0)
         if entry.get("hdr"):
             frames = frames.to(torch.float32).contiguous()
@@ -354,6 +430,23 @@ def _build_hdr_linear_filter(metadata):
     return ["zscale=" + ":".join(zscale_parts), "format=gbrpf32le"]
 
 
+def _missing_bt2100_tags(metadata):
+    # PQ/HLG YUV video can omit one or both BT.2100 tags. Set them on the
+    # frames so they survive the intermediate linear RGB stage during tonemapping.
+    if metadata["color_transfer"] not in ("smpte2084", "arib-std-b67") or not metadata.get("pix_fmt", "").startswith("yuv"):
+        return []
+    missing = ("", "unknown", "unspecified")
+    primaries, matrix = metadata["color_primaries"], metadata["color_space"]
+    if primaries not in (*missing, "bt2020") or matrix not in (*missing, "bt2020nc", "bt2020c"):
+        return []
+    tags = []
+    if primaries in missing:
+        tags.append("color_primaries=bt2020")
+    if matrix in missing:
+        tags.append("colorspace=bt2020nc")
+    return ["setparams=" + ":".join(tags)] if tags else []
+
+
 def _build_corrected_video_filter(metadata, target_fps=None, start_frame=0, end_frame=None, hdr_linear=False):
     filters = []
     if target_fps is not None and float(target_fps) > 0:
@@ -364,6 +457,8 @@ def _build_corrected_video_filter(metadata, target_fps=None, start_frame=0, end_
             trim_parts.append(f"end_frame={int(end_frame)}")
         filters.append("trim=" + ":".join(trim_parts))
         filters.append("setpts=PTS-STARTPTS")
+    if hdr_linear or metadata["needs_tonemap"]:
+        filters.extend(_missing_bt2100_tags(metadata))
     if metadata["needs_sar_fix"]:
         filters += [f"scale={int(metadata['display_width'])}:{int(metadata['display_height'])}:flags=lanczos", "setsar=1"]
     if hdr_linear:
@@ -415,7 +510,7 @@ def _decode_contiguous_video_frames_ffmpeg(video_path, start_frame, max_frames, 
         raise RuntimeError(f"Unable to probe video metadata for {video_path}")
     virtual_spec = parse_virtual_media_path(video_path)
     decode_path = os.fspath(metadata.get("source_path") or strip_virtual_media_suffix(video_path))
-    ffmpeg_path = _resolve_media_binary("ffmpeg")
+    ffmpeg_path = resolve_hdr_ffmpeg() if hdr_linear or metadata["needs_tonemap"] else _resolve_media_binary("ffmpeg")
     if ffmpeg_path is None:
         raise RuntimeError("ffmpeg binary not found")
     start_frame = int(start_frame)
@@ -460,8 +555,8 @@ def _decode_contiguous_video_frames_ffmpeg(video_path, start_frame, max_frames, 
     if len(video_filter) > 0:
         cmd += ["-vf", video_filter]
     out_pix_fmt = "gbrpf32le" if hdr_linear else "rgb24"
-    cmd += ["-fps_mode", "passthrough", "-frames:v", str(requested_frames), "-f", "rawvideo", "-pix_fmt", out_pix_fmt, "pipe:1"]
-    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=10**7)
+    cmd += [*frame_passthrough_args(ffmpeg_path), "-frames:v", str(requested_frames), "-f", "rawvideo", "-pix_fmt", out_pix_fmt, "pipe:1"]
+    process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=10**7)
     frame_bytes = metadata["display_width"] * metadata["display_height"] * 3 * (4 if hdr_linear else 1)
     frame_dtype = np.float32 if hdr_linear else np.uint8
     frames_shape = (requested_frames, 3, metadata["display_height"], metadata["display_width"]) if hdr_linear else (requested_frames, metadata["display_height"], metadata["display_width"], 3)
@@ -492,7 +587,7 @@ def _decode_contiguous_video_frames_ffmpeg(video_path, start_frame, max_frames, 
         if process.stderr is not None:
             process.stderr.close()
     if return_code != 0 and frame_count == 0:
-        raise RuntimeError(f"ffmpeg decode failed for {video_path}: {stderr}")
+        raise RuntimeError(f"ffmpeg decode failed for {video_path} using {ffmpeg_path}: {stderr}")
     frames = frames[:frame_count]
     if local_search_enabled and frame_count > 0:
         first_pts_time = _parse_first_showinfo_pts_time(stderr)
@@ -526,7 +621,7 @@ def decode_video_frame_indices_ffmpeg(video_path, frame_indices, bridge="torch",
         decoded = decode_video_frames_ffmpeg(video_path, start_frame, span, target_fps=None, bridge="torch", hdr_linear=hdr_linear)
         frames = decoded[[frame_index - start_frame for frame_index in frame_indices]]
         return frames if bridge == "torch" else frames.numpy()
-    ffmpeg_path = _resolve_media_binary("ffmpeg")
+    ffmpeg_path = resolve_hdr_ffmpeg() if hdr_linear or metadata["needs_tonemap"] else _resolve_media_binary("ffmpeg")
     if ffmpeg_path is None:
         raise RuntimeError("ffmpeg binary not found")
     decode_path = os.fspath(metadata.get("source_path") or strip_virtual_media_suffix(video_path))
@@ -543,8 +638,8 @@ def decode_video_frame_indices_ffmpeg(video_path, frame_indices, bridge="torch",
         cmd += ["-ss", f"{float(metadata.get('start_time') or 0.0) + (actual_start / fps_float):.12g}"]
     cmd += ["-i", decode_path, "-an", "-sn", "-vf", video_filter]
     out_pix_fmt = "gbrpf32le" if hdr_linear else "rgb24"
-    cmd += ["-fps_mode", "passthrough", "-frames:v", str(len(unique_indices)), "-f", "rawvideo", "-pix_fmt", out_pix_fmt, "pipe:1"]
-    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=10**7)
+    cmd += [*frame_passthrough_args(ffmpeg_path), "-frames:v", str(len(unique_indices)), "-f", "rawvideo", "-pix_fmt", out_pix_fmt, "pipe:1"]
+    process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=10**7)
     frame_bytes = metadata["display_width"] * metadata["display_height"] * 3 * (4 if hdr_linear else 1)
     frame_dtype = np.float32 if hdr_linear else np.uint8
     frames_shape = (len(unique_indices), 3, metadata["display_height"], metadata["display_width"]) if hdr_linear else (len(unique_indices), metadata["display_height"], metadata["display_width"], 3)
@@ -575,13 +670,45 @@ def decode_video_frame_indices_ffmpeg(video_path, frame_indices, bridge="torch",
         if process.stderr is not None:
             process.stderr.close()
     if return_code != 0 or frame_count != len(unique_indices):
-        raise RuntimeError(f"ffmpeg indexed decode failed for {video_path}: {stderr}")
+        raise RuntimeError(f"ffmpeg indexed decode failed for {video_path} using {ffmpeg_path}: {stderr}")
     if hdr_linear:
         frames_np = np.ascontiguousarray(frames_np[:, [2, 0, 1]].transpose(0, 2, 3, 1))
     frames = torch.from_numpy(frames_np)
     positions = {frame_index: pos for pos, frame_index in enumerate(unique_indices)}
     frames = frames[[positions[frame_index] for frame_index in frame_indices]]
     return frames if bridge == "torch" else frames.numpy()
+
+
+def _read_rate(metadata, target_fps):
+    """The rate a video's frames are counted at when read at target_fps. Read at its own rate, rounded or real, it keeps every frame: 23.976 at 24 or at 23.976.
+    A rate within 0.2 % of an integer (NTSC's 1000 / 1001: 23.976, 29.97, 59.94) counts as that integer, any other as it is: a 12.5 fps video read
+    as 12 fps would fall behind by a frame every two seconds."""
+    real = float(metadata["fps_float"] or 0)
+    if abs(real - float(target_fps)) < 0.1:
+        return float(target_fps)
+    if real <= 0:
+        return max(1, metadata["fps"])
+    return float(round(real)) if abs(real - round(real)) <= real * 0.002 else real
+
+
+def _frames_read(metadata, frame_count, target_fps):
+    rate = _read_rate(metadata, target_fps)
+    return len(_resample_frame_indices(rate, frame_count, int(frame_count * float(target_fps) / rate) + 2, float(target_fps), 0))
+
+
+def read_frame_count(video_path, target_fps):
+    """How many frames decode_video_frames_ffmpeg gives for a whole video read at target_fps."""
+    metadata = probe_video_stream_metadata(video_path)
+    return _frames_read(metadata, metadata["frame_count"], target_fps)
+
+
+def virtual_own_frames(video_path, target_fps=None):
+    """How many frames of a file a virtual video names, without its padding, or how many they give at target_fps; None for a real file or one held in memory."""
+    if not isinstance(video_path, str) or parse_virtual_media_path(video_path) is None or get_virtual_media_entry(video_path) is not None:
+        return None
+    metadata = probe_video_stream_metadata(video_path)
+    own_frames = None if metadata is None else metadata.get("virtual_own_frames")
+    return own_frames if own_frames is None or target_fps is None else _frames_read(metadata, own_frames, target_fps)
 
 
 def decode_video_frames_ffmpeg(video_path, start_frame, max_frames, target_fps=None, bridge="torch", hdr_linear=False):
@@ -595,16 +722,22 @@ def decode_video_frames_ffmpeg(video_path, start_frame, max_frames, target_fps=N
         empty_dtype = np.float32 if hdr_linear else np.uint8
         empty = np.empty((0, metadata["display_height"], metadata["display_width"], 3), dtype=empty_dtype)
         return torch.from_numpy(empty) if bridge == "torch" else empty
-    if target_fps is None or float(target_fps) <= 0:
+    own_frames = metadata.get("virtual_own_frames")
+    padded = own_frames is not None and metadata["frame_count"] > own_frames
+    if (target_fps is None or float(target_fps) <= 0) and not padded:
         return _decode_contiguous_video_frames_ffmpeg(video_path, start_frame, max_frames, bridge, hdr_linear=hdr_linear)
-    source_fps = metadata["fps"] if metadata["fps"] > 0 else max(1, int(round(metadata["fps_float"] or 0)))
-    frame_nos = _resample_frame_indices(source_fps, metadata["frame_count"], int(max_frames), float(target_fps), int(start_frame))
+    if target_fps is None or float(target_fps) <= 0:
+        frame_nos = list(range(start_frame, min(start_frame + int(max_frames), metadata["frame_count"])))
+    else:
+        frame_nos = _resample_frame_indices(_read_rate(metadata, target_fps), metadata["frame_count"], int(max_frames), float(target_fps), int(start_frame))
+    if padded:
+        frame_nos = [bounced_frame(frame_no, own_frames) for frame_no in frame_nos]
     if len(frame_nos) == 0:
         empty_dtype = np.float32 if hdr_linear else np.uint8
         empty = np.empty((0, metadata["display_height"], metadata["display_width"], 3), dtype=empty_dtype)
         return torch.from_numpy(empty) if bridge == "torch" else empty
-    decode_start = frame_nos[0]
-    decoded = _decode_contiguous_video_frames_ffmpeg(video_path, decode_start, frame_nos[-1] - decode_start + 1, bridge, hdr_linear=hdr_linear)
+    decode_start = min(frame_nos)
+    decoded = _decode_contiguous_video_frames_ffmpeg(video_path, decode_start, max(frame_nos) - decode_start + 1, bridge, hdr_linear=hdr_linear)
     index_list = [frame_no - decode_start for frame_no in frame_nos if frame_no - decode_start < decoded.shape[0]]
     if bridge == "torch":
         return decoded[index_list]

@@ -1,0 +1,10 @@
+{
+    "settings_version": 2.86,
+    "overrides": "memory_profile=1, compilation='cudagraph'",
+    "custom_settings": {
+        "frames_per_update": "4",
+        "live_preview": "latest",
+        "live_stats": "on"
+    },
+    "help": "Uses dynamic preload with Profile 1, CUDA graphs and four frames per update. The preview shows the newest result, while the recording keeps every generated frame. For faster updates, use LightVAE at 480p."
+}

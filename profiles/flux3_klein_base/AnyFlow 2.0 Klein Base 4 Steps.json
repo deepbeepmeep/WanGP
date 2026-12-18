@@ -1,0 +1,13 @@
+{
+    "activated_loras": [
+        "https://huggingface.co/DeepBeepMeep/Flux3/resolve/main/loras/anyflow2_flux3_klein_base_4step_body_bf16.safetensors",
+        "https://huggingface.co/DeepBeepMeep/Flux3/resolve/main/loras/anyflow2_flux3_klein_base_4step_head1_bf16.safetensors",
+        "https://huggingface.co/DeepBeepMeep/Flux3/resolve/main/loras/anyflow2_flux3_klein_base_4step_head2_bf16.safetensors",
+        "https://huggingface.co/DeepBeepMeep/Flux3/resolve/main/loras/anyflow2_flux3_klein_base_4step_head3_bf16.safetensors",
+        "https://huggingface.co/DeepBeepMeep/Flux3/resolve/main/loras/anyflow2_flux3_klein_base_4step_head4_bf16.safetensors"
+    ],
+    "loras_multipliers": "1 1,0,0,0 0,1,0,0 0,0,1,0 0,0,0,1",
+    "num_inference_steps": 4,
+    "guidance_scale": 1,
+    "guidance_phases": 1
+}

@@ -3,6 +3,7 @@ import os
 import time
 from collections import defaultdict
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import gradio as gr
 
@@ -49,7 +50,6 @@ class DropdownDeps:
     transformer_types: list
     displayed_model_types: list
     transformer_type: str
-    three_levels_hierarchy: bool
     families_infos: dict
     server_config: dict
     transformer_quantization: str
@@ -62,7 +62,6 @@ class DropdownDeps:
     get_lora_dir: callable
     get_lora_local_path: callable
     get_parent_model_type: callable
-    get_base_model_type: callable
     get_model_family: callable
     get_model_name: callable
     get_transformer_dtype: callable
@@ -71,7 +70,7 @@ class DropdownDeps:
 
 def compact_name(family_name, model_name):
     suffix = model_name[len(family_name):]
-    if model_name.startswith(family_name) and not suffix[:1].isalpha():  # a whole word: "Animate" leaves "AnimateAnyMesh" whole
+    if model_name.startswith(family_name) and not suffix[:1].isalpha() and suffix[:1] != "-":  # a whole word: "Animate" leaves "AnimateAnyMesh" whole, "MAGI" "MAGI-2 Preview"
         version = family_name.rsplit(" ", 1)[-1]
         if suffix.startswith(".") and version.isdigit():
             return version + suffix
@@ -123,15 +122,20 @@ def parse_model_selection(entry):
     return (int(level), key) if sep and level in ("1", "2") else (3, entry)
 
 
-def expand_model_selection(selection, model_types, get_parent_model_type, get_model_family, inverted=False):
+def expand_model_selection(selection, model_types, get_parent_model_type, get_model_family, inverted=False, get_model_def=None):
+    deps = SimpleNamespace(get_parent_model_type=get_parent_model_type, get_model_def=get_model_def)
     expanded = []
     for entry in selection:
         level, key = parse_model_selection(entry)
         if level == 3:
             expanded.append(key)
-        else:
+        elif level == 1:
             # a family: its group in the selector, or the handler's family (3D models are grouped by goal since 2026-10-29)
-            expanded += [model_type for model_type in model_types if (key in (get_model_family(model_type, for_ui=True), get_model_family(model_type)) if level == 1 else get_parent_model_type(model_type) == key)]
+            expanded += [model_type for model_type in model_types if key in (get_model_family(model_type, for_ui=True), get_model_family(model_type))]
+        elif get_model_def is not None:
+            expanded += [model_type for model_type in model_types if _selector_parent(deps, model_type) == key]
+        else:
+            expanded += [model_type for model_type in model_types if get_parent_model_type(model_type) == key]
     if inverted:
         excluded = set(expanded)
         return [model_type for model_type in model_types if model_type not in excluded]
@@ -140,7 +144,7 @@ def expand_model_selection(selection, model_types, get_parent_model_type, get_mo
 
 def get_dropdown_model_types(deps):
     inverted = bool(deps.server_config.get(INVERT_MODEL_SELECTION_CONFIG_KEY, False))
-    dropdown_types = expand_model_selection(deps.transformer_types, deps.displayed_model_types, deps.get_parent_model_type, deps.get_model_family, inverted=inverted) if len(deps.transformer_types) > 0 or inverted else list(deps.displayed_model_types)
+    dropdown_types = expand_model_selection(deps.transformer_types, deps.displayed_model_types, deps.get_parent_model_type, deps.get_model_family, inverted=inverted, get_model_def=deps.get_model_def) if len(deps.transformer_types) > 0 or inverted else list(deps.displayed_model_types)
     if not inverted and deps.transformer_type not in dropdown_types:
         dropdown_types.append(deps.transformer_type)
     return list(dict.fromkeys(dropdown_types))
@@ -260,6 +264,16 @@ def _model_output_filter_from_outputs(outputs):
     if MODEL_OUTPUT_FILTER_AUDIO in outputs:
         return MODEL_OUTPUT_FILTER_AUDIO
     return MODEL_OUTPUT_FILTER_VIDEO
+
+
+def _selector_parent(deps, model_type):
+    """The model the selector lists model_type under: its parent, unless that parent makes another kind of output (a world model whose
+    architecture is a video model's: under the World filter its parent is not offered, and selecting it would leave the filter): then
+    itself."""
+    parent = deps.get_parent_model_type(model_type)
+    if parent is not None and parent != model_type and deps.get_model_def(parent) is not None and             get_model_output_filter_for_model_type(deps, parent) != get_model_output_filter_for_model_type(deps, model_type):
+        return model_type
+    return parent
 
 
 def get_model_output_filter_for_model_type(deps, model_type):
@@ -549,7 +563,7 @@ def get_model_download_status_maps(deps, dropdown_types=None):
             continue
         status = get_model_download_status(deps, model_type)
         direct_status_map[model_type] = status
-        parent_model_type = deps.get_parent_model_type(model_type)
+        parent_model_type = _selector_parent(deps, model_type)
         if parent_model_type is not None:
             parent_to_children[parent_model_type].append(model_type)
 
@@ -623,7 +637,8 @@ def create_models_hierarchy(rows):
         if L == 0 and len(prefix_non) > 1:
             L = n
 
-        shares_last = any(mid != pid and mid not in outliers and lt and lt[-1] == p_last for _, mid, _, lt, _ in kids)
+        # a size shared as last word joins the header ("Wan2.1 Text2Video 14B"); a shared word stays in the variants ("INT8 Experts" / "Q4 Experts")
+        shares_last = any(c.isdigit() for c in p_last) and any(mid != pid and mid not in outliers and lt and lt[-1] == p_last for _, mid, _, lt, _ in kids)
         header_tokens_disp = p_tok[:L] + ([p_tok[-1]] if shares_last and L < n else [])
         header = " ".join(header_tokens_disp)
         header_has_last = (L == n) or (shares_last and L < n)
@@ -718,7 +733,7 @@ def create_models_selector_hierarchy(deps, dropdown_types=None):
     for family in sorted_families:
         family_name = deps.families_infos[family][1]
         rows = [
-            (compact_name(family_name, deps.get_model_name(model_type)), model_type, deps.get_parent_model_type(model_type))
+            (compact_name(family_name, deps.get_model_name(model_type)), model_type, _selector_parent(deps, model_type))
             for model_type in family_model_types[family]
         ]
         rows.sort(key=lambda row: row[0].casefold())
@@ -736,7 +751,7 @@ def create_models_selector_hierarchy(deps, dropdown_types=None):
     return tree
 
 
-def get_sorted_dropdown(deps, dropdown_types, current_model_family, current_model_type, three_levels=True):
+def get_sorted_dropdown(deps, dropdown_types, current_model_family, current_model_type):
     models_families = [deps.get_model_family(t, for_ui=True) for t in dropdown_types]
     families = {}
     for family in models_families:
@@ -751,13 +766,9 @@ def get_sorted_dropdown(deps, dropdown_types, current_model_family, current_mode
     else:
         dropdown_choices = [(deps.families_infos[family][0], compact_name(deps.families_infos[family][1], deps.get_model_name(model_type)), model_type) for model_type, family in zip(dropdown_types, models_families) if family == current_model_family]
     dropdown_choices = sorted(dropdown_choices, key=lambda c: (c[0], c[1]))
-    if three_levels:
-        dropdown_choices = [(*model[1:], deps.get_parent_model_type(model[2])) for model in dropdown_choices]
-        sorted_choices, finetunes_dict = create_models_hierarchy(dropdown_choices)
-        return sorted_familes, sorted_choices, finetunes_dict[deps.get_parent_model_type(current_model_type)]
-    dropdown_types_list = list({deps.get_base_model_type(model[2]) for model in dropdown_choices})
-    dropdown_choices = [model[1:] for model in dropdown_choices]
-    return sorted_familes, dropdown_types_list, dropdown_choices
+    dropdown_choices = [(*model[1:], _selector_parent(deps, model[2])) for model in dropdown_choices]
+    sorted_choices, finetunes_dict = create_models_hierarchy(dropdown_choices)
+    return sorted_familes, sorted_choices, finetunes_dict[_selector_parent(deps, current_model_type)]
 
 
 def generate_dropdown_model_list(deps, current_model_type, state=None, select_visible_model=False):
@@ -767,76 +778,73 @@ def generate_dropdown_model_list(deps, current_model_type, state=None, select_vi
     if select_visible_model and deps.server_config.get(INVERT_MODEL_SELECTION_CONFIG_KEY, False):
         if not selectable_dropdown_types:
             return (
-                gr.Dropdown(choices=[], value=None, show_label=False, scale=2 if deps.three_levels_hierarchy else 1, elem_id="family_list", min_width=50, interactive=True),
-                gr.Dropdown(choices=[], value=None, show_label=False, scale=6, elem_id="model_base_types_list", visible=deps.three_levels_hierarchy, interactive=True),
-                gr.Dropdown(choices=[], value=None, show_label=False, scale=3, visible=not deps.three_levels_hierarchy, elem_id="model_list", interactive=True),
+                gr.Dropdown(choices=[], value=None, show_label=False, scale=2, elem_id="family_list", min_width=50, interactive=True),
+                gr.Dropdown(choices=[], value=None, show_label=False, scale=6, elem_id="model_base_types_list", interactive=True),
+                gr.Dropdown(choices=[], value=None, show_label=False, scale=3, visible=False, elem_id="model_list", interactive=True),
             )
         if current_model_type not in selectable_dropdown_types:
             current_model_type = (dropdown_types or selectable_dropdown_types)[0]
     if current_model_type not in dropdown_types:
         dropdown_types.append(current_model_type)
     current_model_family = deps.get_model_family(current_model_type, for_ui=True)
-    sorted_familes, sorted_models, sorted_finetunes = get_sorted_dropdown(deps, dropdown_types, current_model_family, current_model_type, three_levels=deps.three_levels_hierarchy)
+    sorted_familes, sorted_models, sorted_finetunes = get_sorted_dropdown(deps, dropdown_types, current_model_family, current_model_type)
     status_model_types = get_family_dropdown_model_types(deps, current_model_family, dropdown_types)
     if current_model_type not in status_model_types:
         status_model_types.append(current_model_type)
     direct_status_map, aggregated_parent_status_map = get_model_download_status_maps(deps, status_model_types)
     sorted_models = decorate_dropdown_choices_with_status(sorted_models, aggregated_parent_status_map)
-    if deps.three_levels_hierarchy:
-        sorted_finetunes = decorate_finetune_dropdown_choices(deps, sorted_finetunes)
+    sorted_finetunes = decorate_finetune_dropdown_choices(deps, sorted_finetunes)
     sorted_finetunes = decorate_dropdown_choices_with_status(sorted_finetunes, direct_status_map)
 
-    dropdown_families = gr.Dropdown(choices=sorted_familes, value=current_model_family, show_label=False, scale=2 if deps.three_levels_hierarchy else 1, elem_id="family_list", min_width=50, interactive=True)
-    dropdown_models = gr.Dropdown(choices=sorted_models, value=deps.get_parent_model_type(current_model_type) if deps.three_levels_hierarchy else deps.get_base_model_type(current_model_type), show_label=False, scale=3 if len(sorted_finetunes) > 1 else 6, elem_id="model_base_types_list", visible=deps.three_levels_hierarchy, interactive=True)
-    dropdown_finetunes = gr.Dropdown(choices=sorted_finetunes, value=current_model_type, show_label=False, scale=3, visible=len(sorted_finetunes) > 1 or not deps.three_levels_hierarchy, elem_id="model_list", interactive=True)
+    dropdown_families = gr.Dropdown(choices=sorted_familes, value=current_model_family, show_label=False, scale=2, elem_id="family_list", min_width=50, interactive=True)
+    dropdown_models = gr.Dropdown(choices=sorted_models, value=_selector_parent(deps, current_model_type), show_label=False, scale=3 if len(sorted_finetunes) > 1 else 6, elem_id="model_base_types_list", interactive=True)
+    dropdown_finetunes = gr.Dropdown(choices=sorted_finetunes, value=current_model_type, show_label=False, scale=3, visible=len(sorted_finetunes) > 1, elem_id="model_list", interactive=True)
     return dropdown_families, dropdown_models, dropdown_finetunes
 
 
-def change_model_family(deps, state, current_model_family):
+def change_model_family(deps, state, current_model_family, *, target_only=False):
     dropdown_types = get_filtered_dropdown_model_types(deps, get_model_output_filter(deps, state))
     current_family_name = deps.families_infos[current_model_family][1]
     models_families = [deps.get_model_family(t, for_ui=True) for t in dropdown_types]
     dropdown_choices = [(compact_name(current_family_name, deps.get_model_name(model_type)), model_type) for model_type, family in zip(dropdown_types, models_families) if family == current_model_family]
     dropdown_choices = sorted(dropdown_choices, key=lambda c: c[0])
     family_dropdown_types = [choice[1] for choice in dropdown_choices]
-    direct_status_map, aggregated_parent_status_map = get_model_download_status_maps(deps, family_dropdown_types)
     last_model_per_family = state.get("last_model_per_family", {})
     model_type = last_model_per_family.get(current_model_family, "")
-    if len(model_type) == "" or model_type not in [choice[1] for choice in dropdown_choices]:
-        model_type = dropdown_choices[0][1]
+    if model_type not in family_dropdown_types:
+        model_type = next(iter(family_dropdown_types), "")
+    if target_only:
+        return model_type
 
-    if deps.three_levels_hierarchy:
-        parent_model_type = deps.get_parent_model_type(model_type)
-        dropdown_choices = [(*tup, deps.get_parent_model_type(tup[1])) for tup in dropdown_choices]
-        dropdown_base_types_choices, finetunes_dict = create_models_hierarchy(dropdown_choices)
-        finetunes_dict[parent_model_type] = decorate_finetune_dropdown_choices(deps, finetunes_dict[parent_model_type])
-        dropdown_choices = decorate_dropdown_choices_with_status(finetunes_dict[parent_model_type], direct_status_map)
-        dropdown_base_types_choices = decorate_dropdown_choices_with_status(dropdown_base_types_choices, aggregated_parent_status_map)
-        model_finetunes_visible = len(dropdown_choices) > 1
-    else:
-        parent_model_type = deps.get_base_model_type(model_type)
-        model_finetunes_visible = True
-        dropdown_base_types_choices = list({deps.get_base_model_type(model[1]) for model in dropdown_choices})
-        dropdown_choices = decorate_dropdown_choices_with_status(dropdown_choices, direct_status_map)
+    direct_status_map, aggregated_parent_status_map = get_model_download_status_maps(deps, family_dropdown_types)
+    parent_model_type = _selector_parent(deps, model_type)
+    dropdown_choices = [(*tup, _selector_parent(deps, tup[1])) for tup in dropdown_choices]
+    dropdown_base_types_choices, finetunes_dict = create_models_hierarchy(dropdown_choices)
+    dropdown_choices = decorate_finetune_dropdown_choices(deps, finetunes_dict[parent_model_type])
+    dropdown_choices = decorate_dropdown_choices_with_status(dropdown_choices, direct_status_map)
+    dropdown_base_types_choices = decorate_dropdown_choices_with_status(dropdown_base_types_choices, aggregated_parent_status_map)
+    model_finetunes_visible = len(dropdown_choices) > 1
 
     return gr.Dropdown(choices=dropdown_base_types_choices, value=parent_model_type, scale=3 if model_finetunes_visible else 6), gr.Dropdown(choices=dropdown_choices, value=model_type, visible=model_finetunes_visible)
 
 
-def change_model_base_types(deps, state, current_model_family, model_base_type_choice):
-    if not deps.three_levels_hierarchy:
-        return gr.update()
+def change_model_base_types(deps, state, current_model_family, model_base_type_choice, *, target_only=False):
     dropdown_types = get_filtered_dropdown_model_types(deps, get_model_output_filter(deps, state))
     current_family_name = deps.families_infos[current_model_family][1]
-    dropdown_choices = [(compact_name(current_family_name, deps.get_model_name(model_type)), model_type, model_base_type_choice) for model_type in dropdown_types if deps.get_parent_model_type(model_type) == model_base_type_choice and deps.get_model_family(model_type, for_ui=True) == current_model_family]
+    dropdown_choices = [(compact_name(current_family_name, deps.get_model_name(model_type)), model_type, model_base_type_choice) for model_type in dropdown_types if _selector_parent(deps, model_type) == model_base_type_choice and deps.get_model_family(model_type, for_ui=True) == current_model_family]
     dropdown_choices = sorted(dropdown_choices, key=lambda c: c[0])
-    _, finetunes_dict = create_models_hierarchy(dropdown_choices)
     base_dropdown_types = [choice[1] for choice in dropdown_choices]
+    model_type = state.get("last_model_per_type", {}).get(model_base_type_choice)
+    if model_type not in base_dropdown_types:
+        # The hierarchy puts the base first when it is selectable. A group
+        # containing only finetunes keeps the sorted order of its entries.
+        model_type = model_base_type_choice if model_base_type_choice in base_dropdown_types else next(iter(base_dropdown_types), "")
+    if target_only:
+        return model_type
+
+    _, finetunes_dict = create_models_hierarchy(dropdown_choices)
     direct_status_map, _ = get_model_download_status_maps(deps, base_dropdown_types)
     finetunes_dict[model_base_type_choice] = decorate_finetune_dropdown_choices(deps, finetunes_dict[model_base_type_choice])
     dropdown_choices = decorate_dropdown_choices_with_status(finetunes_dict[model_base_type_choice], direct_status_map)
     model_finetunes_visible = len(dropdown_choices) > 1
-    last_model_per_type = state.get("last_model_per_type", {})
-    model_type = last_model_per_type.get(model_base_type_choice, "")
-    if len(model_type) == "" or model_type not in [choice[1] for choice in dropdown_choices]:
-        model_type = dropdown_choices[0][1]
     return gr.update(scale=3 if model_finetunes_visible else 6), gr.Dropdown(choices=dropdown_choices, value=model_type, visible=model_finetunes_visible)
