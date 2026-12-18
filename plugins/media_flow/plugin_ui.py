@@ -59,6 +59,7 @@ def create_config_ui(self, api_session):
     initial_spatial_parameters = library.spatial_upsampler_parameters(default_process_name, self.state.value, initial_user_refs)
     initial_spatial_parameter_values = {parameter_ui.LEGACY_NAMES.get(str(name), str(name)): value for name, value in dict(saved_ui_settings.get("spatial_upsampler_parameters") or {}).items()}
     initial_image_process = default_media_kind == "image"
+    initial_start_frame_visible = default_batch_mode != "batch" and not initial_image_process and library.supports_outpaint_start_frame(library.process_definition(default_process_name, self.state.value, initial_user_refs))
     active_job = plugin_active_job(self)  # shared with the plugin's agent actions: one process at a time, stoppable from either side
     active_job.update({catalog.PRESERVE_ARTIFACTS_STORAGE_KEY: default_preserve_artifact_count, catalog.PREVIEW_OUTPUT_STORAGE_KEY: default_preview_enabled})
     preview_state = {"image": None}
@@ -358,6 +359,7 @@ def create_config_ui(self, api_session):
     def _media_visibility_updates(process_name_value, main_state, refs, batch_mode_value):
         image_process = library.is_image_process(process_name_value, main_state, refs)
         is_batch = str(batch_mode_value or "").strip() == "batch"
+        start_frame_visible = not is_batch and not image_process and library.supports_outpaint_start_frame(library.process_definition(process_name_value, main_state, refs))
         return (
             gr.update(visible=(not is_batch and not image_process)),
             gr.update(visible=(not is_batch and image_process)),
@@ -370,6 +372,8 @@ def create_config_ui(self, api_session):
             gr.update(visible=not image_process),
             gr.update(value=status_ui.render_process_status_html("Idle", "Waiting to start...") if image_process else status_ui.render_chunk_status_html(0, 0, 0, "Idle", "Waiting to start...")),
             gr.update(value=ui_help.process_info_html(library, process_name_value, main_state, refs)),
+            gr.update(visible=start_frame_visible),
+            gr.skip() if start_frame_visible else gr.update(value=""),
         )
 
     def _restore_active_form(memory_state, process_name_value, media_kind, batch_mode_value, main_state, refs, source_path_value, source_image_path_value, batch_source_path_value, batch_image_source_path_value):
@@ -412,6 +416,8 @@ def create_config_ui(self, api_session):
                         batch_image_source_path = LocalFilePickerTextbox(label="Source Images", value=default_batch_source_path, placeholder="One per line: an image, a folder or a pattern such as D:\\photos\\*.jpg", file_extensions=IMAGE_FILE_EXTENSIONS, multiselect=True, recursive_folders=True, popup_title="Browse Local Source Images").mount()
                     with gr.Column(visible=default_batch_mode != "batch" and not initial_image_process) as source_video_column:
                         source_path = LocalFilePickerTextbox(label="Source Video", value=default_state.source_path, placeholder="The path of a video file", file_extensions=VIDEO_FILE_EXTENSIONS, popup_title="Browse Local Source Video").mount()
+                        with gr.Column(visible=initial_start_frame_visible) as outpaint_start_frame_column:
+                            outpaint_start_frame_path = LocalFilePickerTextbox(label="Start Frame Image (optional)", value="", placeholder="The path of an image file", file_extensions=IMAGE_FILE_EXTENSIONS, popup_title="Browse Local Start Frame Image").mount()
                     with gr.Column(visible=default_batch_mode != "batch" and initial_image_process) as source_image_column:
                         source_image_path = LocalFilePickerTextbox(label="Source Image", value=default_state.source_path, placeholder="The path of an image file", file_extensions=IMAGE_FILE_EXTENSIONS, popup_title="Browse Local Source Image").mount()
                 with gr.Column(elem_classes="mf-card"):
@@ -470,7 +476,7 @@ def create_config_ui(self, api_session):
         tab_refresh_trigger = gr.Textbox(value="", visible=False)
 
     self.on_tab_outputs = [tab_refresh_trigger]
-    visibility_outputs = [source_video_column, source_image_column, batch_video_source_column, batch_image_source_column, continue_enabled, source_audio_track, chunk_size_seconds, start_seconds, end_seconds, status_html, process_info]
+    visibility_outputs = [source_video_column, source_image_column, batch_video_source_column, batch_image_source_column, continue_enabled, source_audio_track, chunk_size_seconds, start_seconds, end_seconds, status_html, process_info, outpaint_start_frame_column, outpaint_start_frame_path]
 
     preserve_artifact_count.change(
         fn=_set_preserve_artifact_count,
@@ -570,7 +576,7 @@ def create_config_ui(self, api_session):
     tab_refresh_event.then(fn=_media_visibility_updates, inputs=[active_process_name_state, self.state, user_process_refs, batch_mode], outputs=visibility_outputs, **form_event_options)
     start_btn.click(
         fn=process_runner.start_process,
-        inputs=[self.state, process_name, user_process_refs, source_path, source_image_path, process_strength, output_path, prompt_text, continue_enabled, preview_enabled, source_audio_track, output_resolution, target_ratio, chunk_size_seconds, sliding_window_overlap, start_seconds, end_seconds, batch_mode, batch_name, batch_source_path, batch_image_source_path, spatial_upsampler_parameter_state],
+        inputs=[self.state, process_name, user_process_refs, source_path, source_image_path, process_strength, output_path, prompt_text, continue_enabled, preview_enabled, source_audio_track, output_resolution, target_ratio, chunk_size_seconds, sliding_window_overlap, start_seconds, end_seconds, batch_mode, batch_name, batch_source_path, batch_image_source_path, spatial_upsampler_parameter_state, outpaint_start_frame_path],
         outputs=[status_html, batch_status_html, output_file, preview_refresh, start_btn, abort_btn, batch_name, self.output_trigger],
         queue=False,
         show_progress="hidden",

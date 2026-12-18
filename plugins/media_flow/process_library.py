@@ -451,6 +451,13 @@ class ProcessLibrary:
             return "video_guide_outpainting" in settings
         return cls.settings_enable_outpaint(settings)
 
+    def supports_outpaint_start_frame(self, process_definition: dict | None) -> bool:
+        if not self.uses_builtin_outpaint_ui(process_definition) or self.process_definition_is_image(process_definition):
+            return False
+        model_type = process_definition["settings"].get("model_type")
+        model_def = self.get_model_def(model_type) if model_type else None
+        return "S" in ((model_def or {}).get("image_prompt_types_allowed") or "")
+
     def has_process_outpaint(self, process_name: str, main_state: dict | None = None, user_refs: list[str] | None = None) -> bool:
         if self.has_target_control(process_name, main_state, user_refs):
             return False

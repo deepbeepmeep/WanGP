@@ -88,6 +88,7 @@ class ProcessContext:
     system_handler: Any = None
     system_target_control: str = ""
     spatial_upsampler_parameters: dict[str, Any] | None = None
+    start_frame_path: str = ""
 
 
 @dataclass
@@ -320,6 +321,9 @@ class ChunkExecutor:
             settings["video_length"] = model_video_length
             settings["sliding_window_overlap"] = plan_overlap_frames if plan_overlap_frames > 0 else 1
             settings["image_prompt_type"] = "V" if needs_video_source else ""
+            if chunk_index == 1 and not needs_video_source and context.start_frame_path:
+                settings["image_prompt_type"] = "S"
+                settings["image_start"] = context.start_frame_path
             settings["audio_prompt_type"] = "K" if context.selected_audio_track is not None else ""
             if context.is_user_process:
                 settings["force_fps"] = "control"

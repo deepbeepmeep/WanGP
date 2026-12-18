@@ -10,8 +10,10 @@ from pathlib import Path
 import gradio as gr
 from PIL import Image
 
+from shared.tools.sha256_verify import compute_sha256
 from shared.utils.hdr import VIDEO_PROMPT_HDR_OUTPUT_FLAG
 from shared.utils.side_files import saved_side_files
+from shared.utils.svg_files import open_image
 from shared.utils.utils import has_image_file_extension
 from postprocessing import parameter_ui
 
@@ -663,7 +665,7 @@ class ProcessRunner:
         finally:
             self.active_job["batch_running"] = False
 
-    def start_process(self, state=None, process_name="", user_refs=None, source_path="", source_image_path=None, process_strength=None, output_path="", prompt_text="", continue_enabled=True, preview_enabled=True, source_audio_track="", output_resolution="720p", target_ratio="", chunk_size_seconds=10.0, sliding_window_overlap=1, start_seconds="", end_seconds="", batch_mode="single", batch_name="", batch_source_path="", batch_image_source_path=None, spatial_upsampler_parameters=None, batch_internal=False, batch_process_definition=None):
+    def start_process(self, state=None, process_name="", user_refs=None, source_path="", source_image_path=None, process_strength=None, output_path="", prompt_text="", continue_enabled=True, preview_enabled=True, source_audio_track="", output_resolution="720p", target_ratio="", chunk_size_seconds=10.0, sliding_window_overlap=1, start_seconds="", end_seconds="", batch_mode="single", batch_name="", batch_source_path="", batch_image_source_path=None, spatial_upsampler_parameters=None, start_frame_path="", batch_internal=False, batch_process_definition=None):
         self.active_job[catalog.PREVIEW_OUTPUT_STORAGE_KEY] = catalog.normalize_preview_enabled(preview_enabled)
         if not self._preview_enabled():
             self.preview_state["image"] = None
@@ -745,6 +747,21 @@ class ProcessRunner:
             )
             return
         try:
+            start_frame_path = str(start_frame_path or "").strip()
+            if start_frame_path and (batch_internal or not self.library.supports_outpaint_start_frame(process_definition)):
+                start_frame_path = ""
+            if start_frame_path:
+                if not has_image_file_extension(start_frame_path) or not os.path.isfile(start_frame_path):
+                    raise gr.Error("Choose an existing image file for the start frame.")
+                try:
+                    with open_image(start_frame_path) as image:
+                        image.verify()
+                    start_frame_id = compute_sha256(start_frame_path)[:16]
+                except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+                    raise gr.Error("Could not read the start frame image.") from exc
+                # Auto filenames use the first word. Continuation checks compare the full process name.
+                first, space, rest = process_display_name.partition(" ")
+                process_display_name = f"{first}-start-{start_frame_id}{space}{rest}"
             chunk_size_seconds = common.require_float(request.chunk_size_seconds, "Chunk Size", minimum=0.1)
             sliding_window_overlap = int(getattr(system_handler, "overlap_frames", 0)) if system_handler is not None else common.require_int(request.sliding_window_overlap, "Sliding Window Overlap", minimum=1)
         except gr.Error as exc:
@@ -1127,6 +1144,7 @@ class ProcessRunner:
             ).run(ProcessContext(
                 state=request.state,
                 process_settings=process_definition["settings"],
+                start_frame_path=start_frame_path,
                 model_type=model_type,
                 process_is_hdr=process_is_hdr,
                 is_user_process=is_user_process,
