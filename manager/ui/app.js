@@ -1,11 +1,19 @@
 const {invoke} = window.__TAURI__.core;
 const {listen} = window.__TAURI__.event;
+const systemDark=window.matchMedia?.("(prefers-color-scheme: dark)");
+function applyTheme(theme){
+  const dark=theme==="dark"||theme==="system"&&!!systemDark?.matches;
+  const resolved=dark?"dark":"light";
+  if(document.documentElement&&document.documentElement.dataset.theme!==resolved)document.documentElement.dataset.theme=resolved;
+  return dark;
+}
+applyTheme(window.__WANGP_THEME__??"system");
 const OFFICIAL_REPOSITORY="https://github.com/deepbeepmeep/WanGP";
 const state = {
   page:"overview", preferences:{installations:[],selected:null,port:7860}, jobs:new Map(), pending:new Map(),
   hardware:null, catalog:null, inspection:null, versions:[], storage:null, preview:null, demo:null, message:null, runtime_error:null,
   form:{source:"",root:"",release_id:"",profile:"",device:"",extras:true,environment:"auto",operation:"install"},
-  registration:{root:"",python:""}, detected:{environments:[],loading:false,error:null}, managerUpdate:null, latest:null, selectedLog:null, consoleExpanded:false, progressExpanded:false, launchDraft:null, preferencesDraft:null, authenticationDraft:{password:""}, savingPreferences:false,
+  registration:{root:"",python:""}, detected:{environments:[],loading:false,error:null}, managerUpdate:undefined, latest:undefined, selectedLog:null, consoleExpanded:false, progressExpanded:false, launchDraft:null, preferencesDraft:null, authenticationDraft:{password:""}, savingPreferences:false,
   conda:{environments:[],warnings:[],loading:false,loaded:false,error:null},
   renderedView:null, scrollPositions:new Map(), flowKey:"install", flows:new Map(), panels:new Map(),
   preparing:false, retention:null, latestChecking:false, managerChecking:false
@@ -27,6 +35,8 @@ const currentFlow=()=>state.flows.get(state.flowKey);
 const viewKey=()=>state.page+(state.page==="install"&&state.registerView?":registration":"");
 const applyLabel=plan=>plan.operation==="install"?(state.catalog?.profiles.Demo?"Install test installation":"Install WanGP"):plan.operation==="rollback"?"Restore this version":plan.operation==="update"?(state.preview?.startAfter?"Update &amp; Start":"Update WanGP"):"Apply changes";
 const icons = {
+  sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/>',
+  moon:'<path d="M20.7 14.2A9 9 0 0 1 9.8 3.3a9 9 0 1 0 10.9 10.9Z"/>',
   home:'<path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path d="M9 21v-8h6v8"/>',
   install:'<path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>',
   maintain:'<path d="M20 7a6 6 0 0 1-8 8l-6 6-3-3 6-6a6 6 0 0 1 8-8l-4 4 3 3z"/>',
@@ -59,7 +69,7 @@ function updatesFor(item){
   const newer=index>=0?builds.slice(0,index):version?builds.filter(x=>newerVersion(x.version,version)):[];
   const latest=builds[0],verified=latest&&!state.latest.stale&&state.latest.catalog_origin!=="bundled";
   const available=!!verified&&newer[0]===latest&&!item.test_workspace;
-  const status=item.test_workspace?"demo":state.latestChecking||state.runtime_pending?"checking":
+  const status=item.test_workspace?"demo":state.latestChecking?"checking":state.latest===undefined?"unchecked":
     !verified?"offline":available?"available":index===0?"current":"unknown";
   return {version,commit,installed:builds[index],latest,newer,status,available:status==="available",same:latest?.version===version};
 }
@@ -79,9 +89,9 @@ async function checkManager(){
   catch{state.managerUpdate=null;}
   finally{state.managerChecking=false;render();}
 }
-function checkUpdates(){
-  if(selected()&&!selected().test_workspace)checkWanGP();
-  checkManager();
+const automaticChecks=()=>state.preferences.check_updates_on_startup!==false;
+function autoCheckWanGP(){
+  if(automaticChecks()&&selected()&&!selected().test_workspace)checkWanGP();
 }
 function buildLabel(version,commit,build){
   const date=build?.date?new Date(build.date).toLocaleDateString(undefined,{day:"numeric",month:"short",year:"numeric"}):"";
@@ -106,13 +116,14 @@ function releaseNotes(news){
 function updateSummary(item,home){
   const news=updatesFor(item),{status,latest,available}=news,live=server();
   const blocked=busyJob()||state.runtime_error||item.pending_operation||live||state.preparing;
-  const titles={current:"WanGP is up to date",available:news.same?"Newer WanGP build available":"WanGP update available",checking:"Checking for updates…",offline:"Unable to check for updates",unknown:"Installed build unverified",demo:"Test installation"};
+  const titles={current:"WanGP is up to date",available:news.same?"Newer WanGP build available":"WanGP update available",checking:"Checking for updates…",unchecked:"WanGP is installed",offline:"Unable to check for updates",unknown:"Installed build unverified",demo:"Test installation"};
   const icon=status==="current"?'<path d="m5 12 4 4L19 6"/>':available?icons.install:status==="checking"?'<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>':icons.box;
   const latestKnown=latest&&!["checking","offline","demo"].includes(status);
   const versions='<div class="builds"><div><span>Installed</span>'+buildLabel(news.version||item.release,news.commit,news.installed)+'</div>'+
     (latestKnown?'<div><span>Latest</span>'+buildLabel(latest.version,latest.commit,latest)+'</div>':'')+'</div>';
   const checked=state.checkedAt&&status!=="demo"?'<span class="last-check">Last checked '+esc(state.checkedAt.toLocaleString())+'</span>':"";
-  const hint=status==="unknown"?"This installation doesn’t match a recent official build. You can compare versions under Update WanGP.":
+  const hint=status==="unchecked"?"Updates haven’t been checked yet.":
+    status==="unknown"?"This installation doesn’t match a recent official build. You can compare versions under Update WanGP.":
     status==="offline"?"The official build list is unavailable. You can still start your installed version.":
     available&&!canMaintain(item)?"Update this checkout with Git.":"";
   let actions="";
@@ -141,11 +152,11 @@ function updateSummary(item,home){
     (history||checked?'<div class="launch-footer">'+history+checked+'</div>':"")+'</section>';
 }
 function managerStatus(){
-  const checking=state.managerChecking||state.runtime_pending,version=state.managerUpdate?.version;
+  const checking=state.managerChecking,unchecked=state.managerUpdate===undefined,version=state.managerUpdate?.version;
   const available=version&&newerVersion(version,state.version||"0");
-  const label=checking?"Checking…":!version?"Unable to check":available?"Version "+esc(version)+" available":"Up to date";
+  const label=checking?"Checking…":unchecked?"Not checked":!version?"Unable to check":available?"Version "+esc(version)+" available":"Up to date";
   return '<section class="card manager-row"><h2>WanGP Manager <span>'+esc(state.version)+'</span></h2><span class="pill '+(!checking&&version?(available?"amber":"green"):"")+'">'+label+'</span>'+
-    (available?button("view-manager-update","View update","small"):button("manager-update",version?"Check again":"Retry","small",checking||state.runtime_error))+'</section>';
+    (available?button("view-manager-update","View update","small"):button("manager-update",unchecked?"Check Manager":version?"Check again":"Retry","small",checking||state.runtime_error))+'</section>';
 }
 const busyJob = () => [...state.jobs.values()].find(x=>!x.done&&["preview","apply","recover","environment_usage","remove_version","set_retention","demo","register","sources","catalog"].includes(x.action));
 const launchLog = () => [...state.jobs.values()].reverse().find(x=>x.action==="launch"&&x.args?.root===selected()?.root);
@@ -200,17 +211,19 @@ function installationOptions(){
   }).join("");
 }
 function render(){
+  const dark=applyTheme(state.preferences.theme??"system");
   const focused=document.activeElement?.id,caret=document.activeElement?.selectionStart;
   const scroll=document.scrollingElement;
   if(state.renderedView)state.scrollPositions.set(state.renderedView,scroll?.scrollTop||0);
   const logPositions=["server-log","live-log","operation-log"].map(id=>{const node=document.getElementById(id);return node?{id,top:node.scrollTop,bottom:node.scrollTop+node.clientHeight>=node.scrollHeight-30}:null;}).filter(Boolean);
-  if(!state.preferences.installations.length){state.page="install";selectFlow("install");}
+  if(!state.preferences.installations.length&&state.page!=="preferences"){state.page="install";selectFlow("install");}
   const nextView=viewKey(),sameView=state.renderedView===nextView;
   const scrollTop=state.scrollPositions.get(nextView)||0;
   state.renderedView=nextView;
-  const nav=state.preferences.installations.length?[["overview","home","Overview"],["install","install","Install / Add"],["maintenance","maintain","Update WanGP"],["diagnostics","diagnostic","Diagnostics"],["activity","activity","Activity"],["preferences","settings","Preferences"]]:[["install","install","Install / Add"]];
+  const nav=[["overview","home","Overview"],["install","install","Install / Add"],["maintenance","maintain","Update WanGP"],["diagnostics","diagnostic","Diagnostics"],["activity","activity","Activity"],["preferences","settings","Preferences"]]
+    .filter(([page])=>state.preferences.installations.length||page==="install"||page==="preferences");
   document.querySelector("#app").innerHTML=html(
-    '<div class="shell" {shellState}><aside class="sidebar"><div class="brand"><img class="brand-icon" src="manager.png" alt=""><div><div class="brand-name">WanGP</div><div class="brand-sub">Manager</div></div></div><div class="nav-label">YOUR INSTALLATIONS</div><nav class="nav">{nav}</nav><div class="sidebar-bottom"><div><span class="dot {warn}"></span>{runtime}</div><div class="badge-label">VERSION {version} · EXPERIMENTAL</div>{managerNew}{star}</div></aside><main class="main"><header class="topbar"><div class="breadcrumb">WanGP Manager / <strong>{page}</strong></div>{picker}</header><div class="content">{error}{message}{progress}{content}</div></main></div>{expandedConsole}<dialog id="close-dialog"><h2>Work is still running</h2><p>Keep Manager open, or stop its servers and cancel active operations before exiting. Interrupted installation work can be recovered when you return.</p><div class="actions">{keep}{exit}</div></dialog>',{
+    '<div class="shell" {shellState}><aside class="sidebar"><div class="brand"><img class="brand-icon" src="manager.png" alt=""><div><div class="brand-name">WanGP</div><div class="brand-sub">Manager</div></div></div><div class="nav-label">YOUR INSTALLATIONS</div><nav class="nav">{nav}</nav><div class="sidebar-bottom"><div><span class="dot {warn}"></span>{runtime}</div><div class="badge-label">VERSION {version} · EXPERIMENTAL</div>{managerNew}{star}</div></aside><main class="main"><header class="topbar"><div class="breadcrumb">WanGP Manager / <strong>{page}</strong></div><div class="topbar-tools">{picker}{toggle}</div></header><div class="content">{error}{message}{progress}{content}</div></main></div>{expandedConsole}<dialog id="close-dialog"><h2>Work is still running</h2><p>Keep Manager open, or stop its servers and cancel active operations before exiting. Interrupted installation work can be recovered when you return.</p><div class="actions">{keep}{exit}</div></dialog>',{
       shellState:state.consoleExpanded?'inert aria-hidden="true"':"",
       expandedConsole:state.consoleExpanded?consoleMarkup(launchLog(),"server-log","Start WanGP to see its console output here."):"",
       nav:nav.map(([page,icon,label])=>button("navigate",svg(icon)+label,state.page===page?"active":"",false,'data-page="'+page+'"')).join(""),
@@ -218,6 +231,7 @@ function render(){
       managerNew:state.page!=="overview"&&state.managerUpdate&&newerVersion(state.managerUpdate.version,state.version||"0")?button("view-manager-update","Manager "+esc(state.managerUpdate.version)+" is available","text-link small manager-new"):"",
       star:button("github-star","★ Star WanGP on GitHub","text-link small manager-new",false,'title="Opens the WanGP project page in your browser"'),
       page:nav.find(x=>x[0]===state.page)?.[2],
+      toggle:iconButton("toggle-theme",dark?"sun":"moon",dark?"Switch to light mode":"Switch to dark mode",state.savingPreferences||state.runtime_error,'id="toggle-theme"'),
       picker:state.preferences.installations.length?'<select id="installation-picker" aria-label="Active installation" '+disabled(busyJob()||state.preparing)+'>'+installationOptions()+'</select>':'<span class="pill">WanGP installations</span>',
       error:state.runtime_error?notice(esc(state.runtime_error),"error"):"",
       message:state.message?'<div class="toast notice '+state.message.type+'" role="'+(state.message.type==="error"?'alert':'status')+'"><div class="row"><span>'+esc(state.message.text)+'</span>'+button("dismiss","×","quiet small",false,'aria-label="Dismiss notification"')+'</div></div>':"",
@@ -492,7 +506,10 @@ function activity(){
 }
 function savedLaunchOptions(){return {listen:false,verbose:false,authentication:false,password_mode:"generated",debug_deepy:false,telemetry:false,...state.preferences.launch_options,debug_directory:state.preferences.launch_options?.debug_directory||state.data_directory+"/logs/deepy",telemetry_file:state.preferences.launch_options?.telemetry_file||state.data_directory+"/logs/telemetry.log"};}
 function savedAppPreferences(){
-  return {port:String(state.preferences.port),app_without_gpu:!!state.preferences.app_without_gpu,app_window_mode:state.preferences.app_window_mode??"windowed",update_kernel_wheels:state.preferences.update_kernel_wheels??true};
+  const p=state.preferences;
+  return {port:String(p.port),app_without_gpu:!!p.app_without_gpu,app_window_mode:p.app_window_mode??"windowed",
+    theme:p.theme??"system",theme_in_browser:p.theme_in_browser??true,check_updates_on_startup:p.check_updates_on_startup??true,
+    update_kernel_wheels:p.update_kernel_wheels??true};
 }
 function preferencesDirty(){
   return !!state.authenticationDraft.password
@@ -511,9 +528,17 @@ function preferences(){
   const draft=state.launchDraft;
   const launchOption=(key,label,help)=>'<div class="field"><label class="check" for="launch-'+key+'"><input id="launch-'+key+'" type="checkbox" data-group="launchDraft" data-key="'+key+'" '+(draft[key]?'checked':'')+'>'+label+'</label><p class="hint">'+help+'</p></div>';
   return heading("PREFERENCES","Make yourself at home.","Choose how Manager launches WanGP and opens its app window.")+
-    '<fieldset class="preferences-fields" '+disabled(state.savingPreferences)+'><section class="card"><h2>Launching</h2><p class="hint">Open in App and Open in Browser connect to the same running server.</p><div class="spacer"></div><div class="field"><label for="port">Server port</label><input id="port" type="number" min="1024" max="65535" data-group="preferencesDraft" data-key="port" value="'+esc(state.preferencesDraft.port)+'"></div>'+
+    '<fieldset class="preferences-fields" '+disabled(state.savingPreferences)+'><section class="card"><h2>Appearance</h2>'+
+    '<div class="field"><label for="theme">Theme</label><select id="theme" data-group="preferencesDraft" data-key="theme">'+
+    option('system','System',state.preferencesDraft.theme)+option('light','Light',state.preferencesDraft.theme)+option('dark','Dark',state.preferencesDraft.theme)+'</select>'+
+    '<p class="hint">Applies to Manager and new WanGP app windows. System follows your device. Use the sun or moon in the header to switch and save immediately.</p></div>'+
+    '<label class="check" for="theme-in-browser"><input id="theme-in-browser" type="checkbox" data-group="preferencesDraft" data-key="theme_in_browser" '+(state.preferencesDraft.theme_in_browser?'checked':'')+'>Apply theme to WanGP in browser</label>'+
+    '<p class="hint">Open in Browser uses the selected theme for the new WanGP page only. Your browser settings and open tabs stay unchanged.</p></section>'+
+    '<section class="card"><h2>Launching</h2><p class="hint">Open in App and Open in Browser connect to the same running server.</p><div class="spacer"></div><div class="field"><label for="port">Server port</label><input id="port" type="number" min="1024" max="65535" data-group="preferencesDraft" data-key="port" value="'+esc(state.preferencesDraft.port)+'"></div>'+
     launchOption('listen','Accessible on the local network','Connect from another device on your network. Adds --listen.')+'</section>'+
-    '<section class="card"><h2>WanGP updates</h2><label class="check" for="update-kernels"><input id="update-kernels" type="checkbox" data-group="preferencesDraft" data-key="update_kernel_wheels" '+(state.preferencesDraft.update_kernel_wheels?'checked':'')+'>Update compatible WanGP kernels in place</label><p class="hint">When only WanGP kernel wheels need upgrading, Automatic keeps the same private environment and saves the previous kernels for rollback. Turn this off to create a separate environment for package changes.</p></section>'+
+    '<section class="card"><h2>Updates</h2><div class="field"><label class="check" for="check-updates-on-startup"><input id="check-updates-on-startup" type="checkbox" data-group="preferencesDraft" data-key="check_updates_on_startup" '+(state.preferencesDraft.check_updates_on_startup?'checked':'')+'>Check for updates on startup</label>'+
+    '<p class="hint">Check WanGP and Manager in the background. You can always check each one manually from Overview.</p></div>'+
+    '<label class="check" for="update-kernels"><input id="update-kernels" type="checkbox" data-group="preferencesDraft" data-key="update_kernel_wheels" '+(state.preferencesDraft.update_kernel_wheels?'checked':'')+'>Update compatible WanGP kernels in place</label><p class="hint">When only WanGP kernel wheels need upgrading, Automatic keeps the same private environment and saves the previous kernels for rollback. Turn this off to create a separate environment for package changes.</p></section>'+
     '<section class="card"><h2>App window</h2><div class="field"><label for="app-window-mode">Window mode</label><select id="app-window-mode" data-group="preferencesDraft" data-key="app_window_mode">'+
     option('windowed','Windowed',state.preferencesDraft.app_window_mode)+option('maximized','Maximized',state.preferencesDraft.app_window_mode)+option('fullscreen','Full screen',state.preferencesDraft.app_window_mode)+'</select>'+
     '<p class="hint">Applies when Open in App creates a window. In full screen, press Alt+F4 to close the window and keep the server running.</p></div>'+
@@ -609,7 +634,7 @@ async function applyPrepared(flow,preview){
   const message=start?"WanGP was updated. Starting…":"Installation changes completed. The installed version is ready to launch.";
   notify(message+(warning?" Automatic cleanup did not finish. "+warning:cleanup?" Removed "+cleanup.versions_removed+" older rollback point"+(cleanup.versions_removed===1?".":"s."):""),warning?"error":"success");
   if(state.page==="overview"){
-    if(!item.test_workspace&&(!state.latest||preview.plan.operation==="install"))checkWanGP();
+    if(!state.latest||preview.plan.operation==="install")autoCheckWanGP();
     await refreshInspection();
   }
 }
@@ -743,7 +768,7 @@ async function navigate(page){
   render();
   if(["install","maintenance"].includes(page))ensureHardware().catch(error=>notify(error.message,"error"));
   if(page==="maintenance"){
-    if(!selected()?.test_workspace)checkWanGP();
+    autoCheckWanGP();
     await Promise.all([refreshInspection(),history()]);
   }
   if(state.page!==page)return;
@@ -752,7 +777,7 @@ async function navigate(page){
     else if(!usingRemote()&&state.form.source&&!state.catalog)await readCatalog();
   }
   if(page==="overview"){
-    if(!selected()?.test_workspace&&(!state.checkedAt||Date.now()-state.checkedAt>300000))checkWanGP();
+    if(!state.checkedAt||Date.now()-state.checkedAt>300000)autoCheckWanGP();
     await refreshInspection();
   }
   if(page==="diagnostics"){await ensureHardware();await refreshInspection();}
@@ -791,8 +816,9 @@ document.addEventListener("change",async event=>{
       else if(!usingRemote()&&state.form.source)await readCatalog();
     }
     else if(event.target.dataset.key==="device"){inferProfile();state.preview=null;render();}
-    // Keep the Save button in place when the numeric field loses focus on mouse-down.
-    else if(event.target.dataset.group&&event.target.id!=="keep-count")render();
+    // Replacing a button on mouse-down loses the click that blurred the field.
+    else if(event.target.id==="keep-count"||state.page==="preferences"&&["text","number","password"].includes(event.target.type))return;
+    else if(event.target.dataset.group)render();
   }catch(error){notify(error.message||String(error),"error");}
 });
 document.addEventListener("click",async event=>{
@@ -800,6 +826,16 @@ document.addEventListener("click",async event=>{
   const action=el.dataset.action;
   try{
     if(action==="navigate")await navigate(el.dataset.page);
+    else if(action==="toggle-theme"){
+      const theme=document.documentElement.dataset.theme==="dark"?"light":"dark";
+      state.savingPreferences=true;
+      render();
+      try{
+        await invoke("set_manager_theme",{theme});
+        state.preferences.theme=theme;
+        if(state.preferencesDraft)state.preferencesDraft.theme=theme;
+      }finally{state.savingPreferences=false;render();}
+    }
     else if(action==="dismiss"){state.message=null;render();}
     else if(action==="register-view"){state.page="install";selectFlow("install");state.registerView=true;render();if(!state.conda.loaded)await loadCondaEnvironments();}
     else if(action==="refresh-conda")await loadCondaEnvironments();
@@ -885,7 +921,10 @@ document.addEventListener("click",async event=>{
       try{
         const kernels=state.preferencesDraft.update_kernel_wheels;
         const kernelPolicyChanged=kernels!==(state.preferences.update_kernel_wheels??true);
-        state.preferences=await invoke("set_launch_options",{options:{...state.launchDraft},password:state.authenticationDraft.password||null,port,appWithoutGpu:!!state.preferencesDraft.app_without_gpu,appWindowMode:state.preferencesDraft.app_window_mode,updateKernelWheels:kernels});
+        const draft=state.preferencesDraft;
+        state.preferences=await invoke("set_launch_options",{options:{...state.launchDraft},password:state.authenticationDraft.password||null,port,
+          appWithoutGpu:!!draft.app_without_gpu,appWindowMode:draft.app_window_mode,updateKernelWheels:kernels,
+          theme:draft.theme,themeInBrowser:draft.theme_in_browser,checkUpdatesOnStartup:draft.check_updates_on_startup});
         if(kernelPolicyChanged)for(const flow of state.flows.values())if(flow.preview?.plan?.operation==="update")flow.preview=null;
         state.authenticationDraft.password="";state.launchDraft=savedLaunchOptions();state.preferencesDraft=savedAppPreferences();
         notify("Preferences saved.");
@@ -922,6 +961,9 @@ await listen("manager:registry",({payload})=>{
   state.preferences=payload;state.storage=null;render();
 });
 await listen("manager:close-requested",()=>document.querySelector("#close-dialog").showModal());
+systemDark?.addEventListener("change",()=>{
+  if(state.preferences.theme==="system"||!state.preferences.theme)render();
+});
 try{
   const initial=await invoke("get_state");Object.assign(state,initial);state.jobs=new Map(initial.jobs.map(x=>[x.id,x]));state.form.root=initial.default_installation;render();
   if(state.runtime_pending){
@@ -929,7 +971,10 @@ try{
     await state.runtimeCheck;
   }
   if(!state.runtime_error&&!selected())ensureHardware().catch(error=>notify(error.message,"error"));
-  if(!state.runtime_error)checkUpdates();
+  if(!state.runtime_error){
+    autoCheckWanGP();
+    if(automaticChecks())checkManager();
+  }
   if(!state.runtime_error&&selected())refreshInspection().catch(error=>notify(error.message,"error"));
   if(!state.runtime_error&&!selected())loadSources().catch(error=>notify(error.message,"error"));
 }catch(error){document.querySelector("#app").textContent="Manager could not start: "+(error.message||String(error));}
