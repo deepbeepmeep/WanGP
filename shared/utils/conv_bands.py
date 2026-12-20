@@ -12,6 +12,7 @@ where the row-window kernel is the faster choice (shared.kernels.band_conv_trito
 place, with neither bands nor workspace nor halo rows; elsewhere the same rows come from the bands above.
 """
 import functools
+from weakref import ref
 
 import torch
 import torch.nn as nn
@@ -132,6 +133,8 @@ def downsample_bands(x, conv, band_bytes=BAND_BYTES):
 def banded_forward(conv, x, upsample=False, mode="nearest", window=None, out=None, out_row=0, add=False):
     """The forward of a convolution prepared by band_convs: conv(x), or conv of x's x2 upsampling. window = (first, count): only these
     output rows. out: written into its rows from out_row (added to them with add: conv(x) followed by add_) instead of a new tensor."""
+    if isinstance(conv, ref):  # band_convs installs this function on the convolution itself
+        conv = conv()
     if _kernels is not None and _kernels.conv2d_eligible(x, conv, upsample, mode, out) and dispatch.choose("Image VAE Convolutions", owned_triton=True) is not None:
         return _kernels.conv2d(x, conv, upsample=upsample, window=window, out=out, out_row=out_row, add=add)
     if window is not None:  # from the input rows the window reads (its halo included), not from the whole of x
@@ -162,4 +165,4 @@ def band_convs(module):
     row-window kernel (banded_forward)."""
     for conv in module.modules():
         if type(conv) is nn.Conv2d and conv.kernel_size == (3, 3) and conv.stride == (1, 1) and conv.padding == (1, 1) and conv.dilation == (1, 1) and conv.padding_mode == "zeros":
-            conv.forward = functools.partial(banded_forward, conv)
+            conv.forward = functools.partial(banded_forward, ref(conv))

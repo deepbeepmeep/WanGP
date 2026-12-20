@@ -51,6 +51,29 @@ def apply_pause_tags(text, markers):
     return PAUSE_TAG_RE.sub(lambda match: pause_markers(float(match.group(1)) if match.group(1) else DEFAULT_PAUSE, markers), text).strip()
 
 
+def speech_parts(text):
+    """Keep long explicit breaks out of the embedding voice's autoregressive history.
+    At the longest native pause (2 s) it can start repeating words on either side.
+    Yield the gap before each part and its text, carrying the active inline cue across the gap.
+    """
+    start, gap, cue = 0, 0.0, ""
+    for match in PAUSE_TAG_RE.finditer(text):
+        seconds = float(match.group(1) or DEFAULT_PAUSE)
+        if seconds < 2:
+            continue
+        before, after = text[start:match.start()].strip(), text[match.end():].lstrip()
+        if not BRACKET_RE.sub("", before).strip() or not BRACKET_RE.sub("", after).strip():
+            continue  # preserve leading and trailing pauses
+        yield gap, cue + before
+        for tag in BRACKET_RE.finditer(before):
+            if not PAUSE_TAG_RE.fullmatch(tag.group().strip()):
+                cue = tag.group().strip() + " "
+        if after.startswith("["):
+            cue = ""
+        start, gap = match.end(), seconds
+    yield gap, cue + text[start:].strip()
+
+
 def shear(x, pad):
     """Delay codebook c of frames [T, C] by c rows: row t holds codebook c of frame t - c (pad before)."""
     frames, codebooks = x.shape
@@ -118,7 +141,7 @@ class TextEncoder:
         return self.spoken_ids(self.spoken(text, language, normalize)[0], start)
 
 
-def prompt_rows(text_ids, *, n_codebooks, audio_pad_id, text_vocab, condition_count, speaker_row, reference_codes=None, silence_frame=None, silence_frames=0):
+def prompt_rows(text_ids, *, n_codebooks, audio_pad_id, text_vocab, condition_count, speaker_row, reference_codes=None, silence_frame=None, silence_frames=0, repeat_speaker=False):
     """The prompt rows [R, n_codebooks + 1] (int64, on the CPU), the speaker row index (-1 without) and the first condition row."""
     def plain(count):
         rows = torch.full((count, n_codebooks + 1), audio_pad_id, dtype=torch.int64, device="cpu")
@@ -127,7 +150,8 @@ def prompt_rows(text_ids, *, n_codebooks, audio_pad_id, text_vocab, condition_co
 
     parts = []
     if speaker_row:
-        parts.append(plain(1))
+        # A second speaker row is optional for single-voice question/answer takes.
+        parts.append(plain(2 if repeat_speaker else 1))
     if reference_codes is not None:
         # each codebook delayed by its index, the tail flushed with audio padding, no separator
         codes = torch.cat((reference_codes.long().cpu(), torch.full((n_codebooks - 1, n_codebooks), audio_pad_id, dtype=torch.int64, device="cpu")))

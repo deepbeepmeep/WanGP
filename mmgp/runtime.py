@@ -1,5 +1,6 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Model-facing execution services, independent of MMGP's offload/compilation hooks."""
+import gc
 import weakref
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -217,6 +218,43 @@ def ensure_loaded(module):
         manager.ensure_model_loaded(model_id)
 
 
+_overlap = ContextVar("mmgp_overlap", default=None)
+
+
+def _finish_before_capture(stream):
+    pair = _overlap.get()
+    if pair is not None:
+        manager, model_id = pair
+        manager.wait_prefetch(model_id)
+        manager.transfer_stream.synchronize()
+
+
+@contextmanager
+def load_alongside(module, running):
+    """Restore a whole co-tenant while the caller runs a pass of the resident model.
+
+    Only use running in the body. The restored module is ready on the caller's stream on exit.
+    Streamed or unrelated models use their usual synchronous load.
+    """
+    owner, active = _owner(module), _owner(running)
+    if (owner is None or active is None or owner[0] is not active[0] or owner[1] == active[1]
+            or requires_layer_offload(module) or requires_layer_offload(running) or not weights_resident(running)):
+        ensure_loaded(module)
+        yield
+        return
+    with owner[0].load_alongside(owner[1], active[1]) as submitted:
+        if not submitted:
+            yield
+            return
+        from . import cuda_graphs
+        cuda_graphs.register_capture_setup(_finish_before_capture)
+        token = _overlap.set(owner)
+        try:
+            yield
+        finally:
+            _overlap.reset(token)
+
+
 def prefetch(*modules):
     """Load managed models on a helper thread ahead of their next call (offload.prefetch_models), for a caller that knows they run soon:
     their transfers hide behind other work. Their next call waits for the prefetch. Unmanaged modules are ignored."""
@@ -416,6 +454,32 @@ def joint_pass_useful(module, tokens, features, predictions=2, *, tower=None):
     return useful
 
 
+def requires_staging(module, *, tower=None):
+    """Whether any streamed weight block needs host staging before transfer to the GPU.
+
+    A caller alternating towers can keep longer runs together when switching would
+    replace work in the staging ring. Query at the boundary, outside graph capture.
+    Uses the current preload and pin plan, without submitting transfers. Expert
+    banks and state rings have their own schedules. Unmanaged modules return False.
+    """
+    owner = _owner(module)
+    if owner is None:
+        return False
+    manager, model_id = owner
+    prefix = model_id + "/" + (tower + "." if tower else "")
+    preloaded = manager.preloaded_blocks_per_model[model_id]
+    plan = None if manager.auto_preload is None else manager.auto_preload.plans.get(model_id)
+    for entry, size in manager.blocks_of_modules_sizes.items():
+        if not size or not entry.startswith(prefix):
+            continue
+        name = entry[len(model_id) + 1:]
+        if name in preloaded or plan is not None and manager.auto_preload.own_buffer(model_id, name):
+            continue
+        if manager.needs_staging(entry):
+            return True
+    return False
+
+
 def resident_runs(module, blocks):
     """The blocks of a tower of a managed model (a ModuleList of its blocks) as runs (start, stop, resident) that cover them in order:
     the blocks of a resident run are kept in VRAM now, the others are streamed when they run (all are resident while their model is
@@ -524,6 +588,14 @@ def vram_capacity(device=None):
     if index not in _vram_capacity:
         _vram_capacity[index] = dedicated_memory(properties)
     return properties.total_memory if _vram_capacity[index] is None else min(properties.total_memory, _vram_capacity[index])
+
+
+def collect_if_needed():
+    """For audited stage boundaries after dropping temporary tensors. Leave cycles to normal GC when VMM
+    has headroom. Keep explicit collection for teardown, cancellation and known owners of cyclic storage."""
+    from . import offload
+    if offload._needs_gc(0):
+        gc.collect()
 
 
 def free_vram():

@@ -63,6 +63,15 @@ class ChatFormat:
         suffix = "<|im_end|>\n<|im_start|>user" + "".join(f"\n<tool_response>\n{content}\n</tool_response>" for content in contents) + "<|im_end|>\n"
         return _encode(tokenizer, suffix + self._generation_prefix(bool(thinking_enabled)))
 
+    def render_tool_then_user(self, tokenizer, contents, names, user_content, thinking_enabled):
+        """Consecutive tool results and a user request have just one generation prefix, at the end."""
+        tools = self.render_tool_turn(tokenizer, contents, thinking_enabled, names)
+        prefix = _encode(tokenizer, self._generation_prefix(bool(thinking_enabled)))
+        user = self.render_user_turn(tokenizer, user_content, thinking_enabled)
+        if not user or not tools or (prefix and tools[-len(prefix):] != prefix):
+            return []  # A format that joins the marker to the previous token needs a full render.
+        return tools[:len(tools) - len(prefix)] + user
+
     def render_assistant_text(self, tokenizer, assistant_content: str, thinking_enabled: bool, prompt_open: bool) -> list[int]:
         """An assistant turn written by the runtime: after the generation prefix (prompt_open) or as a whole turn."""
         assistant_content = str(assistant_content or "").strip()

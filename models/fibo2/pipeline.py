@@ -13,6 +13,7 @@ from transformers import AutoTokenizer, Qwen2VLImageProcessor
 
 from mmgp import offload, runtime, cuda_graphs
 from models.flux3.vae import Flux3VAE
+from models.moss_image.vae import MOSSFETVAE
 from models.ideogram4.qwen3_vl_configuration import Qwen3VLConfig
 from shared.utils import files_locator as fl
 from shared.utils.phase_progress import generation_progress, GenerationAborted, set_phase_status
@@ -39,13 +40,7 @@ def unpack(x):
     return x.reshape(b, c // 4, 2, 2, h, w).permute(0, 1, 4, 2, 5, 3).reshape(b, c // 4, h * 2, w * 2)
 
 
-class FiboVAE(Flux3VAE):
-    def __init__(self):
-        super().__init__()
-        self.bn._lock_dtype = torch.float32
-        self.encoder._lock_dtype = self.decoder._lock_dtype = torch.float16
-        self._convertWeightsFloatTo = None
-
+class FiboLatents:
     def normalize(self, z):
         z = z.float()
         mean = self.bn.running_mean.reshape(1, -1, 1, 1)
@@ -55,12 +50,37 @@ class FiboVAE(Flux3VAE):
     def pre_decode(self, z):
         mean = self.bn.running_mean.reshape(1, -1, 1, 1)
         scale = (self.bn.running_var + self.bn_eps).rsqrt().reshape(1, -1, 1, 1)
-        return unpack(z.float() / scale + mean).to(torch.float16)
+        return unpack(z.float() / scale + mean).to(self.decode_dtype)
+
+
+class FiboVAE(FiboLatents, Flux3VAE):
+    decode_dtype = torch.float16
+
+    def __init__(self):
+        super().__init__()
+        self.bn._lock_dtype = torch.float32
+        self.encoder._lock_dtype = self.decoder._lock_dtype = torch.float16
+        self._convertWeightsFloatTo = None
+
+
+class FiboMOSSFETVAE(FiboLatents, MOSSFETVAE):
+    decode_dtype = torch.bfloat16
+
+    def __init__(self, encode=True):
+        super().__init__(encode=encode)
+        # Fibo passes FP32 pixels and latents to the VAE. Keep the original FP16 input cast
+        # before normalization. pre_decode then hands BF16 latents to the deeper decoder.
+        self._lock_dtype = torch.float16
+        # MMGP checks the dtype of each parameter's direct owner.
+        if encode:
+            for layer in self.encoder.modules():
+                layer._lock_dtype = torch.float16
 
 
 class FiboPipeline:
     def __init__(self, transformer, encoder, processor, vae, edit_only=False):
         self.transformer, self.text_encoder, self.processor, self.vae = transformer, encoder, processor, vae
+        self.vae.decode_batch_size = 1  # one image at a time, with one progress total for the whole batch
         self.edit_only = edit_only
         self.text_encoder_cache = TextEncoderCache(max_size_mb=768)
         self.preview_mean = vae.bn.running_mean.detach().float().cpu().reshape(1, 128, 1, 1)
@@ -203,10 +223,8 @@ class FiboPipeline:
                     callback(step, self.preview(latents), False)
         del positive, negative, base, contexts, embedding
         set_phase_status("VAE Decoding")
-        with torch.autocast("cuda", dtype=torch.float16):
-            images = [self.vae(pack(item.unsqueeze(0)).to(runtime.execution_device(self.vae)), tile_size=tile_size if tiled else 0)
-                      for item in latents]
-        images = torch.cat(images)
+        with torch.autocast("cuda", dtype=self.vae.decode_dtype):
+            images = self.vae(pack(latents).to(runtime.execution_device(self.vae)), tile_size=tile_size if tiled else 0)
         if (custom_settings or {}).get("rgba") == "Enabled":
             # RMBG-3.0 matte (uint8 decode): its gray level is the alpha of the source image (straight alpha)
             if references[0].size != (width, height):
@@ -226,14 +244,19 @@ def load_pipeline(model_filename, text_encoder_filename, model_def, model_type, 
     with init_empty_weights(include_buffers=True):
         transformer = BriaFibo2Transformer2DModel(**config)
         encoder = FiboEncoder(encoder_config)
-        vae = FiboVAE()
     encoder.visual.rotary_pos_emb.reset_inv_freq()
     encoder.language_model.rotary_emb.reset_inv_freq()
     offload.load_model_data(transformer, model_filename, writable_tensors=False, default_dtype=torch.bfloat16)
     offload.load_model_data(encoder, text_encoder_filename, writable_tensors=False, default_dtype=torch.bfloat16,
                            fused_split_map=encoder.split_linear_modules_map)
     runtime.lookup_on_cpu(encoder.language_model.embed_tokens)  # the 0.7 GB token table stays in RAM: mmgp looks up the prompt's rows on the CPU
-    offload.load_model_data(vae, fl.locate_file("fibo2/flux2_vae_fp16.safetensors"), writable_tensors=False, default_dtype=None)
+    vae_file = "fibo2/flux2_vae_fp16.safetensors"
+    if model_def.get("mossfet"):
+        vae = FiboMOSSFETVAE.from_flux2(model_def, vae_file)
+    else:
+        with init_empty_weights(include_buffers=True):
+            vae = FiboVAE()
+        offload.load_model_data(vae, fl.locate_file(vae_file), writable_tensors=False, default_dtype=None)
     for module in (transformer, encoder, vae):
         module.eval().requires_grad_(False)
     tokenizer = AutoTokenizer.from_pretrained(str(Path(assets["tokenizer.json"]).parent), local_files_only=True, extra_special_tokens={})

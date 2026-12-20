@@ -572,6 +572,41 @@ def prefill_suffix_chunk(llm, seq: Sequence, chunk: list[int], processed: int, *
     seq.num_cached_tokens = seq.num_tokens if speculative else seq.num_tokens - 1
 
 
+def rewind_state_from_snapshot(snapshot):
+    """Keep immutable RAM state only. The token prefix and KV pages belong to the conversation."""
+    seq = snapshot["sequence"]
+    saved = snapshot.get("speculative_state")
+    return {
+        "context_id": snapshot["context_id"], "offset": len(seq["token_ids"]),
+        "num_prompt_tokens": seq["num_prompt_tokens"], "num_cached_tokens": seq["num_cached_tokens"],
+        "block_table": seq["block_table"], "linear_states": snapshot["linear_states"],
+        "position_states": snapshot.get("position_states"),
+        "speculative_state": None if saved is None else {
+            "mtp_cache_length": saved["mtp_cache"]["seq_length"], "draft": saved["draft"], "pending": saved["pending"],
+        },
+    }
+
+
+def _parked_rewind_prefix(parked, state):
+    """Use CPU views to transfer only retained pages. The block manager is
+    shortened by restore_rewind_state, exactly as with a resident sequence."""
+    from shared.llm_engines.snapshot_cache import cache_prefix
+    pages = len(state["block_table"])
+    kv = {name: cache_prefix(value, pages) for name, value in parked["kv_tensors"].items()}
+    # Paged MTP can share the same prefix views. Other drafters use rings or
+    # a sliding window and own the truncation in restore_speculative_rewind_state.
+    speculative = parked.get("speculative_state")
+    cache = speculative and speculative.get("mtp_cache")
+    if cache and "key_cache" in cache:
+        count = state["speculative_state"]["mtp_cache_length"]
+        prefix = dict(cache, seq_length=count)
+        for key in ("key_cache", "value_cache"):
+            prefix[key] = [None if layer is None else cache_prefix(layer, count) for layer in cache[key]]
+        speculative = dict(speculative, mtp_cache=prefix)
+    return dict(parked, kv_tensors=kv, kv_overlay=None, linear_states=state["linear_states"],
+                position_states=state["position_states"], speculative_state=speculative)
+
+
 class Qwen35AssistantRuntime:
     def __init__(self, model, debug_enabled: bool = False):
         self.model = model
@@ -1332,6 +1367,7 @@ class Qwen35AssistantRuntime:
         top_k: int | None,
         min_model_len: int | None = None,
         restore_snapshot: dict[str, Any] | None = None,
+        stream_callback=None,
     ) -> str:
         self._log(
             "Embedded decode request "
@@ -1347,7 +1383,7 @@ class Qwen35AssistantRuntime:
             with live_engine._llm.aside():
                 response = live_engine.generate_embedded(prompt_token_ids=[int(token_id) for token_id in prompt_token_ids], prompt_embeds=prompt_embeds, prompt_position_ids=prompt_position_ids,
                                                          max_tokens=int(max_new_tokens), temperature=temp, top_p=normalized_top_p, top_k=normalized_top_k, cfg_scale=1.0, seed=seed,
-                                                         use_tqdm=True, release_vram_after=False, ignore_eos=False, position_offset=int(position_offset or 0))
+                                                         use_tqdm=True, release_vram_after=False, ignore_eos=False, position_offset=int(position_offset or 0), stream_callback=stream_callback)
             cleaned = qwen35_text._clean_generated_text(chat_formats.decode_response(self.tokenizer, response, prompt_token_ids))
             self._log(f"Embedded decode response preview={self._format_preview(cleaned)}")
             return cleaned
@@ -1379,6 +1415,7 @@ class Qwen35AssistantRuntime:
                 release_vram_after=False,
                 ignore_eos=False,
                 position_offset=int(position_offset or 0),
+                stream_callback=stream_callback,
             )
             cleaned = qwen35_text._clean_generated_text(chat_formats.decode_response(self.tokenizer, response, prompt_token_ids))
             self._log(f"Embedded decode response preview={self._format_preview(cleaned)}")
@@ -1857,6 +1894,9 @@ class Qwen35AssistantRuntime:
             saved_tokens = previous["sequence"]["token_ids"]
             if seq.token_ids[:len(saved_tokens)] == saved_tokens:
                 reuse_tokens = max(0, len(saved_tokens) - 1)
+            elif len(seq.token_ids) < len(saved_tokens) and saved_tokens[:len(seq.token_ids)] == seq.token_ids:
+                # The shortened context after a rewind still owns the same prefix pages.
+                reuse_tokens = max(0, len(seq.token_ids) - 1)
         reuse_blocks = reuse_tokens // llm.config.kvcache_block_size
         if reuse_blocks and previous["sequence"]["block_table"][:reuse_blocks] != seq.block_table[:reuse_blocks]:
             reuse_tokens = reuse_blocks = 0
@@ -1925,27 +1965,48 @@ class Qwen35AssistantRuntime:
         seq = self._get_active_sequence()
         if seq is None:
             return None
+        if context_snapshot is not None:
+            return dict(rewind_state_from_snapshot(context_snapshot), token_ids=list(seq.token_ids))
         llm = self._get_live_llm()
         runner = llm.model_runner
         speculative_state = None
         if bool(getattr(self.model, "_prompt_enhancer_speculative_decoding", False)):
-            if context_snapshot is None:
-                speculative_state = runner.snapshot_speculative_rewind_state(seq.seq_id)
-            else:
-                saved = context_snapshot["speculative_state"]
-                speculative_state = {"mtp_cache_length": saved["mtp_cache"]["seq_length"], "draft": saved["draft"], "pending": saved["pending"]}
+            speculative_state = runner.snapshot_speculative_rewind_state(seq.seq_id)
         return {
             "context_id": seq._assistant_context_id,
             "token_ids": [int(token_id) for token_id in seq.token_ids],
             "num_prompt_tokens": int(seq.num_prompt_tokens),
             "num_cached_tokens": int(seq.num_cached_tokens),
             "block_table": [int(block_id) for block_id in seq.block_table],
-            "linear_states": context_snapshot["linear_states"] if context_snapshot is not None else self._snapshot_linear_states(),
-            "position_states": context_snapshot["position_states"] if context_snapshot is not None else self._snapshot_position_states(),
+            "linear_states": self._snapshot_linear_states(),
+            "position_states": self._snapshot_position_states(),
             "speculative_state": speculative_state,
         }
 
-    def restore_rewind_state(self, snapshot: dict[str, Any]) -> None:
+    def restore_checkpoint_prefix(self, state, parked, tokens):
+        """Try live pages first, then the parked prefix. A miss is replayed by Deepy."""
+        seq = self._get_active_sequence()
+        offset, blocks = state["offset"], state["block_table"]
+        def matches(ids, table):
+            return ids[:offset] == tokens and table[:len(blocks)] == blocks
+        live = seq is not None and seq._assistant_context_id == state["context_id"] and matches(seq.token_ids, seq.block_table)
+        if not live:
+            if parked is None or parked["context_id"] != state["context_id"]:
+                return False
+            saved = parked["sequence"]
+            if not matches(saved["token_ids"], saved["block_table"]):
+                return False
+            try:
+                self.restore_snapshot(_parked_rewind_prefix(parked, state))
+            except torch.OutOfMemoryError:
+                raise
+            except (RuntimeError, ValueError, KeyError) as exc:
+                self._log(f"Checkpoint pages unavailable, replaying the prompt: {exc}")
+                return False
+        self.restore_rewind_state(dict(state, token_ids=tokens), states_loaded=not live)
+        return True
+
+    def restore_rewind_state(self, snapshot: dict[str, Any], *, states_loaded=False) -> None:
         llm = self._get_live_llm()
         runner = llm.model_runner
         seq = self._get_active_sequence()
@@ -1958,6 +2019,12 @@ class Qwen35AssistantRuntime:
             raise RuntimeError("Assistant live context no longer contains the semantic-boundary prefix.")
         block_manager = llm.scheduler.block_manager
         kept_block_table = [int(block_id) for block_id in snapshot["block_table"]]
+        if seq.block_table[:len(kept_block_table)] != kept_block_table:
+            raise RuntimeError("The live KV pages no longer match the checkpoint.")
+        linear_modules = self._get_linear_state_modules()
+        linear_states = snapshot["linear_states"]
+        if len(linear_modules) != len(linear_states):
+            raise RuntimeError("Assistant semantic-boundary recurrent state layout changed.")
         for block_id in reversed(seq.block_table[len(kept_block_table):]):
             block = block_manager.blocks[int(block_id)]
             block.ref_count -= 1
@@ -1977,15 +2044,15 @@ class Qwen35AssistantRuntime:
                 del block_manager.hash_to_block_id[tail.hash]
             tail.hash = -1
             tail.token_ids = []
-        linear_modules = self._get_linear_state_modules()
-        linear_states = snapshot["linear_states"]
-        if len(linear_modules) != len(linear_states):
-            raise RuntimeError("Assistant semantic-boundary recurrent state layout changed.")
-        with torch.inference_mode():
-            for module, saved_state in zip(linear_modules, linear_states):
-                module.conv_state_buffer.copy_(saved_state["conv"])
-                module.recurrent_state_buffer.copy_(saved_state["recurrent"])
-            self._restore_position_states(snapshot.get("position_states"))
+        # A quantized cache's rolling overlay may contain rows from the discarded
+        # future. The next pass refills it from the retained KV body, as on a prefix hit.
+        seq.ring_high = 0
+        if not states_loaded:
+            with torch.inference_mode():
+                for module, saved_state in zip(linear_modules, linear_states):
+                    module.conv_state_buffer.copy_(saved_state["conv"])
+                    module.recurrent_state_buffer.copy_(saved_state["recurrent"])
+                self._restore_position_states(snapshot.get("position_states"))
         speculative_state = snapshot.get("speculative_state")
         if speculative_state is not None:
             runner.restore_speculative_rewind_state(seq.seq_id, speculative_state)

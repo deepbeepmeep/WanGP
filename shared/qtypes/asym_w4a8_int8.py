@@ -234,6 +234,27 @@ def _quantize_activation(input_2d):
     return quantized, scale.reshape(-1)
 
 
+ROUTED_INT8_INPUT = True
+
+
+def routed_linear(module, ids, x_list):
+    """Row-packed experts. Share a single rotation and INT8 activation across both banks."""
+    from . import routed_rows as rr
+    x = x_list.pop()
+    fuse = module.can_fuse(x)
+    out = x.new_empty(len(ids), module.n)
+    rotated = _rotate_activation(x, 256)
+    del x
+    xq, scale = rr._row_activation(rotated)
+    del rotated
+    if (fuse and "grouped" not in rr._DISABLED and 16 <= len(ids) <= 8192
+            and (module.n, module.k) in ((3072, 256), (256, 1536)) and module.factor.shape[0] == 64):
+        return rr.routed_projections.int8_project(
+            ids.contiguous(), xq, scale, module.packed, module.scales, module.factor, module.extra, module.gains,
+            module.factors, module.table, module.row_index, out, module.live, module.row_offsets, "prune" not in rr._DISABLED)
+    return module.project_rows(ids, xq, scale, module.table, out, fuse)
+
+
 def _workspace_rows(k, n):
     workspace_mb = max(1, int(os.environ.get("WAN2GP_W4A8_WORKSPACE_MB", "64")))
     max_rows = max(256, int(os.environ.get("WAN2GP_W4A8_WORKSPACE_ROWS", "2048")))
@@ -563,6 +584,25 @@ class _W4A8WgpRowProjection:
         return "wgp_w4a8", module.weight._convrot_group_size, module.out_features
 
     @staticmethod
+    def fused_form(module, rows):
+        """The W4 GEMM consumes the same rotated activations as INT8. Ask for the W4 path
+        explicitly, since the tuning decision for a small input can differ from INT8."""
+        from shared.kernels import int8_backend
+        backend = int8_backend._wgp
+        if not hasattr(backend, "rms_modulate_prepare") or not hasattr(backend, "known_path"):
+            return None
+        weight = module.weight
+        n, k = weight.shape
+        group = weight._convrot_group_size
+        path = backend.known_path(rows, n, k, group, device=weight._data.device, w4=True)
+        return ("wgp8", group, path) if path in ("block", "exact") else None
+
+    @staticmethod
+    def block_prepared(module, q, scales, dtype):
+        # A fused RowSource already supplied a WGPKernels Prepared, including its scales and optional low bytes.
+        return q
+
+    @staticmethod
     def prepare(module, x):
         from shared.kernels import int8_backend
         weight = module.weight
@@ -587,4 +627,4 @@ _W4A8_ROW_PROJECTION = _W4A8RowProjection()
 offload.register_row_projection(_W4A8_ROW_PROJECTION)
 offload.register_row_projection(_W4A8WgpRowProjection())  # registered last: asked first
 
-__all__ = ["AsymW4A8Int8WeightTensor", "QLinearAsymW4A8Int8", "convert_to_quanto", "detect"]
+__all__ = ["AsymW4A8Int8WeightTensor", "QLinearAsymW4A8Int8", "convert_to_quanto", "detect", "routed_linear"]

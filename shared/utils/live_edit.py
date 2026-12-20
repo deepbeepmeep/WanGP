@@ -17,7 +17,8 @@ def video_decoder_configs(*, avatar=False):
                  "The full Wan 2.2 VAE keeps finer details and takes longer. VAE Tiling applies to Tiny and full decoding.")
     if not avatar:
         help_text += "\n\n" + DECODER_RESIDENCY
-    return {"_id": "video_decoder", "_name": "Video Decoder", "_default_label": "LightVAE (Real Time)", "_infos": help_text,
+    label = "DBM LightVAE (Real Time)" if avatar else "LightVAE (Real Time)"
+    return {"_id": "video_decoder", "_name": "Video Decoder", "_default_label": label, "_infos": help_text,
             "tiny": {"name": "Tiny VAE (Fastest)", "video_decoder": "tiny"},
             "full": {"name": "Wan 2.2 VAE (Higher Quality)", "video_decoder": "full"}}
 
@@ -26,7 +27,7 @@ def vae_files(model_def):
     files = []
     decoder = model_def.get("video_decoder", "light")
     if decoder == "light":
-        files.append({"repoId": "DeepBeepMeep/Vidu-S3", "sourceFolderList": ["vidu_s3"], "fileList": [[LIGHT_DECODER]]})
+        files.append({"repoId": "DeepBeepMeep/Vidu-S3", "sourceFolderList": ["vidu_s3"], "fileList": [[model_def.get("light_decoder_file", LIGHT_DECODER)]]})
     if decoder == "tiny" or model_def.get("video_encoder", "wan") != "wan":
         from shared.tinyvae.decoder import REGISTRY
         checkpoint = REGISTRY["decoders"][TINY_VIDEO_VAE]

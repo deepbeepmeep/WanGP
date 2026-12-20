@@ -31,6 +31,8 @@ class _PairedValues:
     then carry that blend, so Sage still decides the total weight of the pair
     versus every other location. Only current rows participate, never history.
     """
+    live_values_only = True
+
     def __init__(self, paired, tokens):
         self.paired, self.tokens = paired, tokens
         self.pending = {}
@@ -194,13 +196,20 @@ class WearActBlock(WanAttentionBlock):
             if query is not None:
                 ops.rounded_norm_rope_(query, rope[:, -tokens:], interleaved=True)
 
-        def prefix(which, current, heads):
+        @attention_kit.rolling_prefix
+        def prefix(which, current, heads, *, pack=None):
             selected = slice(heads.start, heads.stop)
             record = video[:len(video)//2] if which == 1 else video[len(video)//2:]
             garment = bank[which - 1][None, text_len:, selected]
             if write is None:
-                current = append_history(garment, record, current, selected,
-                                         rope.shape[1] - tokens - patches, patches)
+                length = rope.shape[1] - tokens - patches
+                if length:  # The first window has a garment but no video bank yet.
+                    joined = attention_kit.join_history(current, heads, (record[0], record[1] if len(record) > 1 else None),
+                                                         [slice(0, length)], extra=(bank[which - 1][text_len:], None),
+                                                         rope=rope if which == 1 else None, interleaved=True, pack=pack)
+                    if joined is not None:
+                        return joined
+                current = append_history(garment, record, current, selected, length, patches)
             elif context is not None:
                 garment.copy_(current)
             else:

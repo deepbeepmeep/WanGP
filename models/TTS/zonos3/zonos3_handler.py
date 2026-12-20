@@ -90,8 +90,8 @@ class family_handler:
         # The LM runs once per 1/15 s of speech: streamed to the GPU at every frame it decoded 9.5 frames/s (measured with the dynamic
         # preload of profile 3), slower than real time. It stays whole in VRAM (1.7 GB) with every profile.
         # The decoder (355 MB) and the speaker encoder stay beside the LM: generate(audio_stream=...) decodes the speech while the LM
-        # generates it, and a generation calls no other model (no_model_swap). Graphs for the LM only: the decoder runs eagerly (its
-        # stream changes shapes at every call).
+        # generates it, and a generation calls no other model (no_model_swap). Ordinary TTS graphs only the LM. Avatar also enables
+        # the decoder graph for repeated fixed-size streaming batches.
         offload_def = {"pipe": {"transformer": pipeline.transformer, "vae": pipeline.vae, "speaker_encoder": pipeline.speaker_encoder},
                        "cudaGraphs": ["transformer"] if lm_features.graphs else False, "budgets": {"transformer": 0},
                        "coTenantsMap": {"transformer": ["vae", "speaker_encoder"], "vae": ["transformer", "speaker_encoder"], "speaker_encoder": ["transformer", "vae"]}}

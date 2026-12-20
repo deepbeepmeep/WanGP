@@ -1,4 +1,9 @@
+import os
+
 H3_PHASE_2_NOISE_LEVEL_START_DEFAULT = 0.9035
+REFVSR_LORA_KEY = "minimax_h3_refvsr_lora"
+REFVSR_ADAPTER = "taomate_refvsr_1550_adapter_bf16.safetensors"
+REFVSR_UPSAMPLER = "taomate_refvsr_1550_upsampler_bf16.safetensors"
 H3_REGENERATE_LORA = "open_h3_regenerate_2k_lora.safetensors"
 # Open-H3-Regenerate-2K-IC: a Ref2VA LoRA that regenerates the phase-1 draft, kept in context as a reference video, at the phase-2 size
 H3_REGENERATE_IC_LORA = "open_h3_regenerate_2k_ic_lora_bf16.safetensors"
@@ -60,3 +65,31 @@ TEXT_ENCODER_FOLDER = "Qwen3-VL-32B-Instruct"
 # PDD students: 32 heads on the fine grid, fused 4 per step (8 steps)
 PDD_NUM_STEPS = 32
 PDD_BLOCK_SIZE = 4
+
+
+def h3_selected_lora(loras_selected, loras_slists, name, phase):
+    """(path, multiplier) of the selected LoRA file `name` in phase 1 or 2, (None, 0.0) when it is not selected."""
+    if loras_slists is None:
+        return None, 0.0
+    for index, lora in enumerate(loras_selected or ()):
+        path = str(lora).split("|", 1)[0]
+        if os.path.basename(path).lower() == name:
+            multiplier = loras_slists[f"phase{phase}"][index]
+            values = set(multiplier) if isinstance(multiplier, list) else {multiplier}
+            if len(values) > 1:
+                raise ValueError(f"The LoRA '{name}' takes one multiplier per phase")
+            return path, float(values.pop())
+    return None, 0.0
+
+
+def refvsr_phase_2(settings):
+    """Match the same adapter and multipliers at preflight as at the phase switch."""
+    from shared.utils.loras_mutipliers import parse_loras_multipliers
+
+    loras = settings.get("activated_loras") or []
+    if not any(os.path.basename(str(lora).partition("|")[0]).lower() == REFVSR_ADAPTER for lora in loras):
+        return False
+    _, slists, error = parse_loras_multipliers(settings.get("loras_multipliers") or "", len(loras), 1, nb_phases=2)
+    if error:
+        raise ValueError(error)
+    return bool(h3_selected_lora(loras, slists, REFVSR_ADAPTER, 2)[1])

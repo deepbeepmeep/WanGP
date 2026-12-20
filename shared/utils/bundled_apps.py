@@ -4,18 +4,17 @@ import functools
 
 from shared.utils.config_store import config_lock, write_config
 
-AVATAR_MIN_VRAM_GB = 16  # the Avatar runs live from 16 GB (4-bit weights, DLSS below 24 GB): below, it stays an app to enable by hand
+SOULMANCER_MIN_VRAM_GB = 10  # Below this, Soulmancer remains available to enable manually.
 
 
 @functools.cache
 def _featured_apps():
     from shared.deepy.onboarding import reported_vram
-    return ("media_flow", "showrunner") + (("avatar",) if reported_vram() >= AVATAR_MIN_VRAM_GB else ())
+    return ("media_flow", "showrunner") + (("soulmancer",) if reported_vram() >= SOULMANCER_MIN_VRAM_GB else ())
 
 
 class _FeaturedApps:
-    """The included apps WanGP offers on its own (enabled once, then kept or removed by the user), known at first use, after startup: the
-    Avatar on GPUs of AVATAR_MIN_VRAM_GB and more."""
+    """Apps offered once at startup, including Soulmancer on supported GPUs."""
 
     def __contains__(self, plugin_id):
         return plugin_id in _featured_apps()

@@ -3,6 +3,7 @@
 from typing import List, Optional
 
 import torch
+from tqdm import tqdm
 
 from .gguf import (GGUFFirstRowsLinear, GGUFWeightTensor, PrismQuantizationType, QLinearGGUF, QEmbedding,
                    _gguf_get_index, _gguf_cuda_module)
@@ -116,6 +117,18 @@ class PrismLinear(QLinearGGUF):
         return QLinearGGUF.forward(self, self.prism_transform(input))
 
 
+class LoyalLinear(QLinearGGUF):
+    """The source weights fold D H, so the input signs follow the normalized Hadamard."""
+    def forward(self, input):
+        weight = self.weight
+        if input.is_cuda and weight._data.is_cuda:
+            output = _gguf_cuda_module().tq1_linear(
+                input.to(self._gguf_default_dtype), weight._data, self.prism_transform.signs, self.out_features
+            )
+            return output if self.bias is None else output.add_(self.bias.to(output.dtype))
+        return QLinearGGUF.forward(self, self.prism_transform(input))
+
+
 class PrismEmbedding(QEmbedding):
     def forward(self, input):
         raw = self.weight._data
@@ -158,9 +171,10 @@ def get_prism_metadata(path):
         tensors = {t.name: t for t in index.tensor_infos}
         if folded - tensors.keys():
             raise ValueError("Prism Hadamard metadata references missing weights.")
-        missing = {t.name for t in index.tensor_infos if t.tensor_type == PrismQuantizationType.PTQ1_0} - folded
+        quant = "TQ1_0" if metadata.get("prism.hadamard.sign_mode") == "explicit-post" else "PTQ1_0"
+        missing = {t.name for t in index.tensor_infos if t.tensor_type.name == quant} - folded
         if missing:
-            raise ValueError(f"PTQ1_0 weights have no Hadamard metadata: {sorted(missing)}")
+            raise ValueError(f"{quant} weights have no Hadamard metadata: {sorted(missing)}")
     return metadata
 
 
@@ -228,13 +242,21 @@ def prepare_prism_gdn_layout(model, metadata):
 
 def install_prism_transforms(model, metadata):
     """Called after compatible projection fusions and before MMGP profiling."""
+    post = metadata.get("prism.hadamard.sign_mode") == "explicit-post"
     expected = dict(version=1, block_size=1024, transform="normalized-sylvester-walsh-hadamard",
-                    axis="input-last-dimension", sign_mode="explicit")
+                    axis="input-last-dimension", sign_mode="explicit-post" if post else "explicit")
     for key, value in expected.items():
         if metadata.get("prism.hadamard." + key) != value:
             raise ValueError(f"Unsupported Prism Hadamard {key}: {metadata.get('prism.hadamard.' + key)!r}")
     native = _gguf_cuda_module()
-    if native is None or not native.supports_linear_qtype_name("PTQ1_0") or not callable(getattr(native, "prism_hadamard", None)):
+    if post:
+        if not callable(getattr(native, "tq1_linear", None)) or not callable(getattr(native, "require_tq1", None)):
+            raise RuntimeError("Loyal 6GB requires WanGP llamacpp-gguf-cuda 1.0.36 or newer with precompiled TQ1_0 kernels.")
+        try:
+            native.require_tq1()
+        except (OSError, AttributeError) as error:
+            raise RuntimeError(f"Could not load the GGUF TQ1_0 library for Loyal 6GB. Install the wheel for your PyTorch build. {error}") from error
+    elif native is None or not native.supports_linear_qtype_name("PTQ1_0") or not callable(getattr(native, "prism_hadamard", None)):
         raise RuntimeError("Bonsai PTQ1_0 requires WanGP llamacpp-gguf-cuda 1.0.22 or newer, including Prism Hadamard kernels.")
     widths = metadata["prism.hadamard.sign_widths"]
     values = metadata["prism.hadamard.sign_values"]
@@ -250,9 +272,8 @@ def install_prism_transforms(model, metadata):
     installed = set()
     for inverse, key in ((False, "weight_names"), (True, "inverse_weight_names")):
         names = list(metadata.get("prism.hadamard." + key, []))
-        if getattr(model, "mtp", None) is not None:
-            # Draft matrices are unrotated Q8; only its shared target embedding
-            # and head carry the target's folded Hadamard representation.
+        if getattr(model, "mtp", None) is not None and ("token_embd.weight" if inverse else "output.weight") in names:
+            # Only shared matrices inherit a target transform. Loyal has unrotated embeddings and head.
             names.append("mtp.embed_tokens.weight" if inverse else "mtp.lm_head.weight")
         if len(names) != len(set(names)):
             raise ValueError(f"Duplicate Prism Hadamard {key}.")
@@ -285,16 +306,19 @@ def install_prism_transforms(model, metadata):
                 block = model.get_submodule(module_name.rsplit(".", 1)[0])
                 if not getattr(block, "_prism_gdn_grouped", False):
                     grouped_shape = (block.num_k_heads, block.num_v_heads // block.num_k_heads, block.head_v_dim)
-            module.prism_transform = PrismHadamard(signs[width], inverse, grouped_shape)
+            if post and (inverse or grouped_shape[0] or getattr(module.weight._tensor_type, "name", "") != "TQ1_0"):
+                raise ValueError(f"Unsupported explicit-post transform for {module_name}")
+            module.prism_transform = PrismHadamard(signs[width], inverse or post, grouped_shape)
+            linear = LoyalLinear if post else PrismLinear
             module._prism_decode_enabled = False
             if is_router:
-                module._router_forward_impl = PrismLinear.forward
+                module._router_forward_impl = linear.forward
             else:
-                module.__class__ = PrismEmbedding if inverse else PrismLinear
+                module.__class__ = PrismEmbedding if inverse else linear
             installed.add(module_name)
     for name, module in model.named_modules():
         weight = getattr(module, "weight", None)
-        if isinstance(weight, GGUFWeightTensor) and weight._tensor_type == PrismQuantizationType.PTQ1_0 and name not in installed:
-            raise ValueError(f"PTQ1_0 weight has no activation transform: {name}")
+        if isinstance(weight, GGUFWeightTensor) and weight._tensor_type.name in ("PTQ1_0", "TQ1_0") and name not in installed:
+            raise ValueError(f"{weight._tensor_type.name} weight has no activation transform: {name}")
     preserve_checkpoint_dtypes(model)
-    print(f"[GGUF][Prism] Installed {len(installed)} Hadamard transforms with native CUDA kernels.")
+    tqdm.write(f"[GGUF][Prism] Installed {len(installed)} Hadamard transforms with native GPU kernels.")

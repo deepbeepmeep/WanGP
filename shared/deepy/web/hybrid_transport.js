@@ -75,6 +75,13 @@
     }
     function catalog(state) {
       WAC.consumePayload({type: 'session_catalog', sessions: state.sessions, active_session_id: state.active_session_id, multi_session_enabled: state.multi_session});
+      const title = document.querySelector('#assistant_chat_html .chat__plugin-session');
+      if (state.plugin_session) {
+        const label = title || document.createElement('div');
+        label.className = 'chat__plugin-session';
+        label.textContent = label.title = state.active_session_title;
+        if (!title) WAC.shell()?.prepend(label);
+      } else title?.remove();
     }
     function restoring(value) {
       restoration = value;
@@ -120,7 +127,12 @@
       unauthorized: () => {unauthorized = true; notice('Sign in to the Web app, then return here.', true);},
     });
     WAC.saveDisplaySettings = values => transport.request('display-settings', values);
-    WAC.requestCanonicalSync = () => {transport.request('state').then(state => WAC.consumePayload(state.chat)).catch(error => showError(error.notification || error.message)); return true;};
+    WAC.requestCanonicalSync = (opening = false) => WAC.recoverChat(transport.request('chat'), (chat, state) => {
+      WAC.consumePayload(chat);
+      catalog(state);
+      if (opening && state.plugin_session && WAC.dockOpen) WAC.scrollToBottomAfterLayout();
+    }, error => showError(error.notification || error.message));
+    WAC.onChatOpen = () => WAC.requestCanonicalSync(true);
     WAC.submitRequest = async (text, id, steering = false) => {
       WAC.clearRequestInput(text);
       try {await WAC.waitForChatUpload(); WAC.acceptRestorationSubmission(id, await transport.request('messages', {text, submission_id: id, steering}));}

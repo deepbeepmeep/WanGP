@@ -4,7 +4,7 @@
   const endpoint = new URL('.', document.currentScript.src).href.slice(0, -1);
   let panel, badge, owner, report, timer, request = 0;
   const running = r => ['armed', 'running'].includes(r?.status);
-  const pendingPlayback = r => r?.mode === 'next' && r.status === 'done' && r.owner === 'Avatar' && !r.sections['Browser playback (ms)'];
+  const pendingPlayback = r => r?.mode === 'next' && r.status === 'done' && r.owner === 'Soulmancer' && !r.sections['Browser playback (ms)'];
   const el = key => panel.querySelector('[data-part="' + key + '"]');
 
   function text(r) {
@@ -36,7 +36,9 @@
     el('copy').disabled = el('export').disabled = el('json').disabled = !r?.id;
     el('progress').hidden = !busy;
     el('status').textContent = pendingPlayback(r) && Date.now() < waitUntil ? 'Waiting for browser playback' : r?.step || 'Ready';
-    el('message').textContent = '';
+    el('message').textContent = pendingPlayback(r)
+      ? 'This report only has server timings so far. For stutters, let the first speaker finish and wait for Browser playback before downloading.'
+      : '';
     if (r?.id && (r.revision !== report?.revision || r.id !== report?.id)) {
       el('report').textContent = text(r);
       if (r.id !== report?.id) el('report').scrollTop = 0;
@@ -71,7 +73,7 @@
   let waitUntil = 0;
 
   function create() {
-    const avatar = owner === 'Avatar';
+    const soulmancer = owner === 'Soulmancer';
     const style = document.createElement('style');
     style.textContent = `
       #performance-test { color-scheme:light dark; font:14px/1.45 system-ui,sans-serif; width:min(750px,94vw); max-width:94vw; padding:0;
@@ -105,8 +107,8 @@
     panel.setAttribute('aria-label', owner + ' Performance Diagnostics');
     panel.innerHTML = `
       <header>${owner} Performance Diagnostics<button type="button" style="margin-left:auto" data-part="close">Close</button></header>
-      <p>Quick tests local Deepy prompt processing, decoding and GPU handoff${avatar ? ', then ZONOS, directions and video using a built-in character' : ''}. Full adds a longer context and a comparison with speculation off when available${avatar ? ', plus single reads, 15 seconds of speech and a portrait change' : ''}.</p>
-      <p>Isolated tests require an idle session. They use saved settings, may load checkpoints and release tested models afterward. Diagnose Next Reply measures a live ${avatar ? 'first speaking line' : 'turn'} instead. Reports omit prompts, replies, files and media.</p>
+      <p>Quick tests local Deepy prompt processing, decoding and GPU handoff${soulmancer ? ', then ZONOS, directions and video using a built-in character' : ''}. Full adds a longer context and a comparison with speculation off when available${soulmancer ? ', plus single reads, 15 seconds of speech and a portrait change' : ''}.</p>
+      <p>Isolated tests require an idle session. They use saved settings, may load checkpoints and release tested models afterward. Diagnose Next Reply measures a live ${soulmancer ? 'first speaking line' : 'turn'} instead. Reports omit prompts, replies, files and media.</p>
       <div class="test-line"><button data-test="quick">Quick Diagnosis</button><button data-test="full">Full Diagnosis</button><button data-test="next">Diagnose Next Reply</button></div>
       <div class="test-line"><span data-part="status" role="status">Ready</span><button hidden data-part="stop">Cancel Test</button><progress hidden data-part="progress" aria-label="Running test"></progress></div>
       <div role="alert" data-part="message"></div>
@@ -162,7 +164,7 @@
   document.addEventListener('click', event => {
     const btn = event.target.closest?.('[data-performance-diagnostics]');
     if (!btn) return;
-    owner = btn.dataset.performanceDiagnostics === 'Avatar' ? 'Avatar' : 'Deepy';
+    owner = btn.dataset.performanceDiagnostics === 'Soulmancer' ? 'Soulmancer' : 'Deepy';
     open();
   });
 })();

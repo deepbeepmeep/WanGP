@@ -9,6 +9,7 @@ import torch
 from tqdm import tqdm
 
 from postprocessing.face_refiner.bridge import PrivateRuntime, model_step_callback
+from postprocessing.h3_windows import FRAME_OFFSET, MAX_WINDOW_FRAMES, TEMPORAL_STRIDE
 from shared.utils.audio_video import slice_audio_window
 
 
@@ -16,9 +17,6 @@ RUNTIME_NAME = "H3 Face Refiner"
 DEFAULT_MODEL_TYPE = "minimax_h3_ref2va_pruned"
 DEFAULT_WINDOW_FRAMES = 362
 DEFAULT_WINDOW_OVERLAP = 18
-MAX_WINDOW_FRAMES = 362
-TEMPORAL_STRIDE = 17
-FRAME_OFFSET = 5
 MIN_WINDOW_FRAMES = FRAME_OFFSET + TEMPORAL_STRIDE
 DEFAULT_AUDIO_SAMPLE_RATE = 32000
 TEXT_ENCODER_CONFIG = "gguf_q4_k_m"

@@ -511,6 +511,8 @@ class LiveFeed(LiveMicrophone):
         self._whole_line = self._pending_line = self._reading_line = None
         self._first_in_line = False
         self.batch_start = 0  # read index starting the current GPU turn
+        self.joint_reads = False  # producer hint for the next turn, set by models that can share a weight load
+        self.opening_silence = 0  # producer guarantees this many silent reads before accepting audio
         # A listener can request a timeline for this read only. The model takes it on return from read().
         self.chunk_timing = None
         with _feeds_lock:
@@ -544,6 +546,11 @@ class LiveFeed(LiveMicrophone):
             dropped, self._pending = sum(piece.shape[1] for piece in self._pending), []
             self._whole_line = self._pending_line = self._reading_line = None
         return dropped / self.rate
+
+    @property
+    def reading_line(self):
+        """Whether the current read belongs to a tagged line of speech."""
+        return self._reading_line is not None
 
     @property
     def pending_seconds(self):
@@ -598,6 +605,9 @@ class LiveFeed(LiveMicrophone):
         return sum(work[:-1]) / (len(work) - 1) if len(work) >= 3 else None
 
     def _available(self, samples):
+        if (0 < self.reads < self.opening_silence and self.reads == self._silent and not self._closed
+                and not self._pending and not self._speech_open and not self._rest and self.lead is None):
+            return True
         if self._closed or self._reading_line is None or self._pending_line is not self._reading_line:
             return False
         if self._whole_line is not None:
@@ -1408,6 +1418,7 @@ class LiveStream:
         self.controls, self.reference_images, self._instructions = controls, list(references), []
         self.on_take = None  # on_take(batches): called as the model takes instructions (after its read of the chunk they start at)
         self.on_publish = None  # on_publish(times): called as the model publishes frames (their times)
+        self.on_pixels = None  # optional observer of borrowed CPU frames and their times, before JPEG encoding
         self.viewer_paces = False  # a timestamped client can own its audio and video playout clock
         self._batch_start = None
         self.camera_preview = None  # optional per-update playout ("smooth") or newest frame only ("latest")
@@ -1503,6 +1514,8 @@ class LiveStream:
         self._published += len(frames)
         if self.on_publish is not None:
             self.on_publish(times)
+        if self.on_pixels is not None:
+            self.on_pixels(frames, times)
         lines = None
         if self.stats is not None:
             self.stats.publish(list(times))

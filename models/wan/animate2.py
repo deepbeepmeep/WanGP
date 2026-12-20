@@ -5,7 +5,6 @@ import torch
 from shared import attention_kit
 from shared.attention import pay_attention
 from shared.kernels import ops as kernels
-from .modules import model as wan_model  # partially initialized here when model.py imports this module: used at call time only
 from .modules.posemb_layers import apply_rotary_emb, apply_rotary_emb_single
 
 
@@ -65,6 +64,7 @@ def _generation_attention(qkv_list, ref_kv_list, frames, tokens_per_frame, log_s
 
 
 def _modulated_self_attention_input(block, x, e):
+    from .modules import model as wan_model
     dtype = x.dtype
     e = wan_model.frame_modulation(block.modulation.weight, e.to(x))
     x_mod = wan_model.modulate_frames(x, block.norm1, e[0], e[1]).to(block.self_attn.q.weight.dtype)
@@ -100,6 +100,7 @@ def _reference_kv(block, x, e, freqs):
 
 
 def _post_attention_block(block, x_handoff, attention_handoff, e, context, grid_sizes, dtype):
+    from .modules import model as wan_model
     x = x_handoff[0]
     x_handoff.clear()
     attention_output = attention_handoff[0]

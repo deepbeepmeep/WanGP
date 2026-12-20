@@ -4,6 +4,16 @@
 DEFAULT_PORT = 8000
 
 
+def agent_workspace_mode(config):
+    """Resolve the legacy automatic choice independently of user gallery storage."""
+    mode = config.get('mcp_workspace_mode', 'auto')
+    if mode == 'auto':
+        return 'per_agent'
+    if mode not in ('per_agent', 'shared'):
+        raise ValueError('Invalid MCP workspace assignment mode.')
+    return mode
+
+
 def server_port(value):
     """Validate a port supplied by the configuration UI, JSON or command line."""
     try:

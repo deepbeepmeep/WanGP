@@ -110,6 +110,9 @@ class CodexBackend:
         self._turn_usage_start: dict[str, int] = {}
         self._temp_dir = tempfile.TemporaryDirectory(prefix="wangp-codex-")
 
+    def can_resume(self) -> bool:
+        return bool(self._thread_id and self._process is not None and self._process.poll() is None)
+
     def _start(self) -> None:
         if self._process is not None and self._process.poll() is None:
             self._ensure_authenticated()

@@ -1,4 +1,5 @@
 import contextlib
+import weakref
 from collections.abc import Callable
 from enum import Enum
 
@@ -171,9 +172,6 @@ class LTXModel(torch.nn.Module):
         self.norm_out = torch.nn.LayerNorm(self.inner_dim, elementwise_affine=False, eps=norm_eps)
         self.proj_out = torch.nn.Linear(self.inner_dim, out_channels)
 
-    def _keyframes_embedding(self) -> torch.Tensor | None:
-        return getattr(self, "keyframes_abs_pos_embedding", None)
-
     def _init_audio(
         self,
         in_channels: int,
@@ -236,6 +234,12 @@ class LTXModel(torch.nn.Module):
     ) -> None:
         """Initialize preprocessors for LTX."""
 
+        # Look up the current parameter after offload without owning the transformer.
+        model = weakref.proxy(self)
+
+        def keyframes_embedding() -> torch.Tensor | None:
+            return getattr(model, "keyframes_abs_pos_embedding", None)
+
         if self.model_type.is_video_enabled() and self.model_type.is_audio_enabled():
             self.video_args_preprocessor = MultiModalTransformerArgsPreprocessor(
                 patchify_proj=self.patchify_proj,
@@ -255,7 +259,7 @@ class LTXModel(torch.nn.Module):
                 rope_type=self.rope_type,
                 av_ca_timestep_scale_multiplier=self.av_ca_timestep_scale_multiplier,
                 prompt_adaln=getattr(self, "prompt_adaln_single", None),
-                keyframes_embedding_provider=self._keyframes_embedding,
+                keyframes_embedding_provider=keyframes_embedding,
             )
             self.audio_args_preprocessor = MultiModalTransformerArgsPreprocessor(
                 patchify_proj=self.audio_patchify_proj,
@@ -290,7 +294,7 @@ class LTXModel(torch.nn.Module):
                 positional_embedding_theta=self.positional_embedding_theta,
                 rope_type=self.rope_type,
                 prompt_adaln=getattr(self, "prompt_adaln_single", None),
-                keyframes_embedding_provider=self._keyframes_embedding,
+                keyframes_embedding_provider=keyframes_embedding,
             )
         elif self.model_type.is_audio_enabled():
             self.audio_args_preprocessor = TransformerArgsPreprocessor(

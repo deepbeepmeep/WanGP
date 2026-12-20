@@ -215,7 +215,7 @@ def render_shell_html(deepy_type: str = "", sessions: list[dict[str, Any]] | Non
 
 
 def render_stats_html() -> str:
-    return f"<div id='{STATS_ID}' class='chat__stats' aria-hidden='true'><span class='chat__input-helper' aria-hidden='true'>Press Enter to Queue Requests / CTRL Enter to Steer Deepy</span><span class='chat__stats-text'></span></div>"
+    return f"<div id='{STATS_ID}' class='chat__stats' aria-hidden='true'><span class='chat__input-helper' aria-hidden='true'>Enter to Queue / Ctrl+Enter to Steer Deepy</span><span class='chat__stats-text'></span></div>"
 
 
 def render_launcher_html() -> str:
@@ -238,6 +238,12 @@ def render_settings_launcher_html() -> str:
 
 def get_css() -> str:
     return '\n'.join((Path(__file__).with_name("web") / name).read_text(encoding="utf-8") for name in ('chat.css', 'workspaces.css', 'workspace_viewer.css', 'app_player.css'))
+
+
+def embed_plugin_chat(page: str) -> str:
+    """Provide mountDeepyChat in a plugin page without a plugin-specific asset route."""
+    script = (Path(__file__).with_name("web") / "plugin_chat.js").read_text(encoding="utf-8")
+    return page.replace("<!-- DEEPY CHAT -->", f"<script>{script}</script>")
 
 
 def get_javascript() -> str:
@@ -358,13 +364,15 @@ def build_pending_upload_event(session) -> str:
     return _event_payload({'type': 'pending_uploads', 'pending_uploads': pending_uploads(session)}, session, _touch_chat(session))
 
 
-def build_sync_event(session, status: dict[str, Any] | None | object = _UNSET, stats: dict[str, Any] | None = None, acknowledged_submission_ids: list[str] | tuple[str, ...] | None = None) -> str:
+def build_sync_event(session, status: dict[str, Any] | None | object = _UNSET, stats: dict[str, Any] | None = None, acknowledged_submission_ids: list[str] | tuple[str, ...] | None = None, *, snapshot=False) -> str:
     if status is _UNSET:
         status = getattr(session, "chat_status", None)
     status = _control_aware_status(session, status)
-    session.chat_status = status
+    if not snapshot:
+        session.chat_status = status
     while True:
         revision = int(session.chat_revision or 0)
+        sequence = session.chat_event_sequence if snapshot else None
         messages = [_render_message_payload(record) for record in list(session.chat_transcript) if _message_has_renderable_output(record)]
         if revision == int(session.chat_revision or 0):
             break
@@ -377,7 +385,7 @@ def build_sync_event(session, status: dict[str, Any] | None | object = _UNSET, s
         event["stats"] = stats
     if acknowledged_submission_ids is not None:
         event["acknowledged_submission_ids"] = [str(submission_id or "").strip() for submission_id in acknowledged_submission_ids if str(submission_id or "").strip()]
-    return _event_payload(event, session, revision)
+    return _event_payload(event, session, revision, sequence=sequence)
 
 
 def _queued_tail_insert_index(session) -> int:
@@ -426,11 +434,24 @@ def add_user_message(session, text: str, queued: bool = False, client_submission
     return record["id"], _message_upsert_event(session, record, revision)
 
 
+def set_plugin_chat_name(session, name: str) -> bool:
+    """Keep the caller's card label independent of the character(s) in the system prompt."""
+    session.plugin_chat_name = name
+    changed = False
+    for record in session.chat_transcript:
+        if record.get("role") == "assistant" and record.get("author") not in ("System", name):
+            record["author"] = name
+            changed = True
+    if changed:
+        _touch_chat(session)
+    return changed
+
+
 def create_assistant_turn(session) -> str:
     record = {
         "id": _next_message_id(session, "assistant"),
         "role": "assistant",
-        "author": str(session.assistant_name or "").strip() or "Deepy",  # a session with its own name (session_identity)
+        "author": getattr(session, "plugin_chat_name", "") or str(session.assistant_name or "").strip() or "Deepy",
         "created_at": _time_label(),
         "blocks": [],
         "attachments": [],
@@ -472,6 +493,12 @@ def build_user_model_message(session, text: str, *, toolbox=None) -> dict[str, A
         )
     runtime_context_getter = getattr(toolbox, "get_runtime_context", None)
     runtime_context = runtime_context_getter() if callable(runtime_context_getter) else ""
+    if turn and turn.get("generation_notification"):
+        runtime_context = "\n".join(filter(None, (runtime_context, turn["generation_notification"])))
+    if getattr(session, "plugin_turn_state", None):
+        state = "Plugin state: " + session.plugin_turn_state.replace("<", "\\u003c")
+        runtime_context = "\n".join(filter(None, (runtime_context, state)))
+        session.plugin_turn_state = None
     if runtime_context:
         message["model_content"] = f"<wangp_runtime_update>\nHidden WanGP runtime state.\n{runtime_context}\n</wangp_runtime_update>\n\n{message.get('model_content', message['content'])}"
     return message
@@ -679,6 +706,9 @@ def update_tool_call(session, message_id: str, tool_id: str, status: str | None 
 
 def complete_tool_call(session, message_id: str, tool_id: str, result: dict[str, Any]) -> str | None:
     status = str((result or {}).get("status", "")).strip().lower()
+    if status == "suspended" and session.pending_summon:
+        session.pending_summon.card = (message_id, tool_id)
+        return update_tool_call(session, message_id, tool_id, status="running", result=result, status_text="Suspended")
     failed = status in {"error", "failed"}
     return update_tool_call(session, message_id, tool_id, status="interrupted" if status == "interrupted" else ("error" if failed else "done"), result=result, status_text="Interrupted" if status == "interrupted" else ("Error" if failed else "Done"))
 
@@ -754,6 +784,11 @@ def _block_index(record: dict[str, Any], block_id: str) -> int:
 
 def _block_upsert_event(session, record: dict[str, Any], block: dict[str, Any], revision: int) -> str:
     block_type = str(block.get("type", "markdown"))
+    # A fast tool can finish before the plugin next reads the transcript.
+    if block_type == "tool" and block.get("status") == "running" and not block.get("request_pending"):
+        starts = getattr(session, "plugin_tool_starts", None)
+        if starts is not None:
+            starts.setdefault(block["id"], dict(block))
     return _event_payload({
         "type": "upsert_block",
         "message_id": str(record.get("id", "")),
@@ -1228,7 +1263,7 @@ def _time_label() -> str:
     return time.strftime("%H:%M")
 
 
-def _event_payload(event: dict[str, Any], session=None, revision: int | None = None) -> str:
+def _event_payload(event: dict[str, Any], session=None, revision: int | None = None, *, sequence=None) -> str:
     payload = dict(event)
     if payload.get("status"):
         payload["status"] = {**payload["status"], "text": _clean_display_filename(str(payload["status"]["text"]))}
@@ -1237,9 +1272,10 @@ def _event_payload(event: dict[str, Any], session=None, revision: int | None = N
         payload["revision"] = int(session.chat_revision if revision is None else revision)
         # Status/stats can be coalesced away and are not transcript mutations.
         if event["type"] not in {"status", "stats", "session_catalog", "session_resume_ready"}:
-            session.chat_event_sequence = int(getattr(session, "chat_event_sequence", 0) or 0) + 1
-            payload["sequence"] = session.chat_event_sequence
-            payload["sequence_start"] = session.chat_event_sequence
+            # A snapshot read by one window cannot consume an event number in the other windows.
+            if sequence is None:
+                session.chat_event_sequence = sequence = int(getattr(session, "chat_event_sequence", 0) or 0) + 1
+            payload["sequence"] = payload["sequence_start"] = sequence
         if event["type"] in {"sync", "status", "reset"}:
             turn = getattr(session, "current_turn", None)
             durations = getattr(session, "chat_turn_durations", {})
@@ -1831,6 +1867,8 @@ def _render_collapse_button(label: str) -> str:
 
 def _compose_message_payload(record: dict[str, Any], body_html: str, copy_text: str) -> dict[str, Any]:
     role = str(record.get("role", "assistant"))
+    author = "You" if role == "user" else str(record.get("author") or "Deepy")
+    named = " chat__avatar--named" if author not in ("You", "Deepy", "System") else ""
     badge_text = str(record.get("badge", "")).strip()
     end_badge_text = str(record.get("end_badge", "")).strip()
     badge_html = "" if len(badge_text) == 0 else f"<span class='chat__badge'>{html.escape(badge_text)}</span>"
@@ -1840,7 +1878,7 @@ def _compose_message_payload(record: dict[str, Any], body_html: str, copy_text: 
     end_badge_html = "" if len(end_badge_text) == 0 else f"<div class='chat__message-end'><span class='chat__message-end-badge'>{html.escape(end_badge_text)}</span></div>"
     card_html = (
         f"<article class='chat__message chat__message--{html.escape(role)}' data-message-id='{html.escape(str(record.get('id', '')))}'>"
-        f"<div class='chat__avatar'>{html.escape('You' if role == 'user' else str(record.get('author') or 'Deepy'))}</div>"
+        f"<div class='chat__avatar{named}'>{html.escape(author)}</div>"
         f"<div class='chat__message-card'>"
         f"<div class='chat__meta'>"
         f"<div class='chat__meta-left'>{badge_html}</div>"

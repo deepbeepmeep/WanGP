@@ -98,7 +98,10 @@ def _sagegp_dense_core(device, dtype, batch, queries, keys, heads, kv_heads, dim
     if (_fp4_scores is not None and quality == "fast" and not split_keys
             and _fp4_scores.eligible(device, dtype, batch, queries, keys, heads, kv_heads, dim)):
         return _fp4_scores
-    if (_precise is not None and quality == "regular" and not split_keys and queries > 8192 and _routed.supported(device, dtype)
+    # At 3k-8k rows the Precise schedule also pays for packing. Its sampled centering differs
+    # from Sage2's full mean, so retain the original cutoff under Preserve Precision.
+    if (_precise is not None and quality == "regular" and not split_keys
+            and (queries > 8192 or (queries >= 3072 and kernel_policy.allow_approximate())) and _routed.supported(device, dtype)
             and _precise.eligible(batch, queries, keys, heads, kv_heads, dim, dtype)):
         return _precise
     if (_routed is not None and quality in ("adaptive", "fast")
@@ -128,6 +131,16 @@ def prefix_staged(staged, device, dtype, head_dim, batch):
         return staged
     from shared import sagegp_prefix
     return (sagegp_prefix, sagegp_prefix.prefix_settings(None, device, False)) if sagegp_prefix.eligible(device, dtype, head_dim, batch) else staged
+
+
+def joined_prefix_staged(staged, device, dtype, queries, heads, kv_heads, dim, batch):
+    """Plain body of a joined cache or masked suffix. Never send the masked portion to the dense Precise kernel."""
+    from shared.kernels import kernel_policy
+    if (staged is None or staged[0] is not sage2_core or not kernel_policy.allow_approximate()
+            or queries < 512 or heads != kv_heads or heads > 1024 or batch != 1
+            or staged[1].get("qk_quant_gran") != "per_warp" or staged[1].get("pv_accum_dtype") != "fp32+fp16"):
+        return staged
+    return prefix_staged(staged, device, dtype, dim, batch)
 
 
 def kv_first_staged(staged, tensors, force_attention):

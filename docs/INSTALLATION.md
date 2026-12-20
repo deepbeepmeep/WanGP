@@ -307,6 +307,8 @@ pip install flash-attn==2.8.3.post1 --no-build-isolation
 
 ## GGUF llama.cpp CUDA Kernels
 
+**Loyal 6GB** requires GGUF 1.0.36 or newer. Its separate TQ1_0 GPU library is precompiled for NVIDIA Turing and newer GPUs and AMD RDNA3 and RDNA4. NVIDIA first use times the prebuilt variants for each projection shape. To install a local 1.0.36 wheel, run `python -m pip install --no-deps "path/to/wheel.whl"` with the wheel matching your stack. The older 1.0.34 wheels below support other GGUF models only.
+
 Version 1.0.34 serves Qwen4-35B-A3B on every amount of VRAM. With it, Deepy and the Prompt Enhancer give the same text whether the whole model fits in VRAM or part of it stays in RAM, decode faster on RTX 50XX GPUs, and can use the smaller UD-IQ2_XS experts on GPUs with 16 GB of VRAM or less.
 
 Version 1.0.33 adds precise kernels for the routed experts of Qwen4-35B-A3B. With them, Deepy and the Prompt Enhancer give exactly the same text with speculative decoding as without it, at the same speed. It also speeds up the shared expert and the projections that read the same input when one or a few tokens are decoded at a time. On Linux with PyTorch 2.10, it fixes wrong output for GGUF models stored in IQ1_S, IQ2_S or IQ3_S, which includes every IQ2_M checkpoint such as Qwen3.8-27B's Q2 choice. Update if you use one of these models on Linux.

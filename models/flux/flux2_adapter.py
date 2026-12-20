@@ -11,6 +11,7 @@ from torch import Tensor
 import torchvision
 import math
 
+from mmgp import runtime
 from shared.utils.utils import convert_image_to_tensor
 
 
@@ -110,7 +111,7 @@ def default_prep(
     return img_tensor
 
 
-def encode_image_refs(ae, img_ctx: list[Image.Image]):
+def encode_image_refs(ae, img_ctx: list[Image.Image], *, tile_size=None):
     scale = 10
 
     if len(img_ctx) > 1:
@@ -129,9 +130,16 @@ def encode_image_refs(ae, img_ctx: list[Image.Image]):
 
     # Encode each reference image
     encoded_refs = []
+    device = runtime.execution_device(ae)
     for img in img_ctx_prep:
-        encoded = ae.encode(img[None].cuda())[0]
+        pixels = img[None].to(device)
+        if tile_size is None:
+            encoded = ae.encode(pixels)[0]
+        else:
+            with torch.autocast(device.type, dtype=torch.bfloat16):
+                encoded = ae(pixels, encode=True, tile_size=tile_size)[0]
         encoded_refs.append(encoded)
+        del pixels
 
     # Create time offsets for each reference
     t_off = [scale + scale * t for t in torch.arange(0, len(encoded_refs), device=encoded_refs[0].device)]

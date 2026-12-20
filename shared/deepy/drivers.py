@@ -107,8 +107,8 @@ class GradioGallery(AppGallery):
         super().__init__(deps, state)
         self._refresh = refresh
 
-    def add_path(self, raw_path, preferred_type="any", *, reference_title=""):
-        result = super().add_path(raw_path, preferred_type, reference_title=reference_title)
+    def add_path(self, raw_path, preferred_type="any", *, reference_title="", register=True):
+        result = super().add_path(raw_path, preferred_type, reference_title=reference_title, register=register)
         self._refresh()
         return result
 

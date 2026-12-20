@@ -99,7 +99,7 @@ def environment():
             c = json.loads(config.read_text(encoding="utf-8"))
             keys = ("attention_mode", "compile", "profile", "video_profile", "vram_allocator", "ram_allocator", "kernel_precision",
                     "mixed_precision", "transformer_quantization", "int8_kernels", "fp8_kernels", "vae_config", "boost",
-                    "sage2_first_step_precise", "smart_memory_pinning", "video_preload_in_VRAM", "perc_reserved_mem_max")
+                    "sage2_first_step_precise", "video_preload_in_VRAM", "perc_reserved_mem_max")
             report("wgp_config.json: " + ", ".join(f"{k}={c[k]!r}" for k in keys if k in c))
         except Exception as error:
             report(f"wgp_config.json unreadable: {error}")

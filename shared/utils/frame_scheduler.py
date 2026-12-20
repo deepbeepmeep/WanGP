@@ -201,6 +201,23 @@ def _floor_overlap(frame_count: int, step: int, offset: int) -> int:
     return 0 if frame_count < offset else (frame_count - offset) // step * step + offset
 
 
+def normalize_window_settings(model_def: dict, window_size: int, overlap: int, discard: int) -> tuple[int, int, int, int]:
+    """Return the render size, requested overlap, discard and usable overlap for automatic windows."""
+    step = model_def.get("frames_steps", 4)
+    latent_size = model_def.get("latent_size", step)
+    defaults = model_def.get("sliding_window_defaults", {})
+    overlap_offset = defaults.get("overlap_offset", 1)
+    if window_size:
+        window_size = floor_frame_count(window_size, model_def.get("frames_minimum", 5), latent_size, model_def.get("frames_offset", 1))
+    if overlap != defaults.get("overlap_default", 0):
+        overlap = _floor_overlap(overlap, latent_size, overlap_offset)
+    discard_step = defaults.get("discard_step", latent_size)
+    discard = discard // discard_step * discard_step
+    # The cap can fall between valid overlaps, e.g. H3's 124 - 17 = 107 allows 103 reused frames.
+    reuse = _floor_overlap(min(window_size - latent_size, overlap), step, overlap_offset)
+    return window_size, overlap, discard, reuse
+
+
 def resolve_window_geometry(output_frames: int, overlap_frames: int, discard_last_frames: int, minimum: int, step: int, *, frame_offset: int = 1, overlap_offset: int = 1, max_overlap: int | None = None, available_overlap: int | None = None, preserve_exact_output_frames: bool = False, output_frame_policy: str | None = None) -> dict:
     output_frames = max(1, int(output_frames))
     overlap_frames = max(0, int(overlap_frames))
@@ -273,13 +290,17 @@ def build_default_window_plan(*, total_frames: int, window_size: int, default_ov
     total_frames = max(1, total_frames - min(max(0, int(initial_shared_frames)), first_window_overlap))
     first_window_capacity = max(1, window_size - first_window_overlap)
     sliding = total_frames > first_window_capacity
+    default_overlap = _floor_overlap(default_overlap, step, overlap_offset)
+    stride = window_size - default_overlap - discard_last_frames
+    if sliding and (stride <= 0 or first_window_capacity <= discard_last_frames):
+        raise ValueError("Reduce the sliding window overlap or discarded frames so each window adds at least one frame.")
     first_discard = max(0, int(discard_last_frames)) if sliding else 0
     first_output = min(total_frames, max(1, first_window_capacity - first_discard))
     windows = [_window("", first_output, first_window_overlap, first_discard, {}, minimum, step, frame_offset=frame_offset, overlap_offset=overlap_offset, max_overlap=max_overlap, available_overlap=first_window_available_overlap, preserve_exact_output_frames=preserve_exact_output_frames, output_frame_policy=output_frame_policy)]
     requested_consumed = first_output
     actual_consumed = windows[0]["output_frames"]
     while requested_consumed < total_frames:
-        output_frames = min(total_frames - requested_consumed, max(1, window_size - default_overlap - discard_last_frames))
+        output_frames = min(total_frames - requested_consumed, stride)
         window = _window("", output_frames, default_overlap, discard_last_frames, {}, minimum, step, frame_offset=frame_offset, overlap_offset=overlap_offset, max_overlap=max_overlap, available_overlap=actual_consumed, preserve_exact_output_frames=preserve_exact_output_frames, output_frame_policy=output_frame_policy)
         windows.append(window)
         requested_consumed += output_frames

@@ -7,9 +7,10 @@ from typing import Any
 from PIL import Image
 
 from postprocessing.face_refiner.bridge import ASSET_DOWNLOAD_DEFS, FaceRefineJob, FaceRefinerBridge, FaceSegment, UNDETECTED_FRAMES_CHOICES, face_count_parameter, face_reference_images_parameter, face_strength_parameter
-from postprocessing.spatial_upsamplers import PARAMETER_UI_LATE_POSTPROCESSING, POSTPROCESSING_CATEGORY_REFINER, UPSAMPLER_PROFILE_VIDEO, UPSAMPLER_TYPE_POSTPROCESSING
+from postprocessing.h3_windows import FRAME_OFFSET, H3WindowProcess, MAX_WINDOW_FRAMES, TEMPORAL_STRIDE, window_config, windowed
+from postprocessing.spatial_upsamplers import PARAMETER_UI_LATE_POSTPROCESSING, PARAMETER_UI_MEDIA_FLOW, POSTPROCESSING_CATEGORY_REFINER, UPSAMPLER_PROFILE_VIDEO, UPSAMPLER_TYPE_POSTPROCESSING
 
-from .runtime import DEFAULT_MODEL_TYPE, DEFAULT_WINDOW_FRAMES, DEFAULT_WINDOW_OVERLAP, MAX_WINDOW_FRAMES, RUNTIME_NAME, TEMPORAL_STRIDE, TEXT_ENCODER_CONFIG
+from .runtime import DEFAULT_MODEL_TYPE, DEFAULT_WINDOW_FRAMES, DEFAULT_WINDOW_OVERLAP, RUNTIME_NAME, TEXT_ENCODER_CONFIG
 
 
 REFERENCE_BINDING = """subject_definitions:
@@ -17,6 +18,7 @@ REFERENCE_BINDING = """subject_definitions:
 DEFAULT_PROMPT = """A stabilized close-up crop of the single tracked person already visible in the control video. Preserve that exact person's identity, facial proportions, expression, gaze, head pose, hair, clothing, motion, framing, lighting, and background. Restore natural, sharp, temporally stable eyes, mouth, teeth, skin, and fine facial detail. Do not introduce any person, duplicate head, object, or scene element."""
 INJECT_REFERENCE_IMAGE = True
 METHOD = "h3facerefine"
+HANDLER = H3WindowProcess("h3_face_refiner", METHOD, False, DEFAULT_PROMPT)
 
 
 class H3Engine:
@@ -120,17 +122,7 @@ class H3FaceRefinerBridge(FaceRefinerBridge):
         values = super().normalize_config_section(config)
         if values["model_mode"] not in ("h3", "current"):
             values["model_mode"] = "h3"
-        try:
-            values["window_size"] = int(values["window_size"])
-        except (TypeError, ValueError):
-            values["window_size"] = DEFAULT_WINDOW_FRAMES
-        values["window_size"] = max(5, min(MAX_WINDOW_FRAMES, values["window_size"]))
-        values["window_size"] = ((values["window_size"] - 5) // TEMPORAL_STRIDE) * TEMPORAL_STRIDE + 5
-        try:
-            values["window_overlap"] = int(values["window_overlap"])
-        except (TypeError, ValueError):
-            values["window_overlap"] = DEFAULT_WINDOW_OVERLAP
-        values["window_overlap"] = max(1, min(values["window_overlap"], values["window_size"] - 1))
+        values.update(window_config(values, cls.ENGINE_CONFIG))
         return values
 
     @classmethod
@@ -155,7 +147,7 @@ class H3FaceRefinerBridge(FaceRefinerBridge):
                 face_count_parameter(),
                 face_strength_parameter(0.75, "Face Refinement Strength - lower preserves more of the original face", "Controls how strongly H3 replaces source facial detail. Lower values preserve more of the original face."),
                 {"name": "prompt", "setting": "prompt", "type": "string", "component": "textbox", "ui": (PARAMETER_UI_LATE_POSTPROCESSING,), "required": False, "default": "", "label": "Refiner Prompt", "description": "Optional description of the source clip and desired facial restoration. The source metadata prompt or a neutral restoration prompt is used when omitted.", "lines": 1},
-                face_reference_images_parameter(),
+                {**face_reference_images_parameter(), "ui": (PARAMETER_UI_LATE_POSTPROCESSING, PARAMETER_UI_MEDIA_FLOW)},
             ]},
         }
 
@@ -164,16 +156,25 @@ class H3FaceRefinerBridge(FaceRefinerBridge):
             model_mode = gr.Dropdown(choices=[("Force/reuse H3", "h3"), ("Use current compatible model, fall back to H3", "current")], value=config["model_mode"], label="Face Refiner Model", interactive=not lock_config)
             with gr.Row():
                 undetected_frames = gr.Dropdown(choices=UNDETECTED_FRAMES_CHOICES, value=config["undetected_frames"], label="Undetected Frames", interactive=not lock_config)
-                window_size = gr.Slider(5, MAX_WINDOW_FRAMES, value=config["window_size"], step=TEMPORAL_STRIDE, label="H3 Refiner Sliding Window Size", info="Frames processed per H3 refinement window. Larger windows use more VRAM.", interactive=not lock_config)
-                window_overlap = gr.Slider(1, config["window_size"] - 1, value=config["window_overlap"], step=1, label="H3 Refiner Sliding Window Overlap", info="Frames shared and crossfaded between consecutive windows.", interactive=not lock_config)
+                window_size = gr.Slider(FRAME_OFFSET, MAX_WINDOW_FRAMES, value=config["window_size"], step=TEMPORAL_STRIDE, label="H3 Refiner Sliding Window Size", info="Frames tracked and refined together. Smaller windows reduce memory use. Supply identity photos to help match faces across windows.", interactive=not lock_config)
+                window_overlap = gr.Slider(1, config["window_size"] // 2, value=config["window_overlap"], step=1, label="H3 Refiner Sliding Window Overlap", info="Frames shared and crossfaded between consecutive windows.", interactive=not lock_config)
 
         def update_overlap_limit(new_window_size, current_overlap):
-            maximum = int(new_window_size) - 1
+            maximum = int(new_window_size) // 2
             return gr.update(maximum=maximum, value=min(int(current_overlap), maximum))
 
         window_size.change(update_overlap_limit, inputs=[window_size, window_overlap], outputs=window_overlap)
         controls = locals().copy()
         return [(name, controls[name]) for name in self.CONFIGURABLE_FIELDS]
+
+    @staticmethod
+    def query_chunking(value):
+        return HANDLER
+
+    @windowed
+    def upscale(self, sample, spatial_upsampling, *, frame_offset=0, audio_frame_offset=0, **kwargs):
+        # The face engine uses its offset only to read the audio of each tracked segment.
+        return super().upscale(sample, spatial_upsampling, frame_offset=audio_frame_offset, **kwargs)
 
     def refines(self, config: dict[str, Any], strength: float) -> bool:
         return config["denoising_strength"] != 0.0 and super().refines(config, strength)

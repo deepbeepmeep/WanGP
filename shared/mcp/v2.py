@@ -660,10 +660,8 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
                 return collection(["gallery", kind, selected], [], arguments, "media", {"note": "WanGP shows a workspace agents may not see (Configuration > Agents > Workspaces Agents Can See), so its selection is not available."})
             metadata["selection_workspace"] = {"workspace_id": workspace["id"], "name": workspace["name"]}
         if not cursor:
-            core._gallery_records(session, media_type=kind, limit=500, viewed=bool(viewed))
-            with core._GALLERY_LOCK:
-                snapshot = copy.deepcopy(list(core._gallery_history(session).values()))
-            ordered = [record for record in reversed(snapshot) if (kind == "all" or record["media_type"] == kind) and (not selected or record["selected"])]
+            ordered = core._gallery_records(session, media_type=kind, limit=None, viewed=bool(viewed), selected_only=selected)
+            ordered.reverse()
             if any(record["media_type"] == "world" for record in ordered):
                 metadata["worlds"] = "The user explores a world in the Worlds gallery; its video is in the image/video gallery, and wangp_io info on the world's media_id lists its segments."
             if kind == "all":

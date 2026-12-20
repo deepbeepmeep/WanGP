@@ -204,7 +204,7 @@ class HybridService(DeepyService):
                         gen['current_gallery_source'] = gen['last_gallery_source']
                     # (files of every gallery, selections, active gallery, settings identities, gallery size limit)
                     signature = (tuple(tuple(gen[source.files_key]) for source in GALLERY_SOURCES), tuple(gen[source.selected_key] for source in GALLERY_SOURCES), gen['current_gallery_source'], tuple(tuple(map(id, list.__iter__(gen[source.settings_key]))) for source in GALLERY_SOURCES), self._deps.get_server_config().get('clear_file_list', 5))
-                    gallery_view = (signature, self.generation_running, self._gallery_update, tuple(map(id, gen['queue'])))  # the page refresh also renders the queue
+                    gallery_view = (signature, self.workspace_id if self.workspaces is not None else None, self.generation_running, self._gallery_update, tuple(map(id, gen['queue'])))  # the page refresh also renders the queue
                     settings = (json.dumps(self._session.tool_ui_settings, sort_keys=True), self._session.storage_session_id, self._session.storage_title, self._catalog_revision)
                     changed = False
                     preview = gen.get('preview')
@@ -285,7 +285,11 @@ class HybridService(DeepyService):
 
     def _run_generation(self):
         queue = self._state['gen']['queue']
-        before = self.gallery.counts()
+        # A user can switch galleries mid-generation. Compare counts in the same
+        # conversation's gallery so a newly opened file isn't registered as its output.
+        with self._mutation_lock:
+            gallery = self._plugin_gallery or self.gallery
+            before = gallery.counts()
         set_generation_state(self._state['gen'], status_display=True)
         self._state["gen"]["last_progress_args"] = None
         self._generation_event("status", "Preparing generation…")
@@ -308,7 +312,9 @@ class HybridService(DeepyService):
         finally:
             try:
                 self._finalize_queue(self._state)
-                self.gallery.sync_latest_generated(before)
+                with self._mutation_lock:
+                    if gallery is (self._plugin_gallery or self.gallery):
+                        gallery.sync_latest_generated(before)
                 self._unload(self._state)
             finally:
                 with self._condition:

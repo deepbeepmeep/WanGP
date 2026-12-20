@@ -11,6 +11,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from shared.image_vae.output import float_to_video_bytes
+from shared.utils.cancellation import interrupt_checker
 from shared.utils import files_locator as fl
 from shared.utils.phase_progress import GenerationAborted, generation_progress, set_phase_status
 from shared.utils.text_encoder_cache import TextEncoderCache
@@ -121,7 +122,7 @@ class Magi2Model:
         lock_stored_dtypes(self.transformer)
         # fp32 tokens, coordinates and time embeddings reach the root and its adapters: no rounding to bf16 by MMGP
         self.transformer._lock_dtype = self.transformer.pre_adapter._lock_dtype = self.transformer.post_adapter._lock_dtype = torch.float32
-        self.transformer._interrupt_check = lambda: self._interrupt
+        self.transformer._interrupt_check = interrupt_checker(self)
         self.refiner = self._load_refiner(paths[1]) if len(paths) > 1 else None
         if save_quantized:
             from wgp import save_quantized_model
@@ -140,7 +141,7 @@ class Magi2Model:
         refiner._convertWeightsFloatTo = None
         lock_stored_dtypes(refiner)
         refiner._lock_dtype = refiner.pre_adapter._lock_dtype = refiner.post_adapter._lock_dtype = torch.float32
-        refiner._interrupt_check = lambda: self._interrupt
+        refiner._interrupt_check = interrupt_checker(self)
         return refiner
 
     def request_early_stop(self):

@@ -200,6 +200,7 @@ class _Plan:
         self.placed = None  # the blocks kept in VRAM the last time the other blocks were given their places (offload._plan_cached)
         self.ran, self.passes, self.runs = set(), 0, {}  # the blocks of the pass running, the whole passes counted and those in which each block ran
         self.rare = frozenset()  # the blocks that run in less than half of the passes (before the first step or after the last one): the last to keep
+        self.before_tower = frozenset()  # blocks seen outside the tower before entering it on the current pass
         self.restored = None  # from a load that brought it back for its last workload (that workload) until its first cycle (resumed)
 
     def follow_settings(self):
@@ -667,6 +668,10 @@ class AutoPreload:
         self._end_cycle(plan, ended=True)
         if plan.ahead:
             early = frozenset(plan.ran).difference(plan.order, [block_name])  # ran before its first block since it was loaded, or since its last pass
+            if len(plan.towers) == 1 and self.window:
+                plan.before_tower = early
+                if early and not plan.passed:
+                    self._wrap(plan)
             self._count_pass(plan)
             plan.ran.add(block_name)
         plan.follow_settings()
@@ -822,6 +827,7 @@ class AutoPreload:
                 self._end_cycle(plan)
                 if plan.ahead:
                     self._count_pass(plan)
+                plan.before_tower = frozenset()
                 plan.last, plan.pending, plan.expected, plan.placed, plan.restored = None, set(), None, None, None
                 kept = set(self.manager.preloaded_blocks_per_model[model_id])
                 plan.previous = set() if self._once(model_id) else kept
@@ -1033,6 +1039,33 @@ class AutoPreload:
         m.shuttle_sizes[plan.model_id] = plan.largest
         self._link(plan)
 
+    def _wrap(self, plan, tail=None):
+        # The first block transferred on the next pass may be outside the tower. Do
+        # not speculate across that boundary until it has actually been crossed.
+        m, prefix = self.manager, plan.model_id + "/"
+        kept = m.preloaded_blocks_per_model[plan.model_id]
+        if plan.before_tower.issubset(kept):
+            return
+        if tail is None:  # first pass after loading, even when the preload did not change
+            tail = next((prefix + name for name, _ in reversed(plan.towers[0][1]) if name not in kept), None)
+            if tail is None:
+                return
+        # Rebuild from observed transfers. Links to newly resident blocks were cut
+        # and a reload may have reset the whole chain. Never fetch a resident block.
+        from .offload import _learned_successor
+        entry = tail
+        for _ in range(len(plan.before_tower) + 1):  # bound cycles in the learned links
+            entry = _learned_successor(m.link_history.get(entry, ()))
+            if entry is None or not entry.startswith(prefix):
+                break
+            name = entry[len(prefix):]
+            if name not in plan.before_tower:
+                break
+            if name not in kept:
+                m.next_blocks_names[tail] = entry
+                return
+        m.next_blocks_names[tail] = None
+
     def _link(self, plan):
         """Chains the streamed blocks as tune_preloading does: in the order they run, a single tower in a cycle (its last streamed block
         prefetches the first one), the preloaded blocks out of the chain."""
@@ -1068,6 +1101,8 @@ class AutoPreload:
                     m.next_blocks_names[prev] = first
                     m.prev_blocks_names[first] = prev
                     m.learned_links.add(prev)
+                    if plan.before_tower:
+                        self._wrap(plan, prev)
 
     def _complete_loras(self, model_id, entry):
         """A streamed block got the LoRA copies of the adapters active at this step: a preloaded block needs those of every step."""

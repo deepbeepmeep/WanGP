@@ -481,6 +481,7 @@ class SessionJob:
         self._thread: threading.Thread | None = None
         self._result: GenerationResult | None = None
         self._webui_manifest: list[dict[str, Any]] = []
+        self._webui_on_submit = None
         self._webui_client_ids: tuple[str, ...] = ()
         self._webui_load_queue_token = ""
         self._webui_owner_call_id = ""
@@ -905,14 +906,10 @@ class WanGPSession:
         return self._ensure_runtime().module.lock if self._use_webui_queue else self._job_lock
 
     def _workspace_gallery(self):
-        from shared.utils.workspace_storage import host_for_gen
-        from shared.utils.workspaces import load_gallery
+        from shared.utils.workspace_storage import workspace_gallery
         gen = self._state['gen']
         workspace_id = getattr(self, '_workspace_id', None)
-        host = host_for_gen(gen)
-        if workspace_id and host is not None and host.workspace_id != workspace_id:
-            return load_gallery(host.workspaces.get(workspace_id), host._workspace_settings)
-        return gen
+        return workspace_gallery(gen, workspace_id) if workspace_id else gen
 
     def list_queue(self) -> dict[str, Any]:
         """List all pending/running tasks in this session's generation queue, including UI tasks."""
@@ -990,7 +987,9 @@ class WanGPSession:
 
     def _submit_tasks(self, tasks: list[dict[str, Any]], callbacks: object | None = None) -> SessionJob:
         with self._job_lock:
-            if not self._webui_concurrent and self._active_job is not None and not self._active_job.done:
+            # A suspended WebUI job remains active until its replacement passes queue validation.
+            register_replacement = (getattr(self, "_gradio_webui_context", None) or {}).get("register_replacement")
+            if not self._webui_concurrent and register_replacement is None and self._active_job is not None and not self._active_job.done:
                 raise RuntimeError("WanGP session already has a generation in progress")
             job = SessionJob(self)
             self._bind_callbacks_to_job(job, callbacks)
@@ -1008,6 +1007,7 @@ class WanGPSession:
             if self._use_webui_queue:
                 prepared_tasks, manifest, load_queue_token = self._prepare_webui_bridge(prepared_tasks)
                 job._set_webui_bridge(manifest=manifest, client_ids=client_ids, load_queue_token=load_queue_token)
+                job._webui_on_submit = register_replacement
             thread = threading.Thread(
                 target=self._run_job,
                 args=(job, prepared_tasks),

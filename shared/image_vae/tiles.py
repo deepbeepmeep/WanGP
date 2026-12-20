@@ -58,35 +58,54 @@ def halo_plan(steps, start, stop, length):
     return (low, high), crops[::-1]
 
 
-def tiled(fn, x, size, factor):
+def tiled(fn, x, size, factor, *, write_rows=None, ramp_device=None):
     """fn(x) for x (batch, channels, height, width) by tiles of size x size (the whole of x when it fits one, or size is 0): fn runs on
     each tile, whose output is `factor` times as large (8 for the decoder of an 8x VAE, 1 / 8 for its encoder), and outputs are blended
-    with linear ramps over the parts tiles share. The result is on fn's output device, in its dtype. x is borrowed."""
+    with linear ramps over the parts tiles share. The result is on fn's output device, in its dtype. x is borrowed.
+    With write_rows(first, rows), keep only one tile row and let the caller consume the final rows before reusing them.
+    Blended rows are passed in FP32, before any rounding to the output dtype. Set ramp_device to preserve the linspace
+    rounding of a blender that used to run on another device."""
     height, width = x.shape[-2:]
     if count(height, width, size) == 1:
-        return fn(x)
+        tile = fn(x)
+        return tile if write_rows is None else write_rows(0, tile)
     overlap = max(1, int((size - size * 3 // 4) * factor))
+    rows, cols = starts(height, size), starts(width, size)
+    buffer_h = int((height if write_rows is None else min(size, height)) * factor)
     out = weights = None
-    for row in starts(height, size):
-        for col in starts(width, size):
+    for index, row in enumerate(rows):
+        for col in cols:
             tile = fn(x[..., row:row + size, col:col + size])
             if out is None:
-                out = torch.zeros((tile.shape[0], tile.shape[1], int(height * factor), int(width * factor)), dtype=torch.float32, device=tile.device)
+                out = torch.zeros((tile.shape[0], tile.shape[1], buffer_h, int(width * factor)), dtype=torch.float32, device=tile.device)
                 weights = torch.zeros((1, 1, *out.shape[-2:]), dtype=torch.float32, device=tile.device)
                 dtype = tile.dtype
+                fade_in = torch.linspace(0, 1, overlap, device=ramp_device or tile.device).to(tile.device)
+                fade_out = torch.linspace(1, 0, overlap, device=ramp_device or tile.device).to(tile.device)
             h, w = tile.shape[-2:]
             ramp_h, ramp_w = torch.ones(h, device=tile.device), torch.ones(w, device=tile.device)
             if row:
-                ramp_h[:overlap] *= torch.linspace(0, 1, overlap, device=tile.device)
+                ramp_h[:overlap] *= fade_in
             if row + size < height:
-                ramp_h[-overlap:] *= torch.linspace(1, 0, overlap, device=tile.device)
+                ramp_h[-overlap:] *= fade_out
             if col:
-                ramp_w[:overlap] *= torch.linspace(0, 1, overlap, device=tile.device)
+                ramp_w[:overlap] *= fade_in
             if col + size < width:
-                ramp_w[-overlap:] *= torch.linspace(1, 0, overlap, device=tile.device)
+                ramp_w[-overlap:] *= fade_out
             weight = ramp_h[:, None] * ramp_w[None, :]
-            y, z = int(row * factor), int(col * factor)
+            y, z = int(row * factor) if write_rows is None else 0, int(col * factor)
             out[..., y:y + h, z:z + w].add_(tile.float().mul_(weight))
             weights[..., y:y + h, z:z + w].add_(weight)
-            del tile
-    return out.div_(weights).to(dtype)
+            del tile, weight
+        if write_rows is not None:
+            first = int(row * factor)
+            stop = int((rows[index + 1] if index + 1 < len(rows) else height) * factor)
+            ready = stop - first
+            write_rows(first, out[..., :ready, :].div_(weights[..., :ready, :]))
+            # The last tile can overlap the previous one by more than a quarter.
+            if stop < int(height * factor):
+                for buffer in (out, weights):
+                    buffer[..., :buffer_h - ready, :].copy_(buffer[..., ready:, :].clone())
+                    buffer[..., buffer_h - ready:, :].zero_()
+    if write_rows is None:
+        return out.div_(weights).to(dtype)

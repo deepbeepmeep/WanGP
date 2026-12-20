@@ -1,4 +1,5 @@
 from functools import partial
+from shared.utils.cancellation import weak_callback
 from shared.utils.layerwise_encoding import encode_together
 from shared.utils.phase_progress import generation_progress, set_phase_status
 import math
@@ -293,8 +294,9 @@ class MagiHumanModel:
         # These hold no weights themselves: their FP32 locks keep MMGP from rounding the float32 coordinates to BF16 before the Fourier
         # RoPE (the adapter casts the tokens to BF16 itself, as MMGP did)
         transformer._lock_dtype = transformer.adapter._lock_dtype = torch.float32
-        transformer._interrupt_check = self._interrupt_requested
-        transformer.block._interrupt_check = self._interrupt_requested
+        interrupted = weak_callback(self._interrupt_requested)
+        transformer._interrupt_check = interrupted
+        transformer.block._interrupt_check = interrupted
         return transformer
 
     def _interrupt_requested(self):

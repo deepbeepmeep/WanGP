@@ -385,7 +385,7 @@ new versions) and the shots it touched glow for a moment on the board. Shots app
 During a long wait, the line above the input tells a slow step from a stuck one: what Deepy is doing now and how many tokens it is reading before it
 can answer. Rest the pointer on it for Deepy's speed in tokens per second and how full its context is; the Deepy tab shows them under its window.
 
-Deepy keeps your latest conversations ready in RAM, so that it answers quickly when you come back to a production (**KV Caches Kept in RAM** in Configuration > Deepy / Prompt Enhancer, 2 by default). When this production's is no longer there, Deepy reads the conversation again, which can take up to a minute, and a bar in the Showrunner tab shows how far it has got.
+Deepy keeps your latest conversations ready in RAM, so that it answers quickly when you come back to a production (**KV Caches Kept in RAM** in Configuration > Deepy / Prompt Enhancer > KV Cache, 2 by default). When this production's is no longer there, Deepy reads the conversation again, which can take up to a minute, and a bar in the Showrunner tab shows how far it has got.
 
 **Pause** stops the showrunner after its current step (the shot or voice it is generating is finished and kept) and frees the GPU for
 other work: WanGP's models and Deepy's leave the video memory. **Pause now** also stops what it is generating; that shot is generated
@@ -516,8 +516,8 @@ Each production is a folder holding its document, its media, its exports and the
 after changing it). A production's media also appear in WanGP's gallery under a workspace named after it.
 
 To tidy the home page, point at a production and click **Archive**: it leaves the grid for the folded **Archived** list at the bottom of the
-page, with everything kept, and its **Bring back** button returns it. **Delete** moves the production's folder to the `.trash` folder of
-the productions root, from where it can still be restored by hand.
+page, with everything kept, and its **Bring back** button returns it. **Delete** removes the gallery workspace entry and moves the
+production's folder to the `.trash` folder of the productions root, from where it can still be restored by hand.
 
 To keep a production or move it to another WanGP, open its **…** menu on the home page and choose **Export as .zip**: one file with its
 shots, takes, media, versions and exports. **Import a .zip…** above your productions opens such a file as a new production, here or in

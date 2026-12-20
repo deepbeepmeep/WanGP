@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from weakref import ref
 
 import torch
 from mmgp import runtime
@@ -14,13 +15,17 @@ if TYPE_CHECKING:
 
 class HeartMuLaCudaGraphHooks:
     def __init__(self, model: "HeartMuLa") -> None:
-        self.model = model
+        self._model = ref(model)
         self._enabled = False
         self._kit: AutoRegressiveCudaGraphKit | None = None
         self._decoder_kit: AutoRegressiveCudaGraphKit | None = None  # the decoder is a model of its own for MMGP: its steps, its graphs
         self._backbone_tokens = 0
         self._decoder_tokens = 0
         self._backbone_flash_graph = False
+
+    @property
+    def model(self) -> "HeartMuLa":
+        return self._model()
 
     def set_cuda_graphs(self, enabled: bool) -> None:
         self._enabled = bool(enabled)

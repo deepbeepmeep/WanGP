@@ -516,6 +516,9 @@ def bind_deepy_chat_ui(
 
     def _session_catalog(active_id="", active_session=None):
         sessions = handlers.list_saved_sessions()
+        if active_session is not None and active_session.plugin_agent_id:
+            # Show the live conversation without making the plugin's private folder a saved-session choice.
+            return sessions, gr.update(choices=[(active_session.storage_title, "")], value="")
         live_id = str(getattr(active_session, "storage_session_id", "") or "")
         if live_id and all(str(item.get("id", "") or "") != live_id for item in sessions):
             sessions.insert(0, session_store.session_metadata(active_session))
@@ -566,7 +569,7 @@ def bind_deepy_chat_ui(
             gr.update(value=reset_label),
             gr.update(visible=requested),
             gr.update(visible=not requested),
-            *(gr.update(interactive=enabled) for _component in range(7)),
+            *(gr.update(interactive=enabled and not (hybrid and hybrid._session.plugin_agent_id)) for _component in range(7)),
             gr.update(value=settings["gallery_media_mode"], interactive=enabled),
             gr.update(value=session_store.RESET_MODE_RESET, interactive=False),
             gr.update(visible=normalize_deepy_session_mode(settings["multi_session"]) == DEEPY_MULTI_SESSION_SELECTABLE),

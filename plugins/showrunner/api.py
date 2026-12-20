@@ -139,7 +139,8 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
 
     @app.get("/", response_class=HTMLResponse)
     def index():
-        page = (WEB / "index.html").read_text(encoding="utf-8")
+        from shared.deepy.chat import embed_plugin_chat
+        page = embed_plugin_chat((WEB / "index.html").read_text(encoding="utf-8"))
         # Stylesheets and icons get a version; ES modules must keep one URL each (an import of ./app.js would otherwise load a second app).
         page = re.sub(r'href="(assets/)([^"?]+)"', lambda match: f'href="{match[1]}{match[2]}?v={(WEB / match[2]).stat().st_mtime_ns}"' if (WEB / match[2]).is_file() else match[0], page)
         return HTMLResponse(page, headers={"Cache-Control": "no-cache"})
@@ -267,9 +268,9 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
 
     @app.delete("/api/productions/{production_id}")
     def trash(production_id: str):
-        production(production_id)
-        showrunner.director.stop(production_id)
-        store.trash(production_id)
+        from shared.deepy.plugin_jobs import deleting_workspace
+        with deleting_workspace(production(production_id).folder / "media"):
+            showrunner.trash_workspace(production_id)
         return {"trashed": production_id}
 
     @app.post("/api/productions/{production_id}/upload")

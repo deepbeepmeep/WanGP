@@ -1,6 +1,6 @@
 # Based on Black Forest Labs FLUX/FLUX.2, Apache-2.0 (docs/third_party_licenses/Apache-2.0.txt).
 # Modified for WanGP: shared attention, MMGP execution and reference KV caching.
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import torch
@@ -484,6 +484,10 @@ class Flux(nn.Module):
         attn, rows = self.double_blocks[0].img_attn, img_list[0].shape[0] * (img_list[0].shape[1] + txt_len)
         extreme = attention_kit.plan_extreme(attn, img_list[0].device, img_list[0].dtype, rows, img_list[0].shape[-1], self.num_heads, self.num_heads,
                                              img_list[0].shape[-1] // self.num_heads, (attn.q, attn.k, attn.v), None)
+        # Only store() uses the layer index. Keep the ring's list of live tensors on read-only passes.
+        def cache_input(layer):
+            return replace(layer, index=0) if reference is None else layer
+
         with extreme, cuda_graphs.scope(reference is None):
             for i, block in enumerate(self.double_blocks):
                 if self.chroma:
@@ -500,7 +504,7 @@ class Flux(nn.Module):
                     else:
                         img[...], txt[...], next_reference = block(img=img, txt=txt, vec=vec, pe=pe,
                             reference=reference if branch == 0 else None, reference_pe=reference_pe,
-                            reference_vec=reference_double_vec, cache_layer=kv_cache[0][i])
+                            reference_vec=reference_double_vec, cache_layer=cache_input(kv_cache[0][i]))
                         if branch == 0:
                             reference = next_reference
                         next_reference = None
@@ -529,7 +533,7 @@ class Flux(nn.Module):
                     else:
                         img[...], next_reference = block(x=img, vec=vec, pe=pe, txt_len=txt_len,
                             reference=reference if branch == 0 else None, reference_pe=reference_pe,
-                            reference_vec=reference_single_vec, cache_layer=kv_cache[1][i])
+                            reference_vec=reference_single_vec, cache_layer=cache_input(kv_cache[1][i]))
                         if branch == 0:
                             reference = next_reference
                         next_reference = None

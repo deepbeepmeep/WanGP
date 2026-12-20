@@ -7,6 +7,10 @@
     ram_debug.snapshot("after generation")     # a full census now
     ram_debug.report("ram.json")               # JSON for an agent, and ram.md, a summary
 
+A census includes CPU and CUDA storage found in unreachable cycles. For just this check, call collect_cycles(min_mb=1) at a quiet
+point. MMGP_RAM_DEBUG_SWITCHES=1 audits model unloads and stages that use runtime.collect_if_needed().
+These checks run the cyclic collector and change timings. Pair with the VRAM debugger for allocation sites.
+
 A census walks the address space of the process and splits its private memory (Windows: committed; Linux: anonymous, resident or
 swapped) and its resident memory into owners: PyTorch's CPU allocator (on Windows mimalloc arenas, with what its live tensors use and what
 it keeps for reuse), the C heap (in use / free), MMGP pinned weights and staging ring, CUDA pinned memory (PyTorch's pin_memory cache),
@@ -20,7 +24,7 @@ With the library of the MMGP RAM allocator (ram.py, PyTorch 2.6 to 2.15), PyTorc
 that record the allocations of min_mb or more with their origin (module, tag, Python stack): the report lists them at the peak of each
 phase, the totals of each origin, and the live allocations that no Python object references (held by C++ code or libraries).
 
-Command line: python -m mmgp.allocator.ram_debug summary report.json | diff before.json after.json | scan PID (another process, from outside)"""
+Command line: python -m mmgp.allocator.ram_debug cycles offload_diagnostics | summary report.json | diff before.json after.json | scan PID"""
 import atexit
 import bisect
 import collections
@@ -924,62 +928,222 @@ def _files(found_regions, top=20):
             for path, (resident, private, kind) in sorted(files.items(), key=lambda entry: -(entry[1][0] + entry[1][1]))[:top] if resident or private]
 
 
-def _garbage_chain(target, garbage_ids, max_depth=10):
-    """The objects of the cyclic garbage that refer to target, outermost first: the reference cycle that kept it until a collection."""
+def _garbage_chain(target, parents, max_depth=10):
+    """Find a cycle in the unreachable subgraph alone, without repeated heap scans."""
     path, seen = [target], {id(target)}
+    closer = None
     while len(path) <= max_depth:
-        parents = [parent for parent in gc.get_referrers(path[-1]) if id(parent) in garbage_ids and id(parent) not in seen]
-        if not parents:
+        refs = parents.get(id(path[-1]), ())
+        closer = next((p for p in refs if id(p) in seen), None)
+        if closer is not None or not refs:
             break
-        path.append(min(parents, key=lambda obj: 0 if isinstance(obj, types.FrameType) else 2 if isinstance(obj, (dict, list, tuple, types.CellType)) else 1))
+        path.append(min(refs, key=lambda obj: 0 if isinstance(obj, types.FrameType) else 2 if isinstance(obj, (dict, list, tuple, types.CellType)) else 1))
         seen.add(id(path[-1]))
-    closer = next((parent for parent in gc.get_referrers(path[-1]) if id(parent) in seen), None)  # the reference that closes the cycle
     parts = [_object_text(path[-1])]
     for parent, child in zip(path[:0:-1], path[-2::-1]):
         label = _edge(parent, child)
         parts.append(f"{label} ({_object_text(child)})" if label and isinstance(child, types.FrameType) else label or f" -> {_object_text(child)}")
     if closer is not None:
-        parts.append(f"; cycle closed by {_object_text(closer)}{_edge(closer, path[-1]) or ''} -> {_object_text(path[-1])}")
+        parts.append(f" (cycle closed by {_object_text(closer)}{_edge(closer, path[-1]) or ''} -> {_object_text(path[-1])})")
     return "".join(parts)
 
 
-def _cyclic_garbage(min_bytes, top=5):
-    """Collects the reference cycles now, after measuring the large buffers they held (memory waiting for the garbage collector) and
-    the chain of references that kept the largest ones."""
-    flags = gc.get_debug()
-    gc.set_debug(flags | gc.DEBUG_SAVEALL)
-    try:
-        gc.collect()
-        garbage = list(gc.garbage)
-        gc.garbage.clear()
-    finally:
-        gc.set_debug(flags)
-    held, numpy, seen, large = 0, _numpy(), set(), []
+def _release_chain(targets, parents, extra):
+    """Walk backwards to a cycle, preserving the closing edge and callback source."""
+    # A view's base tensor may have no Python referrer. Start from the views too.
+    queue = collections.deque([obj] for obj in targets if id(obj) in parents)
+    seen = set()
+    longest = [targets[0]]
+    while queue and len(seen) < 256:
+        path = queue.popleft()
+        longest = path
+        if len(path) >= 48:
+            continue
+        key = id(path[-1])
+        if key not in parents:
+            continue
+        for parent in (parents[key], *extra.get(key, ())):
+            if id(parent) in seen:
+                if any(parent is item for item in path):
+                    return _release_path([parent, *reversed(path)], True)
+            else:
+                seen.add(id(parent))
+                queue.append([*path, parent])
+    return _release_path(list(reversed(longest)), False)
+
+
+def _release_path(path, closed):
+    parts = []
+    for index, obj in enumerate(path):
+        kind = type(obj)
+        if kind is types.FunctionType:
+            code = obj.__code__
+            name = f"{obj.__qualname__} ({os.path.basename(code.co_filename)}:{code.co_firstlineno})"
+        elif kind is types.MethodType:
+            name = getattr(obj.__func__, "__qualname__", "method")
+        else:
+            name = kind.__name__
+        if index:
+            parent = path[index - 1]
+            if type(parent) is types.MethodType and parent.__self__ is obj:
+                edge = ".__self__"
+            elif type(parent) is types.FrameType:
+                edge = ""  # reading f_locals can keep objects alive
+            else:
+                edge = _edge(parent, obj)
+            parts.append(edge)
+            if (kind is dict and edge == ".__dict__") or (kind is tuple and edge == ".__closure__"):
+                continue
+            if kind is types.CellType:
+                continue
+            parts.append(" -> ")
+        parts.append(name)
+    text = "".join(parts).replace(".__dict__['", "['").replace(" (closure cell)", "")
+    return id(path[0]), ("cycle " if closed else "owner path ") + text
+
+
+def release_snapshot():
+    """Called inside GC start. Return only weak storage handles, numbers and text."""
+    from torch.multiprocessing.reductions import StorageWeakRef
+    objects = gc.get_objects()
+    storages = {}
+    kinds = {}
+    for obj in objects:
+        kind = type(obj)
+        tensor = kinds.get(id(kind))
+        if tensor is None:
+            tensor = kinds[id(kind)] = issubclass(kind, (torch.Tensor, torch.UntypedStorage))
+        if not tensor:
+            continue
+        try:
+            storage = obj if isinstance(obj, torch.UntypedStorage) else obj.untyped_storage()
+            if storage.device.type not in ("cpu", "cuda") or not storage.nbytes():
+                continue
+            if storage._cdata in storages:
+                storages[storage._cdata][3].append(obj)
+            # Quantized wrappers can report a logical size without backing storage.
+            # Their actual packed tensors and scales are counted separately.
+            elif storage.data_ptr():
+                storages[storage._cdata] = (storage.device.type, storage.nbytes(), StorageWeakRef(storage), [obj])
+        except (RuntimeError, NotImplementedError, TypeError, AttributeError):
+            pass
+    if not storages:
+        return []
+    # Most objects have one parent. Avoid a list for every object on the heap.
+    parents, extra = {}, {}
+    for obj in objects:
+        kind = type(obj)
+        if kind is types.FunctionType:
+            # Reading function.__dict__ creates one on every function. Use only existing edges.
+            children = [v for v in gc.get_referents(obj) if type(v) in (dict, tuple) and v is not obj.__globals__ and v is not obj.__builtins__]
+        elif kind is types.MethodType:
+            children = (obj.__self__,)
+        elif kind is dict and "__builtins__" in obj:
+            continue
+        elif kind is types.ModuleType or issubclass(kind, type):
+            continue
+        else:
+            children = gc.get_referents(obj)
+        for child in children:
+            if gc.is_tracked(child) and type(child) is not type:
+                key = id(child)
+                if parents.setdefault(key, obj) is not obj:
+                    extra.setdefault(key, []).append(obj)
+    return [(device, size, ref, _release_chain(views, parents, extra)) for device, size, ref, views in storages.values()]
+
+
+def released_storage(snapshot):
+    """Count storage once across tensor views, only if its last owner disappeared."""
+    totals = {"cpu": 0, "cuda": 0, "storages": 0, "chains": []}
+    owners = set()
+    for device, size, ref, (root, chain) in sorted(snapshot, key=lambda row: -row[1]):
+        if ref.expired():
+            totals[device] += size
+            totals["storages"] += 1
+            if (device, root) not in owners and len(owners) < 3:
+                owners.add((device, root))
+                totals["chains"].append(f"{device.upper()} {size / MB:.2f} MiB example, {chain}")
+    return totals
+
+
+def _cycle_buffers(garbage, min_bytes, top):
+    # This entire frame (including loop variables and storage wrappers) must be gone
+    # before the second collection. Only plain metadata and weak storage handles escape.
+    from torch.multiprocessing.reductions import StorageWeakRef
+    held, numpy, seen, large, cuda = 0, _numpy(), set(), [], {}
     for obj in garbage:
         try:
-            if isinstance(obj, torch.Tensor) and obj.device.type == "cpu":
-                storage = obj.untyped_storage()
-                if storage.data_ptr() not in seen:
+            if isinstance(obj, (torch.Tensor, torch.UntypedStorage)) and obj.device.type in ("cpu", "cuda"):
+                storage = obj.untyped_storage() if isinstance(obj, torch.Tensor) else obj
+                size = storage.nbytes()
+                if obj.device.type == "cuda":
+                    if size and storage._cdata not in cuda:
+                        cuda[storage._cdata] = (size, storage.data_ptr(), StorageWeakRef(storage), obj)
+                elif storage.data_ptr() not in seen:
                     seen.add(storage.data_ptr())
-                    held += storage.nbytes()
-                    if storage.nbytes() >= min_bytes:
-                        large.append((storage.nbytes(), _describe_tensor(obj), obj))
+                    held += size
+                    if size >= min_bytes:
+                        large.append((size, _describe_tensor(obj) if isinstance(obj, torch.Tensor) else "storage", obj))
             elif numpy is not None and isinstance(obj, numpy.ndarray) and obj.base is None and obj.nbytes >= min_bytes:
                 held += obj.nbytes
                 large.append((obj.nbytes, f"ndarray {obj.shape} {obj.dtype}", obj))
         except (RuntimeError, NotImplementedError, TypeError, AttributeError):
             pass
-    garbage_ids = {id(obj) for obj in garbage}
-    cycles = [{"mb": round(nbytes / MB, 1), "what": what, "chain": _garbage_chain(obj, garbage_ids)} for nbytes, what, obj in sorted(large, key=lambda item: -item[0])[:top]]
-    count = len(garbage)
-    del garbage, large
-    gc.collect()
-    return count, held, cycles
+    largest = sorted(large, key=lambda item: -item[0])[:top]
+    device = sorted((item for item in cuda.values() if item[0] >= min_bytes), key=lambda item: -item[0])[:top]
+    parents = collections.defaultdict(list)
+    if largest or device:
+        ids = {id(obj) for obj in garbage}
+        for parent in garbage:
+            for child in gc.get_referents(parent):
+                if id(child) in ids:
+                    parents[id(child)].append(parent)
+    cycles = [{"mb": round(size / MB, 1), "what": what, "chain": _garbage_chain(obj, parents)} for size, what, obj in largest]
+    sites = _vram_debug.allocation_sites({ptr for _, ptr, _, _ in device})
+    gpu = [{"bytes": size, "device": str(obj.device), "pointer": hex(ptr),
+            "what": _describe_tensor(obj) if isinstance(obj, torch.Tensor) else "storage",
+            "chain": _garbage_chain(obj, parents), "origin": sites.get(ptr)} for size, ptr, _, obj in device]
+    # Keep a weak handle even below the listing threshold to measure the total across all CUDA views.
+    return held, cycles, gpu, [(size, ref) for size, _, ref, _ in cuda.values()], [ref for _, _, ref, _ in device]
+
+
+_cycle_lock = threading.Lock()
+
+
+def collect_cycles(min_mb=1, top=5):
+    """Run at a quiet point before another full GC. Count CUDA storage once across views.
+    Expiration means storage lost its last owner, not that the allocator returned pages to the driver."""
+    if not _cycle_lock.acquire(blocking=False):
+        raise RuntimeError("A cycle audit is already running")
+    try:
+        flags, start = gc.get_debug(), len(gc.garbage)
+        gc.set_debug(flags | gc.DEBUG_SAVEALL)
+        try:
+            gc.collect()
+            garbage = gc.garbage[start:]
+            if not flags & gc.DEBUG_SAVEALL:
+                del gc.garbage[start:]  # leave pre-existing debug objects and caller-owned SAVEALL results alone
+        finally:
+            gc.set_debug(flags)
+        count = len(garbage)
+        try:
+            held, cycles, gpu, storages, listed = _cycle_buffers(garbage, int(min_mb * MB), top)
+        finally:
+            del garbage
+            if count and not flags & gc.DEBUG_SAVEALL:
+                gc.collect()
+    finally:
+        _cycle_lock.release()
+    for entry, ref in zip(gpu, listed):
+        entry["expired"] = ref.expired()
+    return {"objects": count, "large_buffers_gb": round(held / GB, 3), "largest": cycles,
+            "cuda_storages": len(storages), "cuda_bytes": sum(size for size, _ in storages),
+            "cuda_expired_bytes": sum(size for size, ref in storages if ref.expired()), "cuda_largest": gpu}
 
 
 def _census_objects(min_bytes, holders, budget_s):
     started = time.perf_counter()
-    garbage = _cyclic_garbage(min_bytes)
+    garbage = collect_cycles(min_bytes / MB)
     found = _find_objects()
     buffers, images, totals = _buffers(found)
     registrations = _registrations(found)
@@ -1129,13 +1293,12 @@ def _objects_report(objs, min_bytes):
         top.append({"mb": round(buffer["nbytes"] / MB, 1), "kind": buffer["kind"], "what": buffer["what"], "memory": buffer["cls"], "pointer": f"{pointer:#x}",
                     "holders": objs["paths"].get(pointer, [])})
     images = sorted(objs["images"], key=lambda item: -item[0])
-    garbage_count, garbage_bytes, cycles = objs["garbage"]
     return {"by_kind_gb": {kind: {cls: round(value / GB, 3) for cls, value in counter.most_common()} for kind, counter in by_kind.items()},
             "models": [{"model": model, "buffers": model_counts[model], "gb": {cls: round(value / GB, 3) for cls, value in counter.most_common()}}
                        for model, counter in sorted(models.items(), key=lambda item: -sum(item[1].values()))],
             "top": top, "holders_complete": objs["complete"],
             "pil_images": {"count": len(images), "gb": round(sum(size for size, _ in images) / GB, 3)},
-            "cyclic_garbage": {"objects": garbage_count, "large_buffers_gb": round(garbage_bytes / GB, 3), "largest": cycles},
+            "cyclic_garbage": objs["garbage"],
             "times_s": {"objects": objs["times"][0], "holders": objs["times"][1]}}
 
 
@@ -1394,6 +1557,7 @@ class _Recording:
         self.hook, self.hook_note, self.patched = None, None, []
         self.stop_event, self.sampler, self.last_light = threading.Event(), None, 0.0
         self.peak = {"private": 0, "resident": 0}
+        self.unload_cycles, self.stage_cycles = [], []
         self.history = []  # what each census of a report keeps for the following reports: the trend of the whole recording
         # the peak of the whole recording (not reset by the reports), with the system's RAM: the least available, other processes at the peak
         self.peak_all = {"private": 0, "resident": 0, "time_s": 0.0, "phase": None, "available_min": None, "others_at_peak": None}
@@ -1450,6 +1614,33 @@ def _watch_mmgp(rec):  # a phase per model that mmgp's offload loads to the GPU,
             return _original(self, model_id, *args, **kwargs)
         setattr(offload.offload, attribute, wrapped)
         rec.patched.append((offload.offload, attribute, original))
+    if os.environ.get("MMGP_RAM_DEBUG_SWITCHES") == "1":
+        original_collect = offload.offload._collect_after_unload
+
+        def audit(self, next_model):
+            if _rec is not rec:
+                return original_collect(self, next_model)
+            deferred = next_model is not None and not self._switch_needs_gc(next_model)
+            entry = {"phase": rec.phase, "next_model": next_model, "deferred": deferred, **collect_cycles(rec.min_mb)}
+            with rec.lock:
+                rec.unload_cycles.append(entry)
+        offload.offload._collect_after_unload = audit
+        rec.patched.append((offload.offload, "_collect_after_unload", original_collect))
+
+        from mmgp import runtime
+        original_stage = runtime.collect_if_needed
+
+        def audit_stage():
+            if _rec is not rec:
+                return original_stage()
+            caller = sys._getframe(1)
+            where = _vram_debug._frame_text(caller.f_code, caller.f_lineno)
+            del caller
+            entry = {"phase": rec.phase, "where": where, "deferred": not offload._needs_gc(0), **collect_cycles(rec.min_mb)}
+            with rec.lock:
+                rec.stage_cycles.append(entry)
+        runtime.collect_if_needed = audit_stage
+        rec.patched.append((runtime, "collect_if_needed", original_stage))
 
 
 def start(min_mb=16, stacks=True, hooks=True, sample_ms=50, holders_budget_s=20, watch_mmgp=True):
@@ -1531,6 +1722,7 @@ def reset():
         return
     with rec.lock:
         rec.phase, rec.phase_names, rec.phases, rec.snapshots = None, [], {}, []
+        rec.unload_cycles, rec.stage_cycles = [], []
         rec.peak = {"private": 0, "resident": 0}
     if rec.hook is not None:
         rec.hook.reset()
@@ -1658,6 +1850,7 @@ def report(path=None, label=None, snapshot_label="report"):
         phases = [_phase_report(rec, rec.phases[name], hook_phases.get(name)) for name in rec.phase_names
                   if rec.phases[name]["peak_private"] or name in hook_phases and hook_phases[name][1]]
         peak = dict(rec.peak)
+        unload_cycles, stage_cycles = list(rec.unload_cycles), list(rec.stage_cycles)
     origins = []
     if rec.hook is not None:
         merged = {}
@@ -1700,7 +1893,7 @@ def report(path=None, label=None, snapshot_label="report"):
               "releases": releases, "pinned_by_owner": {owner: {"blocks": count, "gb": round(size / GB, 3), "pool_blocks": pooled.get(owner, 0), "files": _events.owner_files.get(owner, [])}
                                                         for pooled in [_events.pooled_by_owner()] for owner, (count, size) in _events.pinned_by_owner().items()},
               "retained_frames": _retained_frames(), "ram_allocator": allocator_report, "events": _events.as_json(entries, rec.t0),
-              "snapshots": rec.snapshots, "history": rec.history, "origins": origins[:200],
+              "unload_cycles": unload_cycles, "stage_cycles": stage_cycles, "snapshots": rec.snapshots, "history": rec.history, "origins": origins[:200],
               "stacks": {str(stack_id): [_vram_debug._frame_text(code, line) for code, line in rec.stack_frames[stack_id][:40]] for stack_id in sorted(used) if stack_id >= 0}}
     if path:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -1761,6 +1954,23 @@ def _group_rows(groups, top=20):
     return "\n".join(lines)
 
 
+def _cuda_cycles_summary(data):
+    if not data.get("cuda_storages"):
+        return ""
+    text = [f"Cycles referenced {data['cuda_storages']} distinct CUDA storages "
+            f"({data['cuda_bytes']/MB:.2f} MiB). Storage losing its last owner during collection "
+            f"totalled {data['cuda_expired_bytes']/MB:.2f} MiB. Allocator pools can keep these pages.\n\n"]
+    if data["cuda_largest"]:
+        text.append("| MiB | CUDA tensor | Storage expired | Allocation site | Reference chain |\n|---:|---|---|---|---|\n")
+        for item in data["cuda_largest"]:
+            origin = item["origin"] or {}
+            site = " ".join(filter(None, (origin.get("module"), origin.get("tag"), origin.get("where"))))
+            text.append(f"| {item['bytes']/MB:.2f} | {item['device']} {item['what']} | {item['expired']} | "
+                        f"{site or 'unrecorded'} | {item['chain']} |\n")
+        text.append("\n")
+    return "".join(text)
+
+
 def _census_summary(snap, title):
     process, system_info = snap["process"], snap["system"]
     meaning = "commit size" if snap.get("platform") == "win32" else "anonymous memory, resident or swapped"
@@ -1774,9 +1984,10 @@ def _census_summary(snap, title):
     if objects:
         kinds = ", ".join(f"{kind} {sum(values.values()):.2f}" for kind, values in objects["by_kind_gb"].items())
         text.append(f"Python objects alive (GiB): {kinds or 'none'}; PIL images {objects['pil_images']['count']} ({objects['pil_images']['gb']:.2f} GiB); "
-                    f"reference cycles collected now: {objects['cyclic_garbage']['objects']} objects, {objects['cyclic_garbage']['large_buffers_gb']:.2f} GiB of buffers. "
+                    f"reference cycles collected now: {objects['cyclic_garbage']['objects']} objects, {objects['cyclic_garbage']['large_buffers_gb']:.2f} GiB of CPU buffers. "
                     f"Census {objects['times_s']['objects']:.1f} s, holders {objects['times_s']['holders']:.1f} s"
                     f"{'' if objects['holders_complete'] else ' (time budget reached: some chains are incomplete)'}.\n\n")
+        text.append(_cuda_cycles_summary(objects["cyclic_garbage"]))
         if objects["cyclic_garbage"].get("largest"):
             text.append("| MB | buffer of a reference cycle (alive until a garbage collection) | kept by |\n|---:|---|---|\n")
             for cycle in objects["cyclic_garbage"]["largest"]:
@@ -1880,6 +2091,24 @@ def summary(result):
         text.append(_allocator_summary(result["ram_allocator"]))
     if result.get("releases"):
         text.append(_releases_summary(result["releases"]))
+    if result.get("unload_cycles"):
+        entries = result["unload_cycles"]
+        text.append(f"## Reference cycles at model unload\n\nAudited {len(entries)} unloads, "
+                    f"including {sum(e['deferred'] for e in entries)} that would normally defer collection. "
+                    "Only unloads with CUDA storage in cycles are listed below.\n\n")
+        for entry in entries:
+            if entry["cuda_storages"]:
+                text.append(f"**{entry['phase']} to {entry['next_model'] or 'unloaded'}**\n\n")
+                text.append(_cuda_cycles_summary(entry))
+    if result.get("stage_cycles"):
+        entries = result["stage_cycles"]
+        text.append(f"## Reference cycles at model stages\n\nAudited {len(entries)} calls to `runtime.collect_if_needed()`, "
+                    f"including {sum(e['deferred'] for e in entries)} that would normally defer collection. "
+                    "The JSON report lists every call.\n\n")
+        for entry in entries:
+            if entry["cuda_storages"] or entry["largest"]:
+                text.append(f"**{entry['phase']} at {entry['where']}** held {entry['large_buffers_gb']:.3f} GiB of CPU buffers.\n\n")
+                text.append(_cuda_cycles_summary(entry))
     if result.get("retained_frames"):
         text.append(_retained_summary(result["retained_frames"]))
     if result.get("pinned_by_owner"):
@@ -1987,8 +2216,31 @@ def diff(before, after):
     return "\n".join(lines) + "\n"
 
 
+def _show_cycles(source):
+    """Read the release sections without starting a recorder or running a collection."""
+    from pathlib import Path
+    path = Path(source)
+    if (path / "offload_diagnostics").is_dir():
+        path /= "offload_diagnostics"
+    if not path.exists():
+        raise SystemExit(f"No release report or directory at {path}")
+    reports = sorted(path.glob("*.md")) if path.is_dir() else [path]
+    found = False
+    for report_path in reports:
+        body = report_path.read_text(encoding="utf-8")
+        _, heading, release = body.partition("## Reference cycles at permanent release")
+        if heading:
+            found = True
+            print(report_path.name)
+            print(release.partition("\n## ")[0].strip())
+    if not found:
+        raise SystemExit("No recorded release audit. Enable MMGP_DIAGNOSTICS=1 and switch to a different model.")
+
+
 def _main(argv):
-    if len(argv) == 2 and argv[0] == "summary":
+    if len(argv) == 2 and argv[0] == "cycles":
+        _show_cycles(argv[1])
+    elif len(argv) == 2 and argv[0] == "summary":
         with open(argv[1], encoding="utf-8") as reader:
             result = json.load(reader)
         print(summary(result) if "snapshots" in result else _census_summary(result, result["label"]))
@@ -2017,7 +2269,8 @@ def _main(argv):
         print(_census_summary(result, f"{result['label']}: {result['command'][:120]}"))
         print(f"Saved to {os.path.abspath(path)}")
     else:
-        print("usage: python -m mmgp.allocator.ram_debug summary report.json | diff before.json after.json | scan [PID] [out.json]\n"
+        print("usage: python -m mmgp.allocator.ram_debug cycles <output directory or release.md> | summary report.json | diff before.json after.json | scan [PID] [out.json]\n"
+              "cycles shows CPU and CUDA storage freed by GC and reference chains from MMGP_DIAGNOSTICS=1 release reports.\n"
               "scan without PID: the running WanGP with the most memory; the result is saved to ram_scan_<pid>_<time>.json unless out.json is given")
 
 

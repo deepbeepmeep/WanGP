@@ -5,6 +5,7 @@ from typing import Optional
 
 import numpy as np
 import torch
+from shared.utils.cancellation import weak_callback
 import torchaudio
 
 from models.TTS.stable_audio3.loading_utils import load_diffusion_cond
@@ -115,7 +116,7 @@ class StableAudio3Pipeline:
     def _set_transformer_abort_hook(self):
         transformer = getattr(getattr(self.model.model, "model", None), "transformer", None)
         if transformer is not None:
-            transformer.abort_callback = self._should_abort
+            transformer.abort_callback = weak_callback(self._should_abort)
 
     def get_trans_lora(self):
         return self.main_model, None

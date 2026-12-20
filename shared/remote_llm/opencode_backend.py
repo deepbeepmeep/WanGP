@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 from urllib.parse import urlparse
@@ -89,6 +90,17 @@ def _opencode_tools(tools: Sequence[dict[str, Any]]) -> tuple[list[dict[str, Any
     return renamed, originals
 
 
+@dataclass
+class _OwnedServer:
+    process: subprocess.Popen
+    directory: tempfile.TemporaryDirectory
+    users: int = 0
+
+
+_servers_lock = threading.Lock()
+_owned_servers: dict[int, _OwnedServer] = {}  # only local servers launched by WanGP, shared by live and parked sessions
+
+
 class OpenCodeBackend:
     """Deepy through an OpenCode server: OpenCode 1 (/global/health, /session/{id}/message answering the whole turn) or OpenCode 2 (/api/...,
     the prompt admitted at once and the turn followed through session events)."""
@@ -97,8 +109,8 @@ class OpenCodeBackend:
     def __init__(self, profile: dict[str, Any], toolbox: Any | None = None) -> None:
         self.profile = dict(profile or {})
         self.base_url = str(self.profile.get("base_url", "http://127.0.0.1:4096") or "").rstrip("/")
-        self.toolbox = toolbox
-        self._process: subprocess.Popen[str] | None = None
+        self._with_tools = toolbox is not None  # never retain the toolbox of the job that created this session
+        self._server: _OwnedServer | None = None
         self._api = 1  # the server's API, read by _ensure_server
         self._session_id = ""
         self._instructions = ""  # the system text last given to an OpenCode 2 session
@@ -106,7 +118,7 @@ class OpenCodeBackend:
         self._bridge: MCPHttpBridge | None = None
         self._call_tool: ToolCallback | None = None
         self._model_catalog = list(self.profile.get("model_catalog", []) or [])
-        self._temp_dir = tempfile.TemporaryDirectory(prefix="wangp-opencode-", ignore_cleanup_errors=True)
+        self._register_bridge = True
 
     def _auth(self, api: int | None = None):
         if (api or self._api) == 2:  # its user is always opencode
@@ -158,12 +170,26 @@ class OpenCodeBackend:
         return None
 
     def _ensure_server(self) -> None:
-        if api := self._server_api(2):
-            self._api = api
-            return
         parsed = urlparse(self.base_url)
         if (parsed.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}:
+            if api := self._server_api(2):
+                self._api = api
+                return
             raise RuntimeError(f"OpenCode server is not reachable at {self.base_url}.")
+        port = parsed.port or 4096
+        with _servers_lock:
+            if api := self._server_api(2):
+                self._api = api
+                owned = _owned_servers.get(port)
+                if self._server is None and owned is not None and owned.process.poll() is None:
+                    self._server = owned
+                    owned.users += 1
+                return
+            if self._server is not None:
+                raise RuntimeError(f"OpenCode server is not reachable at {self.base_url}.")
+            self._start_local_server(port)
+
+    def _start_local_server(self, port: int) -> None:
         configured = str(self.profile.get("executable", "opencode") or "opencode").strip()
         executable = _resolve_opencode_executable(configured)
         child_env = os.environ.copy()
@@ -171,10 +197,13 @@ class OpenCodeBackend:
             child_env["OPENCODE_CONFIG_CONTENT"] = config
         if not (child_env.get("OPENCODE_PASSWORD") or child_env.get("OPENCODE_SERVER_PASSWORD")):
             child_env["OPENCODE_PASSWORD"] = _wangp_server_password(create=True)  # else OpenCode 2 picks a random one that WanGP cannot know
+        directory = tempfile.TemporaryDirectory(prefix="wangp-opencode-", ignore_cleanup_errors=True)
         try:
-            self._process = subprocess.Popen(_opencode_launch_command(executable, parsed.port or 4096), cwd=self._temp_dir.name, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=child_env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+            process = subprocess.Popen(_opencode_launch_command(executable, port), cwd=directory.name, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=child_env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
         except (FileNotFoundError, PermissionError, OSError) as exc:
+            directory.cleanup()
             raise RuntimeError(f"OpenCode is not reachable and could not be started with '{configured} serve'. Install/configure OpenCode or correct its executable and server URL. {exc}") from exc
+        self._server = _owned_servers[port] = _OwnedServer(process, directory, 1)
         deadline = time.time() + OPENCODE_START_TIMEOUT_S
         while time.time() < deadline:
             time.sleep(0.1)
@@ -245,6 +274,7 @@ class OpenCodeBackend:
     def _ensure_session(self, system_prompt: str, tools: Sequence[dict[str, Any]]) -> None:
         self._ensure_server()
         if self._session_id:
+            self._connect_tools(tools)
             return
         if self._api == 2:
             return self._ensure_session_v2(tools)
@@ -252,17 +282,10 @@ class OpenCodeBackend:
         self._session_id = str(result.get("id", "") or "")
         if not self._session_id:
             raise RuntimeError("OpenCode did not return a session id.")
-        if self.toolbox is not None:
-            url = self._start_bridge(tools)
-            try:
-                self._request("POST", "/mcp", json={"name": OPENCODE_MCP_SERVER, "config": {"type": "remote", "url": url, "oauth": False, "codemode": False, "timeout": OPENCODE_TOOL_TIMEOUT_MS}}, timeout=15)
-            except Exception:
-                self._bridge.close()
-                self._bridge = None
-                raise
+        self._connect_tools(tools)
 
     def _ensure_session_v2(self, tools: Sequence[dict[str, Any]]) -> None:
-        body: dict[str, Any] = {"permissions": OPENCODE2_PERMISSIONS if self.toolbox is not None and tools else OPENCODE2_PERMISSIONS[:1]}  # a session without tools is denied WanGP's too: the server shares them between sessions
+        body: dict[str, Any] = {"permissions": OPENCODE2_PERMISSIONS if self._with_tools and tools else OPENCODE2_PERMISSIONS[:1]}  # a session without tools is denied WanGP's too: the server shares them between sessions
         if model := self._model():
             body["model"] = {"id": model["modelID"], "providerID": model["providerID"], **({"variant": effort} if (effort := str(self.profile.get("reasoning_effort", "") or "").strip()) else {})}
         self._session_id = str((self._request("POST", "/api/session", json=body).get("data") or {}).get("id", "") or "")
@@ -270,14 +293,28 @@ class OpenCodeBackend:
             raise RuntimeError("OpenCode did not return a session id.")
         self._instructions = ""
         self._request("PATCH", f"/api/session/{self._session_id}", json={"title": "WanGP Deepy"})  # named: OpenCode does not ask the model for a title
-        if self.toolbox is not None:
-            url = self._start_bridge(tools)
-            try:
-                self._request("PUT", f"/api/experimental/mcp/{OPENCODE_MCP_SERVER}", json={"config": {"type": "remote", "url": url, "oauth": False, "codemode": False, "timeout": {"execution": OPENCODE_TOOL_TIMEOUT_MS}}}, timeout=15)
-            except Exception:
-                self._bridge.close()
-                self._bridge = None
-                raise
+        self._connect_tools(tools)
+
+    def _connect_tools(self, tools):
+        if not self._with_tools or not self._register_bridge:
+            return
+        url = self._bridge.url if self._bridge is not None else self._start_bridge(tools)
+        config = {"type": "remote", "url": url, "oauth": False, "codemode": False}
+        if self._api == 2:
+            config["timeout"] = {"execution": OPENCODE_TOOL_TIMEOUT_MS}
+            self._request("PUT", f"/api/experimental/mcp/{OPENCODE_MCP_SERVER}", json={"config": config}, timeout=15)
+        else:
+            config["timeout"] = OPENCODE_TOOL_TIMEOUT_MS
+            self._request("POST", "/mcp", json={"name": OPENCODE_MCP_SERVER, "config": config}, timeout=15)
+        self._register_bridge = False
+
+    def can_resume(self) -> bool:
+        return bool(self._session_id and (self._server is None or self._server.process.poll() is None))
+
+    def park(self):
+        # OpenCode's MCP registration belongs to the server. Another conversation can replace it.
+        self._call_tool = None
+        self._register_bridge = True
 
     def _model(self) -> dict[str, str] | None:
         provider, model = str(self.profile.get("provider", "") or "").strip(), str(self.profile.get("model", "") or "").strip()
@@ -640,9 +677,22 @@ class OpenCodeBackend:
         if self._bridge is not None:
             self._bridge.close()
             self._bridge = None
-        process, self._process = self._process, None
-        if process is not None and process.poll() is None:
+        with _servers_lock:
+            server, self._server = self._server, None
+            if server is None:
+                return
+            server.users -= 1
+            if server.users:
+                return
+            port = urlparse(self.base_url).port or 4096
+            if _owned_servers.get(port) is server:
+                del _owned_servers[port]
+            process = server.process
+            if process.poll() is not None:
+                server.directory.cleanup()
+                return
             if os.name == "nt":  # a .cmd launcher owns OpenCode: terminating cmd.exe alone leaves the server running
                 subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
             else:
                 process.terminate()
+            server.directory.cleanup()

@@ -25,7 +25,7 @@ from triton.language.extra import libdevice
 from shared.kernels.triton_tuner import LaunchTuner
 from shared.kernels.conv3d_triton import channels_last_weight, conv, conv_eligible, conv_supported, supported  # noqa: F401 (used through this module)
 
-_TUNER = LaunchTuner("wan2gp_wan_vae_kernels", 7, "Wan VAE")
+_TUNER = LaunchTuner("wan2gp_wan_vae_kernels", 8, "Wan VAE")
 _TUNE_ELEMENTS = 1 << 24  # calls writing at least this many elements tune the configurations
 _CL = torch.channels_last_3d
 _EPS = {dtype: torch.tensor(1e-12, dtype=dtype, device="cpu").item() for dtype in (torch.float16, torch.bfloat16, torch.float32)}  # F.normalize eps
@@ -40,45 +40,52 @@ def _causal_pad_kernel(X, CACHE, GAMMA, OUT, KEPT, TOTAL, T, H, W, NC, FRONT, PH
     frame and the earliest frame there is (the first cached one, else x's first); the last KEEP frames without the spatial padding also
     go to KEPT (batch, KEEP, H, W, C), the cache of the next chunk. x is channels-last contiguous, or read with the strides SB..SW
     (STRIDED)."""
-    p = tl.program_id(0).to(tl.int64) * BLOCK_P + tl.arange(0, BLOCK_P)
-    valid = p < TOTAL
-    w = p % (W + 2 * PW) - PW
-    r = p // (W + 2 * PW)
-    h = r % (H + 2 * PH) - PH
-    r = r // (H + 2 * PH)
-    t = r % (FRONT + T) - FRONT
-    b = r // (FRONT + T)
+    # Keep a tile in one frame. A cached tile needs no reduction, activation,
+    # input/gamma reads or per-pixel test for which source owns the frame.
+    plane = (H + 2 * PH) * (W + 2 * PW)
+    tiles = tl.cdiv(plane, BLOCK_P)
+    frame = tl.program_id(0) // tiles
+    pixel = tl.program_id(0) % tiles * BLOCK_P + tl.arange(0, BLOCK_P)
+    p = frame.to(tl.int64) * plane + pixel
+    valid = (pixel < plane) & (p < TOTAL)
+    w = pixel % (W + 2 * PW) - PW
+    h = pixel // (W + 2 * PW) - PH
+    t = frame % (FRONT + T) - FRONT
+    b = (frame // (FRONT + T)).to(tl.int64)
     inside = valid & (h >= 0) & (h < H) & (w >= 0) & (w < W)
     kept_frame = t >= T - KEEP
     if REPLICATE:
         h = tl.minimum(tl.maximum(h, 0), H - 1)
         w = tl.minimum(tl.maximum(w, 0), W - 1)
         t = tl.maximum(t, -NC)
-        from_x = valid & (t >= 0)
-        from_cache = valid & (t < 0)
+        read = valid
     else:
-        from_x = inside & (t >= 0)
-        from_cache = inside & (t < 0) & (t >= -NC)
+        read = inside
     c = tl.arange(0, BLOCK_C)
     lanes = c < C
-    if STRIDED:
-        x = tl.load(X + (b * SB + t * ST + h * SH + w * SW)[:, None] + (c * SC)[None, :], from_x[:, None] & lanes[None, :], other=0.0)
-    else:
-        x = tl.load(X + ((((b * T + t) * H + h) * W + w) * C)[:, None] + c[None, :], from_x[:, None] & lanes[None, :], other=0.0)
     dtype = OUT.dtype.element_ty
-    if NORM:  # F.normalize(x, dim=1) * scale * gamma, then SiLU, rounded where the PyTorch path rounds
-        x = x.to(tl.float32)
-        norm = tl.sqrt_rn(tl.sum(x * x, axis=1)).to(dtype).to(tl.float32)
-        norm = tl.maximum(norm, EPS).to(dtype).to(tl.float32)
-        x = tl.div_rn(x, norm[:, None]).to(dtype).to(tl.float32)
-        x = (x * SCALE).to(dtype).to(tl.float32)
-        x = (x * tl.load(GAMMA + c, lanes, other=0.0).to(tl.float32)[None, :]).to(dtype).to(tl.float32)
-        x = tl.div_rn(x, 1.0 + libdevice.exp(-x))
-    cached = tl.load(CACHE + ((((b * NC + t + NC) * H + h) * W + w) * C)[:, None] + c[None, :], from_cache[:, None] & lanes[None, :], other=0.0)
-    out = tl.where(from_x[:, None], x.to(dtype), cached.to(dtype))
+    if t >= 0:
+        if STRIDED:
+            offset = b * SB + t.to(tl.int64) * ST + h.to(tl.int64) * SH + w.to(tl.int64) * SW
+            x = tl.load(X + offset[:, None] + (c.to(tl.int64) * SC)[None, :], read[:, None] & lanes[None, :], other=0.0)
+        else:
+            x = tl.load(X + ((((b * T + t) * H + h) * W + w) * C)[:, None] + c[None, :], read[:, None] & lanes[None, :], other=0.0)
+        if NORM:  # F.normalize(x, dim=1) * scale * gamma, then SiLU, rounded where the PyTorch path rounds
+            x = x.to(tl.float32)
+            norm = tl.sqrt_rn(tl.sum(x * x, axis=1)).to(dtype).to(tl.float32)
+            norm = tl.maximum(norm, EPS).to(dtype).to(tl.float32)
+            x = tl.div_rn(x, norm[:, None]).to(dtype).to(tl.float32)
+            x = (x * SCALE).to(dtype).to(tl.float32)
+            x = (x * tl.load(GAMMA + c, lanes, other=0.0).to(tl.float32)[None, :]).to(dtype).to(tl.float32)
+            x = tl.div_rn(x, 1.0 + libdevice.exp(-x))
+            x = tl.where(read[:, None], x.to(dtype), 0.).to(dtype)
+        out = x.to(dtype)
+    else:
+        offset = (((b * NC + t + NC) * H + h) * W + w) * C
+        out = tl.load(CACHE + offset[:, None] + c[None, :], (read & (t >= -NC))[:, None] & lanes[None, :], other=0.0).to(dtype)
     tl.store(OUT + (p * C)[:, None] + c[None, :], out, valid[:, None] & lanes[None, :])
-    keep = inside & kept_frame
-    tl.store(KEPT + ((((b * KEEP + t - T + KEEP) * H + h) * W + w) * C)[:, None] + c[None, :], out, keep[:, None] & lanes[None, :])
+    if kept_frame:
+        tl.store(KEPT + ((((b * KEEP + t - T + KEEP) * H + h) * W + w) * C)[:, None] + c[None, :], out, inside[:, None] & lanes[None, :])
 
 
 def causal_pad(x, pad, cache=None, norm=None, keep=0, replicate=False):
@@ -104,9 +111,13 @@ def causal_pad(x, pad, cache=None, norm=None, keep=0, replicate=False):
     def launch(target, pixels, config, keep=keep):
         elements, warps = config
         block_p = max(1, elements // block_c)
-        _causal_pad_kernel[(triton.cdiv(pixels, block_p),)](x, x if cache is None else cache, gamma, target, kept, pixels, frames, height, width,
-                                                            cached, front, top, left, keep, *x.stride(), scale, eps, channels, block_c,
-                                                            block_p, strided, norm is not None, replicate, num_warps=warps)
+        plane = (height + 2 * top) * (width + 2 * left)
+        # A tuning sample may stop partway through a frame.
+        full, tail = divmod(pixels, plane)
+        count = full * triton.cdiv(plane, block_p) + triton.cdiv(tail, block_p)
+        _causal_pad_kernel[(count,)](x, x if cache is None else cache, gamma, target, kept, pixels, frames, height, width,
+                                      cached, front, top, left, keep, *x.stride(), scale, eps, channels, block_c,
+                                      block_p, strided, norm is not None, replicate, num_warps=warps)
 
     def scratch():
         pixels = min(total, 1 << 16)

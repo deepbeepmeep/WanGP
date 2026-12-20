@@ -14,7 +14,8 @@ from shared.utils.phase_progress import generation_progress, set_phase_status, G
 from shared.utils.text_encoder_cache import TextEncoderCache
 from .transformer import MOSSImageTransformer, rope_embed
 from .text_encoder import TextEncoder, Qwen3_5TextConfig, encode_prompts
-from .vae import MOSSImageVAE
+from .moss_image_handler import vae_files
+from .vae import MOSSFETVAE, MOSSImageVAE
 
 
 def sampling_schedule(steps, shift, device):
@@ -142,20 +143,22 @@ def load_pipeline(model_filename, text_encoder_filename, model_def, model_type, 
     assets = {name: fl.locate_file(f'{folder}/{name}') for name in ('config.json', 'tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja')}
     encoder_config = Qwen3_5TextConfig.from_json_file(assets['config.json'])
     tokenizer = AutoTokenizer.from_pretrained(str(Path(assets['tokenizer_config.json']).parent), local_files_only=True, extra_special_tokens={})
+    decoder_file, encoder_file = vae_files(model_def)
     with init_empty_weights(include_buffers=True):
         transformer = MOSSImageTransformer(**config)
         encoder = TextEncoder(encoder_config)
-        vae = MOSSImageVAE(encode=model_def.get('moss_edit', False))
+        vae_class = MOSSFETVAE if 'mossfet' in model_def else MOSSImageVAE
+        vae = vae_class(encode=encoder_file is not None)
     with torch.device('cpu'):
         encoder.rotary_emb.inv_freq, encoder.rotary_emb.attention_scaling = encoder.rotary_emb.compute_default_rope_parameters(encoder_config, device='cpu')
     encoder.rotary_emb.original_inv_freq = encoder.rotary_emb.inv_freq.clone()
     encoder.rotary_emb._lock_dtype = torch.float32
     offload.load_model_data(transformer, model_filename, writable_tensors=False, default_dtype=torch.bfloat16, fused_split_map=transformer.split_linear_modules_map)
     offload.load_model_data(encoder, text_encoder_filename, writable_tensors=False, default_dtype=torch.bfloat16, fused_split_map=encoder.split_linear_modules_map)
-    if model_def.get('moss_edit', False):
-        offload.load_model_data(vae.encoder, fl.locate_file('flux2_vae.safetensors'), modelPrefix='encoder', writable_tensors=False, default_dtype=torch.bfloat16)
-    offload.load_model_data(vae, fl.locate_file('moss_image/flux2_small_decoder_bf16.safetensors'), writable_tensors=False, default_dtype=None,
-                            ignore_missing_keys=model_def.get('moss_edit', False))
+    if encoder_file:
+        offload.load_model_data(vae.encoder, fl.locate_file(encoder_file), modelPrefix='encoder', writable_tensors=False, default_dtype=torch.bfloat16)
+    offload.load_model_data(vae, fl.locate_file('moss_image/' + decoder_file), writable_tensors=False, default_dtype=None,
+                            ignore_missing_keys=encoder_file is not None)
     transformer.eval()
     encoder.eval()
     vae.eval()

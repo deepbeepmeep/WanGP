@@ -301,6 +301,24 @@ class BasicAVTransformerBlock(torch.nn.Module):
             norm_eps=self.norm_eps,
         )
 
+    cuda_graph_replay_outputs = "inputs"
+
+    # TensorIterator packs the table addresses with scalar fields. Use shared input slots for the tables.
+    cuda_graph_stage_parameters = ("scale_shift_table", "audio_scale_shift_table", "scale_shift_table_a2v_ca_audio",
+                                   "scale_shift_table_a2v_ca_video", "prompt_scale_shift_table", "audio_prompt_scale_shift_table")
+
+    def cuda_graph_replay_key(self, video=None, audio=None, perturbations=None):
+        # Only x changes on each stream. The other fields in the returned TransformerArgs pass through.
+        if (type(self) is not BasicAVTransformerBlock or video is None or audio is None or not video.enabled or not audio.enabled
+                or video.ref_context is not None or video.nag is not None or audio.nag is not None or hasattr(self, "ref_attn")
+                or (perturbations is not None and any(p.perturbations for p in perturbations.perturbations))):
+            return None
+        attention = (self.attn1, self.attn2, self.audio_attn1, self.audio_attn2, self.audio_to_video_attn, self.video_to_audio_attn)
+        if any(type(a) is not Attention or not isinstance(a.attention_function, AttentionFunction) for a in attention):
+            return None
+        return (self.norm_eps, self.cross_attention_adaln,
+                tuple((a.heads, a.dim_head, a.rope_type, a.attention_function, a.q_norm.eps, a.k_norm.eps) for a in attention))
+
     def forward(  # noqa: PLR0915
         self,
         video: TransformerArgs | None,

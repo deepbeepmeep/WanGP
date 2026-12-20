@@ -234,7 +234,7 @@ def _serialize_segments(segments: list[dict[str, Any]], timestamp_type: str | No
     return serialized
 
 
-def transcribe_media(source_path: str, *, timestamp_type: str | None = None, audio_track_no: int | None = None, device: str | None = None, model_name: str | None = None, language: str | None = None, prepared_model: list | None = None, check_cancelled=lambda: None, duration_seconds: float | None = None, condition_on_previous_text: bool = True) -> dict[str, Any]:
+def transcribe_media(source_path: str, *, timestamp_type: str | None = None, audio_track_no: int | None = None, device: str | None = None, model_name: str | None = None, language: str | None = None, prepared_model: list | None = None, check_cancelled=lambda: None, duration_seconds: float | None = None, condition_on_previous_text: bool = True, include_audio: bool = False) -> dict[str, Any]:
     normalized_timestamp_type = normalize_timestamp_type(timestamp_type)
     source_path = str(source_path or "").strip()
     if len(source_path) == 0 or not media_source_exists(source_path):
@@ -262,8 +262,10 @@ def transcribe_media(source_path: str, *, timestamp_type: str | None = None, aud
                 cancellation_hooks.append(module.register_forward_pre_hook(lambda module, inputs: check_cancelled()))
         loaded = time.perf_counter()
         print(f"[Whisper {model_name}] Loaded on {model.device}; transcribing...", flush=True)
+        # A caller measuring delivery can reuse the same mono 16 kHz samples Whisper would load.
+        audio = whisper.load_audio(audio_path) if include_audio else audio_path
         raw_result = model.transcribe(
-            audio_path,
+            audio,
             verbose=None,
             fp16=device.type == "cuda",
             word_timestamps=normalized_timestamp_type == "word",
@@ -294,6 +296,8 @@ def transcribe_media(source_path: str, *, timestamp_type: str | None = None, aud
         "language": str(raw_result.get("language", "") or "").strip(),
         "segment_count": int(len(segments)),
     }
+    if include_audio:
+        payload["audio_16k"] = audio
     if normalized_timestamp_type is not None:
         payload["timestamp_type"] = normalized_timestamp_type
         payload["segments"] = _serialize_segments(segments, normalized_timestamp_type, speech)

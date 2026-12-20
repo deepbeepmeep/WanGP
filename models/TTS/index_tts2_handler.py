@@ -369,8 +369,8 @@ class family_handler:
         load_def = {
             "pipe": pipe,
             "coTenantsMap": {},
-            # the GPT's decoding steps are MMGP graphs: its layers may stream (memory profile, VRAM preload)
-            "cudaGraphs": ["transformer"] if lm_features.graphs else False,
+            # Both decoders can replay the whole step or stream individual layers.
+            "cudaGraphs": ["transformer", "qwen_emo_model"] if lm_features.graphs else False,
         }
         if int(profile) in (0, 2, 4, 5):
             load_def["budgets"] = {"transformer2": 250}

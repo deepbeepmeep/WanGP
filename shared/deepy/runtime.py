@@ -162,6 +162,33 @@ class GenerationRuntime:
                 return False, task_error
         return True, ""
 
+    def _run_interruptible_queue(self):
+        # The standalone Deepy server runs its own queue. Give each task the
+        # same identity and GPU checkpoints as the main UI's queue worker.
+        from shared.utils.process_locks import acquire_main_GPU_ressources, release_GPU_ressources, set_main_generation_running
+        gen = self._state["gen"]
+        queue = gen["queue"]
+        set_main_generation_running(self._state, True)
+        acquired = False
+        try:
+            acquired = acquire_main_GPU_ressources(self._state)
+            while acquired and queue:
+                task = gen["api_active_queue_task"] = queue[0]
+                self._active_generation_client_id = task["params"].get("client_id", "")
+                success, error = self._run_loaded_queue([task])
+                if gen.pop("abort", False):
+                    gen["queue_errors"][self._active_generation_client_id] = ("abort", True, False)
+                elif not success:
+                    self._record_queue_error(queue, error)
+                    break
+                if queue and queue[0] is task:
+                    queue.pop(0)
+        finally:
+            gen.pop("api_active_queue_task", None)
+            set_main_generation_running(self._state, False)
+            if acquired:
+                release_GPU_ressources(self._state, "main")
+
     def _process_inline_queue(self, payload: Any = None) -> None:
         before_counts = self._gallery.counts()
         self._deps.load_queue_action(None, self._state, _CliEvent())
@@ -173,9 +200,7 @@ class GenerationRuntime:
             requested_client_id = str(payload.get("client_id", "") or "").strip()
         self._active_generation_client_id = requested_client_id or str(queue[0].get("params", {}).get("client_id", "") or "").strip()
         try:
-            success, error_text = self._run_loaded_queue(queue)
-            if not success and len(error_text) > 0:
-                self._record_queue_error(queue, error_text)
+            self._run_interruptible_queue()
         finally:
             self._active_generation_client_id = ""
             self._state["gen"]["queue"].clear()

@@ -31,7 +31,7 @@ except Exception:  # pragma: no cover
     WeightQBytesTensor = None
 
 from . import chat_formats
-from .assets import INKLING2_MINI_DRAFTER_FILENAME, QWEN_CHECKPOINTS, qwen_draft_key, qwen_extra_files
+from .assets import INKLING2_MINI_DRAFTER_FILENAME, LOYAL_6GB_ORIGINAL, QWEN_CHECKPOINTS, qwen_draft_key, qwen_extra_files
 from .qwen3_5 import register_qwen35_config
 from .qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 from .vram_fit import lm_fit, safetensors_sizes
@@ -58,6 +58,7 @@ QWEN35_LLM_MAX_PRELOAD_MB = 0  # tests of partial residency: most VRAM the LLM's
 QWEN35_LLM_PRELOAD_MARGIN_MB = 256  # VRAM the dynamic preload leaves free beyond the LLM's measured peaks, half of MMGP's default: its decode passes replay in CUDA graphs and vary less (16 GB cards near the edge: 35 -> 65 tk/s); None: MMGP's default
 # the input token table, unless the head shares it, in reserved RAM read by the GPU in place (MMGP runtime.map_in_ram): out of VRAM, same outputs
 QWEN35_LLM_MAPPED_TOKEN_TABLE = True
+LOYAL_6GB_REFUSAL_SCALE = 0.66  # calibrated on Loyal's activations. Bonsai 2.5 keeps the scale stored with its direction.
 QWEN35_LLM_ACTIVATIONS_MB = 512  # speculative decoding Auto: VRAM the LLM's passes take beside its weights and KV cache (about 330 MB measured for the 27B)
 QWEN4_EXP_PREFILL_CHUNK_TOKENS = 4096  # Qwen3.8 Flash-Next reads prompts by chunks: bounded activations and sparse attention, and each expert out of VRAM crosses the bus once per chunk
 INKLING2_PREFILL_CHUNK_TOKENS = 2048  # Inkling 2 reads prompts by chunks: bounded activations and attention scores
@@ -154,6 +155,8 @@ def _qwen35_kv_bytes(config, kv_cache_layout: str, tokens: int, row_rings: bool 
 def _qwen35_checkpoint_quantization(spec, model_path):
     # the quantization whose checkpoint the file is, None for a file of another name
     name = os.path.basename(str(model_path or "")).lower()
+    if name == LOYAL_6GB_ORIGINAL and "text_gguf_tq1_filename" in spec:
+        return "gguf_tq1"
     return next((quantization for quantization, (key, _) in QWEN_CHECKPOINTS.items() if str(spec.get(key, "")).lower() == name), None)
 
 
@@ -161,19 +164,22 @@ def _qwen35_mtp_filename(spec, backend, model_path, prism_metadata):
     # the MTP drafter's own checkpoint, None when the text checkpoint holds it: Bonsai 2.5 has its own head, other Bonsai files take Bonsai 2's
     quantization = _qwen35_checkpoint_quantization(spec, model_path) if backend == enhancer_quantization_GGUF else None
     if prism_metadata:
+        if prism_metadata.get("prism.hadamard.sign_mode") == "explicit-post":
+            return spec[qwen_draft_key("gguf_tq1")]
         return spec[qwen_draft_key(quantization if quantization == "gguf_ptq1_25" else "gguf_ptq1")]
     return spec.get("text_gguf_q3_mtp_filename" if quantization == "gguf_q3" else "text_mtp_filename")
 
 
-def _install_refusal_projection(model, path, use_triton):
+def _install_refusal_projection(model, path, use_triton, *, strength=None):
     # the uncensoring direction of a checkpoint, removed at the output of every block's attention and FFN (DirectionProjection)
     from safetensors import safe_open
     from shared.llm_engines.lmgp.models.qwen3_5 import DirectionProjection
     with safe_open(path, framework="pt", device="cpu") as reader:
-        direction, scale = reader.get_tensor("direction"), float(reader.metadata()["scale"])
+        direction = reader.get_tensor("direction")
+        scale = float(reader.metadata()["scale"]) if strength is None else strength
     for block in model.blk:
         block.refusal_projection = DirectionProjection(direction.clone(), scale, use_triton)
-    print(f"[Qwen3.5VL] Uncensored: refusal direction projected out of {2 * len(model.blk)} residual writers (scale {scale:g}).")
+    tqdm.write(f"[Qwen3.5VL] Uncensored: refusal direction projected out of {2 * len(model.blk)} residual writers (scale {scale:g}).")
 
 
 def qwen35_mtp_fit(assets_dir: str | None, variant: str | None, backend: str, model_path: str | None, kv_cache_layout: str):
@@ -1687,6 +1693,11 @@ def load_qwen35_text_prompt_enhancer(
     from .config import BLOCK_DRAFT_METHODS
     block_draft_method = speculative_decoding if speculative_decoding in BLOCK_DRAFT_METHODS else None
     from .block_draft import BLOCK_DRAFT_VARIANTS
+    loyal = prism_metadata.get("prism.hadamard.sign_mode") == "explicit-post"
+    if loyal:
+        spec = {**spec, "display_name": "Loyal 6GB 27B"}
+    if loyal and block_draft_method:
+        raise ValueError("Loyal 6GB supports MTP with the Bonsai 2.5 drafter, or Disabled.")
     if block_draft_method is not None and (block_draft_method not in BLOCK_DRAFT_VARIANTS.get(variant, ()) or not (features["triton"] and features["flash"])):
         raise ValueError("DSpark, DFlash2 and DSpine require Qwen3.8/Bonsai 27B (Qwen4-35B-A3B: DFlash2), Triton and FlashAttention 2.")
     enable_mtp = bool(speculative_decoding and block_draft_method is None and architecture.supports_drafter(spec))
@@ -1750,12 +1761,14 @@ def load_qwen35_text_prompt_enhancer(
     if prism_metadata:
         from shared.qtypes.prism import install_prism_transforms
         install_prism_transforms(model, prism_metadata)
-        if features["triton"]:
+        if features["triton"] and not loyal:
             from shared.qtypes.prism import install_prism_decode
             install_prism_decode(model)
         refusal_files = [name for name in qwen_extra_files(spec, _qwen35_checkpoint_quantization(spec, model_path) or "gguf") if name.endswith("-direction.safetensors")]
-        if refusal_files:
-            _install_refusal_projection(model, _resolve_qwen35_checkpoint_file(assets_dir, refusal_files[0], variant=variant), features["triton"])
+        from shared.deepy.config import DEEPY_QWEN38_UNCENSORED_KEY, get_deepy_runtime_config
+        if refusal_files and get_deepy_runtime_config().get(DEEPY_QWEN38_UNCENSORED_KEY, True):
+            path = _resolve_qwen35_checkpoint_file(assets_dir, refusal_files[0], variant=variant)
+            _install_refusal_projection(model, path, features["triton"], strength=LOYAL_6GB_REFUSAL_SCALE if loyal else None)
     # The sm80+ decode fusions were validated on the 27B GGUF; Turing's recurrence takes head counts, layouts and A / log A from the blocks
     # (27B, 9B, 4B; GGUF and Quanto INT8)
     if architecture.chat_format != "inkling2" and features["triton"] and (backend == enhancer_quantization_GGUF and (variant == "27b" or architecture.gdn_decode) or torch.cuda.get_device_capability(0) < (8, 0)):
@@ -1764,7 +1777,7 @@ def load_qwen35_text_prompt_enhancer(
     mtp_draft_vocab_size = spec.get("mtp_draft_vocab_size")
     # row views of GGUF weights: the 9B's quanto INT8 checkpoint keeps drafting over the whole vocabulary
     if enable_mtp and mtp_draft_vocab_size is not None and backend == enhancer_quantization_GGUF:
-        if prism_metadata:
+        if hasattr(model.mtp.lm_head, "prism_transform"):
             from shared.qtypes.prism import PrismFirstRowsLinear
             model.mtp.lm_head = PrismFirstRowsLinear(model.mtp.lm_head, mtp_draft_vocab_size)
         elif draft_candidates_supported(model.mtp.lm_head, mtp_draft_vocab_size):

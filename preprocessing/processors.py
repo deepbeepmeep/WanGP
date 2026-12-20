@@ -112,6 +112,11 @@ def prepare_generation_assets(model_def, base_model_type, settings, server_confi
     guide = settings.get("video_guide")
     has_guide = guide is not None or settings.get("image_guide") is not None
     definitions = []
+    if model_def.get("minimax_h3_refvsr_lora") and int(settings.get("guidance_phases") or 1) == 2:
+        from models.minimax_h3.constants import refvsr_phase_2
+        if refvsr_phase_2(settings):
+            from models.minimax_h3.refvsr_bridge import resizer_files
+            definitions.append(resizer_files())
     if settings.get("image_refs") and settings.get("remove_background_images_ref", 0) > 0 and not model_def.get("no_background_removal", False):
         from preprocessing.rembg.assets import ensure_assets, selected_model
         ensure_assets(model_name=selected_model(model_def.get("background_removal_model", "u2net"), server_config))

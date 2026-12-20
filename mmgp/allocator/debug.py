@@ -460,6 +460,26 @@ def _phase_report(rec, header, entries, name, reserved=False):
             "heaps": _heaps(-1 if header.request else header.phase, reserved) if header.time > 0 else [], "groups": _groups(rec, entries, header.time)}
 
 
+def _live_entries():
+    lib = _library()
+    count = lib.vmm_debug_live(_device(), None, 0)
+    buffer = (_Entry * count)()
+    return buffer[:min(count, lib.vmm_debug_live(_device(), buffer, count))]
+
+
+def allocation_sites(pointers):
+    """Origins of live allocations recorded by the VRAM debugger. Never retain a tensor or a frame."""
+    rec = _rec
+    if rec is None or not pointers:
+        return {}
+    sites = {}
+    for entry in _live_entries():
+        if entry.ptr in pointers and 0 <= entry.origin < len(rec.origin_keys):
+            module, region, stack = rec.origin_keys[entry.origin]
+            sites[entry.ptr] = {"module": module, "tag": region, "where": _where(rec, stack)}
+    return sites
+
+
 def report(path=None):
     """The report (a dict), also written to path (.json) with a summary (.md) when path is given."""
     rec = _rec
@@ -477,9 +497,7 @@ def report(path=None):
                 reserved_peaks.append(_phase_report(rec, header, entries, rec.phase_names[phase] if phase < len(rec.phase_names) else str(phase), reserved=True))
     header, entries = _snapshot(-1)
     oom = _phase_report(rec, header, entries, rec.phase_names[header.phase] if header.phase < len(rec.phase_names) else "") if header.time > 0 else None
-    count = lib.vmm_debug_live(_device(), None, 0)
-    buffer = (_Entry * count)()
-    live_entries = list(buffer[:min(count, lib.vmm_debug_live(_device(), buffer, count))])
+    live_entries = _live_entries()
     totals = (ctypes.c_int64 * (6 * 65536))()
     merged = {}  # the origins of the same module path (all blocks) and allocation site together
     for row in range(min(65536, lib.vmm_debug_origins(_device(), totals, 65536))):

@@ -517,12 +517,14 @@ def validate_nr_dimensions(width: int, height: int, scale: float) -> str:
     return NeuralRenderingSession.output_size_error(_scaled_dimension(render_width, worker_scale), _scaled_dimension(render_height, worker_scale), scale)
 
 
-def _frame_to_rgba(sample: torch.Tensor, index: int, width: int | None = None, height: int | None = None) -> np.ndarray:
+def _frame_to_rgba(sample: torch.Tensor, index: int, width: int | None = None, height: int | None = None, *, clean_grid=False) -> np.ndarray:
     channels = sample.shape[0]
     frame = sample[:, index].detach()
     if frame.dtype != torch.uint8:
         frame = frame.add(1).mul(127.5).clamp(0, 255).to(torch.uint8)
     data = frame.to(device="cpu").permute(1, 2, 0).contiguous().numpy()
+    if clean_grid:
+        data = _StableDetail.remove_grid(data)
     source_height, source_width = data.shape[:2]
     width, height = width or source_width, height or source_height
     if channels == 4 and (width, height) == (source_width, source_height):
@@ -696,6 +698,94 @@ def _close_idle_streams():
         stream.close(abort=True)
 
 
+class _StableDetail:
+    """Reduce decoder grids before enlargement and stationary shimmer afterwards."""
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.source = self.previous = None
+
+    @staticmethod
+    def remove_grid(source):
+        # A two- or four-pixel pattern in the decoded RGB would be enlarged along
+        # with the features. Estimate the recurring part of the detail separately
+        # at each position in a 4x4 cell, before padding or estimating motion.
+        height, width = source.shape[:2]
+        if height < 44 or width < 44 or height % 4 or width % 4:
+            return source
+        rgb = source[..., :3].astype(np.float32)
+        detail = cv2.GaussianBlur(rgb, (5, 5), 1.)
+        cv2.subtract(rgb, detail, dst=detail)
+        # Strong edges should neither determine the estimate nor be softened.
+        quiet = cv2.inRange(detail, (-8.,) * 3, (8.,) * 3)
+        np.clip(detail, -3., 3., out=detail)
+        detail = cv2.copyTo(detail, quiet)
+        for row in range(4):
+            # The 12 channels are four consecutive RGB pixels. Average each
+            # channel only with pixels a multiple of four rows and columns away.
+            lattice = detail[row::4].reshape(height // 4, width // 4, 12)
+            cv2.boxFilter(lattice, -1, (11, 11), dst=lattice)
+        # Compensate for the part of the pattern retained by the Gaussian.
+        detail *= 1.3
+        corrected = source[..., :3].copy()
+        cv2.subtract(rgb, detail, dst=corrected, mask=quiet, dtype=cv2.CV_8U)
+        if source.shape[2] == 3:
+            return corrected
+        result = source.copy()
+        result[..., :3] = corrected
+        return result
+
+    def apply(self, source, frame, reset):
+        if self.previous is not None and not reset:
+            # Compare the source as well as the render. Expand moving regions by one native
+            # pixel to leave the outline of the mouth, eyes and other moving detail alone.
+            low, high = (0, 0, 0, 0), (6, 6, 6, 255)
+            still = cv2.inRange(cv2.absdiff(source, self.source), low, high)
+            cv2.erode(still, None, dst=still)
+            still = cv2.resize(still, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_NEAREST)
+            close = cv2.inRange(cv2.absdiff(frame, self.previous), low, high)
+            cv2.bitwise_and(still, close, dst=still)
+            # Limit any correction to five levels out of 255, even after a long static shot.
+            cv2.copyTo(cv2.addWeighted(self.previous, .78, frame, .22, 0.), still, frame)
+        if self.previous is None:
+            # Keep one frame, even when source is a view into an entire input batch.
+            self.source = source.copy()
+            self.previous = frame.copy()
+        else:
+            np.copyto(self.source, source)
+            np.copyto(self.previous, frame)
+
+
+class OpeningNeuralRenderStream:
+    """Open a live, CPU-guided worker while the model prepares its first frames.
+    The existing upsampling queue waits for it before processing frame zero."""
+    frame_multiplier = 1
+
+    def __init__(self, width, height, scale, **options):
+        self.output_width, self.output_height = _nr_canvas_size(width, height, scale)[:2]
+        self.closed = False
+        self.opening = _pool().submit(NeuralRenderStream, width, height, scale, **options)
+
+    def warmup(self):
+        # This path has no depth model. Check failures already available.
+        if self.opening.done():
+            self.opening.result()
+
+    def process_frames(self, frames, emit=None):
+        return self.opening.result().process_frames(frames, emit=emit)
+
+    def restart(self):
+        self.opening.result().restart()
+
+    def release(self):
+        if self.closed:
+            return
+        self.closed = True
+        if not self.opening.cancel() and self.opening.exception() is None:
+            self.opening.result().release()
+
+
 class NeuralRenderStream:
     """A DLSS 5 Neural Rendering session for frames that come a chunk at a time (a video, a live generation): the worker set up once, the
     motion and depth guides keeping their history from one chunk to the next. Each chunk: the motion of its frame pairs in parallel
@@ -707,7 +797,7 @@ class NeuralRenderStream:
     OPEN_FRAMES = 1 << 20  # the frames an open-ended stream sets the worker up for
 
     def __init__(self, width: int, height: int, scale: float, *, depth_resolution: str, motion_vector: str, intensity: float = 1.0, frames: int | None = None, still_image: bool = False,
-                 estimate_depth: bool = True):
+                 estimate_depth: bool = True, stabilize: bool = False):
         require_runtime(temporal=False)
         self.width, self.height, self.frames, self.still_image = width, height, frames, still_image
         self.output_width, self.output_height, render_width, render_height, worker_scale = _nr_canvas_size(width, height, scale)
@@ -719,18 +809,22 @@ class NeuralRenderStream:
         self.depth = DepthGuides(self.session.render_width, self.session.render_height, depth_resolution) if USE_DEPTH_GUIDE and estimate_depth else None
         self.flat_depth = np.zeros((self.session.render_height, self.session.render_width), dtype=np.float32) if USE_DEPTH_GUIDE and not estimate_depth else None
         self.index, self.closed = 0, False
+        self.stabilizer = _StableDetail() if stabilize and not still_image else None
 
     def restart(self):
         """The next frames start a new video: no history kept from the previous ones (the worker stays set up)."""
         if self.flow is not None:
             self.flow.previous = None
+        if self.stabilizer is not None:
+            self.stabilizer.clear()
 
     def process(self, sample: torch.Tensor, *, abort_callback=None, progress_callback=None, output: np.ndarray | None = None, emit=None) -> np.ndarray | None:
         """The rendered frames (frames, height, width, 4) uint8 of sample [3|4, frames, height, width] (uint8, or [-1, 1]), the next frames
         of the stream; None when aborted (the stream is then closed)."""
         session = self.session
         channels, frame_count = sample.shape[0], sample.shape[1]
-        render = list(_pool().map(lambda index: _frame_to_rgba(sample, index, session.render_width, session.render_height), range(frame_count)))
+        render = list(_pool().map(lambda index: _frame_to_rgba(sample, index, session.render_width, session.render_height,
+                                                              clean_grid=self.stabilizer is not None), range(frame_count)))
         if self.still_image:
             guides = [(self.zero_motion, True)] * frame_count
             depths = self.depth.process_many(render, [True] * frame_count) if self.depth is not None else [self.flat_depth] * frame_count
@@ -765,6 +859,8 @@ class NeuralRenderStream:
                     self.close(abort=True)
                     return None
                 processed = session.receive_frame(first + offset, output[offset] if work is None else work)
+                if self.stabilizer is not None:
+                    self.stabilizer.apply(render[offset], processed, guides[offset][1])
                 if channels == 4:
                     processed[..., 3] = cv2.resize(render[offset][..., 3], (session.output_width, session.output_height), interpolation=cv2.INTER_LANCZOS4)
                 if work is not None:

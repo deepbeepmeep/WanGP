@@ -33,7 +33,9 @@ def _run(arguments: list[str], **kwargs) -> subprocess.CompletedProcess:
     except subprocess.CalledProcessError as error:  # the tool's own last words say what went wrong, not its exit status
         stderr = error.stderr.decode("utf-8", "replace") if isinstance(error.stderr, bytes) else str(error.stderr or "")
         lines = [line for line in stderr.splitlines() if line.strip()]
-        raise RuntimeError(f"{Path(arguments[0]).stem} failed: {' | '.join(lines[:3]) or f'exit status {error.returncode}'}") from None
+        if len(lines) > 6:
+            lines = [*lines[:3], "...", *lines[-3:]]
+        raise RuntimeError(f"{Path(arguments[0]).stem} failed: {' | '.join(lines) or f'exit status {error.returncode}'}") from None
 
 
 @lru_cache(maxsize=1)

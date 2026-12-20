@@ -9,7 +9,7 @@ _restart_launch = supervise() if __name__ == "__main__" else False
 for _stream in (sys.stdout, sys.stderr): _stream.reconfigure(encoding="utf-8", errors="replace")
 from tqdm import tqdm
 
-WanGP_version = "21.33"
+WanGP_version = "22.00"
 _welcome_message = f" WanGP v{WanGP_version} - Copyright (c) 2024-2026 DeepBeepMeep "
 tqdm.write(f"\033[1m\033[93m{_welcome_message:*^100}\033[0m")
 
@@ -107,7 +107,7 @@ from shared.utils.virtual_media import get_virtual_image, get_virtual_media_entr
 from shared.utils import video_continuation
 from shared.utils.background_save import BackgroundSaver
 from shared.utils.video_codecs import nvenc_in_use, set_hardware_video_encoding
-from shared.utils.frame_scheduler import resolve_window_geometry, SLASH_BLOCK_RE, build_default_window_plan, build_extension_window, build_frame_scheduler, fit_video_length, floor_frame_count, has_slash_commands, normalize_frame_count, set_video_length_rounding, prepare_loras_mult_windows
+from shared.utils.frame_scheduler import resolve_window_geometry, SLASH_BLOCK_RE, build_default_window_plan, build_extension_window, build_frame_scheduler, fit_video_length, floor_frame_count, has_slash_commands, normalize_frame_count, normalize_window_settings, set_video_length_rounding, prepare_loras_mult_windows
 from shared.match_archi import match_nvidia_architecture
 from shared.attention import ATTENTION_MODE_AVAILABILITY, sparsegp_backend, sagegp_ready, sage_gp_redirect, get_attention_modes, get_supported_attention_modes, get_default_attention_mode, get_override_attention_modes, get_supported_override_attention_modes
 from shared.utils.utils import truncate_for_filesystem, sanitize_file_name, process_images_multithread, get_default_workers, resize_lanczos_frames, expand_or_shrink_mask, prepare_binary_mask_frame
@@ -129,6 +129,7 @@ from shared.loras_migration import migrate_loras_layout
 from shared.lora_paths import resolve_lora_dir
 from shared.utils.wgp_config_migration import migrate_extension_defaults
 from shared.utils import files_locator as fl 
+from shared.utils.file_moves import move_file_if_absent
 from shared.gradio.strip_gallery import StripGallery, STRIP_GALLERY_CLASSES
 from shared.utils.gallery_sources import GALLERY_SOURCES, STRIP_SOURCES, VIDEO, MESH, WORLD, APP, gallery_source, source_index, source_for_path, gallery_state_defaults
 from shared.utils.self_refiner import normalize_self_refiner_plan, ensure_refiner_list, add_refiner_rule, remove_refiner_rule
@@ -477,9 +478,26 @@ def get_state_model_type(state):
     key= "model_type" if state.get("active_form", "add") == "add" else "edit_model_type"
     return state[key]
 
-def compute_sliding_window_no(current_video_length, sliding_window_size, discard_last_frames, reuse_frames):
-    left_after_first_window = current_video_length - sliding_window_size + discard_last_frames
-    return 1 + math.ceil(left_after_first_window / (sliding_window_size - discard_last_frames - reuse_frames))
+def fit_window_video_length(model_def, video_length, guide_own_frames):
+    minimum = model_def.get("frames_minimum", 5)
+    latent_size = model_def.get("latent_size", model_def.get("frames_steps", 4))
+    offset = model_def.get("frames_offset", 1)
+    fitted = fit_video_length(video_length, minimum, latent_size, offset)
+    # Virtual guides keep their exact length unless the request extends past their padded last frame.
+    if guide_own_frames is not None and fitted <= normalize_frame_count(guide_own_frames, minimum, latent_size, offset):
+        return min(video_length, guide_own_frames), guide_own_frames, "exact"
+    return fitted, None, model_def.get("frame_scheduler_output_policy")
+
+def default_video_windows(model_def, total_frames, window_size, reuse, discard, available_overlap, continuing, output_policy):
+    defaults = model_def.get("sliding_window_defaults", {})
+    first_overlap = min(max(1, reuse) if continuing else 1, available_overlap)
+    return build_default_window_plan(
+        total_frames=total_frames, window_size=window_size, default_overlap=reuse, discard_last_frames=discard,
+        minimum=model_def.get("frames_minimum", 5), step=model_def.get("frames_steps", 4), frame_offset=model_def.get("frames_offset", 1),
+        overlap_offset=defaults.get("overlap_offset", 1), max_overlap=defaults.get("overlap_max"),
+        first_window_overlap=first_overlap, first_window_available_overlap=available_overlap, initial_shared_frames=int(first_overlap > 0),
+        preserve_exact_output_frames=model_def.get("image_end_frame_position", False), output_frame_policy=output_policy,
+    )
 
 def estimate_first_window_overlap_frames(image_start, video_source, keep_frames_video_source, target_fps):
     if image_start is not None:
@@ -1784,13 +1802,22 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
         if frame_scheduler is not None and frame_scheduler["active"]:
             extra = f", which is more than the original number of frames {video_length}" if frame_scheduler["predicted_total_frames"] > video_length else ""
             gr.Info(f"{len(frame_scheduler['windows'])} Sliding Windows will be generated, for an estimated total of {frame_scheduler['predicted_total_frames']} output frames{extra}.")
-        elif video_length > sliding_window_size:
-            if test_class_t2v(model_type) and not "G" in video_prompt_type :
-                return err(f"You have requested to Generate Sliding Windows with a Text to Video model. Unless you use the Video to Video feature this is useless as a t2v model doesn't see past frames and it will generate the same video in each new window.")
-            full_video_length = video_length if video_source is None else video_length +  sliding_window_overlap -1
-            extra = "" if full_video_length == video_length else f" including {sliding_window_overlap} added for Video Continuation"
-            no_windows = compute_sliding_window_no(full_video_length, sliding_window_size, sliding_window_discard_last_frames, sliding_window_overlap)
-            gr.Info(f"The Number of Frames to generate ({video_length}{extra}) is greater than the Sliding Window Size ({sliding_window_size}), {no_windows} Windows will be generated")
+        elif scheduler_supported:
+            size, _, discard, reuse = normalize_window_settings(model_def, sliding_window_size, sliding_window_overlap, sliding_window_discard_last_frames)
+            guide_frames = virtual_own_frames(video_guide, schedule_fps) if "-" not in video_prompt_type else None
+            length, _, policy = fit_window_video_length(model_def, video_length, guide_frames)
+            available = estimate_first_window_overlap_frames(None if model_def.get("fake_start_image", False) else image_start, video_source, keep_frames_video_source, schedule_fps)
+            try:
+                windows = default_video_windows(model_def, length, size, reuse, discard, available, video_source is not None, policy)
+            except ValueError as error:
+                return err(str(error))
+            if len(windows) > 1:
+                if test_class_t2v(model_type) and "G" not in video_prompt_type:
+                    return err("This text-to-video model cannot continue from previous frames. Use Video to Video for sliding windows.")
+                output_frames = sum(window["output_frames"] for window in windows)
+                contributions = " + ".join(str(window["output_frames"]) for window in windows) if len(windows) <= 8 else ""
+                breakdown = f" ({contributions})" if contributions else ""
+                gr.Info(f"{len(windows)} Sliding Windows are planned with a window size of {size} frames. Estimated output is {output_frames} frames{breakdown}.")
     if "recam" in model_filename:
         if video_guide == None:
             return err("You must provide a Control Video")
@@ -1961,16 +1988,14 @@ def move_task(queue, old_index_str, new_index_str):
         old_idx += 1
         new_idx += 1
 
-        if not (0 < old_idx < len(queue)):
-            return update_queue_data(queue)
+        if 0 < old_idx < len(queue):
+            item_to_move = queue.pop(old_idx)
+            if old_idx < new_idx:
+                new_idx -= 1
+            clamped_new_idx = max(1, min(new_idx, len(queue)))
+            queue.insert(clamped_new_idx, item_to_move)
 
-        item_to_move = queue.pop(old_idx)
-        if old_idx < new_idx:
-            new_idx -= 1
-        clamped_new_idx = max(1, min(new_idx, len(queue)))
-        
-        queue.insert(clamped_new_idx, item_to_move)
-
+    # Refresh also takes the queue lock, even when the dragged row disappeared.
     return update_queue_data(queue)
 
 def remove_task(queue, task_id_to_remove):
@@ -2479,16 +2504,13 @@ def load_queue_action(filepath, state, evt:gr.EventData):
 
     # Determine filename (autoload vs user upload)
     delete_autoqueue_file = False
-    filename = file_path = None
+    filename = upload_path = None
     verbose_output = True
-    newly_loaded_queue = gen.pop("inline_queue", None)
+    inline_queue_source = newly_loaded_queue = gen.pop("inline_queue", None)
     if newly_loaded_queue is not None:
         verbose_output = False
-        inline_queue_source = newly_loaded_queue
         if isinstance(newly_loaded_queue, dict): 
             newly_loaded_queue = [ {"id": 0, "params": newly_loaded_queue}]
-        else:
-            inline_queue_source = newly_loaded_queue
         try:
             newly_loaded_queue, error = _parse_task_manifest(newly_loaded_queue, state, None, None, "[unpack queue]", verbose_output = verbose_output )
         except Exception as exception:
@@ -2519,7 +2541,7 @@ def load_queue_action(filepath, state, evt:gr.EventData):
         if not filepath or not hasattr(filepath, 'name') or not Path(filepath.name).is_file():
             print("[load_queue_action] Warning: No valid file selected or file not found.")
             return update_queue_data(original_queue)
-        filename = filepath.name
+        filename = upload_path = filepath.name
 
     try:
         # Detect file type and use appropriate parser
@@ -2558,7 +2580,8 @@ def load_queue_action(filepath, state, evt:gr.EventData):
             # Update global task_id counter
             task_id = max_existing_id + len(newly_loaded_queue) + 1
             with lock:
-                if priority_tasks:
+                summon = gen.get("deepy_summon")
+                if priority_tasks and not (summon and summon.admit(inline_queue_source, original_queue, priority_tasks, wan_model)):
                     _admit_priority_tasks(original_queue, priority_tasks)
                 if regular_tasks:
                     original_queue.extend(regular_tasks)
@@ -2582,7 +2605,7 @@ def load_queue_action(filepath, state, evt:gr.EventData):
         if verbose_output:
             print(f"[load_queue_action] {action_msg}.")
             gr.Info(action_msg)
-        return update_queue_data(merged_queue)
+        result = update_queue_data(merged_queue)
 
     except Exception as e:
         error_message = f"Error during queue load: {e}"
@@ -2591,21 +2614,23 @@ def load_queue_action(filepath, state, evt:gr.EventData):
         gr.Warning(f"Failed to load queue: {error_message[:200]}")
         return update_queue_data(original_queue)
 
-    finally:
-        if filename and delete_autoqueue_file:
-            if os.path.isfile(filename):
-                os.remove(filename)
-                print(f"Clear Queue: Deleted autosave file '{filename}'.")
+    else:
+        # Consume the autosave only after the queue and its UI have been restored.
+        if delete_autoqueue_file and os.path.isfile(filename):
+            os.remove(filename)
+            print(f"Clear Queue: Deleted autosave file '{filename}'.")
+        return result
 
-        if filepath and hasattr(filepath, 'name') and filepath.name and os.path.exists(filepath.name):
-            if tempfile.gettempdir() in os.path.abspath(filepath.name):
+    finally:
+        if upload_path and os.path.exists(upload_path):
+            if tempfile.gettempdir() in os.path.abspath(upload_path):
                 try:
-                    os.remove(filepath.name)
-                    print(f"[load_queue_action] Removed temporary upload file: {filepath.name}")
+                    os.remove(upload_path)
+                    print(f"[load_queue_action] Removed temporary upload file: {upload_path}")
                 except OSError as e:
-                    print(f"[load_queue_action] Info: Could not remove temp file {filepath.name}: {e}")
+                    print(f"[load_queue_action] Info: Could not remove temp file {upload_path}: {e}")
             else:
-                print(f"[load_queue_action] Info: Did not remove non-temporary file: {filepath.name}")
+                print(f"[load_queue_action] Info: Did not remove non-temporary file: {upload_path}")
 
 
 def clear_queue_action(state):
@@ -2877,14 +2902,17 @@ family_handlers.append("models.fibo2.fibo2_handler")
 family_handlers.append("models.TTS.fish_audio.fish_audio_handler")
 family_handlers.append("models.TTS.zonos3.zonos3_handler")
 family_handlers.append("models.TTS.moss_tts.moss_tts_handler")
+family_handlers.append("models.TTS.dots_tts.dots_tts_handler")
 family_handlers.append("models.hy_nomas.hy_nomas_handler")
 family_handlers.append("models.evoke.evoke_handler")
 family_handlers.append("models.abot_world.iris_handler")
 family_handlers.append("models.hi3d.hi3d_handler")
+family_handlers.append("models.direct3d_v3.direct3d_v3_handler")
 family_handlers.append("models.supratex.supratex_handler")
 family_handlers.append("models.TTS.nemotron_transcribe.nemotron_transcribe_handler")
 family_handlers.append("models.TTS.ace_music.ace_music_handler")
 family_handlers.append("models.glb_coder.glb_coder_handler")
+family_handlers.append("models.flito.flito_handler")
 DEFAULT_LORA_ROOT = "loras" #"models.cosmos3.cosmos3_handler",
 
 def get_lora_root():
@@ -2970,9 +2998,13 @@ else:
 if not os.path.isdir("settings"):
     os.mkdir("settings")
 if os.path.isfile("t2v_settings.json"):
-    for f in glob.glob(os.path.join(".", "*_settings.json*")):
-        target_file = os.path.join("settings",  Path(f).parts[-1])
-        shutil.move(f, target_file)
+    for filename in glob.glob("*_settings.json*"):
+        legacy_settings = Path(filename)
+        if legacy_settings.is_symlink() or not legacy_settings.is_file():
+            continue
+        target_file = Path("settings") / legacy_settings.name
+        if not move_file_if_absent(legacy_settings, target_file):
+            tqdm.write(f"Kept '{legacy_settings}' in place because '{target_file}' already exists.")
 
 config_load_filename = server_config_filename
 if config_dir and not Path(server_config_filename).is_file():
@@ -4471,6 +4503,7 @@ def init_pipe(pipe, kwargs, profile, output_type="video", extension=None):
     else:
         preload = preload_budget(output_type)
     kwargs["preloadExperts"] = preload > 0
+    kwargs["smartPinning"] = 0  # stage streamed blocks that the profile does not pin
     kwargs["perc_reserved_mem_max"] = args.perc_reserved_mem_max or server_config.get("perc_reserved_mem_max", 0) / 100 # 0: mmgp's environment variable or default
 
     kwargs["extraModelsToQuantize"]=  None
@@ -4608,7 +4641,7 @@ def ensure_prompt_enhancer_loaded(override_profile=-1, progress=None, send_cmd=N
                         kwargs["pinnedMemory"] = False
                         if mmgp_engine:
                             cpu_compute = server_config.get("llm_cpu_compute", "auto")
-                            kwargs.update(cudaGraphs=["llm_model"] if llm_model._lm_engine_mmgp_graphs else False, autoPreload=True, smartPinning=0,
+                            kwargs.update(cudaGraphs=["llm_model"] if llm_model._lm_engine_mmgp_graphs else False, autoPreload=True,
                                           cpuCompute=["llm_model"] if cpu_compute != "off" else False, cpuComputeForce=cpu_compute == "on")
                         # residencyClass: under VRAM pressure Deepy / the prompt enhancer gives way after postprocessors (0), before the generation model (2)
                         enhancer_offloadobj = offload.profile(pipe, profile_no=mmgp_profile, loading_callback=loading_callback, residencyClass=1, **kwargs)
@@ -4812,7 +4845,6 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
             _load_models_info("Pytorch compilation is not supported for this Model")
         # kwargs["pinnedMemory"] = "text_encoder"
         if "prefetch_window" in server_config: kwargs["prefetchWindow"] = server_config["prefetch_window"]
-        if server_config.get("smart_memory_pinning", True): kwargs["smartPinning"] = 0 # the models processed block by block that the profile does not pin cross a staging ring
         # residencyClass 2: under VRAM pressure the generation model gives way last (Deepy / prompt enhancer 1, postprocessors 0)
         offloadobj = offload.profile(pipe, profile_no= mmgp_profile, compile = compile_modules, quantizeTransformer = False, loras = loras_transformer, vram_safety_coefficient = vram_safety_coefficient , convertWeightsFloatTo = transformer_dtype, loading_callback=loading_callback, residencyClass=2, **kwargs)
         if kwargs.get("cudaGraphs"):
@@ -5129,10 +5161,12 @@ def build_callback(state, pipe, send_cmd, status, num_inference_steps, preview_m
             
         # gen["progress_args"] = progress_args
             
-    callback.checkpoint = lambda: callback(-1, None, False, True)
-    callback.close = close
-    callback.tiny_vae = tiny_preview is not None
-    return callback
+    # Progress and checkpoint share the implementation. Neither owns the other or forms a cycle through pipe.
+    progress = partial(callback)
+    progress.checkpoint = partial(callback, -1, None, False, True)
+    progress.close = close
+    progress.tiny_vae = tiny_preview is not None
+    return progress
 
 _pause_generation_lock = threading.Lock()
 
@@ -6632,9 +6666,9 @@ def get_loaded_model_context():
     return LoadedModelContext(model=wan_model, offloadobj=offloadobj, model_type=transformer_type, base_model_type=get_base_model_type(transformer_type), model_family=get_model_family(transformer_type), model_def=get_model_def(transformer_type), profile=loaded_profile, config_id=loaded_config)
 
 
-def perform_temporal_upsampling(sample, previous_last_frame, temporal_upsampling, fps, abort_callback=None, progress_callback=None):
+def perform_temporal_upsampling(sample, previous_last_frame, temporal_upsampling, fps, abort_callback=None, progress_callback=None, *, joint_spatial=""):
     wait_for_model_unload()
-    return temporal_upsampler_api.temporal_upsample(temporal_upsampling, sample, previous_last_frame, fps, main_offloadobj=offloadobj, loaded_model_context=get_loaded_model_context(), processing_device=processing_device, to_uint8_callback=convert_video_tensor_to_uint8_chunked, process_files=process_files_def, init_pipe=partial(init_pipe, extension=temporal_upsampler_api), profile=0, abort_callback=abort_callback, progress_callback=progress_callback)
+    return temporal_upsampler_api.temporal_upsample(temporal_upsampling, sample, previous_last_frame, fps, joint_spatial=joint_spatial, main_offloadobj=offloadobj, loaded_model_context=get_loaded_model_context(), processing_device=processing_device, to_uint8_callback=convert_video_tensor_to_uint8_chunked, process_files=process_files_def, init_pipe=partial(init_pipe, extension=temporal_upsampler_api), profile=0, abort_callback=abort_callback, progress_callback=progress_callback)
 
 
 def perform_spatial_upsampling(sample, spatial_upsampling, seed=0, flashvsr_continue_cache=None, return_flashvsr_continue_cache=False, vae_tile_size=None, still_image=False, abort_callback=None, progress_callback=None, fps=24.0, frame_offset=0, prompt="", negative_prompt="", audio_waveform=None, audio_sample_rate=0, source_audio_path=None, reference_images=None, image_refs_relative_size=100.0, parameter_values=None, audio_frame_offset=0, side_files=None, preview=None):
@@ -6666,6 +6700,7 @@ def chunked_postprocessing(read_frames, frames_count, width, height, fps, tempor
     beside the frames, their place in the video and the cache carried from chunk to chunk; label opens the progress texts."""
     from postprocessing.film_grain import add_film_grain
     chunk_label = [label]
+    joint_spatial = temporal_upsampler_api.joint_spatial_value(temporal_upsampling, spatial_upsampling)
     abort_callback = lambda: media_abort_requested(gen)
     def chunk_started(chunk_no, chunks):
         chunk_label[0] = label + (f"Chunk {chunk_no}/{chunks} - " if chunks > 1 else "")
@@ -6675,11 +6710,12 @@ def chunked_postprocessing(read_frames, frames_count, width, height, fps, tempor
         if gen.get("abort", False) or frames is None: return None, None
         return (frames if frames.dtype == torch.uint8 else convert_video_tensor_to_uint8_chunked(frames)), cache
     def run_temporal(frames, start_frame, cache, return_cache):
-        return processed(perform_temporal_upsampling(frames, None, temporal_upsampling, fps, abort_callback=abort_callback, progress_callback=chunk_progress)[0])
+        return processed(perform_temporal_upsampling(frames, None, temporal_upsampling, fps, joint_spatial=joint_spatial, abort_callback=abort_callback, progress_callback=chunk_progress)[0])
     def run_spatial(frames, start_frame, cache, return_cache):
         result = perform_spatial_upsampling(frames, spatial_upsampling, flashvsr_continue_cache=cache, return_flashvsr_continue_cache=return_cache, frame_offset=start_frame, audio_frame_offset=start_frame, abort_callback=abort_callback, progress_callback=chunk_progress, **spatial_options)
         return processed(*result) if return_cache else processed(result)
-    return chunking.ProcessedVideo(read_frames, frames_count, width, height, max_frames=max_frames_in_memory, temporal=(temporal_upsampling, run_temporal) if len(temporal_upsampling) > 0 else None, spatial=(spatial_upsampling, run_spatial) if len(spatial_upsampling) > 0 else None,
+    return chunking.ProcessedVideo(read_frames, frames_count, width, height, max_frames=max_frames_in_memory, temporal=(temporal_upsampling, run_temporal) if temporal_upsampling else None,
+                                  spatial=(spatial_upsampling, run_spatial) if spatial_upsampling and not joint_spatial else None, joint_spatial=joint_spatial,
                                    per_frame=(lambda frames: add_film_grain(frames, film_grain_intensity, film_grain_saturation)) if film_grain_intensity > 0 else None, progress=chunk_started)
 
 
@@ -6725,12 +6761,12 @@ def get_available_filename(target_path, video_source, suffix = "", force_extensi
         extension = force_extension
     name+= suffix
     full_path= os.path.join(target_path, f"{name}{extension}")
-    if not os.path.exists(full_path):
+    if not os.path.lexists(full_path):
         return full_path
     counter = 2
     while True:
         full_path= os.path.join(target_path, f"{name}({counter}){extension}")
-        if not os.path.exists(full_path):
+        if not os.path.lexists(full_path):
             return full_path
         counter += 1
 
@@ -6983,16 +7019,17 @@ def edit_media(
             process_video = lambda count: chunked_postprocessing(lambda start, frames: get_resampled_video(video_source, start, frames, None), count, width, height, fps, temporal_upsampling, spatial_upsampling, film_grain_intensity, film_grain_saturation, spatial_options, gen, upsampler_progress)
             chunked_video = process_video(source_frames_count)  # whatever its length: no chunk holds more frames than memory may
             frames_count = round((chunked_video.frames_count - 1) * frames_growth) + 1
+        joint_spatial = temporal_upsampler_api.joint_spatial_value(temporal_upsampling, spatial_upsampling)
         if len(temporal_upsampling) > 0:
             if sample is not None:
-                sample, previous_last_frame, output_fps = perform_temporal_upsampling(sample, None, temporal_upsampling, fps, abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress)
+                sample, previous_last_frame, output_fps = perform_temporal_upsampling(sample, None, temporal_upsampling, fps, joint_spatial=joint_spatial, abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress)
                 if gen.get("abort", False) or sample is None:
                     return
                 frames_count = sample.shape[1]
             configs.update(temporal_upsampling=temporal_upsampling, temporal_postprocessing_parameters=dict(temporal_postprocessing_parameters or {}))
 
 
-        if len(spatial_upsampling) > 0 and sample is not None:
+        if len(spatial_upsampling) > 0 and sample is not None and not joint_spatial:
             if source_is_image:
                 sample = perform_image_spatial_upsampling(sample, spatial_upsampling, seed=seed, fps=output_fps, prompt=spatial_upsampling_prompt, negative_prompt=str(configs.get("negative_prompt", "")), parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images), abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress,
                                                           side_files=postprocess_side_files, preview=(lambda image: send_cmd("preview", image), lambda: gen.get("preview_open", False)))
@@ -8253,20 +8290,12 @@ def generate_media(
     model_filename = get_model_filename(base_model_type)  
 
     frames_offset = model_def.get("frames_offset", 1)
-    if sliding_window_size !=0:
-        sliding_window_size = floor_frame_count(sliding_window_size, frames_minimum, latent_size, frames_offset)
-    sliding_window_defaults = model_def.get("sliding_window_defaults", {})
-    if sliding_window_overlap !=0:
-        if sliding_window_defaults.get("overlap_default", 0) != sliding_window_overlap:
-            overlap_offset = sliding_window_defaults.get("overlap_offset", 1)
-            sliding_window_overlap = sliding_window_overlap // latent_size * latent_size if overlap_offset == 0 else (sliding_window_overlap - overlap_offset) // latent_size * latent_size + overlap_offset
+    sliding_window_size, sliding_window_overlap, sliding_window_discard_last_frames, default_reuse_frames = normalize_window_settings(
+        model_def, sliding_window_size, sliding_window_overlap, sliding_window_discard_last_frames)
     sub_parallel_window_size = max(0, int(sub_parallel_window_size or 0))
     if sub_parallel_window_size !=0:
         sub_parallel_window_size += 1
     sub_parallel_window_overlap = max(0, int(sub_parallel_window_overlap or 0))
-    if sliding_window_discard_last_frames !=0:
-        discard_step = sliding_window_defaults.get("discard_step", latent_size)  # 1 for models that recycle no latents
-        sliding_window_discard_last_frames = sliding_window_discard_last_frames // discard_step * discard_step
 
     # VAE Tiling
     device_mem_capacity = torch.cuda.get_device_properties(None).total_memory / 1048576
@@ -8297,13 +8326,8 @@ def generate_media(
     if "L" in image_prompt_type:
         video_source = prompt_enhancer_images.resolve_continue_video(video_source, image_prompt_type, get_processed_queue(gen)[VIDEO.id][0], save_path)
     fps = 1 if is_image else get_computed_fps(force_fps, base_model_type , video_guide, video_source )
-    # A virtual control video keeps its own length, in frames at the output rate, whatever lengths the model renders: the render pads it up to the next one, and the output is trimmed back.
-    # Asked for more than that rounding, it is a shorter control video like any other: temporal outpainting
     guide_own_frames = virtual_own_frames(video_guide, fps) if image_mode == 0 and "-" not in video_prompt_type else None
-    if guide_own_frames is not None and fit_video_length(video_length, frames_minimum, latent_size, frames_offset) > normalize_frame_count(guide_own_frames, frames_minimum, latent_size, frames_offset):
-        guide_own_frames = None
-    video_length = min(video_length, guide_own_frames) if guide_own_frames is not None else fit_video_length(video_length, frames_minimum, latent_size, frames_offset)
-    window_output_policy = "exact" if guide_own_frames is not None else model_def.get("frame_scheduler_output_policy")
+    video_length, guide_own_frames, window_output_policy = fit_window_video_length(model_def, video_length, guide_own_frames)
     current_video_length = video_length
     gen_state = {}
     frame_scheduler = None
@@ -8523,7 +8547,8 @@ def generate_media(
     scheduled_windows_template = [dict(window) for window in frame_scheduler["windows"]] if scheduler_active else []
     scheduled_windows = [dict(window) for window in scheduled_windows_template]
     any_sliding_window = test_any_sliding_window(model_type)
-    default_reuse_frames = min(sliding_window_size - latent_size, sliding_window_overlap) if any_sliding_window else 0
+    if not any_sliding_window:
+        default_reuse_frames = 0
     if scheduler_active:
         sliding_window = True
         reuse_frames = default_reuse_frames
@@ -8538,8 +8563,8 @@ def generate_media(
     if scheduler_active:
         default_windows_template = []
     elif any_sliding_window:
-        first_window_overlap = min(max(1, default_reuse_frames), first_window_available_overlap) if video_source is not None else min(1, first_window_available_overlap)
-        default_windows_template = build_default_window_plan(total_frames=current_video_length, window_size=sliding_window_size, default_overlap=default_reuse_frames, discard_last_frames=sliding_window_discard_last_frames, minimum=frames_minimum, step=frames_steps, frame_offset=frames_offset, overlap_offset=sliding_window_defaults.get("overlap_offset", 1), max_overlap=sliding_window_defaults.get("overlap_max"), first_window_overlap=first_window_overlap, first_window_available_overlap=first_window_available_overlap, initial_shared_frames=1 if first_window_overlap > 0 else 0, preserve_exact_output_frames=model_def.get("image_end_frame_position", False), output_frame_policy=window_output_policy)
+        default_windows_template = default_video_windows(model_def, current_video_length, sliding_window_size, default_reuse_frames,
+                                                       sliding_window_discard_last_frames, first_window_available_overlap, video_source is not None, window_output_policy)
     else:
         default_windows_template = [resolve_window_geometry(current_video_length, 0, 0, frames_minimum, frames_steps, frame_offset=frames_offset, output_frame_policy="exact")] if guide_own_frames is not None else [{"output_frames": current_video_length, "overlap_frames": 0, "discard_last_frames": 0, "trim_last_frames": 0, "frame_num": current_video_length}]
     default_windows = [dict(window) for window in default_windows_template]
@@ -9582,8 +9607,9 @@ def generate_media(
                         send_cmd("progress", [(int(current_step), int(total_steps)), status_msg, int(total_steps)] + ([unit] if unit else []))
                     else:
                         send_cmd("progress", [0, status_msg])
+                joint_spatial = temporal_upsampler_api.joint_spatial_value(temporal_upsampling, spatial_upsampling)
                 if len(temporal_upsampling) > 0 and not mesh_outputs:
-                    sample, previous_last_frame, output_fps = perform_temporal_upsampling(sample, previous_last_frame if sliding_window and window_no > 1 or source_stays_in_file else None, temporal_upsampling, fps, abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress)
+                    sample, previous_last_frame, output_fps = perform_temporal_upsampling(sample, previous_last_frame if sliding_window and window_no > 1 or source_stays_in_file else None, temporal_upsampling, fps, joint_spatial=joint_spatial, abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress)
                     if gen.get("abort", False) or sample is None:
                         abort = True
                         break
@@ -9597,7 +9623,7 @@ def generate_media(
                         break
                     meshes, sample = [glb for glb, _ in processed], torch.stack([preview for _, preview in processed], dim=1)
                     del processed
-                elif len(spatial_upsampling) > 0 and not upsampler_api.is_vae_upsampling(spatial_upsampling):
+                elif len(spatial_upsampling) > 0 and not joint_spatial and not upsampler_api.is_vae_upsampling(spatial_upsampling):
                     if is_image:
                         side_files = dict(side_files)  # the processor's companions join the model's
                         sample = perform_image_spatial_upsampling(sample, spatial_upsampling, seed=seed, vae_tile_size=VAE_tile_size, fps=output_fps, prompt=prompt, negative_prompt=negative_prompt, parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images), abort_callback=lambda: media_abort_requested(gen), progress_callback=upsampler_progress,
@@ -9676,7 +9702,6 @@ def generate_media(
                 if filename_formatter is not None:
                     file_name = filename_formatter.format(inputs)
                     file_name = f"{sanitize_file_name(truncate_for_filesystem(os.path.splitext(os.path.basename(file_name))[0])).strip()}.{extension}"
-                    file_name = os.path.basename(get_available_filename(output_dir, file_name))
                 else:
                     prompt_name = sanitize_file_name(truncate_for_filesystem(save_prompt)).strip()
                     file_name = f"{time_flag}_seed{seed}{'_' + prompt_name if prompt_name else ''}.{extension}"
@@ -9686,9 +9711,13 @@ def generate_media(
                     and not (continued_video is not None and continued_video.process is not None and continued_video.source_file is None)  # the Source Video goes through the post-processing with the first window
                 if background_save:
                     video_path = saver.reserve(video_path)
-                    file_name = os.path.basename(video_path)
-                elif saver is not None:
-                    saver.wait()
+                else:
+                    if saver is not None:
+                        saver.wait()
+                    # The last background job may just have created this file. Image and mesh batches name each item below.
+                    if video_file is not None or filename_formatter is not None or not (is_image or mesh_outputs):
+                        video_path = get_available_filename(output_dir, file_name)
+                file_name = os.path.basename(video_path)
                 write_output = None  # what the save thread writes before recording the output
                 saving_status = f"Saving File {file_name if len(file_name) <= 50 else file_name[:12] + '...' + file_name[-35:]}"
 
@@ -11674,6 +11703,9 @@ def use_video_settings(state, input_file_list, choice, source):
             elif has_image_file_extension(file_name):
                 set_model_settings(state, model_type, defaults)
                 gr.Info(f"Settings Loaded from Image with prompt '{prompt[:100]}'")
+            elif has_world_file_extension(file_name):
+                set_model_settings(state, model_type, defaults)
+                gr.Info(f"Settings Loaded from World with prompt '{prompt[:100]}'")
             elif has_video_file_extension(file_name) or has_mesh_file_extension(file_name):
                 extracted_images = extract_and_apply_source_images(file_name, defaults)
                 set_model_settings(state, model_type, defaults)
@@ -13133,6 +13165,7 @@ _deepy = deepy_controller.create_controller(
     record_file_metadata=record_file_metadata,
     exec_prompt_enhancer_engine=exec_prompt_enhancer_engine,
     clear_queue_action=clear_queue_action,
+    abort_generation=abort_generation,
 )
 release_deepy_vram = _deepy.release_vram
 

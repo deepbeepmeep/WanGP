@@ -1,0 +1,13 @@
+{
+  "model_type": "__system_flashvsr",
+  "model_label": "WanGP System Video Postprocessing",
+  "system_handler": "obssplat",
+  "target_ratio": "obssplat*4",
+  "chunk_size_seconds": 3.0,
+  "sliding_window_overlap": 0,
+  "prompt": "",
+  "process": {
+    "task": "upscale",
+    "summary": "Use neighboring video frames to reconstruct detail at 2× or 4× resolution."
+  }
+}

@@ -7,6 +7,7 @@
   icons.lock = '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V6a4 4 0 0 1 8 0v4M12 14v3"/>';
   icons.unlock = '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V6a4 4 0 0 1 8 0M12 14v3"/>';
   icons.create = '<path d="M12 5v14M5 12h14"/>';
+  icons.rename = '<path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15v5Z"/>';
   icons.move = '<path d="M14 3H3v18h11M9 12h12m-5-5 5 5-5 5"/>';
   icons.first = '<path d="m11 19-9-7 9-7v14Zm10 0-9-7 9-7v14Z"/>';
   icons.last = '<path d="m13 5 9 7-9 7V5ZM3 5l9 7-9 7V5Z"/>';
@@ -43,8 +44,18 @@
         window.__wangpAssistantChatNS.setBridgeValue('#wangp-workspace-extract-settings textarea', JSON.stringify({workspace: this.workspace, source: this.source, revision: this.state.revision, keys: [...this.selected], request: Date.now()}));
         this.close();
       };
-      this.dialog.querySelector('[data-workspace]').onchange = event => this.changeWorkspace(event.target.value);
-      this.dialog.querySelector('[data-create]').onclick = () => this.picker.open('create');
+      const workspace = this.dialog.querySelector('[data-workspace]');
+      workspace.insertAdjacentHTML('beforebegin', '<select data-group aria-label="Workspace filter" title="Workspace filter"></select>');
+      workspace.insertAdjacentHTML('afterend', `<button data-rename aria-label="Rename workspace" title="Rename workspace">${svg('rename')}</button><button data-delete aria-label="Delete workspace" title="Delete workspace">${svg('delete')}</button>`);
+      workspace.onchange = event => this.changeWorkspace(event.target.value);
+      this.dialog.querySelector('[data-group]').onchange = event => {
+        const {items, main} = this.picker.state;
+        const group = items.filter(item => this.group(item) === event.target.value);
+        this.changeWorkspace((group.find(item => main?.includes(item.id)) || group[0]).id);
+      };
+      for (const action of ['create', 'rename', 'delete']) {
+        this.dialog.querySelector(`[data-${action}]`).onclick = () => this.picker.open(action, true);
+      }
       this.picker.dialog.addEventListener('close', () => this.invalidate());
       this.dialog.querySelector('[data-protect]').onclick = () => this.protect();
       this.dialog.querySelector('[data-retention]').onclick = () => this.action('retention').catch(error => this.notice(error.message));
@@ -110,6 +121,8 @@
       this.busy = value;
       this.dialog.querySelectorAll('button:not([data-close])').forEach(button => button.disabled = value);
       this.dialog.querySelector('[data-workspace]').disabled = value;
+      this.dialog.querySelector('[data-group]').disabled = value;
+      if (!value) this.renderWorkspaces();
       if (value) this.dialog.setAttribute('aria-busy', 'true'); else this.dialog.removeAttribute('aria-busy');
       this.navigation();
     }
@@ -125,11 +138,30 @@
       this.dialog.close();
       document.dispatchEvent(new Event('wangp-viewer-scope'));
     }
+    group(item) {
+      return item.workspace_provider || (item.deepy_session_id ? 'deepy' : item.mcp_agent_id ? 'mcp' : 'users');
+    }
     renderWorkspaces() {
-      const select = this.dialog.querySelector('[data-workspace]'), choices = JSON.stringify(this.picker.state.items);
-      if (this.choices !== choices) {select.replaceChildren(...this.picker.state.items.map(item => new Option(WanGPWorkspacePicker.label(item), item.id))); this.choices = choices;}
-      select.value = this.picker.state.selected;
-      select.title = select.selectedOptions[0].textContent;
+      const {items, selected, groups} = this.picker.state;
+      const current = items.find(item => item.id === selected);
+      const group = this.group(current);
+      const filter = this.dialog.querySelector('[data-group]'), select = this.dialog.querySelector('[data-workspace]');
+      const available = new Set(items.map(item => this.group(item)));
+      const filters = JSON.stringify([groups, [...available]]);
+      if (this.filters !== filters) {
+        filter.replaceChildren(...Object.entries(groups).map(([id, label]) => {
+          const option = new Option(label, id);
+          option.disabled = !available.has(id);
+          return option;
+        }));
+        this.filters = filters;
+      }
+      filter.value = group;
+      const matching = items.filter(item => this.group(item) === group), choices = JSON.stringify(matching);
+      if (this.choices !== choices) {WanGPWorkspacePicker.setOptions(select, matching); this.choices = choices;}
+      select.value = selected;
+      select.title = select.selectedOptions[0].title;
+      this.dialog.querySelector('[data-delete]').disabled = !!(this.busy || current.live_deepy || current.live_mcp);
     }
     renderActivity(state) {
       this.dialog.querySelector('[data-storage]').textContent = state.storage_mode === 'dedicated' ? 'Folder Storage' : 'Shared Storage';
@@ -405,8 +437,11 @@
       this.modal.querySelector('input').value = action === 'archive' ? this.state.name + '.zip' : '';
       const target = this.modal.querySelector('select'); target.disabled = !['copy', 'move', 'retention'].includes(action); target.closest('label').hidden = target.disabled;
       this.modal.querySelector('[data-select-label]').textContent = action === 'retention' ? 'Archive after inactivity of' : 'Target workspace';
-      target.replaceChildren(...(retention ? retention.choices.map(([label, days]) => new Option(label, days)) : this.picker.state.items.filter(item => item.id !== this.workspace).map(item => new Option(WanGPWorkspacePicker.label(item), item.id))));
-      if (retention) target.value = retention.days;
+      if (retention) {
+        target.options.length = 0;
+        target.append(...retention.choices.map(([label, days]) => new Option(label, days)));
+        target.value = retention.days;
+      } else WanGPWorkspacePicker.setOptions(target, this.picker.state.items.filter(item => item.id !== this.workspace));
       this.modal.querySelector('[role=alert]').hidden = true;
       this.modal.querySelector('[type=submit]').textContent = action === 'retention' ? 'Save' : action === 'delete' ? 'Delete permanently' : action === 'copy' ? 'Copy' : action === 'move' ? 'Move' : 'Download';
       this.modal.querySelector('[type=submit]').disabled = ['copy', 'move'].includes(action) && !target.options.length;

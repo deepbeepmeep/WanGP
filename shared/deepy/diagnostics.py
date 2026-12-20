@@ -1,5 +1,5 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
-"""One local, tool-free Deepy workload shared by Avatar and the standalone chat."""
+"""One local, tool-free Deepy workload shared by Soulmancer and the standalone chat."""
 from contextlib import contextmanager
 from functools import wraps
 import time
@@ -11,16 +11,16 @@ from shared.diagnostics import ms, probes
 def settings(run, config):
     """Only export inference settings. The complete server configuration can contain credentials and prompts."""
     from . import config as cfg
-    from shared.prompt_enhancer.assets import BONSAI_MODELS
+    from shared.prompt_enhancer.assets import TERNARY_MODELS
     from shared.remote_llm.config import (DEEPY_ENGINE_CHOICES, ENGINE_INKLING2_MINI, ENGINE_QWEN38_27B,
                                           ENGINE_QWEN38_FLASH_NEXT, ENGINE_QWEN4_35B_A3B, is_remote_engine)
-    engine, _, weights, context, kv, (method, tokens) = cfg.engine_key(config)
+    engine, _, weights, context, kv, (method, tokens), edit = cfg.engine_key(config)
     if is_remote_engine(engine):
         run.record("Deepy", Engine="Remote", Provider=engine)
         return engine
     model = next((label.partition(" (")[0] for label, key in DEEPY_ENGINE_CHOICES if key == engine), engine)
     if engine == ENGINE_QWEN38_27B:
-        model = BONSAI_MODELS.get(weights, model)
+        model = TERNARY_MODELS.get(weights, model)
     keep = cfg.deepy_reserved_ram(config)
     options = {
         "KV caches kept": cfg.normalize_deepy_kept_kv_caches(config.get(cfg.DEEPY_KEPT_KV_CACHES_KEY)),
@@ -32,6 +32,8 @@ def settings(run, config):
     if engine in (ENGINE_QWEN38_FLASH_NEXT, ENGINE_QWEN4_35B_A3B):
         options["Faster CPU experts"] = bool(config.get(cfg.DEEPY_FAST_CPU_EXPERTS_KEY, False))
         options["Route tail skip"] = bool(config.get(cfg.DEEPY_ROUTE_TAIL_SKIP_KEY, False))
+    if engine == ENGINE_QWEN38_27B and edit is not None:
+        options["Qwen3.8 uncensored"] = edit
     if engine == ENGINE_QWEN4_35B_A3B:
         options["Qwen4 uncensored"] = bool(config.get(cfg.DEEPY_QWEN4_UNCENSORED_KEY, True))
     if engine == ENGINE_INKLING2_MINI:
@@ -385,7 +387,7 @@ def benchmark(run, service, override=None, label="Deepy", hardware=True):
         if not service._deps.controller.is_available():
             run.finding("Deepy skipped", "Local Deepy Prime is unavailable. Check the engine settings.")
             return
-        engine, _, quantization, context, kv, (method, _) = engine_key(config)
+        engine, _, quantization, context, kv, (method, _), _ = engine_key(config)
         rate = _workload(run, service, label, run.full and hardware, hardware)
     if run.full and hardware and method != "disabled" and run.details[label]["Speculation loaded"]:
         from .config import PRIME_ENHANCER_IDS

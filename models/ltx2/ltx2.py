@@ -5,7 +5,9 @@ import math
 import os
 import re
 import types
+import weakref
 from contextlib import nullcontext
+from functools import wraps
 from typing import Callable, Iterator
 
 import torch
@@ -347,45 +349,6 @@ class _ExternalConnectorWrapper:
         return self._module(*args, **kwargs)
 
 
-class LTX2SuperModel(torch.nn.Module):
-    def __init__(self, ltx2_model: "LTX2") -> None:
-        super().__init__()
-        object.__setattr__(self, "_ltx2", ltx2_model)
-
-        transformer = ltx2_model.model
-        # MMGP registers LoRA slots on the X0Model, not its inner velocity model.
-        self.model = transformer
-        split_map = getattr(transformer, "split_linear_modules_map", None)
-        if split_map is not None:
-            self.split_linear_modules_map = split_map
-
-        self.text_embedding_projection = ltx2_model.text_embedding_projection
-        self.text_embeddings_connector = ltx2_model.text_embeddings_connector
-
-    @property
-    def _interrupt(self) -> bool:
-        return self._ltx2._interrupt
-
-    @_interrupt.setter
-    def _interrupt(self, value: bool) -> None:
-        self._ltx2._interrupt = value
-
-    def forward(self, *args, **kwargs):
-        return self._ltx2.model(*args, **kwargs)
-
-    def generate(self, *args, **kwargs):
-        return self._ltx2.generate(*args, **kwargs)
-
-    def get_trans_lora(self):
-        return self, None
-
-    def __getattr__(self, name):
-        try:
-            return super().__getattr__(name)
-        except AttributeError:
-            return getattr(self._ltx2, name)
-
-
 class _LTX2VAEHelper:
     # Measured VRAM of the streamed decoding and encoding above the weights (shared.image_vae.tiling), BF16, the LTX-2, 2.3 and 2.5
     # VAEs, + 10 %: GiB per latent pixel of a tile (overlaps included), GiB around it. A tile is as large as the VAE Tiling budget
@@ -424,7 +387,45 @@ class _LTX2VAEHelper:
         return 256 if vae_config == 3 or device_mem_capacity < 8000 else 512
 
 
-def _attach_lora_preprocessor(transformer: torch.nn.Module) -> None:
+class LTX2SuperModel(torch.nn.Module):
+    def __init__(self, ltx2_model: "LTX2") -> None:
+        super().__init__()
+        # The pipeline owns this LoRA adapter view. It must not keep the pipeline alive.
+        self._ltx2 = weakref.ref(ltx2_model)
+
+        transformer = ltx2_model.model
+        # MMGP registers LoRA slots on the X0Model, not its inner velocity model.
+        self.model = transformer
+        split_map = getattr(transformer, "split_linear_modules_map", None)
+        if split_map is not None:
+            self.split_linear_modules_map = split_map
+
+        self.text_embedding_projection = ltx2_model.text_embedding_projection
+        self.text_embeddings_connector = ltx2_model.text_embeddings_connector
+
+    @property
+    def _interrupt(self) -> bool:
+        return self._ltx2()._interrupt
+
+    @_interrupt.setter
+    def _interrupt(self, value: bool) -> None:
+        self._ltx2()._interrupt = value
+
+    def forward(self, *args, **kwargs):
+        return self.model(*args, **kwargs)
+
+    def generate(self, *args, **kwargs):
+        return self._ltx2().generate(*args, **kwargs)
+
+    def get_trans_lora(self):
+        return self, None
+
+    def __getattr__(self, name):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(self._ltx2(), name)
+
     def preprocess_loras(self: torch.nn.Module, model_type: str, sd: dict) -> dict:
         if not sd:
             return sd
@@ -496,8 +497,6 @@ def _attach_lora_preprocessor(transformer: torch.nn.Module) -> None:
                 f"LTX2 LoRA preprocessing dropped {len(dropped_keys)} unmatched keys for model '{model_type}': {sample}"
             )
         return new_sd
-
-    transformer.preprocess_loras = types.MethodType(preprocess_loras, transformer)
 
 
 def _coerce_image_list(image_value):
@@ -863,6 +862,20 @@ def _apply_gamma_to_video_rect(video_tensor: torch.Tensor | None, rect: tuple[in
     return _apply_gamma_to_media(region, gamma)
 
 
+def _scope_interrupt_check(generate):
+    """Keep the per-request callback out of the cached transformer between calls."""
+    @wraps(generate)
+    def run(self, *args, **kwargs):
+        target = getattr(self.model, "velocity_model", self.model)
+        previous = target.interrupt_check
+        try:
+            return generate(self, *args, **kwargs)
+        finally:
+            target.interrupt_check = previous
+
+    return run
+
+
 class LTX2:
     def __init__(
         self,
@@ -1138,8 +1151,6 @@ class LTX2:
     def _build_diffuser_model(self) -> None:
         self._detach_text_encoder_connectors()
         self.diffuser_model = LTX2SuperModel(self)
-        _attach_lora_preprocessor(self.diffuser_model)
-
 
     def get_trans_lora(self):
         trans = getattr(self, "diffuser_model", None)
@@ -1363,6 +1374,7 @@ class LTX2:
 
     @generation_progress
     @torch.inference_mode()
+    @_scope_interrupt_check
     def generate(
         self,
         input_prompt: str,

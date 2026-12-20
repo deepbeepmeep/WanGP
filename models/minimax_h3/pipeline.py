@@ -23,6 +23,7 @@ from shared.utils.frame_scheduler import SLASH_BLOCK_RE, floor_frame_count, norm
 from shared.utils.utils import convert_video_tensor_to_uint8_chunked
 from .constants import (H3_AUDIO_REFINEMENT_DENOISE, H3_AUDIO_REFINEMENT_SETTING, H3_AUDIO_REFINEMENT_STEPS, H3_CONTROL_LATENT_CONTINUATION,
                         H3_HYPERFLOW_LORA, H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, H3_REGENERATE_IC_LORA, H3_REGENERATE_IC_TASK, H3_REGENERATE_LORA,
+                        REFVSR_ADAPTER, h3_selected_lora as _selected_lora,
                         h3_grouped_masking_enabled, h3_veda_full_layers)
 from .dialogue import H3_DIALOGUE_GENERATION, generate_dialogue, is_dialogue_prompt
 from .excerpts import H3_AUDIO_EXCERPTS_SETTING, H3_VIDEO_EXCERPTS_SETTING, parse_excerpts, reference_video_frame_limit
@@ -134,6 +135,27 @@ def _phase_2_tile_weights(height, width, top_overlap=0, bottom_overlap=0,
     return (height_weights[:, None] * width_weights[None]).view(1, 1, 1, height, width)
 
 
+def _phase_2_tiles(height, width):
+    """Shared 2x2 geometry and cosine feathering in latent coordinates."""
+    row_tiles, column_tiles = _spatial_tiles(height), _spatial_tiles(width)
+    target_latent_h, target_latent_w = math.ceil(height / 16), math.ceil(width / 16)
+    phase_2_tiles = []
+    phase_2_weight_sum = torch.zeros((1, 1, 1, target_latent_h, target_latent_w), dtype=torch.float32, device="cpu")
+    for row, (top, tile_height) in enumerate(row_tiles):
+        top_overlap = 0 if not row else row_tiles[row - 1][0] + row_tiles[row - 1][1] - top
+        bottom_overlap = 0 if row + 1 == len(row_tiles) else top + tile_height - row_tiles[row + 1][0]
+        for column, (left, tile_width) in enumerate(column_tiles):
+            left_overlap = 0 if not column else column_tiles[column - 1][0] + column_tiles[column - 1][1] - left
+            right_overlap = 0 if column + 1 == len(column_tiles) else left + tile_width - column_tiles[column + 1][0]
+            latent_top, latent_left = top // 16, left // 16
+            latent_height, latent_width = tile_height // 16, tile_width // 16
+            weights = _phase_2_tile_weights(latent_height, latent_width, top_overlap // 16, bottom_overlap // 16,
+                                            left_overlap // 16, right_overlap // 16)
+            phase_2_weight_sum[..., latent_top:latent_top + latent_height, latent_left:latent_left + latent_width].add_(weights)
+            phase_2_tiles.append((latent_top, latent_left, latent_height, latent_width, weights))
+    return phase_2_tiles, phase_2_weight_sum
+
+
 def _video_to_uint8_cpu(video, max_buffer_mb=64):
     output = torch.empty(video.shape, dtype=torch.uint8, device="cpu")
     frame_bytes = max(1, video.shape[0] * video.shape[-2] * video.shape[-1] * (video.element_size() + 1))
@@ -166,21 +188,6 @@ def _build_frozen_control_video(input_frames, input_video, frame_num, prefix_fra
 
 def _qwen_frames(video):
     return guide_to_float(video).permute(1, 2, 3, 0).add(1.0).mul_(0.5).clamp_(0.0, 1.0)
-
-
-def _selected_lora(loras_selected, loras_slists, name, phase):
-    """(path, multiplier) of the selected LoRA file `name` in phase 1 or 2, (None, 0.0) when it is not selected."""
-    if loras_slists is None:
-        return None, 0.0
-    for index, lora in enumerate(loras_selected or ()):
-        path = str(lora).split("|", 1)[0]
-        if os.path.basename(path).lower() == name:
-            multiplier = loras_slists[f"phase{phase}"][index]
-            values = set(multiplier) if isinstance(multiplier, list) else {multiplier}
-            if len(values) > 1:
-                raise ValueError(f"The LoRA '{name}' takes one multiplier per phase")
-            return path, float(values.pop())
-    return None, 0.0
 
 
 def _draft_crop(draft_size, canvas, tile, patch=2):
@@ -538,11 +545,12 @@ class MiniMaxH3Pipeline:
             return [], []
         # Window overrides can turn the accelerator off later, requiring the default again.
         window_overrides = any("loras_mult" in match.group(1).lower() for prompt in prompts for match in SLASH_BLOCK_RE.finditer(prompt))
-        if accelerator_loras and not window_overrides:
+        if activated_loras and not window_overrides:
             _, slists, error = parse_loras_multipliers(loras_multipliers, len(activated_loras), num_inference_steps, nb_phases=guidance_phases)
             if error:
                 raise ValueError(f"Error parsing Loras: {error}")
-            if any(value != 0 for multiplier in slists["phase2"][:len(accelerator_loras)] for value in (multiplier if isinstance(multiplier, list) else [multiplier])):
+            if (_selected_lora(activated_loras, slists, REFVSR_ADAPTER, 2)[1] or
+                    any(value != 0 for multiplier in slists["phase2"][:len(accelerator_loras)] for value in (multiplier if isinstance(multiplier, list) else [multiplier]))):
                 self._phase_2_loras = None
                 return [], []
         return [model_def[H3_TURBO_LORA_KEY]], ["0;1"]
@@ -929,7 +937,7 @@ class MiniMaxH3Pipeline:
                  guide_phases=1, switch_threshold=H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, loras_slists=None, loras_selected=None, set_progress_status=None,
                  starting_sigma=None, preserve_input_mask_values=False, refinement_mode=False,
                  custom_settings=None, duration_seconds=None, verbose_level=0, dialogue_segment=False, image_mode=0,
-                 context_scale=None, overlapped_latents=None, window_start_frame_no=0, batch_size=1, input_custom=None, world_output=None, world_segment=False, decode_audio=True, **kwargs):
+                 context_scale=None, overlapped_latents=None, window_start_frame_no=0, batch_size=1, input_custom=None, world_output=None, world_segment=False, decode_audio=True, offloadobj=None, **kwargs):
         if self.world is not None and not world_segment:  # a world model: its prompt's segments, or an exploration (world.H3World)
             return self.world.generate(input_prompt, input_custom, world_output, image_start, frame_num, height, width, seed, callback,
                                        {"sampling_steps": sampling_steps, "VAE_tile_size": VAE_tile_size, "set_progress_status": set_progress_status, "attention_sparsity": attention_sparsity, "loras_slists": loras_slists,
@@ -1123,10 +1131,16 @@ class MiniMaxH3Pipeline:
         if batch > 1 and (two_phase or pika or video_to_video):
             raise ValueError("MiniMax H3 generates several images at once in one phase, without a source image to denoise")
         tiled_phase_2 = two_phase and H3_PHASE_2_TILING_FLAG in (video_prompt_type or "")
+        refvsr = two_phases and bool(_selected_lora(loras_selected, loras_slists, REFVSR_ADAPTER, 2)[1])
+        if refvsr:
+            if not self.reference_mode or not two_phase or regenerate_ic or hyperflow_phase_2 or image_outputs or pdd or dwd:
+                raise ValueError("TaoMate-RefVSR needs two standard Ref2VA video phases without another Phase 2 accelerator.")
+            if int(sampling_steps2) not in (1, 2) or sample_solver != "euler":
+                raise ValueError("TaoMate-RefVSR requires Euler and one or two steps in Phase 2.")
         if two_phase:
-            if self.latent_upscaler is None:
+            if self.latent_upscaler is None and not refvsr:
                 raise RuntimeError("MiniMax H3 two-phase generation requires the latent upscaler")
-            phase_1_scale = dwd_two_phase["phase_1_scale"] if dwd_two_phase else H3_TWO_PHASE_SCALE
+            phase_1_scale = dwd_two_phase["phase_1_scale"] if dwd_two_phase else (3.0 if refvsr else H3_TWO_PHASE_SCALE)
             height = max(32, round(target_height / phase_1_scale / 32) * 32)
             width = max(32, round(target_width / phase_1_scale / 32) * 32)
 
@@ -1154,7 +1168,7 @@ class MiniMaxH3Pipeline:
             default_index, accelerator_count = self._phase_2_loras
             phase_2_multipliers = loras_slists["phase2"][default_index + 1:default_index + 1 + accelerator_count]
             override = any(value != 0 for multiplier in phase_2_multipliers for value in (multiplier if isinstance(multiplier, list) else [multiplier]))
-            loras_slists["phase2"][default_index] = 0.0 if override else 1.0
+            loras_slists["phase2"][default_index] = 0.0 if override or refvsr else 1.0
             loras_slists["shared"][default_index] = False
 
         activate_lora_phase(1, int(sampling_steps))
@@ -1858,7 +1872,20 @@ class MiniMaxH3Pipeline:
                       anyflow_steps=anyflow)
 
         decoded_video = payload.pop("dwd_video")[0, :, :target_frames] if dwd and not dwd_two_phase else None
-        if two_phase:
+        if refvsr:
+            from .refvsr import restore, sigma_schedule
+            from .refvsr_bridge import borrowed_resizer
+
+            # Drop the draft's attention tables and conditioning before encoding the original photos.
+            payload = context = visual_latents = audio_latents = source_latents = source_noise = source_buffer = editable_mask = None
+            apply_phase_2_lora_policy()
+            activate_lora_phase(2, int(sampling_steps2))
+            sigmas = [*phase_2_sigmas, 0.0] if phase_2_sigmas is not None else sigma_schedule(float(switch_threshold), int(sampling_steps2))
+            video = restore(self, video, audio[..., :audio_t - audio_tail_latents], target=(target_height, target_width), prompt=input_prompt,
+                            images=kwargs.get("original_input_ref_images") or input_ref_images or [], fps=fps, seed=seed, sigmas=sigmas, callback=callback,
+                            pass_no=2, tiled=tiled_phase_2, attention_sparsity=float(attention_sparsity),
+                            upscaler_context=borrowed_resizer(offloadobj))
+        elif two_phase:
             self._use_shared_components()
             if set_progress_status is not None:
                 set_progress_status("Upscaling H3 latent between phases")
@@ -1954,8 +1981,6 @@ class MiniMaxH3Pipeline:
                 phase_2_noise = torch.randn(video.shape, generator=torch.Generator(device="cpu").manual_seed(int(seed)), dtype=torch.float32, device="cpu")
                 phase_2_latent_canvas = torch.lerp(phase_2_base_video, phase_2_noise, float(phase_2_sigmas_video[0]))
                 video = phase_2_base_video = None
-                row_tiles = _spatial_tiles(target_height)
-                column_tiles = _spatial_tiles(target_width)
                 tile_count = H3_PHASE_2_TILE_COUNT
                 if video_to_video:
                     phase_2_source_video = _resize_video(control_source, target_height, target_width)
@@ -1982,32 +2007,22 @@ class MiniMaxH3Pipeline:
                 else:
                     phase_2_source_noise = phase_2_source_buffer = None
 
+                tiles, phase_2_weight_sum = _phase_2_tiles(target_height, target_width)
                 phase_2_tiles = []
-                phase_2_weight_sum = torch.zeros((1, 1, 1, target_latent_h, target_latent_w), dtype=torch.float32, device="cpu")
-                for row, (top, tile_height) in enumerate(row_tiles):
-                    top_overlap = 0 if not row else row_tiles[row - 1][0] + row_tiles[row - 1][1] - top
-                    bottom_overlap = 0 if row + 1 == len(row_tiles) else top + tile_height - row_tiles[row + 1][0]
-                    for column, (left, tile_width) in enumerate(column_tiles):
-                        left_overlap = 0 if not column else column_tiles[column - 1][0] + column_tiles[column - 1][1] - left
-                        right_overlap = 0 if column + 1 == len(column_tiles) else left + tile_width - column_tiles[column + 1][0]
-                        latent_top, latent_left = top // 16, left // 16
-                        latent_height, latent_width = tile_height // 16, tile_width // 16
-                        tile_condition_rows = ([patchify_video(_crop_spatial_tile(condition, latent_top, latent_left, latent_height, latent_width), self.transformer.patch_size)
-                                                for condition in phase_2_keyframe_conditions])
-                        tile_condition_rows = torch.cat(tile_condition_rows) if tile_condition_rows else None
-                        weights = _phase_2_tile_weights(latent_height, latent_width, top_overlap // 16, bottom_overlap // 16,
-                                                        left_overlap // 16, right_overlap // 16)
-                        phase_2_weight_sum[..., latent_top:latent_top + latent_height, latent_left:latent_left + latent_width].add_(weights)
-                        tile_reference = None
-                        if regenerate_ic:  # the part of the draft under the tile, placed where it sits on the whole draft
-                            crop_top, crop_left, crop_height, crop_width = _draft_crop(draft_latent.shape[-2:], (target_latent_h, target_latent_w),
-                                                                                       (latent_top, latent_left, latent_height, latent_width))
-                            crop = draft_latent[..., crop_top:crop_top + crop_height, crop_left:crop_left + crop_width]
-                            tile_reference = (self._prepare_condition_rows([crop], [], phase_2_generator)[0],
-                                              [{**phase_2_refs[0], "latent_h": crop_height, "latent_w": crop_width,
-                                                "spatial_context": (*draft_latent.shape[-2:], crop_top, crop_left)}])
-                        phase_2_tiles.append((latent_top, latent_left, latent_height, latent_width, weights,
-                                              tile_condition_rows, (target_latent_h, target_latent_w, latent_top, latent_left), tile_reference))
+                for latent_top, latent_left, latent_height, latent_width, weights in tiles:
+                    tile_condition_rows = ([patchify_video(_crop_spatial_tile(condition, latent_top, latent_left, latent_height, latent_width), self.transformer.patch_size)
+                                            for condition in phase_2_keyframe_conditions])
+                    tile_condition_rows = torch.cat(tile_condition_rows) if tile_condition_rows else None
+                    tile_reference = None
+                    if regenerate_ic:  # the part of the draft under the tile, placed where it sits on the whole draft
+                        crop_top, crop_left, crop_height, crop_width = _draft_crop(draft_latent.shape[-2:], (target_latent_h, target_latent_w),
+                                                                                   (latent_top, latent_left, latent_height, latent_width))
+                        crop = draft_latent[..., crop_top:crop_top + crop_height, crop_left:crop_left + crop_width]
+                        tile_reference = (self._prepare_condition_rows([crop], [], phase_2_generator)[0],
+                                          [{**phase_2_refs[0], "latent_h": crop_height, "latent_w": crop_width,
+                                            "spatial_context": (*draft_latent.shape[-2:], crop_top, crop_left)}])
+                    phase_2_tiles.append((latent_top, latent_left, latent_height, latent_width, weights,
+                                          tile_condition_rows, (target_latent_h, target_latent_w, latent_top, latent_left), tile_reference))
 
                 source_latents = source_noise = source_buffer = editable_mask = None
                 self._use_transformer()

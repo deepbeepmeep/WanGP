@@ -14,7 +14,11 @@ from pathlib import Path
 import re
 import struct
 
-REVISION = "dd64a85cd82e9521f7202610ede97b367fc83946"
+# SHA-256 of the concatenated binary LFS SHA-256 digests in shard name order.
+REVISIONS = {
+    "18c8cc2093e7e95d4310fa70df88cdaa23516529ca4c884b2c575608c6c21f98": "dd64a85cd82e9521f7202610ede97b367fc83946",
+    "4ed2ce8997a6945e7913126653ff46921c66fc44c3eef5bdb3853107c415349f": "78e5ab79e49aa9a25abe8799eff2c4d73a1c3216",
+}
 CODE_REVISION = "1ff3c3ed2f80d3106a83909dd25b83129c3d816f"
 EXPERT = re.compile(r"model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale_inv)")
 TOWER = {"audio_decoder.codebook_embeddings.": "codebook_embeddings.",
@@ -25,7 +29,18 @@ TOWER = {"audio_decoder.codebook_embeddings.": "codebook_embeddings.",
 
 def catalog(source):
     entries, sources = {}, {}
-    for shard in sorted(source.glob("model*.safetensors")):
+    shards = {path.name: path for path in source.glob("model*.safetensors")}
+    # A refreshed checkout can still contain the eight shards of the first release.
+    index = source / "model.safetensors.index.json"
+    weights = json.loads(index.read_text(encoding="utf-8"))["weight_map"] if index.exists() else None
+    names = set(weights.values()) if weights is not None else set(shards)
+    if not names:
+        raise ValueError(f"No Drama 3 shards found in {source}")
+    missing = names - shards.keys()
+    if missing:
+        raise ValueError(f"Incomplete Drama 3 checkpoint in {source}. Missing shards: {sorted(missing)}")
+    for name in sorted(names):
+        shard = shards[name]
         with shard.open("rb") as reader:
             length = struct.unpack("<Q", reader.read(8))[0]
             header = json.loads(reader.read(length))
@@ -34,10 +49,27 @@ def catalog(source):
                 continue
             if key in entries:
                 raise ValueError(f"Duplicate source tensor: {key}")
+            if weights is not None and weights.get(key) != name:
+                raise ValueError(f"Drama 3 index does not match {name}: {key}")
             entries[key] = entry
             begin, end = entry["data_offsets"]
             sources[key] = (shard, 8 + length + begin, end - begin)
+    if weights is not None and len(entries) != len(weights):
+        raise ValueError("Drama 3 shards are missing indexed tensors")
     return entries, sources
+
+
+def source_metadata(sources):
+    fingerprint = hashlib.sha256()
+    for shard in sorted({path for path, _, _ in sources.values()}):
+        print(f"Verifying Source Shard {shard.name}", flush=True)
+        digest = hashlib.sha256()
+        with shard.open("rb") as reader:
+            while chunk := reader.read(16 << 20):
+                digest.update(chunk)
+        fingerprint.update(digest.digest())
+    key = fingerprint.hexdigest()
+    return {"source_shards_sha256": key, "source_revision": REVISIONS.get(key, "unknown")}
 
 
 def plan(entries, config):
@@ -106,10 +138,9 @@ def split_plan(entries, sources, config, audio_head=False):
     return dense, experts
 
 
-def header_bytes(plan, sources, metadata=None):
+def header_bytes(plan, sources, metadata):
     """Safetensors header (JSON padded to 8 bytes) of plan, tensors in name order, the header dictionary and the payload size."""
-    header = {"__metadata__": metadata or {"format": "pt", "source_repository": "fishaudio/drama-3", "source_revision": REVISION,
-                                           "expert_storage": "block_fp8_e4m3fn_128", "preparation": "payload-preserving expert stacking and stage split"}}
+    header = {"__metadata__": metadata}
     offset = 0
     for name, spec in sorted(plan.items()):
         size = sum(sources[key][2] for _, key in spec["pieces"])
@@ -123,7 +154,7 @@ def header_bytes(plan, sources, metadata=None):
     return encoded + b" " * (-len(encoded) % 8), header, offset
 
 
-def write_verified(target, plan, sources, metadata=None):
+def write_verified(target, plan, sources, metadata):
     if target.exists():
         raise FileExistsError(f"Refusing to replace existing prepared checkpoint: {target}")
     encoded, header, offset = header_bytes(plan, sources, metadata)
@@ -202,10 +233,13 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(args.output).free < required + (1 << 30):
         raise RuntimeError("Not enough free disk space to preserve source and prepared checkpoints")
-    report = {"source_revision": REVISION, "code_revision": CODE_REVISION, "source_tensors": len(entries),
+    provenance = source_metadata(sources)
+    metadata = {"format": "pt", "source_repository": "fishaudio/drama-3", **provenance,
+                "expert_storage": "block_fp8_e4m3fn_128", "preparation": "payload-preserving expert stacking and stage split"}
+    report = {**provenance, "code_revision": CODE_REVISION, "source_tensors": len(entries),
               "source_dtype_counts": dict(Counter(spec["dtype"] for spec in entries.values())), "outputs": []}
     for name, output_plan in zip(("Fish_Drama3_backbone_fp8.safetensors", "Fish_Drama3_codebooks_bf16.safetensors"), plans):
-        report["outputs"].append(write_verified(args.output / name, output_plan, sources))
+        report["outputs"].append(write_verified(args.output / name, output_plan, sources, metadata))
     report_dir = args.output / "fish_audio"
     report_dir.mkdir(exist_ok=True)
     (report_dir / "preparation.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

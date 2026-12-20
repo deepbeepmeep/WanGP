@@ -400,15 +400,17 @@ function renderTopbar() {
     <div class="stages">${STAGES.map(([key, label], index) => `${index ? icon('chevron', 'stage-arrow') : ''}<button class="stage ${index < stageIndex ? 'done' : index === stageIndex ? 'current' : ''} ${key === openStage() ? 'open' : ''}" data-stage="${key}" title="${label}: ${STAGE_VIEWS[key][2]}"><span class="dot">${index < stageIndex ? icon('check') : index + 1}</span><span>${label}</span></button>`).join('')}</div>
     <button class="btn ghost icon" id="undo" title="Undo (Ctrl+Z)">${icon('undo')}</button>
     <button class="btn ghost icon" id="redo" title="Redo (Ctrl+Shift+Z)">${icon('redo')}</button>
-    <button class="director-pill" id="pill"></button>
+    <div class="director-status"><button class="director-pill" id="pill"></button></div>
     ${guideButton()}${themeButton()}`;
   const tab = document.querySelector('#side [data-panel="director"]');
   tab?.classList.toggle('working', !!working);
   tab?.classList.toggle('turn', !!next);
   renderNextStep();
   // the pill changes in place: a render's progress redraws it every few seconds, where the title being typed and the buttons being pressed would be lost
-  const pill = { className: `director-pill ${working || renders ? 'working' : ''} ${next ? 'turn' : ''} ${performance.now() < callingUntil ? 'call' : ''}`, title: next ? `Your turn: ${next.text}` : renders?.title || 'Showrunner',
-                 innerHTML: `<span class="avatar">${icon('director')}</span>${next ? `<span class="state">Your turn: ${esc(next.label)}</span>` : `<span>Showrunner</span><span class="state">${esc(directorLabel(doc))}</span>`}` };
+  const label = next ? `Your turn: ${next.label}` : directorLabel(doc);
+  const pill = { className: `director-pill ${working || renders ? 'working' : ''} ${next ? 'turn' : ''} ${performance.now() < callingUntil ? 'call' : ''}`,
+                 title: next ? `Your turn: ${next.text}` : renders?.title || `Showrunner: ${label}`,
+                 innerHTML: `<span class="avatar">${icon('director')}</span>${next ? '' : '<span class="director-name">Showrunner</span>'}<span class="state">${esc(label)}</span>` };
   const drawn = draw(bar, html), shown = bar.querySelector('#pill'), key = Object.values(pill).join('|');
   if (shown.dataset.shown !== key) Object.assign(shown, pill).dataset.shown = key;
   if (!drawn) return;
@@ -597,7 +599,7 @@ function renderSide() {
   side.querySelector('#side-deepy').classList.toggle('hidden', state.side !== 'deepy');
   inspector.update(state.doc);
   director.update(state.doc);
-  conversation.visible(state.sideOpen && state.side === 'deepy');
+  conversation?.visible(state.sideOpen && state.side === 'deepy');
   renderRail();
 }
 function loadDeepyTab() {

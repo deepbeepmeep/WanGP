@@ -175,9 +175,10 @@ def acquire_GPU_ressources(state, process_id, process_name, gr = None, custom_pa
             process_names[process_id] = process_name
 
             process_status = gen.get("process_status", None)
-            if process_status is None:
+            if process_status in (None, "process:deepy_summon"):
+                # The media checkpoint stays suspended across the turn's GPU tools.
                 _drop_gpu_resident_locked(gen, process_id)
-                original_process_status = None
+                process_hierarchy[process_id] = process_status
                 release_actions = _collect_resident_release_actions_locked(gen, requester_id=process_id)
                 set_generation_state(gen, process_status="process:" + process_id)
                 break
@@ -232,7 +233,7 @@ def acquire_GPU_ressources(state, process_id, process_name, gr = None, custom_pa
             time.sleep(wait_time)
 
     with gen_lock:
-        process_hierarchy[process_id] = original_process_status
+        process_hierarchy.setdefault(process_id, original_process_status)
     if torch.cuda.is_available():
         torch.cuda.synchronize()
 

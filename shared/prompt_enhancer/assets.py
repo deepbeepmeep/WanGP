@@ -47,6 +47,8 @@ BONSAI2_27B_MTP_GGUF_FILENAME = "Ternary-Bonsai-2-27B-MTP-Q8_0.gguf"
 BONSAI25_27B_TEXT_GGUF_FILENAME = "Ternary-Bonsai-2.5-27B-PTQ1_0-gdn_grouped.gguf"  # the publisher's tensors, the rows of its recurrent layers stored in the order they run in
 BONSAI_GGUF_HEAD_ORDER_FILENAMES = ("Ternary-Bonsai-2-27B-Abliterated-v2-PTQ1_0.gguf", "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf")  # until 12-03: those rows in the GGUF head order, moved in RAM at load
 BONSAI25_27B_MTP_GGUF_FILENAME = "Ternary-Bonsai-2.5-27B-MTP-Q4_0.gguf"  # the publisher's own MTP head (blk.64 of its -mtp GGUF)
+LOYAL_6GB_FILENAME = "Loyal-6GB-27B-TQ1_0-gdn_grouped.gguf"
+LOYAL_6GB_ORIGINAL = "loyal-6gb.gguf"
 BONSAI25_27B_REFUSAL_FILENAME = "Ternary-Bonsai-2.5-27B-Uncensored-direction.safetensors"  # the refusal direction projected out at run time
 QWEN38_27B_VISION_FILENAME = "Qwen3.8-27B-Uncensored-vision-f16.gguf"
 QWEN38_VARIANT_FLASH_NEXT = "flash_next"
@@ -164,7 +166,7 @@ QWEN35_VARIANT_SPECS = {
         "mtp_speculative_confidence": 0.0,
     },
     QWEN38_VARIANT_27B: {
-        "display_name": "Qwen3.8-27B Uncensored",
+        "display_name": "Qwen3.8-27B",
         "assets_dir_name": "Qwen3_8_27B_Uncensored",
         "root_repo": QWEN38_27B_ASSETS_REPO,
         "repo_subfolder": "",
@@ -191,7 +193,8 @@ QWEN35_VARIANT_SPECS = {
         "text_gguf_ptq1_mtp_filename": BONSAI2_27B_MTP_GGUF_FILENAME,
         "text_gguf_ptq1_25_filename": BONSAI25_27B_TEXT_GGUF_FILENAME,
         "text_gguf_ptq1_25_mtp_filename": BONSAI25_27B_MTP_GGUF_FILENAME,
-        "quantization_extra_files": {"gguf_ptq1_25": [BONSAI25_27B_REFUSAL_FILENAME]},
+        "text_gguf_tq1_filename": LOYAL_6GB_FILENAME,
+        "quantization_extra_files": {"gguf_ptq1_25": [BONSAI25_27B_REFUSAL_FILENAME], "gguf_tq1": [BONSAI25_27B_REFUSAL_FILENAME]},
         "vision_filename": QWEN38_27B_VISION_FILENAME,
         "backend": "gguf",
         "supports_mtp": True,
@@ -336,12 +339,16 @@ QWEN_CHECKPOINTS = {
     "gguf_q2": ("text_gguf_q2_filename", "GGUF IQ2_M"),
     "gguf_ptq1": ("text_gguf_ptq1_filename", "GGUF PTQ1_0"),
     "gguf_ptq1_25": ("text_gguf_ptq1_25_filename", "GGUF PTQ1_0"),
+    "gguf_tq1": ("text_gguf_tq1_filename", "GGUF TQ1_0"),
 }
 BONSAI_MODELS = {"gguf_ptq1": "Bonsai 2.0 27B", "gguf_ptq1_25": "Bonsai 2.5 27B"}  # the Bonsai checkpoints of Qwen3.8 27B, by quantization
+TERNARY_MODELS = {**BONSAI_MODELS, "gguf_tq1": "Loyal 6GB 27B"}
 
 
 def qwen_draft_key(backend):
     """The spec key of a checkpoint's MTP drafter file."""
+    if backend == "gguf_tq1":
+        return "text_gguf_ptq1_25_mtp_filename"
     return {"gguf_q3": "text_gguf_q3_mtp_filename", "gguf_ptq1": "text_gguf_ptq1_mtp_filename", "gguf_ptq1_25": "text_gguf_ptq1_25_mtp_filename"}.get(backend, "text_mtp_filename")
 
 
@@ -381,18 +388,21 @@ def _files(repo, folder, names, target=None):
     return definition
 
 
-def qwen_download_defs(spec, backend, speculative_decoding=False):
+def qwen_download_defs(spec, backend, speculative_decoding=False, *, uncensored=True):
     folder = spec.get("repo_subfolder", "")
     shared_files = list(spec["root_files"])
     gguf = backend.startswith("gguf")
     key = QWEN_CHECKPOINTS[backend][0]
     filename = spec[key]
     checkpoint_folder = spec.get("gguf_repo_subfolder", folder) if gguf else folder
+    extras = qwen_extra_files(spec, backend)
+    if not uncensored:
+        extras = [name for name in extras if not name.endswith("-direction.safetensors")]
     draft_key = qwen_draft_key(backend)
     draft = [spec[draft_key]] if speculative_decoding and draft_key in spec else []
     defs = []
     if spec["root_repo"] == spec["gguf_repo"]:
-        weights = [filename, *qwen_split_files(spec, backend), *qwen_extra_files(spec, backend)]
+        weights = [filename, *qwen_split_files(spec, backend), *extras]
         if checkpoint_folder != folder:
             defs.append(_files(spec["gguf_repo"], checkpoint_folder, weights))
         shared_files.append(spec["vision_filename"])
@@ -401,7 +411,7 @@ def qwen_download_defs(spec, backend, speculative_decoding=False):
         shared_files.extend(draft)
     defs.append(_files(spec["root_repo"], folder, shared_files, None if folder else spec["assets_dir_name"]))
     if spec["root_repo"] != spec["gguf_repo"]:
-        defs.append(_files(spec["gguf_repo"], checkpoint_folder, [spec["vision_filename"], filename, *qwen_split_files(spec, backend), *qwen_extra_files(spec, backend), *draft]))
+        defs.append(_files(spec["gguf_repo"], checkpoint_folder, [spec["vision_filename"], filename, *qwen_split_files(spec, backend), *extras, *draft]))
     if spec.get("text_required_files"):
         defs.append(_files(spec["text_repo"], folder, spec["text_required_files"]))
     return defs
@@ -422,7 +432,7 @@ def checkpoint_inventory():
     for spec in QWEN35_VARIANT_SPECS.values():
         for backend, (key, label) in QWEN_CHECKPOINTS.items():
             if key in spec:
-                defs = qwen_download_defs(spec, backend)
+                defs = qwen_download_defs(spec, backend, uncensored=False)
                 # Manually installed GGUF/vision weights can also be resolved by the runtime at the checkpoint root or beside the tokenizer.
                 aliases = {}
                 for definition in defs:
@@ -432,8 +442,13 @@ def checkpoint_inventory():
                         if filename in (spec[key], spec.get("vision_filename")):
                             path = "/".join(part for part in (target, source, filename) if part)
                             aliases[path] = [filename, f"{spec['assets_dir_name']}/{filename}"]
-                model = BONSAI_MODELS.get(backend, spec["display_name"])
+                model = TERNARY_MODELS.get(backend, spec["display_name"])
+                if backend == "gguf_tq1":
+                    aliases[f"{spec['gguf_repo_subfolder']}/{spec[key]}"].extend([LOYAL_6GB_ORIGINAL, f"{spec['assets_dir_name']}/{LOYAL_6GB_ORIGINAL}"])
                 yield {"name": model, "variant": label, "download_defs": defs, "alternate_paths": aliases}
+        directions = {name for files in spec.get("quantization_extra_files", {}).values() for name in files if name.endswith("-direction.safetensors")}
+        if directions:
+            yield {"name": spec["display_name"], "variant": "Uncensored (Bonsai 2.5 and Loyal)", "download_defs": [_files(spec["gguf_repo"], spec["gguf_repo_subfolder"], sorted(directions))]}
         for key, model, label in [("text_mtp_filename", spec["display_name"], "MTP"), ("text_gguf_q3_mtp_filename", spec["display_name"], "Q3 MTP"), ("text_gguf_ptq1_mtp_filename", BONSAI_MODELS["gguf_ptq1"], "MTP"), ("text_gguf_ptq1_25_mtp_filename", BONSAI_MODELS["gguf_ptq1_25"], "MTP")]:
             if key in spec:
                 yield {"name": model, "variant": label, "download_defs": [_files(spec["gguf_repo"], spec["assets_dir_name"], [spec[key]])]}

@@ -1,0 +1,14 @@
+{
+  "model_type": "__system_flashvsr",
+  "model_label": "WanGP System Video Postprocessing",
+  "system_handler": "taomate_refvsr",
+  "spatial_upsampling_method": "taomaterefvsr",
+  "target_ratio": "taomaterefvsr*2",
+  "seed": 0,
+  "chunk_size_seconds": 3.0,
+  "prompt": "Restore fine detail from the reference images. Preserve the subject, camera movement, lighting and timing of the source video.",
+  "process": {
+    "task": "upscale",
+    "summary": "Restore a video at 2x, 3x or 4x with ordered reference photos, source audio and optional 2x2 spatial tiling."
+  }
+}

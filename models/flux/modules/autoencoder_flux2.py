@@ -202,9 +202,9 @@ class Decoder(nn.Module):
         # upsampling
         scratch = []  # the hidden half of a channel-reducing block's storage, reused by the following equal-width blocks
         for i_level in reversed(range(self.num_resolutions)):
-            for i_block in range(self.num_res_blocks + 1):
+            for i_block, block in enumerate(self.up[i_level].block):
                 block_input, h = [h], None  # handoff: the block releases its input once read
-                h = self.up[i_level].block[i_block](block_input, scratch=scratch)
+                h = block(block_input, scratch=scratch)
                 if len(self.up[i_level].attn) > 0:
                     h = self.up[i_level].attn[i_block](h)
             if i_level != 0:

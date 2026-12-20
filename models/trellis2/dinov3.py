@@ -85,14 +85,27 @@ class DINOv3MLP(nn.Module):
         return self.down_proj(F.gelu(self.up_proj(x)))
 
 
+class DINOv3GatedMLP(nn.Module):
+    """DINOv3ViTGatedMLP (use_gated_mlp, SiLU: the ViT-H+ variant)."""
+
+    def __init__(self, hidden_size, intermediate_size, bias=True):
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=bias)
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=bias)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=bias)
+
+    def forward(self, x):
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
 class DINOv3Layer(nn.Module):
-    def __init__(self, hidden_size, num_heads, intermediate_size, eps):
+    def __init__(self, hidden_size, num_heads, intermediate_size, eps, gated=False):
         super().__init__()
         self.norm1 = nn.LayerNorm(hidden_size, eps=eps)
         self.attention = DINOv3Attention(hidden_size, num_heads)
         self.layer_scale1 = DINOv3LayerScale(hidden_size)
         self.norm2 = nn.LayerNorm(hidden_size, eps=eps)
-        self.mlp = DINOv3MLP(hidden_size, intermediate_size)
+        self.mlp = (DINOv3GatedMLP if gated else DINOv3MLP)(hidden_size, intermediate_size)
         self.layer_scale2 = DINOv3LayerScale(hidden_size)
 
     def forward(self, x, cos, sin):
@@ -104,11 +117,12 @@ class DINOv3ViT(nn.Module):
     """DINOv3ViTModel without its final norm: TRELLIS.2 conditions on a parameter-free layer norm of the last block output."""
 
     def __init__(self, hidden_size=1024, intermediate_size=4096, num_hidden_layers=24, num_attention_heads=16, patch_size=16,
-                 num_register_tokens=4, rope_theta=100.0, layer_norm_eps=1e-5, **kwargs):
+                 num_register_tokens=4, rope_theta=100.0, layer_norm_eps=1e-5, use_gated_mlp=False, **kwargs):
         super().__init__()
         self.patch_size, self.rope_theta, self.head_dim = patch_size, rope_theta, hidden_size // num_attention_heads
         self.embeddings = DINOv3Embeddings(hidden_size, patch_size, num_register_tokens)
-        self.layer = nn.ModuleList([DINOv3Layer(hidden_size, num_attention_heads, intermediate_size, layer_norm_eps) for _ in range(num_hidden_layers)])
+        self.layer = nn.ModuleList([DINOv3Layer(hidden_size, num_attention_heads, intermediate_size, layer_norm_eps, use_gated_mlp)
+                                    for _ in range(num_hidden_layers)])
 
     def forward(self, pixel_values):
         """pixel_values (batch, 3, H, W) normalized. Returns the TRELLIS.2 features (batch, 1 + registers + patches, hidden) FP32:

@@ -155,7 +155,7 @@ def append(draft, features, positions):
         if state.append_graph is None:
             state.features[:count].copy_(features[0])
             _context(draft, state.features, state.position, state.count, state.context, state.context_kv)
-            graph = cuda_graphs.Graph()
+            graph = draft._new_graph()
             with torch.cuda.graph(graph, stream=cuda_graphs.capture_stream(torch.cuda.current_device()), capture_error_mode="thread_local"):
                 _context(draft, state.features, state.position, state.count, state.context, state.context_kv)
             state.append_graph = graph
@@ -198,7 +198,7 @@ def propose(draft, anchor, start_position, embedding, output):
     state.block_position.fill_(start_position)
     if state.block_graph is None:
         _block(draft, embedding, output)
-        graph = cuda_graphs.Graph()
+        graph = draft._new_graph()
         with torch.cuda.graph(graph, stream=cuda_graphs.capture_stream(torch.cuda.current_device()), capture_error_mode="thread_local"):
             state.proposal = _block(draft, embedding, output)
         state.block_graph = graph

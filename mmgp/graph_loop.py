@@ -146,6 +146,8 @@ def pause_us(device):
 def _measure_pause(index, turns=64, kernels=4):
     """A loop of `turns` turns of `kernels` kernels over 8 MiB against the same kernels unrolled, replays alternated: the extra time per turn
     (bodies of real kernels pay more than one tiny kernel: their launch cannot hide behind the previous one)."""
+    from .cuda_graphs import wait_for_capture_dependencies
+    wait_for_capture_dependencies()
     device = torch.device("cuda", index)
     with torch.cuda.device(index), torch.inference_mode():
         x, counter = torch.zeros(2 << 20, device=device), torch.zeros(1, dtype=torch.int64, device=device)

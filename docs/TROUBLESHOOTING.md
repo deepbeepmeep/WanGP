@@ -89,7 +89,7 @@ python wgp.py --profile 5
 
 # Enable swap file (OS level)
 ```
-To use less reserved RAM while keeping most of the speed of profile 4, lower *Configuration / RAM/VRAM Management / Reserved RAM for Pinning* and keep *Smart Memory Pinning* On: what no longer fits still reaches the GPU almost as fast (see [Smart Memory Pinning](CLI.md#smart-memory-pinning)).
+To reduce RAM use with Profile 4, lower *Configuration / RAM/VRAM Management / Reserved RAM for Pinning*. WanGP automatically uses [Smart Memory Pinning](CLI.md#smart-memory-pinning) to keep transfers fast for the remaining blocks.
 
 ## Performance Issues
 

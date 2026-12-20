@@ -40,8 +40,8 @@ PROMPT_INFOS = """Write the words to speak, in their language, with natural punc
 A cue in square brackets changes the delivery from where it is written until the next cue (in a dialogue, until the end of its line). No closing tag is needed.
 
 - **Styles:** `[happy]`, `[sad]`, `[angry]`, `[calm]`, `[scared]`, `[confused]`, `[excited]`, `[gloomy]`, `[whisper]`, `[loud]`, `[chatty]`, `[reading]` (careful reading), `[lively]`, `[flat]`, `[hesitant]`, `[slow]`, `[fast]`; `[neutral]` goes back to the Voice Controls.
-- **Strength:** add a number, 1 being the tested strength and 2 the maximum: `[happy 1.5]`, `[whisper 0.5]`. A cue in the middle of the text can sound subtler than the same style from the start: raise it if needed (`[loud 1.5]`).
-- **Combinations:** separate them with commas: `[sad, whisper]`, `[excited, fast]`.
+- **Strength** ranges from 0 to 2, with 1 as the default. Try `[excited 0.5]` for a lighter reaction or `[happy 1.5]` for emphasis. Strong emotions increase more gradually above 1 to reduce pitch jumps and stretched vowels.
+- **Combinations** use commas, as in `[sad, whisper]` or `[excited, fast]`. Happy, angry, scared, confused, excited, lively and loud share a strength limit when combined. The same rules apply to named styles in Voice Controls.
 - **Exact values** of the emotion and delivery controls listed below: `[pace=-1.5]`, `[happy=3, projection=-1]`.
 - Cues are a fixed set: free descriptions (`[warm and relaxed]`) and sounds (`[laughs]`, `[sigh]`) are refused before generation, and so are voice design controls, which only go in Voice Controls.
 
@@ -59,7 +59,7 @@ Speaker 1: [whisper] Then we leave tonight. [pause] Pack light.
 
 ### Voice Controls
 
-Comma-separated items for the whole speech: styles as in cues (`happy`, `sad 1.5`) and `name=value` controls, for example `happy=3, pace=-1` or `gender=-1, age=2, raspy=3, deep=2`. Values beyond the tested range are clipped; the usual range is shown after each name.
+Comma-separated items for the whole speech: styles as in cues (`happy`, `sad 1.5`) and `name=value` controls, for example `happy=3, pace=-1` or `gender=-1, age=2, raspy=3, deep=2`. Exact values such as `happy=3` bypass the style strength curve and still respect the model's control limits. High values can raise pitch or disrupt speech. The usual range is shown after each name.
 
 - **Emotion** (any voice, also in cues): `happy` (0-4), `sad` (0-6), `angry` (0-4), `calm` (0-6), `scared` (0-12), `confused` (0-3), `valence` (-4 negative to 4 positive), `arousal` (-4 calm to 4 excited).
 - **Delivery** (any voice, also in cues): `pace` (-2 slower to 2 faster), `projection` (-1.5 whisper to 2 loud), `chatty` (-4 careful reading to 4 spontaneous), `lively` (-8 flat to 8 lively), `hesitant` (-8 fluent to 8 hesitant), `emphasis` (0-6).

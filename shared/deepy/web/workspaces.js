@@ -79,15 +79,54 @@
       this.dialog.querySelector('[data-cancel]').onclick = () => this.dialog.close();
       this.dialog.querySelector('form').onsubmit = async event => {
         event.preventDefault();
-        const payload = {id: this.dialog.dataset.workspaceId, name: this.dialog.querySelector('input').value};
+        const payload = {...this.target, name: this.dialog.querySelector('input').value};
         if (await this.commit(this.dialog.dataset.action, payload)) this.dialog.close();
       };
     }
-    static label(item) { return `${item.deepy_session_id || item.mcp_agent_id ? '🤖' : '📁'} ${item.name}${item.storage_mode === 'dedicated' ? ' · Folder' : ''}`; }
+    static setOptions(select, items) {
+      // Native selects without rich option support still get the emoji and the Live label.
+      const rich = window.HTMLSelectedContentElement && CSS.supports('appearance', 'base-select') && CSS.supports('selector(::picker(select))');
+      // Replacing selectedcontent on a refresh leaves Chromium's closed picker blank.
+      select.options.length = 0;
+      if (rich && !select.querySelector('selectedcontent')) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'wangp-workspace-value';
+        button.append(document.createElement('selectedcontent'));
+        select.append(button);
+      }
+      select.append(...items.map(item => {
+        const live = item.live_deepy || item.live_mcp;
+        const dedicated = item.storage_mode === 'dedicated';
+        const storageIcon = dedicated ? '📁' : '🔗';
+        const icon = item.icon || (item.mcp_agent_id || item.live_mcp ? '🔌' : live || item.deepy_session_id || item.workspace_provider ? '🤖' : storageIcon);
+        // App galleries always have a dedicated folder. A new chat has no workspace yet.
+        const badge = item.id && !item.workspace_provider && icon !== storageIcon ? storageIcon : '';
+        const label = item.name + (!rich && live ? ' · Live' : '');
+        const option = new Option(rich ? '' : icon + badge + ' ' + label, item.id);
+        option.hidden = !!item.hidden;
+        option.title = item.name + (item.id ? dedicated ? ' · Dedicated folder' : ' · Shared output folders' : '');
+        const activity = item.live_deepy ? ' · Active Deepy workspace' : item.live_mcp ? ' · Active MCP workspace' : '';
+        option.setAttribute('aria-label', option.title + activity);
+        if (!rich) return option;
+        const glyph = document.createElement('span');
+        glyph.className = 'wangp-workspace-icon' + (live ? ' is-live' : '');
+        glyph.textContent = icon;
+        if (badge) glyph.dataset.storageIcon = badge;
+        const name = document.createElement('span');
+        name.textContent = label;
+        option.append(glyph, ' ', name);
+        return option;
+      }));
+    }
     availability() {
       const locked = this.deepy && !!this.state?.deepy_locked;
       this.select.disabled = this.busy || locked;
-      this.node.querySelectorAll('[data-workspace-action]').forEach(node => {node.hidden = locked || !this.management; node.disabled = this.busy;});
+      const current = this.state?.items.find(item => item.id === this.select.value);
+      this.node.querySelectorAll('[data-workspace-action]').forEach(node => {
+        node.hidden = locked || !this.management;
+        node.disabled = this.busy || (node.dataset.workspaceAction === 'delete' && !!(current?.live_deepy || current?.live_mcp));
+      });
       if (locked && this.dialog.open) this.dialog.close();
     }
     render(state, reset = false) {
@@ -98,44 +137,62 @@
       if (!state) return;
       this.state = state;
       const selected = this.deepy ? state.deepy_selected : state.selected;
-      const choices = JSON.stringify([state.items, selected === null]);
+      const main = this.management && state.main ? new Set(state.main) : null;
+      const items = main ? state.items.filter(item => main.has(item.id)) : [...state.items];
+      // The manager can open a historical workspace. Keep its closed label without listing extra history.
+      if (main && selected && !main.has(selected)) items.push({...state.items.find(item => item.id === selected), hidden:true});
+      if (selected === null) items.unshift({id:'', icon:'🤖', name:'New Deepy session'});
+      const choices = JSON.stringify(items);
       if (choices !== this.choices) {
-        this.select.replaceChildren(...state.items.map(item => new Option(WorkspacePicker.label(item), item.id)));
-        if (selected === null) this.select.prepend(new Option('🤖 New Deepy session', ''));
+        WorkspacePicker.setOptions(this.select, items);
         this.choices = choices;
       }
       this.select.value = selected || '';
-      this.select.title = this.select.selectedOptions[0].textContent;
+      this.select.title = this.select.selectedOptions[0].title;
       this.availability();
     }
-    open(action) {
+    async open(action, manager = false) {
       if (this.tools) closeTools(this.tools);
-      const current = this.state.items.find(item => item.id === this.state.selected);
-      if (current.deepy_session_id && action !== 'create') {
-        (this.info || this.notice)(`${action === 'rename' ? 'Rename' : 'Delete'} this workspace through its Deepy session.`);
-        return;
-      }
+      const current = this.state.items.find(item => item.id === this.select.value);
       const removing = action === 'delete';
-      this.dialog.dataset.action = action; this.dialog.dataset.workspaceId = current.id;
+      const target = this.target = {id: current.id, context: manager ? 'manager' : this.deepy ? 'deepy' : 'gallery'};
+      if (action === 'rename' && current.deepy_session_id) target.deepy_session_id = current.deepy_session_id;
+      this.dialog.dataset.action = action;
       this.dialog.querySelector('h2').textContent = action === 'create' ? 'Add workspace' : removing ? 'Delete workspace' : 'Rename workspace';
-      this.dialog.querySelector('p').textContent = removing ? `Delete “${current.name}”? The media files will stay on disk.` : action === 'create' ? 'Create an empty gallery workspace.' : 'Choose a new name for this workspace.';
+      const prompt = this.dialog.querySelector('p');
+      const preview = removing && (current.deepy_session_id || current.workspace_provider);
+      prompt.textContent = removing ? `Delete “${current.name}”? ` + (preview ? 'Checking linked data…' : 'The media files will stay on disk.') :
+        action === 'create' ? 'Create an empty gallery workspace.' : current.deepy_session_id ? 'This also renames the linked Deepy session.' : 'Choose a new name for this workspace.';
       const input = this.dialog.querySelector('input');
       input.disabled = removing; input.closest('label').hidden = removing;
       input.value = action === 'create' ? '' : current.name;
-      this.dialog.querySelector('button[type=submit]').textContent = removing ? 'Delete' : action === 'create' ? 'Create' : 'Save';
+      const submit = this.dialog.querySelector('button[type=submit]');
+      submit.textContent = removing ? 'Delete' : action === 'create' ? 'Create' : 'Save';
+      submit.disabled = !!preview;
       this.dialog.querySelector('[role=alert]').hidden = true;
       this.dialog.showModal();
       if (!removing) {input.focus(); input.select();}
       else this.dialog.querySelector('[data-cancel]').focus();
+      if (preview) {
+        try {
+          const details = await this.request('workspaces/delete_preview', target);
+          if (target !== this.target || !this.dialog.open) return;
+          prompt.textContent = `Delete “${current.name}”? ${details.warning}`;
+          target.confirmation = details.confirmation;
+          submit.disabled = false;
+        } catch (error) {
+          if (target === this.target) prompt.textContent = error.message;
+        }
+      }
     }
     async commit(action, payload) {
       this.busy = true; this.availability();
       this.dialog.querySelector('button[type=submit]').disabled = true;
       try {
-        this.render(await this.request('workspaces/' + action, {...payload, context: this.deepy ? 'deepy' : 'gallery'}));
+        this.render(await this.request('workspaces/' + action, {context: this.deepy ? 'deepy' : 'gallery', ...payload}));
         return true;
       } catch (error) {
-        if (this.info && (action === 'rename' || action === 'delete')) this.info(error.message);
+        if (this.info && payload.context !== 'manager' && (action === 'rename' || action === 'delete')) this.info(error.message);
         else if (this.dialog.open) {
           const target = this.dialog.querySelector('[role=alert]'); target.textContent = error.message; target.hidden = false;
         } else this.notice(error.message);

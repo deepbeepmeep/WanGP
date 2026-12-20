@@ -1509,9 +1509,8 @@ class StateRing:
 
     def release(self):
         """Frees the slots and the RAM (waits for the GPU) and detaches the ring from the blocks."""
-        self._quiet()
-        self._discard_parked()
         self._free()
+        self._discard_parked()  # _free can park the last resident records. A released ring will never resume them.
         if self.allow_resident:
             self.manager.state_rings.discard(self)
         for module in self.modules:

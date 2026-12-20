@@ -52,8 +52,108 @@ class KVFormat:
         """Bytes of one head's data at one token."""
         return head_dim // GROUP * self.data_bytes
 
+    def supports(self, data, scales, head_dim, minimum=None):
+        """Check storage, independently of any consumer's strides and device requirements."""
+        return (head_dim > 0 and head_dim % GROUP == 0 and data.dtype == self.dtype
+                and data.size(-1) == self.width(head_dim) and scales.dtype == torch.float16
+                and scales.shape == (*data.shape[:-1], head_dim // GROUP) and scales.device == data.device
+                and self.asymmetric == (minimum is not None)
+                and (minimum is None or (minimum.shape == scales.shape and minimum.dtype == scales.dtype
+                                         and minimum.device == data.device)))
+
+    @property
+    def load_tile(self):
+        """Triton constexpr callable. Import only when compiling a fused reader."""
+        from shared.kernels.kv_format_triton import READERS
+        return READERS[self.name]
+
+    def _backend(self, x, data, scales, minimum, broadcast, use_triton):
+        if (x.ndim < 2 or not self.supports(data, scales, x.size(-1), minimum) or x.device != data.device
+                or data.shape[1:-1] != x.shape[1:-1] or data.ndim != x.ndim
+                or (data.size(0) != x.size(0) and not (broadcast and data.size(0) == 1))):
+            raise ValueError(f"Incompatible {self.name} KV cache storage for {tuple(x.shape)}")
+        if (not use_triton or not x.is_cuda or x.ndim != 4 or not x.numel() or x.size(-1) not in (64, 128, 256)
+                or any(t.stride(-1) != 1 for t in (x, data, scales))
+                or (minimum is not None and minimum.stride() != scales.stride())):
+            return None
+        from shared.kernels import dispatch
+        if dispatch.cuda_inference(x, dtypes=(torch.bfloat16, torch.float16), capability_floor=(7, 5)):
+            try:
+                from shared.kernels import kv_prefix_triton
+            except ImportError:
+                return None
+            return kv_prefix_triton
+
+    def try_store_run(self, x, data, scales, start, minimum=None, *, use_triton=True):
+        """Pack [batch, tokens, heads, dim] at a shared device-side token offset.
+        An out-of-range run is discarded. False requests the caller's staged fallback.
+        The destination's strides, including its full batch stride, stay intact.
+        """
+        if (x.ndim != 4 or data.ndim != 4 or x.size(1) > data.size(1) or start.numel() != 1
+                or start.device != x.device or start.dtype not in (torch.int32, torch.int64)
+                or scales.shape[:2] != data.shape[:2] or (minimum is not None and minimum.shape != scales.shape)):
+            return False
+        head = slice(None, x.size(1))
+        backend = self._backend(x, data[:, head], scales[:, head], None if minimum is None else minimum[:, head], False, use_triton)
+        if backend is None:
+            return False
+        backend.quantize_into(self, x, data, scales, minimum, start=start)
+        return True
+
+    def quantize_into(self, x, data, scales, minimum=None, *, use_triton=True):
+        """Store into borrowed buffers. Bound scratch by the number of tokens on the reference path."""
+        if isinstance(x, list):
+            from shared.kernels.dispatch import take
+            x = take(x)
+        backend = self._backend(x, data, scales, minimum, False, use_triton)
+        if backend is not None:
+            return backend.quantize_into(self, x, data, scales, minimum)
+        for rows in _chunks(x):
+            if self.q8:
+                # Copy with the cast. An explicit INT8 temporary would hold another chunk.
+                part = x[rows].float().unflatten(-1, (-1, GROUP))
+                scale = part.abs().amax(-1).div_(127).clamp_min_(1e-8)
+                data[rows] = torch.div(part, scale.unsqueeze(-1)).round_().clamp_(-127, 127).flatten(-2)
+                scales[rows] = scale
+                del part, scale
+                continue
+            packed, scale, lo = quantize_heads(x[rows], self)
+            data[rows], scales[rows] = packed, scale
+            if minimum is not None:
+                minimum[rows] = lo
+            del packed, scale, lo
+
+    def dequantize_into(self, out, data, scales, minimum=None, *, use_triton=True):
+        """Copy to caller storage, including a strided or broadcast prefix."""
+        backend = self._backend(out, data, scales, minimum, True, use_triton)
+        if backend is not None:
+            return backend.dequantize_into(self, out, data, scales, minimum)
+        for rows in _chunks(out):
+            lo = None if minimum is None else minimum[rows]
+            out[rows] = dequantize_heads(data[rows], scales[rows], lo, self)
+        return out
+
+
+def _chunks(tensor):
+    if tensor.ndim == 2:
+        yield (slice(None),)
+    else:
+        for start in range(0, tensor.shape[1], 4096):
+            yield slice(None), slice(start, start + 4096)
+
+
+def record_format(data, head_dim, minimum=None):
+    """Infer a legacy cache's format from its packed width, dtype and optional minimum plane."""
+    if head_dim > 0 and not head_dim % GROUP:
+        width, remainder = divmod(data.size(-1), head_dim // GROUP)
+        fmt = _BY_STORAGE.get((data.dtype, width, minimum is not None))
+        if not remainder and fmt is not None:
+            return fmt
+    raise ValueError("Unsupported KV cache record")
+
 
 FORMATS = {f.name: f for f in (KVFormat("q8", 8, False), KVFormat("q6_0", 6, False), KVFormat("q4_1", 4, True), KVFormat("q4_0", 4, False))}
+_BY_STORAGE = {(fmt.dtype, fmt.data_bytes, fmt.asymmetric): fmt for fmt in FORMATS.values()}
 Q8 = FORMATS["q8"]
 
 # config values of the body (keys, values) and of the exact overlays (sink pages, recent tokens)

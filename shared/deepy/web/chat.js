@@ -855,9 +855,9 @@ WAC.setBusyInputHelper = function (visible) {
   if (!helper) {
     helper = document.createElement('span');
     helper.className = 'chat__input-helper';
-    helper.textContent = 'Press Enter to Queue Requests / CTRL Enter to Steer Deepy';
     stats.prepend(helper);
   }
+  helper.textContent = 'Enter to Queue / Ctrl+Enter to Steer (Pauses Generation)';
   helper.classList.toggle('is-visible', !!visible);
   helper.setAttribute('aria-hidden', visible ? 'false' : 'true');
   stats.classList.toggle('has-input-helper', !!visible);
@@ -1191,12 +1191,14 @@ WAC.syncDockLayout = function () {
 };
 
 WAC.setDockOpen = function (open, focusInput = true) {
+  const opening = open && !WAC.dockOpen;
   const firstOpen = open && !WAC.hasOpenedDock;
   if (open) WAC.hasOpenedDock = true;
   WAC.dockOpen = !!open;
   WAC.syncDockState();
   WAC.syncDockLayout();
   if (WAC.dockOpen) {
+    if (opening) WAC.onChatOpen?.();
     WAC.syncComposerLayout();
     if (firstOpen && WAC.state.order.length > 0) WAC.scrollToBottomAfterLayout();
     window.setTimeout(() => {
@@ -1339,6 +1341,21 @@ WAC.markSyncRequired = function (event) {
     WAC.syncRecoveryPending = true;
     if (!WAC.requestCanonicalSync()) WAC.syncRecoveryPending = false;
   }
+};
+
+WAC.recoverChat = function (request, apply, reportError) {
+  // A slow repair of the previous conversation must not undo a plugin takeover or return.
+  const session = WAC.chatSessionId;
+  request.then(state => {
+    if (session !== WAC.chatSessionId) return;
+    WAC.syncRecoveryPending = false;
+    apply(state.chat, state);
+  }).catch(error => {
+    if (session !== WAC.chatSessionId) return;
+    WAC.syncRecoveryPending = false;
+    reportError(error);
+  });
+  return true;
 };
 
 WAC.syncAcknowledgesFollowedSubmission = function (messages, acknowledgedSubmissionIds) {
@@ -2605,8 +2622,10 @@ WAC.syncScrollBridge = function () {
     WAC.syncJumpToBottom();
     return;
   }
+  const remounted = !!WAC.scrollNode;
   if (WAC.scrollNode) WAC.scrollNode.removeEventListener('scroll', WAC.handleScroll, { passive: true });
   WAC.scrollNode = scroll;
+  if (remounted && WAC.dockOpen) WAC.onChatOpen?.();
   WAC.lastScrollState = WAC.captureAutoscrollState();
   WAC.scrollNode.addEventListener('scroll', WAC.handleScroll, { passive: true });
   // Media/layout changes can reach the bottom without changing scrollTop or firing scroll.
@@ -2654,7 +2673,14 @@ WAC.installObserver = function () {
   WAC.observer.observe(target, { childList: true, subtree: true });
   // Geometry and theme have explicit, narrow sources instead of observing
   // every class/style mutation on the page (including our own layout writes).
-  WAC.dockResizeObserver = new ResizeObserver(() => WAC.syncDockLayout());
+  let dockHidden = false;
+  WAC.dockResizeObserver = new ResizeObserver(() => {
+    WAC.syncDockLayout();
+    // Returning from another Gradio tab can reveal an already-open panel.
+    const hidden = !WAC.dock()?.getClientRects().length;
+    if (dockHidden && !hidden && WAC.dockOpen) WAC.onChatOpen?.();
+    dockHidden = hidden;
+  });
   WAC.themeObserver = new MutationObserver(() => WAC.syncThemeState());
   WAC.observeDockEnvironment = function () {
     const dock = WAC.dock();

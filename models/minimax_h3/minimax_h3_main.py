@@ -26,7 +26,7 @@ from .vae_upsampler import X2_VAE_FILE, X2_VAE_INT8_FILE, X2_VAE_VALUE
 
 
 from .constants import (AUDIO_VAE_FILE, LATENT_UPSCALER_FILE, LATENT_UPSCALER_FOLDER, TEXT_ENCODER_FOLDER, VIDEO_VAE_FILE, VIDEO_VAE_FP8MIX_FILE, VIDEO_VAE_INT8_FILE,  # noqa: F401 (also read from here)
-                        VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE, VIDEO_VAE_SOL_INT8_FILE)
+                        REFVSR_UPSAMPLER, VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE, VIDEO_VAE_SOL_INT8_FILE)
 VIDEO_VAE_SPLIT_INT8 = True  # comparison switch: the INT8 VAEs split their q / k / v projections too (decoder attention through the attention kit)
 VIDEO_VAE_ROWS_IN_PLACE = True  # comparison switch: the 16-bit VAEs keep their fused q / k / v rows in the checkpoint file (MMGP row views) instead of copying them apart at load
 ADALN_CURVE_DIM = 8
@@ -356,12 +356,13 @@ def _load_audio_vae(filename):
 
 
 def _load_latent_upscaler(filename):
+    refvsr = os.path.basename(filename) == REFVSR_UPSAMPLER
     filename = fl.locate_file(filename)
     previous_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
         with init_empty_weights(include_buffers=True):
-            upscaler = MiniMaxH3LatentUpscaler()
+            upscaler = MiniMaxH3LatentUpscaler(refvsr=refvsr)
     finally:
         torch.set_default_dtype(previous_dtype)
     offload.load_model_data(upscaler, filename, writable_tensors=False, default_dtype=torch.bfloat16)

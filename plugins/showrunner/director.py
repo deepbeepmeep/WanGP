@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from shared.deepy import session_store
+from shared.mcp.plugin_toolbox import media_entries
 
 from . import media, production as model
 
@@ -201,12 +201,10 @@ class Director:
         self._lock = threading.Lock()
 
     def conversation(self, production_id: str, after: int = 0) -> dict[str, Any]:
-        """What the Deepy tab shows when it opens or catches up: the conversation Deepy saved, since `after`, its media links working after a restart."""
-        from shared.utils.downloads import restore_file_downloads
+        """Show the live production turn or catch up on saved messages since `after`."""
+        from shared.deepy.plugin_jobs import read_chat_updates
         folder = self.store.get(production_id).folder
-        updates = session_store.read_ui_updates(folder / "session", after)
-        restore_file_downloads(json.dumps(updates["events"]), [folder])  # the production's files: its media, the session's and the cache's
-        return updates
+        return read_chat_updates(folder / "session", after, download_roots=[folder])
 
     def status(self, production_id: str) -> dict[str, Any]:
         production = self.store.get(production_id)
@@ -251,8 +249,7 @@ class Director:
             method = method_key(doc["brief"]["kind"])
             if doc["director"].get("method", "") != method and (production.folder / "session" / "context.json").is_file():
                 prompt += "\n\nThe Showrunner method changed since your last task in this production: read wangp://skills/showrunner/directing" + (" and wangp://skills/showrunner/remaking" if doc["brief"]["kind"] == "remake" else "") + " again before you act."
-            job = self.host.run_director(prompt, session_dir=production.folder / "session", workspace=workspace, title=f"Showrunner - {doc['title']}", instructions=INSTRUCTIONS)
-            job.chat_events = True
+            job = self.host.run_director(prompt, session_dir=production.folder / "session", workspace=workspace, title=doc["title"], instructions=INSTRUCTIONS)
             self._jobs[production_id] = job
             self._pausing.pop(production_id, None)
             self._tools[production_id] = set()
@@ -469,26 +466,6 @@ class Director:
 
 _WORKING_FILE = re.compile(r"(_post|_audio(\(\d+\))?|_frame\d+\S*)\.\w+$")
 _WITHOUT_STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{2}h\d{2}m\d{2}s_seed\d+_")
-
-
-def media_entries(result: Any) -> list[dict[str, Any]]:
-    """Generated media found in a WanGP tool result: dictionaries with a path and a media id, in order, without duplicates."""
-    found, seen = [], set()
-
-    def walk(value):
-        if isinstance(value, dict):
-            path, media_id = value.get("path"), value.get("media_id") or value.get("id")
-            if isinstance(path, str) and isinstance(media_id, str) and ":" in media_id and path not in seen:
-                seen.add(path)
-                found.append(value)
-            for item in value.values():
-                walk(item)
-        elif isinstance(value, (list, tuple)):
-            for item in value:
-                walk(item)
-
-    walk(result)
-    return found
 
 
 __all__ = ["Director", "INSTRUCTIONS", "build_prompt", "media_entries", "model"]

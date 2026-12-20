@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import threading
 from pathlib import Path
 
@@ -82,7 +83,7 @@ class WanGPHost:
         return " ".join(part for part in (warning, advice) if part)
 
     def production_workspace(self, title: str, folder: Path) -> str:
-        return self._client().ensure_workspace(f"Showrunner - {title}"[:120], folder)
+        return self._client().ensure_workspace(title[:120], folder)
 
     def gallery_media(self, workspace: str, media_id: str) -> str | None:
         """The file of a Gallery media id in a production's workspace, None when its Gallery has no such media."""
@@ -93,7 +94,7 @@ class WanGPHost:
         return self._client().turn(cancelled)
 
     def run_director(self, prompt: str, *, session_dir: Path, workspace: str, title: str, instructions: str = ""):
-        return self._client().run(prompt, session_dir=session_dir, workspace=workspace, title=title[:120], instructions=instructions)
+        return self._client().run(prompt, session_dir=session_dir, workspace=workspace, title=title[:120], instructions=instructions, chat_events=True)
 
     def release_gpu(self) -> bool:
         """Free the VRAM after the director paused: WanGP's loaded models and Deepy's model leave the GPU (Deepy's conversation stays), as the
@@ -308,6 +309,8 @@ class WanGPHost:
 
 
 class ShowrunnerPlugin(WAN2GPPlugin):
+    deepy_workspace_icon = "🎬"
+
     def __init__(self):
         super().__init__()
         self.name = PlugIn_Name
@@ -317,6 +320,7 @@ class ShowrunnerPlugin(WAN2GPPlugin):
         self._lock = threading.Lock()
 
     def setup_ui(self):
+        self.register_workspace_provider(self.owns_workspace, self.prepare_workspace_delete, legacy_title=self.legacy_workspace_title)
         self.request_global("server_config")
         self.request_global("args")
         self.request_global("get_model_def")  # which templates can follow a soundtrack
@@ -328,6 +332,39 @@ class ShowrunnerPlugin(WAN2GPPlugin):
         self.register_web_app(WEB_PATH, self.create_web_app)
         from .toolbox import ShowrunnerToolbox
         ShowrunnerToolbox(_LazyShowrunner(self)).register(self)
+
+    def owns_workspace(self, folder):
+        if folder.name != "media":
+            return False
+        root = self._showrunner.store.root if self._showrunner else Path(self.config()["productions_root"]).expanduser()
+        return folder.parent.parent == root.resolve()
+
+    @staticmethod
+    def legacy_workspace_title(folder, name):
+        from .store import DOCUMENT
+        if not name.startswith("Showrunner - "):
+            return
+        try:
+            title = json.loads((folder.parent / DOCUMENT).read_text(encoding="utf-8"))["title"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        if not isinstance(title, str):
+            return
+        original = f"Showrunner - {title}"[:120].strip()
+        if name == original or re.fullmatch(re.escape(original[:112]) + r" \(\d+\)", name):
+            return title[:120].strip()
+
+    def prepare_workspace_delete(self, folder):
+        from .store import DOCUMENT
+        production = folder.parent
+        if not (production / DOCUMENT).is_file():
+            return "The Showrunner production is already gone. Only the workspace will be removed.", [], None
+        target = self.showrunner.store.get(production.name)
+        if target.folder.resolve() != production:
+            raise ValueError("The Showrunner production folder has changed.")
+        title = target.snapshot()["title"]
+        warning = f'The Showrunner production “{title}”, including its Deepy chat, versions, exports and media, will also move to the trash.'
+        return warning, [target.id, production.stat().st_ctime_ns], lambda: self.showrunner.trash_workspace(target.id)
 
     def settings_folder(self) -> Path:
         """The plugin's configuration lives in WanGP's settings folder."""

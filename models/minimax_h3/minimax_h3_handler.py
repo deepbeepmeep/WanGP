@@ -3,8 +3,10 @@
 
 import os
 import shutil
+import stat
 import sys
 from decimal import Decimal
+from pathlib import Path
 
 import gradio as gr
 import torch
@@ -18,6 +20,7 @@ from shared.utils.hf import build_hf_url
 from shared.utils.frame_scheduler import normalize_overlap
 from shared.utils.generation_overrides import get_override, set_override
 from shared.utils.loras_mutipliers import extract_loras_side
+from shared.utils.media_imports import same_file_contents
 
 from .excerpts import H3_AUDIO_EXCERPTS_SETTING, H3_EXCERPT_SETTINGS, H3_VIDEO_EXCERPTS_SETTING, parse_excerpts, reference_video_frame_limit
 from .reference_compression import (H3_REFERENCE_COMPRESSION, H3_REFERENCE_COMPRESSION_SETTING, H3_REFERENCE_LORA_FILE, H3_REFERENCE_LORA_KEY,
@@ -26,7 +29,7 @@ from .constants import (H3_AUDIO_REFINEMENT_SETTING, H3_CONTROL_LATENT_CONTINUAT
                         H3_MASK_MODE_SHARED_TIMESTEP, H3_MASK_MODE_SETTING, H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, H3_HYPERFLOW_LORA, H3_REGENERATE_LORA,
                         H3_VEDA_FULL_LAYERS_CHOICES, H3_VEDA_FULL_LAYERS_SETTING, h3_grouped_masking_enabled, h3_veda_full_layers)
 from .dialogue import H3_DIALOGUE_GENERATION, H3_DIALOGUE_MAX_TOTAL_SECONDS, H3_DIALOGUE_PROMPT_INFOS, load_dialogue_whisper
-from .constants import (AUDIO_VAE_FILE, LATENT_UPSCALER_FILE, LATENT_UPSCALER_FOLDER, TEXT_ENCODER_FOLDER,
+from .constants import (AUDIO_VAE_FILE, LATENT_UPSCALER_FILE, LATENT_UPSCALER_FOLDER, REFVSR_ADAPTER, REFVSR_LORA_KEY, REFVSR_UPSAMPLER, refvsr_phase_2, TEXT_ENCODER_FOLDER,
                               VIDEO_VAE_FILE, VIDEO_VAE_FP8MIX_FILE, VIDEO_VAE_INT8_FILE, VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE,
                               VIDEO_VAE_SOL_INT8_FILE)
 from .p_h3_image import (P_H3_IMAGE_ARCHITECTURE, P_H3_IMAGE_FOLDER, P_H3_IMAGE_MAX_IMAGES, P_H3_IMAGE_REPO_ID, P_H3_IMAGE_STEPS, P_H3_IMAGE_SWITCH_THRESHOLD,
@@ -86,22 +89,43 @@ def _remove_fp32_regenerate_lora(lora_key):
         tqdm.write(f"MiniMax H3: deleted the old FP32 Open-H3 Regenerate 2K LoRA '{path}' (12.5 GB). Its BF16 version (6.2 GB) will be downloaded the next time it is used.")
 
 
+def _is_lora_link(info):
+    return stat.S_ISLNK(info.st_mode) or (os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT)
+
+
 def _merge_folder(source, target, counts):
-    """Moves the content of source into target: a file with the same name and size is a duplicate and is deleted, another one with the same name gets a suffix."""
+    """Merge ordinary files and folders, keeping both versions of a name collision unless their bytes match."""
     os.makedirs(target, exist_ok=True)
+    if os.path.samefile(source, target):
+        return
     for entry in list(os.scandir(source)):
         dest = os.path.join(target, entry.name)
-        if entry.is_dir(follow_symlinks=False) and os.path.isdir(dest):
-            _merge_folder(entry.path, dest, counts)
+        source_info = entry.stat(follow_symlinks=False)
+        try:
+            dest_info = os.lstat(dest)
+        except FileNotFoundError:
+            dest_info = None
+        # A link can point back into the source or into a separate LoRA library.
+        if _is_lora_link(source_info) or (dest_info is not None and _is_lora_link(dest_info)):
+            tqdm.write(f"MiniMax H3: left '{entry.path}' in place because the source or destination is a link.")
             continue
-        if not os.path.lexists(dest):
+        if dest_info is None:
             shutil.move(entry.path, dest)
             counts["moved"] += 1
             continue
-        if entry.is_file(follow_symlinks=False) and os.path.isfile(dest) and os.path.getsize(dest) == entry.stat().st_size:
-            os.remove(entry.path)
-            counts["deleted"] += 1
+        if stat.S_ISDIR(source_info.st_mode) and stat.S_ISDIR(dest_info.st_mode):
+            _merge_folder(entry.path, dest, counts)
             continue
+        if stat.S_ISREG(source_info.st_mode) and stat.S_ISREG(dest_info.st_mode):
+            try:
+                identical = same_file_contents(Path(entry.path), Path(dest))
+            except OSError as exc:
+                tqdm.write(f"MiniMax H3: left '{entry.path}' in place because it could not be compared with '{dest}': {exc}")
+                continue
+            if identical:
+                os.remove(entry.path)
+                counts["deleted"] += 1
+                continue
         stem, ext = os.path.splitext(entry.name)
         dest, n = os.path.join(target, f"{stem}{H3_IMAGE_LORA_SUFFIX}{ext}"), 1
         while os.path.lexists(dest):
@@ -109,7 +133,8 @@ def _merge_folder(source, target, counts):
             dest = os.path.join(target, f"{stem}{H3_IMAGE_LORA_SUFFIX}_{n}{ext}")
         shutil.move(entry.path, dest)
         counts["renamed"] += 1
-    os.rmdir(source)
+    if not os.listdir(source):
+        os.rmdir(source)
 
 
 def _merge_h3_image_loras(lora_key):
@@ -121,7 +146,13 @@ def _merge_h3_image_loras(lora_key):
     _h3_image_loras_merged = True
     old_dir = wgp.args.lora_config.get(H3_IMAGE_OLD_LORA_KEY, os.path.join(wgp.get_lora_root(), H3_IMAGE_OLD_LORA_KEY))  # not resolve_lora_dir: it creates the folder
     new_dir = resolve_lora_dir(lora_key, wgp.get_lora_root(), wgp.args.lora_config)
-    if not os.path.isdir(old_dir) or os.path.normcase(os.path.abspath(old_dir)) == os.path.normcase(os.path.abspath(new_dir)):
+    if not os.path.isdir(old_dir):
+        return
+    old_root, new_root = Path(old_dir).resolve(), Path(new_dir).resolve()
+    if old_root == new_root:
+        return
+    if _is_lora_link(os.lstat(old_dir)) or old_root in new_root.parents or new_root in old_root.parents:
+        tqdm.write(f"MiniMax H3: skipped merging '{old_dir}' into '{new_dir}' because the old folder is linked or the folders overlap.")
         return
     counts = {"moved": 0, "deleted": 0, "renamed": 0}
     _merge_folder(old_dir, new_dir, counts)
@@ -1388,6 +1419,19 @@ class family_handler:
                                       "full attention, reported to remove white flash frames, slightly slower).")
             result["infos"] += "\n\n### Veda Sparse Attention\n\n" + help_text.strip()
             result["deepy_infos"] += help_text
+        if reference_mode and not fixed_schedule and not vdn and not veda and not model_def.get("world_outputs"):
+            result[REFVSR_LORA_KEY] = build_hf_url(REPO_ID, "loras", REFVSR_ADAPTER)
+            result["switch_threshold"]["min"] = 0.01
+            result["preset_profiles_dir"].append("minimax_h3_refvsr")
+            result["infos"] += ("\n\n**TaoMate-RefVSR (3 + 2 Steps)** makes a draft at about a third of the selected dimensions, then "
+                                "uses the original reference images to restore detail before decoding. Choose the final resolution, for example 2560×1440. "
+                                "Use clear matching photos and check moving lettering. Enable Phase 2 Spatial Tiling to process four overlapping regions per step. "
+                                "For existing clips choose TaoMate-RefVSR in Late Post Processing. Research and demonstration only. "
+                                "The MiniMax H3 license restricts use by territory.")
+            result["deepy_infos"] += (f" Ref2VA video preset TaoMate-RefVSR (3 + 2 Steps) uses the 3-step TaoMate accelerator at 1;0 and {REFVSR_ADAPTER} at 0;1, "
+                                      "guidance_phases=2, Euler, 3 + 2 steps, switch_threshold=0.5. Select final dimensions. Phase 2 reads the "
+                                      "draft latent, its soundtrack and the original ordered pictures. The active Phase 2 adapter selects its own latent upscaler. Optional 2x2 spatial tiling uses ~ in video_prompt_type. "
+                                      "Use matching product or subject photos. Research and demonstration only, subject to MiniMax H3 license restrictions.")
         if pika_supported:
             result["infos"] += PIKA_INFOS + DMAD_INFOS
             result["deepy_infos"] += PIKA_DEEPY_INFOS + DMAD_DEEPY_INFOS
@@ -1477,6 +1521,21 @@ class family_handler:
     @staticmethod
     def _validate_generative_settings(base_model_type, model_def, inputs):
         ultra = model_def.get("dwd_two_phase", False)
+        try:
+            refvsr = refvsr_phase_2(inputs)
+        except ValueError as error:
+            return str(error)
+        if refvsr:
+            if ultra or model_def.get("dwd") or REFVSR_LORA_KEY not in model_def or inputs["image_mode"]:
+                return "TaoMate-RefVSR before decoding requires a standard Ref2VA video model and a Video VAE without DWD"
+            if int(inputs["guidance_phases"]) != 2 or inputs["sample_solver"] != "euler":
+                return "Select the TaoMate-RefVSR (3 + 2 Steps) preset or choose two phases with Euler"
+            if int(inputs["num_inference_steps2"]) not in (1, 2) or not 0 < float(inputs["switch_threshold"]) <= 1:
+                return "Use one or two steps for TaoMate-RefVSR Phase 2 and a starting noise level above zero"
+            if str((inputs.get("custom_settings") or {}).get(H3_AUDIO_REFINEMENT_SETTING)).partition(":")[0] in ("enabled", "high", "medium", "low"):
+                return "Turn off Audio Refinement to keep the draft soundtrack with TaoMate-RefVSR"
+        elif REFVSR_LORA_KEY in model_def and int(inputs.get("guidance_phases", 1)) > 1 and float(inputs.get("switch_threshold", H3_PHASE_2_NOISE_LEVEL_START_DEFAULT)) < 0.7:
+            return "Use Phase 2 Noise Level Start of at least 0.7 for standard H3 upscaling"
         if model_def.get("dwd") or ultra:
             phases = int(inputs["guidance_phases"])
             if not ultra and phases > 1:
@@ -1934,7 +1993,7 @@ class family_handler:
                    text_encoder_quantization=None, dtype=torch.bfloat16,
                    mixed_precision_transformer=False, save_quantized=False, submodel_no_list=None,
                    text_encoder_filename=None, shared_h3_pipeline=None, shared_h3_offloadobj=None,
-                   disable_pinning=False, VAE_upsampling=None, **kwargs):
+                   disable_pinning=False, VAE_upsampling=None, refvsr_postprocessing=False, **kwargs):
         from .minimax_h3_main import model_factory
 
         pdd = model_def.get("pdd", False)
@@ -1949,6 +2008,7 @@ class family_handler:
         if VAE_upsampling == X2_VAE_VALUE:  # the X2 decoder of the selected Video VAE replaces it; downloaded once both choices are known
             video_vae_file = model_def.get("x2_vae_file", X2_VAE_FILE)
             process_files_def_if_needed(query_x2_vae_files(video_vae_file), status_text="Downloading MiniMax H3 X2 VAE")
+        upscaler_file = REFVSR_UPSAMPLER if refvsr_postprocessing else model_def.get("latent_upscaler_file", LATENT_UPSCALER_FILE)
         pipeline = model_factory(model_filename, text_encoder_filename, dtype=dtype,
                                  reference_mode=base_model_type in (REF2VA_ARCHITECTURE, REF2VA_PRUNED_ARCHITECTURE, TTS_REF2VA_PRUNED_ARCHITECTURE, VIGGLE_ARCHITECTURE, VIGGLE_REMAKE_ARCHITECTURE,
                                                                     P_H3_IMAGE_ARCHITECTURE, *H3_IMAGE_ARCHITECTURES),
@@ -1962,7 +2022,7 @@ class family_handler:
                                  audio_only=base_model_type == TTS_REF2VA_PRUNED_ARCHITECTURE,
                                  fixed_prompt_filename=os.path.join(VIGGLE_ASSET_FOLDER, VIGGLE_PROMPT_FILE) if viggle else None,
                                  image_model=image_model, distilled_text_encoder=distilled_text_encoder, remake_mode=remake_mode,
-                                 latent_upscaler_filename=os.path.join(LATENT_UPSCALER_FOLDER, model_def.get("latent_upscaler_file", LATENT_UPSCALER_FILE)))
+                                 latent_upscaler_filename=os.path.join(LATENT_UPSCALER_FOLDER, upscaler_file))
         pipeline.ptd = model_def.get("ptd", False)
         if model_def.get("dwd", 0) or model_def.get("dwd_two_phase", False):
             pipeline.dwd_lora = model_def["preload_URLs"][0].split("|", 1)[0]
@@ -2037,7 +2097,7 @@ class family_handler:
         audio_prompt_type = ui_defaults.get("audio_prompt_type", "")
         if base_model_type in (FL2VA_ARCHITECTURE, FL2VA_PRUNED_ARCHITECTURE, *CONTROL_ARCHITECTURES) and any(letter in audio_prompt_type for letter in "AK") and "S" not in audio_prompt_type:
             ui_defaults["audio_prompt_type"] = audio_prompt_type + "S"  # their kept soundtrack was A or K alone, before AS / KS as in Ref2VA
-        if settings_version < 2.75:
+        if settings_version < 2.75 and not refvsr_phase_2(ui_defaults):
             ui_defaults["switch_threshold"] = H3_PHASE_2_NOISE_LEVEL_START_DEFAULT
         if settings_version < 2.74:
             ui_defaults["attention_sparsity"] = 1.3

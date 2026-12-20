@@ -1,0 +1,19 @@
+{
+  "name": "Soulmancer",
+  "author": "DeepBeepMeep",
+  "version": "0.1.0",
+  "description": "Talk with live avatars, perform your own lines or direct a production with Deepy Prime, ZONOS3 Mini and Vidu S3 Avatar.",
+  "type": "app",
+  "date": "",
+  "wan2gp_version": "",
+  "uninstallable": true,
+  "info_card": {
+    "tagline": "Talk with Avatars or Direct a Production",
+    "description": "Talk with characters in Avatar. In Studio, perform your own script, lip-sync a recording or direct a production.",
+    "details": "Requires Deepy Prime · Enabled by default with 10 GB of VRAM or more · Voice and avatar models download at first use",
+    "image": "icons/apps/soulmancer.webp",
+    "image_alt": "Soulmancer with three characters in a group conversation, the robot speaking"
+  },
+  "app_url": "/soulmancer",
+  "fullscreen": true
+}

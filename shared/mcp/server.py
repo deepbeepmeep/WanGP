@@ -367,12 +367,14 @@ def _prune_deleted_gallery_files(session, source: Path, assistant_session) -> bo
     return changed
 
 
-def _gallery_records(session, media_type: str = "all", limit: int = 50, *, viewed: bool = False) -> list[dict[str, Any]]:
-    """viewed registers only the selection of the gallery shown in WanGP: the user's, for an agent recording elsewhere."""
+def _gallery_records(session, media_type: str = "all", limit: int | None = 50, *, viewed: bool = False, selected_only: bool = False, exact_path: str | None = None) -> list[dict[str, Any]]:
+    """Refresh all IDs before filtering. Internal lookups can omit pagination with limit=None.
+    viewed registers only the selection of the gallery shown in WanGP: the user's, for an agent recording elsewhere."""
     requested_type = str(media_type or "all").strip().lower()
     if requested_type not in {"all", "image", "video", "audio", "3d", "world"}:
         raise ValueError("media_type must be all, image, video, audio, 3d, or world")
-    limit = max(1, min(int(limit), 500))
+    if limit is not None:
+        limit = max(1, min(int(limit), 500))
     gen = session._state["gen"]
     current_records = []
     workspace_id = getattr(session, '_workspace_id', None)
@@ -421,8 +423,11 @@ def _gallery_records(session, media_type: str = "all", limit: int = 50, *, viewe
             for media_id in ids:
                 history.pop(media_id, None)
             history[record["media_id"]] = copy.deepcopy(record)
-        records = [copy.deepcopy(record) for record in history.values() if requested_type == "all" or record["media_type"] == requested_type]
-    return records[-limit:]
+        records = [record for record in history.values()
+                   if (requested_type == "all" or record["media_type"] == requested_type)
+                   and (not selected_only or record["selected"])
+                   and (exact_path is None or record["path"] == exact_path)]
+        return copy.deepcopy(records if limit is None else records[-limit:])
 
 
 def _compact_gallery_stats(media_type: str, path: str) -> dict[str, Any]:
@@ -1010,7 +1015,7 @@ def _register_gallery_media(session, path: str) -> dict[str, Any]:
                 index = len(paths) - 1
             if gen is session._state["gen"]:  # an agent recording in the background leaves the selection to the user
                 gen[selected_key] = index
-    return next(record for record in _gallery_records(session, limit=500) if record["path"] == resolved_path)
+    return _gallery_records(session, exact_path=resolved_path, limit=1)[0]
 
 
 class _MediaTransferStore:
@@ -1479,7 +1484,7 @@ class _JobRecord:
         generated_paths = {(self.session._root / path).resolve() for path in result["generated_files"]}
         result["gallery_items"] = []
         if generated_paths:
-            for record in _gallery_records(self.session, limit=500):
+            for record in _gallery_records(self.session, limit=None):
                 if (self.session._root / record["path"]).resolve() in generated_paths:
                     path = None if self.file_store is None or self.file_store.policy is None else self.file_store.policy.virtualize_path((self.session._root / record["path"]).resolve())
                     item = _output_record(_compact_gallery_record(record), path)
@@ -1967,10 +1972,8 @@ def build_server_for_session(session, settings: dict[str, Any] | None = None, to
     def wangp_list_gallery(media_type: str = "all", limit: int = 50, selected_only: bool = False) -> list[dict[str, Any]]:
         """List compact summaries of current and remembered session Gallery media, including actual video resolution, frame count, FPS, and duration from WanGP's cached media probe. Set selected_only to return only live UI selections. Use media_id with wangp_get_media_settings only when full generation settings are needed."""
 
-        records = _gallery_records(session, media_type=media_type, limit=500 if selected_only else limit)
-        if selected_only:
-            records = [record for record in records if record["selected"]]
-        return [_compact_gallery_record(record) for record in records[-max(1, min(int(limit), 500)):]]
+        records = _gallery_records(session, media_type=media_type, limit=int(limit), selected_only=selected_only)
+        return [_compact_gallery_record(record) for record in records]
 
     @api_tool()
     def wangp_get_media_settings(media_id: str | None = None, path: str | None = None) -> dict[str, Any]:

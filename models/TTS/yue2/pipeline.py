@@ -10,6 +10,7 @@ from tqdm import tqdm
 from transformers import Qwen3Config
 
 from shared.llm_engines.lmgp.token_generation import TokenGenerationEngine
+from shared.utils.cancellation import weak_callback
 from shared.utils.loras_mutipliers import update_loras_slists
 
 from .modules import YuE2Config
@@ -43,7 +44,7 @@ class YuE2Pipeline:
             for model, filename in ((self.hum, hum_weights), (self.hum_encoder, hum_encoder_weights)):
                 offload.load_model_data(model, filename, default_dtype=None, writable_tensors=False)
                 model.eval().requires_grad_(False)
-            self.hum.abort_fn = self._abort_requested
+            self.hum.abort_fn = weak_callback(self._abort_requested)
 
         dtype = vae_dtype = torch.bfloat16
         ar_config = Qwen3Config(**json.loads((directory / "yue2_ar.json").read_text()))
@@ -56,13 +57,14 @@ class YuE2Pipeline:
             offload.load_model_data(model, filename, default_dtype=precision, writable_tensors=False)
             model.eval().requires_grad_(False)
         self.text_encoder._mm_pinned_pool = True  # registered as text_encoder but decodes token by token: its blocks enter MMGP's pinned pool
-        self.text_encoder.configure_engine(lm_features, self._abort_requested)
+        self.text_encoder.configure_engine(lm_features, weak_callback(self._abort_requested))
         self.transformer.flash = lm_features.flash
-        self.transformer.abort_fn = self._abort_requested
+        self.transformer.abort_fn = weak_callback(self._abort_requested)
         self.vae._model_dtype = vae_dtype
         self.vae._offload_hooks = ["decode", "decode_tiled"]
         self.vae.get_VAE_tile_size = self.get_vae_tile_size
-        self._vae_abort_handles = [block.register_forward_hook(self._abort_after_block) for block in self.vae.decoder.layers]
+        abort_after_block = weak_callback(self._abort_after_block)
+        self._vae_abort_handles = [block.register_forward_hook(abort_after_block) for block in self.vae.decoder.layers]
         self.tokenizer = YuE2TextTokenizer(tokenizer_path)
         self.engine = TokenGenerationEngine(self.text_encoder, ar_weights, self.tokenizer, enforce_eager=not lm_features.graphs)
         self.lora_target = YuE2LoraTarget(self.text_encoder, self.transformer)

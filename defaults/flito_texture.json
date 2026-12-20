@@ -1,0 +1,19 @@
+{
+    "model": {
+        "name": "FLiTo Texture",
+        "architecture": "flito_texture",
+        "description": "Bakes base color, roughness and metallic maps onto an existing mesh from one object image. This experimental transfer works best when the picture and mesh match in shape and orientation. For non-commercial research only.",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/flito_1step_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/flito_1step_int8_convrot.safetensors"
+        ]
+    },
+    "prompt": "Colorful toy robot",
+    "num_inference_steps": 1,
+    "guidance_scale": 1,
+    "batch_size": 1,
+    "custom_settings": {
+        "max_faces": 0,
+        "texture_size": 2048
+    }
+}

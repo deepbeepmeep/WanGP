@@ -45,7 +45,7 @@ class StreamingVAE(Wan2_2_VAE):
         self.tiny_decoder = decoder == "tiny"
         options = {}
         if decoder == "light":
-            options.update(decoder_path=fl.locate_file("vidu_s3/" + LIGHT_DECODER), dec_dim=64)
+            options.update(decoder_path=fl.locate_file("vidu_s3/" + model_def.get("light_decoder_file", LIGHT_DECODER)), dec_dim=64)
         super().__init__(vae_pth=fl.locate_file("Wan2.2_VAE.safetensors"), dtype=dtype, device="cpu",
                          encoder_only=self.tiny_decoder, **options)
         if self.tiny_source or self.tiny_feedback:

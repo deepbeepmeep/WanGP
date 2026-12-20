@@ -4,13 +4,13 @@
 frame, re-encoded, as a clean prefix frame), with the chunk's DAC audio tokens as a second stream joined in the same attention."""
 import torch
 from torch import nn
-from mmgp import allocator, cuda_graphs
+from mmgp import allocator, cuda_graphs, runtime
 
 from shared import attention_kit
 from shared.kernels import ops
 
 from .editing_backbone import GatedMLP, ModulationTable, modulate as modulate_rows, modulated as modulated_rows
-from .editing_refiner import FinalLayer, LatentUpscaler, RMSNorm
+from .editing_refiner import FinalLayer, LatentUpscaler, RefinerAttention, RMSNorm
 
 
 class _PatchNorm(RMSNorm):
@@ -52,27 +52,45 @@ class AvatarRefinerAttention(nn.Module):
 
 
 class AvatarRefinerBlock(nn.Module):
-    def __init__(self, hidden, heads, ffn):
+    def __init__(self, hidden, heads, ffn, video_ffn=None, joint=True):
         super().__init__()
-        self.self_attention = AvatarRefinerAttention(hidden, heads)
-        self.x_mlp, self.a_mlp = GatedMLP(hidden, ffn), GatedMLP(hidden, ffn)
+        self.self_attention = (AvatarRefinerAttention if joint else RefinerAttention)(hidden, heads)
+        self.x_mlp = GatedMLP(hidden, video_ffn or ffn)
+        self.a_mlp = GatedMLP(hidden, ffn) if joint else None
         self.x_modulation_offset = ModulationTable(2, 4, hidden)
-        self.a_modulation_offset = ModulationTable(4, hidden)
+        self.a_modulation_offset = ModulationTable(4, hidden) if joint else None
+
+    cuda_graph_replay_outputs = "inputs"
+
+    def cuda_graph_replay_key(self, video, audio, span, times, rope):
+        attn = self.self_attention
+        if type(self) is not AvatarRefinerBlock or type(attn) not in (AvatarRefinerAttention, RefinerAttention):
+            return None
+        return (attn.heads, attn.head_dim, self.a_mlp is not None, attn.q_layernorm.eps, attn.k_layernorm.eps)
 
     def forward(self, video, audio, span, times, rope):
         """video (rows, dim) and audio (tokens, dim) updated in place; frames of span tokens, times the modulation row of each frame (0: the
         prefix frame at t = 0, 1: the new frames at t = 0.5)."""
         shifts, scales = self.x_modulation_offset.rows()  # (2, 4, dim): t = 0, t = 0.5; (scale, gate, mlp scale, mlp gate)
-        rows = lambda k: (shifts[times, k], scales[times, k])  # (frames, dim)
-        a_table = self.a_modulation_offset.rows()
-        a_row = lambda k: tuple(t[k:k + 1] for t in a_table)
-        vx, ax = self.self_attention([modulate_rows(video, rows(0), span)], [modulate_rows(audio, a_row(0))], rope)
+        # Gather once per table. Keep each modulation row contiguous for
+        # projections that prepare their inputs straight from the residual.
+        shifts, scales = (table.transpose(0, 1).index_select(1, times) for table in (shifts, scales))
+        rows = lambda k: (shifts[k], scales[k])  # (frames, dim)
+        if self.a_mlp is None:
+            # The compact student carries its audio state to the next joint
+            # block. The image stream uses the standard video-only attention.
+            vx = self.self_attention([modulated_rows(video, rows(0), span)], rope[:, :video.shape[0]])
+        else:
+            a_table = self.a_modulation_offset.rows()
+            a_row = lambda k: tuple(t[k:k + 1] for t in a_table)
+            vx, ax = self.self_attention([modulated_rows(video, rows(0), span)], [modulate_rows(audio, a_row(0))], rope)
         modulate_rows(vx, rows(1), span, residual=video)
         vx = None
         modulate_rows(self.x_mlp(modulated_rows(video, rows(2), span)), rows(3), span, residual=video)
-        modulate_rows(ax, a_row(1), residual=audio)
-        ax = None
-        modulate_rows(self.a_mlp(modulated_rows(audio, a_row(2))), a_row(3), residual=audio)
+        if self.a_mlp is not None:
+            modulate_rows(ax, a_row(1), residual=audio)
+            ax = None
+            modulate_rows(self.a_mlp(modulated_rows(audio, a_row(2))), a_row(3), residual=audio)
         return video, audio
 
 
@@ -90,7 +108,13 @@ class ViduS3AvatarRefiner(nn.Module):
         self.audio_interpolation = config["rope_interpolate_factor"]
         self.patch_embed = nn.Sequential(nn.Linear(channels, hidden, dtype=torch.bfloat16), _PatchNorm(hidden))
         self.a_embed = nn.Sequential(nn.Linear(config["dac_channels"], hidden, dtype=torch.bfloat16), RMSNorm(hidden))
-        self.vidu_blocks = nn.ModuleList(AvatarRefinerBlock(hidden, heads, ffn) for _ in range(depth))
+        widths = config.get("video_ffn", [ffn] * depth)
+        joint = config.get("audio_layers", range(depth))
+        self.vidu_blocks = nn.ModuleList(AvatarRefinerBlock(hidden, heads, ffn, width, i in joint) for i, width in enumerate(widths))
+        # A window starts at the latent upscaler. Avoid the first speculative
+        # wrap from the last transformer block straight back to block zero.
+        if self.upscaler.res_blocks:
+            runtime.next_block(self.vidu_blocks[-1], self.upscaler.res_blocks[0])
         self.final_layer = FinalLayer(hidden, channels)
         self._interrupt_check = None
 

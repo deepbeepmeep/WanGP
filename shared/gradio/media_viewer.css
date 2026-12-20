@@ -18,7 +18,7 @@
 .wgp-mv-body video { width: 100%; max-height: calc(100vh - 120px); max-height: calc(100dvh - 120px); object-fit: contain; border-radius: 10px; background: #000; display: block; }
 .wgp-mv-image { position: relative; width: 100%; border-radius: 10px; background: #000; overflow: hidden; }
 .wgp-mv-image img { display: block; width: 100%; max-height: calc(100vh - 120px); max-height: calc(100dvh - 120px); object-fit: contain; }
-.wgp-mv-audio { width: 100%; display: flex; flex-direction: column; gap: 10px; align-items: center; }
+.wgp-mv-audio { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 10px; align-items: center; }
 .wgp-mv-audio img { max-width: 100%; max-height: 50vh; border-radius: 10px; }
 .wgp-mv-audio audio { width: 100%; }
 .wgp-mv-file { display: flex; align-items: center; gap: 10px; padding: 28px; color: inherit; }
@@ -26,6 +26,9 @@
   border: 0; cursor: pointer; color: #fff; background: rgba(8, 9, 14, .55); z-index: 32; }
 .wgp-mv-nav:hover { background: rgba(8, 9, 14, .8); }
 .wgp-mv-nav.prev { left: 8px; } .wgp-mv-nav.next { right: 8px; }
+/* Track navigation must leave the native play and volume controls clickable. */
+.wgp-mv-audio ~ .wgp-mv-nav { position: static; transform: none; flex: none; align-self: center; margin-left: 8px; }
+.wgp-mv-audio ~ .wgp-mv-nav.prev { order: -1; margin: 0 8px 0 0; }
 .wgp-mv .wangp-image-zoom-controls { top: 10px; right: 10px; gap: 4px; }
 .wgp-mv .wangp-image-zoom-controls button { width: 30px; height: 30px; padding: 0; border: 1px solid var(--line-strong, rgba(255, 255, 255, .12)); border-radius: 8px;
   background: var(--surface, #15161d); color: var(--text, #eceef5); }

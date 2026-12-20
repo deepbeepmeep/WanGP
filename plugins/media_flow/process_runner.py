@@ -296,8 +296,7 @@ class ProcessRunner:
                 settings["video_guide_outpainting_ratio"] = str(target_ratio or "").strip()
         if not self._is_spatial_upsampling_task(settings):
             settings["resolution"] = output_paths.choose_resolution(output_resolution)
-        spatial = parameter_ui.SETTINGS[parameter_ui.SPATIAL]  # the process's own values completed with the user's
-        settings[spatial] = {**dict(settings.get(spatial) or {}), **dict(spatial_upsampler_parameters)}
+        parameter_ui.apply_spatial_values(settings, spatial_upsampler_parameters)
         api_settings = settings.get("_api")
         settings["_api"] = dict(api_settings) if isinstance(api_settings, dict) else {}
         for key in ("return_media", "return_video_uint8", "return_audio", "return_flashvsr_continue_cache", "flashvsr_continue_cache"):
@@ -1037,7 +1036,7 @@ class ProcessRunner:
                             plans = []
                         else:
                             continuation_output_path = output_paths.make_continuation_output_path(output_path)
-                            write_state.set_output_path(continuation_output_path)
+                            write_state.set_output_path(continuation_output_path, continuation_of=output_path)
                             try:
                                 plans = frames.build_chunk_plan(
                                     start_frame + resumed_unique_frames,
@@ -1212,6 +1211,8 @@ class ProcessRunner:
                     merged_duration_seconds = float(resumed_unique_frames + written_unique_frames) / fps_float
                     committed_signatures = process_metadata.append_merged_continuation_signature(merged_continuation_signatures, continuation_signature)
                     yield self.ui_update(status_ui.render_chunk_status_html(total_chunks_display, completed_chunks, current_chunk_display, "Merging Continuation", "Merging the continued segment into the main output...", continued=continued_mode, **_timing_kwargs()), output_path, str(time.time_ns()), start_enabled=False, abort_enabled=False)
+                    if not output_paths.owns_continuation(output_path, write_state.output_path_for_write):
+                        raise gr.Error("The continuation file changed before it could be merged.")
                     media.concat_video_segments(
                         ffmpeg_path,
                         [output_path, write_state.output_path_for_write],
@@ -1243,8 +1244,8 @@ class ProcessRunner:
                     raise gr.Error(f"Failed to finalize continued output. Existing output kept, and continuation was preserved at {continuation_output_path}. {exc}") from exc
                 if os.path.isfile(write_state.output_path_for_write):
                     try:
-                        os.remove(write_state.output_path_for_write)
-                        if system_handler is not None and callable(getattr(system_handler, "delete_continue_cache", None)):
+                        removed = output_paths.remove_continuation(output_path, write_state.output_path_for_write)
+                        if removed and system_handler is not None and callable(getattr(system_handler, "delete_continue_cache", None)):
                             system_handler.delete_continue_cache(write_state.output_path_for_write)
                     except OSError:
                         undeleted_merged_continuation_paths.append(write_state.output_path_for_write)

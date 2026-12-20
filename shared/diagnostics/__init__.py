@@ -57,9 +57,9 @@ class Run:
             self.details.setdefault(section, {}).update(values)
             self.revision += 1
 
-    def finding(self, title, evidence, action=""):
+    def finding(self, title, evidence, action="", *, first=False):
         with _lock:
-            self.findings.append(dict(title=title, evidence=evidence, action=action))
+            self.findings.insert(0 if first else len(self.findings), dict(title=title, evidence=evidence, action=action))
             self.revision += 1
 
     def add(self, name, start, end, tokens=0):
@@ -118,10 +118,17 @@ def active(session):
 
 def timed(session, label, fn, *args, **kwargs):
     run = active(session)
-    if run is None:
-        return fn(*args, **kwargs)
-    with run.measure(label):
-        return fn(*args, **kwargs)
+    spans = getattr(session, "stage_timings", None)
+    if spans is not None:
+        start = time.perf_counter()
+    try:
+        if run is None:
+            return fn(*args, **kwargs)
+        with run.measure(label):
+            return fn(*args, **kwargs)
+    finally:
+        if spans is not None:
+            spans.append((label, start, time.perf_counter()))
 
 
 def stage(label):

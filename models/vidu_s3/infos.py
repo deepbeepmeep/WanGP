@@ -110,7 +110,7 @@ VIDU_S3_EDITING_HELP["specialities"] = specialities("video editing")
 
 VIDU_S3_AVATAR_HELP = help_text("Vidu S3 Avatar", f'''Animate a **portrait** (the Start Image) so that the person talks, sings or moves to a **driving audio**, following your directions; up to three **Reference Images** can bring in clothes, props or a background.
 
-**Video Encoder** controls the last frame used for feedback during full refinement. Tiny VAE speeds up this step. The portrait and references always use Wan 2.2. Direct mode skips feedback. **Video Decoder** selects LightVAE by default, Tiny VAE for speed or full Wan 2.2 for finer detail.
+**Video Encoder** controls the last frame used for feedback during full refinement. Tiny VAE speeds up this step. The portrait and references always use Wan 2.2. Direct mode skips feedback. **Video Decoder** selects DBM LightVAE by default, Tiny VAE for speed or full Wan 2.2 for finer detail.
 
 ### Inputs
 

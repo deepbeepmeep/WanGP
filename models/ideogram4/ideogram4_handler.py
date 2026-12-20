@@ -3,6 +3,7 @@
 import torch
 
 from shared.utils.hf import build_hf_url
+from models.moss_image import mossfet
 from .prompt_enhancer import (IDEOGRAM4_PROMPT_ENHANCER, IDEOGRAM4_PROMPT_INFOS, IDEOGRAM46_DEEPY_PROMPT_INFOS, IDEOGRAM46_EDIT_PROMPT_ENHANCER,
                               IDEOGRAM46_EDIT_VISION_PROMPT, IDEOGRAM46_PROMPT_INFOS, IDEOGRAM46_TEXT_PROMPT_ENHANCER)
 
@@ -293,7 +294,7 @@ class family_handler:
     @staticmethod
     def query_model_def(base_model_type, model_def):
         if base_model_type == _V46_MODEL_TYPE:
-            return _query_v46_model_def(base_model_type, model_def)
+            return mossfet.with_choice(_query_v46_model_def(base_model_type, model_def))
         conditional_only = _conditional_transformer_only(base_model_type, model_def)
         text_encoder_filename = "Qwen3-VL-8B-Instruct_nf4.safetensors" if _model_uses_nf4(model_def) else "Qwen3-VL-8B-Instruct_fp8.safetensors"
         model_def_update = {
@@ -348,7 +349,7 @@ class family_handler:
                 "infos": IDEOGRAM4_TURBOTIME_INFOS,
             })
             model_def_update.pop("lora_multiplier_branches", None)
-        return model_def_update
+        return mossfet.with_choice(model_def_update)
 
     @staticmethod
     def query_supported_types():
@@ -420,20 +421,18 @@ class family_handler:
 
     @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
+        vae = mossfet.files(model_def) if (model_def or {}).get("mossfet") else [
+            {"repoId": _VAE_REPO, "sourceFolderList": [""], "fileList": [[_VAE_FILENAME]]}]
         if base_model_type == _V46_MODEL_TYPE:
             return [
-                {"repoId": _VAE_REPO, "sourceFolderList": [""], "fileList": [[_VAE_FILENAME]]},
+                *vae,
                 {"repoId": _PROJECT_REPO, "sourceFolderList": [_TEXT_ENCODER_FOLDER], "fileList": [["config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"]]},
             ]
         transformer_configs = ["ideogram4_transformer_config.json"]
         if not _conditional_transformer_only(base_model_type, model_def):
             transformer_configs.append("ideogram4_unconditional_transformer_config.json")
         return [
-            {
-                "repoId": _VAE_REPO,
-                "sourceFolderList": [""],
-                "fileList": [[_VAE_FILENAME]],
-            },
+            *vae,
             {
                 "repoId": _PROJECT_REPO,
                 "sourceFolderList": [_PROJECT_FOLDER, _TEXT_ENCODER_FOLDER],

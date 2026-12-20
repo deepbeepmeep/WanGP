@@ -91,8 +91,8 @@ class Exploration:
 
 
 def _key(world_path):
-    """The same file whatever its spelling: the gallery's path can be relative, the task's custom guide is made absolute."""
-    return os.path.normcase(os.path.abspath(world_path))
+    """Match the API's resolved custom guide even when the gallery path crosses a junction or symlink."""
+    return os.path.normcase(os.path.realpath(world_path))
 
 
 def open_exploration(world_path, viewer=None, custom_settings=None):

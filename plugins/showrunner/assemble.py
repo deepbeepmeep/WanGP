@@ -93,9 +93,10 @@ def render(doc: dict[str, Any], resolve, out: str | Path, *, video_args: list[st
         command = _encode_command(doc, clips, resolve, out, video_args or DEFAULT_VIDEO_ARGS, audio_args or DEFAULT_AUDIO_ARGS, gain_db=gain)
         _run_graph(command, timeout=max(300.0, 30.0 * length))  # an encode that stalls fails instead of blocking the director
         method = "single encode"
-    if not layout["sound_untouched"]:
-        _tame_peaks(out, audio_args or DEFAULT_AUDIO_ARGS)
     info = media.probe(out)
+    if info["has_audio"] and not layout["sound_untouched"]:
+        if _tame_peaks(out, audio_args or DEFAULT_AUDIO_ARGS):
+            info = media.probe(out)
     return {"path": str(out), "method": method, "seconds": round(time.time() - started, 2), "clips": len(clips), **info}
 
 
@@ -122,7 +123,7 @@ def _run_graph(command: list[str], **kwargs):
 
 
 def _true_peak(path: Path) -> float | None:
-    """The true peak (dBTP) of a file's sound, None without sound."""
+    """The true peak (dBTP) of an audio stream, None for silence."""
     result = media._run([media.ffmpeg(), "-hide_banner", "-nostats", "-v", "info", "-i", str(path), "-vn", "-af", MEASURE, "-f", "null", "-"])
     found = re.findall(r"Peak:\s+(-?[\d.]+|-inf) dBFS", result.stderr.decode("utf-8", "replace") if isinstance(result.stderr, bytes) else result.stderr)
     return float(found[-1]) if found and found[-1] != "-inf" else None
@@ -152,20 +153,22 @@ def _silent_from(path: Path) -> float | None:
     return float(starts[-1]) if total is not None and float(ends[-1]) >= total - 0.2 else None
 
 
-def _tame_peaks(out: Path, audio_args: list[str]) -> None:
+def _tame_peaks(out: Path, audio_args: list[str]) -> bool:
     """The audio codec pushes the peaks of a dense master above the limiter's ceiling (AAC added 1.7 dB to a song mastered at -14 LUFS):
-    the delivered file is measured, and its sound limited again by the excess when needed, with the picture and subtitles copied."""
+    the delivered file is measured, and its sound limited again by the excess when needed, with the picture and subtitles copied.
+    Return whether the file was rewritten."""
     ceiling = CEILING_DB
-    for _ in range(3):
+    for attempt in range(3):
         peak = _true_peak(out)
         if peak is None or peak <= DELIVERY_PEAK_DB:
-            return
+            return attempt > 0
         ceiling -= peak - DELIVERY_PEAK_DB + 0.3  # each pass only tightens the ceiling of the last
         retry = out.with_name(f"{out.stem}.peaks{out.suffix}")
         media._run([media.ffmpeg(), "-y", "-v", "error", "-i", str(out), "-map", "0", "-c", "copy", "-af",
                     f"aresample=192000,alimiter=limit={10 ** (ceiling / 20):.4f}:attack=2:release=40:level=disabled,aresample=48000", *audio_args,
                     "-movflags", "+faststart", str(retry)])
         retry.replace(out)
+    return True
 
 
 def _loudness(command: list[str], **kwargs) -> float | None:

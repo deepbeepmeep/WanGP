@@ -632,6 +632,18 @@
     pointer-events: none;
 }
 
+.chat__plugin-session {
+    flex: none;
+    padding: 6px 14px;
+    background: var(--tool-bg);
+    color: var(--user-text);
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
 .chat__scroll {
     position: relative;
     flex: 1;
@@ -1049,6 +1061,20 @@
     color: #eefbff;
     background: linear-gradient(180deg, rgba(11, 72, 103, 0.96) 0%, rgba(7, 48, 70, 0.96) 100%);
     border: 1px solid rgba(7, 39, 57, 0.35);
+}
+
+.chat__message--assistant .chat__avatar--named {
+    box-sizing: border-box;
+    width: auto;
+    max-width: 32%;
+    height: auto;
+    min-height: 36px;
+    padding: 8px 10px;
+    border-radius: 18px;
+    line-height: 1.2;
+    text-align: center;
+    text-transform: none;
+    overflow-wrap: anywhere;
 }
 
 .chat__message--user .chat__avatar {

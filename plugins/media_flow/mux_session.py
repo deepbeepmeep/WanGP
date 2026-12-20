@@ -18,9 +18,11 @@ class MuxSession:
     initial_metadata: dict | None = None
     stopped: bool = False
     mux_finished: bool = False
+    continuation_of: str = ""
 
-    def set_output_path(self, output_path: str) -> None:
+    def set_output_path(self, output_path: str, *, continuation_of: str = "") -> None:
         self.output_path_for_write = output_path
+        self.continuation_of = continuation_of
         self.mux_output_path = ""
 
     def set_initial_metadata(self, metadata: dict) -> None:
@@ -68,7 +70,12 @@ class MuxSession:
 
     def promote_output(self, *, notify=None) -> tuple[str, str]:
         source_path = self.mux_output_path
-        promoted_path = output_paths.promote_output_file(source_path, self.output_path_for_write, notify=notify)
+        if source_path == self.output_path_for_write:
+            return source_path, source_path
+        if self.continuation_of:
+            promoted_path = output_paths.promote_continuation(source_path, self.continuation_of)
+        else:
+            promoted_path = output_paths.promote_output_file(source_path, self.output_path_for_write, notify=notify)
         self.output_path_for_write = promoted_path
         self.mux_output_path = promoted_path
         return source_path, promoted_path
@@ -79,6 +86,6 @@ class MuxSession:
                 self.finalize()
             except Exception:
                 pass
-        if self.mux_output_path and os.path.isfile(self.mux_output_path) and os.path.getsize(self.mux_output_path) <= 0:
+        if self.mux_output_path != self.output_path_for_write and os.path.isfile(self.mux_output_path) and os.path.getsize(self.mux_output_path) <= 0:
             media.delete_file_if_exists(self.mux_output_path, label="empty working output")
         media.delete_file_if_exists(self.reserved_metadata_path, label="reserved metadata file")

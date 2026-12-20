@@ -35,6 +35,31 @@ _KERNELS = {
 }
 
 
+def padded_chunk_delta(q, k, v, decay, beta, last):
+    """FLA 0.4.1 chunk forward, for a single right-padded sequence with no initial state.
+
+    The state update reads the cumulative decay at the last row of the chunk. A parallel
+    prefix sum can round differently at a later row even if it only adds zeros. Repeat
+    the real terminal value through the padding before calling the installed FLA kernels.
+    """
+    from fla.ops.gated_delta_rule import chunk as rule
+
+    q, _ = rule.l2norm_fwd(q.contiguous())
+    k, _ = rule.l2norm_fwd(k.contiguous())
+    g = rule.chunk_local_cumsum(decay.contiguous(), chunk_size=64)
+    positions = torch.arange(g.shape[1], device=g.device)
+    # A whole empty chunk must multiply its incoming state by exp(0).
+    beyond = positions // 64 > last // 64
+    g = g.index_select(1, positions.minimum(last)).masked_fill_(beyond[None, :, None], 0.)
+    beta = beta.contiguous()
+    a = rule.chunk_scaled_dot_kkt_fwd(k=k, g=g, beta=beta, output_dtype=torch.float32)
+    a = rule.solve_tril(A=a, output_dtype=k.dtype)
+    w, u = rule.recompute_w_u_fwd(k=k, v=v.contiguous(), beta=beta, A=a, g=g)
+    h, values, final = rule.chunk_gated_delta_rule_fwd_h(k=k, w=w, u=u, g=g, initial_state=None, output_final_state=True)
+    out = rule.chunk_fwd_o(q=q, k=k, v=values, h=h, g=g, scale=k.shape[-1] ** -0.5)
+    return out.to(q.dtype), final
+
+
 def _clone_kernel(kernel):
     if isinstance(kernel, JITFunction):
         original = kernel.fn

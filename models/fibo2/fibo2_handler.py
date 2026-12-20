@@ -1,5 +1,6 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from shared.utils.hf import build_hf_url
+from models.moss_image import mossfet
 from .help import INFOS, PROMPT_INFOS, DEEPY_INFOS, DEEPY_PROMPT_INFOS, TURBO_INFOS, TURBO_PROMPT_INFOS, TURBO_DEEPY_INFOS, TURBO_DEEPY_PROMPT_INFOS
 from .prompts import CLASSIC, STRUCTURED, EDIT, STRUCTURED_EDIT, RMBG3_ENHANCER, RMBG3_PROMPT
 
@@ -88,13 +89,16 @@ class family_handler:
                 "deepy_infos": 'Alpha-matte generation: model_type="fibo2_rmbg3", image_mode=1, one image_refs source, video_prompt_type="KI", num_inference_steps=4, guidance_scale=1. Keep prompt_enhancer off unless requested. Default output is the grayscale matte; custom_settings.rgba="Enabled" saves the source image as an RGBA PNG cutout with the matte as alpha (partial transparency kept; edges keep a trace of the old background color; requires video_prompt_type="KI").',
                 "deepy_prompt_infos": "Use this exact fixed prompt for every reference image: " + RMBG3_PROMPT,
             })
-        return result
+        return mossfet.with_choice(result, shared_encoder=False)
 
     @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
-        return [{"repoId": REPO, "sourceFolderList": [TEXT_FOLDER, "fibo2"],
-                 "fileList": [["fibo2_encoder_config.json", "fibo2_processor_config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"],
-                              ["flux2_vae_fp16.safetensors"]]}]
+        files = [{"repoId": REPO, "sourceFolderList": [TEXT_FOLDER, "fibo2"],
+                  "fileList": [["fibo2_encoder_config.json", "fibo2_processor_config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"],
+                               ["flux2_vae_fp16.safetensors"]]}]
+        if (model_def or {}).get("mossfet"):
+            files.extend(mossfet.files(model_def, shared_encoder=False))
+        return files
 
     @staticmethod
     def load_model(model_filename, model_type, base_model_type, model_def, text_encoder_filename=None, save_quantized=False, **kwargs):

@@ -7,7 +7,7 @@ import stat
 from collections import defaultdict
 from shared.utils.plugins import WAN2GPPlugin
 from shared.utils import files_locator as fl
-from shared import model_dropdowns
+from shared import config_groups, model_dropdowns
 from shared.gradio.app_icons import icon as app_icon
 from mmgp import quant_router
 
@@ -560,6 +560,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
                 owners = set().union(*(self._file_usage_models[path] for path in paths))
                 for path in paths:
                     self._file_usage_models[path].update(owners)
+                    self._file_info[path]["linked_paths"] = paths
         self._rebalance_other_shared_variants(model_types)
 
         self._usage_files = {}
@@ -807,6 +808,23 @@ class modelsManagerPlugin(WAN2GPPlugin):
     def _collect_transformer_variants(
         self, model_type, model_def, default_dtype_policy
     ):
+        variants = self._transformer_variants_for_definition(model_type, model_def, default_dtype_policy)
+        # A system configuration can replace the generator without adding a model to the picker.
+        for key in config_groups.SYSTEM_CONFIG_KEYS:
+            if not model_def.get(key):
+                continue
+            group = self.get_model_recursive_prop(model_type, key, return_list=False, model_def=model_def)
+            for choice, overrides in config_groups.get_config_items(group):
+                if "URLs" not in overrides and "URLs2" not in overrides:
+                    continue
+                definition = {**model_def, **overrides}
+                for variant in self._transformer_variants_for_definition(model_type, definition, default_dtype_policy):
+                    variant["id"] = self._make_variant_id(model_type, f"{key}.{choice}", variant["label"])
+                    variant["label"] = f'{overrides.get("name") or choice} - {variant["label"]}'
+                    variants.append(variant)
+        return variants
+
+    def _transformer_variants_for_definition(self, model_type, model_def, default_dtype_policy):
         choice_lists, modules = self._collect_transformer_choice_lists(model_type, model_def)
         base_dtypes, token_dtypes, token_labels = self._collect_variant_candidates(
             choice_lists, default_dtype_policy
@@ -1080,11 +1098,11 @@ class modelsManagerPlugin(WAN2GPPlugin):
         choice_lists = []
         modules = self._expand_modules(model_type)
 
-        urls = self.get_model_recursive_prop(model_type, "URLs", return_list=True)
+        urls = self.get_model_recursive_prop(model_type, "URLs", return_list=True, model_def=model_def)
         if urls:
             choice_lists.append(urls)
         if "URLs2" in model_def:
-            urls2 = self.get_model_recursive_prop(model_type, "URLs2", return_list=True)
+            urls2 = self.get_model_recursive_prop(model_type, "URLs2", return_list=True, model_def=model_def)
             if urls2:
                 choice_lists.append(urls2)
 
@@ -1142,11 +1160,12 @@ class modelsManagerPlugin(WAN2GPPlugin):
         model_filename = ""
         is_exotic = quantization not in ("", "int8", "fp8")
         if token_match and is_exotic:
-            urls = self.get_model_recursive_prop(model_type, "URLs", return_list=True)
+            urls = self.get_model_recursive_prop(model_type, "URLs", return_list=True, model_def=model_def)
             model_filename = self._select_filename_by_token(urls, token_match)
         if not model_filename:
             model_filename = self.get_model_filename(
                 model_type=model_type,
+                model_def=model_def,
                 quantization=quantization,
                 dtype_policy=dtype_policy,
             )
@@ -1160,12 +1179,13 @@ class modelsManagerPlugin(WAN2GPPlugin):
             model_filename2 = ""
             if token_match and is_exotic:
                 urls2 = self.get_model_recursive_prop(
-                    model_type, "URLs2", return_list=True
+                    model_type, "URLs2", return_list=True, model_def=model_def
                 )
                 model_filename2 = self._select_filename_by_token(urls2, token_match)
             if not model_filename2:
                 model_filename2 = self.get_model_filename(
                     model_type=model_type,
+                    model_def=model_def,
                     quantization=quantization,
                     dtype_policy=dtype_policy,
                     submodel_no=2,
@@ -2048,6 +2068,12 @@ class modelsManagerPlugin(WAN2GPPlugin):
         missing = [variant for variant in variants if variant.get("type") == "missing"]
         return non_missing + missing
 
+    def _variant_owners(self, path):
+        linked_paths = self._file_info[path].get("linked_paths")
+        if not linked_paths:
+            return self._file_usage[path]
+        return set().union(*(self._file_usage.get(link, ()) for link in linked_paths))
+
     def _register_node(
         self,
         node_id,
@@ -2064,9 +2090,13 @@ class modelsManagerPlugin(WAN2GPPlugin):
         missing_files.difference_update(files_set)
         missing_files = {path for path in missing_files if path and not os.path.isfile(path)}
         shared_files = {path for path in files_set if len(self._file_usage_models[path]) > 1}
-        unique_files = files_set - shared_files
         # Files shared only among siblings are still safe to remove with the whole branch.
         exclusive_files = {path for path in files_set if self._file_usage_models[path].issubset(model_set)}
+        if node_id in self._usage_files:
+            # A single variant must also preserve files used by other variants of this model.
+            shared_files.update(path for path in files_set if self._variant_owners(path) != {node_id})
+            exclusive_files.difference_update(shared_files)
+        unique_files = files_set - shared_files
         unique_size = self._sum_sizes(unique_files)
         shared_size = self._sum_sizes(shared_files)
         self._node_map[node_id] = {
@@ -2175,7 +2205,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
             return label
         return model_type
 
-    def _shared_model_labels(self, path, exclude_models=None):
+    def _shared_model_labels(self, path, exclude_models=None, node_id=None):
         if exclude_models is None:
             exclude_models = set()
         labels = set()
@@ -2183,6 +2213,11 @@ class modelsManagerPlugin(WAN2GPPlugin):
             if model_type in exclude_models:
                 continue
             labels.add(self._get_model_shared_label(model_type))
+        if node_id in self._variant_to_model:
+            model_type = self._variant_to_model[node_id]
+            for other_id in self._variant_owners(path):
+                if other_id != node_id and self._variant_to_model[other_id] == model_type:
+                    labels.add(self._node_map[other_id]["label"])
         return sorted(labels, key=lambda value: value.lower())
 
     @staticmethod
@@ -2532,7 +2567,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
 
         shared_info = {}
         for path in shared_set:
-            shared_labels = self._shared_model_labels(path, exclude_models=exclude_models)
+            shared_labels = self._shared_model_labels(path, exclude_models=exclude_models, node_id=node_id)
             if not shared_labels:
                 shared_labels = ["Shared with another model"]
             shared_info[path] = shared_labels

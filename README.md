@@ -13,7 +13,7 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 | --- | --- |
 | **Video** | **Wan 2.1/2.2** and derived models, **MiniMax H3** (including **pi-H3** and **Viggle**), **LTX-2/2.3/2.5**, **Hunyuan Video 1/1.5**, **LongCat Video / Avatar**, **Kandinsky 5/6**, **LTX Video**, **MAGI-2**, **MAGI-Human** |
 | **Image** | **Fibo 2.0**, **FLUX 1/2** and derived models, **FLUX.3 Klein**, **MOSS Image / Edit**, **Krea 2**, **Qwen Image / Edit / Layered**, **Qwen Image 2.1**, **Z-Image**, **SenseNova U1.5/U1.6**, **Ideogram 4 / 4.6**, **HiDream O1**, **Ming Image 0.1/0.2 Design / Design-Layer**, **MiniMax H3-Image / P-H3-Image** |
-| **Speech / TTS** | **Fish Audio Drama 3**, **MOSS-TTS v1.5**, **Qwen3 TTS**, **MiniMax H3 Voice Clone**, **OmniVoice**, **Index TTS 2/2.5**, **KugelAudio**, **Chatterbox**, **ZONOS3 Mini**, **AuK / AuK Flash**, **DramaBox Audio**, **Scenema Audio** |
+| **Speech / TTS** | **Fish Audio Drama 3**, **MOSS-TTS v1.5**, **Qwen3 TTS**, **MiniMax H3 Voice Clone**, **OmniVoice**, **Index TTS 2/2.5**, **KugelAudio**, **Chatterbox**, **ZONOS3 Mini**, **AuK / AuK Flash**, **dots.tts Edit 1.1 / MeanFlow**, **DramaBox Audio**, **Scenema Audio** |
 | **Music / sound effects** | **[ACE Music](https://acemusic.ai) V1 Flash**, **ACE-Step 1.0/1.5/XL**, **HeartMuLa**, **YuE2**, **MiniMax Music 3**, **Stable Audio 3** |
 | **Transcription** | **Nemotron 3.5 Transcribe** |
 | **3D assets** | **Hunyuan3D 2.1**, **TRELLIS.2**, **TripoSG**, **TripoSplat / Idol**, **Pixal3D**, **PartCrafter**, **GeoSAM2**, **Hi3D**, **SUPRA-Tex**, **AnimateAnyMesh**, **Qwen3.5 GLB 3D Coder** |
@@ -99,11 +99,35 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 
 
 ## 🔥 Latest Updates
+## 20th of December 2026: WanGP v22.00 - It’s Alive… and Talking!
+
+- **Faster Avatar**: Avatar gets a new name **Soulmancer**. It should run faster on more systems thanks to a new distilled 2 step **PDD** checkpoint, compressed voice weights and video caches, plus **DBM LightVAE** and DLSS shimmer reduction.
+
+- **Soulmancer Studio**: sit in the director's chair with new **Studio** mode. Create productions with up to **eight actors**, three on stage at once. Perform scripts, lip-sync recordings, retake lines or rewind the story. Make quick previews and re-render in **Ultra**. Existing characters and conversations carry over. [Soulmancer guide](docs/SOULMANCER.md).
+
+- **dots.tts Edit 1.1 / MeanFlow**: change words, emotions and pauses in English or Mandarin recordings, or clone a voice. MeanFlow synthesizes speech in **four steps**.
+
+- **More 3D**: **FLiTo** turns one image into meshes or Gaussian splats in one or four steps, with experimental PBR materials and texture transfer. **Direct3D-V3** adds fine geometry to existing meshes at 512, 1024 or 1536 detail levels.
+
+- **TaoMate-RefVSR**: restore video detail from matching reference photos, through an H3 Ref2VA **3 + 2-step** preset or **2× / 3× / 4×** post-processing. Optional tiling lowers memory use.
+
+- **ObsSplat**: upscale video **2× or 4×**, double its frame rate, or do both in one pass. Available in supported live workflows and Late Post Processing.
+
+- **MOSSFET v1 / v2**: optional decoders for **MOSS Image/Edit, FLUX.2 and FLUX.3**, offering different detail and texture rendering. Colors can shift; compare with the original decoder.
+
+- **Deepy on Call**: you can ask Deepy a question or steer the work in the middle of a generation, the gen will pause and resume automatically. 
+
+- **Tidier Workspaces**: browse your gallery while plugins work in theirs, spot active sessions and manage app projects by category. 
+
+- **Less Waiting, Less Memory**: **MMGP 5.3** reuses CUDA graphs across compatible layers to reduce setup and memory overhead.
+
+- **WanGP Manager 0.1.25**: light/dark themes, faster startup, **Update & Start**, release notes and optional startup update checks. Update compatible kernels without duplicating environments, restore older kernels, pin rollback versions and clean up unused environments with disk-space estimates.
+
 ## 14th of December 2026: WanGP v21.30 - This ain't Real?
 
 - **pi-H3 Everywhere**: H3 finetunes and many more H3 variants get the DWD treatment: generate frames directly, skipping video VAE decoding. Select *pi-H3 DWD* in your model's configuration options for 2- or 4-step generation, with both 1.5 and 1.0 available. Supported Ref2VA models also offer *DWD UltraFrame*, with *2+1 Fast* and *3+1 Cinema* modes. Select *One Phase* and clear any accelerator profile; DWD loads its own acceleration and sets the sampling schedule automatically.
 
-- **Avatar App Optimisations**: conversations should now work with as little as *10 GB of VRAM*, with considerably shorter delays between turns. Update to the latest kernels and DLSS 5 components to get the full speedup: older versions can make the app *up to 4 times slower*. [Avatar guide](docs/AVATAR.md) · [Kernel installation](docs/INSTALLATION.md) · [DLSS setup](docs/DLSS5.md).
+- **Soulmancer App Optimisations**: conversations should now work with as little as *10 GB of VRAM*, with considerably shorter delays between turns. Update to the latest kernels and DLSS 5 components to get the full speedup: older versions can make the app *up to 4 times slower*. [Soulmancer guide](docs/SOULMANCER.md) · [Kernel installation](docs/INSTALLATION.md) · [DLSS setup](docs/DLSS5.md).
 
 - **WearAct — Real-Time Virtual Try-On**: change outfits in a live camera feed or an existing video, using one garment photo as the reference. Find *WearAct 480p 5B* in the Wan 2.2 video family. Add the garment under *Reference Image*, describe the clothing to replace, then load a video or choose *Start a Realtime Session* and click *Generate*.
 
@@ -113,7 +137,7 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 ## 12th of December 2026: WanGP v21.21 - A Face for Deepy
 - **ACE Music V1 Flash**: *new Best Music Generator in town*. Compose directly or guide the performance with a generated ABC score, your own score, or music transcribed from audio. Control tempo, key, meter and target duration, and optionally save the song plan, ABC notation and MIDI alongside the audio.
 
-- **Avatar App**: speak or type to an animated character powered by Deepy Prime & Vidu S3, with its own personality, portrait and voice. Chat one-to-one or bring together up to three characters, interrupt them naturally and resume conversations later. They can search the internet when Deepy's web access is enabled, and create images, videos, music and sounds for you to keep in your gallery. Runs from *16 GB of VRAM*, with a delay before each video reply at that size; *24 GB+ is recommended for real-time animation*. Open *Avatar* from the app bar. [Avatar guide](docs/AVATAR.md).
+- **Soulmancer App**: speak or type to an animated character powered by Deepy Prime & Vidu S3, with its own personality, portrait and voice. Chat one-to-one or bring together up to three characters, interrupt them naturally and resume conversations later. They can search the internet when Deepy's web access is enabled, and create images, videos, music and sounds for you to keep in your gallery. WanGP enables Soulmancer by default on GPUs with *10 GB of VRAM or more*. On smaller GPUs, enable it in *Apps & PlugIn Manager*. For real-time animation, *24 GB or more is recommended*. [Soulmancer guide](docs/SOULMANCER.md).
 
 *New in v21.21*: Give custom voices to your own avatars, export them and share them with other users ! also one click export of a conversation with your avatars to show them off.
 

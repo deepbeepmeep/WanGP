@@ -26,7 +26,7 @@ from shared.utils import files_locator as fl
 from shared.utils.cancellation import cancellation_context, check_cancelled
 
 from .assets import (
-    QWEN_CHECKPOINTS, qwen_download_defs,
+    LOYAL_6GB_FILENAME, LOYAL_6GB_ORIGINAL, QWEN_CHECKPOINTS, qwen_download_defs,
     QWEN35_4B_TEXT_GGUF_FILENAME,
     QWEN35_4B_TEXT_INT8_FILENAME,
     QWEN35_4B_VISION_FILENAME,
@@ -201,12 +201,21 @@ def get_qwen35_modeling_path() -> str:
 
 def ensure_qwen35_prompt_enhancer_assets(process_files_def, backend: str = enhancer_quantization_QUANTO_INT8, variant: str | None = None, speculative_decoding: bool = False):
     from .block_draft import BLOCK_DRAFT_METHODS, ensure_block_draft_assets
+    if backend == "gguf_tq1" and speculative_decoding in BLOCK_DRAFT_METHODS:
+        raise ValueError("Loyal 6GB supports MTP with the Bonsai 2.5 drafter, or Disabled.")
     if speculative_decoding in BLOCK_DRAFT_METHODS:
         ensure_block_draft_assets(process_files_def, speculative_decoding, variant, backend)
         speculative_decoding = False
     spec = get_qwen35_variant_spec(variant)
     backend = get_qwen35_quantization(backend, variant=variant)
-    for definition in qwen_download_defs(spec, backend, speculative_decoding):
+    uncensored = True
+    if backend in spec.get("quantization_extra_files", {}):
+        from shared.deepy.config import DEEPY_QWEN38_UNCENSORED_KEY, get_deepy_runtime_config
+        uncensored = get_deepy_runtime_config().get(DEEPY_QWEN38_UNCENSORED_KEY, True)
+    original = backend == "gguf_tq1" and os.path.isfile(_resolve_qwen35_checkpoint_file(spec["assets_dir_name"], LOYAL_6GB_ORIGINAL, error_if_none=False))
+    for definition in qwen_download_defs(spec, backend, speculative_decoding, uncensored=uncensored):
+        if original:
+            definition["fileList"] = [[f for f in files if f != LOYAL_6GB_FILENAME] for files in definition["fileList"]]
         process_files_def(**definition)
     qwen35_modeling_path = get_qwen35_modeling_path()
     if not os.path.isfile(qwen35_modeling_path):
@@ -287,7 +296,12 @@ def get_qwen35_text_gguf_path(assets_dir: str, variant: str | None = None, backe
             return experts  # the model by components: its experts file stands for the set (split_components gives the others)
     # where the download puts it (the 9B: the GGUF folder of the 27B, beside the 27B's), else beside the tokenizer or at a checkpoint root
     downloaded = fl.locate_file(f"{spec['gguf_repo_subfolder']}/{filename}", error_if_none=False) if "gguf_repo_subfolder" in spec else None
-    return downloaded or _resolve_qwen35_checkpoint_file(assets_dir, filename, variant=variant, error_if_none=False)
+    path = downloaded or _resolve_qwen35_checkpoint_file(assets_dir, filename, variant=variant, error_if_none=False)
+    if quantization == "gguf_tq1" and not os.path.isfile(path):
+        original = _resolve_qwen35_checkpoint_file(assets_dir, LOYAL_6GB_ORIGINAL, error_if_none=False)
+        if os.path.isfile(original):
+            return original
+    return path
 
 
 def _build_qwen35_vl_gguf_preprocess_sd(patch_shape):

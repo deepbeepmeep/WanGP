@@ -77,6 +77,23 @@ class Showrunner:
         self._render_lock = threading.Lock()
         self._analysis_lock = threading.Lock()
 
+    def trash_workspace(self, production_id):
+        from shared.deepy.session_store import session_folder_in_use
+        # Starting a director can itself be waiting for the workspace lock.
+        if not self.director._lock.acquire(blocking=False):
+            raise ValueError("Wait for the Showrunner director to finish starting or stopping.")
+        try:
+            with self._render_lock:
+                job = self.director._jobs.get(production_id)
+                running = job is not None and not job.done() or any(key == production_id for key, _ in self._renders)
+                if running or production_id in self._upscales or production_id in self._voice_changes or session_folder_in_use(self.store.root / production_id / "session"):
+                    raise ValueError("Stop the Showrunner director and finish the production's renders before deleting this workspace.")
+                self.store.trash(production_id)
+                self.director._jobs.pop(production_id, None)
+                self.director._live.pop(production_id, None)
+        finally:
+            self.director._lock.release()
+
     # Media ----------------------------------------------------------------------------------------------------------------------------
     def take_facts(self, production, path: str | Path) -> dict[str, Any]:
         """A take's (or bin item's) facts: probe, poster and filmstrip, with paths relative to the production."""

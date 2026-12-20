@@ -7,6 +7,7 @@ modulation in one FP32 pass (fixed rows or a turn's), and modulate_runs is norm_
 import torch
 import triton
 import triton.language as tl
+from .lora_triton import _scaled
 
 from shared.kernels.bf16_bits import bf16_bits_to_fp32, fp32_to_bf16_bits
 from shared.kernels.denoiser_bits_triton import _round_bf16
@@ -145,7 +146,7 @@ def _lora_residual_at(Y, FACTOR, OUT, RES, GATE, COUNTER, FIRST, STEP, SPAN, M, 
         factor_ptr += BK * (SFK if RANK_FIRST else 1)
     mask = m_mask[:, None] & n_mask[None, :]
     dtype = RES.dtype.element_ty
-    out = (acc * SCALE + tl.load(OUT + rm[:, None] * SO + rn[None, :], mask=mask, other=0.0).to(tl.float32)).to(dtype).to(tl.float32)
+    out = (_scaled(acc, SCALE) + tl.load(OUT + rm[:, None] * SO + rn[None, :], mask=mask, other=0.0).to(tl.float32)).to(dtype).to(tl.float32)
     if HAS_GATE:
         out = out * tl.load(GATE + rn, mask=n_mask, other=0.0).to(tl.float32)[None, :]
     res_ptr = RES + (shift + rm[:, None]) * SR + rn[None, :]  # the row offset after the products: nothing held through the K loop

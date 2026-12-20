@@ -1,12 +1,17 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+import json
 import os
 from pathlib import Path
+import re
+import stat
 
 import gradio as gr
+from tqdm import tqdm
 
+from shared.utils.file_moves import move_file_if_absent
 from . import constants
 
 
@@ -125,45 +130,95 @@ def promote_output_file(source_path: str, output_path: str, *, notify: Callable[
     raise gr.Error(f"Unable to find a free output filename for {output}")
 
 
+def _continuation_marker(segment: Path) -> Path:
+    return segment.with_name(segment.name + ".mediaflow-continue")
+
+
+def _continuation_record(output_path, segment: Path, info) -> bytes:
+    # A leftover marker must never claim a replacement video at the same path.
+    return json.dumps({
+        "base": os.path.normcase(os.path.realpath(output_path)), "segment": segment.name,
+        "device": info.st_dev, "inode": info.st_ino, "size": info.st_size, "mtime_ns": info.st_mtime_ns,
+    }).encode("utf-8")
+
+
+def owns_continuation(output_path: str, segment_path: str) -> bool:
+    segment = Path(segment_path)
+    marker = _continuation_marker(segment)
+    try:
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            return False
+        info = segment.lstat()
+        if not stat.S_ISREG(info.st_mode) or not info.st_size:
+            return False
+        expected = _continuation_record(output_path, segment, info)
+        with marker.open("rb") as reader:
+            return reader.read(len(expected) + 1) == expected
+    except OSError:
+        return False
+
+
+def _owned_continuations(output: Path) -> Iterator[tuple[int, Path]]:
+    pattern = re.compile(re.escape(output.stem) + r"_continue(?:_([0-9]{1,4}))?" + re.escape(output.suffix))
+    for child in output.parent.iterdir():
+        match = pattern.fullmatch(child.name)
+        if match and owns_continuation(str(output), str(child)):
+            yield int(match[1] or 1), child
+
+
 def list_continuation_output_paths(output_path: str) -> list[str]:
+    return [str(path) for _, path in sorted(_owned_continuations(Path(output_path)))]
+
+
+def _available_continuations(output_path: str) -> Iterator[Path]:
     output = Path(output_path)
-    base_stem = f"{output.stem}_continue"
-    candidates: list[tuple[int, str]] = []
-    for child in output.parent.glob(f"{base_stem}*{output.suffix}"):
-        if not child.is_file():
-            continue
-        if child.stem == base_stem:
-            candidates.append((1, str(child)))
-            continue
-        prefix = base_stem + "_"
-        if not child.stem.startswith(prefix):
-            continue
-        suffix = child.stem[len(prefix):]
-        if suffix.isdigit():
-            candidates.append((int(suffix), str(child)))
-    return [path for _, path in sorted(candidates)]
+    last = max((index for index, _ in _owned_continuations(output)), default=0)
+    for index in range(last + 1, 10000):
+        suffix = "" if index == 1 else f"_{index}"
+        variant = output.with_name(f"{output.stem}_continue{suffix}{output.suffix}")
+        if not os.path.lexists(variant) and not os.path.lexists(_continuation_marker(variant)):
+            yield variant
+    raise gr.Error(f"Unable to find a free continuation filename for {output}")
 
 
 def make_continuation_output_path(output_path: str) -> str:
-    output = Path(output_path)
-    existing_paths = list_continuation_output_paths(str(output))
-    if len(existing_paths) == 0:
-        return str(output.with_name(f"{output.stem}_continue{output.suffix}"))
-    max_index = 1
-    base_stem = f"{output.stem}_continue"
-    for existing_path in existing_paths:
-        existing_stem = Path(existing_path).stem
-        if existing_stem == base_stem:
-            max_index = max(max_index, 1)
+    return str(next(_available_continuations(output_path)))
+
+
+def promote_continuation(source_path: str, output_path: str) -> str:
+    """Claim the actual segment only when the muxer has finished writing its working file."""
+    source = Path(source_path)
+    info = source.lstat()
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+        raise gr.Error(f"Invalid continuation output: {source}")
+    for segment in _available_continuations(output_path):
+        marker = _continuation_marker(segment)
+        try:
+            writer = marker.open("xb")
+        except FileExistsError:
             continue
-        suffix = existing_stem[len(base_stem) + 1:]
-        if suffix.isdigit():
-            max_index = max(max_index, int(suffix))
-    for index in range(max_index + 1, 10000):
-        variant = output.with_name(f"{output.stem}_continue_{index}{output.suffix}")
-        if not variant.exists():
-            return str(variant)
-    raise gr.Error(f"Unable to find a free continuation filename for {output}")
+        moved = False
+        try:
+            with writer:
+                writer.write(_continuation_record(output_path, segment, info))
+            moved = move_file_if_absent(source, segment)
+            if moved:
+                return str(segment)
+        finally:
+            if not moved:
+                marker.unlink(missing_ok=True)
+
+
+def remove_continuation(output_path: str, segment_path: str) -> bool:
+    if not owns_continuation(output_path, segment_path):
+        return False
+    os.remove(segment_path)
+    marker = _continuation_marker(Path(segment_path))
+    try:
+        marker.unlink(missing_ok=True)
+    except OSError as exc:
+        tqdm.write(f"[MediaFlow] Unable to remove continuation marker {marker}: {exc}")
+    return True
 
 
 def build_requested_output_path(source_path: str, output_path: str, process_name: str, ratio_text: str, output_resolution: str, start_seconds: float | None, end_seconds: float | None, *, has_outpaint: bool = False, default_container: str = "mp4") -> Path:

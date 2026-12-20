@@ -145,7 +145,14 @@ def chunk_output_write_range(rules, returned_frame_count: int, *, source_write_s
 def crossfade_video_overlap(previous_tail: torch.Tensor, current_head: torch.Tensor) -> torch.Tensor:
     overlap_frames = int(previous_tail.shape[1])
     weights = torch.linspace(0.0, torch.pi, overlap_frames, device=previous_tail.device, dtype=torch.float32).cos_().mul_(-0.5).add_(0.5).view(1, overlap_frames, 1, 1)
-    return torch.lerp(previous_tail.float(), current_head.float(), weights).round_().to(current_head.dtype)
+    # Keep FP32 scratch bounded at high resolution, including signed float inputs from generation.
+    output = torch.empty_like(current_head)
+    rows = max(1, (4 * 1024 * 1024) // max(1, current_head.shape[0] * overlap_frames * current_head.shape[-1]))
+    for top in range(0, current_head.shape[-2], rows):
+        band = slice(top, top + rows)
+        blended = torch.lerp(previous_tail[..., band, :].float(), current_head[..., band, :].float(), weights)
+        output[..., band, :].copy_(blended if current_head.is_floating_point() else blended.round_())
+    return output
 
 
 class JoinedChunk(NamedTuple):
@@ -188,6 +195,9 @@ def chunk_shape(rules, value, frames_count: int, own_chunk_frames) -> tuple[int,
     caller chooses (own_chunk_frames())."""
     window = getattr(rules, "get_chunk_frames", None)
     chunk_frames = int(window(frames_count)) if callable(window) else int(own_chunk_frames())
+    limit = getattr(rules, "max_chunk_frames", 0)
+    if limit > 0:
+        chunk_frames = min(chunk_frames, limit)
     return chunk_frames, overlap_frames(rules, chunk_frames, value)
 
 
@@ -214,11 +224,12 @@ def works_frame_by_frame(rules, value) -> bool:
 
 def whole_video_reasons(temporal_upsampling="", spatial_upsampling=""):
     """Why a video cannot go through these upsamplers a chunk at a time; empty when it can."""
+    from .temporal_upsamplers import joint_spatial_value
     reasons = []
     temporal = chunk_rules(temporal_upsampling, temporal=True) if temporal_upsampling else None
     if temporal_upsampling and temporal is None:
         reasons.append("the Temporal Upsampling method takes a video in one piece")
-    if spatial_upsampling:
+    if spatial_upsampling and not joint_spatial_value(temporal_upsampling, spatial_upsampling):
         spatial = chunk_rules(spatial_upsampling)
         if spatial is None:
             reasons.append("the Spatial Upsampling method takes a video in one piece")
@@ -272,12 +283,13 @@ class ProcessedVideo(FrameChunks):
     max_frames: the most source frames a chunk may hold (0: as many as CHUNK_BYTES allows).
     frames: the output frames given so far. aborted: a run stopped the video before its end."""
 
-    def __init__(self, read_frames, frames_count, width, height, temporal=None, spatial=None, per_frame=None, progress=None, max_frames=0):
+    def __init__(self, read_frames, frames_count, width, height, temporal=None, spatial=None, per_frame=None, progress=None, max_frames=0, *, joint_spatial=""):
         self.read, self.frames_count, self.per_frame, self.progress = read_frames, int(frames_count), per_frame, progress
         self.driver, self.follower = (temporal, spatial) if temporal is not None else (spatial, None)  # the upsampler setting the chunks, the one after it
         self.value = None if self.driver is None else self.driver[0]
         self.rules = None if self.driver is None else chunk_rules(self.value, temporal=temporal is not None)
-        frames_growth, pixels_growth = growth("" if temporal is None else temporal[0], "" if spatial is None else spatial[0])
+        # A joint temporal driver already renders the larger frames. Budget their full size without a follower.
+        frames_growth, pixels_growth = growth("" if temporal is None else temporal[0], joint_spatial if spatial is None else spatial[0])
         self.plans = chunk_plans(self.rules, self.value, self.frames_count, width * height * 3 * frames_growth * pixels_growth, max_frames)
         self.frames, self.aborted = 0, False
 

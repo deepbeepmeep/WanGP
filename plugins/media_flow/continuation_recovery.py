@@ -58,11 +58,13 @@ def merge_residual_continuations(
     undeleted_already_merged_paths: list[str] = []
     undeleted_newly_merged_paths: list[str] = []
     for continuation_path in continuation_paths:
+        if not output_paths.owns_continuation(output_path, continuation_path):
+            continue
         continuation_signature = process_metadata.make_continuation_signature(continuation_path)
         if continuation_signature is not None and process_metadata.continuation_signature_key(continuation_signature) in {process_metadata.continuation_signature_key(signature) for signature in known_signatures}:
             if os.path.isfile(continuation_path):
                 try:
-                    os.remove(continuation_path)
+                    output_paths.remove_continuation(output_path, continuation_path)
                 except OSError:
                     undeleted_already_merged_paths.append(continuation_path)
             continue
@@ -75,6 +77,8 @@ def merge_residual_continuations(
         elif audio_trim_seconds > 0.0:
             print(f"[MediaFlow] Residual merge: trimming {audio_trim_seconds:.6f}s from continuation audio and clamping merged segment audio to visible video duration")
         committed_signatures = process_metadata.append_merged_continuation_signature(known_signatures, continuation_signature)
+        if not output_paths.owns_continuation(output_path, continuation_path):
+            continue
         media.concat_video_segments(
             ffmpeg_path,
             [output_path, continuation_path],
@@ -96,7 +100,7 @@ def merge_residual_continuations(
         newly_merged_signatures = process_metadata.append_merged_continuation_signature(newly_merged_signatures, continuation_signature)
         if os.path.isfile(continuation_path):
             try:
-                os.remove(continuation_path)
+                output_paths.remove_continuation(output_path, continuation_path)
             except OSError:
                 undeleted_newly_merged_paths.append(continuation_path)
     return newly_merged_signatures, undeleted_already_merged_paths, undeleted_newly_merged_paths
@@ -122,6 +126,8 @@ def reconcile_frame_count_mismatch(
     already_merged_paths: list[str] = []
     known_signature_keys = {process_metadata.continuation_signature_key(signature) for signature in updated_signatures}
     for continuation_path in continuation_paths:
+        if not output_paths.owns_continuation(output_path, continuation_path):
+            continue
         continuation_signature = process_metadata.make_continuation_signature(continuation_path)
         continuation_signature_key = process_metadata.continuation_signature_key(continuation_signature) if continuation_signature is not None else None
         if continuation_signature_key in known_signature_keys:
@@ -180,7 +186,7 @@ def recover_residual_continuations(
     undeleted_already_merged_paths: list[str] = []
     for already_merged_path in already_merged_paths:
         try:
-            os.remove(already_merged_path)
+            output_paths.remove_continuation(output_path, already_merged_path)
         except OSError:
             undeleted_already_merged_paths.append(already_merged_path)
 

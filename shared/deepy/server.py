@@ -36,6 +36,7 @@ class Message(BaseModel):
     text: str = Field(min_length=1, max_length=100000)
     submission_id: str = Field(min_length=1, max_length=128)
     steering: bool = False
+    queue_only: bool = False
 
 
 class Control(BaseModel):
@@ -115,12 +116,16 @@ def create_app(service, *, token=None, auth=None, voice_language=None, https_por
     def state():
         return service.snapshot()
 
+    @app.get("/deepy_api/chat")
+    def current_chat():
+        return service.chat_snapshot()
+
     if service.workspace_viewer is not None:
         from shared.deepy.workspace_viewer_api import mount_workspace_viewer
         mount_workspace_viewer(app, service)
 
     @app.post('/deepy_api/workspaces/{action}')
-    def workspace_action(action: Literal['create', 'rename', 'delete', 'select'], payload: dict):
+    def workspace_action(action: Literal['create', 'rename', 'delete_preview', 'delete', 'select'], payload: dict):
         return service.workspace_control(action, payload)
 
     @app.get("/deepy_api/media/{media_id}/info")
@@ -242,7 +247,7 @@ def create_app(service, *, token=None, auth=None, voice_language=None, https_por
     def message(body: Message):
         if not body.text.strip():
             raise HTTPException(400, "The request is empty.")
-        queued = service.submit(body.text, body.submission_id, steering=body.steering)
+        queued = service.submit(body.text, body.submission_id, steering=body.steering, queue_only=body.queue_only)
         return {"submission_id": body.submission_id, "queued_for_restoration": queued}
 
     @app.post("/deepy_api/control")
@@ -258,14 +263,14 @@ def create_app(service, *, token=None, auth=None, voice_language=None, https_por
         session_epoch = service._session.chat_epoch
         with service._mutation_lock:
             service.prepare_media_workspace()
-            workspace_id = service.workspace_id
+            workspace_id = service.media_workspace_id(from_chat)
             output = Path(service.workspace_output_config(workspace_id)['save_path'])
         output.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix='.import-', dir=output) as directory:
             source = await save_upload(file, Path(directory), limit=1024 * 1024 * 1024, extensions=_IMAGE_EXTENSIONS | _VIDEO_EXTENSIONS | _AUDIO_EXTENSIONS | set(MESH_IMPORT_EXTENSIONS), preserve_filename=True)
             def add():
                 with service._mutation_lock:
-                    if service.workspace_id != workspace_id:
+                    if service.media_workspace_id(from_chat) != workspace_id:
                         raise ValueError('The workspace changed during upload. Please import the file again.')
                     if Path(source).suffix.lower() in MESH_IMPORT_EXTENSIONS:
                         path, reused = import_mesh_file(source, service.workspace_output_config(workspace_id)['mesh_save_path'])

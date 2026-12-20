@@ -1779,3 +1779,16 @@ class Nvfp4ColumnExperts(ExpertFormat):
 
 
 EXPERT_FORMATS = (Nvfp4RowExperts(), Nvfp4ColumnExperts())
+
+ROUTED_INT8_INPUT = False
+
+
+def routed_linear(module, ids, x_list):
+    """Row-packed experts. Keep full activation precision and decode only the selected rows."""
+    from . import routed_rows as rr
+    x = x_list.pop().contiguous()
+    fuse = module.can_fuse(x)
+    native = (fuse and rr._FP4_CONVERSION and "unpack" not in rr._DISABLED
+              and rr.dispatch.capability(x.device.index) in ((12, 0), (12, 1)))
+    table = None if native else _get_fp4_lut(x.device, torch.float32)
+    return module.project_rows(ids, x, None, table, x.new_empty(len(ids), module.n), fuse)

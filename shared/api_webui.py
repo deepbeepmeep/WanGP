@@ -303,7 +303,11 @@ class WebUIQueueProbe:
                     self._register_error(client_id, "Generation was cancelled", stage="cancelled")
                 return
             self._gen.setdefault("queue_errors", {})
-            self._gen["inline_queue"] = copy.deepcopy(self._manifest)
+            manifest = copy.deepcopy(self._manifest)
+            if self._job._webui_on_submit is not None:
+                self._job._webui_on_submit(manifest)
+                self._job._webui_on_submit = None
+            self._gen["inline_queue"] = manifest
             self._job._mark_webui_submission_ready()
             print(f"WanGP API queued client_ids={self._client_ids}")
             gradio_context = getattr(self._session, "_gradio_webui_context", None)

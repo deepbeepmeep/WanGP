@@ -76,6 +76,7 @@ def _lora_output(out, y, factor, scale, rank_first):
     return True
 
 
+_lora_output.device_scale = _lora_triton is not None
 offload.register_lora_output(_lora_output)
 if _triton is not None:  # the row stores of CUDA graph loops over row ranges (offload's RowSource preparation)
     from . import row_loop_triton as _row_loop_triton
@@ -389,7 +390,7 @@ def _swiglu_of_linear(layer, x):
     out, (y, factor, scale, rank_first) = split
     if _lora_triton.supported(out, y, factor, rank_first):
         return _lora_triton.swiglu_(out, y, factor, scale, rank_first)
-    out.addmm_(y, factor if rank_first else factor.T, beta=1, alpha=scale)
+    out.addmm_(y, factor if rank_first else factor.T, beta=1, alpha=offload.lora_schedule.scalar(scale))
     return swiglu([out])
 
 
@@ -415,7 +416,7 @@ def _lora_linear_residual_(layer, x, residual, scale):
     if _lora_residual_kernel[layer]:
         _lora_triton.residual_(residual, out, y, factor, lora_scale, rank_first, scale)
         return True
-    out.addmm_(y, factor if rank_first else factor.T, beta=1, alpha=lora_scale)
+    out.addmm_(y, factor if rank_first else factor.T, beta=1, alpha=offload.lora_schedule.scalar(lora_scale))
     residual.add_(out) if scale is None else residual.addcmul_(out, scale)
     return True
 
@@ -1195,24 +1196,46 @@ def matrix_rope(x_list, freqs):
     return output.add_(x).reshape(shape).to(dtype)
 
 
-def rounded_norm_rope_(x, rope, norm=None, *, interleaved=False, source=None):
+def rounded_rms_rope_(x, rope, norm, *, bias=None, rotated=None):
+    """Consume x, apply FP32 per-head RMSNorm and split-half rotation with rounding after each.
+    Return the rotated x for a query. With a separate, disjoint destination rotated, write the
+    rotation there and return the normalized, unrotated keys for the cache. Both x and rotated can be overwritten."""
+    out = x if rotated is None else rotated
+    weight = norm.weight
+    if (_triton is not None and cuda_inference(x) and x.ndim == 4 and x.size(-1) == 128 and 0 < x.numel() < 2**31
+            and x.is_contiguous() and out.is_contiguous() and out.shape == x.shape and out.dtype == x.dtype and out.device == x.device
+            and weight is not None and weight.shape == (128,) and weight.is_contiguous() and weight.device == x.device
+            and rope.shape == (1, x.size(1), 1, 64, 2) and rope.dtype == torch.float32 and rope.device == x.device and rope.is_contiguous()
+            and (bias is None or (bias.shape == (128,) and bias.device == x.device and bias.dtype == x.dtype and bias.is_contiguous()))
+            and choose("Rounded RMSNorm + RoPE", owned_triton=True)):
+        _triton.rounded_rope_(out, x, rope, False, bias, (weight, norm.eps, rotated is not None))
+        return x
+    raw = norm(x)
+    rounded_norm_rope_(out, rope, source=raw, bias=bias)
+    return out if rotated is None else raw
+
+
+def rounded_norm_rope_(x, rope, norm=None, *, interleaved=False, source=None, bias=None):
     """Native per-head norm, rounded to the projection dtype, then paired FP32 rotation into x; of source (same shape) instead of x when
-    given, x then only written."""
+    given, x then only written. Optional channel bias is added after rounding the rotation."""
     source = x if source is None else source
     if (x.ndim != 4 or rope.ndim != 5 or rope.device != x.device or rope.size(0) not in (1, x.size(0))
             or rope.size(1) != x.size(1) or rope.size(2) not in (1, x.size(2)) or rope.shape[-2:] != (x.size(3) // 2, 2)
             or x.size(3) % 2):
         raise ValueError("Expected a full rotary table for the projection's tokens, heads and channel pairs.")
     if (_triton is not None and cuda_inference(x, dtypes=(torch.bfloat16, torch.float16))
-            and x.shape[-1] in (32, 64, 128, 256) and x.stride(-1) == 1):
+            and x.shape[-1] in (32, 64, 128, 256) and x.stride(-1) == 1
+            and (bias is None or (bias.shape == (x.size(-1),) and bias.device == x.device and bias.dtype == x.dtype and bias.is_contiguous()))):
         normalized = source if norm is None else norm(source)
-        return _triton.rounded_rope_(x, normalized, rope, interleaved)
+        return _triton.rounded_rope_(x, normalized, rope, interleaved, bias)
     rows = max(1, (64 << 20) // (x.shape[0] * x.shape[2] * x.shape[3] * 4))
     for first in range(0, x.size(1), rows):
         part = source[:, first:first + rows]
         values = (part if norm is None else norm(part).to(x.dtype)).float()
         table = rope[:, first:first + rows]
         x[:, first:first + rows].copy_(paired_rope_(values, table[..., 0], table[..., 1], interleaved=interleaved))
+    if bias is not None:
+        x.add_(bias)
 
 
 def paired_rope_(x, cosine, sine, scratch=None, *, interleaved=False):

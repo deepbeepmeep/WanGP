@@ -279,25 +279,31 @@ class SolarHistory:
         def norm_v(value, group):
             _camera_(value, kv_matrices, self.frame_rows)
 
-        def join(which, current, head_range):
+        @attention_kit.rolling_prefix
+        def join(which, current, head_range, *, pack=None):
             heads = slice(head_range.start, head_range.stop)
             data, scales = bank[2 * (which - 1):2 * which] if self.q8 else (bank[which - 1], None)
-            visible = sum(rows.stop - rows.start for rows in self.reads)
-            joined = current.new_empty((current.shape[0], visible + current.shape[1], *current.shape[2:]))
-            offset = 0
-            for rows in self.reads:  # read before the write: the slot written may be the oldest chunk this pass still reads
-                stop = offset + rows.stop - rows.start
-                if self.q8:
-                    attention_kit.dequantize_q8_into(joined[:, offset:stop], data[None, rows, heads], scales[None, rows, heads])
-                else:
-                    joined[:, offset:stop].copy_(data[None, rows, heads])
-                offset = stop
+            joined = attention_kit.join_history(current, head_range, (data, scales), self.reads,
+                                                 rope=self.rotate_rope if which == 1 and self.rotate is not None else None,
+                                                 rotate=self.rotate, pack=pack)
+            fused = joined is not None
+            if not fused:
+                visible = sum(rows.stop - rows.start for rows in self.reads)
+                joined = current.new_empty((current.shape[0], visible + current.shape[1], *current.shape[2:]))
+                offset = 0
+                for rows in self.reads:  # read before the write: the slot written may be the oldest chunk this pass still reads
+                    stop = offset + rows.stop - rows.start
+                    if self.q8:
+                        attention_kit.dequantize_q8_into(joined[:, offset:stop], data[None, rows, heads], scales[None, rows, heads])
+                    else:
+                        joined[:, offset:stop].copy_(data[None, rows, heads])
+                    offset = stop
+                joined[:, offset:].copy_(current)
             if self.write is not None and self.q8:
                 attention_kit.quantize_q8_into(current, data[None, self.write, heads], scales[None, self.write, heads])
             elif self.write is not None:
                 data[None, self.write, heads].copy_(current)
-            joined[:, offset:].copy_(current)
-            if which == 1 and self.rotate is not None:
+            if which == 1 and self.rotate is not None and not fused:
                 _rotate_(joined[:, self.rotate], self.rotate_rope)
             return joined
 

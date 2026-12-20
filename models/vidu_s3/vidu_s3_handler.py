@@ -52,7 +52,16 @@ class family_handler:
 
     @staticmethod
     def query_retired_files(model_type):
-        return ["vidu_s3_avatar_mini_nvfp4_mixed.safetensors"] if model_type == "vidu_s3_avatar_mini_nvfp4" else []
+        if model_type == AVATAR_MINI:
+            return ["vidu_s3_avatar_mini_refiner_light.safetensors", "vidu_s3_avatar_mini_steps_v3.safetensors",
+                    "vidu_s3_avatar_mini_steps_v6.safetensors"]
+        if model_type not in ("vidu_s3_avatar_mini_nvfp4", "vidu_s3_avatar_mini_w4a8"):
+            return []
+        precision = model_type.rsplit("_", 1)[-1]
+        from .avatar_options import SLIM_ADAPTER
+        older = ["vidu_s3_avatar_mini_nvfp4_mixed.safetensors", SLIM_ADAPTER] if precision == "nvfp4" else []
+        older.append(f"vidu_s3_avatar_mini_slim_{precision}.safetensors")
+        return older + [f"vidu_s3_avatar_mini_refiner_{kind}_{precision}.safetensors" for kind in ("slim", "slim_v2", "slim_v3", "compact")]
 
     @staticmethod
     def query_family_maps():
@@ -134,7 +143,7 @@ class family_handler:
                                                "seconds": {"min": 0.5, "max": 20, "step": 0.5, "default": 3}, "max_references": 3}},
             # the backbone's blocks once the cache is full (its 25 audio tokens and small video chunks are launch-bound eager: 3x faster at 480p);
             # the refiner's at small sizes only (avatar_model.REFINER_GRAPH_FRAME_TOKENS)
-            "cuda_graphs": ["transformer", "transformer2"],
+            "cuda_graphs": ["transformer", "transformer2", "dac_encoder", "audio_encoder"],
             "streaming_output": True,  # each 0.5 s chunk is shown live (a video gallery item playing the stream), the recording is the output
             # Applied as each chunk is made, for both live view and the recording.
             "model_upsamplers": {"spatial": "realtime", "temporal": "realtime"},
@@ -164,6 +173,7 @@ class family_handler:
             "text_encoder_folder": TEXT_ENCODER_FOLDER,
             "text_encoder_URLs": [text_encoder_url(suffix) for suffix in ("bf16", "int8_convrot")],
             **video_configs(avatar=True),
+            "light_decoder_file": "vidu_s3_lightvae_decoder_dbm_bf16.safetensors",
         }
         extra_model_def.update(model_def)
         return merge_help(extra_model_def, VIDU_S3_AVATAR_HELP)
@@ -177,7 +187,9 @@ class family_handler:
     def query_model_files(computeList, base_model_type, model_def=None):
         model_def = model_def or {}
         avatar = base_model_type == AVATAR_MINI
+        step_adapter = (model_def.get("avatar_options") or {}).get("step_adapter") if avatar else None
         return [
+            *([{"repoId": VIDU_S3_REPO, "sourceFolderList": [""], "fileList": [[step_adapter]]}] if step_adapter else []),
             *([{"repoId": VIDU_S3_REPO, "sourceFolderList": ["vidu_s3"], "fileList": [["vidu_s3_dac_encoder_fp32.safetensors"]]},
                {"repoId": "DeepBeepMeep/Wan2.1", "sourceFolderList": ["wav2vec"], "fileList": [["config.json", "feature_extractor_config.json", "model.safetensors",
                 "preprocessor_config.json", "special_tokens_map.json", "tokenizer_config.json", "vocab.json"]]}] if avatar else []),
@@ -208,16 +220,7 @@ class family_handler:
             co_tenants = {name: [other for other in chunk_models if other != name] for name in chunk_models}
         else:
             co_tenants = edit_co_tenants(pipe, not model.full_decoder, kwargs.get("profile"), kwargs.get("vram_preload"))
-        plan = {"pipe": pipe, "coTenantsMap": co_tenants}
-        if base_model_type == AVATAR_MINI and kwargs.get("profile") == 4 and model.refinement != "full":
-            # At the small app sizes, reserve a fraction of the card for hot blocks. Deepy may be loading at this
-            # instant, so instantaneous free VRAM is unrelated to the room the avatar will have during its turn.
-            from mmgp import runtime
-            pixels = (model_def.get("avatar_options") or {}).get("pixels", 0)
-            if 0 < pixels <= 256 * 832:
-                budget = (runtime.vram_capacity() * 3 // 8) >> 20
-                plan["budgets"] = {"transformer": max(100, budget)}
-        return model, plan
+        return model, {"pipe": pipe, "coTenantsMap": co_tenants}
 
     @staticmethod
     def fix_settings(base_model_type, settings_version, model_def, ui_defaults):

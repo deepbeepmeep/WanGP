@@ -103,6 +103,17 @@
     animation: wangp-progress-pulse 6s var(--wangp-progress-steps, steps(15)) infinite;  /* by steps: a bar that moves at every frame takes GPU time from the generation it reports */
 }
 :root.wangp-gpu-page { --wangp-progress-steps: steps(60); }  /* a page drawn with a GPU (page_gpu.js): a picture costs less */
+/* Compact activity tracks in plugin toolbars use the same six-second clock. */
+.wangp-activity-track { overflow: hidden; }
+.wangp-activity-track > span { display: block; height: 100%; }
+.wangp-activity-track:not([aria-valuenow]) > span {
+    width: 16%;
+    animation: wangp-activity-sweep 6s var(--wangp-progress-steps, steps(15)) infinite alternate;
+}
+@keyframes wangp-activity-sweep { from { transform: translateX(0); } to { transform: translateX(525%); } }
+@media (prefers-reduced-motion: reduce) {
+    .wangp-activity-track:not([aria-valuenow]) > span { animation: none; margin: auto; }
+}
 .wangp-progress.compact { --progress-scale: 1; height: 72px; grid-template-rows: minmax(0, 1fr) 20px minmax(0, 1fr); gap: 3px; padding: 6px 8px; }
 .wangp-progress.compact .progress-track { width: 100%; }
 @media (max-width: 550px) {

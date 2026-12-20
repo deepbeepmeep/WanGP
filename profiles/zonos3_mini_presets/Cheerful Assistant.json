@@ -1,4 +1,4 @@
 {
-    "alt_prompt": "happy=3, chatty=1.5, lively=2",
+    "alt_prompt": "happy, chatty=1.5, lively=2",
     "help": "Friendly, upbeat conversational delivery."
 }

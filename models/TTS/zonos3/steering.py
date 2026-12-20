@@ -17,12 +17,14 @@ META = json.loads(Path(__file__).with_name("steering.json").read_text(encoding="
 RAW, HIDDEN = "raw", "attnres_source"
 CONTROLS = {control["id"]: control for control in META["controls"]}
 ACCENTS = {accent["id"]: accent for accent in META["accents"]}
-# Styles, written as inline cues ([happy], [sad 1.5]) or in Voice Controls: control values, scaled by the strength (1 = tested).
+# Style defaults for the release LM. The Studio mood landmarks were fitted on the edit
+# checkpoint, which needs larger doses (Zyphra/ZONOS3-Mini docs/guide.md, "Six moods").
+# Short exclamations can climb in pitch before the four-second release even starts.
 STYLES = {
     "neutral": ("Neutral", {}),
-    "happy": ("Happy", {"happy": 4}), "sad": ("Sad", {"sad": 6}), "angry": ("Angry", {"angry": 4}), "calm": ("Calm", {"calm": 4}),
-    "scared": ("Scared", {"scared": 10}), "confused": ("Confused", {"confused": 3}),
-    "excited": ("Excited", {"arousal": 3, "valence": 2}), "gloomy": ("Gloomy", {"valence": -3, "arousal": -2}),
+    "happy": ("Happy", {"happy": 1.6}), "sad": ("Sad", {"sad": 4}), "angry": ("Angry", {"angry": 1.6}), "calm": ("Calm", {"calm": 4}),
+    "scared": ("Scared", {"scared": 2}), "confused": ("Confused", {"confused": 1.2}),
+    "excited": ("Excited", {"arousal": 1.8, "valence": 1.2}), "gloomy": ("Gloomy", {"valence": -3, "arousal": -2}),
     "whisper": ("Whispered", {"projection": -1.2}), "loud": ("Loud", {"projection": 1.5}),
     "chatty": ("Chatty", {"chatty": 3}), "reading": ("Careful Reading", {"chatty": -3}),
     "lively": ("Lively", {"lively": 6}), "flat": ("Flat", {"lively": -6}), "hesitant": ("Hesitant", {"hesitant": 6}),
@@ -30,6 +32,9 @@ STYLES = {
 }
 STYLE_WORDS = {**{key: key for key in STYLES}, **{label.lower(): key for key, (label, _) in STYLES.items()}, "whispering": "whisper"}
 MAX_STRENGTH = 2.0
+# These directions share an arousal component. A combination like [happy, excited]
+# should blend them, or the extra push can turn a vowel into a sustained note.
+_HIGH_AROUSAL = {"happy", "angry", "scared", "confused", "excited", "lively", "loud"}
 # Emotion controls: a cue's emotion replaces the emotion of the Voice Controls instead of mixing with it.
 MOODS = {name for name, control in CONTROLS.items() if all(direction.split(".")[0] in ("mood", "emotions") for side in control["map"].values() for direction in side)}
 _ITEM = re.compile(r"^\s*([a-z_]+(?::[a-z_]+)?)\s*[=:]\s*([+-]?\d+(?:\.\d+)?)\s*$", re.IGNORECASE)
@@ -45,12 +50,13 @@ def _clip(name, value):
 def parse_controls(text, cue=False):
     """Voice Controls text, or the inside of an inline cue (cue=True) -> ({control id or accent:<id>: value}, {option: value}). Items
     are separated by commas: styles with an optional strength (`happy`, `sad 1.5`), control values (`happy=3, pace=-1,
-    accent:irish=1.5`) and, in Voice Controls, the options `conditioning=embedding`, `normalize=off`. Values add up, clipped to their
-    tested range. Cues take only the controls that can change within a take. Raises ValueError for anything else."""
+    accent:irish=1.5`) and, in Voice Controls, the options `conditioning=embedding`, `normalize=off`. Named styles share a strength
+    limit where their effects overlap. Exact values add in native units before clipping to the supported range.
+    Cues take only the controls that can change within a take. Raises ValueError for anything else."""
     where = f"Cue [{text}]" if cue else "Voice Controls"
     if cue and not text.strip():
         raise ValueError("Empty cue []: write a style such as [happy], or [neutral] to go back to the Voice Controls.")
-    values, options = {}, {}
+    values, options, styles = {}, {}, {}
     for item in re.split(r"[,;\n]", text or ""):
         item = item.strip()
         if not item:
@@ -70,7 +76,7 @@ def parse_controls(text, cue=False):
                                  + ", ".join(f"accent:{key}" for key in ACCENTS))
             if cue and not CONTROLS.get(name, {}).get("spannable"):
                 raise ValueError(f"{where}: {name} changes the voice itself and cannot change within a take: set it in Voice Controls.")
-            added = {name: float(match.group(2))}
+            values[name] = values.get(name, 0.0) + float(match.group(2))
         else:
             style = _STYLE.match(item.lower())
             key = STYLE_WORDS.get(style.group(1)) if style else None
@@ -80,9 +86,23 @@ def parse_controls(text, cue=False):
             strength = float(style.group(2) or 1)
             if strength > MAX_STRENGTH:
                 raise ValueError(f"{where}: the strength of {key} goes up to {MAX_STRENGTH:g}.")
-            added = {name: number * strength for name, number in STYLES[key][1].items()}
-        for name, number in added.items():
-            values[name] = values.get(name, 0.0) + number
+            styles[key] = styles.get(key, 0.0) + strength
+
+    # Only named styles use the strength curve. Exact controls (e.g. happy=3)
+    # retain their native units, even when combined with a style.
+    energy = sum(strength for key, strength in styles.items() if key in _HIGH_AROUSAL)
+    for key, strength in styles.items():
+        if key in _HIGH_AROUSAL and energy > 1:
+            # From normal to emphatic, increase the total by up to 25% in the requested proportions.
+            strength *= (1 + 0.25 * min(energy - 1, 1)) / energy
+        elif key == "hesitant" and strength > 1:
+            # Keep stretched syllables within the model's usual hesitation range.
+            strength = 1 + 0.25 * min(strength - 1, 1)
+        elif key in ("sad", "gloomy") and strength > 1:
+            # At the native maximum the model can stop before it produces speech.
+            strength = 1 + 0.5 * min(strength - 1, 1)
+        for name, number in STYLES[key][1].items():
+            values[name] = values.get(name, 0.0) + number * strength
     return {name: _clip(name, number) for name, number in values.items()}, options
 
 

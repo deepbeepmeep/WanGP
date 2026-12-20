@@ -257,6 +257,11 @@ def speech_intervals(path, *, start_time=0.0, duration=None, isolated=None, marg
     if completed.returncode:
         raise ValueError(f"Audio decoding failed: {completed.stderr.decode(errors='replace')[-1500:]}")
     samples = np.frombuffer(completed.stdout, dtype="<f4")
+    return speech_spans(samples, isolated=isolated, margin_db=margin_db, min_speech=min_speech, min_gap=min_gap)
+
+
+def speech_spans(samples, *, isolated=None, margin_db=9.0, min_speech=0.06, min_gap=0.15):
+    """Speech intervals in mono speech-band samples at SPEECH_RATE."""
     frames = samples[: len(samples) // SPEECH_FRAME * SPEECH_FRAME].reshape(-1, SPEECH_FRAME).astype(np.float64)
     if not len(frames):
         return []
@@ -289,8 +294,12 @@ def voice_pitch(path, *, start_time=0.0, duration=None):
     completed = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True)
     if completed.returncode:
         raise ValueError(f"Audio decoding failed: {completed.stderr.decode(errors='replace')[-1500:]}")
+    return median_pitch(np.frombuffer(completed.stdout, dtype="<f4"))
+
+
+def median_pitch(samples):
+    """Median pitch of mono low-pass filtered voice samples at SPEECH_RATE."""
     size = 1024
-    samples = np.frombuffer(completed.stdout, dtype="<f4")
     frames = samples[: len(samples) // size * size].reshape(-1, size).astype(np.float64)
     loud = frames[10 * np.log10(np.square(frames).mean(axis=1) + 1e-12) > -40]
     if len(loud) < 10:

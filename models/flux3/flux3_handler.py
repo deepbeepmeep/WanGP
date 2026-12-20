@@ -1,6 +1,7 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 import torch
 from shared.utils.hf import build_hf_url
+from models.moss_image import mossfet
 from .prompts import CLASSIC, EDIT, STRUCTURED, STRUCTURED_EDIT
 
 REPO = 'DeepBeepMeep/Flux3'
@@ -48,7 +49,7 @@ class family_handler:
     def query_model_def(base_model_type, model_def):
         distilled = base_model_type == 'flux3_klein'
         settings = '16 steps, no CFG' if distilled else '50 steps, guidance_scale=3.5. The AnyFlow 2.0 accelerator profile generates images from text in four steps at guidance 1'
-        return {
+        return mossfet.with_choice({
             'image_outputs': True, 'device_explicit': True, 'cuda_graphs': ['transformer'],
             'skip_prompt_template': True, 'preserve_empty_prompt_lines': True,
             'group': 'flux3', 'profiles_dir': [base_model_type], 'inference_steps': True,
@@ -74,12 +75,17 @@ class family_handler:
             'text_prompt_enhancer_instructions': CLASSIC, 'image_prompt_enhancer_instructions': EDIT,
             'text_prompt_enhancer_instructions1': STRUCTURED, 'image_prompt_enhancer_instructions1': STRUCTURED_EDIT,
             'text_prompt_enhancer_max_tokens1': 4096, 'image_prompt_enhancer_max_tokens1': 4096,
-        }
+        })
 
     @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
-        return [{'repoId': REPO, 'sourceFolderList': [TEXT_FOLDER, 'flux3'],
-                 'fileList': [['config.json', 'tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja'], ['flux2-vae.safetensors']]}]
+        tokenizer = {'repoId': REPO, 'sourceFolderList': [TEXT_FOLDER],
+                     'fileList': [['config.json', 'tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja']]}
+        if (model_def or {}).get('mossfet'):
+            return [tokenizer, *mossfet.files(model_def)]
+        tokenizer['sourceFolderList'].append('flux3')
+        tokenizer['fileList'].append(['flux2-vae.safetensors'])
+        return [tokenizer]
 
     @staticmethod
     def load_model(model_filename, model_type, base_model_type, model_def, text_encoder_filename=None, save_quantized=False, dtype=torch.bfloat16, **kwargs):

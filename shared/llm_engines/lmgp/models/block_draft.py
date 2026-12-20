@@ -7,6 +7,7 @@ contains only verified target features, never rejected proposal states.
 from __future__ import annotations
 
 import math
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -233,7 +234,9 @@ class BlockDraft(nn.Module):
         self.head, self.draft_vocab_size = head, head.row_count
         self._proposal_graph = None
 
-    def prepare_cache(self, max_length, device, dtype):
+    def prepare_cache(self, max_length, device, dtype, *, graph_owner=None):
+        # The runner suspends the drafter's pools with its own. The model can outlive that runner.
+        self._graph_owner = weakref.ref(graph_owner) if graph_owner is not None else None
         self._append_graphs.clear()
         self._append_graph_pool = None
         # Preserve the drafter's checkpoint precision independently of the target.
@@ -281,7 +284,11 @@ class BlockDraft(nn.Module):
         self._positions[:keep] = self._positions[rows - keep:rows].clone()
         self._offset = self._length - keep
 
+    def _new_graph(self):
+        return cuda_graphs.Graph(self._graph_owner() if self._graph_owner is not None else None)
+
     def release_sequence_state(self):
+        self._graph_owner = None
         self._append_graphs.clear()
         self._append_graph_pool = None
         self._proposal_graph = None
@@ -326,7 +333,7 @@ class BlockDraft(nn.Module):
                 inputs.copy_(features)
                 fixed_positions.copy_(positions)
                 self._append_context_tensors(inputs, fixed_positions, indices)
-                graph = cuda_graphs.Graph()
+                graph = self._new_graph()
                 # recorded on MMGP's capture stream, whose cuBLAS workspaces exist already: made during a capture on another stream, one would sit in the graph's pool and keep it for the process
                 with torch.cuda.graph(graph, pool=self._append_graph_pool, stream=cuda_graphs.capture_stream(torch.cuda.current_device()), capture_error_mode="thread_local"):
                     self._append_context_tensors(inputs, fixed_positions, indices)
@@ -412,7 +419,7 @@ class BlockDraft(nn.Module):
             if not settled:
                 return self._forward_block(ids, positions, embedding, output)
             self._forward_block(ids, positions, embedding, output)
-            graph = cuda_graphs.Graph()
+            graph = self._new_graph()
             with torch.cuda.graph(graph, stream=cuda_graphs.capture_stream(torch.cuda.current_device()), capture_error_mode="thread_local"):
                 hidden, logits = self._forward_block(ids, positions, embedding, output)
             self._proposal_buffers = (ids, positions, hidden, logits)

@@ -178,7 +178,7 @@ def _advance_spans(span: tuple[bool, bool, bool], text: str) -> tuple[bool, bool
     return fence, inline, quote
 
 
-_HELD_STATE = ("kv_cache", "kv_cache_scales", "kv_cache_mins", "kv_overlay", "kv_overlay_scales")  # the runtime buffers suspend_runtime gives back
+_HELD_STATE = ("kv_cache", "kv_cache_scales", "kv_cache_mins", "kv_overlay", "kv_overlay_scales", "kv_index_pool")  # the runtime buffers suspend_runtime gives back
 
 
 def _held_zeros(shape, dtype, device):
@@ -422,7 +422,7 @@ class ModelRunner:
         if not self.mmgp_graphs or self.enforce_eager:
             return
         from mmgp import cuda_graphs
-        tensors = [getattr(self, name, None) for name in ("kv_cache", "kv_cache_scales", "kv_cache_mins", "kv_overlay", "kv_overlay_scales", "kv_index_pool")]
+        tensors = self._held_state()
         for graph_vars in (getattr(self, "graph_vars", None) or {}, *(getattr(self, "speculative_graph_vars", None) or {}).values(), getattr(self, "_tree_graph_vars", None) or {},
                            *(getattr(self, "prompt_graph_vars", None) or {}).values()):
             tensors.extend(graph_vars.values())
@@ -507,8 +507,8 @@ class ModelRunner:
 
     def _capture_target_stages(self, slot_mapping: torch.Tensor, context_lens: torch.Tensor, block_tables: torch.Tensor, overlay_mapping: torch.Tensor, overlay_base: torch.Tensor,
                                ring_start: torch.Tensor) -> None:
-        """MMGP mode, the model in VRAM: the decoding passes run once on dummy pages (as the engine's own graphs are captured), which
-        records their MMGP graphs before the first request instead of during its decoding."""
+        """Prepare MMGP decoding buffers. A resident model records its decoding passes on dummy pages unless it opts
+        into first-use capture after the prompt has established expert placement."""
         from mmgp import allocator, runtime
         for rows, graph_vars in [(self.graph_bs[-1], self.graph_vars), *self.speculative_graph_vars.items()]:
             self._draft_feature_buffer(graph_vars, rows, register=False)  # all made before the state is registered once
@@ -518,6 +518,19 @@ class ModelRunner:
             for graph_vars in self.speculative_graph_vars.values():  # the logits of the verification windows too: a buffer made at a window's first pass registers the state again, which drops the model's graphs
                 with allocator.pool_allocations(self._state_pool):  # (with the sequence state: out of VRAM while the runtime is suspended)
                     graph_vars["verify_logits"] = torch.empty_like(self.model.output(graph_vars["outputs"]))
+        if getattr(self.model, "_lm_engine_capture_on_demand", False):
+            # One eager pass starts MMGP's preload plan before the prompt. Capture each decoding shape on its first real use,
+            # with the expert placement of that pass. ensure_runtime_ready registers state after this initialization.
+            if runtime.weights_resident(self.model):
+                set_context(False, slot_mapping=slot_mapping[:1], context_lens=context_lens[:1], block_tables=block_tables[:1],
+                            overlay_mapping=overlay_mapping[:1], overlay_base=overlay_base[:1], ring_start=ring_start[:1])
+                try:
+                    self.model(input_ids=self.graph_vars["input_ids"][:1], positions=self.graph_vars["positions"][:1])
+                finally:
+                    reset_context()
+                    if getattr(self.model, "_block_draft", False):
+                        self.model._draft_features = None
+            return
         self._register_graph_state()
         if not runtime.weights_resident(self.model):
             return  # the runs of resident blocks change with the dynamic preload: their graphs are recorded as they run
@@ -840,7 +853,8 @@ class ModelRunner:
                 prepare(self.config.max_num_seqs, runtime_device, self.dtype)
         mtp = getattr(self.model, "mtp", None)
         if mtp is not None and bool(getattr(self.model, "_prompt_enhancer_speculative_decoding", False)):
-            mtp.prepare_cache(self.config.max_model_len, self._get_runtime_device(), self.dtype)
+            graph_options = {"graph_owner": self} if getattr(self.model, "_block_draft", False) else {}
+            mtp.prepare_cache(self.config.max_model_len, self._get_runtime_device(), self.dtype, **graph_options)
             max_num_blocks = (self.config.max_model_len + self.block_size - 1) // self.block_size
             for module in self._get_kv_cache_modules():
                 prepare = getattr(module, "prepare_speculative_metadata", None)
@@ -1301,7 +1315,8 @@ class ModelRunner:
         """The paged cache of indexed attention (attention_indexed): a row per block of tokens, per layer."""
         indexed = [module for module in modules if hasattr(module, "index_pool")]
         if indexed:
-            self.kv_index_pool = torch.zeros(len(indexed), self.config.num_kvcache_blocks + 1, self.block_size // indexed[0].ratio, indexed[0].index_dim, device=runtime_device, dtype=torch.bfloat16)  # one more page for writes that land nowhere
+            shape = (len(indexed), self.config.num_kvcache_blocks + 1, self.block_size // indexed[0].ratio, indexed[0].index_dim)  # one more page for writes that land nowhere
+            self.kv_index_pool = _held_zeros(shape, torch.bfloat16, runtime_device)
 
     def _bind_kv_modules(self, modules) -> None:
         config, layout = self.config, self.kv_layout
@@ -1497,6 +1512,8 @@ class ModelRunner:
                   for _name, tensor, axis in page_tensors]
         for module in self._get_kv_cache_modules():
             module.k_cache = module.v_cache = torch.empty(0, device="cpu")
+            if hasattr(module, "index_pool"):
+                module.index_pool = None
             if config.kv_cache_int8:
                 module.k_scale = module.v_scale = torch.empty(0, device="cpu")
                 module.k_min = module.v_min = None

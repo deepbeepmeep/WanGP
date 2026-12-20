@@ -34,13 +34,23 @@ from mmgp import allocator, auto_preload, cuda_graphs, offload, runtime
 
 from shared import sparge_core
 from shared.attention import get_default_attention_mode, pay_attention, sage_staged, sage_attention_mask, launch_waves, fp4_geometry, dense_staged, kv_first_staged, owned_query_staged, prefix_staged, cudnn_pays
-from shared.kernels import dispatch, ops
+from shared.kernels import dispatch, kernel_policy, ops
 from shared.llm_engines.lmgp.layers import kv_formats
 
 try:
     from shared.kernels import kv_prefix_triton as _kv_triton
 except ImportError:  # Triton not installed: the PyTorch paths
     _kv_triton = None
+
+try:
+    from shared.kernels import kv_join_triton as _join
+except ImportError:
+    _join = None
+
+try:
+    from shared.kernels import kv_history_triton as _history
+except (ImportError, OSError, RuntimeError):
+    _history = None
 
 CHUNKER_CONFIG_KEY = "inputs_chunker"  # Smart Inputs Chunker (Performance tab): "off", "auto", "on", "extreme"
 CHUNKER_CHOICES = [("Off", "off"), ("Auto: only when the VRAM would run short with the model's weights streamed from RAM (Extreme if it must)", "auto"), ("Standard: always, at the best speed for the VRAM saved", "on"),
@@ -590,114 +600,330 @@ def _kernels_eligible(out):
             and dispatch.cuda_inference(out, dtypes=(torch.bfloat16, torch.float16), capability_floor=(7, 5)))
 
 
-def quantize_q8(x):
-    """x (batch, tokens, ..., channels) in the q8 format: (int8 data, FP16 scales (..., channels // 32)), each group of 32 channels
-    scaled by max|x| / 127 (that of kv_formats.Q8)."""
-    data = torch.empty(x.shape, dtype=torch.int8, device=x.device)
+def store_cache_run(x, data, scales, rows, staging):
+    """Pack a contiguous run of [tokens, heads, dim] into a symmetric cache.
+    rows is an ascending unit-stride range that fits, or starts at capacity to discard.
+    Both paths use the device-side offset, including on CUDA graph replay."""
+    fmt = kv_formats.record_format(data, x.size(-1))
+    start = rows[:1]
+    if fmt.try_store_run(x[None], data[None], scales[None], start, use_triton=_kv_triton is not None):
+        return
+    temp, factors = (t[:len(x)] for t in staging)
+    fmt.quantize_into(x[None], temp[None], factors[None], use_triton=_kv_triton is not None)
+    # No spare capacity or host-side decision. A discarded run copies the
+    # original prefix back to itself, using the caller's existing scratch.
+    keep = start < len(data)
+    indices = rows.remainder(len(data))
+    for target, source in ((data, temp), (scales, factors)):
+        torch.where(keep, source, target[:len(x)], out=source)
+        target.index_copy_(0, indices, source)
+
+
+def _quantize_cache(x, fmt):
+    if isinstance(x, list):
+        x = dispatch.take(x)
+    if x.shape[-1] % GROUP:
+        raise ValueError("KV cache requires a head dimension divisible by 32.")
+    data = torch.empty((*x.shape[:-1], fmt.width(x.shape[-1])), dtype=fmt.dtype, device=x.device)
     scales = torch.empty((*x.shape[:-1], x.shape[-1] // GROUP), dtype=torch.float16, device=x.device)
-    _quantize_q8_torch(x, data, scales)
+    fmt.quantize_into(x, data, scales, use_triton=_kv_triton is not None)
     return data, scales
 
 
-def quantize_q8_into(x, data, scales):
-    """Store projected rows (batch, tokens, heads, channels) directly in a strided cache or a slice of heads."""
-    if x.numel() and x.ndim == 4 and all(t.stride(-1) == 1 for t in (x, data, scales)) and _kernels_eligible(x):
-        return _kv_triton.quantize_q8_into(x, data, scales)
-    _quantize_q8_torch(x, data, scales)
-
-
-def _quantize_q8_torch(x, data, scales):
-    for start in range(0, x.shape[1], _Q8_ROWS):
-        stop = start + _Q8_ROWS
-        part = x[:, start:stop].float().unflatten(-1, (-1, GROUP))
-        scale = part.abs().amax(-1).div_(127).clamp_min_(1e-8)
-        data[:, start:stop] = torch.div(part, scale.unsqueeze(-1)).round_().clamp_(-127, 127).flatten(-2)  # part may be x itself (FP32)
-        scales[:, start:stop] = scale
-        del part, scale
+def quantize_q8(x):
+    """Q8 data with the LM cache's FP16 scale per group of 32 channels."""
+    return _quantize_cache(x, kv_formats.Q8)
 
 
 _q8 = quantize_q8
 
 
+def quantize_q8_into(x, data, scales):
+    return kv_formats.Q8.quantize_into(x, data, scales, use_triton=_kv_triton is not None)
+
+
 def quantize_q4(x):
-    """The LM engines' symmetric q4_0 format: two channels per byte and one FP16 scale per 32 channels."""
-    if x.shape[-1] % GROUP:
-        raise ValueError("Q4 KV cache requires a head dimension divisible by 32.")
-    fmt = kv_formats.FORMATS["q4_0"]
-    data = torch.empty((*x.shape[:-1], fmt.width(x.shape[-1])), dtype=fmt.dtype, device=x.device)
-    scales = torch.empty((*x.shape[:-1], x.shape[-1] // GROUP), dtype=torch.float16, device=x.device)
-    quantize_q4_into(x, data, scales)
-    return data, scales
+    """Symmetric q4_0, two channels per byte and one FP16 scale per 32 channels."""
+    return _quantize_cache(x, kv_formats.FORMATS["q4_0"])
 
 
 def quantize_q4_into(x, data, scales):
-    """Write packed q4_0 and FP16 scales directly into the caller's cache or staging buffers."""
-    if x.shape[-1] % GROUP:
-        raise ValueError("Q4 KV cache requires a head dimension divisible by 32.")
-    if x.numel() and x.ndim == 4 and all(t.stride(-1) == 1 for t in (x, data, scales)) and _kernels_eligible(x):
-        return _kv_triton.quantize_q4_into(x, data, scales)
-    fmt = kv_formats.FORMATS["q4_0"]
-    for start in range(0, x.shape[1], _Q8_ROWS):
-        stop = start + _Q8_ROWS
-        part, scale, _ = kv_formats.quantize_heads(x[:, start:stop], fmt)
-        data[:, start:stop], scales[:, start:stop] = part, scale
-        del part, scale
+    return kv_formats.FORMATS["q4_0"].quantize_into(x, data, scales, use_triton=_kv_triton is not None)
 
 
-def masked_suffix_attention(q, k, v, suffix_k, suffix_v, suffix_valid, owned=False):
-    """Attention of q (tokens, heads, head_dim) over the keys / values k, v (rows, heads, head_dim) and those of a suffix, suffix_k / suffix_v
-    (padded conditioning, e.g. a caption in a buffer of a fixed size), of which only the rows where suffix_valid (bool, one per suffix row, on
-    the GPU) holds are attended. The shapes stay the same whatever the suffix's real length, so that CUDA graphs keep one graph. With
-    SageAttention 2: two staged passes sharing k's smoothing mean (k unmasked, with the kernels of the plain attention, the suffix with its
-    key mask), merged by their log-sum-exp; otherwise one masked attention. owned: the caller's keys may be changed (the smoothing's in place
-    subtraction); otherwise those the kernels would change are copied first."""
+def rolling_prefix(callback):
+    """The prefix accepts pack= from the kit. Pass it to join_history and return its result
+    untouched after committing any writes. A callback requiring the joined rows can omit it."""
+    callback.rolling_history = True
+    return callback
+
+
+_PackedHistory = namedtuple("_PackedHistory", "projection mean")
+
+
+def _pack_history(pack, current, heads, record, reads, rope, rotate, interleaved, extra, insert, at, bias=None, *, shared_mean=False):
+    """Both passes read the borrowed bank before any overlapping write by the caller."""
+    if (_history is None or _join is None or not reads or not kernel_policy.allow_approximate()
+            or not _kernels_eligible(current)):
+        return None
+    core, settings, key = pack
+    layout = _joined_layout(core, settings)
+    bits = _kv_triton._bits(current)
+    if layout is None or (bits and (layout != _join.SAGE1 or (key and not core._bits_input(current)))):
+        return None
+    if key:
+        if (settings.get("k_mean") is not None or (bias is not None and
+                (rope is None or bias.shape != (current.size(-1),) or bias.device != current.device
+                 or bias.dtype != current.dtype or not bias.is_contiguous()))):
+            return None
+    elif layout in (_join.SAGE1, _join.BLOCK):
+        if settings.get("scale_v"):
+            return None
+    elif (settings.get("smooth_v") or (layout != _join.SAGEGP and settings.get("pv_accum_dtype") != "fp32+fp16")
+          or dispatch.capability(current.device.index) < (8, 9)):
+        return None
+    result = _history.join(current, heads, record, reads, rope, rotate, interleaved and rope is not None,
+                           extra, insert, at, pack=(key, layout), bias=bias, bits=bits,
+                           shared_mean=shared_mean, v_bits_limit=core._V_BITS_MAX_TOKENS if bits else 0)
+    if result is None:
+        return None
+    dispatch.choose("Packed Rolling Keys" if key else "Packed Rolling Values", owned_triton=True)
+    if not key:
+        return _PackedHistory(result, None)
+    data, scale, mean = result
+    if layout == _join.SAGEGP:
+        return _PackedHistory([(data, scale[0])], mean)
+    if layout == _join.SAGE1:
+        return _PackedHistory(core.prefix_k(data, scale[None], range(current.size(2)), 1), mean[0])
+    return _PackedHistory((data, scale), mean)
+
+
+def join_history(current, heads, record, reads, *, rope=None, rotate=slice(None), interleaved=False, extra=None, insert=0, at=None, out=None, pack=None):
+    """Gather a rolling history and the current rows, optionally inserting another record at a logical row.
+    Records are (data, scale or None), plus a third minimum plane for asymmetric formats, in full-head storage. Read before committing any overlapping slots.
+    In a CUDA graph loop, at=(counter, head_step, turns) addresses the banks at the current turn. current and the
+    optional non-aliasing out are scratch for one turn. Only equal-sized groups share a loop.
+    Direct packing needs a loop with allocations enabled for its statistics and packed outputs.
+    With pack= from a rolling_prefix callback, a supported core can receive a packed result instead
+    of the 16-bit join. Return it unchanged. None keeps the caller's ordinary join.
+    """
+    if pack is not None and out is None:
+        result = _pack_history(pack, current, heads, record, reads, rope, rotate, interleaved, extra, insert, at)
+        if result is not None:
+            return result
+    if _history is None or not reads or not _kernels_eligible(current):
+        return None
+    joined = _history.join(current, heads, record, reads, rope, rotate, interleaved and rope is not None, extra, insert, at, out,
+                           bits=_kv_triton._bits(current))
+    if joined is not None:
+        dispatch.choose("Rolling KV History", owned_triton=True)
+    return joined
+
+
+def _joined_layout(core, settings):
+    """Match the actual staged core, including Sage2's per-block capture fallback. No device-name guesses."""
+    from shared import attention
+    if settings.get("padded_dim"):
+        return None
+    if core is attention.sage2_core:
+        return {"per_warp": _join.WARP, "per_thread": _join.THREAD, "per_block": _join.BLOCK}.get(settings["qk_quant_gran"])
+    if core is attention.sage1_core:
+        return _join.SAGE1
+    if getattr(core, "joined_hnd", False):
+        return _join.SAGEGP
+    return None
+
+
+def _direct_prefix(core, settings, data, scales, x, key, rope=None, bias=None, *, shared_mean=False):
+    """The core's packed projection and, for K, the mean to share with any masked suffix. None keeps the ordinary joined path."""
+    if (_join is None or data.size(1) < 512 or data.size(1) < x.size(1) // 4
+            or not _kernels_eligible(x) or not _join.supported(data, scales, x)):
+        return None
+    layout = _joined_layout(core, settings)
+    if layout is None:
+        return None
+    bits = _kv_triton._bits(x)
+    if layout == _join.SAGEGP and x.size(0) != 1:
+        return None
+    if key:
+        # Parallel sums can round differently from token_mean. Keep its exact reduction in strict mode.
+        if (not kernel_policy.allow_approximate() or settings.get("k_mean") is not None
+                or (layout == _join.SAGE1 and (x.size(0) != 1 or (bits and not core._bits_input(x))))
+                or (bits and layout != _join.SAGE1)
+                or (rope is not None and (rope.shape != (1, data.size(1), 1, x.size(-1) // 2, 2)
+                                         or rope.device != x.device or rope.dtype != torch.float32 or not rope.is_contiguous()))
+                or (bias is not None and (rope is None or bias.shape != (x.size(-1),) or bias.device != x.device
+                                         or bias.dtype != x.dtype or not bias.is_contiguous()))):
+            return None
+        dispatch.choose("Packed Prefix Keys", owned_triton=True)
+        k, scale, mean = _join.pack_k(data, scales, x, layout, rope, bias, bits=bits, shared_mean=shared_mean)
+        if layout == _join.SAGEGP:
+            return [(k, scale[0])], mean
+        if layout == _join.SAGE1:
+            return core.prefix_k(k, scale[None], range(x.size(2)), 1), mean[0]
+        return (k, scale), mean
+    if layout in (_join.SAGE1, _join.BLOCK):
+        if settings.get("scale_v"):
+            return None
+        keep_bits = layout == _join.SAGE1 and bits and x.size(1) + data.size(1) <= core._V_BITS_MAX_TOKENS
+        dispatch.choose("Packed Prefix Values", owned_triton=True)
+        return _join.pack_v(data, scales, x, bits=bits, dtype=x.dtype if keep_bits else torch.float16)
+    if (not kernel_policy.allow_approximate() or settings.get("smooth_v")
+            or (layout != _join.SAGEGP and settings.get("pv_accum_dtype") != "fp32+fp16")
+            or dispatch.capability(x.device.index) < (8, 9)):
+        return None
+    dispatch.choose("Packed Prefix FP8 Values", owned_triton=True)
+    return _join.pack_v(data, scales, x, fp8=True, hnd=layout == _join.SAGEGP)
+
+
+def _cached_projection(core, settings, prefix, group, x, key):
+    bounds = slice(group.start, group.stop)
+    data, scale = (prefix.k, prefix.k_scale) if key else (prefix.v, prefix.v_scale)
+    return _direct_prefix(core, settings, data[:, :, bounds], scale[:, :, bounds], x, key)
+
+
+def _suffix_history(plain, k, v, packed_history, suffix_k=None, suffix_v=None):
+    """Assemble [references, history, live] in the core's format. Only an unsupported
+    projection needs temporary 16-bit rows. The legacy three-tuple already reserves them."""
+    prefix, rope, bias = packed_history[:3]
+    compact = len(packed_history) == 4
+    references = packed_history[3] if compact else 0
+    # Separate, already projected references can feed the packers directly.
+    # Integer counts are the original layout, with references at the front of k/v.
+    separate = isinstance(references, tuple)
+    rows = prefix.k.size(1)
+    if separate:
+        ref_k, ref_v = references
+        refs, first = len(ref_k), 0
+    else:
+        refs, first = references, references if compact else rows
+        ref_k, ref_v = (k[:refs], v[:refs]) if refs else (None, None)
+    packed_k = packed_v = None
+    if plain is not None:
+        if refs:
+            heads = range(k.size(1))
+            span = [slice(0, rows)]
+            packed_k = _pack_history((*plain, True), k[None, first:], heads, (prefix.k[0], prefix.k_scale[0]), span,
+                                     rope, slice(refs, refs + rows), False, (ref_k, None), 0, None, bias, shared_mean=True)
+            result = _pack_history((*plain, False), v[None, first:], heads, (prefix.v[0], prefix.v_scale[0]), span,
+                                   None, slice(None), False, (ref_v, None), 0, None)
+            if result is not None:
+                packed_v = result.projection
+        else:
+            packed_k = _direct_prefix(*plain, prefix.k, prefix.k_scale, k[None, first:], True, rope, bias, shared_mean=True)
+            packed_v = _direct_prefix(*plain, prefix.v, prefix.v_scale, v[None, first:], False)
+
+    def room(tensor, reference, suffix):
+        if not compact:
+            return tensor
+        end = refs + rows + len(tensor) - first
+        out = tensor.new_empty((end + (0 if suffix is None else len(suffix)), *tensor.shape[1:]))
+        if refs:
+            out[:refs].copy_(reference)
+        out[refs + rows:end].copy_(tensor[first:])
+        if suffix is not None:
+            out[end:].copy_(suffix)
+        return out
+
+    if packed_k is None:
+        k = room(k, ref_k, suffix_k)
+        rotated_prefix_into(k[None, refs:refs + rows], prefix.k, prefix.k_scale, rope, bias)
+    if packed_v is None:
+        v = room(v, ref_v, suffix_v)
+        dequantize_prefix_into(v[None, refs:refs + rows], prefix.v, prefix.v_scale)
+    return k, v, packed_k, packed_v
+
+
+def masked_suffix_attention(q, k, v, suffix_k, suffix_v, suffix_valid, owned=False, packed_history=None, *, borrowed_suffix=False):
+    """Attend an unmasked body and padded conditioning with one shared smoothing mean and a base-2 LSE merge.
+    With packed_history=(KVPrefix, rope, bias, references), the caller omits history from k/v. Pass the count of leading
+    references or a borrowed (reference_k, reference_v) pair omitted from k/v. borrowed_suffix protects persistent caption keys.
+    A three-tuple still uses the first prefix rows of k/v as reserved, unwritten scratch.
+    Keys are rotated only while reading them. The stored cache is always borrowed. owned allows changing live keys."""
     from shared import attention as attention_module
-    core, mode = attention_module.sage2_core, str(offload.shared_state.get("_attention", ""))
+    mode = str(offload.shared_state.get("_attention", ""))
+    dim, heads = q.size(-1), q.size(1)
     plain = masked = None
-    if core is not None and q.is_cuda and mode.startswith("sage") and attention_module.sageattn_attention_mask_support_reason(device=q.device) is None:
-        scale_v = offload.shared_state.get("_sage_v_scaling", False)
-        plain, masked = core.staged_settings(q.device, False, scale_v, q.shape[-1]), core.staged_settings(q.device, True, scale_v, q.shape[-1])
-    if plain is None or masked is None:
-        keep = torch.cat((torch.ones(k.shape[0], dtype=torch.bool, device=q.device), suffix_valid))[None, None]
-        return pay_attention([q[None], torch.cat((k, suffix_k))[None], torch.cat((v, suffix_v))[None]], attention_mask=keep)[0]
-    from shared.kernels.token_mean import token_mean
-    mean = token_mean(k[None], 1).float()[:, 0]  # (1, heads, head_dim): the mean the plain attention would subtract
-    plain, masked = {**plain, "k_mean": mean}, {**masked, "k_mean": mean}
-    keep = lambda key, settings: key if owned or settings["qk_quant_gran"] == "per_warp" else key.clone()  # (per_warp subtracts as it quantizes)
+    if q.is_cuda and mode in ("sage", "sage2"):
+        masked = sage_staged(q.device, dim, masked=True, dtype=q.dtype)
+        if masked is not None:
+            plain = sage_staged(q.device, dim, dtype=q.dtype)
+            if plain is not None and plain[0] is attention_module.sage1_core and not plain[0].prefix_supported(plain[1], q.device, q.dtype):
+                plain = None
+            if plain is not None and masked[0] is not plain[0]:
+                plain = None
+            if plain is not None:
+                plain = attention_module.joined_prefix_staged(plain, q.device, q.dtype, len(q), heads, k.size(1), dim, 1)
+    ready = plain is not None and masked is not None
+    packed_k = packed_v = None
+    if not ready and packed_history is not None and len(packed_history) == 4:
+        # Assemble straight into the masked input on SDPA and other unstaged backends.
+        # A separate cat here would retain a second full history during attention.
+        k, v, _, _ = _suffix_history(None, k, v, packed_history, suffix_k, suffix_v)
+    else:
+        if packed_history is not None:
+            k, v, packed_k, packed_v = _suffix_history(plain if ready else None, k, v, packed_history)
+        if not ready:
+            k, v = torch.cat((k, suffix_k)), torch.cat((v, suffix_v))
+    if not ready:
+        keep = torch.cat((torch.ones(len(k) - len(suffix_k), dtype=torch.bool, device=q.device), suffix_valid))[None, None]
+        return pay_attention([q[None], k[None], v[None]], attention_mask=keep)[0]
+    core, settings = plain
+    mask_core, mask_settings = masked
+    # Both launches borrow Q. Capture the reference before staged_attention
+    # consumes the list. A redirected Precise body can have a different layout.
+    same_query = core is mask_core and settings == mask_settings
+    mean = packed_k[1] if packed_k is not None else core.prefix_mean(k[None])
+    settings, mask_settings = {**settings, "k_mean": mean}, {**mask_settings, "k_mean": mean}
+
+    def keep(key, options, borrow=False):
+        return key if (owned and not borrow) or options.get("qk_quant_gran") == "per_warp" else key.clone()
+
     query = q[None].contiguous()
-    out = torch.empty_like(query)
-    packed = [core.staged_quantize_q(query, plain), core.staged_quantize_k([keep(k[None], plain)], plain), core.staged_quantize_v([v[None]], plain)]
-    out, lse = core.staged_attention(out, packed, plain, return_lse=True)
-    packed = [core.staged_quantize_q(query, masked), core.staged_quantize_k([keep(suffix_k[None], masked)], masked), core.staged_quantize_v([suffix_v[None]], masked)]
-    other, other_lse = core.staged_attention(torch.empty_like(query), packed, masked, suffix_valid.view(1, 1, 1, -1), return_lse=True)
+    packed = [core.staged_quantize_q(query, settings),
+              packed_k[0] if packed_k is not None else core.staged_quantize_k([keep(k[None], settings)], settings),
+              packed_v if packed_v is not None else core.staged_quantize_v([v[None]], settings)]
+    del packed_k, packed_v, k, v
+    suffix_q = packed[0] if same_query else None
+    out, lse = core.staged_attention(torch.empty_like(query), packed, settings, return_lse=True)
+    packed = [suffix_q if same_query else mask_core.staged_quantize_q(query, mask_settings),
+              mask_core.staged_quantize_k([keep(suffix_k[None], mask_settings, borrowed_suffix)], mask_settings),
+              mask_core.staged_quantize_v([suffix_v[None]], mask_settings)]
+    other, other_lse = mask_core.staged_attention(torch.empty_like(query), packed, mask_settings, suffix_valid.view(1, 1, 1, -1), return_lse=True)
     _merge_lse_(out, lse, other, other_lse)
     return out[0]
 
 
 def dequantize_q8_into(out, data, scales):
     """out (batch, tokens, heads, head_dim) 16-bit, written: q8 data (batch or 1, ...) with its scales, through strides."""
-    if _kernels_eligible(out):
-        return _kv_triton.dequantize_q8_into(out, data, scales)
-    for start in range(0, out.shape[1], _Q8_ROWS):
-        stop = start + _Q8_ROWS
-        out[:, start:stop] = (data[:, start:stop].float().unflatten(-1, (-1, GROUP)) * scales[:, start:stop].float().unsqueeze(-1)).flatten(-2)
-    return out
+    return kv_formats.Q8.dequantize_into(out, data, scales, use_triton=_kv_triton is not None)
 
 
 def dequantize_q4_into(out, data, scales):
-    """Write q4_0 data into a 16-bit buffer through strides, rounding the FP32 product once."""
-    if _kernels_eligible(out):
-        return _kv_triton.dequantize_q4_into(out, data, scales)
-    for start in range(0, out.shape[1], _Q8_ROWS):
-        stop = start + _Q8_ROWS
-        out[:, start:stop] = kv_formats.dequantize_heads(data[:, start:stop], scales[:, start:stop], None,
-                                                        kv_formats.FORMATS["q4_0"])
+    return kv_formats.FORMATS["q4_0"].dequantize_into(out, data, scales, use_triton=_kv_triton is not None)
+
+
+def dequantize_prefix_into(out, data, scales, minimum=None):
+    """Write a non-native prefix into out."""
+    return kv_formats.record_format(data, out.size(-1), minimum).dequantize_into(out, data, scales, minimum, use_triton=_kv_triton is not None)
+
+
+def rotated_prefix_into(out, data, scales, rope, bias=None):
+    """Unpack keys into out, apply split-half RoPE, then optionally add a per-channel bias. Round after each operation."""
+    batch, tokens, heads, dim = out.shape
+    if (batch == 1 and tokens and dim in (64, 128, 256) and out.numel() < 2**31
+            and data.ndim == 4 and data.shape[:3] == (1, tokens, heads)
+            and kv_formats.record_format(data, dim).supports(data, scales, dim)
+            and rope.shape == (1, tokens, 1, dim // 2, 2) and rope.dtype == torch.float32
+            and all(x.is_contiguous() and x.device == out.device for x in (out, data, scales, rope))
+            and (bias is None or (bias.shape == (dim,) and bias.dtype == out.dtype and bias.device == out.device and bias.is_contiguous()))
+            and _kernels_eligible(out)):
+        return _kv_triton.rotated_prefix_into(out, data, scales, rope, bias)
+    dequantize_prefix_into(out, data, scales)
+    ops.rounded_norm_rope_(out, rope)
+    if bias is not None:
+        out.add_(bias)
     return out
-
-
-def dequantize_prefix_into(out, data, scales):
-    """Write a non-native prefix (q8 int8 or packed q4_0 uint8) into out."""
-    return (dequantize_q4_into if data.dtype == torch.uint8 else dequantize_q8_into)(out, data, scales)
 
 
 def _merge_lse_(out, lse, other, other_lse):
@@ -723,8 +949,9 @@ def cache_prefix(kv_list, native=True, bits=8):
     where that core supports it (unmasked attentions without attention_fn: pass False for the
     others), attended in a pass of its own and merged by log-sum-exp, the error of attending the joined keys; otherwise q8, dequantized
     into the joined keys and values at each attention (a small error on 16-bit backends). About half of the 16-bit memory either way.
-    bits=4 uses the LM engines' q4_0 format instead (18 bytes per 32 channels, versus 34 for q8); it is dequantized into the joined
-    keys and values even with a staged core. A block recorded for a CUDA graph keeps the settings of an eager one, so the cached steps can be recorded."""
+    bits=4 uses the LM engines' q4_0 format (18 bytes per 32 channels, versus 34 for q8). Eligible staged cores pack both
+    non-native formats directly together with the live rows. Other backends receive the joined 16-bit tensors.
+    A block recorded for a CUDA graph keeps the settings of an eager one, so the cached steps can be recorded."""
     if bits not in (4, 8):
         raise ValueError("KV prefix precision must be 4 or 8 bits.")
     key, value = kv_list
@@ -735,6 +962,7 @@ def cache_prefix(kv_list, native=True, bits=8):
         settings = core.prefix_settings(staged[1], key.device, offload.shared_state.get("_sage_v_scaling", False))
         mean = core.prefix_mean(key)
         k, k_scale = core.prefix_quantize_k([key], settings, mean)
+        del key
         if core.prefix_fp8_v(settings):
             v, v_scale, v_mean = core.staged_quantize_v([value], settings)
         else:
@@ -752,6 +980,15 @@ def q8_prefix(k, k_scale, v, v_scale):
     kv_heads, head_dim), or without batch, with FP16 scales per 32 channels), as kept by an archive: not copied."""
     k, k_scale, v, v_scale = (t if t.dim() == 4 else t.unsqueeze(0) for t in (k, k_scale, v, v_scale))
     return KVPrefix(k, k_scale, None, v, v_scale, None)
+
+
+def _join_prefix_rows(data, scales, tensor):
+    if _join is not None and _kernels_eligible(tensor) and _join.supported(data, scales, tensor):
+        return _join.pack_v(data, scales, tensor, bits=_kv_triton._bits(tensor))[0]
+    joined = tensor.new_empty((tensor.shape[0], data.shape[1] + tensor.shape[1], *tensor.shape[2:]))
+    dequantize_prefix_into(joined[:, :data.shape[1]], data, scales)
+    joined[:, data.shape[1]:].copy_(tensor)
+    return joined
 
 
 def dequantize_prefix(prefix, dtype=torch.bfloat16):
@@ -812,6 +1049,15 @@ class PrefixLayer:  # a dataclass: CUDA graphs take its tensors as block argumen
         if self.empty():
             raise RuntimeError("KV cache has not been populated yet.")
         return dequantize_prefix(self._values()) if self.quantize else self._values()
+
+    def joined(self, key, value):
+        """Append live K/V for a 16-bit consumer, unpacking directly into the joined rows."""
+        prefix = self.kv_prefix()
+        if self.quantize and key.dtype == value.dtype == torch.bfloat16 and prefix.k_mean is None:
+            return (_join_prefix_rows(prefix.k, prefix.k_scale, key),
+                    _join_prefix_rows(prefix.v, prefix.v_scale, value))
+        k, v = self.get()
+        return torch.cat((k, key), dim=1), torch.cat((v, value), dim=1)
 
     def clear(self):
         self.k = self.v = self.prefix = self.stored = None
@@ -1329,12 +1575,13 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
     A V-first core can then select a key format from the same prepared projection before it packs the full keys.
     kv_prefix: (key, value) of shape (batch, prefix tokens, kv_heads, head_dim), already normalized and rotated, put before the
     projected keys and values; or a cached prefix (cache_prefix, q8_prefix: KVPrefix), q8 / q4_0 dequantized into the joined keys and values,
-    native attended in a pass of its own (a native prefix needs the staged core it was made for: no mask, no attention_fn), a prefix
+    directly packed when supported. A native prefix runs in a separate pass on its own staged core, without a mask or attention_fn. A prefix
     of one batch item serving all. A callable prefix(which, current, head_range) assembles a custom history with the
     current normalized key (which=1) or value (which=2), independently in either order. Its result is disposable.
     staged_kqv(which, tensor, head_range): for a callable prefix with independent K/V projections, condition values on
     small statistics of the rotated keys and queries before quantization. Called in K (1), Q (0), V (2) order after
-    prefix assembly for K and V. Do not retain the projections. Unstaged and V-first-only cores keep their original values.
+    prefix assembly for K and V. A rolling callback declaring live_values_only edits just the current V
+    before assembly. Do not retain the projections. Unstaged and V-first-only cores keep their original values.
     attention_mask: pay_attention's mask, or a callable mask(query, key, group) building
     the group's mask from its normalized and rotated query and key (the key with its prefix): called with the key alone first (it
     keeps what it needs, the key is then quantized and released), then with the query alone, returning the mask.
@@ -1442,6 +1689,10 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
             staged = None
     cached = isinstance(kv_prefix, KVPrefix)
     native = cached and kv_prefix.k_mean is not None
+    if (cached and not native and staged is not None and attention_mask is None and sinks is None and softmax_scale is None
+            and kv_prefix.k.size(1) >= 512 and not _cross):
+        from shared.attention import joined_prefix_staged
+        staged = joined_prefix_staged(staged, device, dtype, tokens, heads, kv_heads, head_dim, batch)
     if native:  # the core the prefix was made for (cache_prefix)
         staged = prefix_staged(staged, device, dtype, head_dim, kv_prefix.k.shape[0])
     if kv_window is not None and (cached or callable(kv_prefix)):
@@ -1710,18 +1961,24 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
         whole.clear()
         lora_products = None
 
-    def with_prefix(tensor, which, head_range):
+    # A model callback needing the actual joined rows (mask, sinks or a K/Q/V edit)
+    # must run before quantization. Ordinary three-argument callbacks remain unchanged.
+    rolling = (getattr(kv_prefix, "rolling_history", False) and not callable(attention_mask)
+               and sinks is None and kv_window is None)
+    live_values = rolling and getattr(staged_kqv, "live_values_only", False)
+
+    def with_prefix(tensor, which, head_range, pack=None):
         if kv_prefix is None or native:  # a native prefix is attended in a pass of its own
             return tensor
         if callable(kv_prefix):
+            if rolling and pack is not None and (staged_kqv is None or (which == 2 and live_values)):
+                return kv_prefix(which, tensor, head_range, pack=pack)
             return kv_prefix(which, tensor, head_range)
         if not cached:
             return torch.cat([kv_prefix[which - 1][:, :, head_range.start:head_range.stop], tensor], dim=1)
         data, scales = (kv_prefix.k, kv_prefix.k_scale) if which == 1 else (kv_prefix.v, kv_prefix.v_scale)
-        joined = tensor.new_empty((tensor.shape[0], data.shape[1] + tensor.shape[1], *tensor.shape[2:]))
-        dequantize_prefix_into(joined[:, :data.shape[1]], data[:, :, head_range.start:head_range.stop], scales[:, :, head_range.start:head_range.stop])
-        joined[:, data.shape[1]:].copy_(tensor)
-        return joined
+        data, scales = data[:, :, head_range.start:head_range.stop], scales[:, :, head_range.start:head_range.stop]
+        return _join_prefix_rows(data, scales, tensor)
 
     ratio, kv_ranges = heads // kv_heads, []  # the groups' key / value heads, and their query heads
     for size in sizes:
@@ -1845,11 +2102,20 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
         value = key.clone() if shared_kv else project(2, group.kv)
         if norm_v is not None:
             norm_v(value, group)
-        value_list = [with_prefix(value, 2, group.kv)]
+        if cached and not native:
+            packed = _cached_projection(core, settings, kv_prefix, group.kv, value, False)
+            if packed is not None:
+                return packed
+        if live_values and staged_kqv is not None:
+            staged_kqv(2, value, group.kv)
+        value = with_prefix(value, 2, group.kv, (core, settings, False))
+        if isinstance(value, _PackedHistory):
+            return value.projection
+        value_list = [value]
         del value
         if kv_window is not None:
             window(2, value_list[0], group.kv)
-        if staged_kqv is not None:
+        if staged_kqv is not None and not live_values:
             staged_kqv(2, value_list[0], group.kv)
         return core.staged_quantize_v(value_list, settings)
 
@@ -1953,7 +2219,14 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
             fused = fused_quant(None, key, group, core, k_settings) if fusing_k else None
             if fused is None:
                 norm_rope(None, key, group)
-                key = with_prefix(key, 1, group.kv)
+                packed_key = (_cached_projection(core, k_settings, kv_prefix, group.kv, key, True)
+                              if cached and not native and not callable(attention_mask) else None)
+                if packed_key is None:
+                    key = with_prefix(key, 1, group.kv, (core, k_settings, True))
+                    if isinstance(key, _PackedHistory):
+                        packed_key, key = key, None
+                    elif getattr(core, "joined_hnd", False) and not native:
+                        k_settings = {**k_settings, "k_mean": core.prefix_mean(key)}
                 if staged_kqv is not None:
                     staged_kqv(1, key, group.kv)
                 if kv_window is not None:
@@ -1963,7 +2236,9 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
                 if sinks is not None:  # the mean the core subtracts from the keys, chosen here: its term is added back to the log-sum-exp
                     sink_mean = core.prefix_mean(key)
                     k_settings = {**k_settings, "k_mean": sink_mean}
-                if hasattr(core, "staged_quantize_k_with_v"):
+                if packed_key is not None:
+                    quantized[1], packed_key = packed_key[0], None
+                elif hasattr(core, "staged_quantize_k_with_v"):
                     quantized[1] = core.staged_quantize_k_with_v([key], quantized[2], k_settings)
                 else:
                     quantized[1] = core.staged_quantize_k([key], k_settings)

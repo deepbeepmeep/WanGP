@@ -8,6 +8,7 @@ import torchaudio.functional as AF
 from tqdm import tqdm
 from transformers import AutoTokenizer
 from mmgp import runtime, cuda_graphs
+from shared.utils.cancellation import interrupt_checker
 from shared.utils.phase_progress import generation_progress, progress_context, PhaseProgress, set_phase_status
 from shared.utils.text_encoder_cache import TextEncoderCache
 from .loading import load_transformer, load_codec
@@ -29,7 +30,7 @@ class MossTTSPipeline:
         self.vae = load_codec(codec_path, local=local)
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, local_files_only=True)
         self._interrupt = self._early_stop = False
-        self.transformer.abort_requested = lambda: self._interrupt
+        self.transformer.abort_requested = interrupt_checker(self)
         self.vae.get_VAE_tile_size = self.get_vae_tile_size
         self.reference_cache = TextEncoderCache()
         self.last_codes = self.last_finish_reason = None

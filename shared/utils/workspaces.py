@@ -23,6 +23,14 @@ ARCHIVE_PERIODS = [
 ]
 
 
+def validate_workspace_icon(icon):
+    import regex
+    # Native select options support text. A joined emoji can span several code points.
+    if not isinstance(icon, str) or len(icon) > 32 or (icon and not regex.fullmatch(r'(?=\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)\X', icon)):
+        raise ValueError('Use one emoji for a workspace icon, or an empty string to reset it.')
+    return icon
+
+
 def migrate_session_references(root):
     """Convert active and archived gallery references without reading media or chat history."""
     from shared.deepy.session_store import SessionReferences
@@ -152,7 +160,60 @@ class WorkspaceStore:
     def catalog(self):
         with self.lock:
             records = sorted(self.records.values(), key=lambda record: (-record['last_activity'], record['name'].casefold()))
-            return [{key: record[key] for key in ('id', 'name', 'deepy_session_id', 'mcp_agent_id', 'storage_mode') if key in record} for record in records]
+            return [{key: record[key] for key in ('id', 'name', 'icon', 'deepy_session_id', 'mcp_agent_id', 'workspace_provider', 'storage_mode') if key in record} for record in records]
+
+    def identify_provider(self, workspace_id, providers):
+        """Bind existing and new app galleries by folder, independently of editable names and icons."""
+        with self.lock:
+            record = self.records[workspace_id]
+            if record.get('storage_mode') != 'dedicated' or not Path(record['folder']).is_absolute():
+                return False
+            if record.get('deepy_session_id') or record.get('mcp_agent_id'):
+                return False
+            key = record.get('workspace_provider')
+            changes = {}
+            if not key:
+                directory = self._directory(record)
+                matches = [key for key, provider in providers.items() if provider.owns_folder(directory)]
+                if len(matches) != 1:
+                    return False
+                key = matches[0]
+                changes.update(workspace_provider=key, workspace_provider_label=providers[key].label)
+            provider = providers.get(key)
+            # Older galleries inherited the same plugin icon across all categories.
+            icon = record.get('icon')
+            if provider and provider.icon and icon != provider.icon and icon in (None, provider.plugin_icon):
+                changes['icon'] = provider.icon
+            if not changes:
+                return False
+            self._write({**self.get(workspace_id), **changes})
+            return True
+
+    def unique_plugin_name(self, name, excluding=None):
+        taken = {record['name'].casefold() for key, record in self.records.items() if key != excluding}
+        unique, number = name, 1
+        while unique.casefold() in taken:
+            number += 1
+            unique = f'{name[:112]} ({number})'
+        return unique
+
+    def migrate_plugin_title(self, workspace_id, providers):
+        record = self.records[workspace_id]
+        provider = providers.get(record.get('workspace_provider'))
+        if not provider or not provider.legacy_title or record.get('workspace_custom_name'):
+            return
+        folder = self.media_dir(workspace_id)
+        if folder and provider.owns_folder(folder):
+            title = provider.legacy_title(folder, record['name'])
+            if title and title != record['name']:
+                self.rename(workspace_id, self.unique_plugin_name(title, workspace_id))
+
+    def mark_session(self, workspace_id):
+        # A text-only session can be the latest even with no change in gallery activity.
+        with self.lock:
+            record = self.get(workspace_id)
+            if record.get('deepy_session_id') or record.get('mcp_agent_id') or record.get('workspace_provider'):
+                self._write({**record, 'last_session': time.time()})
 
     def _directory(self, record):
         folder = record['folder']
@@ -249,7 +310,7 @@ class WorkspaceStore:
             workspace_id = self.session_workspaces.get(session_id)
             return self.get(workspace_id) if workspace_id else None
 
-    def create(self, name, *, deepy_session_id=None, mcp_agent_id=None, storage_mode=None, folder=None):
+    def create(self, name, *, deepy_session_id=None, mcp_agent_id=None, mcp_identity=None, storage_mode=None, folder=None, icon=None):
         """A given absolute folder (a plugin's Deepy session folder) makes the workspace dedicated and may already hold its media."""
         with self.lock:
             if deepy_session_id and deepy_session_id in self.session_workspaces:
@@ -258,17 +319,35 @@ class WorkspaceStore:
             if mode not in MODES:
                 raise ValueError('Choose shared or dedicated workspace storage.')
             record = {'id': uuid.uuid4().hex, 'name': self._name(name, owner=deepy_session_id or mcp_agent_id), 'gallery': {}, 'last_activity': time.time(), 'archive_protected': False}
+            if icon is not None and validate_workspace_icon(icon):
+                record['icon'] = icon
             if mode == 'dedicated':
                 record.update(storage_mode=mode, folder=self._new_folder(record) if folder is None else str(folder))
                 self._directory(record).mkdir(parents=True, exist_ok=folder is not None)
             if mcp_agent_id:
                 record['mcp_agent_id'] = mcp_agent_id
+                if mcp_identity:
+                    record['mcp_identity'] = mcp_identity
             if deepy_session_id:
                 record['deepy_session_id'] = deepy_session_id
             self._write(record)
             if deepy_session_id:
                 self.session_workspaces[deepy_session_id] = record['id']
             return record['id']
+
+    def set_icon(self, workspace_id, icon):
+        validate_workspace_icon(icon)
+        with self.lock:
+            record = self.get(workspace_id)
+            if record.get('icon', '') == icon:
+                return False
+            updated = dict(record)
+            if icon:
+                updated['icon'] = icon
+            else:
+                updated.pop('icon', None)
+            self._write(updated)
+            return True
 
     def lease(self, workspace_id, deepy_session_id):
         """Assign a workspace to a Deepy session for a plugin job without recording it as its owner."""
@@ -282,12 +361,15 @@ class WorkspaceStore:
         with self.lock:
             del self.session_workspaces[deepy_session_id]
 
-    def rename(self, workspace_id, name, *, deepy_session_id=None):
+    def rename(self, workspace_id, name, *, deepy_session_id=None, custom=False):
         with self.lock:
             record = self.get(workspace_id)
             if record.get('deepy_session_id') and record['deepy_session_id'] != deepy_session_id:
                 raise ValueError('Rename this workspace through its Deepy session.')
-            self._write({**record, 'name': self._name(name, workspace_id, record.get('deepy_session_id') or record.get('mcp_agent_id'))})
+            updated = {**record, 'name': self._name(name, workspace_id, record.get('deepy_session_id') or record.get('mcp_agent_id'))}
+            if custom and record.get('workspace_provider'):
+                updated['workspace_custom_name'] = True
+            self._write(updated)
 
     def delete(self, workspace_id, *, deepy_session_id=None):
         with self.lock:
@@ -388,6 +470,11 @@ class WorkspaceStore:
             if preview['current_mode'] == mode and (mode == 'shared' or self.media_dir(workspace_id) == Path(preview['folder'])):
                 return preview
             record = copy.deepcopy(self.get(workspace_id))
+            if mode != 'dedicated' or folder is not None:
+                # Once detached from the app's folder this is an independent gallery.
+                record.pop('workspace_provider', None)
+                record.pop('workspace_provider_label', None)
+                record.pop('workspace_custom_name', None)
             record['storage_mode'] = mode
             created = []
             try:

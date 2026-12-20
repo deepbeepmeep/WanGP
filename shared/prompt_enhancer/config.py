@@ -17,8 +17,8 @@ MTP_AUTO_FOUR_DRAFTS_VRAM_GB = 24  # Auto on Qwen3.8 27B: 4 draft tokens from th
 MTP_AUTO_FOUR_DRAFTS_BONSAI_VRAM_GB = 12
 MTP_AUTO_LONG_DRAFTS = 7  # an automatic draft count of 4 on Qwen3.8 27B: this many while the recent drafts are accepted (tool calls, summaries, lists), 4 on the rest
 BONSAI_QUANTIZATIONS = ("gguf_ptq1", "gguf_ptq1_25")  # Qwen3.8 27B as Bonsai 2 and Bonsai 2.5: ternary PTQ1_0 weights in a Hadamard basis
-QWEN38_27B_QUANTIZATIONS = ("gguf", "gguf_q3", "gguf_q2", *BONSAI_QUANTIZATIONS)
-MTP_AUTO_LONG_BACKENDS = QWEN38_27B_QUANTIZATIONS  # where the long chain was measured faster
+QWEN38_27B_QUANTIZATIONS = ("gguf", "gguf_q3", "gguf_q2", *BONSAI_QUANTIZATIONS, "gguf_tq1")
+MTP_AUTO_LONG_BACKENDS = ("gguf", "gguf_q3", "gguf_q2", *BONSAI_QUANTIZATIONS)  # where the long chain was measured faster
 INKLING2_DRAFTS, INKLING2_AUTO_DRAFTS = 7, 3  # Inkling 2's drafter: the drafts of its block, and those an automatic count verifies while the recent ones are not all accepted
 MTP_AUTO_NO_OFFLOAD_VRAM_GB = range(13, 17)  # Auto on GPUs of these sizes: MTP only when the whole model stays in VRAM with it. Below, the fit rule: part of the model often streams there anyway
 OTHER_PROGRAMS_VRAM_GIB = 1.5  # the VRAM the desktop and the other programs are expected to hold: Configuration's estimates count it, and a load that more than it slows down says so (other_programs_vram_advice)
@@ -90,13 +90,15 @@ def split_speculative_decoding(value):
 
 
 def mtp_auto_drafts(enhancer_enabled, qwen_backend, total_vram_gb) -> int:
-    """MTP's automatic draft count: 4 on Qwen3.8 Flash-Next and, from MTP_AUTO_FOUR_DRAFTS_VRAM_GB (MTP_AUTO_FOUR_DRAFTS_BONSAI_VRAM_GB with Bonsai), on Qwen3.8 27B; 2 otherwise.
+    """MTP's automatic draft count: 4 on Loyal 6GB, Qwen3.8 Flash-Next and, from MTP_AUTO_FOUR_DRAFTS_VRAM_GB (MTP_AUTO_FOUR_DRAFTS_BONSAI_VRAM_GB with Bonsai), on Qwen3.8 27B; 2 otherwise.
     Qwen4: each verification row adds about a quarter of a pass (its routed experts and hyper-connections are read again per row) while its third draft is accepted
     about half the time: 2 drafts are the fastest count measured, and keep verification passes in the GGUF kernels' rows that sum as one row does (exact greedy decoding).
     Inkling 2's drafter gives its 7 drafts in one pass whatever the count: 3 are verified, 7 while they are accepted (mtp_auto_long_drafts)."""
     enhancer_no, vram_gb = int(enhancer_enabled or 0), max(0, int(float(total_vram_gb) + 0.5))
     if enhancer_no == ENHANCER_INKLING2_MINI:
         return INKLING2_AUTO_DRAFTS
+    if enhancer_no == ENHANCER_QWEN38_27B and qwen_backend == "gguf_tq1":
+        return 4  # one 8-row verification tile covers either 2 or 4 drafts
     return 4 if enhancer_no == ENHANCER_QWEN38_FLASH_NEXT or enhancer_no == ENHANCER_QWEN38_27B and vram_gb >= (MTP_AUTO_FOUR_DRAFTS_BONSAI_VRAM_GB if qwen_backend in BONSAI_QUANTIZATIONS else MTP_AUTO_FOUR_DRAFTS_VRAM_GB) else 2
 
 
@@ -130,7 +132,7 @@ def block_draft_methods(enhancer_enabled, quantization=None) -> tuple:
     quantization None: those of any of its checkpoints."""
     from .block_draft import BLOCK_DRAFT_VARIANTS
     variant = block_draft_variant(enhancer_enabled)
-    if variant == "27b" and quantization is not None and quantization not in QWEN38_27B_QUANTIZATIONS:
+    if variant == "27b" and quantization is not None and (quantization == "gguf_tq1" or quantization not in QWEN38_27B_QUANTIZATIONS):
         return ()
     return tuple(method for method in BLOCK_DRAFT_VARIANTS.get(variant, ()) if method != "dspine" or quantization not in BONSAI_QUANTIZATIONS)
 
@@ -164,7 +166,7 @@ def speculative_decoding_info(enhancer_enabled) -> str:
         return ("Speculative decoding uses extra VRAM. On Qwen4-35B-A3B, Auto uses its DFlash2 drafter (about 1 GiB of VRAM), which is faster than MTP at every VRAM size: 3 draft tokens per "
                 "prediction, 7 on predictable text such as code and tool calls. Auto turns speculative decoding off at 8 GB of VRAM or less, where drafts bring no speed.")
     return ("Speculative decoding uses extra VRAM. Auto keeps MTP off at 8 GB or less and, from 13 to 16 GB, enables it only when the whole model fits in VRAM with it. "
-            "On Qwen3.8 27B it uses 4 draft tokens from 24 GB (12 GB with Bonsai), 2 below.")
+            "Loyal 6GB uses 4 draft tokens. Other Qwen3.8 27B versions use 4 from 24 GB (12 GB with Bonsai), 2 below.")
 
 
 def speculative_decoding_ui_state(enhancer_enabled, quantization, value, tokens=None):
@@ -229,6 +231,8 @@ def resolve_prompt_enhancer_speculative_decoding(enhancer_enabled: Any, value: A
     only without it (11 GiB). On GPUs of MTP_AUTO_NO_OFFLOAD_VRAM_GB, it takes MTP only when nothing is offloaded with it. Without fit, a fixed VRAM size per model decides."""
     mode = validate_prompt_enhancer_speculative_decoding(enhancer_enabled, value)
     method, tokens = split_speculative_decoding(mode)
+    if qwen_backend == "gguf_tq1" and method in BLOCK_DRAFT_METHODS:
+        raise ValueError("Loyal 6GB supports MTP with the Bonsai 2.5 drafter, or Disabled.")
     if method in BLOCK_DRAFT_METHODS and tokens is None:
         return speculative_decoding_config(method, block_draft_auto_drafts(enhancer_enabled, method)), ""
     if method not in ("auto", "mtp") or tokens is not None:
@@ -258,6 +262,8 @@ def resolve_prompt_enhancer_speculative_decoding(enhancer_enabled: Any, value: A
         return speculative_decoding_config("dflash2", drafts), (f"Speculative Decoding enabled automatically for Qwen4-35B-A3B (DFlash2, {drafts} draft tokens"
                                                                  f"{f', {long_drafts} on predictable text' if long_drafts else ''}): {detected_vram_gb} GB VRAM detected.")
     model_label = ("Bonsai 2.5 PTQ1" if qwen_backend == "gguf_ptq1_25" else "Bonsai 2.0 PTQ1") if bonsai else {ENHANCER_QWEN35_9B: "Qwen3.5-9B", ENHANCER_QWEN38_9B: "Qwen3.8-9B", ENHANCER_QWEN38_FLASH_NEXT: "Qwen3.8 Flash-Next", ENHANCER_INKLING2_MINI: "Inkling 2 Mini", ENHANCER_QWEN4_35B_A3B: "Qwen4-35B-A3B"}.get(enhancer_no, "Qwen3.8-27B")
+    if qwen_backend == "gguf_tq1":
+        model_label = "Loyal 6GB"
     drafts = mtp_auto_drafts(enhancer_no, qwen_backend, total_vram_gb)
     long_drafts = mtp_auto_long_drafts(enhancer_no, qwen_backend, drafts)
     drafter = own_drafter_label(enhancer_no)
@@ -272,7 +278,7 @@ def resolve_prompt_enhancer_speculative_decoding(enhancer_enabled: Any, value: A
         return 0, f"Speculative Decoding disabled automatically for {model_label}: {max(0.0, float(total_vram_gb)):.2f} GiB VRAM detected (8 GiB or less)."
     enabled_for = f"Speculative Decoding enabled automatically for {model_label} ({draft_tokens})"
     sizes = None if fit is None else fit()
-    if sizes is None and bonsai:
+    if sizes is None and (bonsai or qwen_backend == "gguf_tq1"):
         if float(total_vram_gb) > 10:
             return enabled, f"{enabled_for}: {float(total_vram_gb):.2f} GiB VRAM detected (more than 10 GiB)."
         return 0, f"Speculative Decoding disabled automatically for {model_label}: {float(total_vram_gb):.2f} GiB VRAM detected (10 GiB or less)."

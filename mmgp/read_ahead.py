@@ -930,7 +930,10 @@ def _direct_handle(path, buffered=False):
         else:
             kernel = ctypes.WinDLL('kernel32', use_last_error=True)
             kernel.CreateFileW.restype, kernel.CreateFileW.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
-            handle = kernel.CreateFileW(path, 0x80000000, 7, None, 3, 0x08000000 if buffered else 0x20000000, None)  # read, shared, existing; through the file cache (sequential scan) or no buffering
+            # Streamed weights are read again on the next pass. FILE_FLAG_SEQUENTIAL_SCAN
+            # lets Windows reclaim the pages behind us first, even with ample standby RAM.
+            flags = 0x80 if buffered else 0x20000000  # FILE_ATTRIBUTE_NORMAL or FILE_FLAG_NO_BUFFERING
+            handle = kernel.CreateFileW(path, 0x80000000, 7, None, 3, flags, None)
             if handle in (None, ctypes.c_void_p(-1).value):
                 raise ctypes.WinError(ctypes.get_last_error())
         with _views_lock:

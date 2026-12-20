@@ -110,11 +110,6 @@ def _read_container_tags(file_path):
     return {str(key): str(value) for key, value in tags.items() if value is not None}
 
 
-def _make_temp_output_path(file_path, suffix):
-    path = Path(file_path)
-    return str(path.with_name(f"{path.stem}_{suffix}{path.suffix}"))
-
-
 def _read_mp4_box(mm, offset, end):
     if offset + 8 > end:
         return None
@@ -267,26 +262,23 @@ def _maybe_update_metadata_in_place(file_path, payload_bytes, *, container_name,
 
 def _copy_video_with_comment(file_path, metadata_text, source_images=None):
     ffmpeg_path = _resolve_media_tool("ffmpeg")
-    temp_output_path = _make_temp_output_path(file_path, "metadata")
-    meta_dir = tempfile.mkdtemp(prefix="wangp_metadata_")
-    metadata_path = os.path.join(meta_dir, "comment.ffmeta")
     tags = {key: value for key, value in _read_container_tags(file_path).items() if str(key).lower() not in {"comment", "description"}}
     tags["comment"] = metadata_text
-    try:
+    # Keep the rewrite on the video's filesystem so only the final replacement touches the original.
+    with tempfile.TemporaryDirectory(prefix=".wangp_metadata_", dir=Path(file_path).parent) as meta_dir:
+        metadata_path = os.path.join(meta_dir, "comment.ffmeta")
+        temp_output_path = os.path.join(meta_dir, "output.mkv")
         _write_ffmetadata_file(metadata_path, tags)
-        command = [ffmpeg_path, "-y", "-v", "error", "-i", file_path, "-f", "ffmetadata", "-i", metadata_path, "-map", "0", "-map_metadata", "1", "-c", "copy"]
+        command = [ffmpeg_path, "-n", "-v", "error", "-i", file_path, "-f", "ffmetadata", "-i", metadata_path, "-map", "0", "-map_metadata", "1", "-c", "copy"]
         for attachment_no, (attachment_path, attachment_filename, mimetype) in enumerate(_materialize_mkv_attachments(source_images, meta_dir)):
             command += ["-attach", attachment_path, f"-metadata:s:t:{attachment_no}", f"mimetype={mimetype}", f"-metadata:s:t:{attachment_no}", f"filename={attachment_filename}"]
         command += [temp_output_path]
         result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
-        if result.returncode != 0 or not os.path.isfile(temp_output_path):
-            if os.path.exists(temp_output_path):
-                os.remove(temp_output_path)
+        if result.returncode != 0 or not os.path.isfile(temp_output_path) or not os.path.getsize(temp_output_path):
             return False, (result.stderr or result.stdout or "").strip()
+        shutil.copymode(file_path, temp_output_path)
         os.replace(temp_output_path, file_path)
         return True, ""
-    finally:
-        shutil.rmtree(meta_dir, ignore_errors=True)
 
 def _convert_image_to_bytes(img):
     """
@@ -535,46 +527,7 @@ def _legacy_save_metadata_to_mp4(file_path, metadata_dict, source_images = None)
 
 
 def _legacy_save_metadata_to_mkv(file_path, metadata_dict):
-    """
-    Legacy MKV metadata writer kept for reference.
-    
-    Args:
-        file_path (str): Path to MKV file
-        metadata_dict (dict): Metadata dictionary to save
-    
-    Returns:
-        bool: True if successful, False otherwise
-    """
-    try:
-        # Create temporary file with metadata
-        temp_path = file_path.replace('.mkv', '_temp_with_metadata.mkv')
-        
-        # Use FFmpeg to add metadata while preserving ALL streams (including attachments)
-        ffmpeg_cmd = [
-            'ffmpeg', '-y', '-i', file_path,
-            '-metadata', f'comment={json.dumps(metadata_dict)}',
-            '-map', '0',  # Map all streams from input (including attachments)
-            '-c', 'copy',  # Copy streams without re-encoding
-            temp_path
-        ]
-        
-        result = subprocess.run(ffmpeg_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        
-        if result.returncode == 0:
-            # Replace original with metadata version
-            shutil.move(temp_path, file_path)
-            return True
-        else:
-            print(f"Warning: Failed to add metadata to MKV file: {result.stderr}")
-            # Clean up temp file if it exists
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
-            return False
-                
-    except Exception as e:
-        print(f"Error saving metadata to MKV {file_path}: {e}")
-        return False
-
+    return save_metadata_to_mkv(file_path, metadata_dict)
 
 
 def _legacy_save_video_metadata(file_path, metadata_dict, source_images=  None):

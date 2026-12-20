@@ -9,6 +9,7 @@ import gradio as gr
 from PIL import Image
 
 from postprocessing import parameter_ui
+from shared.gradio.gallery import get_gradio_file_path
 from shared.gradio.local_file_picker import IMAGE_FILE_EXTENSIONS, LocalFilePickerTextbox, VIDEO_FILE_EXTENSIONS
 
 from . import common
@@ -58,6 +59,7 @@ def create_config_ui(self, api_session):
     default_preview_enabled = catalog.normalize_preview_enabled(saved_ui_settings.get(catalog.PREVIEW_OUTPUT_STORAGE_KEY))
     initial_spatial_parameters = library.spatial_upsampler_parameters(default_process_name, self.state.value, initial_user_refs)
     initial_spatial_parameter_values = {parameter_ui.LEGACY_NAMES.get(str(name), str(name)): value for name, value in dict(saved_ui_settings.get("spatial_upsampler_parameters") or {}).items()}
+    initial_images = [path for path in (initial_spatial_parameter_values.pop(parameter_ui.IMAGES, None) or []) if isinstance(path, str) and Path(path).is_file()]
     initial_image_process = default_media_kind == "image"
     active_job = plugin_active_job(self)  # shared with the plugin's agent actions: one process at a time, stoppable from either side
     active_job.update({catalog.PRESERVE_ARTIFACTS_STORAGE_KEY: default_preserve_artifact_count, catalog.PREVIEW_OUTPUT_STORAGE_KEY: default_preview_enabled})
@@ -217,6 +219,17 @@ def create_config_ui(self, api_session):
         info_exit=_info_exit,
         reset_live_chunk_status=reset_live_chunk_status,
     )
+
+    def image_parameter(name, state, refs):
+        return parameter_ui.images_parameter(library.spatial_upsampler_parameters(name, state, refs))
+
+    def start_with_images(*args):
+        state, name, refs = args[:3]
+        values, images = args[-2:]
+        if image_parameter(name, state, refs) is not None:
+            paths = [get_gradio_file_path(item) for item in images or []]
+            values = parameter_ui.runtime_values(values, [path for path in paths if path])
+        yield from process_runner.start_process(*args[:-2], values)
 
     def stop_process():
         job = active_job.get("job")
@@ -432,6 +445,9 @@ def create_config_ui(self, api_session):
                     spatial_parameter_ui = parameter_ui.create(gr, initial_spatial_parameters, initial_spatial_parameter_values, triggers=[process_name.change], refresh_inputs=[process_name, self.state, user_process_refs],
                                                                parameters_for=library.spatial_upsampler_parameters, late_postprocessing=True, event_options=form_event_options)
                     spatial_upsampler_parameter_state = spatial_parameter_ui["parameters"]
+                    images_ui = parameter_ui.build_images(gr, parameter_ui.images_parameter(initial_spatial_parameters), initial_images)
+                    process_name.change(fn=lambda name, state, refs: parameter_ui.images_updates(gr, image_parameter(name, state, refs)),
+                                        inputs=[process_name, self.state, user_process_refs], outputs=images_ui["media_outputs"], **form_event_options)
                 with gr.Column(elem_classes=["mf-card", "mf-autohide"]):
                     gr.HTML(ui_help.card_head("Prompt", "What the process should create or how it should render. Timed blocks change it along the video.", section="Prompts"), padding=False)
                     prompt_text = gr.Textbox(label="Prompt", value=default_state.prompt, lines=3, placeholder=prompts.TIMED_PROMPT_EXAMPLE, visible=initial_form.prompt_visible)
@@ -569,8 +585,8 @@ def create_config_ui(self, api_session):
     )
     tab_refresh_event.then(fn=_media_visibility_updates, inputs=[active_process_name_state, self.state, user_process_refs, batch_mode], outputs=visibility_outputs, **form_event_options)
     start_btn.click(
-        fn=process_runner.start_process,
-        inputs=[self.state, process_name, user_process_refs, source_path, source_image_path, process_strength, output_path, prompt_text, continue_enabled, preview_enabled, source_audio_track, output_resolution, target_ratio, chunk_size_seconds, sliding_window_overlap, start_seconds, end_seconds, batch_mode, batch_name, batch_source_path, batch_image_source_path, spatial_upsampler_parameter_state],
+        fn=start_with_images,
+        inputs=[self.state, process_name, user_process_refs, source_path, source_image_path, process_strength, output_path, prompt_text, continue_enabled, preview_enabled, source_audio_track, output_resolution, target_ratio, chunk_size_seconds, sliding_window_overlap, start_seconds, end_seconds, batch_mode, batch_name, batch_source_path, batch_image_source_path, spatial_upsampler_parameter_state, images_ui["images"]],
         outputs=[status_html, batch_status_html, output_file, preview_refresh, start_btn, abort_btn, batch_name, self.output_trigger],
         queue=False,
         show_progress="hidden",

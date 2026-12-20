@@ -146,13 +146,18 @@ def load_pipeline(model_filename, text_encoder_filename, base_model_type, model_
     with init_empty_weights(include_buffers=True):
         transformer = DiT(config, flow_map=base_model_type == 'flux3_klein')
         encoder = TextEncoder(encoder_config)
-        vae = Flux3VAE()
     with torch.device('cpu'):
         encoder.language_model.rotary_emb.reset_inv_freq()
     offload.load_model_data(transformer, model_filename, writable_tensors=False, default_dtype=torch.bfloat16, fused_split_map=transformer.split_linear_modules_map)
     offload.load_model_data(encoder, text_encoder_filename, writable_tensors=False, default_dtype=torch.bfloat16, ignore_unused_weights=True)  # the shared Qwen3-VL-4B file: language_model.* used, visual.* ignored
     runtime.lookup_on_cpu(encoder.language_model.embed_tokens)  # the 0.7 GB token table stays in RAM: mmgp looks up the prompt's rows on the CPU
-    offload.load_model_data(vae, fl.locate_file('flux3/flux2-vae.safetensors'), writable_tensors=False, default_dtype=torch.bfloat16)
+    if model_def.get('mossfet'):
+        from models.moss_image.vae import MOSSFETVAE
+        vae = MOSSFETVAE.from_flux2(model_def)
+    else:
+        with init_empty_weights(include_buffers=True):
+            vae = Flux3VAE()
+        offload.load_model_data(vae, fl.locate_file('flux3/flux2-vae.safetensors'), writable_tensors=False, default_dtype=torch.bfloat16)
     transformer.eval()
     encoder.eval()
     vae.eval()

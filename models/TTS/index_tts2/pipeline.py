@@ -10,8 +10,10 @@ from typing import Optional
 
 import numpy as np
 import torch
+from mmgp import runtime
 from omegaconf import OmegaConf
 
+from shared.utils.cancellation import weak_callback
 from shared.utils import files_locator as fl
 
 from .infer_v2 import IndexTTS2
@@ -244,6 +246,9 @@ class IndexTTS2Pipeline:
 
     def _early_stop_requested(self) -> bool:
         return bool(self._early_stop)
+
+    def _generation_stop_requested(self) -> bool:
+        return self._abort_requested() or self._early_stop_requested()
 
     def request_early_stop(self) -> None:
         self._early_stop = True
@@ -556,7 +561,7 @@ class IndexTTS2Pipeline:
                 )
         self._interrupt = False
         self._early_stop = False
-        self.model.abort_checker = lambda: self._abort_requested() or self._early_stop_requested()
+        self.model.abort_checker = weak_callback(self._generation_stop_requested)
 
         text = _read_text_or_file(input_prompt, "Prompt").strip()
         if len(text) == 0:
@@ -793,7 +798,7 @@ class IndexTTS2Pipeline:
                         collected_segment_payloads[-1]["pause_after_ms"] = pause_after_ms
                     seg_payloads.clear()
                     del seg_payloads, segment_output
-                    gc.collect()
+                    runtime.collect_if_needed()
                     if reached_duration_limit:
                         break
             except RuntimeError as exc:
@@ -822,14 +827,14 @@ class IndexTTS2Pipeline:
                 collected_vc_targets = self.model.synthesize_from_segment_payloads(collected_segment_payloads, verbose=False)
                 collected_segment_payloads.clear()
                 del collected_segment_payloads
-                gc.collect()
+                runtime.collect_if_needed()
                 self.model._release_runtime_gpu_caches()
                 _set_progress_phase("Generating waveform")
                 output = self.model.synthesize_from_vc_targets(collected_vc_targets, interval_silence=0, verbose=False)
                 if isinstance(collected_vc_targets, list):
                     collected_vc_targets.clear()
                 del collected_vc_targets
-                gc.collect()
+                runtime.collect_if_needed()
                 self.model._release_runtime_gpu_caches()
             except RuntimeError as exc:
                 if _ABORT_ERROR in str(exc) or self._abort_requested():
@@ -981,7 +986,7 @@ class IndexTTS2Pipeline:
                     collected_segment_payloads[-1]["pause_after_ms"] = pause_after_ms
                 seg_payloads.clear()
                 del seg_payloads, segment_output
-                gc.collect()
+                runtime.collect_if_needed()
                 if reached_duration_limit:
                     break
         except RuntimeError as exc:
@@ -1010,14 +1015,14 @@ class IndexTTS2Pipeline:
             collected_vc_targets = self.model.synthesize_from_segment_payloads(collected_segment_payloads, verbose=False)
             collected_segment_payloads.clear()
             del collected_segment_payloads
-            gc.collect()
+            runtime.collect_if_needed()
             self.model._release_runtime_gpu_caches()
             _set_progress_phase("Generating waveform")
             output = self.model.synthesize_from_vc_targets(collected_vc_targets, interval_silence=0, verbose=False)
             if isinstance(collected_vc_targets, list):
                 collected_vc_targets.clear()
             del collected_vc_targets
-            gc.collect()
+            runtime.collect_if_needed()
             self.model._release_runtime_gpu_caches()
         except RuntimeError as exc:
             if _ABORT_ERROR in str(exc) or self._abort_requested():

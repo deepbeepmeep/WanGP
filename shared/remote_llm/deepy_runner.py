@@ -151,12 +151,16 @@ def _visual_query_without_running_loop(server_config: dict[str, Any], media_reco
 
 def run_remote_deepy_turn(server_config: dict[str, Any], session, text: str, system_prompt: str, toolbox, send_cmd) -> None:
     engine = resolve_role_engine(server_config, "deepy")
-    backends = session.remote_backends
-    backend = backends.get(engine)
+    execution_instructions_getter = getattr(toolbox, "get_remote_execution_instructions", None)
+    execution_instructions = str(execution_instructions_getter() or "").strip() if callable(execution_instructions_getter) else ""
+    if execution_instructions:
+        system_prompt = f"{system_prompt}\n\n{execution_instructions}".strip()
+    tools = toolbox.get_tool_schemas()
+    remote = session.remote
+    backend = remote.select(engine, server_config, session, system_prompt, tools)
     if backend is None:
         backend = create_backend(engine, server_config, toolbox=toolbox)
-        backends[engine] = backend
-        session.remote_history_seen.pop(engine, None)
+        remote.backends[engine] = backend
     assistant_id = assistant_chat.create_assistant_turn(session)
     mark_assistant_turn_message(session, assistant_id)
     assistant_badge = str(session.current_turn.get("assistant_badge", "") or "") if isinstance(session.current_turn, dict) else ""
@@ -164,7 +168,7 @@ def run_remote_deepy_turn(server_config: dict[str, Any], session, text: str, sys
         _send(send_cmd, assistant_chat.set_message_badge(session, assistant_id, assistant_badge))
     user_message = assistant_chat.build_user_model_message(session, text, toolbox=toolbox)
     prompt = user_message.get("model_content", user_message["content"])
-    missing_messages = session.messages[session.remote_history_seen.get(engine, 0):]
+    missing_messages = session.messages[remote.seen.get(engine, 0):]
     if missing_messages:
         # A fresh backend has no provider conversation to resume, and a backend used before another engine took over
         # has not seen that engine's turns. Restore Deepy's saved messages and tool results before the current request.
@@ -183,6 +187,8 @@ def run_remote_deepy_turn(server_config: dict[str, Any], session, text: str, sys
         )
     session.messages.append(user_message)
     checkpoint_assistant_turn(session)
+    if session.plugin_prompt_checkpoint is not None:
+        session.plugin_prompt_checkpoint(session)
     answer_parts: list[str] = []
     answer_segment_parts: list[str] = []
     answer_block_id = ""
@@ -417,20 +423,18 @@ def run_remote_deepy_turn(server_config: dict[str, Any], session, text: str, sys
         checkpoint_assistant_turn(session)
         active_tool.clear()
         finish_assistant_action(session)
+        if session.plugin_prompt_checkpoint is not None and not session.interrupt_requested:
+            session.plugin_prompt_checkpoint(session)
         wait_while_paused()
         if not session.interrupt_requested:
             set_remote_status("waiting", f"Waiting for {engine_label}...", "loading")
         return result
 
     toolbox.bind_runtime_tools(vision_query_callback=lambda record, question, frame=None, max_image_edge=None: _visual_query(server_config, record, question, frame, max_image_edge, toolbox.file_access_policy, lambda: bool(session.interrupt_requested)), tool_progress_callback=tool_progress, vision_is_remote=True)
-    execution_instructions_getter = getattr(toolbox, "get_remote_execution_instructions", None)
-    execution_instructions = str(execution_instructions_getter() or "").strip() if callable(execution_instructions_getter) else ""
-    if execution_instructions:
-        system_prompt = f"{system_prompt}\n\n{execution_instructions}".strip()
     try:
         set_remote_status("waiting", f"Waiting for {engine_label}...", "loading")
         try:
-            answer = backend.run_turn(prompt, system_prompt=system_prompt, tools=toolbox.get_tool_schemas(), images=[], on_event=on_event, call_tool=call_tool, should_stop=lambda: bool(session.interrupt_requested or assistant_steering_interrupt_due(session)))
+            answer = backend.run_turn(prompt, system_prompt=system_prompt, tools=tools, images=[], on_event=on_event, call_tool=call_tool, should_stop=lambda: bool(session.interrupt_requested or assistant_steering_interrupt_due(session)))
         finally:
             # A remote client can finish while its render callback is still between shots.
             # Keep the turn and its queue alive until the callback has observed Stop and returned.
@@ -457,22 +461,20 @@ def run_remote_deepy_turn(server_config: dict[str, Any], session, text: str, sys
                 session.messages.append({"role": "assistant", "content": final_answer})
                 checkpoint_assistant_turn(session)
                 _send(send_cmd, assistant_chat.linkify_message_download_references(session, assistant_id, getattr(toolbox, "file_access_policy", None)))
-            session.remote_history_seen[engine] = len(session.messages)
+            remote.accepted(engine, session.messages)
     except Exception as exc:
         if not bool(getattr(exc, "preserve_backend", False)):
-            if backends.get(engine) is backend:
-                backends.pop(engine, None)
-            backend.close()
+            remote.discard(engine)
         raise
     finally:
         finish_reasoning()
         with session.turn_lock:
             if session.interrupt_requested:
-                if (session.current_turn or {}).get("interruption_kind") != "remote_turn_ended":
+                if remote.backends.get(engine) is backend and (session.current_turn or {}).get("interruption_kind") != "remote_turn_ended":
                     backend.interrupt()
                 rollback_assistant_turn(session)
-                if not missing_messages:  # the provider saw what the rollback keeps of this turn; a restoration it may not have kept is sent again
-                    session.remote_history_seen[engine] = len(session.messages)
+                # The provider may have continued past Deepy's rollback boundary.
+                remote.discard(engine)
             finish_assistant_turn(session)
             clear_assistant_steering(session)
             clear_assistant_pause(session)

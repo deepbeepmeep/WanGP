@@ -1,3 +1,4 @@
+from shared.utils.cancellation import interrupt_checker
 from shared.utils.phase_progress import text_encoding_progress, generation_progress
 import json
 import math
@@ -215,7 +216,7 @@ class LongCatModel:
             self.audio_feature_extractor = None
 
         self.vae_scale_factor_temporal, self.vae_scale_factor_spatial = 4, 8
-        self.transformer._interrupt_check = lambda: self._interrupt
+        self.transformer._interrupt_check = interrupt_checker(self)
 
     def get_loras_transformer(self, get_model_recursive_prop, **kwargs):
         if not self.is_avatar_v1_5:

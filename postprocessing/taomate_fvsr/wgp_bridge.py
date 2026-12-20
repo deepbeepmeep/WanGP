@@ -58,8 +58,6 @@ class TaoMateRuntime(PrivateRuntime):
             profile = wgp.init_pipe(pipe, kwargs, 0, extension=True)
             if "prefetch_window" in wgp.server_config:
                 kwargs["prefetchWindow"] = wgp.server_config["prefetch_window"]
-            if wgp.server_config.get("smart_memory_pinning", True):
-                kwargs["smartPinning"] = 0
             offloadobj = offload.profile(pipe, profile_no=profile, quantizeTransformer=False, vram_safety_coefficient=wgp.args.vram_safety_coefficient, convertWeightsFloatTo=pipeline.dtype, loading_callback=loading_callback(), **kwargs)
         self.formats = formats
         self.adopt(pipeline, offloadobj)

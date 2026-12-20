@@ -21,6 +21,7 @@ from transformers.models.t5gemma import T5GemmaEncoderModel
 
 from models.wan.modules.streaming_vae import StreamingVAE
 from shared.tinyvae.encoder import EncoderStream
+from shared.utils.cancellation import interrupt_checker
 from shared.utils import files_locator as fl
 from shared.kernels import row_statistics
 from shared.utils import live_edit, live_stream
@@ -84,7 +85,7 @@ class ViduS3EditingModel:
         self.model, self.model2 = self.backbone, self.refiner  # WanGP's names of the first and second transformer
         for model in (self.backbone, self.refiner):
             model.eval().requires_grad_(False)
-            model._interrupt_check = lambda: self._interrupt
+            model._interrupt_check = interrupt_checker(self)
         if save_quantized:
             from wgp import save_quantized_model
             save_quantized_model(self.backbone, model_type, files[0], torch.bfloat16, None)

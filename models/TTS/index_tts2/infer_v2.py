@@ -39,7 +39,7 @@ from transformers import SeamlessM4TFeatureExtractor
 from transformers.cache_utils import StaticCache
 import random
 import torch.nn.functional as F
-from mmgp import offload
+from mmgp import offload, runtime
 from shared.llm_engines.cudagraph_kit import AutoRegressiveCudaGraphKit
 
 _SEMANTIC_CODEC_FILENAME = "index_tts2_semantic_codec.safetensors"
@@ -478,7 +478,7 @@ class IndexTTS2:
                 torch.cuda.synchronize()
             except Exception:
                 pass
-            gc.collect()
+            runtime.collect_if_needed()
             torch.cuda.empty_cache()
             if hasattr(torch.cuda, "ipc_collect"):
                 torch.cuda.ipc_collect()
@@ -670,7 +670,7 @@ class IndexTTS2:
             item["ref_mel"] = ref_mel.detach().cpu()
 
             del inputs, input_features, attention_mask, spk_cond_emb, spk_cond_for_codec, S_ref, ref_mel, ref_target_lengths
-            gc.collect()
+            runtime.collect_if_needed()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 if hasattr(torch.cuda, "ipc_collect"):
@@ -704,7 +704,7 @@ class IndexTTS2:
             item["speaker_ref_codes"] = None
             item["speaker_ref_lengths"] = None
             item["ref_mel"] = None
-            gc.collect()
+            runtime.collect_if_needed()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 if hasattr(torch.cuda, "ipc_collect"):
@@ -712,7 +712,7 @@ class IndexTTS2:
 
         pending.clear()
         del pending
-        gc.collect()
+        runtime.collect_if_needed()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             if hasattr(torch.cuda, "ipc_collect"):
@@ -832,13 +832,13 @@ class IndexTTS2:
             if isinstance(payload, dict):
                 payload.clear()
             del latent, codes, code_lens, codes_for_quantizer, prompt_condition, ref_mel, style, S_infer, cond, cat_condition, target_lengths, payload, prompt_condition_cpu
-            gc.collect()
+            runtime.collect_if_needed()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 if hasattr(torch.cuda, "ipc_collect"):
                     torch.cuda.ipc_collect()
         prompt_condition_cache.clear()
-        gc.collect()
+        runtime.collect_if_needed()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             if hasattr(torch.cuda, "ipc_collect"):
@@ -877,7 +877,7 @@ class IndexTTS2:
                     item["target"] = None
             vc_targets[item_index] = None
             del vc_target, wav
-            gc.collect()
+            runtime.collect_if_needed()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 if hasattr(torch.cuda, "ipc_collect"):
@@ -1309,7 +1309,7 @@ class IndexTTS2:
                             }
                         )
                         del target_lengths, latent, codes, code_lens, speech_conditioning_latent, emovec, text_tokens
-                        gc.collect()
+                        runtime.collect_if_needed()
                         if torch.cuda.is_available():
                             torch.cuda.empty_cache()
                         continue
@@ -1411,7 +1411,7 @@ class IndexTTS2:
                 del speaker_ref_lengths_cpu
             if "speaker_entry" in locals():
                 del speaker_entry
-            gc.collect()
+            runtime.collect_if_needed()
             if torch.cuda.is_available():
                 try:
                     torch.cuda.synchronize()
@@ -1622,6 +1622,7 @@ class QwenEmotion:
         return values
 
     def release_cuda_graph(self):
+        had_graph = self._cg_kit is not None or self._cg_cache is not None
         if self._cg_kit is not None:
             self._cg_kit.release()
         self._cg_kit = None
@@ -1629,7 +1630,10 @@ class QwenEmotion:
         self._cg_max_cache_tokens = 0
         self._cg_decode_cache_position = None
         self._cg_last_prepare_reused = False
-        gc.collect()
+        if had_graph:
+            gc.collect()
+        else:
+            runtime.collect_if_needed()
         if torch.cuda.is_available():
             try:
                 torch.cuda.synchronize()
@@ -1713,11 +1717,16 @@ class QwenEmotion:
             return_dict=True,
             cache_position=torch.arange(prompt_len, device=input_ids.device, dtype=torch.long),
         )
+        # StaticCache may allocate its layer tensors during prefill. Register the holder and
+        # its populated KV buffers before the first managed decode of this prompt.
+        self._cg_kit.register_state(self._cg_cache)
         logits = prefill_outputs.logits[:, -1, :]
+        del prefill_outputs
         eos_token_id = self.tokenizer.eos_token_id
         generated_tokens = []
         for step in range(int(max_new_tokens)):
             next_token = torch.argmax(logits, dim=-1)
+            del logits  # the next replay can overwrite this output
             token_value = int(next_token[0].item())
             generated_tokens.append(token_value)
             if eos_token_id is not None and token_value == int(eos_token_id):
@@ -1727,8 +1736,7 @@ class QwenEmotion:
                 break
             token_ids = next_token.view(1, 1).to(device=input_ids.device, dtype=input_ids.dtype)
             cache_position = self._cg_decode_cache_position.fill_(token_position)
-            logits_step = self._cg_kit.run("decode", self._cg_decode_step, token_ids, cache_position)
-            logits = logits_step[:, -1, :]
+            logits = self._cg_kit.run("decode", self._cg_decode_step, token_ids, cache_position)[:, -1, :]
         if len(generated_tokens) == 0:
             return input_ids.clone()
         generated_tensor = torch.tensor(generated_tokens, device=input_ids.device, dtype=input_ids.dtype).unsqueeze(0)

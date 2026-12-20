@@ -18,6 +18,26 @@ TOOL_NAME = "wangp_plugins"
 _WILDCARDS = re.compile(r"[*?\[]")
 
 
+def media_entries(result: Any) -> list[dict[str, Any]]:
+    """Generated media found in a WanGP tool result: dictionaries with a path and a media id, in order, without duplicates."""
+    found, seen = [], set()
+
+    def walk(value):
+        if isinstance(value, dict):
+            path, media_id = value.get("path"), value.get("media_id") or value.get("id")
+            if isinstance(path, str) and isinstance(media_id, str) and ":" in media_id and path not in seen:
+                seen.add(path)
+                found.append(value)
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+
+    walk(result)
+    return found
+
+
 def active_toolboxes() -> dict:
     from shared.utils.plugins import get_deepy_plugin_toolboxes
 

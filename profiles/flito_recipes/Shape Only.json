@@ -1,0 +1,9 @@
+{
+    "model_mode": "shape",
+    "spatial_upsampling": "",
+    "spatial_postprocessing_parameters": {},
+    "temporal_upsampling": "",
+    "temporal_postprocessing_parameters": {},
+    "settings_version": 2.82,
+    "help": "Shape Only with the selected checkpoint. Clears the 3D Refiner and Texturer."
+}

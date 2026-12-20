@@ -83,7 +83,7 @@ class RecoveredJob:
                 result.update(status="running" if any(task["status"] != "queued" for task in queued) else "queued", queue_tasks=queued, note="Matched the receipt's client IDs to surviving queue tasks. Poll this job or cancel it; it will not be resubmitted.")
             from .server import _compact_gallery_record, _gallery_records
             ids = set(self.saved.get("client_ids", []))
-            outputs = [record for record in _gallery_records(self.session, limit=500) if record["settings"].get("client_id") in ids]
+            outputs = [record for record in _gallery_records(self.session, limit=None) if record["settings"].get("client_id") in ids]
             if outputs:
                 result["recovered_outputs"] = [_compact_gallery_record(record) for record in outputs]
         return result

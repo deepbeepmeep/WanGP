@@ -30,6 +30,26 @@ VISION_VIDEO_DECODE_BATCH_SIZE = 8
 VISION_QA_SYSTEM_PROMPT = "Answer the user's question about the labeled visual inputs accurately and concisely. Inputs may be images or ordered frames from one or more videos. If the answer is uncertain, say so."
 
 
+@contextmanager
+def inspection_progress(publish):
+    """Report the prompt layers and answer length without putting partial answers into the conversation."""
+    from mmgp import offload
+    from shared.prompt_enhancer.streaming import ThrottledStreamEmitter
+
+    layers = ThrottledStreamEmitter(1 / 3)
+
+    def report(phase, completed, total, _model_id):
+        if phase == "Reading the Prompt" and total:
+            layers.emit(publish, f"{phase} · Layer {completed}/{total}", force=completed == total)
+
+    def answer(token_count, **_):
+        if token_count:
+            publish(f"Writing the Answer · {token_count:,} {'Token' if token_count == 1 else 'Tokens'}")
+
+    with offload.loading_context(offload.LoadingCallback(None, report)):
+        yield answer  # LMGP already throttles its stream to three updates per second
+
+
 def can_keep_text_resident(runtime, manager) -> bool:
     # the model classes and the Qwen 3.5 VL helpers load with the first model: imported at Deepy's import, they would load every LM engine at startup
     from shared.llm_engines.lmgp.models.inkling2 import Inkling2ForCausalLM
@@ -147,8 +167,20 @@ def inspection_shrink(images: list[Image.Image], max_pixels: int | None = None) 
     return round(max(shrinks, default=1.0), 2)
 
 
-def local_inspection_pixels(processor: Any, max_pixels_per_image: int | None = None) -> int:
-    return _inspection_image_size(processor, max_pixels_per_image)[0]["longest_edge"]
+def _inkling_inspection_tokens(max_pixels_per_image: int | None) -> int:
+    from shared.prompt_enhancer.inkling2 import CELL_SIZE
+    if max_pixels_per_image is None:
+        return VISION_MAX_VISUAL_TOKENS_PER_IMAGE
+    return min(VISION_MAX_VISUAL_TOKENS_PER_IMAGE, math.ceil(math.sqrt(max_pixels_per_image) / CELL_SIZE) ** 2)
+
+
+def local_inspection_shrink(caption_model: Any, processor: Any, images: list[Image.Image], max_pixels_per_image: int | None = None) -> float:
+    if hasattr(caption_model, "image_prompt"):
+        # Inkling fits each picture to whole cells. Padding in the last row/column contains no source pixels.
+        from shared.prompt_enhancer.inkling2 import fit_size
+        tokens = _inkling_inspection_tokens(max_pixels_per_image)
+        return max(inspection_shrink([image], math.prod(fit_size(*image.size, max_tokens=tokens))) for image in images)
+    return inspection_shrink(images, _inspection_image_size(processor, max_pixels_per_image)[0]["longest_edge"])
 
 
 def resize_inspection_image(image: Any, max_edge: int) -> Image.Image:
@@ -209,9 +241,7 @@ def build_image_question_prompt(caption_model: Any, processor: Any, image: Any, 
     if hasattr(caption_model, "image_prompt"):
         # a wrapper that writes the prompt and sizes the images itself (one token per cell of its tower): the same cap per image, and the
         # pixel budget as the cells of a square of that many pixels (the caller's pictures already fit it)
-        from shared.prompt_enhancer.inkling2 import CELL_SIZE
-        max_visual_tokens = VISION_MAX_VISUAL_TOKENS_PER_IMAGE if max_pixels_per_image is None else min(VISION_MAX_VISUAL_TOKENS_PER_IMAGE, math.ceil(math.sqrt(int(max_pixels_per_image)) / CELL_SIZE) ** 2)
-        return caption_model.image_prompt(messages, max_tokens=max_visual_tokens)[:4]
+        return caption_model.image_prompt(messages, max_tokens=_inkling_inspection_tokens(max_pixels_per_image))[:4]
     text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
     image_size, merge_size, max_visual_tokens = _inspection_image_size(processor, max_pixels_per_image=max_pixels_per_image)
     model_inputs = processor(

@@ -17,6 +17,8 @@ RAM_ALLOCATOR_CHOICES = ("default", "mmgp")
 RAM_ALLOCATOR_DEFAULT = "mmgp"
 _vram_debug = _ram_debug = False
 VRAM_ALLOCATOR = "default"  # the VRAM allocator running in this process
+TORCH_VRAM_REASON = None  # startup decision for diagnostics, even if the saved setting changes afterwards
+VRAM_ALLOCATOR_ERROR = None
 # The CUDA context reserves this much local memory for the call stack of every thread the GPU can run at once: with the driver's 1 KiB,
 # about 0.25 GiB of VRAM on a large GPU. WanGP's kernels need less; the driver raises the reserve when a kernel needs more.
 # WANGP_CUDA_STACK_BYTES overrides it (0 keeps the driver's default).
@@ -134,6 +136,9 @@ def apply_startup_settings(argv, config_filename):
         _apply_compute_cache(argv, config_filename)
     if torch.version.hip is None and torch.cuda.is_available():
         _apply_cuda_settings(argv, config_filename, torch)
+    elif "--offload-diagnostics" in argv:
+        from mmgp import diagnostics
+        diagnostics.enable()
     if torch.cuda.is_available():  # after the allocator and any emulated card: they apply to the probes' allocations
         from shared.kernels import startup_probes
         startup_probes.start()
@@ -151,21 +156,36 @@ def apply_startup_settings(argv, config_filename):
               f"(allocations of {debug_mb:g} MB and more traced to their source)")
 
 
+def _allocator_error_summary(error):
+    """Keep the allocator's explanation without local library paths or PyTorch stack traces in shared reports."""
+    import re
+    message = str(error).strip().partition("\n")[0].strip()
+    message = re.sub(r"""(?<!\w)(?:[A-Za-z]:|\.{1,2})?[/\\][^'":\r\n]*""", "<path>", message)
+    return message[:512] or type(error).__name__
+
+
 def _apply_cuda_settings(argv, config_filename, torch):
     allocator = requested_vram_allocator(argv, config_filename)
     if allocator not in VRAM_ALLOCATOR_CHOICES:
         raise ValueError(f"Unknown VRAM allocator {allocator!r}: expected one of {VRAM_ALLOCATOR_CHOICES}")
+    torch_reason = allocator_error = None
     if allocator in ("vmm", "vmm_spill"):
         from mmgp import allocator as vram_allocator
         try:
             vram_allocator.install(spill=allocator == "vmm_spill")
-        except RuntimeError as error:  # a GPU, driver, platform or PyTorch it does not support: the default must not stop WanGP
+        except (RuntimeError, OSError) as error:  # unsupported GPU, driver or PyTorch, or the native library could not load
             print(f"[VRAM] MMGP Optimized VRAM Allocator not available ({error}): PyTorch's allocator is used")
             allocator = "default"
+            torch_reason = "fallback"
+            allocator_error = _allocator_error_summary(error)
         else:
             print("[VRAM] MMGP Optimized VRAM Allocator" + (", spilling into RAM when VRAM is full" if allocator == "vmm_spill" else ""))
-    global VRAM_ALLOCATOR
+    else:
+        torch_reason = "command line" if _argv_value(argv, "--vram-allocator") is not None else "configuration"
+    global VRAM_ALLOCATOR, TORCH_VRAM_REASON, VRAM_ALLOCATOR_ERROR
     VRAM_ALLOCATOR = allocator
+    TORCH_VRAM_REASON = torch_reason
+    VRAM_ALLOCATOR_ERROR = allocator_error
     debug_mb = float(_argv_value(argv, "--vram-debug") or 0)
     if debug_mb > 0:
         if allocator not in ("vmm", "vmm_spill"):
@@ -176,9 +196,9 @@ def _apply_cuda_settings(argv, config_filename, torch):
         _vram_debug = True
         print(f"[VRAM] Debug mode: allocations of {debug_mb:g} MB and more recorded, a report is written after each generation in <outputs>/vram_debug")
     from mmgp import diagnostics
-    if debug_mb > 0 or diagnostics.enabled:  # (MMGP_DIAGNOSTICS=1 alone: the diagnostics without the recording of the allocations)
+    if debug_mb > 0 or diagnostics.enabled or "--offload-diagnostics" in argv:
         diagnostics.enable()
-        print("[VRAM] Offload diagnostics: wasted loads, CUDA graph captures and what stays in VRAM, reported after each generation in <outputs>/offload_diagnostics")
+        print("[MMGP] Offload diagnostics include CUDA graphs, VRAM and reference cycles at model release in <outputs>/offload_diagnostics")
     stack_bytes = int(os.environ.get("WANGP_CUDA_STACK_BYTES", CUDA_STACK_BYTES))
     if stack_bytes > 0:
         torch.zeros(1, device="cuda")  # creates the context, made current in this thread

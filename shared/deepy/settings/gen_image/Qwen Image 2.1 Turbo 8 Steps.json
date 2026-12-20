@@ -15,5 +15,5 @@
     "activated_loras": [],
     "loras_multipliers": "",
     "remove_background_images_ref": 0,
-    "custom_settings": {"qwen21_kv_cache": "Disabled", "rgba": "Disabled"}
+    "custom_settings": {"qwen21_kv_cache": "INT8", "rgba": "Disabled"}
 }

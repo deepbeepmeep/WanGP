@@ -11,8 +11,15 @@ vision tower is omitted. Q/gate projection rows are stored in separate
 contiguous groups in the WanGP encoder checkpoint.
 
 The FLUX.2 small VAE reuses WanGP's FLUX autoencoder implementation. Text-to-image
-uses the decoder-only checkpoint; reference editing uses the full encoder and
-decoder checkpoint with the original normalization statistics.
+uses a decoder-only checkpoint. Reference editing also loads the shared
+FLUX.2 encoder.
+
+MOSSFET v2 and v1 by wertz6969 (Apache-2.0):
+https://huggingface.co/wertz6969/MOSSFET
+Revision: 40b665890262dbee8f9ce7711e9b4b9014b4bfca
+The optional decoders use the stage depths specified in config.json.
+WanGP repacks mossfet_v2.safetensors and mossfet.safetensors respectively
+with BF16 decoder weights and the original normalization statistics.
 
 MOSS Image Edit adapter by chinoll:
 https://huggingface.co/chinoll/Moss-Image-Edit

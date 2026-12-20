@@ -18,6 +18,7 @@ from transformers.generation import StoppingCriteria, StoppingCriteriaList
 
 from mmgp import offload
 from shared.utils import files_locator as fl
+from shared.utils.cancellation import weak_callback
 
 from .. import qwen3_handler as qwen3_defs
 from .core.models.configuration_qwen3_tts import Qwen3TTSConfig
@@ -158,8 +159,9 @@ class Qwen3TTSPipeline:
         self.tts._device = self.device
         self.sample_rate = int(self.speech_tokenizer.get_output_sample_rate())
 
-        _set_interrupt_check(self.model, self._abort_requested)
-        _set_interrupt_check(self.speech_tokenizer.model, self._abort_requested)
+        check = weak_callback(self._abort_requested)
+        _set_interrupt_check(self.model, check)
+        _set_interrupt_check(self.speech_tokenizer.model, check)
 
         self.supported_speakers = sorted(self.tts.get_supported_speakers() or [])
         self.supported_languages = sorted(self.tts.get_supported_languages() or [])

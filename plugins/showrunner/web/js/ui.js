@@ -86,6 +86,25 @@ export function shotRefs(text, shots, cast = [], versions = []) {
     return index < 0 ? match : `<span class="shot-ref" title="${esc(shots[index].title || '')} (${match})">shot ${index + 1}</span>`;
   });
 }
+// Takes from the same prompt can have identical shortened filenames.
+export function inspectionLabel(tool, shots) {
+  let label = tool.label || tool.name || '';
+  const action = /^Inspect (?:Mid-Res )?Video\b/.exec(label);
+  if (!action) return label;
+  if (tool.media_id) {
+    const matches = [];
+    for (const shot of shots) shot.takes.forEach((take, index) => {
+      if (take.media === tool.media_id) matches.push(`${shot.id} · Take ${index + 1}`);
+    });
+    if (matches.length === 1) {
+      const range = label.match(/ from [\d.]+s to [\d.]+s$/)?.[0] || '';
+      label = `${action[0]} · ${matches[0]}${range}`;
+    } else if (label.includes('…')) label = label.replace(action[0], `${action[0]} ${tool.media_id.slice('visual:'.length)} ·`);
+  }
+  const detail = tool.status === 'running' && tool.status_text;
+  return detail && !['Preparing', 'Running'].includes(detail) ? `${label} · ${detail}` : label;
+}
+
 // "Mia, the lead singer": what the Add dialogs ask for, a name and a role.
 export function personFields(text) {
   const [name, ...role] = text.trim().split(',');

@@ -2,7 +2,7 @@
 // Showrunner panel: the conversation in time order, what the showrunner is doing now, an input for tasks or notes while it works, and what can be done at this moment.
 import { state, actions, activity, deepyWait } from './app.js';
 import { api } from './api.js';
-import { icon, esc, shotRefs, count, availability, markdownHtml } from './ui.js';
+import { icon, esc, shotRefs, inspectionLabel, count, availability, markdownHtml } from './ui.js';
 import { showItem } from './bin.js';
 import { toShoot, shootTime } from './storyboard.js';
 import { askForFix } from './fix.js';
@@ -144,7 +144,7 @@ export function mountDirector(root) {
 
   function stepLine(step, logged) {
     if (step.said != null) return logged.has(asLogged(step.said)) ? '' : `<div class="msg deepy md">${said(step.said.slice(-1800))}</div>`;  // its last words join the log when its task ends
-    const tool = step.tool, label = tool.label || tool.name || '', failed = tool.status === 'error' || tool.error;
+    const tool = step.tool, label = inspectionLabel(tool, state.doc.shots), failed = tool.status === 'error' || tool.error;
     if (!showAllErrors && (/Schema$/.test(label) || (failed && (REFUSED.test(tool.error || '') || /^(Unknown Tool|Retrying)/.test(label))))) return '';  // the contracts it reads, the calls it corrects by itself
     return `<div class="step ${failed ? 'error' : tool.status}">${icon(tool.status === 'running' ? 'loader' : failed ? 'alert' : 'check')}<span>${shotNames(label.replace(/^Showrunner: /, ''))}${tool.error ? `<span class="why">${esc(showAllErrors ? tool.error : tool.error.slice(0, 200))}</span>` : ''}</span></div>`;
   }

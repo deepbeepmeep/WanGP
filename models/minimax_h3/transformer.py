@@ -450,6 +450,17 @@ class DiTBlock(nn.Module):
         self.adaln_proj = AdalnProj(time_dim, hidden, 6, apply_silu=apply_silu,
                                     dtype=adaln_dtype or dtype, device=device)
 
+    def cuda_graph_replay_key(self, *args, **kwargs):
+        # The plain four-input call can replay immediately. Signatures and per-row LoRAs use different outputs or state.
+        attn, proj = self.attn, self.adaln_proj
+        if (len(args) != 4 or kwargs or type(self) is not DiTBlock or hasattr(self, "control") or not hasattr(attn, "q_proj")
+                or (attn.sol_attention is not None and attn.sol_attention.blocks is not None)
+                or any(hasattr(attn, mode) for mode in ("vdn", "vsa", "veda", "solar"))):
+            return None
+        return (attn.heads, attn.head_dim, self.norm1.eps, self.norm2.eps, attn.q_norm.eps, attn.k_norm.eps,
+                proj.apply_silu, proj.modalities, proj.expand, proj.hidden,
+                None if attn.sol_attention is None else (attn.sol_attention.sink_tokens, attn.sol_attention.tau))
+
     @staticmethod
     def _gated_branch(hidden, gate, branch, segments, signature_stride, signature=None):
         for start, stop, row in segments:
@@ -638,6 +649,7 @@ class MiniMaxH3Model(nn.Module):
         from .lora_tables import pop_source_tag
 
         source_package = pop_source_tag(state_dict)
+        grouped_qkv = state_dict.pop("__h3_grouped_qkv__", None) is not None
         for key in [key for key in state_dict if key.startswith(LORA_ADALN_PREFIX)]:  # the HyperFlow LoRA's AdaLN offsets: read by the pipeline
             state_dict.pop(key)
         attention = self.blocks[0].attn
@@ -663,6 +675,9 @@ class MiniMaxH3Model(nn.Module):
                                for key in state_dict)
         converted = {}
         for key, value in state_dict.items():
+            if grouped_qkv and key.endswith(".attn.qkv_proj.lora_B.weight") and attention.qkv_interleaved:
+                # Only the unsplit native BF16 layout interleaves heads. MMGP splits grouped LoRA rows directly.
+                value = value.reshape(3, attention.heads, attention.head_dim, -1).transpose(0, 1).reshape_as(value).contiguous()
             key = key.replace(".lora_A.turbo.weight", ".lora_A.weight").replace(".lora_B.turbo.weight", ".lora_B.weight")
             if key.startswith("lora_unet_"):
                 path, suffix = key[len("lora_unet_"):].split(".", 1)

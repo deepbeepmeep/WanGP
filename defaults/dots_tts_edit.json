@@ -1,0 +1,17 @@
+{
+    "model": {
+        "name": "Speech dots.tts Edit 1.1",
+        "architecture": "dots_tts_edit",
+        "description": "Edit words, delivery and pauses in English or Mandarin recordings, or clone a voice.",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/TTS/resolve/main/dots_tts_edit_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/TTS/resolve/main/dots_tts_edit_int8_convrot.safetensors"
+        ]
+    },
+    "prompt": "We meet on <sub targ=\"Thursday\">Tuesday</sub>.",
+    "audio_prompt_type": "A1",
+    "duration_seconds": 20,
+    "num_inference_steps": 10,
+    "guidance_scale": 1.2,
+    "prompt_enhancer": ""
+}

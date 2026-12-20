@@ -5,10 +5,14 @@ nodes: each parameter's bytes as the driver lays them out (cuFuncGetParamInfo, C
 aligns pointers to 8 bytes in a parameter). Copy and memset nodes: their device addresses. Child graphs and the bodies of conditional nodes
 (mmgp.graph_loop): their own nodes. Nothing is changed unless every node can be read: a kernel whose parameters the driver cannot describe,
 or a node of a kind that may hold an address in a way not handled here, makes relocate() give up (None), and the caller captures again.
-A graph's executable is made from its template afterwards (cuda_graphs.Graph keeps its template and makes its executable again)."""
+The recording stays intact. A PatchPlan can redirect kernel arguments on its executable directly. The general path updates a relocated copy."""
 import bisect
 import ctypes
 import os
+import platform
+import sys
+import weakref
+from functools import lru_cache
 
 import torch
 
@@ -223,6 +227,106 @@ def _collect(lib, graph, remap, patches, depth=0):
     return rewritten
 
 
+@lru_cache(maxsize=1)
+def _native_library():
+    if os.environ.get("MMGP_GRAPH_NATIVE_RELOCATE", "1") == "0" or ctypes.sizeof(ctypes.c_void_p) != 8:
+        return None
+    if sys.platform == "win32":
+        suffix = "win_amd64.dll"
+    elif sys.platform.startswith("linux"):
+        suffix = f"linux_{platform.machine().lower()}.so"
+    else:
+        return None
+    try:
+        return ctypes.CDLL(os.path.join(os.path.dirname(__file__), "allocator", "graph_relocate_" + suffix))
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=1)
+def _native():
+    """Optional native graph walker. The entry points match Driver in allocator/graph_relocate.cpp."""
+    try:
+        scan = _native_library().mmgp_relocate_clone_v1
+        scan.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+        lib = _driver()
+        names = ("cuGraphGetNodes", "cuGraphNodeGetType", "cuGraphKernelNodeGetParams_v2", "cuGraphKernelNodeSetParams_v2",
+                 "cuKernelGetFunction", "cuFuncGetParamInfo", "cuGraphMemsetNodeGetParams", "cuGraphMemsetNodeSetParams",
+                 "cuGraphMemcpyNodeGetParams", "cuGraphMemcpyNodeSetParams", "cuGraphNodeGetParams")
+        table = (ctypes.c_void_p * len(names))(*(ctypes.cast(getattr(lib, name), ctypes.c_void_p).value for name in names))
+    except (OSError, AttributeError):
+        return None
+    return scan, table
+
+
+@lru_cache(maxsize=1)
+def _patch_api():
+    native = _native()
+    if native is None:
+        return None
+    p = ctypes.c_void_p
+    try:
+        lib = _native_library()
+        setter = _driver().cuGraphExecKernelNodeSetParams_v2
+        make = getattr(lib, "mmgp_patch_plan_v2", None)
+        conditional = make is not None
+        if not conditional:  # an older library still supports flat recordings
+            make = lib.mmgp_patch_plan_v1
+        make.argtypes = (p, p, p, p, ctypes.c_size_t, p, ctypes.POINTER(p)) + ((ctypes.POINTER(ctypes.c_int),) if conditional else ())
+        apply = lib.mmgp_patch_exec_v1
+        apply.argtypes = (p, p, p)
+        destroy = lib.mmgp_patch_destroy_v1
+        destroy.argtypes, destroy.restype = (p,), None
+    except (OSError, AttributeError):
+        return None
+    return native[1], setter, make, apply, destroy, conditional
+
+
+class PatchPlan:
+    """One immutable recording's kernel arguments. Each binding owns just the current range starts."""
+    def __init__(self, ranges, uses, pointer, nodes, apply, destroy, conditional=False):
+        self.conditional = conditional
+        self.spans = tuple((start, end) for start, end, _ in ranges)
+        self.uses = tuple(uses)
+        self.starts = (ctypes.c_uint64 * len(ranges))(*(start for start, _ in self.spans))
+        self.pointer, self.nodes, self.apply = pointer, nodes, apply
+        weakref.finalize(self, destroy, pointer)
+
+    def bind(self, moves):
+        if not moves:
+            return self.starts
+        try:
+            ranges = _Map(moves, include_unchanged=True).ranges
+        except ValueError:
+            return None
+        if len(ranges) != len(self.spans) or any((a, b) != span for (a, b, _), span in zip(ranges, self.spans)):
+            return None
+        return type(self.starts)(*(a + delta for a, _, delta in ranges))
+
+    def moves(self, starts):
+        return [(a, b - a, target) for (a, b), target, count in zip(self.spans, starts, self.uses) if count]
+
+
+def patch_plan(graph, weights):
+    """Scan all captured weight ranges once, including ranges that do not move on the first switch."""
+    api = _patch_api()
+    if api is None:
+        return None
+    table, setter, make, apply, destroy, supports_conditional = api
+    ranges = _Map(((start, size, start) for start, size in weights), include_unchanged=True).ranges
+    if not ranges:
+        return None
+    packed = (ctypes.c_uint64 * (3 * len(ranges)))(*(v for span in ranges for v in span))
+    uses = (ctypes.c_size_t * len(ranges))()
+    pointer = ctypes.c_void_p()
+    conditional = ctypes.c_int()
+    extra = (ctypes.byref(conditional),) if supports_conditional else ()
+    nodes = make(table, setter, graph, packed, len(ranges), uses, ctypes.byref(pointer), *extra)
+    if nodes:
+        return PatchPlan(ranges, uses, pointer, nodes, apply, destroy, bool(conditional.value))
+    return None
+
+
 def relocated(graph, moves):
     """A copy of the template graph (a cudaGraph_t handle, unchanged) rewritten for moves [(old start, bytes, new start)], and the number of
     addresses rewritten; None when the graph cannot be copied or read whole. The caller destroys the copy (destroy). The old ranges must be
@@ -233,6 +337,24 @@ def relocated(graph, moves):
     if not lib or lib.cuGraphClone(ctypes.byref(copy), graph):
         return None
     try:
+        native = _native()
+        if native is not None:
+            moves = tuple(moves)  # the fallback may need to iterate a second time
+            try:
+                ranges = _Map(moves).ranges
+            except ValueError:
+                lib.cuGraphDestroy(copy)
+                return None
+            scan, table = native
+            packed = (ctypes.c_uint64 * (3 * len(ranges)))(*(v for span in ranges for v in span))
+            count = scan(table, copy, packed, len(ranges)) if ranges else 0
+            if count >= 0:
+                return copy, count
+            # The fast path edits a disposable clone as it scans. Start over on a clean copy for unsupported nodes.
+            lib.cuGraphDestroy(copy)
+            copy = ctypes.c_void_p()
+            if lib.cuGraphClone(ctypes.byref(copy), graph):
+                return None
         count = relocate(copy, moves)
     except BaseException:
         destroy(copy)

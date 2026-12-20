@@ -22,7 +22,7 @@ families = RANKING
 # Only the first block needs hooks. Every attention/head group it calls sees the
 # same precision, including repeated CFG calls, recomputation and graph capture.
 from contextvars import ContextVar
-from weakref import WeakSet
+from weakref import WeakSet, ref
 
 _first_block = ContextVar("precise_first_block_depth", default=0)
 _hooked_transformers = WeakSet()
@@ -43,21 +43,26 @@ def install_first_block_policy(transformer):
 
     # Some models have several sequential towers, or enter different towers on
     # different forwards. Protect the first one entered in each transformer call.
-    entry = []
+    entry = None  # The hook lives on the block. Keeping the block here would form a cycle.
 
     def begin(module, args):
-        entry.clear()
+        nonlocal entry
+        entry = None
 
     def enter(module, args):
-        if not entry:
-            entry.append(module)
-        if module is entry[0]:
+        nonlocal entry
+        if entry is None:
+            entry = ref(module)
+        if module is entry():
             _first_block.set(_first_block.get() + 1)
 
     def leave(module, args, result):
-        if entry and module is entry[0]:
+        if entry is not None and module is entry():
             _first_block.set(_first_block.get() - 1)
 
+    # Without the first-block precision policy the depth has no effect on any launch. dispatch._graph_key
+    # includes the policy, so enabling it cannot hit a graph copied while these hooks were inactive.
+    enter.cuda_graph_active = leave.cuda_graph_active = first_step_precision_enabled
     transformer.register_forward_pre_hook(begin, prepend=True)
     depth = min(level for level, _ in towers)
     seen = set()

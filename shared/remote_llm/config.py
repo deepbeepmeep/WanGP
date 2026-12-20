@@ -87,7 +87,7 @@ LLM_ENGINE_CHOICES = [
     ("Florence 2 + Llama Joy 8B (local)", ENGINE_LOCAL_2),
     ("Qwen3.5 VL Abliterated 4B (local)", ENGINE_QWEN35_4B),
     ("Qwen3.5 VL Abliterated 9B (local)", ENGINE_QWEN35_9B),
-    ("Qwen3.8 VL Uncensored 27B (local)", ENGINE_QWEN38_27B),
+    ("Qwen3.8 VL 27B (local)", ENGINE_QWEN38_27B),
     *([("Qwen3.8 VL Flash-Next 125B (local, 80 GB download, 64 GB of RAM)", ENGINE_QWEN38_FLASH_NEXT)] if QWEN38_FLASH_NEXT_VISIBLE else []),
     *([("Inkling 2 Mini VL Uncensored (local, fast, 20 GB download, for 24 GB of VRAM)", ENGINE_INKLING2_MINI)] if INKLING2_MINI_VISIBLE else []),
     *([("Qwen4 35B-A3B VL (local, fast, recommended, 25 to 33 GB download, for 8 GB of VRAM or more)", ENGINE_QWEN4_35B_A3B)] if QWEN4_35B_A3B_VISIBLE else []),

@@ -195,7 +195,14 @@ Each materialized session keeps its canonical decoder context in `context.json` 
 --save-quantized              # Save an INT8 Quanto checkpoint during model loading
 --convrot                     # With --save-quantized, save INT8 ConvRot instead of Quanto INT8
 --gpu DEVICE                  # Run on specific GPU device (e.g., "cuda:1")
+--offload-diagnostics         # Report offloading, CUDA graphs and reference cycles at release
 ```
+
+### Checking memory at model release
+
+Start WanGP with `python wgp.py --offload-diagnostics`. Generate with a model, then load a different model that releases the first. Check the console for warnings and the **Reference cycles at permanent release** section in `<outputs>/offload_diagnostics/*model_release*.md`. To read all release checks in an output directory, run `python -m mmgp.allocator.ram_debug cycles <output-directory>`.
+
+MMGP checks whether tensor storage loses its last owner during the two existing cleanup collections. It warns when at least 1 MiB of CPU or CUDA storage is freed this way at either point. A sample reference chain helps identify the code holding the tensor. These checks cover the whole process, so another active job can contribute. Diagnostic scans add time and temporary memory at release. Leave diagnostics off for performance comparisons.
 
 ### Performance Profiles
 - **Profile 0**: like Profile 4, models are sent to the GPU part by part, but no model keeps Reserved RAM for good: the parts of the model running are kept in Reserved RAM while it runs, then the RAM goes to the next model. Close to the speed of the profiles that keep models in Reserved RAM, with much less RAM. By default it also keeps in VRAM as much of each model as the generation leaves free, like Profile 3 (*VRAM Preload* below; choose *Manual* to set a fixed amount instead). The language models of Deepy and the prompt enhancer always run this way, with *Dynamic* preload, whatever the memory profile of your model, and get the CPU's help when they write (see *Language Models CPU Compute*)
@@ -296,7 +303,7 @@ The option keeps this cache in a folder of its own: `ComputeCache` in the WanGP 
 If generation is slower than expected, try **Configuration → Performance → Purge Triton Cache on Next Start**, then restart WanGP when your current work is finished. The button takes effect without saving your settings. At startup WanGP clears Triton's compiled kernels and saved performance probe results. Kernels compile and probes run again as each workload needs them, so the first generation can take longer. Other applications using the same Triton cache will also recompile kernels they use.
 
 ### Smart Memory Pinning
-*Configuration / RAM/VRAM Management / Smart Memory Pinning* (On by default) speeds up the models that the memory profile does not keep in Reserved RAM: the text encoders with Profile 4, every model with Profile 5, and the part of a model that does not fit when *Reserved RAM for Pinning* is low. With it, they reach the GPU almost as fast as the models kept in Reserved RAM, for about 1-2 GB of Reserved RAM.
+WanGP automatically uses a small buffer in Reserved RAM to transfer streamed blocks that the selected profile does not keep pinned. This helps text encoders with Profile 4, models with Profile 5 and any model that exceeds the pinning budget. The buffer typically uses 1–2 GB. Adjust *Configuration / RAM/VRAM Management / Reserved RAM for Pinning* to control how much RAM WanGP can reserve.
 
 - It helps most with Profile 5, with image models and other generations made of short steps (low resolutions, the first pass of distilled models), and on PCs with little RAM to reserve. With long steps (high resolutions, long videos), the difference is small.
 - Off: these models reach the GPU more slowly, and the 1-2 GB of Reserved RAM stay free for other programs.

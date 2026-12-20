@@ -33,14 +33,14 @@ from shared.prompt_enhancer.config import (
 from shared.remote_llm.config import ENGINE_QWEN38_27B, ENGINE_QWEN4_35B_A3B, LLM_CONFIG_KEY, QWEN4_35B_A3B_VISIBLE, local_enhancer_id, normalize_llm_config
 
 
-ENGINE_NAMES = {ENGINE_QWEN4_35B_A3B: "Qwen4 35B-A3B VL", ENGINE_QWEN38_27B: "Qwen3.8 VL Uncensored 27B"}
+ENGINE_NAMES = {ENGINE_QWEN4_35B_A3B: "Qwen4 35B-A3B VL", ENGINE_QWEN38_27B: "Qwen3.8 VL 27B"}
 DEEPY_PRIME_Q3_MIN_VRAM_GB = 16
 DEEPY_PRIME_Q4_MIN_VRAM_GB = 24
-QWEN38_QUANTIZATIONS = {"gguf_ptq1": "Bonsai 2.0 Q1", "gguf_ptq1_25": "Bonsai 2.5 Q1", "gguf_q2": "Q2", "gguf_q3": "Q3", "gguf": "Q4"}  # the most compressed first (both Bonsai on one level)
+QWEN38_QUANTIZATIONS = {"gguf_tq1": "Loyal 6GB Q1", "gguf_ptq1": "Bonsai 2.0 Q1", "gguf_ptq1_25": "Bonsai 2.5 Q1", "gguf_q2": "Q2", "gguf_q3": "Q3", "gguf": "Q4"}  # the most compressed first (both Bonsai on one level)
 BONSAI_MIN_GGUF_KERNELS_VERSION = "1.0.22"
 DEEPY_FULL_CONTEXT_TOKENS = 64000  # a production's conversation is long, and below this Deepy keeps condensing it
 DEEPY_FULL_CONTEXT_MIN_VRAM_GB = 10  # below, Bonsai no longer fits in VRAM with this context
-QWEN38_VRAM_GIB = {"gguf_ptq1": 6.3, "gguf_ptq1_25": 6.35, "gguf_q2": 9.8, "gguf_q3": 12.1, "gguf": 15.8}  # each version without its KV cache: the weights the GPU holds, activations and margins
+QWEN38_VRAM_GIB = {"gguf_tq1": 6.2, "gguf_ptq1": 6.3, "gguf_ptq1_25": 6.35, "gguf_q2": 9.8, "gguf_q3": 12.1, "gguf": 15.8}  # each version without its KV cache: the weights the GPU holds, activations and margins
 MTP_WEIGHTS_VRAM_GIB = 0.42
 MTP_KV_VRAM_GIB_PER_TOKEN = 4 / 2**20  # its own BF16 KV cache
 BLOCK_DRAFTER_VRAM_GIB = 3.0  # DSpark, DFlash2 and DSpine at 32K context: weights, their window-capped cache (DSpark's grows 20 KiB per token) and buffers

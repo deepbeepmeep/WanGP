@@ -293,45 +293,93 @@ def square_div_(x, count):
     return x
 
 
+@triton.jit
+def _head_inv_rms128(value, eps, BLOCK: tl.constexpr):
+    # Match the FP32 CUDA vectorized RMSNorm for 128 channels. Each of 32 lanes
+    # starts with four consecutive elements. Reduce halves in descending order.
+    # A generic tl.sum changes the order with the launch layout.
+    even, odd = tl.split(tl.reshape(value, (BLOCK, 32, 2, 2)))
+    x0, x2 = tl.split(even)
+    x1, x3 = tl.split(odd)
+    partial = tl.fma(x3, x3, tl.fma(x2, x2, tl.fma(x1, x1, x0 * x0)))
+    for level in tl.static_range(5):
+        left, right = tl.split(tl.permute(tl.reshape(partial, (BLOCK, 2, 16 >> level)), (0, 2, 1)))
+        partial = left + right
+    return libdevice.rsqrt(tl.reshape(partial, (BLOCK,)) * (1.0 / 128) + eps)
+
+
 @triton.jit(do_not_specialize=["T", "H", "XB", "XT", "XH", "OB", "OT", "OH", "RB", "RT", "RH"])
-def _rounded_rope(X, OUT, ROPE, T, H, XB, XT, XH, OB, OT, OH, RB, RT, RH, RP: tl.constexpr, RC: tl.constexpr,
-                  D: tl.constexpr, INTERLEAVED: tl.constexpr, BLOCK: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    batch = tl.program_id(1).to(tl.int64)
-    token, head = row // H, row % H
+def _rounded_rope(X, OUT, ROPE, BIAS, T, H, XB, XT, XH, OB, OT, OH, RB, RT, RH, RP: tl.constexpr, RC: tl.constexpr,
+                  D: tl.constexpr, INTERLEAVED: tl.constexpr, BLOCK: tl.constexpr, WEIGHT=None, EPS=0., SAVE: tl.constexpr = False):
     channel = tl.arange(0, D)
-    src = X + (batch * XB + token * XT + head * XH)[:, None]
-    mask = (token < T)[:, None]
+    if WEIGHT is not None:
+        # Contiguous head rows and a common contiguous table. Keep the four
+        # adjacent channels in each lane instead of gathering strided heads.
+        row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        offset = (tl.program_id(1) * (T * H) + row) * D
+        src = X + offset[:, None]
+        dst = OUT + offset[:, None]
+        angle_offset = row // H * D
+        mask = (row < T * H)[:, None]
+    else:
+        row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        batch = tl.program_id(1).to(tl.int64)
+        token, head = row // H, row % H
+        src = X + (batch * XB + token * XT + head * XH)[:, None]
+        dst = OUT + (batch * OB + token * OT + head * OH)[:, None]
+        angle_offset = batch * RB + token * RT + head * RH
+        mask = (token < T)[:, None]
     value = tl.load(src + channel[None, :], mask, 0).to(OUT.dtype.element_ty).to(tl.float32)
+    if WEIGHT is not None:
+        inv = _head_inv_rms128(value, EPS, BLOCK)
+        value = ((value * inv[:, None]) * tl.load(WEIGHT + channel).to(tl.float32)[None, :]).to(OUT.dtype.element_ty)
+        if SAVE:
+            tl.store(src + channel[None, :], value, mask)
+        value = value.to(tl.float32)
     pair = channel // 2 if INTERLEAVED else channel % (D // 2)
     leading = channel % 2 == 0 if INTERLEAVED else channel < D // 2
     partner = channel ^ 1 if INTERLEAVED else channel ^ (D // 2)
     other = tl.gather(value, tl.broadcast_to(partner[None, :], (BLOCK, D)), 1)
-    angle = ROPE + (batch * RB + token * RT + head * RH)[:, None] + pair[None, :] * RP
+    angle = ROPE + angle_offset[:, None] + pair[None, :] * RP
     cosine = tl.load(angle, mask, 0).to(tl.float32)
     sine = tl.load(angle + RC, mask, 0).to(tl.float32)
     # Match paired_rope_'s FP32 products at cancellation and at the final 16-bit rounding boundary.
     rotated = libdevice.add_rn(libdevice.mul_rn(value, cosine), libdevice.mul_rn(tl.where(leading, -other, other), sine))
-    dst = OUT + (batch * OB + token * OT + head * OH)[:, None]
+    if BIAS is not None:
+        # The unfused add reads a rounded projection, including at ties.
+        rotated = rotated.to(OUT.dtype.element_ty).to(tl.float32) + tl.load(BIAS + channel).to(tl.float32)[None, :]
     tl.store(dst + channel[None, :], rotated, mask)
 
 
-def rounded_rope_(out, source, rope, interleaved):
+_HEAD_TUNER = LaunchTuner("wan2gp_rounded_head_norm", 2, "Rounded RMSNorm + RoPE")
+
+
+def rounded_rope_(out, source, rope, interleaved, bias=None, rms=None):
     batch, tokens, heads, dim = out.shape
     def launch(target, values, config):
         block, warps = config
         _rounded_rope[(triton.cdiv(target.size(1) * heads, block), target.size(0))](
-            values, target, rope, target.size(1), heads, *values.stride()[:3], *target.stride()[:3],
+            values, target, rope, bias, target.size(1), heads, *values.stride()[:3], *target.stride()[:3],
             0 if rope.size(0) == 1 else rope.stride(0), rope.stride(1), 0 if rope.size(2) == 1 else rope.stride(2),
-            *rope.stride()[3:], dim, interleaved, block, num_warps=warps, enable_fp_fusion=False)
+            *rope.stride()[3:], dim, interleaved, block, *(rms or ()), num_warps=warps, enable_fp_fusion=False)
     def scratch():
         size = min(tokens, max(1, _TUNE_ROWS // heads))
-        target = torch.empty((1, size, heads, dim), dtype=out.dtype, device=out.device)
-        return lambda config: launch(target, source[:1, :size], config)
-    config = _TUNER.config("rounded_rope", f"{source.dtype}|{out.dtype}|{dim}|{int(interleaved)}",
-                           out.device, _ROPE_CONFIGS, scratch, batch * tokens * heads >= _TUNE_ROWS)
+        values = source[:1, :size]
+        if rms:
+            # The key kernel writes normalized keys back into its source.
+            values = values.clone()
+        target = values if rms and not rms[2] else torch.empty((1, size, heads, dim), dtype=out.dtype, device=out.device)
+        return lambda config: launch(target, values, config)
+    if rms:
+        identity = f"{source.dtype}|{rms[0].dtype}|{dim}|bias{int(bias is not None)}|save{int(rms[2])}"
+        config = _HEAD_TUNER.config("rounded_rms", identity, out.device, ((8, 4), (16, 4), (4, 4)), scratch, tokens * heads >= 16384)
+    else:
+        config = _TUNER.config("rounded_rope", f"{source.dtype}|{out.dtype}|{dim}|{int(interleaved)}",
+                               out.device, _ROPE_CONFIGS, scratch, batch * tokens * heads >= _TUNE_ROWS)
     launch(out, source, config)
     torch.autograd.graph.increment_version(out)
+    if rms and rms[2]:
+        torch.autograd.graph.increment_version(source)
 
 
 @triton.jit(do_not_specialize=["ROWS", "XR", "OR"], do_not_specialize_on_alignment=["ROWS"])

@@ -133,6 +133,7 @@ spatial_upsampler_handlers = [
     "postprocessing.lanczos.wgp_bridge.LanczosUpsampler",
     "postprocessing.fsrcnn.wgp_bridge.FSRCNNUpsampler",
     "postprocessing.dlss5.spatial_upsampler.DLSS5SpatialUpsampler",
+    "postprocessing.obssplat.handlers.ObsSplatSpatial",
     "postprocessing.flashvsr.wgp_bridge.FlashVSRBridge",
     "postprocessing.relayvsr.wgp_bridge.RelayVSRBridge",
     "postprocessing.kandinsky_sr.wgp_bridge.ImageSR",
@@ -144,8 +145,10 @@ spatial_upsampler_handlers = [
     "postprocessing.chain_of_zoom.wgp_bridge.ChainOfZoomBridge",
     "postprocessing.ltx2_upsampler.wgp_bridge.LTXVideoUpsamplerBridge",
     "postprocessing.hi3d_refiner.wgp_bridge.Hi3DRefinerBridge",
+    "postprocessing.direct3d_refiner.wgp_bridge.Direct3DRefinerBridge",
     "postprocessing.spatial_upsamplers.WanVaeUpsampler",
     "models.minimax_h3.vae_upsampler.MiniMaxH3VaeUpsampler",
+    "models.minimax_h3.refvsr_bridge.TaoMateRefVSR",
 ]
 _upsampler_handlers: list[Any] = []
 _registered_upsampler_handler_paths: set[str] = set()

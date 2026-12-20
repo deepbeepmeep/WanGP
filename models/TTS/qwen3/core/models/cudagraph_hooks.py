@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Callable
+from weakref import ref
 
 import torch
 from mmgp import runtime
@@ -15,8 +16,8 @@ if TYPE_CHECKING:
 
 class Qwen3TTSCudaGraphHooks:
     def __init__(self, talker: "Qwen3TTSTalkerForConditionalGeneration") -> None:
-        self.talker = talker
-        self.graph_owner = talker  # the model MMGP manages (the whole TTS model): its graphs then run the decoding steps
+        self._talker = ref(talker)
+        self._graph_owner = self._talker
         self._enabled = False
         self._kit: AutoRegressiveCudaGraphKit | None = None
         self._talker_cache: StaticCache | None = None
@@ -35,7 +36,7 @@ class Qwen3TTSCudaGraphHooks:
 
     def set_cuda_graphs(self, enabled: bool, graph_owner=None) -> None:
         if graph_owner is not None:
-            self.graph_owner = graph_owner
+            self._graph_owner = ref(graph_owner)
         self._enabled = bool(enabled)
         if not self._enabled:
             self.release()
@@ -70,7 +71,8 @@ class Qwen3TTSCudaGraphHooks:
         if max_batch_size <= 0 or max_talker_tokens <= 0 or max_subtalker_tokens <= 0:
             raise ValueError("Qwen3 CUDA graph capacities must be > 0.")
 
-        device, dtype = runtime.execution_device(self.talker), next(self.talker.parameters()).dtype  # its weights may be on the CPU (streamed)
+        talker = self._talker()
+        device, dtype = runtime.execution_device(talker), next(talker.parameters()).dtype  # its weights may be on the CPU (streamed)
         if device.type != "cuda":
             return
 
@@ -89,7 +91,7 @@ class Qwen3TTSCudaGraphHooks:
             return
 
         self.release()
-        self._kit = AutoRegressiveCudaGraphKit("qwen3_tts", owner=self.graph_owner, resident=self.talker)  # the steps run the talker only
+        self._kit = AutoRegressiveCudaGraphKit("qwen3_tts", owner=self._graph_owner(), resident=talker)  # the steps run the talker only
         self._max_batch_size = int(max_batch_size)
         self._max_talker_tokens = int(max_talker_tokens)
         self._max_subtalker_tokens = int(max_subtalker_tokens)

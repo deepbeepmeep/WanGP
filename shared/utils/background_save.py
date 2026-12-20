@@ -60,12 +60,12 @@ class BackgroundSaver:
             raise error
 
     def reserve(self, path):
-        """path, or when an output still being written has that name, the first free one after it numbered as get_available_filename does
-        ("name(2).mp4")."""
+        """Choose the first name free both on disk and among submitted saves, using name(2).mp4, name(3).mp4, etc."""
         name, extension = os.path.splitext(path)
         candidate, counter = path, 2
         with self._condition:
-            while candidate in self._reserved or candidate != path and os.path.exists(candidate):
+            reserved = {_normalized(item) for item in self._reserved}
+            while _normalized(candidate) in reserved or os.path.lexists(candidate):
                 candidate, counter = f"{name}({counter}){extension}", counter + 1
         return candidate
 

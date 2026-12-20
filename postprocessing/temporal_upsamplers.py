@@ -60,10 +60,12 @@ CATEGORY_TEXTURER = "texturer"
 temporal_upsampler_handlers = [
     "postprocessing.rife.temporal_upsampler.RifeTemporalUpsampler",
     "postprocessing.dlss5.temporal_upsampler.DLSSGTemporalUpsampler",
+    "postprocessing.obssplat.handlers.ObsSplatTemporal",
     "postprocessing.hunyuan3d_paint.texturer.Hunyuan3DPaintTexturer",
     "postprocessing.supratex.texturer.SupraTexTexturer",
     "postprocessing.pixal3d_texture.texturer.Pixal3DTexturer",
     "postprocessing.trellis2_texture.texturer.Trellis2Texturer",
+    "postprocessing.flito_texture.texturer.FLiToTexturer",
 ]
 _temporal_upsampler_handlers: list[Any] = []
 _temporal_upsampler_server_config: dict[str, Any] | None = None
@@ -459,12 +461,27 @@ def validate_temporal_upsampling(temporal_upsampling, *, source_is_image: bool =
     return "Temporal Upsampling can not be used with an Image" if source_is_image else ""
 
 
-def temporal_upsample(temporal_upsampling, sample, previous_last_frame, fps, *, main_offloadobj=None, loaded_model_context=None, **kwargs):
+def joint_spatial_value(temporal_upsampling, spatial_upsampling):
+    """Spatial selection consumed by the temporal handler in a single pass, or an empty string for the usual chain."""
+    if temporal_upsampling and spatial_upsampling:
+        handler = find_temporal_upsampler(temporal_upsampling)
+        methods = getattr(handler, "joint_spatial_methods", ())
+        if methods:
+            from .spatial_upsamplers import split_upsampling_value
+            split = split_upsampling_value(spatial_upsampling)
+            if split is not None and split[0] in methods:
+                return spatial_upsampling
+    return ""
+
+
+def temporal_upsample(temporal_upsampling, sample, previous_last_frame, fps, *, main_offloadobj=None, loaded_model_context=None, joint_spatial="", **kwargs):
     handler = find_temporal_upsampler(temporal_upsampling)
     if handler is None:
         if str(temporal_upsampling or "").strip():
             raise ValueError(f"No temporal upsampler registered for '{temporal_upsampling}'")
         return sample, previous_last_frame, fps
+    if joint_spatial:
+        kwargs["joint_spatial"] = joint_spatial
     kwargs["profile"] = 0
     if kwargs.get("init_pipe") is None:
         kwargs["init_pipe"] = partial(processor_memory.init_pipe, server_config=_temporal_upsampler_server_config)

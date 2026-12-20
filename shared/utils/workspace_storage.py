@@ -90,13 +90,16 @@ def background_workspace(host, workspace_id):
     key = id(host), workspace_id
     with host._mutation_lock, _live_lock:
         entry = _live.get(key)
-        if entry is None:
+        opened = entry is None
+        if opened:
             gen = host._state['gen']
             gallery = {name: gen[name] for name in GALLERY_KEYS} if host.workspace_id == workspace_id else load_gallery(host.workspaces.get(workspace_id), host._workspace_settings)
             entry = _live[key] = [gallery, 0]
         entry[1] += 1
     token = _background.set((host._state['gen'], entry[0]))
     try:
+        if opened:
+            host.publish_workspaces()
         with execution_workspace(host, workspace_id):
             yield
     finally:
@@ -106,8 +109,11 @@ def background_workspace(host, workspace_id):
         finally:
             with _live_lock:
                 entry[1] -= 1
-                if not entry[1]:
+                closed = not entry[1]
+                if closed:
                     del _live[key]
+            if closed:
+                host.publish_workspaces()
 
 
 def output_config(config, *, state=None, binding=None):

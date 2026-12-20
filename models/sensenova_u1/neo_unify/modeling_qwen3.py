@@ -1049,6 +1049,26 @@ class Qwen3DecoderLayer(GradientCheckpointingLayer):
         hidden_states_list = [self.post_attention_layernorm(hidden_states)]
         return residual.add_(self.mlp(hidden_states_list))
 
+    cuda_graph_replay_outputs = "inputs"
+
+    # The norm and concatenation kernels pack these small addresses alongside integers.
+    cuda_graph_stage_parameters = ("input_layernorm_mot_gen.weight", "post_attention_layernorm_mot_gen.weight",
+                                   "self_attn.q_norm_mot_gen.weight", "self_attn.k_norm_mot_gen.weight",
+                                   "self_attn.q_norm_hw_mot_gen.weight", "self_attn.k_norm_hw_mot_gen.weight")
+
+    def cuda_graph_replay_key(self, hidden_states, *args, branches=None, **kwargs):
+        # Unmasked generation receives each layer's cached K/V tensors directly. Each guidance
+        # branch returns its own residual, in the same order. Decoding and cache writes stay separate.
+        attn = self.self_attn
+        if (type(self) is not Qwen3DecoderLayer or type(attn) is not Qwen3Attention or args or not branches
+                or len(branches) != len(hidden_states) or any(b["past_key_values"] is not None
+                or b["attention_mask"][self.attention_type] is not None or "kv_prefix" not in b for b in branches)):
+            return None
+        return (self.attention_type, attn.head_dim, attn.config.num_attention_heads, attn.config.num_key_value_heads,
+                self.input_layernorm_mot_gen.variance_epsilon, self.post_attention_layernorm_mot_gen.variance_epsilon,
+                attn.q_norm_mot_gen.variance_epsilon, attn.k_norm_mot_gen.variance_epsilon,
+                attn.q_norm_hw_mot_gen.variance_epsilon, attn.k_norm_hw_mot_gen.variance_epsilon)
+
     def forward_gen_branches(self, hidden_states, branches):
         outputs = []
         for branch in branches:

@@ -1,0 +1,17 @@
+{
+    "settings_version": 2.82,
+    "model_type": "flito_texture",
+    "type": "FLiTo 1-Step Texture",
+    "image_mode": 1,
+    "video_prompt_type": "I",
+    "multi_prompts_gen_type": "FG",
+    "remove_background_images_ref": 1,
+    "prompt": "",
+    "num_inference_steps": 1,
+    "guidance_scale": 1,
+    "batch_size": 1,
+    "custom_settings": {
+        "max_faces": 0,
+        "texture_size": 2048
+    }
+}

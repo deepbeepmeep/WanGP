@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from weakref import ref
 
 import torch
 from mmgp import runtime
@@ -14,7 +15,7 @@ if TYPE_CHECKING:
 
 class KugelAudioCudaGraphHooks:
     def __init__(self, model: "KugelAudioForConditionalGenerationInference") -> None:
-        self.model = model
+        self._model = ref(model)
         self._enabled = False
         self._kit: AutoRegressiveCudaGraphKit | None = None
         self._cache: StaticCache | None = None
@@ -22,6 +23,10 @@ class KugelAudioCudaGraphHooks:
         self._max_cache_tokens = 0
         self._last_prepare_reused = False
         self._decode_cache_position: torch.Tensor | None = None
+
+    @property
+    def model(self) -> "KugelAudioForConditionalGenerationInference":
+        return self._model()
 
     def set_cuda_graphs(self, enabled: bool) -> None:
         self._enabled = bool(enabled)

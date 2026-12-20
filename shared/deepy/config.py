@@ -43,6 +43,7 @@ DEEPY_KV_CACHE_QUANTIZATION_KEY = "deepy_kv_cache_quantization"
 DEEPY_KEPT_KV_CACHES_KEY = "deepy_kept_kv_caches"
 DEEPY_FAST_CONTEXT_READING_KEY = "deepy_fast_context_reading"  # local Qwen with a quantized KV cache: contexts are read through dense FP16 keys and values (faster, more VRAM while reading)
 DEEPY_ROUTE_TAIL_SKIP_KEY = "deepy_route_tail_skip"  # Qwen3.8 Flash-Next: low-ranked experts missing from VRAM are left out of decoding (faster, slightly less precise)
+DEEPY_QWEN38_UNCENSORED_KEY = "deepy_qwen38_uncensored"  # Bonsai 2.5 and Loyal, independent of Qwen4
 DEEPY_QWEN4_UNCENSORED_KEY = "deepy_qwen4_uncensored"  # Qwen4-35B-A3B: the refusal edit applied at load (qwen4_exp.Qwen4RefusalEdit; about 3 % slower)
 DEEPY_FAST_CPU_EXPERTS_KEY = "deepy_fast_cpu_experts"  # Qwen3.8 Flash-Next and Qwen4: the experts out of VRAM computed by the CPU with 8-bit activations (faster; text depends on the placement)
 DEEPY_LOOP_CONTRAST_KEY = "deepy_loop_contrast"  # Inkling 2 Mini: loop contrastive decoding (the loop's last pass extrapolated away from its first; no extra work)
@@ -168,11 +169,11 @@ DEEPY_SESSION_GALLERY_MEDIA_MODE_DEFAULT = "link"
 DEEPY_MULTI_SESSION_DISABLED = "disabled"
 DEEPY_MULTI_SESSION_SELECTABLE = "selectable"
 DEEPY_MULTI_SESSION_DEDICATED = "dedicated"
-DEEPY_MULTI_SESSION_DEFAULT = DEEPY_MULTI_SESSION_DISABLED
+DEEPY_MULTI_SESSION_DEFAULT = DEEPY_MULTI_SESSION_SELECTABLE
 DEEPY_MULTI_SESSION_CHOICES = [
-    ("Disabled", DEEPY_MULTI_SESSION_DISABLED),
-    ("Multisessions with dedicated Workspace", DEEPY_MULTI_SESSION_DEDICATED),
     ("Multisessions with selectable Workspace", DEEPY_MULTI_SESSION_SELECTABLE),
+    ("Multisessions with dedicated Workspace", DEEPY_MULTI_SESSION_DEDICATED),
+    ("Disabled", DEEPY_MULTI_SESSION_DISABLED),
 ]
 DEEPY_CONFIG_FILENAME = "wgp_config.json"
 
@@ -810,6 +811,7 @@ def get_deepy_default_runtime_config() -> dict[str, Any]:
         DEEPY_ROUTE_TAIL_SKIP_KEY: False,
         DEEPY_FAST_CPU_EXPERTS_KEY: False,
         DEEPY_QWEN4_UNCENSORED_KEY: True,
+        DEEPY_QWEN38_UNCENSORED_KEY: True,
         DEEPY_LOOP_CONTRAST_KEY: False,
         DEEPY_FAST_CONTEXT_READING_KEY: False,
         DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY: "",
@@ -883,9 +885,11 @@ def engine_key(config):
     """Settings that distinguish loaded models and their saved conversational K/V."""
     from shared.prompt_enhancer.config import PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT, split_speculative_decoding
     from shared.remote_llm.config import resolve_role_engine
-    return (resolve_role_engine(config, "deepy"), config.get("enhancer_enabled", 0), config.get("prompt_enhancer_quantization", "quanto_int8"),
+    quantization = config.get("prompt_enhancer_quantization", "quanto_int8")
+    edit = bool(config.get(DEEPY_QWEN38_UNCENSORED_KEY, True)) if quantization in ("gguf_tq1", "gguf_ptq1_25") else None
+    return (resolve_role_engine(config, "deepy"), config.get("enhancer_enabled", 0), quantization,
             normalize_deepy_context_tokens(config.get(DEEPY_CONTEXT_TOKENS_KEY)), config.get(DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_KV_CACHE_QUANTIZATION_DEFAULT),
-            split_speculative_decoding(config.get(PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT)))
+            split_speculative_decoding(config.get(PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT)), edit)
 
 
 def get_deepy_runtime_config() -> dict[str, Any]:

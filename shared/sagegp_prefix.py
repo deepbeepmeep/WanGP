@@ -56,6 +56,7 @@ def prefix_settings(settings, device, scale_v):
     return {"order": zeros, "mixed": zeros, "int8_scores": True}
 
 
+joined_hnd = True  # attention_kit can pack a Q4/Q8 history directly into these layouts
 prefix_mean = sage2_core.prefix_mean  # (batch, heads, head_dim) FP32, rounded to the keys' dtype
 
 
@@ -105,7 +106,8 @@ staged_quantize_v = dense.staged_quantize_v  # (FP8 (batch, heads, 128, padded t
 def fused_warp_query(x, rope, norm, settings, *, interleaved, rope_first):
     if x.shape[0] != 1:
         return None
-    return [dense.fused_warp_query(x, rope, norm, settings, interleaved=interleaved, rope_first=rope_first)]
+    packed = dense.fused_warp_query(x, rope, norm, settings, interleaved=interleaved, rope_first=rope_first)
+    return None if packed is None else [packed]
 
 
 def fused_warp_key(x, rope, norm, settings, *, interleaved, rope_first):

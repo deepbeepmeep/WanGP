@@ -1,5 +1,6 @@
 # Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from models.help_shared import merge_help
+from models.moss_image import mossfet
 from .infos import flux_help
 import torch
 import gradio as gr
@@ -236,7 +237,7 @@ class family_handler():
 
         if flux2_klein_kv:
             extra_model_def.update(NAG=False, no_negative_prompt=True, guidance_max_phases=0, profiles_dir=["flux2_klein_9b_kv"],
-                                   vae_filename="flux2/flux2_vae_bf16.safetensors")
+                                   vae_filename=mossfet.ENCODER)
             for key in ("infos", "prompt_infos", "deepy_infos", "deepy_prompt_infos"):
                 del extra_model_def[key]
 
@@ -244,7 +245,8 @@ class family_handler():
         if not flux_chroma_radiance:
             extra_model_def["tiny_vae_architecture"] = "flux2_klein_4b" if flux2 else "flux"
 
-        return merge_help(extra_model_def, flux_help(base_model_type, {**extra_model_def, **model_def}))
+        definition = merge_help(extra_model_def, flux_help(base_model_type, {**extra_model_def, **model_def}))
+        return mossfet.with_choice(definition) if flux2 else definition
 
 
     @staticmethod
@@ -322,29 +324,11 @@ class family_handler():
 
             tokenizer_files = ["config.json", "generation_config.json", "added_tokens.json", "chat_template.jinja", "merges.txt", "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json", "vocab.json"]
 
-            ret = [
-                {
-                    "repoId": text_encoder_repo,
-                    "sourceFolderList": [text_encoder_folder],
-                    "fileList": [tokenizer_files],
-                },
-                {
-                    "repoId": "DeepBeepMeep/Flux2",
-                    "sourceFolderList": ["flux2" if base_model_type == "flux2_klein_9b_kv" else ""],
-                    "fileList": [["flux2_vae_bf16.safetensors" if base_model_type == "flux2_klein_9b_kv" else "flux2_vae.safetensors"]],
-                },
-            ]
+            ret = [{"repoId": text_encoder_repo, "sourceFolderList": [text_encoder_folder], "fileList": [tokenizer_files]}]
         elif test_flux2(base_model_type):
-            ret = [
-                {
-                "repoId": "DeepBeepMeep/Flux2",
-                "sourceFolderList": ["mistral3small", ""],
-                "fileList": [
-                    [ "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "processor_config.json", "config.json", "preprocessor_config.json", "chat_template.jinja", ],
-                    [ "flux2_vae.safetensors", ],
-                ],
-                }
-            ]
+            tokenizer_files = ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "processor_config.json",
+                               "config.json", "preprocessor_config.json", "chat_template.jinja"]
+            ret = [{"repoId": "DeepBeepMeep/Flux2", "sourceFolderList": ["mistral3small"], "fileList": [tokenizer_files]}]
         else:
             ret = [
                 {  
@@ -382,6 +366,12 @@ class family_handler():
                     "fileList" : [ ["Qwen2.5-VL-7B-DreamOmni2_quanto_bf16_int8.safetensors", "merges.txt", "tokenizer_config.json", "config.json", "vocab.json", "video_preprocessor_config.json", "preprocessor_config.json", "chat_template.jinja"] ]
                     }]
             
+        if test_flux2(base_model_type):
+            if (model_def or {}).get("mossfet"):
+                ret.extend(mossfet.files(model_def))
+            else:
+                folder, _, name = (mossfet.ENCODER if base_model_type == "flux2_klein_9b_kv" else "flux2_vae.safetensors").rpartition("/")
+                ret.append({"repoId": "DeepBeepMeep/Flux2", "sourceFolderList": [folder], "fileList": [[name]]})
         return ret
 
     @staticmethod

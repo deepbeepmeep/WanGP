@@ -139,14 +139,16 @@ input[type=range].range::-webkit-slider-thumb { -webkit-appearance: none; width:
 
 /* App shell */
 .app { height: 100vh; display: flex; flex-direction: column; }
-.topbar { height: 56px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 14px; background: var(--glass); border-bottom: 1px solid var(--line); position: relative; z-index: 20; }
+.topbar { --bar-gap: 10px; height: 56px; flex: none; display: flex; align-items: center; gap: var(--bar-gap); padding: 0 14px; background: var(--glass); border-bottom: 1px solid var(--line); position: relative; z-index: 20; }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: .02em; cursor: pointer; padding: 6px 8px 6px 4px; border-radius: 10px; }
 .brand:hover { background: var(--surface-3); }
 .brand-mark { width: 28px; height: 28px; border-radius: 9px; background: var(--grad); display: grid; place-items: center; box-shadow: 0 4px 16px rgba(255, 61, 129, .35); }
 .brand-mark svg { width: 17px; height: 17px; color: #fff; }
-.crumb-title { font-size: 15px; font-weight: 650; max-width: 340px; min-width: 120px; text-overflow: ellipsis; }
+.crumb-title { field-sizing: content; width: auto; min-width: 2ch; max-width: 340px; text-overflow: ellipsis; }
 .crumb-title.input.bare { font-weight: 650; font-size: 15px; border-bottom: 1px dashed var(--line-strong); border-radius: 6px 6px 0 0; }  /* looks editable: it renames the production */
-.stages { display: flex; align-items: center; gap: 2px; margin: 0 auto; padding: 3px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line); }
+.topbar:has(.stages) > .btn { flex: none; }
+/* The title's trailing inset and the bar gap count towards the 30px before Brief. */
+.stages { flex: none; display: flex; align-items: center; gap: 2px; margin-left: calc(30px - 7px - var(--bar-gap)); padding: 3px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line); }
 .stage { display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 12px; border-radius: 9px; color: var(--muted); font-size: 12.5px; font-weight: 600; cursor: pointer; border: 0; background: none; }
 .stage .dot { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font-size: 10.5px; background: var(--surface-3); color: var(--muted); }
 .stage.done { color: var(--text-2); }
@@ -156,15 +158,18 @@ input[type=range].range::-webkit-slider-thumb { -webkit-appearance: none; width:
 .stage.open { color: var(--text); outline: 1.5px solid var(--accent); outline-offset: -1.5px; }  /* what the page shows now; current is how far the production has got */
 .stage svg { width: 11px; height: 11px; }
 .stage-arrow { color: var(--line-strong); width: 12px; height: 12px; }
-.director-pill { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px 0 6px; border-radius: 99px; border: 1px solid var(--line-strong); background: var(--surface-2); cursor: pointer; font-size: 12.5px; white-space: nowrap; }
+/* Only the pill grows with its message. Its slot keeps the title and stages independent of live updates. */
+.director-status { flex: 1; min-width: 200px; container-type: inline-size; }
+.director-pill { display: flex; align-items: center; justify-content: center; gap: 8px; width: max-content; min-width: min(240px, 100%); max-width: 100%; height: 34px; padding: 0 12px 0 6px; border-radius: 99px; border: 1px solid var(--line-strong); background: var(--surface-2); cursor: pointer; font-size: 12.5px; white-space: nowrap; }
 .director-pill:hover { background: var(--surface-hover); }
-.director-pill .avatar { width: 24px; height: 24px; border-radius: 50%; background: var(--grad); display: grid; place-items: center; color: #fff; }
+.director-pill .avatar { flex: none; width: 24px; height: 24px; border-radius: 50%; background: var(--grad); display: grid; place-items: center; color: #fff; }
 .director-pill .avatar svg { width: 14px; height: 14px; }
 .director-pill.working .avatar { box-shadow: 0 0 0 3px rgba(255, 61, 129, .2), 0 0 16px rgba(255, 61, 129, .35); }
-.director-pill .state { color: var(--muted); max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
-.director-pill.working .state { color: var(--text); max-width: 240px; }
+.director-pill .state { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+@container (max-width: 210px) { .director-pill .director-name { display: none; } }
+.director-pill.working .state { color: var(--text); }
 .director-pill.turn { border-color: var(--accent); background: var(--grad-soft); }
-.director-pill.turn .state { color: var(--text); font-weight: 650; max-width: 240px; }
+.director-pill.turn .state { color: var(--text); font-weight: 650; }
 .director-pill.turn .avatar { position: relative; }
 .director-pill.turn .avatar::after { content: ""; position: absolute; top: -2px; right: -2px; width: 9px; height: 9px; border-radius: 50%; background: var(--amber); box-shadow: 0 0 0 2px var(--surface-2); }
 .director-pill.turn.call .avatar::after { animation: pulse 1.6s var(--ease) 3; }  /* a new turn: it calls three times, then stays (app.js renderTopbar) */
@@ -761,28 +766,39 @@ input[type=range].range::-webkit-slider-thumb { -webkit-appearance: none; width:
 .panel-head.clickable { cursor: pointer; user-select: none; }
 .panel-head .fold svg { width: 15px; height: 15px; color: var(--muted); }
 
-/* Narrower windows: the stages keep their names, with a check on those done (no numbers, no arrows), and the title keeps its room; then the
-   top bar's buttons show only their icons, the side panel narrows and toolbars wrap */
-@media (max-width: 1500px) {
-  .stage { padding: 0 9px; gap: 4px; }
-  .stage:not(.done) .dot, .stage-arrow { display: none; }
-  .stage.done .dot { width: 14px; height: 14px; background: none; }
-}
-@media (max-width: 1440px) {
+/* Keep the same space for a stage's number and its check, then drop both together on small screens. */
+@media (max-width: 1640px) {
   .topbar:has(.stages) #default-models span { display: none; }  /* the home bar has room for its label */
 }
-@media (max-width: 1180px) {
-  .topbar { gap: 8px; }
+@media (max-width: 1520px) {
+  .stage { padding: 0 9px; gap: 4px; }
+  .stage-arrow { display: none; }
+  .stage .dot { width: 14px; height: 14px; }
+}
+@media (max-width: 1360px) {
+  .topbar:has(.stages) { --bar-gap: 8px; }
   .topbar:has(.stages) :is(.brand, #guide) > span:last-child { display: none; }
   .stage { padding: 0 7px; }
-  .crumb-title { flex: 1 1 70px; min-width: 70px; max-width: 260px; }
-  .topbar > .btn, .director-pill { flex: none; }
   .topbar:has(.stages) > .btn.ghost:not(.icon) { padding: 0 8px; }
-  .stage:not(.current) > span:last-child { display: none; }  /* every button of the bar keeps its room: a stage's name is in its tooltip */
+}
+@media (max-width: 1180px) {
+  .topbar { --bar-gap: 8px; }
+  .topbar > .btn { flex: none; }
+  .stage .dot { display: none; }
   .side { width: 320px; }
   .transport { flex-wrap: wrap; padding: 8px 14px; }
   .transport .time { min-width: 0; }
-  .director-pill:not(.turn) .state { display: none; }
+}
+@media (max-width: 1024px) {
+  .topbar:has(.stages) { --bar-gap: 4px; padding-inline: 8px; }
+  .stage { padding: 0 5px; }
+  .director-status { min-width: 152px; }
+}
+@media (max-width: 600px) {
+  .topbar:has(.stages) { height: 90px; flex-wrap: wrap; }
+  .crumb-title { flex: 1 0 calc(100% - 140px); max-width: none; }  /* keep Undo and Redo on the title row */
+  .director-status { min-width: 100px; }
+  .side:not(.collapsed) { top: 90px; }
 }
 .shot-ref { font-weight: 650; border-bottom: 1px dotted currentColor; cursor: help; }
 

@@ -403,6 +403,9 @@ class ClaudeBackend:
     def one_shot(self, text: str, *, system_prompt: str, images: Sequence[str], max_output_tokens: int, should_stop: StopCallback | None = None) -> str:
         return self.run_turn(text, system_prompt=system_prompt, tools=[], images=images, on_event=lambda _event: None, call_tool=lambda _name, _args: {}, should_stop=should_stop or (lambda: False))
 
+    def can_resume(self) -> bool:
+        return bool(self._session_id)
+
     def interrupt(self) -> None:
         self._cancelled = True
         if self._client is not None and self._loop is not None and self._loop.is_running():

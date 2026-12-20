@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import re
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -13,18 +14,20 @@ from safetensors.torch import load_file
 from tqdm import tqdm
 
 from mmgp import cuda_graphs, runtime
+from shared.utils.cancellation import weak_callback
 from shared.utils.phase_progress import generation_progress, PhaseProgress, set_phase_status
 from shared.utils.text_encoder_cache import TextEncoderCache
 from shared.utils.speech_dialogue import SPEAKER_LINE_PATTERN, parse_dialogue
 from .codec import DecoderStream
 from .loading import CONFIG, load_decoder, load_lm, load_speaker_encoder
-from .lm import GenerationCancelled
-from .prompt import CUE_MARKER, PAUSE_MARKER_RE, TextEncoder, condition_bucket, prompt_rows, split_cues, undelay
-from .sampler import FrameSampler, Sampling
+from .lm import GenerationCancelled, PREFILL_ROWS
+from .prompt import CUE_MARKER, PAUSE_MARKER_RE, TextEncoder, condition_bucket, prompt_rows, speech_parts, split_cues, undelay
+from .sampler import FrameSampler, Sampling, TextCompletion
 from .steering import Steering, cue_values, doses, is_raw, parse_controls
 from .voices import DEFAULT_VOICE, VOICES
 
-PREFILL_ROWS = 512  # prompt rows per prefill pass
+_FILTER_STREAM_ROWS = "sampler" not in os.getenv("WGP_ZONOS_DISABLE", "").split(",")
+_OVERLAP_CODEC = "overlap" not in os.getenv("WGP_ZONOS_DISABLE", "").split(",")
 RAMP_FRAMES = 3  # an inline cue fades in over 0.2 s, as released
 READ_LEAD, READ_SMOOTH = 1, 3  # a cue starts one token before its words; the reading is the median of the last 3 readouts (released)
 # The alignment heads of each language: [layer, head] pairs whose attention follows the text being read (released with the code).
@@ -48,10 +51,11 @@ class Zonos3Pipeline:
         self.text = TextEncoder(tokenizer_path, CONFIG["text"], CONFIG["languages"])
         self.steering = Steering(steering_path)
         self.transformer.steered_sources = tuple(self.steering.sources)
-        self.transformer.abort_requested = self._abort_requested
+        self.transformer.abort_requested = weak_callback(self._abort_requested)
         self.vae.get_VAE_tile_size = self.get_vae_tile_size
         self.reference_cache = TextEncoderCache()  # speaker embeddings of voice references, by file
         self._interrupt = self._early_stop = False
+        self.stream_graphs = False  # opted into by the suspendable Avatar voice
 
     @staticmethod
     def get_vae_tile_size(vae_config, device_mem_capacity, mixed_precision, output_height=None, output_width=None):
@@ -69,10 +73,17 @@ class Zonos3Pipeline:
         self._early_stop = True
 
     def release_caches(self):
+        if self.transformer.kv is None:
+            return
         if torch.cuda.is_initialized():
             torch.cuda.current_stream().synchronize()
-        cuda_graphs.invalidate(self.transformer)  # its own model's graphs only (not those of the models loaded beside it)
         self.transformer.release_cache()
+
+    def close_stream(self):
+        """Permanent unload, including the address reservations retained through voice suspension."""
+        self.release_caches()
+        cuda_graphs.forget_state(self.transformer, "zonos3_caches")
+        cuda_graphs.forget_state(self.vae, "zonos3_decoder")
 
     # -- voices -------------------------------------------------------------------------------------------------------------------------
 
@@ -96,12 +107,13 @@ class Zonos3Pipeline:
 
     # -- generation ---------------------------------------------------------------------------------------------------------------------
 
-    def _prompt(self, spoken, voice, rate):
-        silence = CONFIG["generation"]["silence_prefill_frames"]
-        ids = self.text.spoken_ids(spoken)
+    def _prompt(self, spoken, voice, rate, immediate=False, repeat_speaker=False):
+        # ZONOS3's start-immediately token goes after BOS and replaces the silence prefill.
+        silence = 0 if immediate else CONFIG["generation"]["silence_prefill_frames"]
+        ids = self.text.spoken_ids(spoken, start=immediate)
         rows, speaker_row, condition_start = prompt_rows(ids, n_codebooks=self.n_codebooks, audio_pad_id=self.pad, text_vocab=self.text_vocab,
             condition_count=len(CONFIG["lm"]["condition_names"]), speaker_row="embedding" in voice, reference_codes=voice.get("codes"),
-            silence_frame=CONFIG["codec"]["silence_frame"], silence_frames=silence)
+            silence_frame=CONFIG["codec"]["silence_frame"], silence_frames=silence, repeat_speaker=repeat_speaker)
         names, counts = CONFIG["lm"]["condition_names"], CONFIG["lm"]["condition_bucket_counts"]
         buckets = [count for count in counts]  # unknown loudness and bandwidth
         if rate is not None:
@@ -121,48 +133,62 @@ class Zonos3Pipeline:
             return None
         return stretches
 
-    def _generate_codes(self, rows, speaker, speaker_row, conditions, max_frames, sampling, seed, callback, offset, total, part, stretches=None, text=None, stream=None, alignment=None):
+    def _generate_codes(self, rows, speaker, speaker_row, conditions, max_frames, sampling, seed, callback, offset, total, part, stretches=None, text=None, stream=None, alignment=None, immediate=False, repeat_speaker=False):
         """Generated delayed rows [n, n_codebooks] (CPU) and the end-of-speech frame among them (None: the budget ran out). stretches:
-        the steering of the take (see _stretches), added on the generated frames (the prompt is not steered); with inline cues, text =
-        (first text row, text rows, language): each cue starts once the model reads its words. stream: a _TakeStream given each row."""
+        the steering of the take (see _stretches), added on the generated frames (the prompt is not steered). text =
+        (first text row, text rows, language) for stopping and inline cues. stream: a _TakeStream given each row."""
         lm, n_codebooks = self.transformer, self.n_codebooks
         prompt_length = len(rows)
         budget = max_frames + n_codebooks  # the last frames complete n_codebooks - 1 rows later
-        lm.setup_caches(prompt_length + budget + 1)
+        lm.setup_caches(prompt_length + budget + 1, reuse=stream is not None and self.stream_graphs)
         device = runtime.execution_device(lm)
         positions = torch.arange(prompt_length + budget + 1, device=device)
         chunks = math.ceil(prompt_length / PREFILL_ROWS)
         encoding = "Encoding Text Prompt" + part.replace(" - Turn", "")
         set_phase_status(encoding)
         with cuda_graphs.scope(enabled=False), ExitStack() as stack:
+            if stream is not None and stream.overlap:
+                runtime.ensure_loaded(lm)
+                stream.restore.enter_context(runtime.load_alongside(self.vae, lm))
             progress = stack.enter_context(PhaseProgress(chunks * len(lm.layers), encoding, "layers", next_status="Generating Speech" + part))
             bar = stack.enter_context(tqdm(total=chunks * len(lm.layers), desc=encoding, unit="layer", mininterval=1 / 3, leave=False))
 
-            def completed(*args):
+            def completed():
                 self._check_abort()
                 bar.update()
                 progress.advance()
-            for layer in lm.layers:
-                stack.callback(layer.register_forward_hook(completed).remove)
             for start in range(0, prompt_length, PREFILL_ROWS):
                 end = min(start + PREFILL_ROWS, prompt_length)
-                logits = lm.prefill(rows[start:end], positions[start:end], start, speaker, speaker_row, conditions)
+                prediction = lm.prefill(rows[start:end], positions[start:end], start, speaker, speaker_row, conditions, completed=completed, repeat_speaker=repeat_speaker)
         sampler = FrameSampler(sampling, n_codebooks=n_codebooks, codebook_size=self.codebook_size, audio_pad_id=self.pad, eoa_id=self.eoa, device=device, seed=seed)
-        generated = torch.empty(budget, n_codebooks, dtype=torch.long, device=device)
+        # The decoder can filter the next row in the same graph. Left padding keeps the history shape
+        # fixed from the first row and never counts as a repetition. Draws stay outside the graph.
+        filtered = _FILTER_STREAM_ROWS and stream is not None and self.stream_graphs
+        window = min(budget, sampler.s.repetition_window) if filtered else 0
+        history = torch.empty(window + budget, n_codebooks, dtype=torch.long, device=device)
+        if window:
+            history[:window].fill_(self.pad)
+        generated = history[window:]
         text_column = torch.full((1, 1), self.text_vocab, dtype=torch.long, device=device)
         audio_prefix = bool((rows[-1, :n_codebooks] != self.pad).any())
         cued = stretches is not None and len(stretches) > 1
-        host = torch.empty(n_codebooks + cued, dtype=torch.long, device="cpu", pin_memory=device.type == "cuda")
+        completion = None
+        if text is not None:
+            start, length, language = text
+            lm.set_probe(start, length, READING_HEADS[language])
+            completion = TextCompletion(length)
+        host = torch.empty(n_codebooks + int(completion is not None), dtype=torch.long, device="cpu", pin_memory=device.type == "cuda")
         done = torch.cuda.Event(blocking=True) if device.type == "cuda" else None
         eos, countdown, produced, updated = None, -1, 0, 0.0
         steer = [tuple(None if delta is None else delta.to(device) for delta in (*kept, *cue)) for _, kept, cue in stretches or ()]
+        # Prefill sees the complete speaker embedding, but hidden-state steering starts at decode.
+        # Only anchor the onset when that first distribution already includes the full voice.
+        anchor_start = immediate and not steer
         frame_rate = CONFIG["codec"]["frame_rate"]
         if cued:
             # The alignment heads of the language give the text token read at each step (smoothed: median of the last readouts, never
             # back, at most one token further per step); a cue fades in over RAMP_FRAMES once the reading reaches its first token
             # minus READ_LEAD, from the next frame decided. A cue at the start of the text steers from the first frame.
-            start, length, language = text
-            lm.set_probe(start, length, READING_HEADS[language])
             anchors = [anchor for anchor, *_ in stretches[1:]]
             onsets = [1 if anchor <= READ_LEAD else None for anchor in anchors]  # the first fully steered frame of each cue
             readings, reading = [], 0
@@ -193,31 +219,41 @@ class Zonos3Pipeline:
         if callback is not None:
             callback(step_idx=offset - 1, override_num_inference_steps=total, denoising_extra="Generating Speech" + part, progress_unit="frames")
         started = time.perf_counter()
-        with tqdm(total=max_frames, desc="Generating Speech" + part, unit="frame", mininterval=1 / 3) as bar, cuda_graphs.scope(enabled=self.features.graphs):
+        with tqdm(total=max_frames, desc="Generating Speech" + part, unit="frame", mininterval=1 / 3) as bar:
             for step in range(budget):
                 self._check_abort()
                 if self._early_stop:
                     break
-                token = sampler(logits, generated[:step])
+                token = sampler.draw(prediction) if filtered and step else sampler(prediction, generated[:step], anchor_start=anchor_start)
                 if not audio_prefix and step < n_codebooks - 1:
                     token[step + 1:] = self.pad  # codebooks whose delayed stream has not started yet
                 generated[step] = token
-                del logits
+                prediction = None  # release the previous graph output before queuing the next row
                 host[:n_codebooks].copy_(token, non_blocking=True)
-                if cued:
+                if completion is not None:
                     host[n_codebooks:].copy_(lm.reading, non_blocking=True)  # the text token read by the step that gave these logits
                 if done is not None:
                     done.record()
                 if step + 1 < budget:
                     # queued before this frame is read: the GPU goes on with the next step meanwhile
                     position = prompt_length + step
-                    logits = lm.decode(torch.cat((token[None], text_column), 1), positions[position:position + 1], position, deltas(step + 1))
+                    # The graph filters the NEXT row here. Eager sampling reads the same bias on the next iteration.
+                    if completion is not None and eos is None:
+                        completion.prepare(step, token, sampler)
+                    filters = sampler.filters(history[step + 1:step + 1 + window]) if filtered else None
+                    # Do not keep a graph scope open across the codec's variable tail or a GPU handoff to Vidu.
+                    with cuda_graphs.scope(enabled=self.features.graphs):
+                        prediction = lm.decode(torch.cat((token[None], text_column), 1), positions[position:position + 1], position, deltas(step + 1), filters)
                 if done is not None:
                     done.synchronize()
                 codes = host.tolist()
+                if completion is not None:
+                    position_read = codes.pop()
+                    completion.observe(step, position_read)
                 if cued:
                     previous_reading = reading
-                    readings.append(codes.pop())
+                    # Cue anchors and character offsets refer to the spoken text without the start token.
+                    readings.append(max(0, position_read - int(immediate)))
                     reading = max(reading, min(sorted(readings[-READ_SMOOTH:])[len(readings[-READ_SMOOTH:]) // 2], reading + 1))
                     if alignment is not None and reading > previous_reading:
                         alignment(step, reading)
@@ -287,11 +323,15 @@ class Zonos3Pipeline:
     @generation_progress
     def generate(self, input_prompt, *, alt_prompt="", audio_guide=None, audio_guide2=None, audio_guide3=None, audio_prompt_type="",
                  duration_seconds=60, pause_seconds=0.3, temperature=0.75, top_k=80, top_p=0.69, seed=-1, VAE_tile_size=0, custom_settings=None,
-                 callback=None, audio_stream=None, on_reading=None, **kwargs):
+                 callback=None, audio_stream=None, on_reading=None, on_audio_step=None, on_seed=None, single_voice=False, stream_release=False, **kwargs):
         """audio_stream: a callable given the audio as it is decoded (float32 CPU tensors at sample_rate, STREAM_FRAMES frames at a
         time, the pauses between turns included), whose concatenation is the returned audio. on_reading, for
         a cued take, receives (audio time in seconds, normalized text, character offset) as the existing cue
-        probe advances. These are attention estimates, not forced alignment."""
+        probe advances. These are attention estimates, not forced alignment. on_audio_step is a cooperative
+        scheduling point between streamed rows, including rows without a full decoder batch.
+        on_seed receives the actual first take's seed, including when a random seed was requested.
+        single_voice reinforces an embedding voice through an internal question in a solo line.
+        stream_release lets the codec finish the final sound after a natural stop, within the remaining frame budget."""
         self._interrupt = self._early_stop = False
         settings = custom_settings or {}
         language = settings.get("language", "en_us")
@@ -300,6 +340,8 @@ class Zonos3Pipeline:
         dose_map = doses(values)
         sampling = Sampling(temperature=temperature, top_k=top_k, top_p=top_p)
         seed = int(seed) if seed is not None and seed >= 0 else int(torch.randint(0, 2**31 - 1, (1,), device="cpu"))
+        if on_seed is not None:
+            on_seed(seed)
         try:
             with ExitStack() as stack:
                 stack.enter_context(runtime.execution_scope(self._check_abort))
@@ -316,20 +358,37 @@ class Zonos3Pipeline:
                     voices = [self._voice(name, conditioning) for name in names]
                 voices = [{"embedding": self.steering.move_embedding(voice["embedding"], dose_map)} if "embedding" in voice else voice for voice in voices]
                 max_frames = max(1, math.floor(duration_seconds * CONFIG["codec"]["frame_rate"]))
-                pause = torch.zeros(int(round(pause_seconds * self.sample_rate)), device="cpu")
                 tile = VAE_tile_size if isinstance(VAE_tile_size, int) else 0
-                audio, produced = [], 0
-                for index, (speaker, words) in enumerate(turns, 1):
+                audio, produced, previous_text = [], 0, ""
+                parts = ((index, speaker, gap, segment) for index, (speaker, words) in enumerate(turns, 1)
+                         for gap, segment in (speech_parts(words) if "embedding" in voices[speaker] else [(0, words)]))
+                for take, (index, speaker, gap, words) in enumerate(parts):
                     part = f" - Turn {index}/{len(turns)}" if len(turns) > 1 else ""
-                    spoken, cues = self.text.spoken(words, language, normalize)
-                    rows, embedding, speaker_row, conditions, silence = self._prompt(spoken, voices[speaker], rate)
-                    stretches = self._stretches(spoken, [parse_controls(cue, cue=True)[0] for cue in cues], values)
-                    length = len(self.text.spoken_ids(spoken))
+                    if not gap:
+                        previous_text = ""
                     if audio:
+                        seconds = min(gap, (max_frames - produced) * self.hop / self.sample_rate) if gap else pause_seconds
+                        pause = torch.zeros(round(seconds * self.sample_rate), device="cpu")
                         audio.append(pause)
                         if audio_stream is not None:
                             audio_stream(pause)
-                    stream = None if audio_stream is None else _TakeStream(self, rows[len(rows) - silence:], audio_stream)
+                        if gap:
+                            produced += round(len(pause) / self.hop)
+                            if self._early_stop or produced >= max_frames:
+                                break
+                            self._check_abort()
+                    spoken, cues = self.text.spoken(words, language, normalize)
+                    immediate = start_immediately(spoken, voices[speaker])
+                    # A question followed by more speech can make the model invent a second
+                    # speaker. Reinforce the same identity in the prefix, keeping one take,
+                    # the original text, cue timing, and all condition rows.
+                    repeat_speaker = single_voice and speakers <= 1 and "embedding" in voices[speaker] and _internal_question(spoken)
+                    rows, embedding, speaker_row, conditions, silence = self._prompt(spoken, voices[speaker], rate, immediate, repeat_speaker)
+                    stretches = self._stretches(spoken, [parse_controls(cue, cue=True)[0] for cue in cues], values)
+                    length = len(self.text.spoken_ids(spoken))
+                    stream = None if audio_stream is None else _TakeStream(
+                        self, rows[len(rows) - silence:], audio_stream, on_audio_step,
+                        release_limit=max_frames - produced if stream_release else 0)
                     alignment = None
                     if on_reading is not None and stretches and len(stretches) > 1:
                         # Reuse the cue probe. No extra GPU operations, synchronization or graph variants.
@@ -345,11 +404,16 @@ class Zonos3Pipeline:
                         if len(starts) == length:
                             base = sum(len(chunk) for chunk in audio) / self.sample_rate
                             def alignment(step, token):
-                                on_reading(base + (silence + step) * self.hop / self.sample_rate, plain, starts[token])
+                                on_reading(base + (silence + step) * self.hop / self.sample_rate, previous_text + plain, len(previous_text) + starts[token])
 
-                    generated, eos = self._generate_codes(rows, embedding, speaker_row, conditions, max_frames - produced, sampling, seed + index - 1,
-                                                          callback, produced, max_frames, part, stretches, (len(rows) - silence - length, length, language), stream, alignment)
+                    span = length + int(immediate)
+                    with stream.restore if stream is not None else ExitStack():
+                        generated, eos = self._generate_codes(rows, embedding, speaker_row, conditions, max_frames - produced, sampling, seed + take,
+                                                              callback, produced, max_frames, part, stretches, (len(rows) - silence - span, span, language),
+                                                              stream, alignment, immediate=immediate, repeat_speaker=repeat_speaker)
                     self.release_caches()
+                    if on_reading is not None:
+                        previous_text += PAUSE_MARKER_RE.sub(" ", spoken.replace(CUE_MARKER, "")) + " "
                     audio.append(self._decode(rows[len(rows) - silence:], generated, eos, tile) if stream is None else stream.finish(eos))
                     produced += len(audio[-1]) // self.hop
                     if self._early_stop or produced >= max_frames:
@@ -364,6 +428,8 @@ class Zonos3Pipeline:
             return None
         finally:
             self.release_caches()
+            if self.stream_graphs:
+                cuda_graphs.park_state(self.vae, "zonos3_decoder")
 
 
 STREAM_FRAMES = 8  # frames decoded at a time by generate(audio_stream=...): about 0.53 s of speech
@@ -373,14 +439,19 @@ class _TakeStream:
     """A take decoded while it is generated: frame f takes codebook c from row f + c, so it is decoded once row f + codebooks - 1 is,
     STREAM_FRAMES frames at a time; finish() decodes the rest up to the end of speech. The silence prefill comes first, as in _decode."""
 
-    def __init__(self, pipeline, prefill_rows, sink):
+    def __init__(self, pipeline, prefill_rows, sink, on_step=None, *, release_limit=0):
         self.pipeline, self.sink = pipeline, sink
+        self.on_step = on_step
         self.codebooks = pipeline.n_codebooks
         self.rows = [row[:self.codebooks] for row in prefill_rows.tolist()]
         self.prefill = len(self.rows)
-        runtime.ensure_loaded(pipeline.vae)  # its layers are called below its root, whose hook would load it
+        self.release_limit = release_limit
+        self.restore = ExitStack()
+        self.overlap = _OVERLAP_CODEC and pipeline.stream_graphs
+        if not self.overlap:
+            runtime.ensure_loaded(pipeline.vae)  # its layers are called below its root, whose hook would load it
         self.device = runtime.execution_device(pipeline.vae)
-        self.decoder = DecoderStream(pipeline.vae)
+        self.decoder = DecoderStream(pipeline.vae, STREAM_FRAMES if pipeline.stream_graphs else None)
         self.pushed, self.parts = 0, []
 
     def row(self, codes, decode=True):
@@ -388,12 +459,22 @@ class _TakeStream:
         ready = len(self.rows) - (self.codebooks - 1)
         if decode and ready - self.pushed >= STREAM_FRAMES:
             self._push(ready)
+        elif self.on_step is not None:
+            self.on_step()
 
-    def _push(self, upto):
+    def _push(self, upto, release=False):
+        # A restore can outlast prefill. The first waveform is the first consumer of the decoder.
+        self.restore.close()
         frames = undelay(torch.tensor(self.rows[self.pushed:upto + self.codebooks - 1], dtype=torch.long, device="cpu"), self.pipeline.pad).T.contiguous()
         if bool((frames >= self.pipeline.codebook_size).any()):
             raise RuntimeError("ZONOS3 produced special tokens inside the speech frames")
-        self._emit(self.decoder.push(frames.to(self.device)))
+        if release:
+            # ZAC1 is causal. An EOA immediately after a voiced frame can leave a
+            # vowel at full amplitude. Let the decoder ring out into its native
+            # silence code, without sampling more words or feeding EOA to ZAC1.
+            silence = frames.new_tensor(CONFIG["codec"]["silence_frame"])[:, None]
+            frames = torch.cat((frames, silence), dim=1)
+        self._emit(self.decoder.push(frames.to(self.device, non_blocking=True)))
         self.pushed = upto
 
     def _emit(self, audio):
@@ -406,13 +487,33 @@ class _TakeStream:
         target = len(self.rows) - (self.codebooks - 1)
         if eos is not None:
             target = min(target, self.prefill + eos)
-        if target > self.pushed:
-            self._push(target)
+        release = bool(eos and target == self.prefill + eos and self.pushed <= target < self.release_limit)
+        if target > self.pushed or release:
+            self._push(target, release=release)
         self._emit(self.decoder.finish())
         return torch.from_numpy(np.concatenate([part.numpy() for part in self.parts]))
 
 
 DEFAULT_CONDITIONING = "prefix"
+
+
+def _internal_question(spoken):
+    # A one-word opening such as "Tonight? ..." is a short pickup. Keep its
+    # usual delivery. Ignore non-spoken markers when checking the continuation.
+    plain = PAUSE_MARKER_RE.sub(" ", spoken.replace(CUE_MARKER, ""))
+    for match in re.finditer(r"[?？؟]", plain):
+        if match[0] == "?" and not re.search(r"\w\W+\w", plain[:match.start()]):
+            continue
+        if re.search(r"\w", plain[match.end():]):
+            return True
+    return False
+
+
+def start_immediately(spoken, voice):
+    """Embedding voices can improvise before the first word. Preserve explicit leading pauses
+    and the normal continuation of a built-in voice's audio prefix.
+    """
+    return "embedding" in voice and not PAUSE_MARKER_RE.match(spoken.replace(CUE_MARKER, "").lstrip())
 
 
 def voice_controls(text):

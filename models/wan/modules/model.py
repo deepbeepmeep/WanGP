@@ -9,7 +9,7 @@ from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
 import numpy as np
 from typing import Union,Optional
-from mmgp import offload
+from mmgp import cuda_graphs, offload
 from mmgp.offload import get_cache, clear_caches
 from shared import attention_kit
 from shared.kernels import ops as kernels
@@ -31,6 +31,16 @@ __all__ = ['WanModel']
 HEAD_CHUNK_ROWS = 8192  # rows of the output head per chunk while the attention heads are split
 FFN_BY_ROWS = True  # comparison switch: False makes the FFN's normed and modulated input whole first
 CROSS_BY_CHUNKS = True  # comparison switch: False runs the text cross attention on all tokens at once (WanT2VCrossAttention.add_by_chunks_)
+
+
+def _wan_graph_key():
+    # Text cross-attention reads NAG from shared state, including the branch between one and two attention calls.
+    state = offload.shared_state
+    scale = state.get("_nag_scale") or 0
+    return FFN_BY_ROWS, CROSS_BY_CHUNKS, (scale, state.get("_nag_tau"), state.get("_nag_alpha")) if scale > 1 else None
+
+
+cuda_graphs.register_key(_wan_graph_key)
 
 
 def sinusoidal_embedding_1d(dim, position):
@@ -594,6 +604,25 @@ WAN_CROSSATTENTION_CLASSES = {
 
 
 class WanAttentionBlock(nn.Module):
+
+    # PyTorch packs these addresses beside scalar fields in elementwise kernels. Stable input slots
+    # let MMGP reuse the recording even at addresses indistinguishable from two adjacent integers.
+    cuda_graph_stage_parameters = ("self_attn.norm_q.weight", "self_attn.norm_k.weight",
+                                   "cross_attn.norm_q.weight", "cross_attn.norm_k.weight", "modulation.weight",
+                                   "norm3.weight", "norm3.bias")
+    # Only the projections themselves use their activation scales.
+    cuda_graph_skip_unused_scales = True
+
+    def cuda_graph_replay_key(self, x, *args, **kwargs):
+        # The ordinary Wan 2.2 block updates x in place. Its block number is only used by the auxiliary paths.
+        if (args or type(self) is not WanAttentionBlock or type(self.self_attn) is not WanSelfAttention
+                or type(self.cross_attn) is not WanT2VCrossAttention or self.block_id is not None
+                or kwargs.get("lynx_feature_extractor") or kwargs.get("standin_phase", -1) != -1
+                or any(kwargs.get(name) is not None for name in (
+                    "hints", "cam_emb", "block_mask", "audio_proj", "multitalk_audio", "multitalk_masks", "motion_vec",
+                    "lynx_ip_embeds", "lynx_ref_buffer", "animate2_generation", "taomate_audio"))):
+            return None
+        return (self.dim, self.ffn_dim, self.num_heads, self.window_size, self.qk_norm, self.cross_attn_norm, self.eps)
 
     def __init__(self,
                  cross_attn_type,
@@ -2126,7 +2155,9 @@ class WanModel(ModelMixin, ConfigMixin):
                     if x_should_calc[i]: ori_hidden_states[i] = x_list[i].clone()
 
         # Smart Inputs Chunker Auto: the extreme low VRAM mode where the chunked self-attention would not fit
-        with self._plan_extreme(x_list[0]):
+        # Stand-in and Lynx write Python caches indexed by layer. Replay cannot perform those writes.
+        graph = standin_x is None and not lynx_feature_extractor and lynx_ref_buffer is None and not animate2_enabled
+        with self._plan_extreme(x_list[0]), cuda_graphs.scope(enabled=graph):
             if any(x_should_calc):
                 for block_idx, block in enumerate(self.blocks):
                     offload.shared_state["layer"] = block_idx
@@ -2180,7 +2211,9 @@ class WanModel(ModelMixin, ConfigMixin):
                                     block_kwargs["freqs"] = bernini_freqs_list[i]
                                 elif taomate_audio is not None:
                                     block_kwargs = dict(kwargs, taomate_audio=taomate_audio[i])
-                                x_list[i] = block(x, context = context, hints= hints, audio_scale= audio_scale, multitalk_audio = multitalk_audio, multitalk_masks =multitalk_masks, e= e0,  motion_vec = motion_vec, lynx_ip_embeds= lynx_ip_embeds, lynx_ref_buffer = lynx_ref_buffer, sub_x_no =i,  **block_kwargs)
+                                # Only the Lynx feature cache uses the branch index. Equal-shaped CFG branches share a graph.
+                                x_list[i] = block(x, context = context, hints= hints, audio_scale= audio_scale, multitalk_audio = multitalk_audio, multitalk_masks =multitalk_masks, e= e0,  motion_vec = motion_vec, lynx_ip_embeds= lynx_ip_embeds, lynx_ref_buffer = lynx_ref_buffer,
+                                                 sub_x_no=i if lynx_feature_extractor else 0, **block_kwargs)
                                 del x
                         context = hints = None
 

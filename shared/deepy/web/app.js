@@ -8,7 +8,7 @@
   let backgroundChatState = null;
   let mediaScrollState = null;
   let loadingSession = null, generationProgress = null;
-  let activeSessionTitle = '';
+  let activeSessionTitle = '', pluginSession = false;
   const $ = selector => document.querySelector(selector);
   function notice(text) {
     const node = $('#app-notice'); node.textContent = text; node.hidden = !text;
@@ -97,14 +97,16 @@
     $('#abort-generation span').textContent = data.aborting ? 'Aborting…' : 'Abort';
   }
   function tab(name) {
+    const openingChat = name === 'chat' && currentTab !== 'chat';
     if (currentTab === 'chat' && name !== 'chat') chatScrollState = WAC.captureAutoscrollState();
     currentTab = name;
     workspaceHost.hidden = !['visual', 'audio', 'mesh'].includes(name);
-    $('.session-bar').hidden = name !== 'chat' || !WAC.multiSessionEnabled;
+    $('.session-bar').hidden = name !== 'chat' || !(WAC.multiSessionEnabled || pluginSession);
     if (name === 'chat') $('#answer-notice').hidden = true;
     document.querySelectorAll('.view').forEach(node => {node.hidden = node.id !== name + '-view';});
     document.querySelectorAll('[data-tab]').forEach(node => node.setAttribute('aria-selected', String(node.dataset.tab === name)));
     if (name === 'chat') { WAC.setDockOpen(true, false); WAC.scheduleComposerLayout(chatScrollState); chatScrollState = null; }
+    if (openingChat && hasSnapshot) WAC.requestCanonicalSync();
     gallery(galleryItems);
     if (name === 'settings' && settingsSessionId !== WAC.chatSessionId) loadSettings();
     progress(generationProgress);
@@ -233,7 +235,9 @@
   }
   function consumeChat(payload, notify = true) {
     const wasLoading = WAC.state.status?.kind === 'session_loading';
+    const previousSession = WAC.chatSessionId;
     WAC.consumePayload(payload);
+    if (previousSession !== WAC.chatSessionId) chatScrollState = {atBottom: true, top: 0};
     if (loadingSession && !WAC.restorationStatus && WAC.state.status?.kind !== 'session_loading') WAC.setStatus(loadingSession);
     if (wasLoading || WAC.state.status?.kind === 'session_loading') progress(generationProgress);
     const messageId = [...WAC.state.order].reverse().find(id => WAC.state.messages[id].role === 'assistant');
@@ -369,12 +373,19 @@
     WAC.multiSessionEnabled = state.multi_session;
     WAC.activeSessionId = state.active_session_id;
     activeSessionTitle = state.active_session_title;
+    pluginSession = !!state.plugin_session;
     const picker = $('#saved-session'); picker.replaceChildren();
-    if (!WAC.activeSessionId) { const current = document.createElement('option'); current.value = ''; current.textContent = activeSessionTitle || 'Current conversation'; current.disabled = true; picker.append(current); }
+    if (!WAC.activeSessionId || pluginSession) {
+      const current = new Option(activeSessionTitle || 'Current conversation', WAC.activeSessionId || '');
+      current.disabled = true;
+      picker.append(current);
+    }
     for (const item of state.sessions) { const option = document.createElement('option'); option.value = item.id; option.textContent = item.title; picker.append(option); }
     picker.value = WAC.activeSessionId;
-    $('#delete-session').disabled = !WAC.activeSessionId;
-    $('.session-bar').hidden = currentTab !== 'chat' || !state.multi_session;
+    picker.disabled = pluginSession;
+    $('#rename-session').disabled = pluginSession;
+    $('#delete-session').disabled = pluginSession || !WAC.activeSessionId;
+    $('.session-bar').hidden = currentTab !== 'chat' || !(state.multi_session || pluginSession);
     WAC.setQueuedEditButtonLabels(!!WAC.queuedEditMessageId);
   }
   const connect = () => transport.connect().then(restoreBackgroundChatScroll);
@@ -421,7 +432,10 @@
   WAC.queuedRequestAction = (action, message_id, text) => {control('queued', {action, message_id, text}); return true;};
   WAC.stopBridgeTargets = () => [{click: () => control('stop')}];
   WAC.pauseBridgeTargets = () => [{click: () => control('pause')}];
-  WAC.requestCanonicalSync = () => {api('state').then(state => snapshot(state, true)).catch(error => notice(error.message)); return true;};
+  WAC.requestCanonicalSync = () => WAC.recoverChat(api('chat'), (chat, state) => {
+    consumeChat(chat);
+    sessions(state);
+  }, error => notice(error.message));
   WAC.resumeSelectedSession = trigger => {const picker = trigger.closest('.chat__session-picker').querySelector('select'); control('resume', {id: picker.value});};
   WAC.prefillResumedSession = () => {};
   WAC.handleEventNodeMutation = () => {};

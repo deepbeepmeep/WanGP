@@ -97,10 +97,9 @@ Refresh intentionally shows only providers currently available to OpenCode. It d
 WanGP first checks the configured server URL. If no server is reachable and the URL is local, WanGP starts `opencode serve` automatically on the configured port. The server remains alive between Deepy turns to preserve the OpenCode session and context.
 
 - Sending the first Deepy request starts a missing local OpenCode server.
-- `Stop Deepy` interrupts the current turn but keeps the server and session.
-- `Reset` clears the Deepy session and stops the OpenCode process only when that process was started by WanGP.
+- `Stop Deepy` interrupts the current turn. The next request restores the conversation up to the last retained action.
+- `Reset` releases this conversation. WanGP stops an OpenCode server it started when the last active or parked client releases it.
 - A manually started or otherwise pre-existing OpenCode server is never terminated by WanGP.
-- Before closing WanGP, use `Reset` if you want a WanGP-owned OpenCode process stopped cleanly.
 
 To run the server manually:
 
@@ -122,7 +121,9 @@ With a remote engine, Deepy can start generations in the background and keep wor
 
 ## Resuming saved sessions
 
-A remote engine continues a saved session with what was said and done in it: when you resume the session, even after restarting WanGP, it receives the earlier messages and tool results. The same applies when you change engine during a session and later come back to the first one: it receives what it missed.
+Deepy keeps live provider conversations in memory when switching between chat and saved plugin jobs. The **KV Caches Kept in RAM** limit also bounds the number of conversations kept ready for remote engines. A compatible provider session receives only the new request and any messages it missed while another engine was active. Providers control their own prompt caching and billing.
+
+After a restart, eviction, rewind or incompatible change to the model, instructions, workspace or tools, Deepy starts a fresh provider session with the retained messages and tool results. Provider connections and session handles stay in memory. Rewinding a conversation does not undo actions a tool has already performed.
 
 The words of the conversation and the most recent results are always sent whole. In a very long session, the oldest tool results are shortened, and the complete record is kept in the session's documents as `conversation_history.json`, where the engine can look up a detail when it needs one.
 

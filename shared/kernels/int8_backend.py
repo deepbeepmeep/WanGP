@@ -687,6 +687,11 @@ def _weight_scale(weight, n, device):
     return scale
 
 
+def _prepare_graph_scale(weight):
+    if hasattr(weight, "_scale") and hasattr(weight, "_data"):
+        _weight_scale(weight, weight._data.shape[0], weight._data.device)
+
+
 def _kitchen_gemm_takes(weight):
     return weight._data.shape[-1] % (16 if _kitchen_hip else 4) == 0 and weight._data.shape[0] % 4 == 0  # the kitchen GEMM rejects other widths
 
@@ -1691,6 +1696,7 @@ def configure(selection, verbose_level=0, *, resolved=None):
     (offload.register_row_projection if backend == "kitchen" else offload.unregister_row_projection)(_KITCHEN_ROW_PROJECTION)
     (offload.register_row_projection if backend == "wgpkernels" else offload.unregister_row_projection)(_WGP_ROW_PROJECTION)
     cuda_graphs.register_capture_setup(prepare_capture_stream)
+    cuda_graphs.register_weight_cache("_float32_scale", _prepare_graph_scale)
     if backend != previous_backend:
         revision += 1
     label = {"wgpkernels": "WGPKernels", "kitchen": "Comfy Kitchen HIP" if _kitchen_hip else "Comfy Kitchen CUDA", "triton": "Triton",

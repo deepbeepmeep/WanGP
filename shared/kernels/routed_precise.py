@@ -1,8 +1,8 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Launch plan of the GGUF kernels' precise routed expert kernels (llamacpp_gguf_cuda.routed_iq.forward_precise) per GPU and expert shape: the warps per block of
 the gate / up kernel and the rows per block of the down kernel (or, negative, its rows per warp: consecutive rows of an expert, with the libraries that offer it). Results do not depend on them; their speed depends on the GPU (its multiprocessors, its caches), so
-they are probed once per GPU, expert formats and shape, on a synthetic bank whose experts change at every call (VRAM reads, as in a pass), timed in a CUDA graph of
-their own, outside any CUDA graph recording, and saved under ~/.triton/autotune. While a recording runs, the first candidate is this session's (unsaved)."""
+they are probed once per GPU, expert formats and shape, on a synthetic bank whose experts change at every call (VRAM reads, as in a pass), timed with CUDA events
+outside any CUDA graph recording, and saved under ~/.triton/autotune. While a recording runs, the first candidate is this session's (unsaved)."""
 import json
 import time
 from pathlib import Path
@@ -10,13 +10,13 @@ from pathlib import Path
 import torch
 from tqdm import tqdm
 
-VERSION = 2  # bumped when the kernels, the candidates or the benchmark change
+VERSION = 3  # bumped when the kernels, the candidates or the benchmark change
 MAX_PAIRS = 65535  # the precise gate/up launch uses one CUDA grid row per (token, expert slot)
 CANDIDATES = ((4, 1), (8, 1), (4, 2), (8, 2), (16, 1))  # (gate / up warps, down rows): RTX 5090, Qwen4: 13.6-14.1 us at one row, (16, 4) 16.2
 # (gate / up warps, -down rows per warp) where the library has the multi-row down kernel: RTX 5090, Qwen4 from VRAM: the same at one row, 6-10 % less at 2-4 rows
 MANY_CANDIDATES = ((4, -2), (4, -4), (8, -4), (4, -8))
 PROBE_ROWS = (1, 3)  # plain decoding and the verification of two drafts
-CALLS, EXPERTS = 8, 64  # calls per replay, each routed to other experts of a bank larger than the caches of the probed GPUs
+CALLS, EXPERTS = 8, 64  # calls per batch, each routed to other experts of a bank larger than the caches of the probed GPUs
 _PATH = Path.home() / ".triton" / "autotune" / "wan2gp_routed_precise.json"
 _plans, _saved = {}, None
 
@@ -26,29 +26,16 @@ def _recording():
     return torch.cuda.is_current_stream_capturing() or cuda_graphs.recording() or cuda_graphs.capturing()
 
 
-def _graph_us(launches):
-    stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream):
+def _launch_us(launches):
+    # A device sync on another thread during loading invalidates even a thread-local graph.
+    # Queue the warmup and all timed batches on the inputs' stream before waiting once.
+    events = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
+    for event in events:
         for launch in launches:
             launch()
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    try:
-        with torch.cuda.graph(graph, stream=stream):
-            for launch in launches:
-                launch()
-        graph.replay()
-        best = float("inf")
-        for _ in range(4):
-            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            start.record()
-            graph.replay()
-            end.record()
-            end.synchronize()
-            best = min(best, start.elapsed_time(end) * 1000 / len(launches))
-        return best
-    finally:
-        del graph
+        event.record()
+    events[-1].synchronize()
+    return min(start.elapsed_time(end) for start, end in zip(events, events[1:])) * 1000 / len(launches)
 
 
 BLOCKS = {8: (32, 34), 12: (256, 144), 13: (256, 176), 14: (256, 210), 23: (256, 136), 16: (256, 66), 17: (256, 74), 22: (256, 82), 18: (256, 98), 21: (256, 110)}  # ggml types of the precise kernels: values and bytes per block
@@ -74,7 +61,7 @@ def _probe(routed, types, hidden, intermediate, topk, device):
             calls.append((torch.randn(rows, hidden, device=device, generator=generator).to(torch.bfloat16), ids, torch.full((rows, topk), 1.0 / topk, device=device),
                           torch.empty(rows, hidden, device=device), torch.empty(rows * topk, intermediate, device=device)))
         for warps in candidates:
-            scores[warps] = scores.get(warps, 0.0) + _graph_us([lambda c=c, w=warps: routed.forward_precise(c[0], c[1], c[2], pointers, intermediate, types, out=c[3], mid=c[4], warps=w) for c in calls])
+            scores[warps] = scores.get(warps, 0.0) + _launch_us([lambda c=c, w=warps: routed.forward_precise(c[0], c[1], c[2], pointers, intermediate, types, out=c[3], mid=c[4], warps=w) for c in calls])
     return min(candidates, key=lambda warps: scores[warps])
 
 

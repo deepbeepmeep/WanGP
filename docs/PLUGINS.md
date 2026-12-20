@@ -8,9 +8,9 @@ For configuration forms shared across browser windows, use the [shared form sync
 
 The app bar is the main way to move between **Media Generator**, **Mask Generator** and your installed apps. Each app has an icon and a name. **More Apps** lists only the apps that do not fit when the window is narrow. Selecting an app keeps the other labels and icons in place. The icon buttons on the right open **Configuration** (**Alt+C**), **Apps & PlugIn Manager** (**Alt+P**) and **Infos** (**Alt+I**). Infos brings the guides together with **About** as its final page.
 
-**Media Flow** and **Showrunner** come enabled with WanGP, and so does **Avatar** on GPUs with 16 GB of VRAM or more. Media Flow restores, upscales and processes long videos or folders; Showrunner plans and assembles complete productions with Deepy Prime; Avatar lets you talk face to face with live characters animated in real time. Each app keeps its yellow **New!** badge until its own tab has been opened, even if it was already enabled. Viewing or dismissing an introduction from the app bar does not clear the badge; visits are remembered across restarts. Select one to see an illustrated introduction, then choose **Keep It** to open it or **Remove It** to hide it from your app bar. Removal hides the app immediately and stops it loading at the next startup. Your choice is saved across restarts. The introduction also appears when you first open the app through its folder URL. After a visit, it remains available from the app's **info icon** beside its ID in **Apps & PlugIn Manager**.
+**Media Flow** and **Showrunner** come enabled with WanGP, and so does **Soulmancer** on GPUs with 10 GB of VRAM or more. Media Flow restores, upscales and processes long videos or folders; Showrunner plans and assembles complete productions with Deepy Prime; Soulmancer lets you talk face to face with live characters animated in real time. Each app keeps its yellow **New!** badge until its own tab has been opened, even if it was already enabled. Viewing or dismissing an introduction from the app bar does not clear the badge; visits are remembered across restarts. Select one to see an illustrated introduction, then choose **Keep It** to open it or **Remove It** to hide it from your app bar. Removal hides the app immediately and stops it loading at the next startup. Your choice is saved across restarts. The introduction also appears when you first open the app through its folder URL. After a visit, it remains available from the app's **info icon** beside its ID in **Apps & PlugIn Manager**.
 
-These apps appear in the normal **Enabled Apps & Plugins** list, where you can reorder or disable them. Disabled apps appear under **Available Locally** on the right; these apps are listed first with a subtle highlight. On a GPU with less VRAM, Avatar is not enabled for you, but you can enable it from **Available Locally** (see [Avatar](AVATAR.md)). Their info icons open the illustrated information cards; **Featured** appears at the top right of these apps. Restoring an app already loaded in the current session works immediately; otherwise restart WanGP after enabling it. Showrunner and Avatar require Deepy Prime, configured in **Configuration → Deepy / Prompt Enhancer**.
+These apps appear in the normal **Enabled Apps & Plugins** list, where you can reorder or disable them. Disabled apps appear under **Available Locally** on the right; these apps are listed first with a subtle highlight. On a GPU with less VRAM, Soulmancer is not enabled for you, but you can enable it from **Available Locally** (see [Soulmancer](SOULMANCER.md)). Their info icons open the illustrated information cards; **Featured** appears at the top right of these apps. Restoring an app already loaded in the current session works immediately; otherwise restart WanGP after enabling it. Showrunner and Soulmancer require Deepy Prime, configured in **Configuration → Deepy / Prompt Enhancer**.
 
 Both apps have a **Full Screen** control. `/media-flow/` and `/showrunner/` on your WanGP address open the corresponding app directly in full screen. The address keeps that folder URL, which you can bookmark or share. **WanGP** returns to the same tab, preserving its form or editor. Expanding and returning reuse the existing page.
 
@@ -424,11 +424,13 @@ with self.deepy.run("Make it 6 s", session_dir="D:/my_plugin/sessions/trailer-12
     result = job.result()
 ```
 
-**How a job runs.** Deepy has one conversation at a time, so a job waits until Deepy and the generation queue are idle (and until earlier Plugin jobs have finished). It then sets the user's conversation and workspace aside, shows its own conversation and workspace in Deepy and in the gallery while it runs, and brings the user's back when it ends. The user's conversation is restored whether or not saved sessions are enabled; Deepy reloads its context then, as when resuming a session. Meanwhile the user sees the request (badged with the Plugin's name) and Deepy's work, and can stop it, but cannot switch conversation or workspace. Do not wait for a job inside a Deepy tool: the job would wait for that tool's request to finish.
+**How a job runs.** Deepy has one conversation at a time, so by default a job waits until Deepy and the generation queue are idle and earlier Plugin jobs have finished. Deepy shows the Plugin's conversation while it runs and restores the user's conversation afterwards, even when saved sessions are disabled. The user can follow and stop the job. Changing conversations must wait until the job ends. Do not wait for a job inside a Deepy tool because the job would wait for that tool's request to finish.
 
-**Listing media.** `self.deepy.gallery(workspace=None, kind=None)` lists the media of a workspace, the one shown by default: dictionaries with `id`, `path`, `kind` (`image`, `video`, `audio` or `3d`), `name`, `selected` and `workspace`. `self.deepy.selected()` is the media selected in the shown gallery (or `None`) and `self.deepy.workspaces()` lists the workspaces with their `id`, `name`, `storage_mode` and whether the UI `shown` them. The `id` is a Gallery media id, the form Deepy tools and MCP agents use (for example `visual:3f2a91c04b7e`). `run()` accepts these ids from any workspace, and also the ids Deepy reports for media of the shown gallery.
+The job keeps its assigned workspace for all references, tool outputs and generations. Users can keep their gallery open or switch workspaces throughout the job. Opening the job's workspace shows its live results. Switching away leaves subsequent results there. Use the `workspace_id` from the `started` event to read the job's gallery.
 
-**`run(prompt, media=(), *, media_mode="copy", session_dir=None, workspace=None, title=None, instructions=None, shared_memory=False)`** returns a running `DeepyJob` at once. It raises an error when Deepy cannot run requests: check `self.deepy.unavailable_reason` (an empty string when Deepy is ready) beforehand to tell the user why, for example with `gr.Info`.
+**Listing media.** `self.deepy.gallery(workspace=None, kind=None)` lists the media of a workspace, the one shown by default: dictionaries with `id`, `path`, `kind` (`image`, `video`, `audio` or `3d`), `name`, `selected` and `workspace`. `self.deepy.selected()` is the media selected in the shown gallery (or `None`) and `self.deepy.workspaces()` lists the workspaces with their `id`, `name`, optional `icon`, `storage_mode` and `shown` flag. The `id` is a Gallery media id, the form Deepy tools and MCP agents use (for example `visual:3f2a91c04b7e`). `run()` accepts these ids from any workspace, and also the ids Deepy reports for media of the shown gallery.
+
+**`run(prompt, media=(), *, media_mode="copy", session_dir=None, workspace=None, title=None, instructions=None, shared_memory=False, text_only=False, chat_events=False, on_activity=None, chat_name=None, hold=False, checkpoint=False, checkpoint_interval=2048, rewind=None)`** returns a running `DeepyJob` at once. Check `self.deepy.unavailable_reason` before starting a request to tell the user why Deepy is unavailable. An empty string means Deepy is ready.
 
 *   `prompt`: the request, sent as one message.
 *   `media`: Gallery media ids (from any workspace), items returned by `gallery()`, or paths to image, video, audio or 3D files. They are attached to this request only, never to a message the user is writing. A path does not need to be readable by Deepy's own file access: the Plugin imports the file into the job's gallery, as a browser upload does, and Deepy then uses it by its media id.
@@ -438,9 +440,12 @@ with self.deepy.run("Make it 6 s", session_dir="D:/my_plugin/sessions/trailer-12
     *   The id of an existing workspace, for example one from `self.deepy.ensure_workspace(...)`: the job works there, and the workspace stays after the job.
     *   `"isolated"` (the default with `session_dir`): a new workspace for this session. It stays in the workspace list, so the user can browse the results later, and the session uses it again when resumed. With `session_dir` its media are stored in `session_dir/gallery`; otherwise it follows the "Default Storage for New Workspaces" setting.
     *   `"temporary"` (the default without `session_dir`): a workspace in a private folder, removed with its files when the job is closed. Outputs stay readable until then: copy the ones to keep.
-    *   `"current"`: the workspace the user has open; Deepy's outputs join the user's gallery.
-*   `session_dir`: a folder holding the conversation (`session.json`, `context.json`, the chat journal) and, with an isolated workspace, its media. An empty or missing folder starts a new session; a folder holding a session resumes it, right after the previous job or days later. The folder must be outside Deepy's sessions folder, and the session belongs to the Deepy version (Zero or Prime) that created it. Plugin sessions are not listed in the Deepy session picker. Without `session_dir`, the job's conversation is discarded when the job is closed.
+    *   `"current"` uses the workspace open when the job starts. It keeps receiving the job's outputs even if the user switches away.
+*   `session_dir`: a folder holding the conversation (`session.json`, `context.json`, the chat journal) and, with an isolated workspace, its media. An empty or missing folder starts a new session; a folder holding a session resumes it, right after the previous job or days later. The folder must be outside Deepy's sessions folder, and the session belongs to the Deepy version (Zero or Prime) that created it. Deepy displays the Plugin’s live conversation and title in its window. The session stays out of the user's saved history. Without `session_dir`, the job's conversation is discarded when the job is closed.
 *   `title`: the session (and isolated workspace) name; by default it is derived from the first request.
+*   `chat_name` sets the label beside assistant replies for this conversation. It defaults to the Plugin’s name. Set `deepy_chat_name = "Director"` on the Plugin class for all its jobs or pass `chat_name="Director"` to `run()` for one job. This label leaves the model’s name and persona in `assistant` unchanged.
+*   Wrap a series of jobs in `with self.deepy.keep_chat_open(session_dir):` and pass that same `session_dir` to each `run()`. The main Deepy window keeps the latest exchange visible during pauses such as director review or playback. Deepy remains free to handle other requests. A direct user request returns to the user's conversation. The next job in the series shows the Plugin again. Leaving the block releases the display.
+*   `text_only=True` starts a writing job in Deepy Prime. The job uses the requested identity and instructions as its system prompt. It has no tool schemas or tool execution. Soulmancer uses a deferred tool in Studio so the director can review the cast and story before a production starts.
 *   `instructions`: standing rules for this job, added to Deepy Prime's system prompt while the job runs and removed when it ends; they never reach the user's conversation. Deepy Zero ignores them. Keep them short and the same from one job to the next (a changed text makes Deepy process the session's context again) and put what is specific to the request in `prompt`; a longer method belongs in a Plugin skill they name.
 *   `shared_memory`: the notes Deepy Prime keeps across sessions (preferences, recurring characters, corrections); Prime sees the first line of each note and may add, change or delete notes.
     *   `False` (the default): none. The job's session still keeps its own notes, which last through context compaction and are saved with a `session_dir`.
@@ -449,12 +454,60 @@ with self.deepy.run("Make it 6 s", session_dir="D:/my_plugin/sessions/trailer-12
 *   `engine` optionally selects a local Deepy Prime runtime for this job. Pass a `LocalEngine` from `shared.deepy.config`, for example `LocalEngine("qwen38_27b", "gguf_ptq1_25", 32000, "mtp")`. The plugin session uses that model, quantization, context length and speculative method. It summarizes without thinking. The default `None` follows WanGP Configuration. Jobs do not save overrides in server settings. The next caller loads its own runtime if needed.
 *   `yield_on_request=True` allows a held job to give Deepy back between turns when a chat request or another plugin needs it. A plugin tool that waits for user input within a turn should check `job.yield_requested.is_set()` periodically, cancel its own job and exit the wait when requested. A later `run()` on the same `session_dir` can continue the conversation.
 
+**Rewinding a Deepy conversation.** With `hold=True`, wait for the job's `turn` event before calling `mark = job.checkpoint()` or `job.rewind(mark)`. Rewind restores the conversation and chat immediately. The next `job.steer(text)` resumes from that point. To keep a mark across jobs, use the same plugin, `session_dir` and engine configuration.
+
+For a saved job, `on_prompt_checkpoint=callback` hands the callback a mark just before Deepy generates its first reply. A held job also reports subsequent prompts inside a turn, after complete batches of tools return. This lets a plugin that listens through a tool save each interaction without ending the turn. Keep the callback short. It runs on the inference thread. Store the handle or call `mark.release()`.
+
+Local engines close an open reply as interrupted and apply the next request as steering. Remote engines start a fresh provider conversation on rewind and send the retained history once. A remote mark has `token_count == 0` because Deepy stores message boundaries and has no access to the provider's KV cache. The plugin decides which effects of a batch to keep. For example, Soulmancer restores the prompt before a batch of lines and supplies the part the viewer actually heard. It never restores half of a tool call.
+
+```python
+with self.deepy.run("Plan a short play.", session_dir=folder, checkpoint=True) as job:
+    result = job.result()
+    if result.status != "done":
+        raise RuntimeError(result.error or result.status)
+    plan = job.final_checkpoint
+
+endings = {}
+try:
+    for ending in ("a reunion", "a disappearance"):
+        with self.deepy.run(f"Give the play {ending}.", session_dir=folder, rewind=plan) as job:
+            endings[ending] = job.result().reply
+finally:
+    plan.release()
+```
+
+Marks live in RAM until released or dropped. They survive context compaction and cache eviction within this process. They do not undo tool effects, gallery files or memory notes. A mark may be reused, and `release()` is idempotent. Only request marks you need.
+
+On local engines the first mark can retain the recurrent state already saved in RAM. Later marks share that state until at least `checkpoint_interval` new tokens have accumulated (default 2,048). Set the interval on `run()` to a smaller positive token count for frequent rewinds or a larger one to save RAM. Each mark keeps its exact token offset. Deepy uses the nearest retained prefix and chunk-prefills the remaining tokens. If compaction replaces the prefix, marks share a single copy of the old prompt token IDs. Deepy prefills up to the requested offset when needed. Changing the system instructions can require rendering the conversation again.
+
+**Plugin actions in a writing job.** Pass `deferred_tools=("wangp_plugins:my_plugin:prepare",)` to
+allow a single toolbox action. The action keeps its declared GPU policy. Use `ctx.call("wangp_generate",
+{"settings": settings})` inside the action to render through Deepy with a separate chat card for each
+generation. `shared.mcp.plugin_toolbox.media_entries(result)` returns the generated media in order.
+Resolve an entry's path with `ctx.resolve(entry["path"])`. Return `{"status":"done","end_turn":true}`
+when the action completes the turn.
+
+**Deferred tools.** A Prime job can pass `deferred_tools=("my_queue", "my_finish")` for a turn that
+only queues work. Prime exposes those tools and uses the job's own system instructions. Registered
+plugin tools in this list run with Deepy still on the GPU. Use only fast handlers that record requests
+for later execution. Return `{"status":"done","end_turn":true}` from the last handler to complete the turn
+after the batch. The next request in the same `session_dir` retains the tool calls and results.
+Pass changing state as a JSON-compatible dictionary in `turn_state`. The current request carries it
+in WanGP's runtime update. The window shows the original request and the standing system prompt
+can stay stable for context reuse.
+
+**Activity callbacks.** Pass `on_activity=callback` to receive each lifecycle, status, stats, tool and progress
+`SessionEvent` as it happens. These events also remain in the job's event queue. A `wangp_generate` tool
+event includes `task`, the template family when known. A status may include `progress`. For a live chat
+window, pass `chat_events=callback` to receive chat update dictionaries directly instead of queuing them.
+Both callbacks run on the producing thread. Keep them brief and avoid waiting for the job there.
+
 **Following a job.** `job.events(timeout=None)` yields `SessionEvent(kind, data)` objects until the job ends:
 
 | Kind | Data |
 | --- | --- |
 | `queued` | `None`: the job waits for Deepy to be idle. |
-| `started` | `{"session_dir", "workspace_id"}`: Deepy now shows the job. |
+| `started` | `{"session_dir", "workspace_id"}` identifies the job's session and assigned workspace. |
 | `status` | `{"kind", "text"}`: Deepy's status line (starting, thinking, paused...). |
 | `text` | `{"text", "delta", "last"}`: all Deepy said so far, what was added, and its last message alone. |
 | `thought` | `{"id", "text", "delta", "streaming"}` while Deepy thinks, when its model does: one `id` per thought, the thought so far, what was added, and whether it is still being written. Up to three updates per second. |
@@ -462,7 +515,7 @@ with self.deepy.run("Make it 6 s", session_dir="D:/my_plugin/sessions/trailer-12
 | `tool` | `{"id", "name", "label", "status", "status_text"}` when a Deepy action starts or changes state (`running`, `done`, `error`, `interrupted`); a failed action adds `"error"`, its reason. |
 | `progress` | A `ProgressUpdate` (`phase`, `status`, `progress` in percent, `current_step`, `total_steps`, `unit`) for generations run by the job. |
 | `output` | `{"id", "path", "kind", "name", "label"}` for each media file Deepy writes. |
-| `chat` | When you set `job.chat_events = True` right after `run`: each update of Deepy's chat, for Deepy's window in your page (see below). |
+| `chat` | Pass `chat_events=True` to `run()` to receive updates from the first message for the Deepy window in your page. |
 | `done`, `cancelled`, `error` | The `DeepyResult`; always the last event. |
 
 `job.result(timeout=None)` waits for the `DeepyResult`: `status` (`"done"`, `"cancelled"` or `"error"`), `text` (all Deepy said during the job), `reply` (its last message alone), `outputs` (as in `output` events), `session_dir` and `error`. The job ends once the user's conversation has been brought back. `job.cancel()` stops a job that is waiting, or interrupts Deepy's work on it; a stop from the Deepy chat ends the job as `cancelled` too. `job.close()` (or leaving a `with` block) cancels a job still running and deletes its private files, temporary workspace included.
@@ -473,7 +526,25 @@ with self.deepy.run("Make it 6 s", session_dir="D:/my_plugin/sessions/trailer-12
 
 **Pausing and resuming.** A job kept in a `session_dir` can be stopped with `job.cancel()` and continued later, even after WanGP restarts: a new `run()` on the same `session_dir` finds the conversation again, so the request only needs to say what to finish. To leave the GPU free meanwhile, `self.deepy.release_vram(timeout=120)` takes Deepy's model out of VRAM once Deepy is idle (it returns `False` if Deepy is still busy after `timeout` seconds); the model comes back at Deepy's next request.
 
-**Workspaces of your own.** `self.deepy.ensure_workspace(name, folder)` returns the id of the workspace that keeps its media in `folder`, created with `name` the first time and never archived for inactivity: a Plugin can keep a project's media in its own folder and pass the id as `workspace` to `run()`. `self.deepy.deepy_type` is the Deepy version jobs run with (`"zero"` or `"prime"`).
+**Workspaces of your own.** `self.deepy.ensure_workspace(name, folder, icon=None)` returns the id of the workspace that keeps its media in `folder`, created with `name` the first time and never archived for inactivity. A Plugin can keep a project's media in its own folder and pass the id as `workspace` to `run()`. `self.deepy.deepy_type` is the Deepy version jobs run with (`"zero"` or `"prime"`).
+
+Set `deepy_workspace_icon = "🎬"` on your `WAN2GPPlugin` subclass to identify its folder, isolated and temporary workspaces. `ensure_workspace` accepts a single emoji in `icon` to override that default for a folder, including an existing one. An empty string restores the standard workspace icon. Running a job in `current` or by workspace id leaves that workspace’s icon unchanged. The picker highlights the active icon automatically. Browsers without styled dropdowns show **Live** instead.
+
+**Workspace manager integration.** In `setup_ui()`, call `self.register_workspace_provider(owns_folder, prepare_delete, group="default", label=self.name)` for each category of project galleries. Use a distinct stable group key per category. Pass an optional `icon="👤"` to distinguish a category in both pickers. This replaces the shared plugin icon on existing galleries and keeps other custom icons. The manager lists all workspaces in the category, while the main gallery shows its current or latest session. The plugin supplies both callbacks.
+
+* `owns_folder(folder)` receives an absolute `Path`. Match only the app's project media folders under its configured root. Keep this check inexpensive. It also identifies existing galleries at startup. Display names and emoji can change.
+* `prepare_delete(folder)` returns a tuple of warning text, stable JSON-serializable target IDs and a no-argument deletion callback. The warning should name the affected sessions, productions and media. Both the preview and confirmation call this function. Leave data unchanged until WanGP invokes the callback. WanGP checks the IDs and warning again, blocks live workspaces and removes the workspace only after the callback succeeds. Check app activity and target ownership again in the callback and raise `ValueError` with a user-facing message to cancel. A project already removed from the app can return an empty list of IDs and `None` for the callback.
+
+An optional `legacy_title=...` callback receives `(folder, name)` at startup. Return a replacement only for a recognizable old automatic name. Return `None` to keep the current name. WanGP skips galleries marked as renamed by the user. For projects whose title changes, `ensure_workspace(name, folder, rename=True)` updates the automatic label while preserving user renames.
+
+When deletion starts inside your app, wrap the deletion of the last session using a gallery in `deleting_workspace`. The context checks for active work before deletion and removes the gallery entry on success. Raise an exception if deletion fails. Keep this wrapper out of the callback returned by `prepare_delete`, where WanGP already manages the entry.
+
+```python
+from shared.deepy.plugin_jobs import deleting_workspace
+
+with deleting_workspace(project_media_folder):
+    store.trash(project_id)
+```
 
 **Generating without Deepy.** `self.deepy.web_session(workspace=None)` returns a `WanGPSession` whose `submit_task(settings, callbacks=None)` adds tasks to the web UI's queue from any thread, for example from a Plugin web app. With a workspace id, its generations record in that workspace without changing the gallery the user is viewing.
 
@@ -518,7 +589,26 @@ A web page in an iframe can carry the Full Screen control in its own header, whi
 
 #### Deepy's Window in Your Page
 
-Your web page can show Deepy's chat window, with Deepy's own look, streaming and scrolling (it follows the latest words unless the reader scrolled up), in an iframe:
+Soulmancer and Showrunner use the shared read-only chat component. Put `<!-- DEEPY CHAT -->` before
+your app script and serve the page with `shared.deepy.chat.embed_plugin_chat(page)`. The plugin's
+authenticated history endpoint should call `shared.deepy.plugin_jobs.read_chat_updates(session_dir,
+after, download_roots=[production_folder])` for the selected production. Only include folders whose
+media belongs to the plugin. Forward the job's original `chat` payloads to the window.
+
+```javascript
+const chat = window.mountDeepyChat(root, {
+  read: after => api.conversation(productionId, after),
+  onMedia: mediaPopup,
+  compact: false,
+});
+chat.visible(true); // false when the tab closes
+// On each chat event call chat.live(event.data).
+// Call chat.finished() at the end of the job and chat.catchUp() after reconnecting.
+```
+
+The shared component opens Deepy's own iframe on first use, handles saved replay and live updates,
+and preserves scroll position. Set `compact` to false to open the tool groups by default.
+To embed an interactive window directly, use the lower-level iframe API.
 
 ```html
 <iframe src="../deepy/window?contour=0&input=0&avatars=0&wide=1"></iframe>
@@ -539,7 +629,7 @@ Your web page can show Deepy's chat window, with Deepy's own look, streaming and
 
 Once the iframe has loaded, your page drives it through `frame.contentWindow.DeepyWindow`:
 
-- `replay(events)` shows a conversation at once, from `shared.deepy.session_store.read_ui_updates(session_dir, after=0)`, which returns `events`, a `next` position to pass as `after` next time, and `restart` when the conversation was rewound.
+- `replay(events)` displays the current conversation. Call `shared.deepy.plugin_jobs.read_chat_updates(session_dir, after=0)` for the live turn when that session is running or its saved messages otherwise. Pass the returned `next` as `after` on the next read. A true `restart` means the conversation was rewound.
 - `update(data)` applies one `chat` event of a running job.
 - `reset()` empties the window, `rejoin()` comes before `update` again after your page skipped some, and `shown()` puts the reader back in place when the iframe returns from being hidden.
 - `onGap` is called when an update could not be placed: read the saved conversation again. `onSubmit(text)` receives what the user typed in its input.

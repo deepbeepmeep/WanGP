@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from postprocessing import spatial_upsamplers as api
-from .runtime import DEPTH_RESOLUTION_DIVISORS, MOTION_VECTOR_METHODS, NR_MODES, USE_DEPTH_GUIDE, NeuralRenderStream, configure_depth_estimator, neural_render, release_flow_model, unavailable_reason, validate_nr_dimensions
+from .runtime import DEPTH_RESOLUTION_DIVISORS, MOTION_VECTOR_METHODS, NR_MODES, USE_DEPTH_GUIDE, NeuralRenderStream, OpeningNeuralRenderStream, configure_depth_estimator, neural_render, release_flow_model, unavailable_reason, validate_nr_dimensions
 
 
 class DLSS5SpatialUpsampler(api.SimpleScaleSuffixMixin):
@@ -126,8 +126,11 @@ class DLSS5SpatialUpsampler(api.SimpleScaleSuffixMixin):
             raise RuntimeError(error)
         config = self.config()
         # (a live stream: no depth model beside the model making the frames, whose VRAM plan it would upset)
-        return NeuralRenderStream(width, height, scale, depth_resolution=config["depth_resolution"], motion_vector=config["motion_vector"], intensity=float((parameter_values or {}).get("intensity", 1.0)),
-                                  estimate_depth=False)
+        parameters = parameter_values or {}
+        background = parameters.get("prepare_during_opening") and config["motion_vector"] == "original"
+        stream = OpeningNeuralRenderStream if background else NeuralRenderStream
+        return stream(width, height, scale, depth_resolution=config["depth_resolution"], motion_vector=config["motion_vector"],
+                      intensity=float(parameters.get("intensity", 1.0)), estimate_depth=False, stabilize=bool(parameters.get("stabilize", False)))
 
     def release_vram(self):
         release_flow_model()

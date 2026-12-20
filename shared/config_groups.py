@@ -6,10 +6,15 @@ CONFIG_ID_KEY = "_id"
 CONFIG_NAME_KEY = "_name"
 CONFIG_DEFAULT_LABEL_KEY = "_default_label"
 CONFIG_INFOS_KEY = "_infos"
-CONFIG_METADATA_KEYS = {CONFIG_ID_KEY, CONFIG_NAME_KEY, CONFIG_DEFAULT_LABEL_KEY, CONFIG_INFOS_KEY}
+CONFIG_DERIVED_KEY = "_derived"
+CONFIG_METADATA_KEYS = {CONFIG_ID_KEY, CONFIG_NAME_KEY, CONFIG_DEFAULT_LABEL_KEY, CONFIG_INFOS_KEY, CONFIG_DERIVED_KEY}
 
 
 def get_config_items(configs):
+    # A handler can derive a loading choice from an existing control during validation.
+    # It still participates in the model cache key, without a second editable dropdown.
+    if configs.get(CONFIG_DERIVED_KEY):
+        return []
     return [(config_id, config_def) for config_id, config_def in configs.items() if config_id not in CONFIG_METADATA_KEYS]
 
 
@@ -30,7 +35,7 @@ def is_legacy_selection(selection):
     return bool(selection) and "=" not in str(selection).partition(",")[0]
 
 
-def split_config_selection(config_groups, selection):
+def _split_config_selection(config_groups, selection):
     """Resolve choices in dropdown order, including old settings, media and direct API calls."""
     fields = str(selection or "").split(",")
     if is_legacy_selection(selection):
@@ -43,6 +48,12 @@ def split_config_selection(config_groups, selection):
     return [choices.get(group_id, "") for group_id in get_config_ids(config_groups)]
 
 
+def split_config_selection(config_groups, selection):
+    """Return editable values. Hidden groups have only the empty dropdown choice."""
+    values = _split_config_selection(config_groups, selection)
+    return ["" if configs.get(CONFIG_DERIVED_KEY) else value for configs, value in zip(config_groups, values)]
+
+
 def serialize_config_selection(config_groups, *values):
     """Write non-default choices in definition order so permutations have one model cache key."""
     return ", ".join(f"{group_id}={value}" for group_id, value, configs in zip(get_config_ids(config_groups), values, config_groups)
@@ -50,11 +61,11 @@ def serialize_config_selection(config_groups, *values):
 
 
 def normalize_config_selection(config_groups, selection):
-    return serialize_config_selection(config_groups, *split_config_selection(config_groups, selection))
+    return serialize_config_selection(config_groups, *_split_config_selection(config_groups, selection))
 
 
 def selected_model_configs(config_groups, selection):
-    for group, (configs, config_id) in enumerate(zip(config_groups, split_config_selection(config_groups, selection)), 1):
+    for group, (configs, config_id) in enumerate(zip(config_groups, _split_config_selection(config_groups, selection)), 1):
         if not config_id:
             continue
         config_def = None if config_id in CONFIG_METADATA_KEYS else configs.get(config_id)

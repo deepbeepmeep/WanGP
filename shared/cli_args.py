@@ -53,6 +53,7 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--server-port", type=str, default=0, help="Server port")
     add("--theme", type=str, default="", help="set UI Theme")
     add("--perc-reserved-mem-max", type=float, default=0, help="Share of RAM that pinning may lock, as a fraction, e.g. 0.4 (default: the Configuration setting, else 0.4 on Windows and 0.6 on Linux)")
+    add("--offload-diagnostics", action="store_true", help="Report model offloading and CUDA graphs, and warn about CPU or CUDA tensor reference cycles at model release. Reports go to <outputs>/offload_diagnostics.")
     # Development tools, not listed: reports of the VRAM alive at each phase's peak (allocations of MIN_MB and more) after each generation in
     # <outputs>/vram_debug, and of where the RAM goes (MIN_MB 16 when omitted) after each generation and model release in <outputs>/ram_debug
     add("--vram-debug", type=float, default=0, metavar="MIN_MB", help=argparse.SUPPRESS)

@@ -87,7 +87,7 @@ class MediaFlowAgent:
                                                  "name": {"type": "string", "description": "A template name: returns the settings that apply to it and an example run."},
                                                  "include_legacy": {"description": "Also list older template versions."}},
                                      example={"plugin": "media_flow", "action": "templates", "arguments": {"media": "video", "task": "refocus"}})
-        plugin.register_deepy_action(self.run, summary="Process one file, a list, a folder or wildcards with a template; resumable.", paths={"source": "read", "output": "write"}, routing=ROUTING, instead_of="wangp_postprocess",
+        plugin.register_deepy_action(self.run, summary="Process one file, a list, a folder or wildcards with a template; resumable.", paths={"source": "read", "output": "write", "reference_images": "read"}, routing=ROUTING, instead_of="wangp_postprocess",
                                      parameters={
                                          "process": {"description": "A template name from templates, or a task (outpaint, refocus, uncompress, ungrade, hdr, detail, upscale, interpolate) for its recommended template."},
                                          "source": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 200}],
@@ -104,6 +104,7 @@ class MediaFlowAgent:
                                          "start": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}], "description": "Video start: seconds or MM:SS(.xx) / HH:MM:SS(.xx)."},
                                          "end": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}], "description": "Video end: seconds or MM:SS(.xx) / HH:MM:SS(.xx)."},
                                          "audio_track": {"type": "integer", "minimum": 1, "maximum": 9, "description": "Source audio track kept in the output (the first otherwise)."},
+                                         "reference_images": {"type": "array", "items": {"type": "string", "minLength": 1}, "description": "Ordered reference photos as Gallery media ids or authorized paths, for templates offering reference images."},
                                          "parameters": {"type": "object", "description": "Upscaler parameters listed in the template's settings, by name."},
                                          "batch_name": {"type": "string", "minLength": 1, "description": "Name of a batch (several sources); the same name and arguments resume it."},
                                          "resume": {"description": "Continue a stopped run or an existing partial output instead of starting over."},
@@ -183,6 +184,9 @@ class MediaFlowAgent:
             model_type = library.process_definition_model_type(library.process_definition(value, state, refs))
             controls["overlap"] = {"default": form.sliding_window_overlap, "minimum": 1, "maximum": frames.get_overlap_slider_max(model_type, self.plugin.get_model_def), "step": frames.get_vae_temporal_latent_size(model_type, self.plugin.get_model_def)}
         parameters = [{key: item for key, item in parameter.items() if key in ("name", "label", "description", "type", "default", "minimum", "maximum", "step", "choices", "enum")} for parameter in library.spatial_upsampler_parameters(value, state, refs)]
+        if images := next((item for item in parameters if item["name"] == "reference_images"), None):
+            controls["reference_images"] = images
+            parameters.remove(images)
         if parameters:
             controls["parameters"] = parameters
         if video:
@@ -254,7 +258,7 @@ class MediaFlowAgent:
     def run(self, ctx, process: str, source: str | list[str], output: str | list[str] | None = None, target: str | float | None = None, strength: float | None = None,
             prompt: str | list[dict[str, Any]] | None = None, output_resolution: str | None = None, chunk_seconds: float | None = None, overlap: int | None = None,
             start: float | str | None = None, end: float | str | None = None, audio_track: int | None = None, parameters: dict[str, Any] | None = None,
-            batch_name: str | None = None, resume: bool = True, media: Literal["video", "image"] | None = None) -> dict[str, Any]:
+            reference_images: list[str] | None = None, batch_name: str | None = None, resume: bool = True, media: Literal["video", "image"] | None = None) -> dict[str, Any]:
         """Process existing media with a Media Flow template: one file, or a batch of a list, folders or wildcard patterns. A run that was stopped or
         interrupted continues where it stopped when called again with the same arguments (resume=true). Only the settings of the template's settings list apply.
         Runs keep only the last Media Generator artifact; the tab's retention setting is restored afterward. The result lists the outputs in generated_files."""
@@ -268,7 +272,7 @@ class MediaFlowAgent:
         if any(kind not in (None, entry["media"]) for kind in map(_media_of, sources)):
             raise ValueError(f"{entry['name']} processes {entry['media']}s: every source must be a {entry['media']}, a folder or a {entry['media']} pattern. Nothing was started.")
         controls = self._controls(library, ctx.state, entry)
-        supplied = {"target": target, "strength": strength, "prompt": prompt, "output_resolution": output_resolution, "chunk_seconds": chunk_seconds, "overlap": overlap, "start": start, "end": end, "audio_track": audio_track, "parameters": parameters}
+        supplied = {"target": target, "strength": strength, "prompt": prompt, "output_resolution": output_resolution, "chunk_seconds": chunk_seconds, "overlap": overlap, "start": start, "end": end, "audio_track": audio_track, "parameters": parameters, "reference_images": reference_images}
         extra = [key for key, value in supplied.items() if value is not None and key not in controls]
         if extra:
             raise ValueError(f"{', '.join(extra)} {'does' if len(extra) == 1 else 'do'} not apply to {entry['name']}; its settings: {', '.join(controls) or 'none'}. Nothing was started.")
@@ -278,6 +282,8 @@ class MediaFlowAgent:
         upsampler_parameters = dict(parameters or {})
         if set(upsampler_parameters) - known:
             raise ValueError(f"Unknown parameters for {entry['name']}: {', '.join(sorted(set(upsampler_parameters) - known))}; offered: {', '.join(sorted(known))}. Nothing was started.")
+        if reference_images is not None:
+            upsampler_parameters["reference_images"] = reference_images
         form = self._form(library, ctx.state, entry)
         output_path = self._output(ctx, sources, output, single)
         if not single and not batch_name:

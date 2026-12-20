@@ -13,7 +13,7 @@ from typing import Any, Callable
 import gradio as gr
 import torch
 
-from postprocessing import chunking
+from postprocessing import chunking, parameter_ui
 from shared.utils.hdr import tonemap_hdr_tensor_to_uint8
 from shared.utils.virtual_media import build_virtual_media_path
 
@@ -165,7 +165,7 @@ class ChunkExecutor:
                     process_settings = dict(process_settings, prompt=prompts.resolve_prompt_for_chunk(context.prompt_schedule, float(actual_done) / float(context.fps_float), context.default_prompt_text))
                 settings = context.system_handler.build_queue_settings(process_settings, source_path=context.source_path, start_frame=actual_control_start_frame, frame_count=plan_requested_frames, target_control=context.system_target_control, seed=chunk_index, continue_cache=progress.continue_cache, audio_track_no=context.selected_audio_track)
                 # the process's own values (the LTX Detail Refiner's style prompt) completed with the user's
-                settings["spatial_postprocessing_parameters"] = {**dict(settings.get("spatial_postprocessing_parameters") or {}), **dict(context.spatial_upsampler_parameters or {})}
+                parameter_ui.apply_spatial_values(settings, context.spatial_upsampler_parameters)
                 self.reset_live_chunk_status(context.state)
                 job = self.api_session.submit_task(settings, callbacks=callbacks)
                 self.active_job["job"] = job
@@ -312,7 +312,7 @@ class ChunkExecutor:
                 continue
 
             settings = build_task_settings(context.process_settings, is_user_process=context.is_user_process)
-            settings["spatial_postprocessing_parameters"] = {**dict(settings.get("spatial_postprocessing_parameters") or {}), **dict(context.spatial_upsampler_parameters or {})}
+            parameter_ui.apply_spatial_values(settings, context.spatial_upsampler_parameters)
             chunk_prompt_start_seconds = float(actual_done) / float(context.fps_float)
             settings["model_type"] = context.model_type
             settings["prompt"] = prompts.resolve_prompt_for_chunk(context.prompt_schedule, chunk_prompt_start_seconds, context.default_prompt_text)

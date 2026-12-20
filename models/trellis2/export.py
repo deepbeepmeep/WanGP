@@ -107,10 +107,10 @@ def _on_surface(points, normals, offset):
     return points - offset * F.normalize(normals, dim=-1)
 
 
-def bake_textures(mesh, voxels, attrs, grid_size, texture_size, offset):
+def bake_textures(mesh, voxels, attrs, grid_size, texture_size, offset, *, sample=sample_attributes):
     """Base color + alpha and metallic-roughness textures of an unwrapped mesh (finish_surface), baked from the attribute voxels at the
     texel positions moved back onto the original surface. Texels whose position has no active voxel around it are inpainted with the
-    uncovered ones."""
+    uncovered ones. A custom sampler can project a different object's material field onto this surface."""
     from shared.mesh3d import interpolate, rasterize_uv, vertex_normals
     from shared.mesh3d.cleanup import inpaint_texture
 
@@ -135,11 +135,11 @@ def bake_textures(mesh, voxels, attrs, grid_size, texture_size, offset):
     centers = _on_surface(vertices[corners[free]].mean(1), normals[corners[free]].mean(1), offset)
     del normals, missing, corners, texel, free
     texels = attrs.new_zeros((texture_size, texture_size, attrs.shape[1]))
-    values, found = sample_attributes(voxels, attrs, positions, grid_size)
+    values, found = sample(voxels, attrs, positions, grid_size)
     texels[covered] = values
     holes = ~covered
     holes[covered] = ~found  # covered texels whose position has no active voxel around it are filled too
-    values, found = sample_attributes(voxels, attrs, centers, grid_size)
+    values, found = sample(voxels, attrs, centers, grid_size)
     texels[row, column] = values
     holes[row, column] = ~found
     del positions, values, found, covered, centers, row, column

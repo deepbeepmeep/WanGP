@@ -107,11 +107,13 @@ class ModelUpsampling:
         self.handoff = request.get("spatial_handoff") if request["spatial"] and not request["temporal"] else None
         self.fps_in, self.on_chunk = fps, None  # optional observer of source times and output count, once per input chunk
         try:
+            joint = temporal_upsamplers.joint_spatial_value(request["temporal"], request["spatial"])
             if request["temporal"]:
                 handler = temporal_upsamplers.find_temporal_upsampler(request["temporal"])
-                self.streams.append(handler.open_stream(request["temporal"], width, height, fps, request["temporal_parameters"]))
+                extra = dict(joint_spatial=joint, spatial_parameters=request["spatial_parameters"]) if joint else {}
+                self.streams.append(handler.open_stream(request["temporal"], width, height, fps, request["temporal_parameters"], **extra))
                 width, height, fps = self.streams[-1].output_width, self.streams[-1].output_height, fps * self.streams[-1].frame_multiplier
-            if request["spatial"]:
+            if request["spatial"] and not joint:
                 handler = spatial_upsamplers.find_postprocessing_upsampler(request["spatial"])
                 reused = None
                 if self.handoff is not None:
@@ -190,6 +192,10 @@ class ModelUpsampling:
         self.closed = True
         if abort:
             self.error = self.error or RuntimeError("aborted")
+            for stream in self.streams:
+                cancel = getattr(stream, "cancel", None)
+                if callable(cancel):
+                    cancel()
             while True:
                 try:
                     self.queue.get_nowait()

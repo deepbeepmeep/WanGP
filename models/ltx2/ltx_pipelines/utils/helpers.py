@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
-from mmgp import offload
+from mmgp import offload, runtime
 
 from ...ltx_core.components.diffusion_steps import Res2sDiffusionStep
 from ...ltx_core.components.noisers import Noiser
@@ -52,8 +52,11 @@ def get_device() -> torch.device:
     return torch.device("cpu")
 
 
-def cleanup_memory() -> None:
-    gc.collect()
+def cleanup_memory(*, force_gc: bool = True) -> None:
+    if force_gc:
+        gc.collect()
+    else:
+        runtime.collect_if_needed()
     torch.cuda.empty_cache()
     torch.cuda.synchronize()
 

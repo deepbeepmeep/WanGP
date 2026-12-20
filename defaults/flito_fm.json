@@ -1,0 +1,36 @@
+{
+    "model": {
+        "name": "FLiTo FM",
+        "architecture": "flito_fm",
+        "description": "Creates a 3D mesh or Gaussian splats from one object image. Start with the four-step DMD model or use the slower LiTo teacher for adjustable steps and guidance. For non-commercial research only.",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/flito_4step_dmdinit_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/flito_4step_dmdinit_int8_convrot.safetensors"
+        ],
+        "system_configs": {
+            "_id": "checkpoint",
+            "_name": "Checkpoint",
+            "_default_label": "4-Step DMD",
+            "_infos": "Start with the four-step DMD model or use the slower LiTo teacher for adjustable steps and guidance. Changing this choice loads different weights. Output is selected separately.",
+            "teacher": {
+                "name": "LiTo Teacher (25 Steps)",
+                "flito_steps": 25,
+                "URLs": [
+                    "https://huggingface.co/DeepBeepMeep/3D/resolve/main/flito_teacher_fm_bf16.safetensors",
+                    "https://huggingface.co/DeepBeepMeep/3D/resolve/main/flito_teacher_fm_int8_convrot.safetensors"
+                ]
+            }
+        }
+    },
+    "prompt": "Colorful toy robot",
+    "num_inference_steps": 4,
+    "guidance_scale": 1,
+    "batch_size": 1,
+    "model_mode": "shape",
+    "custom_settings": {
+        "max_faces": 100000,
+        "texture_size": 2048,
+        "teacher_steps": 25,
+        "teacher_guidance": 3
+    }
+}

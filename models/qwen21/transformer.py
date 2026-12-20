@@ -31,6 +31,7 @@ def dispatch_attention_fn(qkv_list, attn_mask=None, recycle_q=False):
     return pay_attention(qkv_list, attention_mask=None if attn_mask is None else attn_mask.transpose(1, 2), recycle_q=recycle_q)
 
 import math
+from dataclasses import replace
 from typing import Any
 import torch
 import torch.nn as nn
@@ -202,9 +203,7 @@ def _qwenimage21_prepare_qkv(attn: 'QwenImage21Attention', hidden_states: torch.
         if kv_cache_mode == 'extract' and cache_write_slice is not None:
             layer_cache.store(key[:, cache_write_slice].clone(), value[:, cache_write_slice].clone())
         elif kv_cache_mode == 'cached':
-            cached_k, cached_v = layer_cache.get()
-            key = torch.cat([cached_k, key], dim=1)
-            value = torch.cat([cached_v, value], dim=1)
+            key, value = layer_cache.joined(key, value)
     seq_len_q = query.shape[1]
     return (query, key, value, seq_len_q)
 
@@ -305,11 +304,11 @@ class QwenImage21AttnProcessor:
         query_dtype = query.dtype
         alternate = None
         if nag_cache is not None:
-            negative_k, negative_v = nag_cache.get()
             count = nag_target_tokens
+            negative_k, negative_v = nag_cache.joined(key[:, -count:], value[:, -count:])
             # NAG still needs Q/K/V here. Consume the main attention inputs only
             # after this alternate branch has completed.
-            alternate = dispatch_attention_fn([query[:, -count:], torch.cat([negative_k, key[:, -count:]], dim=1), torch.cat([negative_v, value[:, -count:]], dim=1)])
+            alternate = dispatch_attention_fn([query[:, -count:], negative_k, negative_v])
             del negative_k, negative_v
         if segments is None:
             qkv_list = [query, key, value]
@@ -353,7 +352,7 @@ class QwenImage21Attention(nn.Module):
         self.to_q = nn.Linear(dim, self.inner_dim, bias=False)
         self.to_k = nn.Linear(dim, self.inner_dim, bias=False)
         self.to_v = nn.Linear(dim, self.inner_dim, bias=False)
-        self.to_out = nn.ModuleList([nn.Linear(self.inner_dim, dim, bias=False), nn.Dropout(0.0)])
+        self.to_out = nn.ModuleList([nn.Linear(self.inner_dim, dim, bias=False), nn.Identity()])
         self.norm_q = RMSNorm(dim_head, eps=eps)
         self.norm_k = RMSNorm(dim_head, eps=eps)
         self.processor = processor if processor is not None else self._default_processor_cls()
@@ -369,6 +368,17 @@ class QwenImage21TransformerBlock(nn.Module):
         self.attn = QwenImage21Attention(dim=dim, heads=num_attention_heads, dim_head=attention_head_dim, eps=eps)
         self.img_norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
         self.img_mlp = QwenImage21SwiGLUFeedForward(hidden_size=dim, mlp_hidden_size=dim * mlp_ratio)
+
+    # Prefix writes run eagerly. Read the changing per-layer ring through the graph's shared input buffers.
+    cuda_graph_stage_ring = True
+
+    def cuda_graph_replay_key(self, *args, **kwargs):
+        attn = self.attn
+        if (type(self) is not QwenImage21TransformerBlock or type(attn.processor) is not QwenImage21AttnProcessor
+                or args or kwargs.get("kv_cache_mode") == "extract" or kwargs.get("nag_cache") is not None
+                or kwargs["hidden_states"].dtype == torch.float16):
+            return None
+        return (attn.heads, attn.inner_dim, attn.norm_q.eps, attn.norm_k.eps, self.img_norm1.eps, self.img_norm2.eps)
 
     def _modulate(self, hidden_states: torch.Tensor, mod_params: torch.Tensor, target_start: int | None) -> tuple[torch.Tensor, torch.Tensor]:
         scale, gate = mod_params.chunk(2, dim=-1)
@@ -486,6 +496,8 @@ class QwenImage21Transformer2DModel(ModelMixin, ConfigMixin):
         self.transformer_blocks = nn.ModuleList([QwenImage21TransformerBlock(dim=self.inner_dim, num_attention_heads=num_attention_heads, attention_head_dim=attention_head_dim, mlp_ratio=mlp_ratio, eps=eps) for _ in range(num_layers)])
         self.norm_out = QwenImage21AdaLayerNormContinuous(self.inner_dim, self.inner_dim, eps=eps)
         self.proj_out = nn.Linear(self.inner_dim, patch_size * patch_size * self.out_channels, bias=False)
+        # After the tower the next streamed layer is the timestep projection of the next pass.
+        runtime.next_block(self.transformer_blocks[-1], self.time_text_embed.timestep_embedder.linear_1)
         self.gradient_checkpointing = False
         self.dwd_tail = None
         if dwd_blocks:  # P-Q-Image-2.1-DWD: the last step ends with these blocks and a pixel head instead of the last stock blocks and proj_out
@@ -609,7 +621,11 @@ class QwenImage21Transformer2DModel(ModelMixin, ConfigMixin):
                     check_abort()
                     cache = state['kv_cache']
                     block_args = {key: value for key, value in state.items() if key != 'kv_cache'}
-                    block_args['layer_cache'] = cache.get_layer(index) if cache is not None else None
+                    layer = cache.get_layer(index) if cache is not None else None
+                    # Only store() uses the layer number. Keep the same list that the ring fills before the block runs.
+                    if state['kv_cache_mode'] == 'cached':
+                        layer = replace(layer, index=0)
+                    block_args['layer_cache'] = layer
                     if negative_cache is not None:
                         block_args.update(nag_cache=negative_cache.get_layer(index), nag_parameters=nag_parameters, nag_target_tokens=math.prod(inputs[0]['img_shapes'][0][-1]))
                     state['hidden_states'] = block(**block_args)

@@ -1,5 +1,4 @@
 import math
-import gc
 from collections import deque
 from typing import Callable, List, Optional
 
@@ -175,7 +174,7 @@ class AccelInferenceEngine:
             torch.cuda.empty_cache()
             if hasattr(torch.cuda, "ipc_collect"):
                 torch.cuda.ipc_collect()
-        gc.collect()
+        runtime.collect_if_needed()
 
     def prepare_decode_graph(
         self,

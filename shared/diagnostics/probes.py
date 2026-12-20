@@ -51,6 +51,7 @@ def describe(run, snapshot="Before tests"):
     import psutil
     import torch
     from mmgp import allocator, runtime, __version__
+    from shared.cuda_memory import VRAM_ALLOCATOR_ERROR
     packages = {"mmgp": __version__}
     for package in ("wgpkernels", "triton-windows", "triton", "gguf"):
         try:
@@ -58,6 +59,10 @@ def describe(run, snapshot="Before tests"):
         except metadata.PackageNotFoundError:
             continue
     info = {"RAM MiB": psutil.virtual_memory().total // MiB, "Torch": str(torch.__version__), "CUDA build": torch.version.cuda}
+    if torch.version.hip is not None:
+        info["HIP build"] = torch.version.hip
+    elif VRAM_ALLOCATOR_ERROR:
+        info["MMGP VRAM allocator error"] = VRAM_ALLOCATOR_ERROR
     if torch.cuda.is_available():
         info.update({"GPU": torch.cuda.get_device_name(), "VRAM MiB": torch.cuda.get_device_properties(0).total_memory // MiB,
                      "Usable capacity MiB": runtime.vram_capacity() // MiB})

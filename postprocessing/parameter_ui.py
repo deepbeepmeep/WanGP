@@ -229,21 +229,35 @@ def images_updates(gr, parameter) -> list:
     return [gr.update(label=parameter.get("label", "Reference Images")) if parameter is not None else gr.update(), gr.update(visible=parameter is not None)]
 
 
-def create_images(gr, methods, method_values, images=None, *, ui_context: str, update_form: bool = False) -> dict[str, Any]:
-    """The reference images input shared by both slots (methods: the spatial and temporal selectors), shown while one of their processors
-    declares an images parameter."""
+def build_images(gr, parameter, images=None, *, update_form=False):
+    """The same ordered reference gallery in generation, Late Post Processing and Media Flow."""
     from shared.gradio.gallery import AdvancedMediaGallery
 
-    images_for = lambda spatial_method, temporal_method: images_parameter(slot_parameters(SPATIAL, spatial_method, ui_context), slot_parameters(TEMPORAL, temporal_method, ui_context))
-    parameter = images_for(*method_values)
     with gr.Row(visible=parameter is not None) as row:
         gallery = AdvancedMediaGallery(media_mode="image", height=240, columns=4, label="Reference Images" if parameter is None else parameter.get("label", "Reference Images"),
                                        initial=list(images or []), single_image_mode=False)
         gallery.mount(update_form=update_form)
+    return {"images": gallery.gallery, "row": row, "extra_components": [row, *gallery.get_toggable_elements()], "media_outputs": [gallery.gallery, row]}
+
+
+def create_images(gr, methods, method_values, images=None, *, ui_context: str, update_form: bool = False) -> dict[str, Any]:
+    """The reference images input shared by both slots (methods: the spatial and temporal selectors), shown while one of their processors
+    declares an images parameter."""
+    images_for = lambda spatial_method, temporal_method: images_parameter(slot_parameters(SPATIAL, spatial_method, ui_context), slot_parameters(TEMPORAL, temporal_method, ui_context))
+    parts = build_images(gr, images_for(*method_values), images, update_form=update_form)
     if not update_form:
         gr.on(triggers=[method.input for method in methods], fn=lambda *method_values: images_updates(gr, images_for(*method_values)), inputs=list(methods),
-              outputs=[gallery.gallery, row], show_progress="hidden")
-    return {"images": gallery.gallery, "row": row, "extra_components": [row, *gallery.get_toggable_elements()], "media_outputs": [gallery.gallery, row]}
+              outputs=parts["media_outputs"], show_progress="hidden")
+    return parts
+
+
+def apply_spatial_values(settings, values):
+    """Merge a Media Flow request with the template and route images to the shared media input."""
+    key = SETTINGS[SPATIAL]
+    merged = {**(settings.get(key) or {}), **(values or {})}
+    if IMAGES in merged:
+        settings[IMAGES_SETTING] = merged.pop(IMAGES)
+    settings[key] = merged
 
 
 def runtime_kwargs(parameters: list[dict[str, Any]], parameter_values) -> dict[str, Any]:

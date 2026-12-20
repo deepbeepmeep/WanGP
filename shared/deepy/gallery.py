@@ -66,7 +66,7 @@ class Gallery:
         source = "deepy" if client_id.startswith("ai_") else "wangp"
         return media_registry.register_media(self._session, path, settings=settings, source=source, client_id=client_id)
 
-    def add_path(self, raw_path: str, preferred_type: str = "any", *, reference_title: str = "") -> dict[str, Any]:
+    def add_path(self, raw_path: str, preferred_type: str = "any", *, reference_title: str = "", register: bool = True) -> dict[str, Any]:
         path = os.path.abspath(os.path.normpath(str(raw_path or "").strip().strip('"')))
         if not os.path.isfile(path):
             raise FileNotFoundError(path)
@@ -103,7 +103,7 @@ class Gallery:
             file_list.append(path)
             file_settings_list.append(configs if isinstance(configs, dict) else None)
             self._select_index(len(file_list) - 1, source_id)
-        record = self._register(path, configs)
+        record = self._register(path, configs) if register else None
         return {"record": record, "added": added}
 
     def counts(self) -> dict[str, int]:

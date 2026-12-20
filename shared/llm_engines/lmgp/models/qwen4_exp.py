@@ -840,6 +840,7 @@ class Qwen4ExpForCausalLM(LMEngineModel):
     _lm_engine_tower_prefix = "blk."
     _lm_engine_prefill_block_tables = True  # its attention reads the cache in every pass
     _lm_engine_ids_with_embeds = True  # its n-gram layer reads the token ids of embedded prompts too
+    _lm_engine_capture_on_demand = True  # the first prompt can change which experts are in VRAM and hence the decoding graph
     _lm_engine_adaptive_experts = True  # its routing follows the topic of the text: its GPU experts follow the routing
     _lm_engine_ring_rows = True  # its indexed attention starts each row's exact keys at the row's own position: rows of a verification window read what plain decoding reads
 

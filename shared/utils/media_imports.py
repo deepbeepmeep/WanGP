@@ -8,7 +8,7 @@ from pathlib import Path
 _import_lock = threading.Lock()
 
 
-def _same_contents(source, target):
+def same_file_contents(source: Path, target: Path) -> bool:
     if source.stat().st_size != target.stat().st_size:
         return False
     with source.open('rb') as left, target.open('rb') as right:
@@ -47,7 +47,7 @@ def persist_gallery_import(source, directory, *, move=False, filename=None):
         candidate = directory / name
         duplicate = 0
         while candidate.exists():
-            if _same_contents(source, candidate):
+            if same_file_contents(source, candidate):
                 return str(candidate), True
             duplicate += 1
             candidate = directory / f'{Path(name).stem} ({duplicate}){Path(name).suffix}'

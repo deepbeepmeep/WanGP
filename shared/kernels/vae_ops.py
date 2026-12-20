@@ -7,7 +7,7 @@ model. This module owns kernel eligibility and fallbacks, never those caches.
 import torch
 import torch.nn.functional as F
 from . import kernel_policy, ops, native_ops, video_kitchen as _kitchen
-from .dispatch import choose, cuda_inference, take
+from .dispatch import choose, cuda_inference, device_supported, take
 from shared.utils.conv_bands import is_banded
 
 try:
@@ -43,6 +43,18 @@ _AUDIO_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 _DTYPES = (torch.bfloat16, torch.float16)
 _STREAM_CONV_MIN_PIXELS = 8192  # smaller calls keep cuDNN's lower launch overhead
+
+
+def pack_rgb(x_list):
+    """Convert [-1, 1] CTHW into packed THWC bytes, rounding half up in FP32."""
+    x = take(x_list)
+    if x.ndim != 4 or x.size(0) != 3:
+        raise ValueError("Expected RGB frames in CTHW layout.")
+    if choose("Pack RGB", owned_triton=_video is not None and x.numel() > 0 and cuda_inference(x, dtypes=_AUDIO_DTYPES)):
+        return _video.pack_rgb(x)
+    x = x.to(dtype=torch.float32, copy=True)
+    x = x.add_(1).mul_(127.5).add_(0.5).clamp_(0, 255).to(torch.uint8)
+    return x.permute(1, 2, 3, 0).contiguous()
 
 
 def prepare_rotary(cos, sin):
@@ -168,6 +180,13 @@ def group_norm_silu(x, norm, dtype, chunk_bytes=256 << 20):
         c0, c1 = start * step, min(norm.num_groups, start + groups) * step
         out[:, c0:c1] = silu_(F.group_norm(x[:, c0:c1].float(), (c1 - c0) // step, norm.weight[c0:c1].float(), norm.bias[c0:c1].float(), norm.eps), chunk_bytes)
     return out
+
+
+def image_norm_conv_kernels(device):
+    """Whether large 16-bit VAE activations can use normalized strips, for budgeting before the first tile."""
+    valid = (_norm_silu is not None and _norm_silu.triton is not None and torch.cuda.is_available()
+             and device_supported(torch.device(device), torch.bfloat16, capability_floor=(7, 5)))
+    return choose(owned_triton=valid) is not None
 
 
 def image_norm_conv_supported(x, norm):

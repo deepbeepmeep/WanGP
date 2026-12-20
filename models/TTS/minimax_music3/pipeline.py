@@ -9,6 +9,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from diffusers import FlowMatchEulerDiscreteScheduler
+from shared.utils.cancellation import weak_callback
 from mmgp import offload
 from tqdm import tqdm
 from transformers import AutoTokenizer, Qwen3ForCausalLM
@@ -149,13 +150,14 @@ class MiniMaxMusic3Pipeline:
         print(f"[MiniMax Music 3] LM: {lm_features.describe()}")
 
     def _install_abort_checks(self):
-        self.transformer._interrupt_check = self._abort_requested
-        self.rvq_depth_decoder._interrupt_check = self._abort_requested
-        self.condition_encoder._interrupt_check = self._abort_requested
-        self.vocoder._interrupt_check = self._abort_requested
+        interrupted = weak_callback(self._abort_requested)
+        self.transformer._interrupt_check = interrupted
+        self.rvq_depth_decoder._interrupt_check = interrupted
+        self.condition_encoder._interrupt_check = interrupted
+        self.vocoder._interrupt_check = interrupted
 
         def abort_after_layer(_module, _inputs, _output):
-            if self._abort_requested():
+            if interrupted():
                 raise InterruptedError("MiniMax Music 3 generation interrupted")
 
         self._language_abort_handles = [layer.register_forward_hook(abort_after_layer) for layer in self.text_encoder.model.layers]

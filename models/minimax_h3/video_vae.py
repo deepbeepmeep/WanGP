@@ -114,7 +114,7 @@ class MiniMaxH3VideoVAE(AutoencoderKLMiniMaxH3):
         posterior = super().encode(video, return_dict=False, device=device)[0]
         return self._normalize(posterior.mode().float())
 
-    def encode_condition(self, video, device, keep_all_latents=False):
+    def encode_condition(self, video, device, keep_all_latents=False, *, seed=42):
         tiles = (video.shape[2] + self.config.clip_length - 1) // self.config.clip_length
         if self.use_tiling:
             rows = self._split_tiles(video.shape[-2], self.tile_sample_min_height, self.tile_sample_min_overlap_height)[0]
@@ -133,7 +133,7 @@ class MiniMaxH3VideoVAE(AutoencoderKLMiniMaxH3):
                 moments = self._encode(video, device)
             mean, logvar = moments.float().chunk(2, dim=1)
             std = torch.exp(0.5 * logvar.clamp(-30.0, 20.0))
-            noise = torch.randn(mean.shape, generator=torch.Generator().manual_seed(42), dtype=torch.float32, device="cpu")
+            noise = torch.randn(mean.shape, generator=torch.Generator(device="cpu").manual_seed(seed), dtype=torch.float32, device="cpu")
             latents = (mean + std * noise.to(mean.device)).to(torch.float16).float()
             return self._normalize(latents)
 

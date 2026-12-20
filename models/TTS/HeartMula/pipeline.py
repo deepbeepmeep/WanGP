@@ -14,6 +14,7 @@ import torch
 from tokenizers import Tokenizer
 from tqdm import tqdm
 from mmgp import runtime
+from shared.utils.cancellation import weak_callback
 from shared.utils import files_locator as fl
 
 from .heartcodec.configuration_heartcodec import HeartCodecConfig
@@ -169,7 +170,7 @@ class HeartMuLaPipeline:
         delattr(self.mula, "decoder")
         self.mula.decoder = [decoder]
 
-        self.mula._interrupt_check = self._abort_requested
+        self.mula._interrupt_check = weak_callback(self._abort_requested)
         self.mula.set_cuda_graphs(self.cuda_graphs)
         self.mula.set_flash_attention(self.flash_attention)
         self.model = self.mula

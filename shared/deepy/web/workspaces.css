@@ -6,10 +6,42 @@
 #deepy-session-workspaces select {width:100%; max-width:none;}
 .wangp-workspaces select:disabled {cursor:default; opacity:.75;}
 .wangp-workspaces select {width:150px; min-width:70px; max-width:28vw; height:28px; padding:1px 5px; border:1px solid var(--border-color-primary,#cbd5db); border-radius:8px; color:var(--body-text-color,#174a67); background:var(--input-background-fill,#fff); font:inherit; font-size:13px; text-overflow:ellipsis;}
-.wangp-workspaces button {display:flex; align-items:center; justify-content:center; width:30px; height:30px; min-width:30px; padding:5px!important; border:0; border-radius:7px; background:transparent; color:var(--body-text-color,#174a67); cursor:pointer;}
-.wangp-workspaces button:hover {background:var(--background-fill-secondary,#e3edf3);}
-.wangp-workspaces button:disabled {opacity:.45; cursor:wait;}
+.wangp-workspaces > button {display:flex; align-items:center; justify-content:center; width:30px; height:30px; min-width:30px; padding:5px!important; border:0; border-radius:7px; background:transparent; color:var(--body-text-color,#174a67); cursor:pointer;}
+.wangp-workspaces > button:hover {background:var(--background-fill-secondary,#e3edf3);}
+.wangp-workspaces > button:disabled {opacity:.45; cursor:wait;}
 .wangp-workspaces svg {width:19px; height:19px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round;}
+/* Keep the native picker, keyboard navigation and selection checkmark. The browser
+   copies the option into selectedcontent, including the live workspace's glow. */
+select:has(> .wangp-workspace-value), select:has(> .wangp-workspace-value)::picker(select) {appearance:base-select;}
+select:has(> .wangp-workspace-value)::picker(select) {
+  margin-block:3px; padding:4px; max-width:calc(100vw - 12px); border:1px solid var(--border-color-primary,#cbd5db);
+  border-radius:10px; color:inherit; background:var(--input-background-fill,#fff); box-shadow:0 6px 20px #071f302b;
+}
+select > button.wangp-workspace-value {display:contents;}
+.wangp-workspace-value selectedcontent, select:has(> .wangp-workspace-value) option {display:flex; align-items:center; min-width:0; gap:.45em;}
+.wangp-workspace-value selectedcontent {flex:1; overflow:visible;}
+select:has(> .wangp-workspace-value) option {padding:.4em .65em; border-radius:6px; cursor:pointer;}
+select:has(> .wangp-workspace-value) option[hidden] {display:none;}
+select:has(> .wangp-workspace-value) option:is(:hover,:focus-visible,:checked) {background:color-mix(in srgb,#2199cf 14%,transparent);}
+select:has(> .wangp-workspace-value) option::checkmark {order:1; margin-inline-start:auto;}
+.wangp-workspace-icon + span {white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
+.wangp-workspace-icon {position:relative; isolation:isolate; display:grid; place-items:center; flex:none; width:1.55em; height:1.55em; line-height:1;}
+.wangp-workspace-icon[data-storage-icon]::after {
+  content:attr(data-storage-icon); position:absolute; right:-.27em; bottom:-.06em;
+  font-size:.78em; line-height:1; text-shadow:0 0 2px var(--input-background-fill,#fff);
+}
+.wangp-workspace-icon.is-live::before {
+  content:""; position:absolute; inset:0; z-index:-1; border-radius:50%;
+  background:linear-gradient(135deg,#62fcef80,#63a3ff6b);
+  box-shadow:inset 0 0 0 1px #20baddb3, 0 0 5px #18c7dc99, 0 0 9px #327eff59;
+}
+@media (prefers-reduced-motion:no-preference) {
+  /* page_gpu.js selects 10 updates/s on GPU-rendered pages, 2.5 otherwise. Each half-cycle lasts 2.4s. */
+  :root.wangp-gpu-page {--wangp-workspace-glow-steps:steps(24);}
+  .wangp-workspace-icon.is-live::before {animation:wangp-workspace-glow 4.8s var(--wangp-workspace-glow-steps, steps(6)) infinite;}
+}
+@media (forced-colors:active) {.wangp-workspace-icon.is-live::before {outline:2px solid Highlight;}}
+@keyframes wangp-workspace-glow {50% {opacity:.65; transform:scale(.91);}}
 #wangp-gallery-tabs [role=tablist] {flex-wrap:nowrap; align-items:center; min-width:0;}
 /* Keep one baseline across the tabs and workspace controls at either height. */
 #wangp-gallery-tabs > .tab-wrapper {height:auto; align-items:flex-end;}
@@ -33,7 +65,7 @@
 .wangp-workspace-tools.is-open .wangp-workspace-toggle svg {display:none;}
 .wangp-workspace-tools.is-open .wangp-workspace-toggle::before {content:"";width:16px;height:16px;background:currentColor;clip-path:polygon(10% 0,50% 40%,90% 0,100% 10%,60% 50%,100% 90%,90% 100%,50% 60%,10% 100%,0 90%,40% 50%,0 10%);}
 .wangp-workspace-tools.is-compact .wangp-workspaces select {flex:1 1 70px;width:0;max-width:none;min-width:70px;height:36px;font-size:16px;}
-.wangp-workspace-tools.is-compact .wangp-workspaces button {height:36px;}
+.wangp-workspace-tools.is-compact .wangp-workspaces > button {height:36px;}
 .wangp-workspace-dialog {padding:0; width:min(420px,calc(100vw - 32px)); border:1px solid var(--border-color-primary,#b9d0dd); border-radius:18px; background:var(--background-fill-primary,#fff); color:var(--body-text-color,#174a67); box-shadow:0 28px 62px #071f303d;}
 .wangp-workspace-dialog::backdrop {background:#071f3066;}
 .wangp-workspace-dialog h2 {margin:0; padding:14px 20px; font:700 17px system-ui; color:#f3fbff; background:linear-gradient(180deg,#105679,#0a3b54);}

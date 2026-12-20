@@ -46,12 +46,14 @@ def frame_avatar_outfit(direction):
     return f"The camera pulls back to a waist-up medium shot of <Subject1>, revealing both shoulders and the chest. {direction}"
 
 
-def build_avatar_caption(prompt, reference_count=0, seconds=None, continuing=False, references=None, listening=False, outfit=""):
+def build_avatar_caption(prompt, reference_count=0, seconds=None, continuing=False, references=None, listening=False, outfit="", backdrop="", portrait_clothes="", background=""):
     """An Avatar segment's seven-section caption: its sections restored as headings (written bare in WanGP prompts, whose # lines are
     comments), or a plain direction placed in a generic caption of the seven sections: the person and setting of the first frame, or for a
     part that continues the video (continuing: a live instruction) as they are now (a "first frame" caption brings back a setting changed since).
     references: each <ImageN> describes a physical prop, moving subject, literal picture, garment or background. Bind the appearance to
     its reference and take the action from the direction. outfit: the speaker's finished clothing, including on idle frames.
+    portrait_clothes and background: separate continuity hints for a live character, without reframing the portrait.
+    backdrop: optional plain portrait background to retain while there is no replacement scene.
     listening: the person is silent (listening, idle): the caption
     says it does not speak instead of describing speech."""
     lines = prompt.replace("\r", "").strip().split("\n")
@@ -94,13 +96,23 @@ def build_avatar_caption(prompt, reference_count=0, seconds=None, continuing=Fal
             else:
                 retention.append(f"{label}: <Image{number}> fully_preserved - {description}")
         direction = re.sub(r"<Image(\d+)>", lambda match: labels.get(int(match.group(1)), match.group(0)), direction)
-        background = next((labels[i] for i, ref in enumerate(references, 1) if ref["use"] == "background" and labels[i] in direction), None)
-        if background:
-            setting = background
+        scene_ref = next((labels[i] for i, ref in enumerate(references, 1) if ref["use"] == "background" and labels[i] in direction), None)
+        if scene_ref:
+            setting = scene_ref
             scenes[0] = f"<Scene1>: The setting of {source}, which {setting} replaces behind <Subject1>."
     else:
         images = [f"<Image{i}>: Reference image {i}, used as the direction describes." for i in range(1, reference_count + 1)] or ["None"]
         retention = [f"<Image{i}>: partially_preserved, only for what the direction takes from reference image {i}." for i in range(1, reference_count + 1)]
+    if setting == "<Scene1>" and not any(ref["use"] == "background" for ref in references or ()):
+        if background:
+            scenes[0] = f"<Scene1>: {background}. This setting fills the frame behind <Subject1>."
+            retention.append("<Scene1>: Keep this setting visible behind <Subject1> during speech, gestures and pauses.")
+        elif backdrop:
+            scenes[0] = f"<Scene1>: {backdrop.capitalize()} fills the space behind <Subject1> throughout the shot."
+            retention.append("<Scene1>: fully_preserved. Keep the backdrop, its color and the lighting constant in one continuous shot.")
+    if portrait_clothes and not (outfit or clothes):
+        subjects[0] = f"<Subject1>: The same person from {source}, wearing {portrait_clothes}."
+        retention.insert(0, "<Subject1>: fully_preserved. Keep the face, hair and every layer and color of the clothing identical throughout the shot.")
     if outfit or clothes:
         clothing = " and ".join(clothes) or outfit
         subjects[0] = f"<Subject1>: The same speaker from {source}, wearing {clothing}."

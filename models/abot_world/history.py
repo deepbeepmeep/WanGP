@@ -47,24 +47,29 @@ class IrisHistory:
             self.handles[layer] = self.ring.reserve(layer, self.shapes)
         bank = self.handles[layer]
 
-        def join(which, current, head_range):
+        @attention_kit.rolling_prefix
+        def join(which, current, head_range, *, pack=None):
             data, scales = bank[2 * (which - 1):2 * which]
             heads = slice(head_range.start, head_range.stop)
             prefix_rows = rope.shape[1] - current.shape[1]
-            joined = current if not prefix_rows else current.new_empty(1, rope.shape[1], *current.shape[2:])
-            offset = 0
-            for rows in self.reads:
-                stop = offset + rows.stop - rows.start
-                attention_kit.dequantize_q8_into(joined[:, offset:stop], data[None, rows, heads], scales[None, rows, heads])
-                offset = stop
-            if prefix_rows:
-                joined[:, offset:].copy_(current)
+            joined = attention_kit.join_history(current, head_range, (data, scales), self.reads,
+                                                 rope=rope if which == 1 else None, interleaved=True, pack=pack)
+            fused = joined is not None
+            if not fused:
+                joined = current if not prefix_rows else current.new_empty(1, rope.shape[1], *current.shape[2:])
+                offset = 0
+                for rows in self.reads:
+                    stop = offset + rows.stop - rows.start
+                    attention_kit.dequantize_q8_into(joined[:, offset:stop], data[None, rows, heads], scales[None, rows, heads])
+                    offset = stop
+                if prefix_rows:
+                    joined[:, offset:].copy_(current)
             offset = 0
             for rows in self.writes:
                 stop = offset + rows.stop - rows.start
                 attention_kit.quantize_q8_into(current[:, offset:stop], data[None, rows, heads], scales[None, rows, heads])
                 offset = stop
-            if which == 1:
+            if which == 1 and not fused:
                 ops.rounded_norm_rope_(joined, rope, interleaved=True)
             return joined
         return join

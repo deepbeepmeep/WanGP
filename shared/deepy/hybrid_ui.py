@@ -175,7 +175,7 @@ def bind_settings_sync(service, state, ui, dropdown_updates, catalog_event, pref
         current = service.settings_revision
         if seen == current:
             return *((gr.update(),) * len(outputs)), current
-        _, sessions = catalog_event(service._session.storage_session_id, service._deps.controller.multi_session_enabled())
+        _, sessions = catalog_event(service._session.storage_session_id, service._deps.controller.multi_session_enabled(), service._session)
         service.forms.refresh('deepy-gradio')
         return sessions, gr.update(value='New' if service._deps.controller.multi_session_enabled() else 'Reset'), current
 

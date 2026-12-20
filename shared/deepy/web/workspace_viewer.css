@@ -8,9 +8,10 @@ html.wangp-workspace-viewer-open {overflow:hidden;}
 .wv-open>span {position:absolute;bottom:8px;left:50%;transform:translateX(-50%);padding:4px 10px;border-radius:14px;background:#123d52e6;color:white;}
 .wv-open .media-audio-thumbnail {display:grid;place-items:center;height:110px;font-size:52px;}
 .wangp-workspace-viewer header {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 20px;background:linear-gradient(120deg,#103f58,#176786);color:white;padding:16px 24px;}
-.wv-heading {display:flex;flex-direction:column;gap:5px;min-width:0;max-width:75%;}
+.wv-heading {display:flex;flex-direction:column;gap:5px;min-width:0;flex:1;max-width:75%;}
 .wv-workspace-picker {display:flex;align-items:center;gap:8px;min-width:0;}
-.wv-workspace-picker select {flex:1;min-width:0!important;}
+.wv-workspace-picker [data-workspace] {flex:1;min-width:0!important;}
+.wv-workspace-picker [data-group] {max-width:28%;height:39px;padding:5px 8px;border:1px solid #ffffff50;border-radius:9px;background:var(--background-fill-primary,#fff);color:var(--body-text-color,#163d52);font:600 14px/1.4 system-ui;cursor:pointer;}
 .wv-workspace-picker button {flex-shrink:0;}
 .wangp-workspace-viewer [data-workspace] {max-width:100%;min-width:180px;padding:6px 30px 6px 10px;border:1px solid #ffffff50;border-radius:9px;background:var(--background-fill-primary,#fff);color:var(--body-text-color,#163d52);font:650 18px/1.4 system-ui;cursor:pointer;}
 .wangp-workspace-viewer [data-workspace] option {background:var(--background-fill-primary,#fff);color:var(--body-text-color,#163d52);font-weight:400;}
@@ -25,8 +26,9 @@ html.wangp-workspace-viewer-open {overflow:hidden;}
 .wangp-workspace-viewer button:disabled {opacity:.4;cursor:default;}
 .wangp-workspace-viewer button:focus-visible,.wv-tile:focus-visible {outline:3px solid #309ee7;outline-offset:2px;}
 .wangp-workspace-viewer svg {width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;}
-.wangp-workspace-viewer header button {background:#ffffff16;border-color:#ffffff35;color:white;}
-.wangp-workspace-viewer header button:hover {background:#ffffff30;}
+.wangp-workspace-viewer header button:not(.wangp-workspace-value) {background:#ffffff16;border-color:#ffffff35;color:white;}
+.wangp-workspace-viewer header button:not(.wangp-workspace-value):hover {background:#ffffff30;}
+.wangp-workspace-viewer [data-workspace] > .wangp-workspace-value {display:contents;color:inherit;font:inherit;}
 .wangp-workspace-viewer [data-folder-change] {padding:4px 8px;font-size:12px;}
 .wv-toolbar {display:flex;align-items:center;gap:8px;padding:12px 24px;border-bottom:1px solid var(--border-color-primary,#dce5eb);}
 .wv-toolbar [role=tablist] {display:flex;gap:4px;}
@@ -100,4 +102,6 @@ html.wangp-workspace-viewer-open {overflow:hidden;}
 .wangp-workspace-viewer[aria-busy=true] [data-actions] {pointer-events:none;opacity:.55;}
 .wangp-workspace-viewer[aria-busy=true] .wv-grid {pointer-events:none;opacity:.75;}
 @media(max-width:1000px) {.wv-meta{flex-wrap:wrap;gap:6px 24px}.wv-storage{flex-basis:400px}.wangp-workspace-viewer footer{padding:10px 12px}.wangp-workspace-viewer footer>span:first-child{display:none}}
-@media(max-width:750px) {.wv-content aside{width:35%;min-width:220px;padding:10px}.wv-grid{grid-template-columns:repeat(auto-fill,minmax(115px,1fr));gap:10px}.wv-toolbar,.wv-selection{padding:8px 12px}.wv-toolbar{flex-wrap:wrap}.wangp-workspace-viewer header{padding:12px}.wangp-workspace-viewer [data-workspace]{min-width:0;width:100%;font-size:16px}.wv-heading{max-width:calc(100% - 230px)}.wv-storage{justify-content:flex-start}.wv-thumb{height:100px}}
+@media(max-width:850px) {.wv-heading{flex-basis:100%;max-width:100%}.wv-header-actions{margin-left:auto}}
+@media(max-width:750px) {.wv-content aside{width:35%;min-width:220px;padding:10px}.wv-grid{grid-template-columns:repeat(auto-fill,minmax(115px,1fr));gap:10px}.wv-toolbar,.wv-selection{padding:8px 12px}.wv-toolbar{flex-wrap:wrap}.wangp-workspace-viewer header{padding:12px}.wangp-workspace-viewer [data-workspace]{min-width:0;width:100%;font-size:16px}.wv-storage{justify-content:flex-start}.wv-thumb{height:100px}}
+@media(max-width:540px) {.wv-workspace-picker{flex-wrap:wrap}.wv-workspace-picker [data-workspace]{flex-basis:100%;order:1}.wv-workspace-picker [data-group]{flex:1;max-width:none}}

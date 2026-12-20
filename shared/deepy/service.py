@@ -16,7 +16,7 @@ from shared.deepy.config import DEEPY_GALLERY_MEDIA_VIEWER_DEFAULT, DEEPY_GALLER
 from shared.deepy.drivers import AppGallery
 from shared.deepy.errors import DeepyBusy, error_payload
 from shared.deepy.engine import get_or_create_assistant_session
-from shared.deepy.runtime import GenerationRuntime
+from shared.deepy.runtime import GenerationRuntime, _CliEvent
 from shared.utils.downloads import registered_download_path
 from shared.utils.form_sync import FormRegistry, Saved
 from shared.utils.gallery_sources import VIDEO
@@ -51,6 +51,9 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
         self._closing = False
         self._restoration = None
         self._plugin_job = None
+        self._plugin_gallery = None
+        self._followed_plugin_sessions = {}
+        self._last_plugin_chat = None
         self._plugin_waiters = deque()
         self._request_states = {}
         deps.controller.request_listener = self._plugin_request_event
@@ -64,12 +67,32 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
         if kind == 'gallery':
             self.save_workspace()
         with self._condition:
+            if kind == "chat":
+                # The user's context can prefill in the background between plugin jobs.
+                preview = self._idle_plugin_chat
+                if preview and data != preview.chat:
+                    return
             self._revision += 1
             self._events.append({"id": self._revision, "type": kind, "data": data})
             self._condition.notify_all()
 
     def publish_error(self, error):
         self.publish('error', error_payload(error))
+
+    def _session_view(self):
+        sessions = self._deps.controller.list_saved_sessions()
+        session = self._session
+        preview = self._idle_plugin_chat
+        # A plugin conversation is live, but never a saved session the user can resume or delete.
+        return {"sessions": sessions, "active_session_id": preview.session_id if preview else session.storage_session_id,
+                "active_session_title": preview.title if preview else session.storage_title,
+                "plugin_session": bool(preview or session.plugin_agent_id), "multi_session": self._deps.controller.multi_session_enabled()}
+
+    def chat_snapshot(self):
+        # A window can open while Deepy is changing hands. Read the transcript and its title together.
+        with self._mutation_lock:
+            preview = self._idle_plugin_chat
+            return {"chat": preview.chat if preview else chat.build_sync_event(self._session, snapshot=True), **self._session_view()}
 
     def snapshot(self):
         # Rendering history or media must never hold the event-publication lock.
@@ -79,7 +102,8 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
         # index after another browser has already switched to the new workspace.
         with self._mutation_lock:
             gallery, workspaces = self.gallery_snapshot(), self.workspace_snapshot()
-        return {"cursor": cursor, "instance": self._instance_id, "display_settings": self.display_settings(), "chat": chat.build_sync_event(self._session), "gallery": gallery, "workspaces": workspaces, "progress": progress, "busy": busy, "restoration": self._restoration, "sessions": self._deps.controller.list_saved_sessions(), "active_session_id": self._session.storage_session_id, "active_session_title": self._session.storage_title, "multi_session": self._deps.controller.multi_session_enabled(), "deepy_type": self._deps.controller.get_deepy_type()}
+            conversation = self.chat_snapshot()
+        return {"cursor": cursor, "instance": self._instance_id, "display_settings": self.display_settings(), **conversation, "gallery": gallery, "workspaces": workspaces, "progress": progress, "busy": busy, "restoration": self._restoration, "deepy_type": self._deps.controller.get_deepy_type()}
 
     def events_after(self, cursor, timeout=15, instance=None):
         # Counter values can overlap after a restart. A cursor only belongs to
@@ -95,7 +119,7 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
         return [{"id": snapshot["cursor"], "type": "snapshot", "data": snapshot}]
 
     def publish_sessions(self):
-        self.publish("sessions", {"sessions": self._deps.controller.list_saved_sessions(), "active_session_id": self._session.storage_session_id, "active_session_title": self._session.storage_title, "multi_session": self._deps.controller.multi_session_enabled()})
+        self.publish("sessions", self._session_view())
 
     def display_settings(self):
         config = self._deps.get_server_config()
@@ -145,33 +169,37 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
                 if plugin_job is not None and active is not plugin_job:
                     raise DeepyBusy("This plugin's Deepy session has ended.")
                 if active is plugin_job or getattr(active, "yield_requested", None) is None:
+                    if active is None:
+                        self._return_to_user_chat()
                     yield
                     return
                 active.yield_requested.set()
             if not active._done.wait(30):
                 raise DeepyBusy(f"{active.owner} is finishing its Deepy turn. Please retry once it finishes.")
 
-    def submit(self, text, submission_id, *, steering=False, media=None, author="You", plugin_job=None):
+    def submit(self, text, submission_id, *, steering=False, queue_only=False, media=None, author="You", plugin_job=None):
         with self._submission_slot(plugin_job):
             if self._closing:
                 raise ValueError("Deepy is shutting down.")
             if submission_id in self._submissions:
-                if self._submissions[submission_id] != (text, steering):
+                if self._submissions[submission_id] != (text, steering, queue_only):
                     raise ValueError("This submission id already belongs to another request.")
                 return submission_id in self._restoration_submissions
-            self._submissions[submission_id] = (text, steering)
+            self._submissions[submission_id] = (text, steering, queue_only)
             if len(self._submissions) > 4096:
                 self._submissions.popitem(last=False)
             with self._condition:
                 queued = bool(self._restoration_submissions or (self._restoration and self._restoration['pending']))
                 if queued:
                     self._restoration_submissions.append(submission_id)
-                self._start_worker(lambda: self._run_request(text, submission_id, steering, media, author), [submission_id])
+                self._start_worker(lambda: self._run_request(text, submission_id, steering, media, author, queue_only), [submission_id])
             return queued
 
     def _start_worker(self, task, acknowledged_ids=()):
         worker = threading.Thread(target=self._run_worker, args=(task, acknowledged_ids), name="Deepy web request", daemon=True)
         self._threads.add(worker)
+        if len(self._threads) == 1 and not self._session.plugin_agent_id:
+            self.publish_workspaces()
         worker.start()
 
     def _run_worker(self, task, acknowledged_ids):
@@ -189,14 +217,18 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
             finally:
                 with self._condition:
                     self._threads.discard(threading.current_thread())
+                    if not self._threads and self._plugin_job is not None:
+                        self._condition.notify_all()
                     if task == self._resume_session and self._restoration["pending"]:
                         self._finish_restoration()
+                if not self._threads and not self._session.plugin_agent_id:
+                    self.publish_workspaces()
 
-    def _run_request(self, text, submission_id, steering, media=None, author="You"):
+    def _run_request(self, text, submission_id, steering, media=None, author="You", queue_only=False):
         with engine_scope(self._session.plugin_engine):
-            self._run_scoped_request(text, submission_id, steering, media, author)
+            self._run_scoped_request(text, submission_id, steering, media, author, queue_only)
 
-    def _run_scoped_request(self, text, submission_id, steering, media, author):
+    def _run_scoped_request(self, text, submission_id, steering, media, author, queue_only=False):
         with self._condition:
             self._condition.wait_for(lambda: self._closing or (not (self._restoration and self._restoration['pending']) and (not self._restoration_submissions or self._restoration_submissions[0] == submission_id)))
             queued = submission_id in self._restoration_submissions
@@ -204,7 +236,7 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
             if self._closing:
                 return
             session_id = self._session.storage_session_id
-            for command, data in self._deps.controller.iter_commands(self._state, text, submission_id, steering, media=media, author=author):
+            for command, data in self._deps.controller.iter_commands(self._state, text, submission_id, steering, queue_only=queue_only, media=media, author=author):
                 if queued:
                     # The controller has accepted this request; subsequent ones can
                     # enter its normal queue/steering path while this turn streams.
@@ -245,6 +277,13 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
             raise DeepyBusy(f"{self._restoration['text']}. Wait for restoration to finish.")
 
     def _run_generation_command(self, data):
+        # The running worker owns the lock through finalization. Only admit
+        # its replacement here. Never start or join another generation worker.
+        gen = self._state["gen"]
+        summon = gen.get("deepy_summon")
+        if summon and summon.submission is not None and summon.submission is gen.get("inline_queue"):
+            self._deps.load_queue_action(None, self._state, _CliEvent())
+            return
         with self._generation_lock:
             self._process_inline_queue(data)
 
@@ -257,8 +296,13 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
             with self._mutation_lock:
                 self._start_worker(lambda: self._run_generation_command(data))
         elif command == "refresh_gallery":
-            self.gallery.sync_refresh_path(data)
-            self.publish("gallery", self.gallery_snapshot())
+            with self._mutation_lock:
+                if self._session.plugin_agent_id:
+                    self._plugin_gallery.sync_refresh_path(data)
+                    self._save_plugin_gallery()
+                else:
+                    self.gallery.sync_refresh_path(data)
+                    self.publish("gallery", self.gallery_snapshot())
         elif command == "abort_client_id":
             self._deps.callbacks.emit("abort_generation", self._state, str(data or ""))
         elif command == "error":
@@ -312,7 +356,7 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
                 self.require_idle()
                 if payload.get('confirmed') is not True or not payload.get('id'):
                     raise ValueError('Confirm deletion of a saved Deepy session.')
-                deleted = controller.delete_saved_session(self._state, payload['id'])
+                deleted = controller.delete_saved_session(self._state, payload['id'], **({'manager': True} if payload.get('manager') else {}))
                 if deleted['event'] is not None:
                     self.publish('chat', deleted['event'])
                     self.publish('settings', self.settings())
@@ -379,9 +423,18 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
                 raise DeepyBusy('The Deepy session changed during upload. Please import the file again.')
             if context == 'deepy':
                 self.prepare_media_workspace()
+            gallery = self.gallery
             if self.workspaces is not None:
-                path = self.workspaces.adopt(self.workspace_id, [str(path)])[0]
-            result = self.gallery.add_path(str(path))
+                workspace_id = self.media_workspace_id(from_chat)
+                path = self.workspaces.adopt(workspace_id, [str(path)])[0]
+                if self._session.plugin_agent_id and workspace_id != self.deepy_workspace_id():
+                    # A user's gallery import must not become a reference on the plugin's next turn.
+                    self.gallery.add_path(str(path), register=False)
+                    self.publish("gallery", self.gallery_snapshot())
+                    return self.gallery.media_id(path)
+                if workspace_id != self.workspace_id:
+                    gallery = self._plugin_gallery
+            result = gallery.add_path(str(path))
             record = media_registry.mark_media_access(result["record"], "read")
             entry = {"media_id": record["settings"]["gallery_media_ids"][0], "title": record["label"], "media_type": record["media_type"], "path": record["path"]}
             with self._session.turn_lock:
@@ -394,7 +447,10 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
                     existing['chat_upload'] = True
             if from_chat:
                 self.publish('chat', chat.build_pending_upload_event(self._session))
-            self.publish("gallery", self.gallery_snapshot())
+            if gallery is self.gallery:
+                self.publish("gallery", self.gallery_snapshot())
+            else:
+                self._save_plugin_gallery()
             self.save_session()
             return self.gallery.media_id(result["record"]["path"])
 
@@ -456,3 +512,5 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
             self._closing = True
             self._condition.notify_all()
         session_store.flush_session(self._session)
+        if close_contexts := getattr(self._deps.controller, "close_contexts", None):
+            close_contexts(self._session)

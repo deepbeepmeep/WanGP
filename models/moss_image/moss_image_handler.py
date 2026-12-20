@@ -1,10 +1,18 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 import torch
 from shared.utils.hf import build_hf_url
+from . import mossfet
 from .prompts import CLASSIC, STRUCTURED, EDITING
 
-REPO = 'DeepBeepMeep/Moss'
+REPO = mossfet.REPO
 TEXT_FOLDER = 'Qwen3.5-9B'
+
+
+def vae_files(model_def):
+    decoder = model_def.get('mossfet', 'flux2_small_decoder_bf16.safetensors')
+    # MOSSFET can map the shared encoder directly in its runtime dtype. Existing edits keep their original download.
+    encoder = mossfet.ENCODER if 'mossfet' in model_def else 'flux2_vae.safetensors'
+    return decoder, encoder if model_def.get('moss_edit') else None
 
 
 class family_handler:
@@ -58,7 +66,7 @@ class family_handler:
             'text_encoder_URLs': [build_hf_url(REPO, TEXT_FOLDER, f'qwen3_5_9b_text_{fmt}.safetensors') for fmt in ('bf16', 'int8_convrot')],
             'infos': 'Generate images from natural-language prompts, tag sequences or experimental JSON layouts. Base and SFT use the same 5B architecture; SFT is the curated-data post-trained release. Both start at 50 steps, CFG 3 and shift 5, with layer 22 skipped in the negative branch. Try CFG 3â€“6 for short prompts. Upstream recommends about 1â€“2 megapixels and describes extrapolation from 512Ã—512 to about 4 megapixels. Dimensions must be multiples of 16. Batch Size generates images together; larger batches use more VRAM. Layout edits change the prompt for a new generation; these checkpoints do not accept reference images or pixel masks. Prompt enhancement is optional and off by default.',
             'prompt_infos': 'Use Prompt Helper to draw, move and resize items and edit their exact visible text. It recovers common JSON punctuation mistakes and reports repairs before saving; unrepairable input stays available in the text editor. Save preserves comments and extra fields. The layout enhancer uses the selected output resolution. Re-enhance after changing resolution, or use Fit Boxes to Canvas to move existing boxes inside while preserving their size where possible. Describe the subject, composition, lighting, style and exact visible words. English has the most training coverage; Chinese and other languages are supported. Quote lettering and use explicit line breaks when needed, e.g. `A cream travel poster with blue mountains, title "EXPLORE", subtitle "Find your next trail".` Tags can follow quality, score, meta, year, character, series, artist and general content. JSON layouts use `summary.caption` and `items`, with `label`, `caption`, optional `text` and `bbox:[y_min,x_min,y_max,x_max]`. Set `bbox_format:"yxyx"` and `bbox_coord_space:"abs_centralized"`. Coordinates are pixel corners measured from the canvas center, X right and Y down: a 1024Ã—1024 canvas runs from -512 to 512 on both axes. Keep boxes inside the requested dimensions. Text and placement are guidance, not exact guarantees. Whole comment lines beginning with # are ignored during encoding.',
-            'deepy_infos': 'Text-to-image only: `prompt` as natural language, tags or JSON layout; no image_refs, audio inputs or masks. Both releases default to num_inference_steps=50, guidance_scale=3, flow_shift=5, resolution="1024x1024", batch_size=1, video_prompt_type="", prompt_enhancer="". batch_size>1 denoises and decodes all images together with seeds seed, seed+1, etc.; larger batches use more VRAM. Negative-branch layer 22 skipping is built in. Dimensions must be multiples of 16; budget about 4 megapixels, recommended 1â€“2 megapixels. Base and SFT share architecture and adapters; neither is a step-distilled release.',
+            'deepy_infos': 'Text-to-image only: `prompt` as natural language, tags or JSON layout; no image_refs, audio inputs or masks. Both releases default to num_inference_steps=50, guidance_scale=3, flow_shift=5, resolution="1024x1024", batch_size=1, video_prompt_type="", prompt_enhancer="". batch_size>1 denoises images together with seeds seed, seed+1, etc.; larger batches use more VRAM. Negative-branch layer 22 skipping is built in. Dimensions must be multiples of 16; budget about 4 megapixels, recommended 1â€“2 megapixels. Base and SFT share architecture and adapters; neither is a step-distilled release.',
             'deepy_prompt_infos': 'Optional prompt_enhancer="T1" produces a layout using the selected resolution and centered pixel bounds; "T1K" adds Think. "T" produces a classic caption. Re-enhance layouts after changing resolution. The UI Prompt Helper edits centered-pixel boxes, reports punctuation repairs and preserves comments/extra fields on save. Use multi_prompts_gen_type="FG" for multiline captions/JSON. Quote exact text, specify line breaks and describe full scene/style. English recommended; preserve requested language. Optional layout: {summary:{meta:["poster"],canvas:"single",caption:"scene"},items:[{label:"text",caption:"appearance",text:"EXACT WORDS",bbox:[ymin,xmin,ymax,xmax]}],bbox_coord_space:"abs_centralized",bbox_format:"yxyx"}. Serialize as valid JSON. Integer pixel corners, origin canvas center, X right/Y down; bounds X +/-width/2, Y +/-height/2. Every visible element belongs to one item. No reference editing. Comments whose first nonspace character is # are ignored in encoding.',
             'text_prompt_enhancer_instructions': CLASSIC, 'text_prompt_enhancer_instructions1': STRUCTURED,
             'text_prompt_enhancer_max_tokens1': 4096,
@@ -88,14 +96,16 @@ class family_handler:
                 })
                 definition['prompt_infos'] += '\n\n## HQ v4\nPrefer a bounded edit to one source image, for example: `Change only the jacket to dark blue. Preserve the person\'s face, hair, pose, background and lighting.` Additional references are accepted but complex compositing is less reliable.'
                 definition['deepy_prompt_infos'] += ' HQ v4: prefer single-source bounded edits and explicit preservation instructions; do not promise exact pixel preservation or reliable multi-image compositing.'
-        return definition
+        return mossfet.with_choice(definition, moss_image=True, shared_encoder=bool(model_def.get('moss_edit')))
 
     @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
+        decoder, encoder = vae_files(model_def)
         files = [{'repoId': REPO, 'sourceFolderList': [TEXT_FOLDER, 'moss_image'],
-                  'fileList': [['config.json', 'tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja'], ['flux2_small_decoder_bf16.safetensors']]}]
-        if model_def.get('moss_edit', False):
-            files.append({'repoId': 'DeepBeepMeep/Flux2', 'sourceFolderList': [''], 'fileList': [['flux2_vae.safetensors']]})
+                  'fileList': [['config.json', 'tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja'], [decoder]]}]
+        if encoder:
+            folder, _, filename = encoder.rpartition('/')
+            files.append({'repoId': 'DeepBeepMeep/Flux2', 'sourceFolderList': [folder], 'fileList': [[filename]]})
         return files
 
     @staticmethod

@@ -112,7 +112,9 @@ def _wait(exploration, kinds, timeout, job=None, seq=None):
         if event is not None and event["type"] in kinds:
             return event
         if finished:
-            return {"type": "error", "message": "The exploration task ended before the world was ready (see the console)"}
+            errors = job.result().errors
+            message = next((str(error).strip() for error in errors if str(error).strip()), "The exploration task ended before the world was ready.")
+            return {"type": "error", "message": message}
     return None
 
 

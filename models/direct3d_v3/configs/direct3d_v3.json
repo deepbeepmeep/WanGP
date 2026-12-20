@@ -1,0 +1,98 @@
+{
+    "512": {
+        "resolution": 512,
+        "mc_threshold": 0.1,
+        "image_size": 512,
+        "denoiser": {
+            "in_channels": 1,
+            "hidden_size": 1536,
+            "context_dim": 5120,
+            "depth": 22,
+            "num_heads": 16,
+            "patch_size": 8,
+            "decoder_hidden_size": 4,
+            "num_decoder_blocks": 2,
+            "qk_norm": true,
+            "qkv_bias": false,
+            "window_size": 32,
+            "shift_window": 16,
+            "time_factor": 1000.0
+        },
+        "sampling": {
+            "clamp_range": [
+                -1.0,
+                1.0
+            ],
+            "steps": 15,
+            "guidance_scale": 4.0,
+            "cfg_interval": [
+                0.1,
+                0.9
+            ]
+        }
+    },
+    "1024": {
+        "resolution": 1024,
+        "mc_threshold": 0.0,
+        "image_size": 1024,
+        "denoiser": {
+            "in_channels": 1,
+            "hidden_size": 1536,
+            "context_dim": 5120,
+            "depth": 22,
+            "num_heads": 16,
+            "patch_size": 8,
+            "decoder_hidden_size": 4,
+            "num_decoder_blocks": 2,
+            "qk_norm": true,
+            "qkv_bias": false,
+            "window_size": 64,
+            "shift_window": 32,
+            "time_factor": 1000.0
+        },
+        "sampling": {
+            "clamp_range": [
+                -1.0,
+                1.0
+            ],
+            "steps": 15,
+            "guidance_scale": 4.0,
+            "cfg_interval": [
+                0.1,
+                0.9
+            ]
+        }
+    },
+    "1536": {
+        "resolution": 1536,
+        "mc_threshold": 0.0,
+        "image_size": 1536,
+        "denoiser": {
+            "in_channels": 1,
+            "hidden_size": 1536,
+            "context_dim": 5120,
+            "depth": 22,
+            "num_heads": 16,
+            "patch_size": 8,
+            "decoder_hidden_size": 4,
+            "num_decoder_blocks": 2,
+            "qk_norm": true,
+            "qkv_bias": false,
+            "window_size": 96,
+            "shift_window": 48,
+            "time_factor": 1000.0
+        },
+        "sampling": {
+            "clamp_range": [
+                -1.0,
+                1.0
+            ],
+            "steps": 15,
+            "guidance_scale": 4.0,
+            "cfg_interval": [
+                0.1,
+                0.9
+            ]
+        }
+    }
+}

@@ -43,7 +43,7 @@ export function renderHome(container, state, { open }) {
     try { await api.archive(id, archived); toast(archived ? 'Archived: it waits in the Archived list at the bottom.' : 'Back in your productions.', 'ok'); } catch (error) { toast(error.message, 'error'); }
   };
   const trash = async id => {
-    if (await confirmDialog({ title: 'Delete this production?', text: 'Its folder moves to the productions trash, so it can still be restored by hand. To only hide it, archive it instead.', ok: 'Delete', danger: true })) {
+    if (await confirmDialog({ title: 'Delete this production?', text: 'Its workspace entry will be removed and its folder will move to the productions trash. You can restore the folder by hand. To hide the production, use Archive.', ok: 'Delete', danger: true })) {
       await api.trash(id);
       toast('Deleted (moved to the trash).');
     }

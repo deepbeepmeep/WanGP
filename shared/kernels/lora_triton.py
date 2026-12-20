@@ -17,6 +17,17 @@ _CANDIDATES = [(128, 64, 8, 3), (128, 64, 4, 3), (64, 64, 4, 3), (128, 128, 8, 3
 _TUNE_ROWS = 1024
 
 
+@triton.jit
+def _scaled(acc, scale):
+    if scale.dtype.is_ptr():
+        # With a loaded coefficient ptxas can contract vector mul.rn.f32x2 + add into FFMA even
+        # with enable_fp_fusion=False. Keep the scalar path's rounding before the addition.
+        return tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", constraints="=f,f,f",
+                                         args=[acc, tl.load(scale)], dtype=tl.float32, is_pure=True, pack=1)
+    else:
+        return acc * scale
+
+
 @triton.jit(do_not_specialize=["M", "K", "SCALE"], do_not_specialize_on_alignment=["M", "K"])
 def _output_pass(Y, FACTOR, OUT, M, N, K, SY, SFN, SFK, SO, SCALE, RANK_FIRST: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
     rm = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM)  # 64 bits: rows x outputs passes 2^31 on long high resolution videos
@@ -36,7 +47,7 @@ def _output_pass(Y, FACTOR, OUT, M, N, K, SY, SFN, SFK, SO, SCALE, RANK_FIRST: t
         factor_ptr += BK * (SFK if RANK_FIRST else 1)
     out_ptr = OUT + rm[:, None] * SO + rn[None, :]
     mask = m_mask[:, None] & n_mask[None, :]
-    tl.store(out_ptr, (acc * SCALE + tl.load(out_ptr, mask=mask, other=0.0).to(tl.float32)).to(OUT.dtype.element_ty), mask=mask)
+    tl.store(out_ptr, (_scaled(acc, SCALE) + tl.load(out_ptr, mask=mask, other=0.0).to(tl.float32)).to(OUT.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["M", "K", "SCALE"], do_not_specialize_on_alignment=["M", "K"])
@@ -69,8 +80,8 @@ def _output_swiglu(Y, FACTOR, OUT, M, N, K, SY, SFN, SFK, SO, SCALE, HAS_LORA: t
             y_ptr += BK
             gate_ptr += BK * (SFK if RANK_FIRST else 1)
             value_ptr += BK * (SFK if RANK_FIRST else 1)
-        gate = (acc_gate * SCALE + gate).to(dtype).to(tl.float32)
-        value = (acc_value * SCALE + value).to(dtype).to(tl.float32)
+        gate = (_scaled(acc_gate, SCALE) + gate).to(dtype).to(tl.float32)
+        value = (_scaled(acc_value, SCALE) + value).to(dtype).to(tl.float32)
     activated = tl.div_rn(gate, 1.0 + libdevice.exp(-gate)).to(dtype).to(tl.float32)
     tl.store(out_ptr, (activated * value).to(dtype), mask=mask)
 
@@ -162,7 +173,7 @@ def _output_residual(Y, FACTOR, OUT, RES, GATE, M, N, K, SY, SFN, SFK, SO, SR, S
         factor_ptr += BK * (SFK if RANK_FIRST else 1)
     mask = m_mask[:, None] & n_mask[None, :]
     dtype = RES.dtype.element_ty
-    out = (acc * SCALE + tl.load(OUT + rm[:, None] * SO + rn[None, :], mask=mask, other=0.0).to(tl.float32)).to(dtype).to(tl.float32)
+    out = (_scaled(acc, SCALE) + tl.load(OUT + rm[:, None] * SO + rn[None, :], mask=mask, other=0.0).to(tl.float32)).to(dtype).to(tl.float32)
     if HAS_GATE:
         out = out * tl.load(GATE + rn, mask=n_mask, other=0.0).to(tl.float32)[None, :]
     res_ptr = RES + rm[:, None] * SR + rn[None, :]

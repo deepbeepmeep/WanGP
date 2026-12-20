@@ -7,7 +7,7 @@ import importlib
 import inspect
 import re
 import datetime
-from typing import Dict, Any, Optional, List, Union, Set
+from typing import Callable, Dict, Any, Optional, List, Union, Set
 from dataclasses import dataclass, field, replace
 import gradio as gr
 import traceback
@@ -152,6 +152,17 @@ def plugin_navigation(plugin_id, plugin, config=None):
     return PluginNavigation(plugin_id, f"plugin_{tab_id}", path, plugin.fullscreen, config, plugin.name)
 
 
+@dataclass(frozen=True)
+class WorkspaceProvider:
+    label: str
+    owns_folder: Callable
+    prepare_delete: Callable
+    legacy_title: Optional[Callable] = None
+    icon: Optional[str] = None
+    plugin_icon: Optional[str] = None
+
+
+_ACTIVE_WORKSPACE_PROVIDERS: Dict[str, WorkspaceProvider] = {}
 _ACTIVE_DEEPY_PRIME_TOOLS: Dict[str, PluginDeepyTool] = {}
 _ACTIVE_DEEPY_ZERO_TOOLS: Dict[str, PluginDeepyTool] = {}
 _ACTIVE_DEEPY_TOOLBOXES: Dict[str, PluginDeepyToolbox] = {}
@@ -161,6 +172,10 @@ _ACTIVE_DEEPY_SKILLS: Dict[str, PluginDeepySkill] = {}
 _BUILTIN_SKILLS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deepy", "skills")
 _WEB_APP_PATH_RE = re.compile(r"^/[a-z][a-z0-9_-]*$")
 _RESERVED_WEB_APP_PATHS = {"/apps", "/plugins", "/auth", "/deepy", "/deepy_api", "/gradio_api", "/file", "/assets", "/config", "/queue", "/upload", "/static", "/theme", "/login", "/logout", "/mcp"}
+
+
+def get_workspace_providers() -> Dict[str, WorkspaceProvider]:
+    return dict(_ACTIVE_WORKSPACE_PROVIDERS)
 
 
 def get_deepy_prime_plugin_tools() -> tuple[PluginDeepyTool, ...]:
@@ -176,6 +191,7 @@ def get_deepy_plugin_toolboxes() -> Dict[str, PluginDeepyToolbox]:
 
 
 def _reset_deepy_plugin_tools() -> None:
+    _ACTIVE_WORKSPACE_PROVIDERS.clear()
     _ACTIVE_DEEPY_PRIME_TOOLS.clear()
     _ACTIVE_DEEPY_ZERO_TOOLS.clear()
     _ACTIVE_DEEPY_TOOLBOXES.clear()
@@ -413,7 +429,7 @@ SYSTEM_PLUGINS = [
     "about",
 ]
 BUNDLED_PLUGINS = {
-    "avatar",
+    "soulmancer",
     "downloads",
     "media_flow",
     "models_manager",
@@ -445,6 +461,9 @@ class PluginModelExtension:
     profiles_root: str
 
 class WAN2GPPlugin:
+    deepy_workspace_icon: str | None = None
+    deepy_chat_name: str | None = None
+
     def __init__(self):
         self.tabs: Dict[str, PluginTab] = {}
         self.name = self.__class__.__name__
@@ -460,6 +479,7 @@ class WAN2GPPlugin:
         self.tab_ids: List[str] = []
         self._set_wgp_global_func = None
         self._custom_js_snippets: List[str] = []
+        self._workspace_providers: Dict[str, WorkspaceProvider] = {}
         self._deepy_prime_tools: List[PluginDeepyTool] = []
         self._deepy_zero_tools: List[PluginDeepyTool] = []
         self._deepy_toolbox: PluginDeepyToolbox | None = None
@@ -507,7 +527,7 @@ class WAN2GPPlugin:
     def deepy(self):
         """Deepy jobs for this plugin: list gallery media and run requests in their own session (WanGP web UI only)."""
         from shared.deepy.plugin_jobs import DeepyClient
-        return DeepyClient(self.name)
+        return DeepyClient(self.name, workspace_icon=self.deepy_workspace_icon, chat_name=self.deepy_chat_name)
 
     def sync_form(self, name, components, **kwargs):
         """Register a plugin form; request the shared 'state' component in setup_ui."""
@@ -583,6 +603,20 @@ class WAN2GPPlugin:
             raise ValueError(f"Deepy tool '{definition.name}' is already registered by this plugin.")
         definitions.append(definition)
         return definition.function
+
+    def register_workspace_provider(self, owns_folder, prepare_delete, *, group="default", label=None, legacy_title=None, icon=None):
+        """Register a manager filter. prepare_delete(Path) returns (warning, stable target ids, delete callback)."""
+        if not re.fullmatch(r"[a-z0-9_-]+", group) or group in self._workspace_providers:
+            raise ValueError("Choose a unique workspace group for this plugin.")
+        if not callable(owns_folder) or not callable(prepare_delete):
+            raise ValueError("A workspace provider needs folder ownership and deletion callbacks.")
+        if legacy_title is not None and not callable(legacy_title):
+            raise ValueError("The legacy workspace title callback must be callable.")
+        if icon is not None:
+            from shared.utils.workspaces import validate_workspace_icon
+            validate_workspace_icon(icon)
+        self._workspace_providers[group] = WorkspaceProvider(label or self.name, owns_folder, prepare_delete, legacy_title,
+                                                            icon=icon, plugin_icon=self.deepy_workspace_icon)
 
     def register_deepy_prime_tool(self, function: callable, *, name: str | None = None, display_name: str | None = None, description: str | None = None, pause_runtime: bool = True, pause_reason: str = "tool", requires_file_system: bool = False) -> callable:
         """Expose a typed Python callable to Deepy Prime as an in-process MCP tool."""
@@ -1765,6 +1799,8 @@ class PluginManager:
             _ACTIVE_WEB_APPS[web_app.path] = replace(web_app, plugin_id=plugin_id, name=plugin.name)
         if navigation:
             _ACTIVE_APP_NAVIGATION[plugin_id] = navigation
+        for group, provider in plugin._workspace_providers.items():
+            _ACTIVE_WORKSPACE_PROVIDERS[f"{plugin_id}:{group}"] = provider
         toolbox = plugin._deepy_toolbox
         if toolbox is None:
             return
@@ -1894,6 +1930,10 @@ class PluginManager:
                         setattr(plugin, global_name, None)
                     elif global_name in global_references:
                         setattr(plugin, global_name, global_references[global_name])
+                # Update any saved workspace paths before the gallery opens its catalog.
+                migrate = getattr(plugin, "migrate_app_data", None)
+                if callable(migrate):
+                    migrate()
             except Exception as e:
                 print(f"  [!] ERROR injecting globals for {plugin_id}: {str(e)}")
 

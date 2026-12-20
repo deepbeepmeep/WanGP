@@ -1,5 +1,5 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
-"""H3 decoder inference fusions. Preserve the eager path's dtype boundaries."""
+"""Video decoder inference fusions. Preserve the eager path's dtype boundaries."""
 import torch
 import triton
 import triton.language as tl
@@ -8,6 +8,28 @@ from triton.language.extra import libdevice
 from shared.kernels.triton_tuner import LaunchTuner
 
 _TUNER = LaunchTuner("wan2gp_h3_vae_kernels", 5, "H3 VAE")
+
+
+_RGB_ARGS = ["SIZE", "SC", "ST", "SH", "SW", "H", "W"]
+
+
+@triton.jit(do_not_specialize=_RGB_ARGS, do_not_specialize_on_alignment=_RGB_ARGS)
+def _pack_rgb(X, OUT, SIZE, SC, ST, SH, SW, H, W, BLOCK: tl.constexpr):
+    # Consecutive output bytes, even for planar decoder output.
+    byte = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    pixel = byte // 3
+    row = pixel // W
+    src = (byte % 3) * SC + (row // H) * ST + (row % H) * SH + (pixel % W) * SW
+    value = tl.load(X + src, byte < SIZE, 0).to(tl.float32)
+    value = libdevice.add_rn(libdevice.mul_rn(value + 1., 127.5), 0.5)
+    tl.store(OUT + byte, tl.minimum(tl.maximum(value, 0.), 255.).to(tl.uint8), byte < SIZE)
+
+
+def pack_rgb(x):
+    _, frames, height, width = x.shape
+    out = torch.empty((frames, height, width, 3), device=x.device, dtype=torch.uint8)
+    _pack_rgb[(triton.cdiv(x.numel(), 1024),)](x, out, x.numel(), *x.stride(), height, width, 1024, num_warps=4, enable_fp_fusion=False)
+    return out
 
 
 @triton.jit(do_not_specialize=['ROWS', 'TOKENS', 'HEADS', 'SB', 'ST', 'SH', 'CB', 'CT'], do_not_specialize_on_alignment=['ROWS', 'TOKENS', 'HEADS', 'SB', 'ST', 'SH', 'CB', 'CT'])

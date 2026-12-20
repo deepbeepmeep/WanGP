@@ -127,6 +127,19 @@ def replace_cot_field(cot_text: str, key: str, value: str) -> str:
 PLAN_FIELDS = ("bpm", "caption", "duration", "keyscale", "language", "timesignature")
 
 
+def _given_fields(given, start=0):
+    """Write consecutive supplied fields up to the next model choice."""
+    prefix = ""
+    for key in PLAN_FIELDS[start:]:
+        if key not in given:
+            break
+        prefix += f"{key}: {given[key]}\n"
+        if key == "caption" and "duration" not in given:
+            # A bare newline invites an indented continuation of the already closed YAML string.
+            return prefix + "duration:"
+    return prefix
+
+
 def given_plan_prefix(text, given):
     """Where the plan written so far departs from the given field values.
 
@@ -136,7 +149,7 @@ def given_plan_prefix(text, given):
     None when every given field reads as given.
     """
     fields = [(m.start(), m.group(1), m.group(2).strip()) for m in re.finditer(r"(?m)^([a-z_]+):(.*)$", text)]
-    for key in PLAN_FIELDS:
+    for index, key in enumerate(PLAN_FIELDS):
         if key not in given:
             continue
         written = next((f for f in fields if f[1] == key), None)
@@ -146,9 +159,9 @@ def given_plan_prefix(text, given):
             cut = written[0]
         else:
             # A missing field goes before the first field that follows it in the plan.
-            later = [f[0] for f in fields if f[1] in PLAN_FIELDS and PLAN_FIELDS.index(f[1]) > PLAN_FIELDS.index(key)]
+            later = [f[0] for f in fields if f[1] in PLAN_FIELDS[index + 1:]]
             cut = min(later) if later else text.index("</think>")
-        return text[:cut] + f"{key}: {given[key]}\n"
+        return text[:cut] + _given_fields(given, index)
     return None
 
 
@@ -258,11 +271,7 @@ class Composer:
     def plan(self, chat, score, maximum, seed, fields):
         given = {k: str(v) for k, v in score_metas(score).items()}
         given.update(fields)
-        prefix = ""
-        for key in PLAN_FIELDS:
-            if key not in given:
-                break
-            prefix += f"{key}: {given[key]}\n"
+        prefix = _given_fields(given)
         for attempt in range(5):
             forced = "<think>\n" + prefix if prefix else ""
             for _ in range(len(given) + 1):

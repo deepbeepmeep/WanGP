@@ -19,6 +19,7 @@ from accelerate import init_empty_weights
 from transformers import AutoFeatureExtractor, AutoTokenizer
 
 from mmgp import offload
+from shared.utils.cancellation import weak_callback
 from shared.utils import files_locator as fl
 
 from .higgs_audio_v2_tokenizer import HiggsAudioV2TokenizerConfig, HiggsAudioV2TokenizerModel
@@ -162,8 +163,8 @@ class OmniVoicePipeline:
         self.model.sampling_rate = self.sample_rate
         self.model.duration_estimator = RuleDurationEstimator()
         self.model.__dict__["audio_tokenizer"] = self.audio_tokenizer
-        self.model._abort_callback = self._abort_requested
-        self.model._transcribe_reference_callback = self._auto_transcribe_reference_audio
+        self.model._abort_callback = weak_callback(self._abort_requested)
+        self.model._transcribe_reference_callback = weak_callback(self._auto_transcribe_reference_audio)
         self.model.eval().requires_grad_(False)
         self.audio_tokenizer.eval().requires_grad_(False)
 
@@ -765,14 +766,17 @@ class OmniVoicePipeline:
                 )
 
             self.model._progress_callback = _segment_callback
-            segment_result = self._run_segment(
-                text=segment_text,
-                language=language,
-                voice_clone_prompt=speaker_prompts.get(speaker_id),
-                instruct=instruct,
-                generation_config=generation_config,
-                segment_duration=segment_durations[segment_index],
-            )
+            try:
+                segment_result = self._run_segment(
+                    text=segment_text,
+                    language=language,
+                    voice_clone_prompt=speaker_prompts.get(speaker_id),
+                    instruct=instruct,
+                    generation_config=generation_config,
+                    segment_duration=segment_durations[segment_index],
+                )
+            finally:
+                self.model._progress_callback = None
             if segment_result is None:
                 break
             segment_audio, segment_tokens = segment_result
@@ -811,7 +815,6 @@ class OmniVoicePipeline:
                     audio_segments.append(torch.zeros((silence_samples,), dtype=torch.float32, device="cpu"))
                     elapsed_samples += silence_samples
 
-        self.model._progress_callback = None
         if not audio_segments:
             return None
         output_audio = torch.cat(audio_segments, dim=-1)

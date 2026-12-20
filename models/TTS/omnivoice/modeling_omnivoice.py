@@ -39,6 +39,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torchaudio
 from tqdm import tqdm
+from shared.utils.cancellation import weak_callback
 from mmgp import runtime
 
 from transformers import (
@@ -236,8 +237,10 @@ class OmniVoice(PreTrainedModel):
         self._install_abort_hooks()
 
     def _install_abort_hooks(self):
+        interrupted = weak_callback(self._abort_requested)
+
         def _abort_hook(_module, _inputs):
-            if self._abort_requested():
+            if interrupted():
                 raise RuntimeError("Abort requested")
 
         seen = set()
