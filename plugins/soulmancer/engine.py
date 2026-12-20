@@ -548,6 +548,13 @@ class SoulmancerService:
                 conversation = self.store.new_conversation(cast_ids, performance=performance, theater=bool(theater))
             elif not archive and not review and conversation not in {item["id"] for item in conversations}:
                 raise ValueError("This conversation is not one of the cast's.")
+            elif not theater and not performance:
+                # Check before a rewind changes the conversation or the voice and video start loading.
+                # Deepy still acquires the lock itself when it opens the session.
+                from shared.deepy.session_store import session_lock_owner
+                owner = session_lock_owner(self.store.deepy_dir(conversation))
+                if owner is not None:
+                    raise RuntimeError(f"This conversation is already open by process {owner}. End it in the other WanGP instance or start a new conversation.")
             if theater and not archive:
                 keys = self.store.conversation_info(conversation)["cast"]
                 avatars = [a or {"id": key, "name": f"Actor {i}"} for i, (a, key) in enumerate(zip(avatars, keys), 1)]
@@ -2256,6 +2263,7 @@ class LiveSession:
 
     def _follow_job(self, job):
         played = False
+        failure = None
         try:
             for event in job.events():
                 if event.kind in ("status", "stats", "tool", "started"):
@@ -2299,11 +2307,16 @@ class LiveSession:
             result = job.result()
             if result.status == "error" and not self.stopping.is_set():
                 tqdm.write(f"[Soulmancer] Deepy's job ended with an error: {result.error}")
-                self.service.publish({"type": "error", "text": f"Deepy: {result.error}"})
+                failure = f"Deepy: {result.error}"
         except Exception as error:
-            if not self.stopping.is_set():
-                self.service.publish({"type": "error", "text": f"Deepy stopped: {error}"})
+            failure = f"Deepy stopped: {error}"
         finally:  # the job ended (the session, a cancellation or a failure)
+            if failure and not self.stopping.is_set() and job not in self._superseded:
+                # The opening job can fail while the cast is warming up. Nothing
+                # will finish the greeting, so return to the picker instead of listening.
+                if not self.ready:
+                    self.stop()
+                self.service.publish({"type": "error", "text": failure})
             self.deepy_status()
             pending = []
             with self._job_lock:

@@ -236,9 +236,17 @@ def close_external_session(storage_id: str) -> None:
         _EXTERNAL.pop(storage_id, None)
 
 
-def session_folder_in_use(directory: Path) -> bool:
+def session_lock_owner(directory: Path) -> int | None:
+    """Return the PID holding this folder, without opening the session or removing a stale lock."""
     lock_path = directory / ".session.lock"
-    return lock_path.is_file() and _lock_held(_read_json(lock_path))
+    if not lock_path.is_file():
+        return None
+    lock = _read_json(lock_path)
+    return int(lock["pid"]) if _lock_held(lock) else None
+
+
+def session_folder_in_use(directory: Path) -> bool:
+    return session_lock_owner(directory) is not None
 
 
 class SessionReferences:
@@ -717,7 +725,20 @@ def _lock_held(lock: dict) -> bool:
     if pid == os.getpid():
         with _ROOT_LOCK:
             return str(lock.get("token", "")) in _OWNED_LOCKS
-    return _process_alive(pid)
+    if not _process_alive(pid):
+        return False
+    # The OS may have reassigned a crashed server's PID. Only a process already
+    # running when the lock was written could own it. Keep ambiguous locks.
+    import psutil
+    try:
+        created = datetime.fromisoformat(lock["created_at"].replace("Z", "+00:00"))
+        if created.tzinfo is None:
+            return True
+        return psutil.Process(pid).create_time() <= created.timestamp() + 0.001  # lock times truncate to milliseconds
+    except psutil.NoSuchProcess:
+        return False
+    except (psutil.AccessDenied, KeyError, AttributeError, ValueError, OverflowError, OSError):
+        return True
 
 
 def _acquire_session_lock(session, directory: Path) -> None:
@@ -1204,10 +1225,10 @@ def validate_session(storage_id: str, deepy_type: str, active_session=None) -> d
                 _session_member_path(directory, relative_path)
     lock_path = directory / ".session.lock"
     active_lock = active_session is not None and active_session.storage_session_id == storage_id and Path(str(active_session.session_lock_path or "")) == lock_path
-    if lock_path.is_file() and not active_lock:
-        lock = _read_json(lock_path)
-        if _lock_held(lock):
-            raise SessionLockedError(f"Deepy session is already open by process {int(lock.get('pid', 0) or 0)}.")
+    if not active_lock:
+        owner = session_lock_owner(directory)
+        if owner is not None:
+            raise SessionLockedError(f"Deepy session is already open by process {owner}.")
     return manifest
 
 
@@ -1783,6 +1804,7 @@ __all__ = [
     "reset_session_files",
     "schedule_autosave",
     "session_folder_in_use",
+    "session_lock_owner",
     "session_metadata",
     "session_workspace",
     "sessions_root",
