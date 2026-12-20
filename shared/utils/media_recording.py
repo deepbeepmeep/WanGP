@@ -28,11 +28,12 @@ def _ensure_creation_metadata(configs: Any) -> Any:
     return saved_configs
 
 
-def record_file_metadata(video_path: str | list[str], configs: Any, is_image: bool, audio_only: bool, gen: dict[str, Any], *, get_processed_queue: Callable[[dict[str, Any]], dict[str, tuple[list[Any], list[Any]]]], metadata_choice: str = "metadata", embedded_images: Any = None, replaced_file: str | None = None, lock: Any = None, verbose_level: int = 0, write_metadata: bool = True, output_role: str = "final") -> None:
+def record_file_metadata(video_path: str | list[str], configs: Any, is_image: bool, audio_only: bool, gen: dict[str, Any], *, get_processed_queue: Callable[[dict[str, Any]], dict[str, tuple[list[Any], list[Any]]]], metadata_choice: str = "metadata", embedded_images: Any = None, replaced_file: str | None = None, lock: Any = None, verbose_level: int = 0, write_metadata: bool = True, output_role: str = "final", record_gallery: bool = True) -> None:
     """replaced_file: a file of this generation that the new one stands for from now on (the previous sliding window, when only the
     last one is kept). The new file takes its place in the gallery, then it is deleted with its companions: always that file, and
-    only once the new one is written and listed."""
-    galleries = get_processed_queue(gen)
+    only once the new one is written and listed. With record_gallery=False, only metadata is written;
+    gallery selection, replacement and deletion are skipped."""
+    galleries = get_processed_queue(gen) if record_gallery else None
     paths = [video_path] if not isinstance(video_path, list) else video_path
     queue_lock = lock if lock is not None else nullcontext()
     for no, path in enumerate(paths):
@@ -73,6 +74,8 @@ def record_file_metadata(video_path: str | list[str], configs: Any, is_image: bo
                 print(f"Image file {action} Path: {path}")
             else:
                 print(f"Video file {action} Path: {path}")
+        if not record_gallery:
+            continue  # Metadata is saved; existing gallery entries and their files stay untouched.
         with queue_lock:
             file_list, file_settings_list = galleries[source.id]
             if no == 0 and replaced_file in file_list:

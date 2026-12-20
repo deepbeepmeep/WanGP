@@ -10,6 +10,9 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
+from dataclasses import replace
+from shared.drafts import service as drafts
+from shared.drafts.contract import error_code
 from shared.api import GeneratedArtifact, GenerationError, GenerationResult, PreviewUpdate, SessionJob, WanGPSession
 from shared.tinyvae.media import VideoPreview
 from shared.utils.generation_state import set_generation_state
@@ -441,18 +444,7 @@ class WebUIQueueProbe:
                     continue
                 self._outputs_by_client_id[client_id] = resolved_output_paths
                 if artifact is not None:
-                    self._artifacts_by_client_id[client_id] = GeneratedArtifact(
-                        path=artifact_path or resolved_output_paths[-1],
-                        media_type=artifact.media_type,
-                        client_id=artifact.client_id,
-                        video_tensor_uint8=artifact.video_tensor_uint8,
-                        video_tensor_hdr=artifact.video_tensor_hdr,
-                        hdr=artifact.hdr,
-                        audio_tensor=artifact.audio_tensor,
-                        audio_sampling_rate=artifact.audio_sampling_rate,
-                        fps=artifact.fps,
-                        flashvsr_continue_cache=artifact.flashvsr_continue_cache,
-                    )
+                    self._artifacts_by_client_id[client_id] = replace(artifact, path=artifact_path or resolved_output_paths[-1])
                 self._missing_output_since.pop(client_id, None)
                 self._logged_missing_output_client_ids.discard(client_id)
                 print(f"WanGP API completed client_id={client_id} via artifact paths={resolved_output_paths}")
@@ -468,18 +460,7 @@ class WebUIQueueProbe:
                 self._outputs_by_client_id[client_id] = output_paths
                 artifact = self._session._consume_output_artifact(client_id)
                 if artifact is not None:
-                    self._artifacts_by_client_id[client_id] = GeneratedArtifact(
-                        path=str(artifact.path or output_paths[-1]),
-                        media_type=artifact.media_type,
-                        client_id=artifact.client_id,
-                        video_tensor_uint8=artifact.video_tensor_uint8,
-                        video_tensor_hdr=artifact.video_tensor_hdr,
-                        hdr=artifact.hdr,
-                        audio_tensor=artifact.audio_tensor,
-                        audio_sampling_rate=artifact.audio_sampling_rate,
-                        fps=artifact.fps,
-                        flashvsr_continue_cache=artifact.flashvsr_continue_cache,
-                    )
+                    self._artifacts_by_client_id[client_id] = replace(artifact, path=str(artifact.path or output_paths[-1]))
                 self._missing_output_since.pop(client_id, None)
                 self._logged_missing_output_client_ids.discard(client_id)
                 print(f"WanGP API completed client_id={client_id} via gallery paths={output_paths}")
@@ -691,6 +672,7 @@ class WebUIQueueProbe:
             return
         failure = GenerationError(
             message=message,
+            code=error_code(message),
             task_index=self._task_index_by_client_id.get(client_id),
             task_id=self._task_id_by_client_id.get(client_id),
             stage=stage,
@@ -808,6 +790,27 @@ class GradioWanGPSession:
 
     def get_model_schema(self, model_type: str) -> dict[str, Any] | None:
         return self._ensure_session().get_model_schema(model_type)
+
+    def plan_draft(self, settings):
+        return self._ensure_session().plan_draft(settings)
+
+    def get_draft(self, draft_id):
+        return self._ensure_session().get_draft(draft_id)
+
+    def list_drafts(self):
+        return self._ensure_session().list_drafts()
+
+    def pin_draft(self, draft_id, pinned=True):
+        return self._ensure_session().pin_draft(draft_id, pinned)
+
+    def delete_draft(self, draft_id):
+        return self._ensure_session().delete_draft(draft_id)
+
+    def submit_draft_final(self, draft_id, callbacks=None, **options):
+        return self.submit_task(drafts.request(draft_id, **options), callbacks=callbacks)
+
+    def submit_draft_preview(self, draft_id, callbacks=None, **options):
+        return self.submit_task(drafts.request(draft_id, preview=True, **options), callbacks=callbacks)
 
     def submit_task(self, settings: dict[str, Any], callbacks: object | None = None) -> SessionJob:
         session = self._ensure_session()

@@ -118,7 +118,21 @@ def bind_gallery_sync(service, state, render_gallery, outputs, *, gallery, strip
                 gallery_view[source.id], _, gallery_view[source.id + '_offset'] = gallery_window(gen[source.files_key], gen[source.selected_key], limit)
                 gallery_view[source.id + '_selected'] = gen[source.selected_key]
             gallery_view['gallery_sequence'] = state_value.get('gallery_interaction_sequence', 0)
+            # Drafts are a local tab, separate from the shared media source and its absolute indices.
+            draft = gen.get('draft_revision')
+            gallery_view['draft_revision'] = str(draft[3]) if draft else ''
             if same_session and previous.get('workspace') == gallery_view['workspace']:
+                if draft and previous.get('draft_revision') != str(draft[3]) and draft[0].endswith(':' + service.workspace_id):
+                    show_preview = draft[2] in ('create', 'preview')
+                    if show_preview:
+                        # Gradio fires Tab.select when switching tabs, but not when already open.
+                        trigger = 'draft_refresh' if state_value.get('draft_tab_open') else 'draft_on_open'
+                        state_value[trigger] = draft[1]
+                    state_value['draft_tab_open'] = show_preview
+                elif previous.get('video') != video:
+                    state_value['draft_tab_open'] = False
+                if state_value.get('draft_tab_open'):
+                    updates[0] = gr.update(selected='drafts')
                 # Selection does not change the files. Avoid Gallery.postprocess
                 # and a strip gallery render on every visual thumbnail click.
                 if previous.get('video') == video:
@@ -127,6 +141,10 @@ def bind_gallery_sync(service, state, render_gallery, outputs, *, gallery, strip
                     if all(previous.get(key) == gallery_view[key] for key in (source.id, source.id + '_offset', source.id + '_selected')):
                         start = outputs.index(strip_states[3 * number])
                         updates[start:start + 3] = [gr.skip()] * 3
+            else:
+                state_value['draft_tab_open'] = False
+                state_value.pop('draft_refresh', None)
+                state_value.pop('draft_on_open', None)
             shown = {key: value for key, value in gallery_view.items() if key not in ('revision', 'gallery_sequence')}
             return *updates, current, restoration, json.dumps(gallery_view), json.dumps({**shown, 'source': gen['current_gallery_source']})
 

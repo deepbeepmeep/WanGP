@@ -2,6 +2,10 @@
     --wangp-ui-scale: 0.9;
 }
 
+#draft-gallery .thumbnail-lg { aspect-ratio: 16 / 10; }
+#draft-gallery .thumbnail-lg video { object-fit: contain; }
+#draft-gallery .thumbnail-lg .caption { font-size: var(--text-xs); }
+
 /* Form refreshes change control heights; keep the page at the user's position. */
 html {
     overflow-anchor: none;

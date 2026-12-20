@@ -25,6 +25,8 @@ from typing import Any, Iterator, Sequence
 
 from PIL import Image
 from shared.tinyvae.media import VideoPreview
+from shared.drafts import service as drafts
+from shared.drafts.contract import DraftInfo, error_code
 
 from shared.utils.frame_scheduler import fit_video_length, normalize_output_frame_count
 from shared.utils.gallery_sources import GALLERY_SOURCES, gallery_state_defaults
@@ -227,6 +229,8 @@ class GeneratedArtifact:
     fps: float | None = None
     flashvsr_continue_cache: Any = None
     side_files: dict[str, bytes] = field(default_factory=dict)
+    draft: DraftInfo | None = None
+    source_draft_id: str | None = None
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any], *, default_client_id: str = "") -> "GeneratedArtifact | None":
@@ -244,6 +248,8 @@ class GeneratedArtifact:
             fps=payload.get("fps"),
             flashvsr_continue_cache=payload.get("flashvsr_continue_cache"),
             side_files=payload.get("side_files", {}),
+            draft=DraftInfo(**payload["draft"]) if isinstance(payload.get("draft"), dict) else payload.get("draft"),
+            source_draft_id=payload.get("source_draft_id"),
         )
 
 
@@ -268,6 +274,7 @@ class GenerationError:
     task_index: int | None = None
     task_id: Any = None
     stage: str | None = None
+    code: str | None = None
 
     def __str__(self) -> str:
         return self.message
@@ -327,7 +334,7 @@ def _coerce_api_audio_tensor(output_audio_data: Any) -> Any:
     return None if output_audio_data is None else np.asarray(output_audio_data, dtype=np.float32)
 
 
-def build_api_output_artifact_payload(client_id: str, video_path: Any, media_type: str, output_video_frames: Any, output_audio_data: Any, output_audio_sampling_rate: Any, output_fps: Any, *, hdr: bool = False, flashvsr_continue_cache: Any = None, side_files: dict[str, bytes] | None = None) -> dict[str, Any] | None:
+def build_api_output_artifact_payload(client_id: str, video_path: Any, media_type: str, output_video_frames: Any, output_audio_data: Any, output_audio_sampling_rate: Any, output_fps: Any, *, hdr: bool = False, flashvsr_continue_cache: Any = None, side_files: dict[str, bytes] | None = None, draft: DraftInfo | None = None, source_draft_id: str | None = None) -> dict[str, Any] | None:
     client_id = str(client_id or "").strip()
     if len(client_id) == 0:
         return None
@@ -344,11 +351,13 @@ def build_api_output_artifact_payload(client_id: str, video_path: Any, media_typ
         "fps": float(output_fps) if output_fps else None,
         "flashvsr_continue_cache": flashvsr_continue_cache,
         "side_files": side_files if side_files is not None else {},
+        "draft": draft,
+        "source_draft_id": source_draft_id,
     }
 
 
-def store_api_output_artifact(gen: dict[str, Any], client_id: str, video_path: Any, media_type: str, output_video_frames: Any, output_audio_data: Any, output_audio_sampling_rate: Any, output_fps: Any, *, hdr: bool = False, flashvsr_continue_cache: Any = None, side_files: dict[str, bytes] | None = None) -> bool:
-    payload = build_api_output_artifact_payload(client_id, video_path, media_type, output_video_frames, output_audio_data, output_audio_sampling_rate, output_fps, hdr=hdr, flashvsr_continue_cache=flashvsr_continue_cache, side_files=side_files)
+def store_api_output_artifact(gen: dict[str, Any], client_id: str, video_path: Any, media_type: str, output_video_frames: Any, output_audio_data: Any, output_audio_sampling_rate: Any, output_fps: Any, *, hdr: bool = False, flashvsr_continue_cache: Any = None, side_files: dict[str, bytes] | None = None, draft: DraftInfo | None = None, source_draft_id: str | None = None) -> bool:
+    payload = build_api_output_artifact_payload(client_id, video_path, media_type, output_video_frames, output_audio_data, output_audio_sampling_rate, output_fps, hdr=hdr, flashvsr_continue_cache=flashvsr_continue_cache, side_files=side_files, draft=draft, source_draft_id=source_draft_id)
     if payload is None:
         return False
     gen.setdefault("api_output_artifacts", {})[payload["client_id"]] = payload
@@ -839,7 +848,40 @@ class WanGPSession:
         })
         if "video" in metadata.get("outputs", []):
             metadata["frames_maximum"] = _model_frames_maximum(self._ensure_runtime().module, model_type, model_def)
+        metadata["draft"] = drafts.capability(model_type)
         return {"metadata": metadata}
+
+    def plan_draft(self, settings):
+        module = self._ensure_runtime().module
+        values = dict(settings, draft_mode="create")
+        values.setdefault("guidance_phases", 2)
+        try:
+            if drafts.capability(values.get("model_type"))["enabled"]:
+                module.clean_settings(values["model_type"], values)
+            return drafts.plan(values)
+        except drafts.DraftError as exc:
+            return drafts.Plan(drafts.Mode.CREATE, values.get("model_type", ""), values.get("resolution", ""), "", 0, 0, False, str(exc))
+
+    def _draft_store(self):
+        return self._ensure_runtime().module.draft_store(self._state, getattr(self, "_workspace_id", None))
+
+    def get_draft(self, draft_id):
+        return self._draft_store().get(draft_id)
+
+    def list_drafts(self):
+        return self._draft_store().list()
+
+    def pin_draft(self, draft_id, pinned=True):
+        return self._draft_store().pin(draft_id, pinned)
+
+    def delete_draft(self, draft_id):
+        return self._draft_store().delete(draft_id)
+
+    def submit_draft_final(self, draft_id, callbacks=None, **options):
+        return self.submit_task(drafts.request(draft_id, **options), callbacks=callbacks)
+
+    def submit_draft_preview(self, draft_id, callbacks=None, **options):
+        return self.submit_task(drafts.request(draft_id, preview=True, **options), callbacks=callbacks)
 
     def submit(self, source: str | os.PathLike[str] | dict[str, Any] | list[dict[str, Any]], callbacks: object | None = None) -> SessionJob:
         tasks = self._normalize_source(source, caller_base_path=self._get_caller_base_path())
@@ -952,6 +994,8 @@ class WanGPSession:
                 self._request_cancel_unlocked(self._ensure_runtime().module)
             else:
                 del queue[index]
+                if isinstance(task, drafts.QueuedDraft):
+                    task.release()
                 if self._use_webui_queue:
                     wgp = self._ensure_runtime().module
                     wgp.record_queue_error(self._state, [task], "Generation was cancelled", abort=True)
@@ -1005,6 +1049,23 @@ class WanGPSession:
             if self._output_dir is not None and any(task.get('workspace_id') for task in prepared_tasks):
                 raise ValueError('An explicit output_dir cannot be combined with a workspace-bound queue. Use its original Workspaces Root.')
             client_ids = self._ensure_task_client_ids(prepared_tasks, priority=self._use_webui_queue and not self._webui_append)
+            for index, task in enumerate(prepared_tasks):
+                params = task["params"]
+                if params.get("draft_mode") in drafts.RESUME:
+                    try:
+                        lease = drafts.reserve(self._draft_store(), params)
+                    except drafts.DraftError as exc:
+                        for queued in prepared_tasks[:index]:
+                            if isinstance(queued, drafts.QueuedDraft):
+                                queued.release()
+                        error = self._make_generation_error(exc, task_index=index + 1, task_id=task.get("id"), stage="validation")
+                        result = GenerationResult(False, [], [error], len(tasks), 0, 1)
+                        job.events.put("error", error)
+                        job.events.put("completed", result)
+                        job.events.close()
+                        job._set_result(result)
+                        return job
+                    prepared_tasks[index] = drafts.QueuedDraft(task, lease)
             if self._use_webui_queue:
                 prepared_tasks, manifest, load_queue_token = self._prepare_webui_bridge(prepared_tasks)
                 job._set_webui_bridge(manifest=manifest, client_ids=client_ids, load_queue_token=load_queue_token)
@@ -1069,12 +1130,16 @@ class WanGPSession:
         return tasks, manifest, str(time.time_ns())
 
     def _run_job(self, job: SessionJob, tasks: list[dict[str, Any]]) -> None:
-        if self._use_webui_queue:
-            self._run_webui_job(job, tasks)
-            return
-        from shared.api_cli import run_cli_job
-
-        run_cli_job(self, job, tasks)
+        try:
+            if self._use_webui_queue:
+                self._run_webui_job(job, tasks)
+                return
+            from shared.api_cli import run_cli_job
+            run_cli_job(self, job, tasks)
+        finally:
+            for task in tasks:
+                if isinstance(task, drafts.QueuedDraft):
+                    task.release()
 
     def _run_webui_job(self, job: SessionJob, tasks: list[dict[str, Any]]) -> None:
         from shared.api_webui import run_webui_job
@@ -1297,6 +1362,8 @@ class WanGPSession:
     def _normalize_task(self, task: dict[str, Any], *, task_index: int) -> dict[str, Any]:
         if not isinstance(task, dict):
             raise TypeError(f"Task {task_index} must be a dictionary")
+        if isinstance(task, drafts.QueuedDraft):
+            task = dict(task, params=drafts.intent(task["params"]))
         normalized = copy.deepcopy(task)
         if "settings" in normalized and "params" not in normalized:
             normalized["params"] = normalized.pop("settings")
@@ -1313,6 +1380,10 @@ class WanGPSession:
             if isinstance(api_options, dict):
                 normalized["plugin_data"]["api"] = copy.deepcopy(api_options)
             runtime = self._ensure_runtime()
+            if settings.get("draft_mode") in drafts.RESUME:
+                return normalized
+            if settings.get("draft_mode") == "create":
+                settings.setdefault("guidance_phases", 2)
             runtime_settings_version = getattr(runtime.module, "settings_version", None)
             if runtime_settings_version is not None:
                 settings.setdefault("settings_version", runtime_settings_version)
@@ -1445,7 +1516,7 @@ class WanGPSession:
             message = str(error) or error.__class__.__name__
         else:
             message = str(error)
-        return GenerationError(message=message, task_index=task_index, task_id=task_id, stage=stage)
+        return GenerationError(message=message, task_index=task_index, task_id=task_id, stage=stage, code=error_code(message))
 
     def _ensure_runtime(self) -> _WanGPRuntime:
         global _RUNTIME

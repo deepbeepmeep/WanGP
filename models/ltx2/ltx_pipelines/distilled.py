@@ -8,6 +8,9 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 import torch
+from types import SimpleNamespace
+
+from . import drafts
 from mmgp import runtime
 
 from ..ltx_core.components.diffusion_steps import EulerAncestralDiffusionStep, EulerCFGPPDiffusionStep, EulerDiffusionStep
@@ -23,7 +26,7 @@ from ..ltx_core.model.video_vae import decode_video_to_tensor as vae_decode_vide
 from ..ltx_core.text_encoders.gemma import encode_text, postprocess_text_embeddings, resolve_text_connectors
 from ..ltx_core.tools import VideoLatentTools
 from ..ltx_core.types import AudioLatentShape, LatentState, VideoPixelShape
-from shared.prompt_relay import encode_prompt_relay
+from shared.prompt_relay import encode_prompt_relay, parse_prompt_relay
 from .utils import ModelLedger
 from .utils.args import default_2_stage_distilled_arg_parser
 from .utils.constants import (
@@ -615,10 +618,27 @@ class DistilledPipeline:
         ltx2_22B_class: bool = False,
         use_ancestral_sampler: bool = False,
         layout_to_render: bool = False,
+        draft_context=None,
     ) -> tuple[Iterator[torch.Tensor], torch.Tensor]:
         joyai_echo = self._joyai_echo or {}
         return_joyai_memory = bool(joyai_echo.get("return_latents"))
-        assert_resolution(height=height, width=width, is_two_stage=not skip_stage_2)
+        plan = drafts.ExecutionPlan.resolve(skip_stage_2, draft_context)
+        if draft_context is not None:
+            drafts.check_supported(
+                prompt_relay=parse_prompt_relay(prompt) is not None,
+                masks=masking_source is not None,
+                control_video=bool(video_conditioning) or bool(video_conditioning_stage2),
+                latent_reference=latent_conditioning_stage2 is not None,
+                frozen_video=frozen_video_conditioning is not None or frozen_output_video is not None,
+                editanything=editanything_ref_images is not None,
+                joyai=bool(joyai_echo),
+                layout_to_render=layout_to_render, precomputed_contexts=precomputed_contexts is not None,
+            )
+            if height % 64 or width % 64 or height < 64 or width < 64:
+                raise drafts.draft_error("draft_unsupported", "LTX two-pass dimensions must be positive multiples of 64.")
+            if num_frames < 1 or (num_frames - 1) % 8:
+                raise drafts.draft_error("draft_unsupported", "LTX drafts require 8n+1 padded frames.")
+        assert_resolution(height=height, width=width, is_two_stage=plan.two_stage)
         alt_guidance_scale = 1.0
         negative_prompt = negative_prompt or DEFAULT_NEGATIVE_PROMPT
 
@@ -666,278 +686,277 @@ class DistilledPipeline:
                 )
         dtype = torch.bfloat16
 
-        enable_audio_text_nag = False
-        video_NAG = None
-        audio_NAG = None
-        if precomputed_contexts is not None:
-            video_context, audio_context = precomputed_contexts
-            video_context = video_context.to(device=self.device, dtype=dtype)
-            audio_context = None if skip_audio else audio_context.to(device=self.device, dtype=dtype)
-            contexts = [(video_context, audio_context)]
-            NAG_scale = 1.0
-            video_context_mask_builder = None
-            audio_context_mask_builder = None
-        else:
-            text_encoder = self._get_model("text_encoder")
-            if enhance_prompt:
-                prompt = generate_enhanced_prompt(text_encoder, prompt, images[0][0] if len(images) > 0 else None)
-            feature_extractor, video_connector, audio_connector = resolve_text_connectors(
-                text_encoder, text_connectors
-            )
-            encode_fn = lambda prompts: postprocess_text_embeddings(
-                encode_text(text_encoder, prompts=prompts),
-                feature_extractor,
-                video_connector,
-                audio_connector,
-            )
-            encode_fn_with_masks = lambda prompts: postprocess_text_embeddings(
-                encode_text(text_encoder, prompts=prompts),
-                feature_extractor,
-                video_connector,
-                audio_connector,
-                return_attention_masks=True,
-            )
-            relay_conditioning = encode_prompt_relay(prompt, encode_fn_with_masks, self.text_encoder_cache, self.device, num_frames, frame_rate, text_encoder.tokenizer, visible_frame_offset=prompt_relay_frame_offset, epsilon=prompt_relay_epsilon, negative_prompt=negative_prompt if float(NAG_scale) > 1.0 else None)
-            if relay_conditioning is not None:
-                video_context = relay_conditioning.video_context
-                audio_context = None if skip_audio else relay_conditioning.audio_context
-                video_context_mask_builder = relay_conditioning.video_mask_builder
-                audio_context_mask_builder = None if skip_audio else relay_conditioning.audio_mask_builder
-                if float(NAG_scale) > 1.0:
-                    contexts = [(video_context, audio_context), relay_conditioning.negative_contexts]
-                else:
-                    contexts = [(video_context, audio_context)]
-            elif float(NAG_scale) > 1.0:
-                contexts = self.text_encoder_cache.encode(
-                    encode_fn,
-                    [prompt, negative_prompt],
-                    device=self.device,
-                    parallel=True,
-                )
+        def generate_first_pass():
+            nonlocal NAG_scale, prompt, skip_stage_2
+            enable_audio_text_nag = False
+            video_NAG = None
+            audio_NAG = None
+            if precomputed_contexts is not None:
+                video_context, audio_context = precomputed_contexts
+                video_context = video_context.to(device=self.device, dtype=dtype)
+                audio_context = None if skip_audio else audio_context.to(device=self.device, dtype=dtype)
+                contexts = [(video_context, audio_context)]
+                NAG_scale = 1.0
                 video_context_mask_builder = None
                 audio_context_mask_builder = None
             else:
-                contexts = self.text_encoder_cache.encode(encode_fn, [prompt], device=self.device, parallel=True)
-                video_context_mask_builder = None
-                audio_context_mask_builder = None
+                text_encoder = self._get_model("text_encoder")
+                if enhance_prompt:
+                    prompt = generate_enhanced_prompt(text_encoder, prompt, images[0][0] if len(images) > 0 else None)
+                feature_extractor, video_connector, audio_connector = resolve_text_connectors(
+                    text_encoder, text_connectors
+                )
+                encode_fn = lambda prompts: postprocess_text_embeddings(
+                    encode_text(text_encoder, prompts=prompts),
+                    feature_extractor,
+                    video_connector,
+                    audio_connector,
+                )
+                encode_fn_with_masks = lambda prompts: postprocess_text_embeddings(
+                    encode_text(text_encoder, prompts=prompts),
+                    feature_extractor,
+                    video_connector,
+                    audio_connector,
+                    return_attention_masks=True,
+                )
+                relay_conditioning = encode_prompt_relay(prompt, encode_fn_with_masks, self.text_encoder_cache, self.device, num_frames, frame_rate, text_encoder.tokenizer, visible_frame_offset=prompt_relay_frame_offset, epsilon=prompt_relay_epsilon, negative_prompt=negative_prompt if float(NAG_scale) > 1.0 else None)
+                if relay_conditioning is not None:
+                    video_context = relay_conditioning.video_context
+                    audio_context = None if skip_audio else relay_conditioning.audio_context
+                    video_context_mask_builder = relay_conditioning.video_mask_builder
+                    audio_context_mask_builder = None if skip_audio else relay_conditioning.audio_mask_builder
+                    if float(NAG_scale) > 1.0:
+                        contexts = [(video_context, audio_context), relay_conditioning.negative_contexts]
+                    else:
+                        contexts = [(video_context, audio_context)]
+                elif float(NAG_scale) > 1.0:
+                    contexts = self.text_encoder_cache.encode(
+                        encode_fn,
+                        [prompt, negative_prompt],
+                        device=self.device,
+                        parallel=True,
+                    )
+                    video_context_mask_builder = None
+                    audio_context_mask_builder = None
+                else:
+                    contexts = self.text_encoder_cache.encode(encode_fn, [prompt], device=self.device, parallel=True)
+                    video_context_mask_builder = None
+                    audio_context_mask_builder = None
 
-            torch.cuda.synchronize()
-            del text_encoder
-            cleanup_memory()
-        audio_context_n = None
-        if float(NAG_scale) > 1.0:
-            (video_context, audio_context), (video_context_n, audio_context_nag) = contexts
-            video_pos_len = video_context.shape[0] if video_context.dim() == 2 else video_context.shape[1]
-            video_context_n = _align_seq_len(video_context_n, video_pos_len)
-            video_cat_dim = 0 if video_context.dim() == 2 else 1
-            video_context = torch.cat([video_context, video_context_n], dim=video_cat_dim)
-            video_NAG = {
-                "scale": float(NAG_scale),
-                "tau": float(NAG_tau),
-                "alpha": float(NAG_alpha),
-                "cap_embed_len": int(video_pos_len),
-                "enable_audio_text_nag": enable_audio_text_nag,
-            }
-            if enable_audio_text_nag:
-                audio_pos_len = audio_context.shape[0] if audio_context.dim() == 2 else audio_context.shape[1]
-                audio_context_nag = _align_seq_len(audio_context_nag, audio_pos_len)
-                audio_cat_dim = 0 if audio_context.dim() == 2 else 1
-                audio_context = torch.cat([audio_context, audio_context_nag], dim=audio_cat_dim)
-                audio_NAG = {
+                torch.cuda.synchronize()
+                del text_encoder
+                cleanup_memory()
+            audio_context_n = None
+            if float(NAG_scale) > 1.0:
+                (video_context, audio_context), (video_context_n, audio_context_nag) = contexts
+                video_pos_len = video_context.shape[0] if video_context.dim() == 2 else video_context.shape[1]
+                video_context_n = _align_seq_len(video_context_n, video_pos_len)
+                video_cat_dim = 0 if video_context.dim() == 2 else 1
+                video_context = torch.cat([video_context, video_context_n], dim=video_cat_dim)
+                video_NAG = {
                     "scale": float(NAG_scale),
                     "tau": float(NAG_tau),
                     "alpha": float(NAG_alpha),
-                    "cap_embed_len": int(audio_pos_len),
+                    "cap_embed_len": int(video_pos_len),
                     "enable_audio_text_nag": enable_audio_text_nag,
                 }
-        else:
-            video_context, audio_context = contexts[0]
+                if enable_audio_text_nag:
+                    audio_pos_len = audio_context.shape[0] if audio_context.dim() == 2 else audio_context.shape[1]
+                    audio_context_nag = _align_seq_len(audio_context_nag, audio_pos_len)
+                    audio_cat_dim = 0 if audio_context.dim() == 2 else 1
+                    audio_context = torch.cat([audio_context, audio_context_nag], dim=audio_cat_dim)
+                    audio_NAG = {
+                        "scale": float(NAG_scale),
+                        "tau": float(NAG_tau),
+                        "alpha": float(NAG_alpha),
+                        "cap_embed_len": int(audio_pos_len),
+                        "enable_audio_text_nag": enable_audio_text_nag,
+                    }
+            else:
+                video_context, audio_context = contexts[0]
 
-        # Stage 1: Initial low resolution video generation.
-        bench_transformer = _env_flag(_BENCH_TRANSFORMER_ENV, "0")
-        skip_stage_2 = bool(skip_stage_2)
-        stage_1_pass_no = 0 if skip_stage_2 else 1
-        if interrupt_check is not None and interrupt_check():
-            return None, None
-        stage_1_output_shape = VideoPixelShape(
-            batch=1,
-            frames=num_frames,
-            width=width if skip_stage_2 else width // 2,
-            height=height if skip_stage_2 else height // 2,
-            fps=frame_rate,
-        )
-        memory_video_conditionings, memory_audio_conditionings, cross_attention_mask_builder = self._joyai_echo_reference_conditionings(joyai_echo, "", dtype)
-        video_encoder = self._get_model("video_encoder")
-        transformer = _TransformerBenchWrapper(self._get_model("transformer"), enabled=bench_transformer)
-        bind_interrupt_check(transformer, interrupt_check)
-        stage_1_ref_conditionings, stage_1_ref_context, stage_1_ref_adaln = build_editanything_reference_conditioning(
-            transformer,
-            editanything_ref_images,
-            height=stage_1_output_shape.height,
-            width=stage_1_output_shape.width,
-            video_encoder=video_encoder,
-            dtype=dtype,
-            device=self.device,
-            tiling_config=tiling_config,
-        )
-        # DISTILLED_SIGMA_VALUES = [0.421875, 0]
-        stage_1_sigmas = torch.Tensor(DISTILLED_SIGMA_VALUES).to(self.device)
-        if custom_sigmas and custom_sigmas[0] is not None:
-            stage_1_sigmas = torch.tensor([*custom_sigmas[0], 0.0], dtype=torch.float32, device=self.device)
-        pass_no = stage_1_pass_no
-        if loras_slists is not None:
-            stage_1_steps = len(stage_1_sigmas) - 1
-            update_loras_slists(
+            # Stage 1: Initial low resolution video generation.
+            bench_transformer = _env_flag(_BENCH_TRANSFORMER_ENV, "0")
+            skip_stage_2 = bool(skip_stage_2)
+            stage_1_pass_no = 1 if plan.two_stage else 0
+            if interrupt_check is not None and interrupt_check():
+                return None
+            stage_1_output_shape = VideoPixelShape(
+                batch=1,
+                frames=num_frames,
+                width=width // 2 if plan.two_stage else width,
+                height=height // 2 if plan.two_stage else height,
+                fps=frame_rate,
+            )
+            memory_video_conditionings, memory_audio_conditionings, cross_attention_mask_builder = self._joyai_echo_reference_conditionings(joyai_echo, "", dtype)
+            video_encoder = self._get_model("video_encoder")
+            transformer = _TransformerBenchWrapper(self._get_model("transformer"), enabled=bench_transformer)
+            bind_interrupt_check(transformer, interrupt_check)
+            stage_1_ref_conditionings, stage_1_ref_context, stage_1_ref_adaln = build_editanything_reference_conditioning(
                 transformer,
-                loras_slists,
-                stage_1_steps,
-                phase_switch_step=stage_1_steps,
-                phase_switch_step2=stage_1_steps,
+                editanything_ref_images,
+                height=stage_1_output_shape.height,
+                width=stage_1_output_shape.width,
+                video_encoder=video_encoder,
+                dtype=dtype,
+                device=self.device,
+                tiling_config=tiling_config,
             )
+            # DISTILLED_SIGMA_VALUES = [0.421875, 0]
+            stage_1_sigmas = torch.Tensor(DISTILLED_SIGMA_VALUES).to(self.device)
+            if custom_sigmas and custom_sigmas[0] is not None:
+                stage_1_sigmas = torch.tensor([*custom_sigmas[0], 0.0], dtype=torch.float32, device=self.device)
+            pass_no = stage_1_pass_no
+            if loras_slists is not None:
+                stage_1_steps = len(stage_1_sigmas) - 1
+                update_loras_slists(
+                    transformer,
+                    loras_slists,
+                    stage_1_steps,
+                    phase_switch_step=stage_1_steps,
+                    phase_switch_step2=stage_1_steps,
+                )
 
-        if set_progress_status is not None:
-            set_progress_status("VAE Encoding")
+            if set_progress_status is not None:
+                set_progress_status("VAE Encoding")
 
-        def denoising_loop_stage1(
-            sigmas: torch.Tensor,
-            video_state: LatentState,
-            audio_state: LatentState,
-            stepper: DiffusionStepProtocol,
-            preview_tools: VideoLatentTools | None = None,
-            mask_context=None,
-        ) -> tuple[LatentState, LatentState]:
-            return euler_denoising_loop(
-                sigmas=sigmas,
-                video_state=video_state,
-                audio_state=audio_state,
+            def denoising_loop_stage1(
+                sigmas: torch.Tensor,
+                video_state: LatentState,
+                audio_state: LatentState,
+                stepper: DiffusionStepProtocol,
+                preview_tools: VideoLatentTools | None = None,
+                mask_context=None,
+            ) -> tuple[LatentState, LatentState]:
+                return euler_denoising_loop(
+                    sigmas=sigmas,
+                    video_state=video_state,
+                    audio_state=audio_state,
+                    stepper=stepper,
+                    denoise_fn=simple_denoising_func(
+                        video_context=video_context,
+                        audio_context=audio_context,
+                        transformer=transformer,  # noqa: F821
+                        video_nag=video_NAG,
+                        audio_nag=audio_NAG,
+                        alt_guidance_scale=alt_guidance_scale,
+                        audio_context_n=audio_context_n,
+                        audio_guidance_scale=audio_cfg_guidance_scale,
+                        audio_identity_guidance_scale=audio_identity_guidance_scale,
+                        skip_audio_to_video=frozen_video_conditioning is not None,
+                        ref_context=stage_1_ref_context,
+                        ref_adaln=stage_1_ref_adaln,
+                        video_context_mask_builder=video_context_mask_builder,
+                        audio_context_mask_builder=audio_context_mask_builder,
+                        cross_attention_mask_builder=cross_attention_mask_builder,
+                    ),
+                    mask_context=mask_context,
+                    interrupt_check=interrupt_check,
+                    callback=callback,
+                    preview_tools=preview_tools,
+                    pass_no=stage_1_pass_no,
+                    transformer=transformer,
+                    self_refiner_handler=self_refiner_handler,
+                    self_refiner_handler_audio=self_refiner_handler_audio,
+                    ancestral_noise_generator=ancestral_noise_generator,
+                    self_refiner_generator=generator,
+                )
+
+            if interrupt_check is not None and interrupt_check():
+                return None
+            if frozen_video_conditioning is not None:
+                stage_1_conditionings = video_conditionings_by_frozen_video(
+                    video=frozen_video_conditioning,
+                    height=stage_1_output_shape.height,
+                    width=stage_1_output_shape.width,
+                    num_frames=num_frames,
+                    video_encoder=video_encoder,
+                    dtype=dtype,
+                    device=self.device,
+                    tiling_config=tiling_config,
+                )
+            else:
+                stage_1_conditionings = image_conditionings_by_replacing_latent(
+                    images=images,
+                    height=stage_1_output_shape.height,
+                    width=stage_1_output_shape.width,
+                    video_encoder=video_encoder,
+                    dtype=dtype,
+                    device=self.device,
+                    tiling_config=tiling_config,
+                )
+            stage_1_conditionings += stage_1_ref_conditionings
+            if frozen_video_conditioning is None and guiding_images:
+                stage_1_conditionings += image_conditionings_by_adding_guiding_latent(
+                    images=guiding_images,
+                    height=stage_1_output_shape.height,
+                    width=stage_1_output_shape.width,
+                    video_encoder=video_encoder,
+                    dtype=dtype,
+                    device=self.device,
+                    tiling_config=tiling_config,
+                )
+            if frozen_video_conditioning is None and video_conditioning:
+                stage_1_conditionings += video_conditionings_by_control_video(
+                    video_conditioning=video_conditioning,
+                    height=stage_1_output_shape.height,
+                    width=stage_1_output_shape.width,
+                    num_frames=num_frames,
+                    video_encoder=video_encoder,
+                    dtype=dtype,
+                    device=self.device,
+                    downscale_factor=video_conditioning_downscale_factor,
+                    tiling_config=tiling_config,
+                    continuous_conditioning_and_guide=continuous_conditioning_and_guide,
+                )
+            stage_1_conditionings += memory_video_conditionings
+            stage_1_audio_conditionings = list(audio_conditionings or []) + memory_audio_conditionings
+
+            mask_context = prepare_mask_injection(
+                masking_source=masking_source,
+                masking_strength=masking_strength,
+                output_shape=stage_1_output_shape,
+                video_encoder=video_encoder,
+                components=self.pipeline_components,
+                dtype=dtype,
+                device=self.device,
+                tiling_config=tiling_config,
+                generator=mask_generator,
+                num_steps=len(stage_1_sigmas) - 1,
+            )
+            if callback is not None:
+                callback(-1, None, True, override_num_inference_steps=len(stage_1_sigmas) - 1, pass_no=pass_no)
+            video_state, audio_state = denoise_audio_video(
+                output_shape=stage_1_output_shape,
+                conditionings=stage_1_conditionings,
+                audio_conditionings=stage_1_audio_conditionings,
+                noiser=noiser,
+                sigmas=stage_1_sigmas,
                 stepper=stepper,
-                denoise_fn=simple_denoising_func(
-                    video_context=video_context,
-                    audio_context=audio_context,
-                    transformer=transformer,  # noqa: F821
-                    video_nag=video_NAG,
-                    audio_nag=audio_NAG,
-                    alt_guidance_scale=alt_guidance_scale,
-                    audio_context_n=audio_context_n,
-                    audio_guidance_scale=audio_cfg_guidance_scale,
-                    audio_identity_guidance_scale=audio_identity_guidance_scale,
-                    skip_audio_to_video=frozen_video_conditioning is not None,
-                    ref_context=stage_1_ref_context,
-                    ref_adaln=stage_1_ref_adaln,
-                    video_context_mask_builder=video_context_mask_builder,
-                    audio_context_mask_builder=audio_context_mask_builder,
-                    cross_attention_mask_builder=cross_attention_mask_builder,
-                ),
+                denoising_loop_fn=denoising_loop_stage1,
+                components=self.pipeline_components,
+                dtype=dtype,
+                device=self.device,
+                noise_scale=stage_1_sigmas[0],
                 mask_context=mask_context,
-                interrupt_check=interrupt_check,
-                callback=callback,
-                preview_tools=preview_tools,
-                pass_no=stage_1_pass_no,
-                transformer=transformer,
-                self_refiner_handler=self_refiner_handler,
-                self_refiner_handler_audio=self_refiner_handler_audio,
-                ancestral_noise_generator=ancestral_noise_generator,
-                self_refiner_generator=generator,
+                skip_audio=skip_audio,
             )
+            stage1_transformer_ms = 0.0
+            stage1_transformer_calls = 0
+            if bench_transformer:
+                stage1_transformer_ms, stage1_transformer_calls = transformer.consume()
+                print(
+                    "[WAN2GP][LTX2][bench] transformer pass1: "
+                    f"{stage1_transformer_ms / 1000.0:.3f}s ({stage1_transformer_calls} calls)"
+                )
+            if video_state is None or (not skip_audio and audio_state is None):
+                return None
+            if interrupt_check is not None and interrupt_check():
+                return None
+            return (video_state, audio_state, video_context, audio_context, video_NAG, audio_NAG, video_context_mask_builder, audio_context_mask_builder, video_encoder, transformer, bench_transformer, stage1_transformer_ms, stage1_transformer_calls)
 
-        if interrupt_check is not None and interrupt_check():
-            return None, None
-        if frozen_video_conditioning is not None:
-            stage_1_conditionings = video_conditionings_by_frozen_video(
-                video=frozen_video_conditioning,
-                height=stage_1_output_shape.height,
-                width=stage_1_output_shape.width,
-                num_frames=num_frames,
-                video_encoder=video_encoder,
-                dtype=dtype,
-                device=self.device,
-                tiling_config=tiling_config,
-            )
-        else:
-            stage_1_conditionings = image_conditionings_by_replacing_latent(
-                images=images,
-                height=stage_1_output_shape.height,
-                width=stage_1_output_shape.width,
-                video_encoder=video_encoder,
-                dtype=dtype,
-                device=self.device,
-                tiling_config=tiling_config,
-            )
-        stage_1_conditionings += stage_1_ref_conditionings
-        if frozen_video_conditioning is None and guiding_images:
-            stage_1_conditionings += image_conditionings_by_adding_guiding_latent(
-                images=guiding_images,
-                height=stage_1_output_shape.height,
-                width=stage_1_output_shape.width,
-                video_encoder=video_encoder,
-                dtype=dtype,
-                device=self.device,
-                tiling_config=tiling_config,
-            )
-        if frozen_video_conditioning is None and video_conditioning:
-            stage_1_conditionings += video_conditionings_by_control_video(
-                video_conditioning=video_conditioning,
-                height=stage_1_output_shape.height,
-                width=stage_1_output_shape.width,
-                num_frames=num_frames,
-                video_encoder=video_encoder,
-                dtype=dtype,
-                device=self.device,
-                downscale_factor=video_conditioning_downscale_factor,
-                tiling_config=tiling_config,
-                continuous_conditioning_and_guide=continuous_conditioning_and_guide,
-            )
-        stage_1_conditionings += memory_video_conditionings
-        stage_1_audio_conditionings = list(audio_conditionings or []) + memory_audio_conditionings
-
-        mask_context = prepare_mask_injection(
-            masking_source=masking_source,
-            masking_strength=masking_strength,
-            output_shape=stage_1_output_shape,
-            video_encoder=video_encoder,
-            components=self.pipeline_components,
-            dtype=dtype,
-            device=self.device,
-            tiling_config=tiling_config,
-            generator=mask_generator,
-            num_steps=len(stage_1_sigmas) - 1,
-        )
-        if callback is not None:
-            callback(-1, None, True, override_num_inference_steps=len(stage_1_sigmas) - 1, pass_no=pass_no)
-        video_state, audio_state = denoise_audio_video(
-            output_shape=stage_1_output_shape,
-            conditionings=stage_1_conditionings,
-            audio_conditionings=stage_1_audio_conditionings,
-            noiser=noiser,
-            sigmas=stage_1_sigmas,
-            stepper=stepper,
-            denoising_loop_fn=denoising_loop_stage1,
-            components=self.pipeline_components,
-            dtype=dtype,
-            device=self.device,
-            noise_scale=stage_1_sigmas[0],
-            mask_context=mask_context,
-            skip_audio=skip_audio,
-        )
-        stage1_transformer_ms = 0.0
-        stage1_transformer_calls = 0
-        if bench_transformer:
-            stage1_transformer_ms, stage1_transformer_calls = transformer.consume()
-            print(
-                "[WAN2GP][LTX2][bench] transformer pass1: "
-                f"{stage1_transformer_ms / 1000.0:.3f}s ({stage1_transformer_calls} calls)"
-            )
-        if video_state is None or (not skip_audio and audio_state is None):
-            return None, None
-        if interrupt_check is not None and interrupt_check():
-            return None, None
-        stage_1_memory_latents = None
-        if return_joyai_memory:
-            stage_1_memory_latents = {
-                "video": video_state.latent.detach().cpu(),
-                "audio": audio_state.latent.detach().cpu() if audio_state is not None else None,
-            }
-        if skip_stage_2:
+        def decode_low():
+            nonlocal video_state, audio_state, video_encoder, transformer
             if bench_transformer:
                 print(
                     "[WAN2GP][LTX2][bench] transformer total: "
@@ -963,7 +982,7 @@ class DistilledPipeline:
                     interrupt_check=interrupt_check,
                     hdr_transform=hdr_transform,
                     output_dtype=torch.float16 if hdr_transform is not None else None,
-                    generator=generator,
+                    generator=preview_generator,
                 )
             else:
                 decoded_video = frozen_output_video[:, :num_frames, :height, :width].permute(1, 2, 3, 0)
@@ -978,248 +997,308 @@ class DistilledPipeline:
                 return decoded_video, decoded_audio, latent_slice
             return decoded_video, decoded_audio
 
-        stepper = EulerAncestralDiffusionStep() if layout_to_render else EulerDiffusionStep()
-        stage_2_sigma_values = DISTILLED_8_STEPS_STAGE_2_SIGMA_VALUES if not layout_to_render and LTX23_USE_DISTILLED_8_STEPS_STAGE_2_SIGMAS and ltx2_22B_class else STAGE_2_DISTILLED_SIGMA_VALUES
-        stage_2_sigmas = torch.Tensor(stage_2_sigma_values).to(self.device)
-        if custom_sigmas and len(custom_sigmas) > 1 and custom_sigmas[1] is not None:
-            stage_2_sigmas = torch.tensor([*custom_sigmas[1], 0.0], dtype=torch.float32, device=self.device)
-        upscaled_video_latent = upsample_video(
-            latent=video_state.latent[:1],
-            video_encoder=video_encoder,
-            upsampler=self._get_model("spatial_upsampler"),
-        )
+        def finish():
+            nonlocal video_state, audio_state, video_encoder, transformer
+            stepper = EulerAncestralDiffusionStep() if layout_to_render else EulerDiffusionStep()
+            stage_2_sigma_values = DISTILLED_8_STEPS_STAGE_2_SIGMA_VALUES if not layout_to_render and LTX23_USE_DISTILLED_8_STEPS_STAGE_2_SIGMAS and ltx2_22B_class else STAGE_2_DISTILLED_SIGMA_VALUES
+            stage_2_sigmas = plan.stage_two_sigmas(stage_2_sigma_values, custom_sigmas, self.device)
+            upscaled_video_latent = upsample_video(
+                latent=video_state.latent[:1],
+                video_encoder=video_encoder,
+                upsampler=self._get_model("spatial_upsampler"),
+            )
+            torch.cuda.synchronize()
+            cleanup_memory()
 
-        torch.cuda.synchronize()
-        cleanup_memory()
+            pass_no = 2
+            stage_2_ref_context = stage_2_ref_adaln = None
+            stage_2_ref_conditionings = []
+            if loras_slists is not None:
+                stage_2_steps = len(stage_2_sigmas) - 1
+                update_loras_slists(
+                    transformer,
+                    loras_slists,
+                    stage_2_steps,
+                    phase_switch_step=0,
+                    phase_switch_step2=stage_2_steps,
+                )
+            if set_progress_status is not None:
+                set_progress_status("VAE Encoding")
 
-        pass_no = 2
-        stage_2_ref_context = stage_2_ref_adaln = None
-        stage_2_ref_conditionings = []
-        if loras_slists is not None:
-            stage_2_steps = len(stage_2_sigmas) - 1
-            update_loras_slists(
+            stage_2_memory_video_conditionings, stage_2_memory_audio_conditionings, stage_2_cross_attention_mask_builder = self._joyai_echo_reference_conditionings(joyai_echo, "_stage2", dtype)
+
+            def denoising_loop_stage2(
+                sigmas: torch.Tensor,
+                video_state: LatentState,
+                audio_state: LatentState,
+                stepper: DiffusionStepProtocol,
+                preview_tools: VideoLatentTools | None = None,
+                mask_context=None,
+            ) -> tuple[LatentState, LatentState]:
+                denoise_fn = simple_denoising_func(
+                    video_context=video_context,
+                    audio_context=audio_context,
+                    transformer=transformer,  # noqa: F821
+                    video_nag=video_NAG,
+                    audio_nag=audio_NAG,
+                    alt_guidance_scale=alt_guidance_scale,
+                    skip_audio_to_video=frozen_video_conditioning is not None,
+                    ref_context=stage_2_ref_context,
+                    ref_adaln=stage_2_ref_adaln,
+                    video_context_mask_builder=video_context_mask_builder,
+                    audio_context_mask_builder=audio_context_mask_builder,
+                    cross_attention_mask_builder=stage_2_cross_attention_mask_builder,
+                )
+                if tiled_stage_2:
+                    denoise_fn = spatially_tiled_denoising_func(denoise_fn, stage_2_output_shape, self.pipeline_components, interrupt_check, callback)
+                return euler_denoising_loop(
+                    sigmas=sigmas,
+                    video_state=video_state,
+                    audio_state=audio_state,
+                    stepper=stepper,
+                    denoise_fn=denoise_fn,
+                    mask_context=mask_context,
+                    interrupt_check=interrupt_check,
+                    callback=callback,
+                    preview_tools=preview_tools,
+                    pass_no=2,
+                    transformer=transformer,
+                    self_refiner_handler=self_refiner_handler_stage2,
+                    self_refiner_handler_audio=self_refiner_handler_audio_stage2,
+                    self_refiner_generator=generator,
+                    ancestral_noise_generator=ancestral_noise_generator if layout_to_render else None,
+                )
+
+            stage_2_output_shape = VideoPixelShape(
+                batch=1,
+                frames=num_frames,
+                width=width,
+                height=height,
+                fps=frame_rate,
+            )
+            stage_2_ref_conditionings, stage_2_ref_context, stage_2_ref_adaln = build_editanything_reference_conditioning(
                 transformer,
-                loras_slists,
-                stage_2_steps,
-                phase_switch_step=0,
-                phase_switch_step2=stage_2_steps,
+                editanything_ref_images,
+                height=stage_2_output_shape.height,
+                width=stage_2_output_shape.width,
+                video_encoder=video_encoder,
+                dtype=dtype,
+                device=self.device,
+                tiling_config=tiling_config,
             )
-        if set_progress_status is not None:
-            set_progress_status("VAE Encoding")
-
-        stage_2_memory_video_conditionings, stage_2_memory_audio_conditionings, stage_2_cross_attention_mask_builder = self._joyai_echo_reference_conditionings(joyai_echo, "_stage2", dtype)
-
-        def denoising_loop_stage2(
-            sigmas: torch.Tensor,
-            video_state: LatentState,
-            audio_state: LatentState,
-            stepper: DiffusionStepProtocol,
-            preview_tools: VideoLatentTools | None = None,
-            mask_context=None,
-        ) -> tuple[LatentState, LatentState]:
-            denoise_fn = simple_denoising_func(
-                video_context=video_context,
-                audio_context=audio_context,
-                transformer=transformer,  # noqa: F821
-                video_nag=video_NAG,
-                audio_nag=audio_NAG,
-                alt_guidance_scale=alt_guidance_scale,
-                skip_audio_to_video=frozen_video_conditioning is not None,
-                ref_context=stage_2_ref_context,
-                ref_adaln=stage_2_ref_adaln,
-                video_context_mask_builder=video_context_mask_builder,
-                audio_context_mask_builder=audio_context_mask_builder,
-                cross_attention_mask_builder=stage_2_cross_attention_mask_builder,
+            if interrupt_check is not None and interrupt_check():
+                return None, None
+            if frozen_video_conditioning is not None:
+                stage_2_conditionings = video_conditionings_by_frozen_video(
+                    video=frozen_video_conditioning,
+                    height=stage_2_output_shape.height,
+                    width=stage_2_output_shape.width,
+                    num_frames=num_frames,
+                    video_encoder=video_encoder,
+                    dtype=dtype,
+                    device=self.device,
+                    tiling_config=tiling_config,
+                )
+            elif draft_context is not None:
+                stage_2_conditionings = drafts.image_conditionings(saved_images, video_encoder, tiling_config)
+            else:
+                stage_2_conditionings = image_conditionings_by_replacing_latent(
+                    images=images_stage2 if images_stage2 is not None else images,
+                    height=stage_2_output_shape.height,
+                    width=stage_2_output_shape.width,
+                    video_encoder=video_encoder,
+                    dtype=dtype,
+                    device=self.device,
+                    tiling_config=tiling_config,
+                )
+            stage_2_conditionings += stage_2_ref_conditionings
+            if draft_context is not None:
+                stage_2_conditionings += drafts.image_conditionings(saved_guides, video_encoder, tiling_config, guiding=True)
+            elif frozen_video_conditioning is None and guiding_images_stage2:
+                stage_2_conditionings += image_conditionings_by_adding_guiding_latent(
+                    images=guiding_images_stage2,
+                    height=stage_2_output_shape.height,
+                    width=stage_2_output_shape.width,
+                    video_encoder=video_encoder,
+                    dtype=dtype,
+                    device=self.device,
+                    tiling_config=tiling_config,
+                )
+            if frozen_video_conditioning is None and latent_conditioning_stage2 is not None:
+                stage_2_conditionings += latent_conditionings_by_latent_sequence(
+                    latent_conditioning_stage2,
+                    strength=1.0,
+                    start_index=0,
+                )
+            if frozen_video_conditioning is None and video_conditioning_stage2:
+                stage_2_conditionings += video_conditionings_by_control_video(
+                    video_conditioning=video_conditioning_stage2,
+                    height=stage_2_output_shape.height,
+                    width=stage_2_output_shape.width,
+                    num_frames=num_frames,
+                    video_encoder=video_encoder,
+                    dtype=dtype,
+                    device=self.device,
+                    downscale_factor=video_conditioning_downscale_factor,
+                    tiling_config=tiling_config,
+                    continuous_conditioning_and_guide=continuous_conditioning_and_guide,
+                )
+            stage_2_conditionings += stage_2_memory_video_conditionings
+            mask_context = prepare_mask_injection(
+                masking_source=masking_source,
+                masking_strength=masking_strength,
+                output_shape=stage_2_output_shape,
+                video_encoder=video_encoder,
+                components=self.pipeline_components,
+                dtype=dtype,
+                device=self.device,
+                tiling_config=tiling_config,
+                generator=mask_generator,
+                num_steps=len(stage_2_sigmas) - 1,
             )
-            if tiled_stage_2:
-                denoise_fn = spatially_tiled_denoising_func(denoise_fn, stage_2_output_shape, self.pipeline_components, interrupt_check, callback)
-            return euler_denoising_loop(
-                sigmas=sigmas,
-                video_state=video_state,
-                audio_state=audio_state,
+            if callback is not None:
+                callback(-1, None, True, override_num_inference_steps=len(stage_2_sigmas) - 1, pass_no=pass_no)
+            freeze_audio_stage2 = plan.mode == "finalize" or audio_identity_guidance_scale > 0.0 or bool(joyai_echo.get("freeze_stage2_audio", False))
+            stage_2_audio_conditionings = audio_conditionings if audio_conditionings_stage2 is None else audio_conditionings_stage2
+            stage_2_audio_conditionings = list(stage_2_audio_conditionings or []) + stage_2_memory_audio_conditionings
+            video_state, audio_state = denoise_audio_video(
+                output_shape=stage_2_output_shape,
+                conditionings=stage_2_conditionings,
+                audio_conditionings=stage_2_audio_conditionings,
+                noiser=noiser,
+                sigmas=stage_2_sigmas,
                 stepper=stepper,
-                denoise_fn=denoise_fn,
+                denoising_loop_fn=denoising_loop_stage2,
+                components=self.pipeline_components,
+                dtype=dtype,
+                device=self.device,
+                noise_scale=stage_2_sigmas[0],
+                audio_noise_scale=0.0 if freeze_audio_stage2 else stage_2_sigmas[0],
+                initial_video_latent=upscaled_video_latent,
+                initial_audio_latent=audio_state.latent if audio_state is not None else None,
                 mask_context=mask_context,
-                interrupt_check=interrupt_check,
-                callback=callback,
-                preview_tools=preview_tools,
-                pass_no=2,
-                transformer=transformer,
-                self_refiner_handler=self_refiner_handler_stage2,
-                self_refiner_handler_audio=self_refiner_handler_audio_stage2,
-                self_refiner_generator=generator,
-                ancestral_noise_generator=ancestral_noise_generator if layout_to_render else None,
+                freeze_audio=freeze_audio_stage2,
+                skip_audio=skip_audio,
             )
+            if bench_transformer:
+                stage2_transformer_ms, stage2_transformer_calls = transformer.consume()
+                total_transformer_ms = stage1_transformer_ms + stage2_transformer_ms
+                total_transformer_calls = stage1_transformer_calls + stage2_transformer_calls
+                print(
+                    "[WAN2GP][LTX2][bench] transformer pass2: "
+                    f"{stage2_transformer_ms / 1000.0:.3f}s ({stage2_transformer_calls} calls)"
+                )
+                print(
+                    "[WAN2GP][LTX2][bench] transformer total: "
+                    f"{total_transformer_ms / 1000.0:.3f}s ({total_transformer_calls} calls)"
+                )
+            if video_state is None or (not skip_audio and audio_state is None):
+                return None, None
+            if interrupt_check is not None and interrupt_check():
+                return None, None
 
-        stage_2_output_shape = VideoPixelShape(
-            batch=1,
-            frames=num_frames,
-            width=width,
-            height=height,
-            fps=frame_rate,
-        )
-        stage_2_ref_conditionings, stage_2_ref_context, stage_2_ref_adaln = build_editanything_reference_conditioning(
-            transformer,
-            editanything_ref_images,
-            height=stage_2_output_shape.height,
-            width=stage_2_output_shape.width,
-            video_encoder=video_encoder,
-            dtype=dtype,
-            device=self.device,
-            tiling_config=tiling_config,
-        )
+            torch.cuda.synchronize()
+            del transformer
+            del video_encoder
+            cleanup_memory()
+
+            latent_slice = None
+            if return_latent_slice is not None:
+                latent_slice = video_state.latent[:, :, return_latent_slice].detach().to("cpu")
+            phase_2_memory_latents = None
+            if return_joyai_memory:
+                phase_2_memory_latents = {
+                    "video": video_state.latent.detach().cpu(),
+                    "audio": audio_state.latent.detach().cpu() if audio_state is not None else None,
+                }
+            if frozen_output_video is None:
+                video_latent = [video_state.latent]
+                video_state = None
+                decoded_video = vae_decode_video_to_tensor(
+                    video_latent,
+                    self._get_model("video_decoder"),
+                    tiling_config,
+                    expected_frames=int(stage_2_output_shape.frames),
+                    expected_height=int(stage_2_output_shape.height),
+                    expected_width=int(stage_2_output_shape.width),
+                    interrupt_check=interrupt_check,
+                    hdr_transform=hdr_transform,
+                    output_dtype=torch.float16 if hdr_transform is not None else None,
+                    generator=generator,
+                )
+            else:
+                decoded_video = frozen_output_video[:, :num_frames, :height, :width].permute(1, 2, 3, 0)
+            decoded_audio = None
+            if audio_state is not None:
+                decoded_audio = vae_decode_audio(
+                    audio_state.latent, self._get_model("audio_decoder"), self._get_model("vocoder")
+                )
+            if return_joyai_memory:
+                memory_latents = {
+                    "phase1": stage_1_memory_latents,
+                    "phase2": phase_2_memory_latents,
+                }
+                return decoded_video, decoded_audio, latent_slice, memory_latents
+            if latent_slice is not None:
+                return decoded_video, decoded_audio, latent_slice
+            return decoded_video, decoded_audio
+
+        geometry = (height, width, num_frames, frame_rate)
+        generators = {"noise": generator, "mask": mask_generator, "ancestral": ancestral_noise_generator}
+        stage_1_output_shape = VideoPixelShape(batch=1, frames=num_frames, width=width // 2 if plan.two_stage else width, height=height // 2 if plan.two_stage else height, fps=frame_rate)
+        if plan.mode in {"finalize", "preview"}:
+            saved = drafts.restore(draft_context, "distilled", geometry, self.device, generators)
+            video_state = SimpleNamespace(latent=saved["video"])
+            audio_state = SimpleNamespace(latent=saved["audio"]) if saved["audio"] is not None else None
+            video_context = saved["video_context"]
+            audio_context = saved["audio_context"]
+            video_NAG = saved["video_NAG"]
+            audio_NAG = saved["audio_NAG"]
+            video_context_mask_builder = None
+            audio_context_mask_builder = None
+            saved_images, saved_guides = saved["images"], saved["guides"]
+            audio_conditionings_stage2 = saved["audio_conditionings"]
+            audio_identity_guidance_scale = saved["audio_identity_guidance_scale"]
+            del saved
+            video_encoder = self._get_model("video_encoder")
+            bench_transformer = _env_flag(_BENCH_TRANSFORMER_ENV, "0")
+            transformer = _TransformerBenchWrapper(self._get_model("transformer"), enabled=bench_transformer) if plan.mode == "finalize" else None
+            if transformer is not None:
+                bind_interrupt_check(transformer, interrupt_check)
+            stage1_transformer_ms, stage1_transformer_calls = 0.0, 0
+        else:
+            first = generate_first_pass()
+            if first is None:
+                return None, None
+            (video_state, audio_state, video_context, audio_context, video_NAG, audio_NAG, video_context_mask_builder, audio_context_mask_builder, video_encoder, transformer, bench_transformer, stage1_transformer_ms, stage1_transformer_calls) = first
+            del first
+            if plan.mode == "create":
+                drafts.check_supported(prompt_relay=video_context_mask_builder is not None or audio_context_mask_builder is not None)
+                saved_images = drafts.prepare_images(images if images_stage2 is None else images_stage2, height, width, dtype, self.device)
+                saved_guides = drafts.prepare_images(guiding_images_stage2, height, width, dtype, self.device)
+                saved = {
+                    "video": video_state.latent, "audio": audio_state.latent if audio_state is not None else None,
+                    "images": saved_images, "guides": saved_guides,
+                    "audio_conditionings": audio_conditionings if audio_conditionings_stage2 is None else audio_conditionings_stage2,
+                    "audio_identity_guidance_scale": audio_identity_guidance_scale,
+                    "video_context": video_context,
+                    "audio_context": audio_context,
+                    "video_NAG": video_NAG,
+                    "audio_NAG": audio_NAG,
+                }
+                drafts.stage(draft_context, "distilled", geometry, saved, generators)
+                del saved
         if interrupt_check is not None and interrupt_check():
             return None, None
-        if frozen_video_conditioning is not None:
-            stage_2_conditionings = video_conditionings_by_frozen_video(
-                video=frozen_video_conditioning,
-                height=stage_2_output_shape.height,
-                width=stage_2_output_shape.width,
-                num_frames=num_frames,
-                video_encoder=video_encoder,
-                dtype=dtype,
-                device=self.device,
-                tiling_config=tiling_config,
-            )
-        else:
-            stage_2_conditionings = image_conditionings_by_replacing_latent(
-                images=images_stage2 if images_stage2 is not None else images,
-                height=stage_2_output_shape.height,
-                width=stage_2_output_shape.width,
-                video_encoder=video_encoder,
-                dtype=dtype,
-                device=self.device,
-                tiling_config=tiling_config,
-            )
-        stage_2_conditionings += stage_2_ref_conditionings
-        if frozen_video_conditioning is None and guiding_images_stage2:
-            stage_2_conditionings += image_conditionings_by_adding_guiding_latent(
-                images=guiding_images_stage2,
-                height=stage_2_output_shape.height,
-                width=stage_2_output_shape.width,
-                video_encoder=video_encoder,
-                dtype=dtype,
-                device=self.device,
-                tiling_config=tiling_config,
-            )
-        if frozen_video_conditioning is None and latent_conditioning_stage2 is not None:
-            stage_2_conditionings += latent_conditionings_by_latent_sequence(
-                latent_conditioning_stage2,
-                strength=1.0,
-                start_index=0,
-            )
-        if frozen_video_conditioning is None and video_conditioning_stage2:
-            stage_2_conditionings += video_conditionings_by_control_video(
-                video_conditioning=video_conditioning_stage2,
-                height=stage_2_output_shape.height,
-                width=stage_2_output_shape.width,
-                num_frames=num_frames,
-                video_encoder=video_encoder,
-                dtype=dtype,
-                device=self.device,
-                downscale_factor=video_conditioning_downscale_factor,
-                tiling_config=tiling_config,
-                continuous_conditioning_and_guide=continuous_conditioning_and_guide,
-            )
-        stage_2_conditionings += stage_2_memory_video_conditionings
-        mask_context = prepare_mask_injection(
-            masking_source=masking_source,
-            masking_strength=masking_strength,
-            output_shape=stage_2_output_shape,
-            video_encoder=video_encoder,
-            components=self.pipeline_components,
-            dtype=dtype,
-            device=self.device,
-            tiling_config=tiling_config,
-            generator=mask_generator,
-            num_steps=len(stage_2_sigmas) - 1,
-        )
-        if callback is not None:
-            callback(-1, None, True, override_num_inference_steps=len(stage_2_sigmas) - 1, pass_no=pass_no)
-        freeze_audio_stage2 = audio_identity_guidance_scale > 0.0 or bool(joyai_echo.get("freeze_stage2_audio", False))
-        stage_2_audio_conditionings = audio_conditionings if audio_conditionings_stage2 is None else audio_conditionings_stage2
-        stage_2_audio_conditionings = list(stage_2_audio_conditionings or []) + stage_2_memory_audio_conditionings
-        video_state, audio_state = denoise_audio_video(
-            output_shape=stage_2_output_shape,
-            conditionings=stage_2_conditionings,
-            audio_conditionings=stage_2_audio_conditionings,
-            noiser=noiser,
-            sigmas=stage_2_sigmas,
-            stepper=stepper,
-            denoising_loop_fn=denoising_loop_stage2,
-            components=self.pipeline_components,
-            dtype=dtype,
-            device=self.device,
-            noise_scale=stage_2_sigmas[0],
-            audio_noise_scale=0.0 if freeze_audio_stage2 else stage_2_sigmas[0],
-            initial_video_latent=upscaled_video_latent,
-            initial_audio_latent=audio_state.latent if audio_state is not None else None,
-            mask_context=mask_context,
-            freeze_audio=freeze_audio_stage2,
-            skip_audio=skip_audio,
-        )
-        if bench_transformer:
-            stage2_transformer_ms, stage2_transformer_calls = transformer.consume()
-            total_transformer_ms = stage1_transformer_ms + stage2_transformer_ms
-            total_transformer_calls = stage1_transformer_calls + stage2_transformer_calls
-            print(
-                "[WAN2GP][LTX2][bench] transformer pass2: "
-                f"{stage2_transformer_ms / 1000.0:.3f}s ({stage2_transformer_calls} calls)"
-            )
-            print(
-                "[WAN2GP][LTX2][bench] transformer total: "
-                f"{total_transformer_ms / 1000.0:.3f}s ({total_transformer_calls} calls)"
-            )
-        if video_state is None or (not skip_audio and audio_state is None):
-            return None, None
-        if interrupt_check is not None and interrupt_check():
-            return None, None
-
-        torch.cuda.synchronize()
-        del transformer
-        del video_encoder
-        cleanup_memory()
-
-        latent_slice = None
-        if return_latent_slice is not None:
-            latent_slice = video_state.latent[:, :, return_latent_slice].detach().to("cpu")
-        phase_2_memory_latents = None
+        preview_generator = generator
+        if plan.mode in {"create", "preview"}:
+            preview_generator = torch.Generator(device=self.device)
+            preview_generator.set_state(generator.get_state())
+        stage_1_memory_latents = None
         if return_joyai_memory:
-            phase_2_memory_latents = {
-                "video": video_state.latent.detach().cpu(),
-                "audio": audio_state.latent.detach().cpu() if audio_state is not None else None,
-            }
-        if frozen_output_video is None:
-            video_latent = [video_state.latent]
-            video_state = None
-            decoded_video = vae_decode_video_to_tensor(
-                video_latent,
-                self._get_model("video_decoder"),
-                tiling_config,
-                expected_frames=int(stage_2_output_shape.frames),
-                expected_height=int(stage_2_output_shape.height),
-                expected_width=int(stage_2_output_shape.width),
-                interrupt_check=interrupt_check,
-                hdr_transform=hdr_transform,
-                output_dtype=torch.float16 if hdr_transform is not None else None,
-                generator=generator,
-            )
-        else:
-            decoded_video = frozen_output_video[:, :num_frames, :height, :width].permute(1, 2, 3, 0)
-        decoded_audio = None
-        if audio_state is not None:
-            decoded_audio = vae_decode_audio(
-                audio_state.latent, self._get_model("audio_decoder"), self._get_model("vocoder")
-            )
-        if return_joyai_memory:
-            memory_latents = {
-                "phase1": stage_1_memory_latents,
-                "phase2": phase_2_memory_latents,
-            }
-            return decoded_video, decoded_audio, latent_slice, memory_latents
-        if latent_slice is not None:
-            return decoded_video, decoded_audio, latent_slice
-        return decoded_video, decoded_audio
+            stage_1_memory_latents = {"video": video_state.latent.detach().cpu(), "audio": audio_state.latent.detach().cpu() if audio_state is not None else None}
+        return decode_low() if plan.decode_low else finish()
+
 
 
 @torch.inference_mode()

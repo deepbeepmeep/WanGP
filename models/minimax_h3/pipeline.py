@@ -929,7 +929,33 @@ class MiniMaxH3Pipeline:
                  guide_phases=1, switch_threshold=H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, loras_slists=None, loras_selected=None, set_progress_status=None,
                  starting_sigma=None, preserve_input_mask_values=False, refinement_mode=False,
                  custom_settings=None, duration_seconds=None, verbose_level=0, dialogue_segment=False, image_mode=0,
-                 context_scale=None, overlapped_latents=None, window_start_frame_no=0, batch_size=1, input_custom=None, world_output=None, world_segment=False, decode_audio=True, **kwargs):
+                 context_scale=None, overlapped_latents=None, window_start_frame_no=0, batch_size=1, input_custom=None, world_output=None, world_segment=False, decode_audio=True, draft_context=None, **kwargs):
+        draft_mode = None if draft_context is None else draft_context.mode
+        draft_resume = draft_mode in ("finalize", "preview")
+        draft_state = None
+        draft_style = getattr(draft_context, "style", "") if draft_resume else ""
+        if draft_context is not None:
+            from .drafts import _error, restore
+            if draft_mode not in ("create", "finalize", "preview"):
+                _error("draft_unsupported", "Unknown H3 draft mode")
+            if (int(guide_phases) != 2 or self.world is not None or self.audio_only or self.image_model or self.source_edit
+                    or self.transformer.control_layers or self.transformer.dwd_head is not None or self.vae.upsampling
+                    or image_mode or refinement_mode or prefix_frames_count or overlapped_latents is not None
+                    or frames_to_inject or input_masks is not None or outpainting_dims is not None or starting_sigma is not None
+                    or float(denoising_strength) != 1.0 or input_waveform is not None
+                    or "S" in (audio_prompt_type or "") or not self.reference_mode and any(flag in (audio_prompt_type or "") for flag in "AK2")
+                    or any(flag in (video_prompt_type or "") for flag in "G2")
+                    or str((custom_settings or {}).get(H3_AUDIO_REFINEMENT_SETTING, "none")).partition(":")[0] in ("enabled", "high", "medium", "low")):
+                _error("draft_unsupported", "H3 drafts require a native-audio, single-window FL2VA or Ref2VA two-phase video without control, continuation or specialized decoders")
+            if draft_resume:
+                draft_state = restore(draft_context, reference_mode=self.reference_mode)
+                if (draft_state["target_height"], draft_state["target_width"], draft_state["frame_num"], draft_state["fps"]) != (
+                        int(height), int(width), normalize_frame_count(int(frame_num), 5, 17, 5), float(fps)):
+                    _error("draft_incompatible", "H3 target geometry or route differs from the checkpoint")
+                image_start, image_end = draft_state["image_start"], draft_state["image_end"]
+                if not draft_style:
+                    loras_slists = draft_state["loras_slists"]
+                input_prompt = draft_state["input_prompt"]
         if self.world is not None and not world_segment:  # a world model: its prompt's segments, or an exploration (world.H3World)
             return self.world.generate(input_prompt, input_custom, world_output, image_start, frame_num, height, width, seed, callback,
                                        {"sampling_steps": sampling_steps, "VAE_tile_size": VAE_tile_size, "set_progress_status": set_progress_status, "attention_sparsity": attention_sparsity, "loras_slists": loras_slists,
@@ -1110,7 +1136,7 @@ class MiniMaxH3Pipeline:
                 control_frames = None
         control_start_frame = None
 
-        waveform = self._waveform(input_waveform, input_waveform_sample_rate)
+        waveform = None if draft_resume else self._waveform(input_waveform, input_waveform_sample_rate)
         history_waveform = None
         target_audio_condition = None
         target_video_condition = None
@@ -1122,7 +1148,7 @@ class MiniMaxH3Pipeline:
         batch = max(1, int(batch_size)) if image_outputs else 1  # several images of one prompt, denoised together in each transformer pass
         if batch > 1 and (two_phase or pika or video_to_video):
             raise ValueError("MiniMax H3 generates several images at once in one phase, without a source image to denoise")
-        tiled_phase_2 = two_phase and H3_PHASE_2_TILING_FLAG in (video_prompt_type or "")
+        tiled_phase_2 = two_phase and not draft_style and H3_PHASE_2_TILING_FLAG in (video_prompt_type or "")
         if two_phase:
             if self.latent_upscaler is None:
                 raise RuntimeError("MiniMax H3 two-phase generation requires the latent upscaler")
@@ -1157,7 +1183,8 @@ class MiniMaxH3Pipeline:
             loras_slists["phase2"][default_index] = 0.0 if override else 1.0
             loras_slists["shared"][default_index] = False
 
-        activate_lora_phase(1, int(sampling_steps))
+        if not draft_resume:
+            activate_lora_phase(1, int(sampling_steps))
         if self.transformer.control_layers and two_phase:
             raise ValueError("MiniMax H3 ControlNet-Union supports one-phase generation only")
         video_references = "V" in (video_prompt_type or "") and "G" not in (video_prompt_type or "") and not fun_control  # Ref2VA reference videos, or an in-context control video (VU) on any H3 model
@@ -1233,297 +1260,322 @@ class MiniMaxH3Pipeline:
                 stage_keyframes.append({"anchor": "first", "latent_frame_count": latent.shape[2]})
             return stage_latents, stage_keyframes
 
-        presentation, audio_latents, refs, audio_keyframes = [], [], [], []
-        visual_latents, keyframes = prepare_keyframes(height, width, presentation)
-        if not self.reference_mode and (input_ref_images or input_frames is not None and not (control_video or audio_from_control_video or video_references or fun_control) or input_frames2 is not None):
-            raise ValueError("Image, video, and audio references require the Ref2VA checkpoint")
-        if recycled is not None:
-            if waveform is not None:  # the overlap's sound only prefixes the output
-                history_waveform = _fit_audio_samples(waveform[0], round(continuation_count / fps * AUDIO_SAMPLE_RATE)).unsqueeze(0)[..., :round(audio_start_seconds * AUDIO_SAMPLE_RATE)]
-            for anchor, latent in (("history", recycled["audio_history"]), ("first", recycled["audio_first"])):
-                if latent.shape[-1]:
-                    self._add_audio_condition(latent, anchor, audio_latents, audio_keyframes)
-        elif continuation_count:
-            if waveform is not None:
-                overlap_samples = round(continuation_count / fps * AUDIO_SAMPLE_RATE)
-                continuation_waveform = _fit_audio_samples(waveform[0], overlap_samples).unsqueeze(0)
-                history_samples = round(audio_start_seconds * AUDIO_SAMPLE_RATE)
-                history_waveform = continuation_waveform[..., :history_samples] if history_samples else None
-                continuation_audio = self._encode_audio(continuation_waveform)
-                boundary_latents = (continuation_audio.shape[-1] if not history_count else
-                                    min(continuation_audio.shape[-1], max(1, round(AUDIO_LATENT_FPS / fps))))
-                history_latents = continuation_audio.shape[-1] - boundary_latents
-                if audio_time_offset < 0:
-                    history_latents = round(audio_start_seconds * AUDIO_LATENT_FPS)
-                if audio_conditioning_end is not None:
-                    condition_tokens = max(0, math.floor(audio_conditioning_end * AUDIO_LATENT_FPS + 1e-9))
-                    boundary_tokens = max(0, math.floor((audio_conditioning_end - audio_start_seconds) * AUDIO_LATENT_FPS + 1e-9))
-                    condition_tokens = min(condition_tokens, history_latents + boundary_tokens)
-                    continuation_audio = continuation_audio[..., :condition_tokens]
-                if history_latents:
-                    self._add_audio_condition(continuation_audio[..., :history_latents], "history", audio_latents, audio_keyframes)
-                if continuation_audio.shape[-1] > history_latents:
-                    self._add_audio_condition(continuation_audio[..., history_latents:], "first", audio_latents, audio_keyframes)
-        if frozen_target_video is not None:
-            with control_video_encoding(audio_from_control_video):
-                target_video_condition = self._encode_video(_resize_video(frozen_target_video, height, width), keep_all_latents=True)
-        if self.reference_mode and not self.source_edit:
-            if image_outputs and video_references:
-                input_ref_images = [*(input_ref_images or []), guide_to_float(input_frames)]
-                video_references = False
-            for image in input_ref_images or []:
-                self._add_image_reference(image, width, height, image_refs_relative_size, presentation, visual_latents, refs)
+        if not draft_resume:
+            presentation, audio_latents, refs, audio_keyframes = [], [], [], []
+            visual_latents, keyframes = prepare_keyframes(height, width, presentation)
+            if not self.reference_mode and (input_ref_images or input_frames is not None and not (control_video or audio_from_control_video or video_references or fun_control) or input_frames2 is not None):
+                raise ValueError("Image, video, and audio references require the Ref2VA checkpoint")
+            if recycled is not None:
+                if waveform is not None:  # the overlap's sound only prefixes the output
+                    history_waveform = _fit_audio_samples(waveform[0], round(continuation_count / fps * AUDIO_SAMPLE_RATE)).unsqueeze(0)[..., :round(audio_start_seconds * AUDIO_SAMPLE_RATE)]
+                for anchor, latent in (("history", recycled["audio_history"]), ("first", recycled["audio_first"])):
+                    if latent.shape[-1]:
+                        self._add_audio_condition(latent, anchor, audio_latents, audio_keyframes)
+            elif continuation_count:
+                if waveform is not None:
+                    overlap_samples = round(continuation_count / fps * AUDIO_SAMPLE_RATE)
+                    continuation_waveform = _fit_audio_samples(waveform[0], overlap_samples).unsqueeze(0)
+                    history_samples = round(audio_start_seconds * AUDIO_SAMPLE_RATE)
+                    history_waveform = continuation_waveform[..., :history_samples] if history_samples else None
+                    continuation_audio = self._encode_audio(continuation_waveform)
+                    boundary_latents = (continuation_audio.shape[-1] if not history_count else
+                                        min(continuation_audio.shape[-1], max(1, round(AUDIO_LATENT_FPS / fps))))
+                    history_latents = continuation_audio.shape[-1] - boundary_latents
+                    if audio_time_offset < 0:
+                        history_latents = round(audio_start_seconds * AUDIO_LATENT_FPS)
+                    if audio_conditioning_end is not None:
+                        condition_tokens = max(0, math.floor(audio_conditioning_end * AUDIO_LATENT_FPS + 1e-9))
+                        boundary_tokens = max(0, math.floor((audio_conditioning_end - audio_start_seconds) * AUDIO_LATENT_FPS + 1e-9))
+                        condition_tokens = min(condition_tokens, history_latents + boundary_tokens)
+                        continuation_audio = continuation_audio[..., :condition_tokens]
+                    if history_latents:
+                        self._add_audio_condition(continuation_audio[..., :history_latents], "history", audio_latents, audio_keyframes)
+                    if continuation_audio.shape[-1] > history_latents:
+                        self._add_audio_condition(continuation_audio[..., history_latents:], "first", audio_latents, audio_keyframes)
+            if frozen_target_video is not None:
+                with control_video_encoding(audio_from_control_video):
+                    target_video_condition = self._encode_video(_resize_video(frozen_target_video, height, width), keep_all_latents=True)
+            if self.reference_mode and not self.source_edit:
+                if image_outputs and video_references:
+                    input_ref_images = [*(input_ref_images or []), guide_to_float(input_frames)]
+                    video_references = False
+                for image in input_ref_images or []:
+                    self._add_image_reference(image, width, height, image_refs_relative_size, presentation, visual_latents, refs)
 
-        video_sources = []
-        if video_references and aligned_control is None:
-            video_sources.append(input_frames)
-            if "+" in (video_prompt_type or ""):
-                video_sources.append(input_frames2)
-            if "*" in (video_prompt_type or ""):
-                video_sources.append(input_frames3)
-        video_sources = [_as_video(source) for source in video_sources]
-        if self.reference_mode and not self.source_edit and "1" in (video_prompt_type or ""):  # excerpts replace the whole reference video
-            video_sources = self._load_video_excerpts(video_guide, custom_settings[H3_VIDEO_EXCERPTS_SETTING], fps, height, width)
-        if self.source_edit:
-            if any(source is None for source in video_sources):
-                print("Viggle: no control video frames available for this window; continuing without control-video motion guidance.")
-                video_sources = [source for source in video_sources if source is not None]
-            video_sources = [source[:, history_count:] for source in video_sources]
-        reference_videos = "-" in (video_prompt_type or "")  # without "-" the videos are per-window control slices, sized by the window rather than the 15s reference budget
-        if reference_videos and len(video_sources) > 1 and sum(video.shape[1] for video in video_sources) > reference_video_frame_limit(1, fps):  # share the budget evenly, like audio references
-            max_frames = reference_video_frame_limit(len(video_sources), fps)
-            video_sources = [video[:, :max_frames] for video in video_sources]
-        if reference_videos and sum(video.shape[1] for video in video_sources) > reference_video_frame_limit(1, fps):
-            raise ValueError(f"MiniMax H3 reference videos must total at most {reference_video_frame_limit(1, fps)} frames (found {sum(video.shape[1] for video in video_sources)})")
-        soundtrack = "S" in (audio_prompt_type or "")  # the audio is the soundtrack: condition on it rather than reference it
-        soundtrack_excerpts = "1" in (audio_prompt_type or "")  # K1: soundtrack excerpts become independent audio references
-        # FL2VA's KS (K before) also gives its In-Context video its own sound; Ref2VA's KS keeps that sound for the soundtrack only
-        soundtrack_sources = (audio_guide, audio_guide2, audio_guide3) if not self.source_edit and "K" in (audio_prompt_type or "") and (not soundtrack or not self.reference_mode) and not soundtrack_excerpts else (None, None, None)
-        soundtracks = [self._load_audio_reference(soundtrack_sources[index]) if soundtrack_sources[index] is not None else None for index in range(len(video_sources))]
-        soundtracks = [None if track is None else track[..., :round(video.shape[1] / fps * AUDIO_SAMPLE_RATE)] for track, video in zip(soundtracks, video_sources)]  # each soundtrack matches its video
-        for index, source in enumerate(video_sources):
-            self._add_video_reference(_resize_video(source, height, width), soundtracks[index], fps, presentation, visual_latents, audio_latents, refs)
-        if self.fixed_prompt is not None:
-            self._add_image_reference(input_ref_images[0], width, height, 100, presentation, visual_latents, refs)
-        for image in [*remake_pinned_images, *(input_ref_images or [])] if self.remake_mode else ():
-            self._add_image_reference(image, width, height, 100, presentation, visual_latents, refs)
-        reference_sources = []
-        if self.reference_mode and not self.source_edit and not refinement_mode and "A" in (audio_prompt_type or "") and not soundtrack:
-            reference_sources.append(audio_guide if audio_guide is not None else waveform)
-        if self.reference_mode and not self.source_edit and not refinement_mode and "B" in (audio_prompt_type or ""):
-            reference_sources.append(audio_guide2)
-        if self.reference_mode and not self.source_edit and not refinement_mode and "D" in (audio_prompt_type or ""):
-            reference_sources.append(audio_guide3)
-        if self.reference_mode and not self.source_edit and not refinement_mode and "K" in (audio_prompt_type or "") and soundtrack_excerpts:
-            import soundfile as sf
-            from shared.utils.utils import get_video_info
+            video_sources = []
+            if video_references and aligned_control is None:
+                video_sources.append(input_frames)
+                if "+" in (video_prompt_type or ""):
+                    video_sources.append(input_frames2)
+                if "*" in (video_prompt_type or ""):
+                    video_sources.append(input_frames3)
+            video_sources = [_as_video(source) for source in video_sources]
+            if self.reference_mode and not self.source_edit and "1" in (video_prompt_type or ""):  # excerpts replace the whole reference video
+                video_sources = self._load_video_excerpts(video_guide, custom_settings[H3_VIDEO_EXCERPTS_SETTING], fps, height, width)
+            if self.source_edit:
+                if any(source is None for source in video_sources):
+                    print("Viggle: no control video frames available for this window; continuing without control-video motion guidance.")
+                    video_sources = [source for source in video_sources if source is not None]
+                video_sources = [source[:, history_count:] for source in video_sources]
+            reference_videos = "-" in (video_prompt_type or "")  # without "-" the videos are per-window control slices, sized by the window rather than the 15s reference budget
+            if reference_videos and len(video_sources) > 1 and sum(video.shape[1] for video in video_sources) > reference_video_frame_limit(1, fps):  # share the budget evenly, like audio references
+                max_frames = reference_video_frame_limit(len(video_sources), fps)
+                video_sources = [video[:, :max_frames] for video in video_sources]
+            if reference_videos and sum(video.shape[1] for video in video_sources) > reference_video_frame_limit(1, fps):
+                raise ValueError(f"MiniMax H3 reference videos must total at most {reference_video_frame_limit(1, fps)} frames (found {sum(video.shape[1] for video in video_sources)})")
+            soundtrack = "S" in (audio_prompt_type or "")  # the audio is the soundtrack: condition on it rather than reference it
+            soundtrack_excerpts = "1" in (audio_prompt_type or "")  # K1: soundtrack excerpts become independent audio references
+            # FL2VA's KS (K before) also gives its In-Context video its own sound; Ref2VA's KS keeps that sound for the soundtrack only
+            soundtrack_sources = (audio_guide, audio_guide2, audio_guide3) if not self.source_edit and "K" in (audio_prompt_type or "") and (not soundtrack or not self.reference_mode) and not soundtrack_excerpts else (None, None, None)
+            soundtracks = [self._load_audio_reference(soundtrack_sources[index]) if soundtrack_sources[index] is not None else None for index in range(len(video_sources))]
+            soundtracks = [None if track is None else track[..., :round(video.shape[1] / fps * AUDIO_SAMPLE_RATE)] for track, video in zip(soundtracks, video_sources)]  # each soundtrack matches its video
+            for index, source in enumerate(video_sources):
+                self._add_video_reference(_resize_video(source, height, width), soundtracks[index], fps, presentation, visual_latents, audio_latents, refs)
+            if self.fixed_prompt is not None:
+                self._add_image_reference(input_ref_images[0], width, height, 100, presentation, visual_latents, refs)
+            for image in [*remake_pinned_images, *(input_ref_images or [])] if self.remake_mode else ():
+                self._add_image_reference(image, width, height, 100, presentation, visual_latents, refs)
+            reference_sources = []
+            if self.reference_mode and not self.source_edit and not refinement_mode and "A" in (audio_prompt_type or "") and not soundtrack:
+                reference_sources.append(audio_guide if audio_guide is not None else waveform)
+            if self.reference_mode and not self.source_edit and not refinement_mode and "B" in (audio_prompt_type or ""):
+                reference_sources.append(audio_guide2)
+            if self.reference_mode and not self.source_edit and not refinement_mode and "D" in (audio_prompt_type or ""):
+                reference_sources.append(audio_guide3)
+            if self.reference_mode and not self.source_edit and not refinement_mode and "K" in (audio_prompt_type or "") and soundtrack_excerpts:
+                import soundfile as sf
+                from shared.utils.utils import get_video_info
 
-            source_fps, _, _, source_frames = get_video_info(video_guide)
-            sample_rate = sf.info(audio_guide).samplerate
-            for start, duration in parse_excerpts(custom_settings[H3_AUDIO_EXCERPTS_SETTING], fps, source_frames / source_fps, "Audio Reference Positions"):
-                audio, _ = sf.read(audio_guide, start=round(start * sample_rate), frames=round(duration * sample_rate), dtype="float32", always_2d=True)  # read only the excerpt
-                reference_sources.append(self._waveform(audio, sample_rate))
-        for reference_audio in self._prepare_audio_references(reference_sources):
-            self._add_audio_reference(reference_audio, presentation, audio_latents, refs)
-        if self.remake_mode:  # the soundtrack is clean for the whole denoise: silence where the source has none, one frame longer so that its latents cover the window
-            remake_samples = round((target_frames + 1) / fps * AUDIO_SAMPLE_RATE)
-            target_audio_condition = self._encode_audio(_fit_audio_samples(torch.zeros((1, 2, remake_samples), dtype=torch.float32) if waveform is None or not any(flag in (audio_prompt_type or "") for flag in "AK") else waveform, remake_samples))
-        elif (refinement_mode or soundtrack or not self.reference_mode or self.fixed_prompt is not None) and any(flag in (audio_prompt_type or "") for flag in "AK") and waveform is not None:
-            condition_start = round(audio_start_seconds * AUDIO_SAMPLE_RATE)
-            condition_samples = round((target_frames / fps - audio_time_offset / AUDIO_LATENT_FPS) * AUDIO_SAMPLE_RATE)
-            condition_waveform = waveform[..., condition_start:condition_start + condition_samples]
-            if condition_waveform.shape[-1]:
-                target_audio_condition = self._encode_audio(condition_waveform)
-        elif control_known_frames is not None and waveform is not None:
-            target_audio_condition = self._encode_audio(waveform[..., :round(control_known_frames.shape[1] / fps * AUDIO_SAMPLE_RATE)])
-        if target_audio_condition is not None and audio_conditioning_end is not None:
-            condition_tokens = max(0, math.floor((audio_conditioning_end - audio_start_seconds) * AUDIO_LATENT_FPS + 1e-9))
-            target_audio_condition = target_audio_condition[..., :condition_tokens]
-        if self.reference_mode:
-            visual_ref_count = sum(ref["kind"] in ("image", "video", "video_audio") for ref in refs)
-            audio_ref_count = sum(ref["kind"] in ("audio", "video_audio") for ref in refs)
-            if not pika and not self.audio_only and audio_ref_count > visual_ref_count:
-                raise ValueError(f"MiniMax H3 requires at least as many image and video references as audio references (found {visual_ref_count} visual and {audio_ref_count} audio)")
-            standalone_audio_count = sum(ref["kind"] == "audio" for ref in refs)
-            if self.h3_image:
-                if len(refs) > H3_IMAGE_MAX_IMAGES:
-                    raise ValueError(f"H3-Image edits with at most {H3_IMAGE_MAX_IMAGES} images")
-            elif len(refs) > 12 or sum(ref["kind"] == "image" for ref in refs) > 9 or sum(ref["kind"] in ("video", "video_audio") for ref in refs) > 3 or (standalone_audio_count if pika else audio_ref_count) > 3:
-                raise ValueError("MiniMax H3 supports at most 12 references: 9 images, 3 videos, and 3 audio clips")
+                source_fps, _, _, source_frames = get_video_info(video_guide)
+                sample_rate = sf.info(audio_guide).samplerate
+                for start, duration in parse_excerpts(custom_settings[H3_AUDIO_EXCERPTS_SETTING], fps, source_frames / source_fps, "Audio Reference Positions"):
+                    audio, _ = sf.read(audio_guide, start=round(start * sample_rate), frames=round(duration * sample_rate), dtype="float32", always_2d=True)  # read only the excerpt
+                    reference_sources.append(self._waveform(audio, sample_rate))
+            for reference_audio in self._prepare_audio_references(reference_sources):
+                self._add_audio_reference(reference_audio, presentation, audio_latents, refs)
+            if self.remake_mode:  # the soundtrack is clean for the whole denoise: silence where the source has none, one frame longer so that its latents cover the window
+                remake_samples = round((target_frames + 1) / fps * AUDIO_SAMPLE_RATE)
+                target_audio_condition = self._encode_audio(_fit_audio_samples(torch.zeros((1, 2, remake_samples), dtype=torch.float32) if waveform is None or not any(flag in (audio_prompt_type or "") for flag in "AK") else waveform, remake_samples))
+            elif (refinement_mode or soundtrack or not self.reference_mode or self.fixed_prompt is not None) and any(flag in (audio_prompt_type or "") for flag in "AK") and waveform is not None:
+                condition_start = round(audio_start_seconds * AUDIO_SAMPLE_RATE)
+                condition_samples = round((target_frames / fps - audio_time_offset / AUDIO_LATENT_FPS) * AUDIO_SAMPLE_RATE)
+                condition_waveform = waveform[..., condition_start:condition_start + condition_samples]
+                if condition_waveform.shape[-1]:
+                    target_audio_condition = self._encode_audio(condition_waveform)
+            elif control_known_frames is not None and waveform is not None:
+                target_audio_condition = self._encode_audio(waveform[..., :round(control_known_frames.shape[1] / fps * AUDIO_SAMPLE_RATE)])
+            if target_audio_condition is not None and audio_conditioning_end is not None:
+                condition_tokens = max(0, math.floor((audio_conditioning_end - audio_start_seconds) * AUDIO_LATENT_FPS + 1e-9))
+                target_audio_condition = target_audio_condition[..., :condition_tokens]
+            if self.reference_mode:
+                visual_ref_count = sum(ref["kind"] in ("image", "video", "video_audio") for ref in refs)
+                audio_ref_count = sum(ref["kind"] in ("audio", "video_audio") for ref in refs)
+                if not pika and not self.audio_only and audio_ref_count > visual_ref_count:
+                    raise ValueError(f"MiniMax H3 requires at least as many image and video references as audio references (found {visual_ref_count} visual and {audio_ref_count} audio)")
+                standalone_audio_count = sum(ref["kind"] == "audio" for ref in refs)
+                if self.h3_image:
+                    if len(refs) > H3_IMAGE_MAX_IMAGES:
+                        raise ValueError(f"H3-Image edits with at most {H3_IMAGE_MAX_IMAGES} images")
+                elif len(refs) > 12 or sum(ref["kind"] == "image" for ref in refs) > 9 or sum(ref["kind"] in ("video", "video_audio") for ref in refs) > 3 or (standalone_audio_count if pika else audio_ref_count) > 3:
+                    raise ValueError("MiniMax H3 supports at most 12 references: 9 images, 3 videos, and 3 audio clips")
 
-        source_latents = editable_mask = None
-        if video_to_video:
+            source_latents = editable_mask = None
+            if video_to_video:
+                if set_progress_status is not None:
+                    set_progress_status("Encoding H3 Control Video")
+                self._check_abort()
+                source_video = _resize_video(control_source, height, width)
+                with control_video_encoding(control_video):
+                    source_latents = _encode_video_source(self.vae, source_video, self.device, outpainting_dims).cpu()
+                self._check_abort()
+                if input_masks is not None:
+                    source_mask = input_masks[:, history_count:history_count + source_video.shape[1]]
+                    editable_mask = _resize_video_mask(source_mask, source_latents.shape[-3:], self.vae.config.clip_length, self.vae.temporal_compression_ratio, binarize=not preserve_input_mask_values)
+                    if not preserve_input_mask_values:
+                        editable_mask = _snap_video_mask_to_patch_cells(editable_mask, self.transformer.patch_size)
+                source_video = source_mask = None
+            control_anchor_indices = control_anchor_latents = control_anchor_noised = None
+            control_anchor_frames = ()
+            if control_frame_anchors:
+                if set_progress_status is not None:
+                    set_progress_status("Encoding H3 Known Frames")
+                prefix_latents = None
+                if H3_CONTROL_LATENT_CONTINUATION and control_known_frames is not None and overlapped_latents is not None:
+                    offset = window_start_frame_no - overlapped_latents["start_frame"]
+                    if offset < 0 or offset % self.vae.config.clip_length:
+                        raise ValueError("H3 ControlNet latent continuation requires overlaps of 5 + 17n frames")
+                    latent_offset = offset // self.vae.config.clip_length * (1 + (self.vae.config.clip_length - 1) // self.vae.temporal_compression_ratio)
+                    prefix_latents = overlapped_latents["latents"][:, :, latent_offset:]
+                if self.remake_mode:  # 17m frames of the previous take: the first 5m latents of the window, encoded as whole VAE clips
+                    with control_video_encoding():
+                        control_anchor_latents = self._encode_video(_resize_video(control_known_frames.float(), height, width), keep_all_latents=True)
+                    control_anchor_indices = torch.arange(control_anchor_latents.shape[2], dtype=torch.long, device="cpu")
+                else:
+                    control_anchor_indices, control_anchor_latents = self._prepare_control_anchors(control_frame_anchors, aligned_target_frames, height, width, prefix_latents)
+                control_anchor_frames = tuple(control_anchor_indices.tolist())
+                prefix_latents = None
+            overlapped_latents = None
+
+            control_rows = None
+            if fun_control:
+                if set_progress_status is not None:
+                    set_progress_status("Encoding H3 Control Video")
+                window_masks = None if input_masks is None else input_masks[:, history_count:history_count + aligned_target_frames]
+                control_rows = self._prepare_control_rows(input_frames[:, history_count:history_count + aligned_target_frames], window_masks, control_frame_anchors,
+                                                          aligned_target_frames, height, width, visual_latents, "M" in (video_prompt_type or "") or raw_control_outpainting,
+                                                          anchor_indices=control_anchor_indices, anchor_latents=control_anchor_latents)
+                window_masks = None
+
             if set_progress_status is not None:
-                set_progress_status("Encoding H3 Control Video")
+                set_progress_status("Encoding H3 prompt and references")
+            context, text_tags = self._encode_prompt(input_prompt, presentation)
+            presentation = None  # the frames shown to the text encoder are no longer needed (phase 2 builds its own)
             self._check_abort()
-            source_video = _resize_video(control_source, height, width)
-            with control_video_encoding(control_video):
-                source_latents = _encode_video_source(self.vae, source_video, self.device, outpainting_dims).cpu()
-            self._check_abort()
-            if input_masks is not None:
-                source_mask = input_masks[:, history_count:history_count + source_video.shape[1]]
-                editable_mask = _resize_video_mask(source_mask, source_latents.shape[-3:], self.vae.config.clip_length, self.vae.temporal_compression_ratio, binarize=not preserve_input_mask_values)
-                if not preserve_input_mask_values:
-                    editable_mask = _snap_video_mask_to_patch_cells(editable_mask, self.transformer.patch_size)
-            source_video = source_mask = None
-        control_anchor_indices = control_anchor_latents = control_anchor_noised = None
-        control_anchor_frames = ()
-        if control_frame_anchors:
-            if set_progress_status is not None:
-                set_progress_status("Encoding H3 Known Frames")
-            prefix_latents = None
-            if H3_CONTROL_LATENT_CONTINUATION and control_known_frames is not None and overlapped_latents is not None:
-                offset = window_start_frame_no - overlapped_latents["start_frame"]
-                if offset < 0 or offset % self.vae.config.clip_length:
-                    raise ValueError("H3 ControlNet latent continuation requires overlaps of 5 + 17n frames")
-                latent_offset = offset // self.vae.config.clip_length * (1 + (self.vae.config.clip_length - 1) // self.vae.temporal_compression_ratio)
-                prefix_latents = overlapped_latents["latents"][:, :, latent_offset:]
-            if self.remake_mode:  # 17m frames of the previous take: the first 5m latents of the window, encoded as whole VAE clips
-                with control_video_encoding():
-                    control_anchor_latents = self._encode_video(_resize_video(control_known_frames.float(), height, width), keep_all_latents=True)
-                control_anchor_indices = torch.arange(control_anchor_latents.shape[2], dtype=torch.long, device="cpu")
+            self._use_transformer()
+            # PTD changes the token-refiner adapters at every denoising step. Keep the
+            # encoder output here; forward refines it after the shared LoRA step is set.
+            if not self.ptd:
+                context = self.transformer.preprocess_text_embeds(context)
+
+            latent_t = video_latent_frames(aligned_target_frames)
+            latent_h, latent_w = math.ceil(height / 16), math.ceil(width / 16)
+            audio_tail_latents = 0 if pika or self.audio_only or image_outputs or self.remake_mode else H3_AUDIO_TAIL_LATENTS
+            audio_t = 0 if self.h3_image else round(aligned_target_frames / fps * AUDIO_LATENT_FPS - audio_time_offset) + audio_tail_latents  # H3-Image has no audio rows
+            generator = torch.Generator(device=self.device if pika else "cpu").manual_seed(int(seed))
+            condition_generator = torch.Generator(device=self.device).manual_seed(int(seed) + 7919) if pika else generator
+            keeps = None
+            if self.reference_drop is not None:  # the visual latents are the keyframes', then the references' pictures and videos
+                kept = [ref.get("keep") for ref in refs if ref["kind"] != "audio"]
+                if len(visual_latents) - len(kept) != len(keyframes):
+                    raise RuntimeError("MiniMax H3 reference compression: the references do not match their latents")
+                keeps = [None] * len(keyframes) + kept
+                if verbose_level >= 1 and kept:
+                    tokens, left = sum(keep.numel() for keep in kept if keep is not None), sum(int(keep.sum()) for keep in kept if keep is not None)
+                    tqdm.write(f"[H3] Reference Compression: {left:,} of the references' {tokens:,} tokens kept ({100 - round(100 * left / max(tokens, 1))}% left out).")
+            cond_video_rows, cond_audio_rows = self._prepare_condition_rows(visual_latents, audio_latents, condition_generator, keyframes, pika=pika, keeps=keeps)
+            remake_keyframe_rows = sum(keyframe["latent_frame_count"] for keyframe in keyframes) * (latent_h // self.transformer.patch_size[1]) * (latent_w // self.transformer.patch_size[2]) if self.remake_mode else 0
+            target_video_condition_frames = 0 if target_video_condition is None else target_video_condition.shape[2]
+            batch_audio = None
+            if batch > 1:  # each image draws its noise as a single run would: the first image of a batch is the image of its seed
+                noises = [(torch.randn((1, 24, latent_t, latent_h, latent_w), generator=generator, dtype=torch.float32, device="cpu"),
+                           torch.randn((audio_t * 2, 32), generator=generator, dtype=torch.float32, device="cpu")) for _ in range(batch)]
+                video = torch.cat([noise[0] for noise in noises]).to(self.device)
+                batch_audio = torch.cat([unpack_audio(noise[1]) for noise in noises]).to(self.device)
+                del noises
             else:
-                control_anchor_indices, control_anchor_latents = self._prepare_control_anchors(control_frame_anchors, aligned_target_frames, height, width, prefix_latents)
-            control_anchor_frames = tuple(control_anchor_indices.tolist())
-            prefix_latents = None
-        overlapped_latents = None
-
-        control_rows = None
-        if fun_control:
-            if set_progress_status is not None:
-                set_progress_status("Encoding H3 Control Video")
-            window_masks = None if input_masks is None else input_masks[:, history_count:history_count + aligned_target_frames]
-            control_rows = self._prepare_control_rows(input_frames[:, history_count:history_count + aligned_target_frames], window_masks, control_frame_anchors,
-                                                      aligned_target_frames, height, width, visual_latents, "M" in (video_prompt_type or "") or raw_control_outpainting,
-                                                      anchor_indices=control_anchor_indices, anchor_latents=control_anchor_latents)
-            window_masks = None
-
-        if set_progress_status is not None:
-            set_progress_status("Encoding H3 prompt and references")
-        context, text_tags = self._encode_prompt(input_prompt, presentation)
-        presentation = None  # the frames shown to the text encoder are no longer needed (phase 2 builds its own)
-        self._check_abort()
-        self._use_transformer()
-        # PTD changes the token-refiner adapters at every denoising step. Keep the
-        # encoder output here; forward refines it after the shared LoRA step is set.
-        if not self.ptd:
-            context = self.transformer.preprocess_text_embeds(context)
-
-        latent_t = video_latent_frames(aligned_target_frames)
-        latent_h, latent_w = math.ceil(height / 16), math.ceil(width / 16)
-        audio_tail_latents = 0 if pika or self.audio_only or image_outputs or self.remake_mode else H3_AUDIO_TAIL_LATENTS
-        audio_t = 0 if self.h3_image else round(aligned_target_frames / fps * AUDIO_LATENT_FPS - audio_time_offset) + audio_tail_latents  # H3-Image has no audio rows
-        generator = torch.Generator(device=self.device if pika else "cpu").manual_seed(int(seed))
-        condition_generator = torch.Generator(device=self.device).manual_seed(int(seed) + 7919) if pika else generator
-        keeps = None
-        if self.reference_drop is not None:  # the visual latents are the keyframes', then the references' pictures and videos
-            kept = [ref.get("keep") for ref in refs if ref["kind"] != "audio"]
-            if len(visual_latents) - len(kept) != len(keyframes):
-                raise RuntimeError("MiniMax H3 reference compression: the references do not match their latents")
-            keeps = [None] * len(keyframes) + kept
-            if verbose_level >= 1 and kept:
-                tokens, left = sum(keep.numel() for keep in kept if keep is not None), sum(int(keep.sum()) for keep in kept if keep is not None)
-                tqdm.write(f"[H3] Reference Compression: {left:,} of the references' {tokens:,} tokens kept ({100 - round(100 * left / max(tokens, 1))}% left out).")
-        cond_video_rows, cond_audio_rows = self._prepare_condition_rows(visual_latents, audio_latents, condition_generator, keyframes, pika=pika, keeps=keeps)
-        remake_keyframe_rows = sum(keyframe["latent_frame_count"] for keyframe in keyframes) * (latent_h // self.transformer.patch_size[1]) * (latent_w // self.transformer.patch_size[2]) if self.remake_mode else 0
-        target_video_condition_frames = 0 if target_video_condition is None else target_video_condition.shape[2]
-        batch_audio = None
-        if batch > 1:  # each image draws its noise as a single run would: the first image of a batch is the image of its seed
-            noises = [(torch.randn((1, 24, latent_t, latent_h, latent_w), generator=generator, dtype=torch.float32, device="cpu"),
-                       torch.randn((audio_t * 2, 32), generator=generator, dtype=torch.float32, device="cpu")) for _ in range(batch)]
-            video = torch.cat([noise[0] for noise in noises]).to(self.device)
-            batch_audio = torch.cat([unpack_audio(noise[1]) for noise in noises]).to(self.device)
-            del noises
-        else:
-            video = ((pika_noise((1, 24, latent_t, latent_h, latent_w), generator) if pika else
-                      torch.randn((1, 24, latent_t, latent_h, latent_w), generator=generator, dtype=torch.float32, device="cpu"))
-                     if target_video_condition is None else target_video_condition).to(self.device)
-        target_video_condition = None
-        if control_anchor_indices is not None:
-            control_anchor_indices = control_anchor_indices.to(video.device)
-            control_anchor_latents = control_anchor_latents.to(video)
-            control_anchor_noised = torch.lerp(control_anchor_latents, video.index_select(2, control_anchor_indices), 1.0 - VISUAL_COND_TIMESTEP)
-        if source_latents is not None:
-            source_latents = source_latents[:, :, :latent_t].to(device=video.device, dtype=video.dtype)
-            source_noise = video[:, :, :source_latents.shape[2]].clone()
-            source_buffer = torch.empty_like(source_latents)
-            editable_mask = editable_mask[:, :, :source_latents.shape[2]].to(video) if editable_mask is not None else None
-        else:
-            source_noise = source_buffer = None
-        audio = (batch_audio if batch_audio is not None else pika_noise((1, 32, 2, audio_t), generator, audio=True) if pika else
-                 unpack_audio(torch.randn((audio_t * 2, 32), generator=generator, dtype=torch.float32, device="cpu")).to(self.device))
-        batch_audio = None
-        target_audio_condition_latents = 0 if target_audio_condition is None else min(audio_t, target_audio_condition.shape[-1])
-        if target_audio_condition_latents:
-            audio[..., :target_audio_condition_latents].copy_(target_audio_condition[..., :target_audio_condition_latents].to(audio))
-        target_audio_condition = None
-        payload = {"keyframes": keyframes or None, "audio_keyframes": audio_keyframes or None,
-                   "refs": refs or None, "cond_video_rows": cond_video_rows,
-                   "cond_audio_rows": cond_audio_rows, "frame_count": aligned_target_frames, "text_token_tags": text_tags,
-                   "fps": fps, "audio_time_offset": audio_time_offset, "target_audio_condition_latents": target_audio_condition_latents,
-                   "target_video_condition_frames": target_video_condition_frames,
-                   "attention_sparsity": float(attention_sparsity), "hyperflow_lora": (hyperflow_lora, hyperflow_lora_1) if hyperflow_lora_1 else None,
-                   "reference_lora": reference_lora}
-        self.reference_drop = None  # the references of later phases are added whole
-        if control_rows is not None:
-            payload.update(control_rows=control_rows, control_scale=float(context_scale[0]), control_anchor_frames=control_anchor_frames)
-        control_rows = None
-
-        fasth3 = getattr(self.transformer, "fasth3_inference", None)
-        grid_max_t = 1.0
-        if fasth3 is not None:  # a FastH3 student runs its trained contract: its video shift, a PDD fine grid on [0, grid_max_t]
-            if starting_sigma is not None:
-                raise ValueError("MiniMax H3 FastH3 does not support partial-schedule refinement")
-            if not pdd or int(sampling_steps) != len(fasth3["pdd_step_indices"]) - 1 or sample_solver != "euler":
-                raise ValueError(f"MiniMax H3 FastH3 requires exactly {len(fasth3['pdd_step_indices']) - 1} PDD inference steps with the Euler sampler")
-            shift, grid_max_t = float(fasth3["video_scheduler_shift"]), float(fasth3.get("grid_max_t", 1.0))
-        if anyflow:
-            base_sigmas = raw_schedule(0.6, self.device)
-        elif starting_sigma is None:
-            base_sigmas = torch.linspace(1.0, 0.0, int(sampling_steps) + 1, dtype=torch.float32, device=self.device)
-        else:
-            starting_sigma = float(starting_sigma)
-            if not 0.0 < starting_sigma <= 1.0:
-                raise ValueError("MiniMax H3 starting_sigma must be in (0, 1]")
-            base_start = starting_sigma / (float(shift) - starting_sigma * (float(shift) - 1.0))
-            base_sigmas = torch.linspace(base_start, 0.0, int(sampling_steps) + 1, dtype=torch.float32, device=self.device)
-        sigmas_video = torch.unique_consecutive(float(shift) * base_sigmas / (1.0 + (float(shift) - 1.0) * base_sigmas))
-        audio_shift = DMAD_AUDIO_SHIFT if dmad else dwd_two_phase["audio_shift"] if dwd_two_phase else 3.0
-        sigmas_audio = torch.unique_consecutive(audio_shift * base_sigmas / (1.0 + (audio_shift - 1.0) * base_sigmas))
-        if pika:
-            sigmas_video, sigmas_audio = pika_sigma_schedule(self.device)
-        if phase_1_sigmas is not None:
-            sigmas_video = torch.tensor([*phase_1_sigmas, 0.0], dtype=torch.float32, device=self.device)
-            sigmas_audio = sigmas_video.clone() if self.image_model else _map_shifted_sigma(sigmas_video, float(shift), audio_shift)  # the two audio latents of an image model share its grid
-            video[:, :, target_video_condition_frames:].mul_(sigmas_video[0])
-            audio[..., target_audio_condition_latents:].mul_(sigmas_audio[0])
-        if sigmas_video.shape != sigmas_audio.shape:
-            raise ValueError("The selected H3 flow shift collapses a different number of video and audio schedule points")
-        if grid_max_t != 1.0:  # the whole grid scaled to grid_max_t: the first noise level is grid_max_t, so is the initial noise
-            sigmas_video, sigmas_audio = sigmas_video * grid_max_t, sigmas_audio * grid_max_t
-            video.mul_(grid_max_t)
-            audio.mul_(grid_max_t)
-        refinement_sigmas_video = None
-        if source_latents is not None and starting_sigma is not None and preserve_input_mask_values:
-            if editable_mask is None or editable_mask.shape[-2:] != (1, 1):
-                raise ValueError("MiniMax H3 refinement requires a spatially uniform strength mask")
-            latent_strengths = editable_mask[0, 0, :source_latents.shape[2], 0, 0]
-            refinement_strength = latent_strengths[0]
-            if not bool((latent_strengths == refinement_strength).all()):
-                raise ValueError("MiniMax H3 refinement requires one uniform strength for the whole video")
-            refinement_sigmas_video = _uniform_latent_frame_sigma_schedule(sigmas_video, refinement_strength, source_latents.shape[2])
-            print(f"MiniMax H3 refinement: uniform strength {float(refinement_strength):.2f}, initial sigma {float(refinement_sigmas_video[0, 0, 0, 0, 0, 0]):.3f}")
-        if source_latents is not None and starting_sigma is not None:
-            source_video = video[:, :, :source_latents.shape[2]]
-            torch.lerp(source_latents, source_noise, refinement_sigmas_video[0] if refinement_sigmas_video is not None else sigmas_video[0], out=source_buffer)
-            if refinement_sigmas_video is not None or editable_mask is None or float(masking_strength) <= 0.0:
-                source_video.copy_(source_buffer)
-            elif preserve_input_mask_values:
-                preserved = torch.lerp(source_latents, source_noise, 1.0 - VISUAL_COND_TIMESTEP)
-                source_video.copy_(preserved).lerp_(source_buffer, editable_mask)
-                preserved = None
+                video = ((pika_noise((1, 24, latent_t, latent_h, latent_w), generator) if pika else
+                          torch.randn((1, 24, latent_t, latent_h, latent_w), generator=generator, dtype=torch.float32, device="cpu"))
+                         if target_video_condition is None else target_video_condition).to(self.device)
+            target_video_condition = None
+            if control_anchor_indices is not None:
+                control_anchor_indices = control_anchor_indices.to(video.device)
+                control_anchor_latents = control_anchor_latents.to(video)
+                control_anchor_noised = torch.lerp(control_anchor_latents, video.index_select(2, control_anchor_indices), 1.0 - VISUAL_COND_TIMESTEP)
+            if source_latents is not None:
+                source_latents = source_latents[:, :, :latent_t].to(device=video.device, dtype=video.dtype)
+                source_noise = video[:, :, :source_latents.shape[2]].clone()
+                source_buffer = torch.empty_like(source_latents)
+                editable_mask = editable_mask[:, :, :source_latents.shape[2]].to(video) if editable_mask is not None else None
             else:
-                source_video.copy_(source_latents).lerp_(source_buffer, editable_mask)
+                source_noise = source_buffer = None
+            audio = (batch_audio if batch_audio is not None else pika_noise((1, 32, 2, audio_t), generator, audio=True) if pika else
+                     unpack_audio(torch.randn((audio_t * 2, 32), generator=generator, dtype=torch.float32, device="cpu")).to(self.device))
+            batch_audio = None
+            target_audio_condition_latents = 0 if target_audio_condition is None else min(audio_t, target_audio_condition.shape[-1])
+            if target_audio_condition_latents:
+                audio[..., :target_audio_condition_latents].copy_(target_audio_condition[..., :target_audio_condition_latents].to(audio))
+            target_audio_condition = None
+            payload = {"keyframes": keyframes or None, "audio_keyframes": audio_keyframes or None,
+                       "refs": refs or None, "cond_video_rows": cond_video_rows,
+                       "cond_audio_rows": cond_audio_rows, "frame_count": aligned_target_frames, "text_token_tags": text_tags,
+                       "fps": fps, "audio_time_offset": audio_time_offset, "target_audio_condition_latents": target_audio_condition_latents,
+                       "target_video_condition_frames": target_video_condition_frames,
+                       "attention_sparsity": float(attention_sparsity), "hyperflow_lora": (hyperflow_lora, hyperflow_lora_1) if hyperflow_lora_1 else None,
+                       "reference_lora": reference_lora}
+            self.reference_drop = None  # the references of later phases are added whole
+            if control_rows is not None:
+                payload.update(control_rows=control_rows, control_scale=float(context_scale[0]), control_anchor_frames=control_anchor_frames)
+            control_rows = None
+
+            fasth3 = getattr(self.transformer, "fasth3_inference", None)
+            grid_max_t = 1.0
+            if fasth3 is not None:  # a FastH3 student runs its trained contract: its video shift, a PDD fine grid on [0, grid_max_t]
+                if starting_sigma is not None:
+                    raise ValueError("MiniMax H3 FastH3 does not support partial-schedule refinement")
+                if not pdd or int(sampling_steps) != len(fasth3["pdd_step_indices"]) - 1 or sample_solver != "euler":
+                    raise ValueError(f"MiniMax H3 FastH3 requires exactly {len(fasth3['pdd_step_indices']) - 1} PDD inference steps with the Euler sampler")
+                shift, grid_max_t = float(fasth3["video_scheduler_shift"]), float(fasth3.get("grid_max_t", 1.0))
+            if anyflow:
+                base_sigmas = raw_schedule(0.6, self.device)
+            elif starting_sigma is None:
+                base_sigmas = torch.linspace(1.0, 0.0, int(sampling_steps) + 1, dtype=torch.float32, device=self.device)
+            else:
+                starting_sigma = float(starting_sigma)
+                if not 0.0 < starting_sigma <= 1.0:
+                    raise ValueError("MiniMax H3 starting_sigma must be in (0, 1]")
+                base_start = starting_sigma / (float(shift) - starting_sigma * (float(shift) - 1.0))
+                base_sigmas = torch.linspace(base_start, 0.0, int(sampling_steps) + 1, dtype=torch.float32, device=self.device)
+            sigmas_video = torch.unique_consecutive(float(shift) * base_sigmas / (1.0 + (float(shift) - 1.0) * base_sigmas))
+            audio_shift = DMAD_AUDIO_SHIFT if dmad else dwd_two_phase["audio_shift"] if dwd_two_phase else 3.0
+            sigmas_audio = torch.unique_consecutive(audio_shift * base_sigmas / (1.0 + (audio_shift - 1.0) * base_sigmas))
+            if pika:
+                sigmas_video, sigmas_audio = pika_sigma_schedule(self.device)
+            if phase_1_sigmas is not None:
+                sigmas_video = torch.tensor([*phase_1_sigmas, 0.0], dtype=torch.float32, device=self.device)
+                sigmas_audio = sigmas_video.clone() if self.image_model else _map_shifted_sigma(sigmas_video, float(shift), audio_shift)  # the two audio latents of an image model share its grid
+                video[:, :, target_video_condition_frames:].mul_(sigmas_video[0])
+                audio[..., target_audio_condition_latents:].mul_(sigmas_audio[0])
+            if sigmas_video.shape != sigmas_audio.shape:
+                raise ValueError("The selected H3 flow shift collapses a different number of video and audio schedule points")
+            if grid_max_t != 1.0:  # the whole grid scaled to grid_max_t: the first noise level is grid_max_t, so is the initial noise
+                sigmas_video, sigmas_audio = sigmas_video * grid_max_t, sigmas_audio * grid_max_t
+                video.mul_(grid_max_t)
+                audio.mul_(grid_max_t)
+            refinement_sigmas_video = None
+            if source_latents is not None and starting_sigma is not None and preserve_input_mask_values:
+                if editable_mask is None or editable_mask.shape[-2:] != (1, 1):
+                    raise ValueError("MiniMax H3 refinement requires a spatially uniform strength mask")
+                latent_strengths = editable_mask[0, 0, :source_latents.shape[2], 0, 0]
+                refinement_strength = latent_strengths[0]
+                if not bool((latent_strengths == refinement_strength).all()):
+                    raise ValueError("MiniMax H3 refinement requires one uniform strength for the whole video")
+                refinement_sigmas_video = _uniform_latent_frame_sigma_schedule(sigmas_video, refinement_strength, source_latents.shape[2])
+                print(f"MiniMax H3 refinement: uniform strength {float(refinement_strength):.2f}, initial sigma {float(refinement_sigmas_video[0, 0, 0, 0, 0, 0]):.3f}")
+            if source_latents is not None and starting_sigma is not None:
+                source_video = video[:, :, :source_latents.shape[2]]
+                torch.lerp(source_latents, source_noise, refinement_sigmas_video[0] if refinement_sigmas_video is not None else sigmas_video[0], out=source_buffer)
+                if refinement_sigmas_video is not None or editable_mask is None or float(masking_strength) <= 0.0:
+                    source_video.copy_(source_buffer)
+                elif preserve_input_mask_values:
+                    preserved = torch.lerp(source_latents, source_noise, 1.0 - VISUAL_COND_TIMESTEP)
+                    source_video.copy_(preserved).lerp_(source_buffer, editable_mask)
+                    preserved = None
+                else:
+                    source_video.copy_(source_latents).lerp_(source_buffer, editable_mask)
+        else:
+            # Rebuild only the phase-two runtime. No first-pass encoder, inputs or RNG draws.
+            video, audio = draft_state["video"].to(self.device), draft_state["audio"].to(self.device)
+            audio_latents, audio_keyframes, refs = (draft_state[key] for key in ("audio_latents", "audio_keyframes", "refs"))
+            input_ref_images, video_sources, soundtracks = (draft_state[key] for key in ("input_ref_images", "video_sources", "soundtracks"))
+            latent_t, latent_h, latent_w, audio_t, audio_tail_latents = (draft_state[key] for key in ("latent_t", "latent_h", "latent_w", "audio_t", "audio_tail_latents"))
+            grid_max_t, audio_shift = (draft_state[key] for key in ("grid_max_t", "audio_shift"))
+            if not draft_style:
+                shift = draft_state["shift"]
+                phase_2_sigmas = draft_state["phase_2_sigmas"]
+            payload = dict(draft_state["payload"], reference_lora=reference_lora)
+            if payload["cond_audio_rows"] is not None:
+                payload["cond_audio_rows"] = payload["cond_audio_rows"].to(self.device)
+            self.reference_drop = None
+            presentation, visual_latents, keyframes, context, text_tags = [], [], [], None, None
+            source_latents = source_noise = source_buffer = editable_mask = None
+            control_anchor_indices = control_anchor_latents = control_anchor_noised = None
+            control_anchor_frames = ()
+            target_video_condition_frames = 0
+            target_audio_condition_latents = payload["target_audio_condition_latents"]
+            remake_keyframe_rows = 0
+            soundtrack = False
+            refinement_sigmas_video = None
+
         tau_start = float(attention_sparsity)
         cache = self.transformer.cache
         audio_scale = float(shift) / 3.0
@@ -1849,16 +1901,45 @@ class MiniMaxH3Pipeline:
             raise ValueError("DWD UltraFrame draws every frame in its second phase: it cannot keep the frames of a control video")
         dwd_pass = 2 if dwd_two_phase else -1  # the pass whose last step feeds the DWD head
         phase_1_extra = "Phase 1/2 Low Resolution" if two_phase else ""
-        if set_progress_status is not None:
+        if set_progress_status is not None and not draft_resume:
             set_progress_status(phase_1_extra or "Denoising")
         refiner_plans = normalize_self_refiner_plan(self_refiner_plan or "", max_plans=2)[0] if self_refiner_setting else []  # one plan per phase, ";" between them
         # AnyFlow's four scheduled heads belong to the main pass. Audio refinement runs with all LoRAs disabled.
-        run_denoising(sigmas_video, sigmas_audio, "H3 phase 1 denoising" if two_phase else "H3 denoising", phase_1_extra, 1 if two_phase else -1,
-                      effective_sigmas_video=refinement_sigmas_video, refiner_plan=refiner_plans[0] if refiner_plans and refiner_plans[0] else None,
-                      anyflow_steps=anyflow)
+        if not draft_resume:
+            run_denoising(sigmas_video, sigmas_audio, "H3 phase 1 denoising" if two_phase else "H3 denoising", phase_1_extra, 1 if two_phase else -1,
+                          effective_sigmas_video=refinement_sigmas_video, refiner_plan=refiner_plans[0] if refiner_plans and refiner_plans[0] else None,
+                          anyflow_steps=anyflow)
 
         decoded_video = payload.pop("dwd_video")[0, :, :target_frames] if dwd and not dwd_two_phase else None
-        if two_phase:
+        if draft_mode == "create":
+            from .drafts import snapshot
+            # Phase two has independent, freshly seeded CPU generators. No phase-one RNG state is consumed.
+            resolved_phase_2_sigmas = (list(phase_2_sigmas) if phase_2_sigmas is not None else
+                                      [float(switch_threshold), *H3_PHASE_2_SIGMAS[1:-1]]
+                                      if int(sampling_steps2) == len(H3_PHASE_2_SIGMAS) - 1 else
+                                      torch.linspace(float(switch_threshold), 0.0, int(sampling_steps2) + 1, dtype=torch.float32)[:-1].tolist())
+            # Whitelist phase-two data: no layout, rope, attention or transformer cache.
+            handoff = {
+                "video": video, "audio": audio, "input_prompt": input_prompt,
+                "image_start": image_start, "image_end": image_end,
+                "input_ref_images": None if regenerate_ic else input_ref_images,
+                "video_sources": [] if regenerate_ic else video_sources,
+                "soundtracks": [] if regenerate_ic else [None if track is None else True for track in soundtracks],
+                "audio_latents": audio_latents[:len(audio_keyframes)] if regenerate_ic else [],
+                "audio_keyframes": audio_keyframes, "refs": [] if regenerate_ic else refs,
+                "payload": {key: payload[key] for key in ("audio_keyframes", "cond_audio_rows", "frame_count", "fps",
+                            "audio_time_offset", "target_audio_condition_latents", "target_video_condition_frames", "attention_sparsity")},
+                "target_height": target_height, "target_width": target_width, "height": height, "width": width,
+                "frame_num": frame_num, "target_frames": target_frames, "aligned_target_frames": aligned_target_frames,
+                "fps": fps, "reference_mode": self.reference_mode, "audio_time_offset": audio_time_offset,
+                "latent_t": latent_t, "latent_h": latent_h, "latent_w": latent_w,
+                "audio_t": audio_t, "audio_tail_latents": audio_tail_latents,
+                "loras_slists": loras_slists, "phase_2_sigmas": resolved_phase_2_sigmas,
+                "grid_max_t": grid_max_t, "shift": shift, "audio_shift": audio_shift,
+            }
+            draft_context.stage(*snapshot(handoff))
+            del handoff
+        if two_phase and draft_mode not in ("create", "preview"):
             self._use_shared_components()
             if set_progress_status is not None:
                 set_progress_status("Upscaling H3 latent between phases")
@@ -2141,7 +2222,7 @@ class MiniMaxH3Pipeline:
                 audio = saved_phase_1_audio
                 saved_phase_1_audio = None
 
-        audio_refinement = "none" if self.audio_only or image_outputs else (custom_settings or {}).get(H3_AUDIO_REFINEMENT_SETTING, "none")
+        audio_refinement = "none" if draft_mode in ("create", "preview") or self.audio_only or image_outputs else (custom_settings or {}).get(H3_AUDIO_REFINEMENT_SETTING, "none")
         if pdd or dwd or soundtrack or not self.reference_mode and any(flag in (audio_prompt_type or "") for flag in "AK"):
             audio_refinement = "none"
         # Saved tasks can include parameters after the mode (e.g. disabled:6:0.5).
@@ -2195,6 +2276,7 @@ class MiniMaxH3Pipeline:
         control_anchor_indices = control_anchor_latents = control_anchor_noised = None
         # videos are decoded to uint8 frames, which only reach the RAM converted, with the rounding WGP (truncate) or the tiled phase 2 (round)
         # gave them; images and refinements (the H3 Face Refiner blends signed windows) keep a float video
+        tiled_phase_2 = tiled_phase_2 and draft_mode not in ("create", "preview")
         uint8_rounding = "round" if tiled_phase_2 else None if image_outputs or refinement_mode else "truncate"
         to_uint8 = _video_to_uint8_cpu if tiled_phase_2 else convert_video_tensor_to_uint8_chunked
         if not self.audio_only and decoded_video is None:
@@ -2253,6 +2335,9 @@ class MiniMaxH3Pipeline:
             return {"x": torch.from_numpy(decoded_audio.T.copy()), "audio_sampling_rate": AUDIO_SAMPLE_RATE,
                     "overridden_inputs": {"resolution": "32x32", "video_length": frame_num, "duration_seconds": round(frame_num / fps, 3)}}
         samples = {"x": decoded_video, "audio": decoded_audio, "audio_sampling_rate": AUDIO_SAMPLE_RATE}
+        if draft_mode in ("create", "preview"):
+            samples["overridden_inputs"] = {"resolution": f"{decoded_video.shape[-1]}x{decoded_video.shape[-2]}",
+                                             "video_length": frame_num}
         if latent_slice is not None:
             samples["latent_slice"] = latent_slice
         return samples

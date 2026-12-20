@@ -1,0 +1,21 @@
+{
+    "guidance_phases": 2,
+    "draft_mode": "create",
+    "num_inference_steps": 8,
+    "num_inference_steps2": 2,
+    "sample_solver": "distilled_8_steps_ancestral",
+    "guidance_scale": 1,
+    "audio_guidance_scale": 1,
+    "alt_guidance_scale": 1,
+    "alt_scale": 0,
+    "perturbation_switch": 0,
+    "apg_switch": 0,
+    "cfg_star_switch": 0,
+    "self_refiner_setting": 0,
+    "custom_sigmas": "",
+    "video_prompt_type": "",
+    "image_prompt_type": "",
+    "activated_loras": [],
+    "loras_multipliers": "",
+    "help": "Generate a half-resolution LTX 2.5 preview, then select it in Drafts and click Finalise. Two Euler steps upscale the video 2× and keep the draft audio."
+}
