@@ -356,6 +356,13 @@ Enable **Advanced Mode**, open **General**, and choose an option under **Phases*
 
 **Phase 2 Steps** controls the final enhancement independently of the first phase; the default is 3. Other counts use evenly spaced noise levels from **Phase 2 Noise Level Start** to zero. Start with the default noise level; lower it to keep the result closer to the first phase and favor smoother tile blending, or raise it to encourage stronger new details, with a greater risk of seams or changes between tiles. More steps are not necessarily better with a few-step accelerator.
 
+**Draft first** is available on standard and pruned FL2VA and Ref2VA in local sessions. Apply the **H3 Draft First** preset or choose **Draft First** from **General → Phases**. Choose **Two Phases** to render straight through again. Set the final size. A 1280 × 704 target gives a 640 × 352 preview. Open the separate **Drafts** gallery tab for all available cached takes in the current workspace, newest first, including after restart. Click a thumbnail to review it, then choose **Precise** or **Creative** under **Finalise draft**. Normal videos and finished results appear in **Video / Images**. Missing previews and pending checkpoints appear as placeholder tiles with **Recreate preview**. Use **Pin/Unpin**, **Discard cached data** and **Refresh** to manage drafts; the final crop is optional.
+
+- **Precise** preserves likeness, framing and motion more closely. It needs the matching Ref2VA model even for FL2VA drafts. It runs two Euler steps with Regenerate 2K IC, HyperFlow and LMS Sharp.
+- **Creative** uses the draft's model with Turbo v1.3 and three Euler steps at shift 6. FL2VA drafts need no Ref2VA download. Faces and fine details can change more.
+
+Both finishes reuse the saved first pass and audio. You can try both on the same preview. These buttons use their own untiled phase-two settings.
+
 Leave **Custom Sigmas** empty for the normal schedules. Use commas between values and `;` between phases; an empty phase slot keeps its normal schedule. Explicit values set that phase's steps and starting noise. The **i** beside the field explains the syntax.
 
 For FL2VA, **Open-H3 Regenerate 2K Phase 2** selects the refiner LoRA and its three-step schedule. Phase 2 uses the first phase's audio as frozen conditioning while preserving its output soundtrack. **H3 Phase 2 (Original)** restores the usual LoRA Accelerator and schedule; **Vanilla Phase 1 (Reset)** returns to one-phase generation. Tiling remains experimental with the refiner.

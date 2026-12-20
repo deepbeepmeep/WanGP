@@ -148,7 +148,7 @@ def _run_tasks_worker(session, wgp, tasks: list[dict[str, Any]], stream: AsyncSt
         if not cancelled:
             validated_settings, validation_error = wgp.validate_task(task, session._state)
             if validated_settings is None:
-                failure = GenerationError(message=validation_error or f"Task {task_index} failed validation", task_index=task_index, task_id=task_id, stage="validation")
+                failure = session._make_generation_error(validation_error or f"Task {task_index} failed validation", task_index=task_index, task_id=task_id, stage="validation")
                 task_errors.append(failure)
                 stream.output_queue.push("error", failure)
             else:

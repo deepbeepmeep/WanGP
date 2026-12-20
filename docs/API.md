@@ -10,6 +10,8 @@ This same API can be used directly from a WanGP Plugin and uses WanGP Web Queue 
 
 ## Quick Start
 
+For persistent first-pass checkpoints, see [Resumable video drafts](VIDEO_DRAFTS.md). The existing Showrunner Draft / Final workflow is unchanged.
+
 The WanGP API consumes mostly *WanGP Settings*. In order to get the format of the settings, just launch the Web interface of WanGP, pick the model you want to use and fill the UI with settings you want to use, then click the *Export Settings* button at the bottom.
 
 ```python

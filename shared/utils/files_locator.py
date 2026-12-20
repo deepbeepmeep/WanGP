@@ -1,5 +1,6 @@
 # Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from __future__ import annotations
+from contextvars import ContextVar
 from functools import lru_cache
 import ntpath
 import os
@@ -225,7 +226,18 @@ def installed_copies(relative_path):
     return [candidate for candidate in candidates if os.path.isfile(candidate)]
 
 
+_resolved_files = ContextVar("resolved_model_files", default=None)
+
+
 def locate_file(file_name, create_path_if_none = False, error_if_none = True, extra_paths = None):
+    path = _locate_file(file_name, create_path_if_none, error_if_none, extra_paths)
+    files = _resolved_files.get()
+    if files is not None and path and os.path.isfile(path):
+        files.add(os.path.abspath(path))
+    return path
+
+
+def _locate_file(file_name, create_path_if_none, error_if_none, extra_paths):
     if file_name.startswith("http"):
         file_name = os.path.basename(file_name)
     searched_locations = []

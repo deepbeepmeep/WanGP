@@ -23,6 +23,7 @@
     window.__wangpAssistantChatNS.setBridgeValue('#wangp-gallery-interaction textarea', JSON.stringify({session: state.session, workspace: state.workspace, source, index, path, sequence: ++sequence}));
   }
   function select(source, index = null) {
+    if (!source) return; // The local Drafts tab does not change the shared media selection.
     const state = view();
     if (!state) return;
     const paths = state[source];
@@ -73,10 +74,8 @@
     container.requestFullscreen().then(() => container.querySelector('.preview')?.focus({preventScroll: true}), close);
   }
   // A gallery tab (or its entry in Gradio's overflow menu, which has no tab attributes) is identified by its label.
-  function tabSource(tab, step = 0) {
-    const sources = view()?.sources || [{id: 'video', label: ''}];
-    const index = Math.max(0, sources.findIndex(source => source.label.trim() === tab.textContent.trim()));
-    return sources[(index + step + sources.length) % sources.length].id;
+  function tabSource(tab) {
+    return view()?.sources.find(source => source.label.trim() === tab.textContent.trim())?.id;
   }
   window.WanGPGallerySelection = {
     stale: () => stale(),
@@ -145,7 +144,7 @@
   document.addEventListener('keydown', event => {
     const tab = event.target.closest('#wangp-gallery-tabs [role=tab]');
     if (tab && ['ArrowLeft', 'ArrowRight'].includes(event.code)) {
-      select(tabSource(tab, event.code === 'ArrowRight' ? 1 : -1));
+      requestAnimationFrame(() => select(selectedSource()));
       return;
     }
     if (!event.target.closest('#gallery') || !['ArrowLeft', 'ArrowRight'].includes(event.code)) return;

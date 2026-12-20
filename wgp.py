@@ -182,6 +182,7 @@ from shared.gradio.gallery import AdvancedMediaGallery, gallery_click_index, get
 from shared.gradio.hierarchy_selector import HierarchySelector, build_choices_hierarchy
 from shared.ffmpeg_setup import download_ffmpeg
 from shared.api import apply_video_length_duration, get_api_output_options, store_api_output_artifact
+from shared.drafts import service as drafts
 from shared.utils.side_files import process_side_files
 from shared.utils import workspace_storage
 from shared.utils.plugins import PluginManager, WAN2GPApplication, SYSTEM_PLUGINS
@@ -233,6 +234,7 @@ CUSTOM_SETTING_DROPDOWN_MAX = 5
 CUSTOM_SETTING_TYPES = {"int", "float", "text", "dropdown"}
 PHASE_2_TILING_VIDEO_PROMPT_FLAG = "~"
 PHASE_2_TILING_GUIDANCE_VALUE = "2~"
+DRAFT_PHASES = {"draft": 2, "draft~": PHASE_2_TILING_GUIDANCE_VALUE}
 int8_kernels = "auto"
 fp8_kernels = "auto"
 theme_text_size = Size("8.1px", "9px", "10.8px", "12.6px", "14.4px", "19.8px", "23.4px", name="wangp_text_90")
@@ -1912,6 +1914,17 @@ def get_preview_images(inputs):
         start_image_labels = start_image_labels [:1] 
     return start_image_data, end_image_data, start_image_labels, end_image_labels 
 
+def local_drafts_enabled():
+    return not (args.share or args.listen or args.public_url) and (args.server_name or os.getenv("SERVER_NAME", "localhost")) in ("localhost", "127.0.0.1", "::1")
+
+
+def draft_store(state, workspace_id=None):
+    if not local_drafts_enabled():
+        drafts.unsupported("Drafts require a local, single-user WanGP session.")
+    root = args.workspaces_dir or server_config.get("workspaces_dir") or os.path.join(wgp_root, "workspaces")
+    return drafts.store_for(state, server_config, root, workspace_id)
+
+
 def add_video_task(**inputs):
     global task_id
     state = inputs["state"]
@@ -2076,6 +2089,8 @@ def _save_queue_to_zip(queue, output):
                 migrate_model_config(params_copy["model_type"], params_copy)
                 params_copy['base_model_type'] = get_base_model_type(params_copy["model_type"])
 
+            if params_copy.get("draft_mode") in drafts.RESUME:
+                params_copy = drafts.intent(params_copy)
             manifest_entry = {"id": task.get('id'), "params": params_copy}
             if task.get('workspace_id'):
                 manifest_entry['workspace_id'] = task['workspace_id']
@@ -2239,6 +2254,14 @@ def _is_edit_task_params(params):
     return isinstance(params, dict) and str(params.get("mode", "") or "").startswith("edit_")
 
 
+def _queue_edit_restriction(params):
+    if _is_edit_task_params(params):
+        return "Post-processing tasks cannot be edited."
+    if params.get("draft_mode") in drafts.RESUME:
+        return "This task uses a saved draft. Select its preview to queue another finish."
+    return None
+
+
 STATIC_AUDIO_POSTPROCESS_STATUS = {"control": "Control Audio Remuxing"}
 EDIT_TASK_STATUS = {"edit_audio": ("Applying Audio Post Processing", True), "edit_remux": ("Applying Audio Remuxing", True), "edit_postprocessing": ("Applying Media Post Processing", False)}
 
@@ -2298,6 +2321,16 @@ def _parse_task_manifest(manifest, state, media_base_path, cache_dir=None, log_p
 
         params = task_data.get('params', {})
         task_id_loaded = task_data.get('id', task_id + 1)
+
+        if params.get("draft_mode") in drafts.RESUME:
+            try:
+                runtime_task = drafts.queued_resume(dict(task_data, id=task_id_loaded), state, draft_store, _build_runtime_task)
+                workspace_storage.capture_task(runtime_task, state)
+                newly_loaded_queue.append(runtime_task)
+            except Exception as exc:
+                first_error = first_error or str(exc)
+                print(f"{log_prefix} {exc}")
+            continue
 
         model_type, error = _extract_model_type(params, state, log_prefix)
         if error:
@@ -2811,7 +2844,7 @@ def generate_queue_html(queue):
         if end_img_uri:
             end_img_md = f'<div class="hover-image" onclick="showImageModal(\'end_{row_index}\')"><img src="{end_img_uri}" alt="{end_img_labels[0]}" /></div>'
 
-        edit_btn = "" if _is_edit_task_params(item.get("params", {})) else f"""<button onclick="updateAndTrigger('edit_{task_id}')" class="action-button" title="Edit"><img src="/gradio_api/file=icons/edit.svg" style="width: 20px; height: 20px;"></button>"""
+        edit_btn = "" if _queue_edit_restriction(item.get("params", {})) else f"""<button onclick="updateAndTrigger('edit_{task_id}')" class="action-button" title="Edit"><img src="/gradio_api/file=icons/edit.svg" style="width: 20px; height: 20px;"></button>"""
         remove_btn = f"""<button onclick="updateAndTrigger('remove_{task_id}')" class="action-button" title="Remove"><img src="/gradio_api/file=icons/remove.svg" style="width: 20px; height: 20px;"></button>"""
 
         row_class = "draggable-row"
@@ -4775,9 +4808,18 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         torch.set_default_device(None) # cpu, without the DeviceContext mode that routes every torch call through Python
         if preview_path is not None:
             preview_decoder = load_decoder(preview_name, preview_path)
-        wan_model, pipe = model_type_handler.load_model(
-                    local_model_file_list, runtime_model_type or model_type, base_model_type, model_def, quantizeTransformer = quantizeTransformer, text_encoder_quantization = text_encoder_qtype,
-                    dtype = transformer_dtype, VAE_dtype = VAE_dtype, mixed_precision_transformer = mixed_precision_transformer, save_quantized = save_quantized, submodel_no_list   = model_submodel_no_list, text_encoder_filename = text_encoder_filename, profile=profile, lm_features=lm_features, **model_kwargs )
+        resolved_files = set(local_model_file_list)
+        if text_encoder_filename:
+            resolved_files.add(text_encoder_filename)
+        tracking = fl._resolved_files.set(resolved_files if drafts.current() else None)
+        try:
+            wan_model, pipe = model_type_handler.load_model(
+                        local_model_file_list, runtime_model_type or model_type, base_model_type, model_def, quantizeTransformer = quantizeTransformer, text_encoder_quantization = text_encoder_qtype,
+                        dtype = transformer_dtype, VAE_dtype = VAE_dtype, mixed_precision_transformer = mixed_precision_transformer, save_quantized = save_quantized, submodel_no_list   = model_submodel_no_list, text_encoder_filename = text_encoder_filename, profile=profile, lm_features=lm_features, **model_kwargs )
+        finally:
+            fl._resolved_files.reset(tracking)
+        if drafts.current():
+            wan_model.draft_files = drafts.file_identities(resolved_files)
 
         kwargs = {}
         if "pipe" in pipe:
@@ -5282,7 +5324,7 @@ def refresh_gallery_outside_view(state):
     updates = refresh_gallery(state)
     if service_for(state) is None:
         return updates
-    return *updates[:2], *[gr.update()] * (2 + 3 * len(STRIP_SOURCES)), *updates[4 + 3 * len(STRIP_SOURCES):]
+    return *[gr.update()] * (4 + 3 * len(STRIP_SOURCES)), *updates[4 + 3 * len(STRIP_SOURCES):]
 
 def refresh_gallery(state): #, msg
     service = service_for(state)
@@ -7783,13 +7825,14 @@ def get_output_filepath(file_path, is_image, audio_only):
     return get_available_filename(base_path, file_path)
 
 
-def record_file_metadata(video_path, configs, is_image, audio_only, gen, embedded_images=None, replaced_file=None, notify_generation=True, write_metadata=True, record_notification=True, output_role="final"):
-    shared_record_file_metadata(video_path, configs, is_image, audio_only, gen, get_processed_queue=get_processed_queue, metadata_choice=server_config.get("metadata_type", "metadata"), embedded_images=embedded_images, replaced_file=replaced_file, lock=lock, verbose_level=verbose_level, write_metadata=write_metadata, output_role=output_role)
+def record_file_metadata(video_path, configs, is_image, audio_only, gen, embedded_images=None, replaced_file=None, notify_generation=True, write_metadata=True, record_notification=True, output_role="final", record_gallery=True):
+    shared_record_file_metadata(video_path, configs, is_image, audio_only, gen, get_processed_queue=get_processed_queue, metadata_choice=server_config.get("metadata_type", "metadata"), embedded_images=embedded_images, replaced_file=replaced_file, lock=lock, verbose_level=verbose_level, write_metadata=write_metadata, output_role=output_role, record_gallery=record_gallery)
     if record_notification:
         notifications.record_generation(server_config, gen, video_path, configs, replace_last=replaced_file is not None, notify=notify_generation)
 
 
 @workspace_storage.workspace_generation(headless=lambda state: workspace_storage.HeadlessWorkspaceHost(state, args.workspaces_dir or server_config.get('workspaces_dir') or os.path.join(wgp_root, 'workspaces'), lambda path: get_settings_from_file(state, path, False, False, False)[0], output_override=bool(args.output_dir)))
+@drafts.generation(draft_store, ATTACHMENT_KEYS)
 @generation_downloads(get_gen_info, lambda: offloadobj)
 def generate_media(
     task,
@@ -7918,8 +7961,15 @@ def generate_media(
     temporal_postprocessing_parameters=None,
     postprocessing_reference_images=None,
     sol3_tau=None,
+    draft_mode="off",
+    draft_id=None,
+    draft_style="",
+    delivery_crop="",
 ):
     filename_formatter = None
+    draft = drafts.current()
+    if delivery_crop:
+        drafts.check_crop(resolution, delivery_crop)
     if output_filename:
         from shared.utils.filename_formatter import FilenameFormatter
         filename_formatter = FilenameFormatter(output_filename)
@@ -7943,7 +7993,7 @@ def generate_media(
     saver = gen.get("background_saver")
     if saver is not None and (not server_config.get("background_video_save", False) or saver.writes_any(task["params"].values())):
         saver.wait(raise_error=False)  # turned off, or this task reads one of them
-    saver = gen.setdefault("background_saver", BackgroundSaver()) if server_config.get("background_video_save", False) else None
+    saver = gen.setdefault("background_saver", BackgroundSaver()) if draft is None and server_config.get("background_video_save", False) else None
     output_paths = workspace_storage.output_config(server_config, state=state)
     save_path, image_save_path, audio_save_path, mesh_save_path = (output_paths[key] for key in workspace_storage.OUTPUT_KEYS)
     api_return_video_uint8, api_return_audio = get_api_output_options(plugin_data)
@@ -8058,6 +8108,8 @@ def generate_media(
     new_model_vae_upsampling = upsampler_api.model_load_vae_upsampling_value(spatial_upsampling, base_model_type, model_def, image_mode)
     old_model_vae_upsampling = None if reload_needed or wan_model is None else upsampler_api.loaded_model_vae_upsampling_value(wan_model)
     reload_needed = reload_needed or old_model_vae_upsampling != new_model_vae_upsampling
+    if draft and not hasattr(wan_model, "draft_files"):
+        reload_needed = True
     if new_model_vae_upsampling:
         model_kwargs.update(upsampler_api.model_load_kwargs_for_vae_upsampling(spatial_upsampling, base_model_type, model_def, image_mode))
     output_type = get_profile_type_for_model(model_type, image_mode)
@@ -8203,6 +8255,8 @@ def generate_media(
         if len(errors) > 0 : raise gr.Error(errors)
         loras_selected = [ get_lora_local_path(lora_dir, lora) for lora in loras_selected]
         lora_files = [(path, os.stat(path).st_size, os.stat(path).st_mtime_ns) for path in loras_selected]
+        if draft:
+            draft_loras = drafts.file_identities(loras_selected)
         # the first files are those the previous task loaded first too, unchanged and still in the model (another loader, such as a
         # post-processor's, replaces MMGP's adapters): they stay loaded
         keep_loras = 0
@@ -8584,7 +8638,8 @@ def generate_media(
     while not abort: 
         stop_current_sample = False
         with gen_lock:
-            extra_generation += gen.get("extra_orders",0)
+            if not draft:
+                extra_generation += gen.get("extra_orders",0)
             gen["extra_orders"] = 0
         total_generation = repeat_generation + extra_generation
         gen["total_generation"] = total_generation     
@@ -8721,7 +8776,7 @@ def generate_media(
  
         while not abort and not stop_current_sample:
             with gen_lock:
-                new_extra_windows = gen.get("extra_windows",0)
+                new_extra_windows = 0 if draft else gen.get("extra_windows",0)
                 gen["extra_windows"] = 0
                 if loaded_source_plan is not None: loaded_source_plan["new_frames"] += new_extra_windows * loaded_source_plan["window_frames"]
             extra_windows += new_extra_windows
@@ -9206,7 +9261,16 @@ def generate_media(
                 overridden_inputs = None
                 if vae_upsampler_handler is not None and vae_upsampler_session is None:
                     vae_upsampler_session = upsampler_api.prepare_vae_upsampler(vae_upsampler_handler, spatial_upsampling, send_cmd=send_cmd, process_files=process_files_def, init_pipe=partial(init_pipe, output_type=upsampler_api.profile_type_for_handler(vae_upsampler_handler), extension=upsampler_api), profile=compute_profile(override_profile, upsampler_api.profile_type_for_handler(vae_upsampler_handler)), attention_mode=attention_mode, parameter_values=parameter_ui.runtime_values(spatial_postprocessing_parameters, postprocessing_reference_images))
+                if draft:
+                    draft.dispatch(prompt=prompt, alt_prompt=current_alt_prompt, seed=seed, fps=fps,
+                                   frames=current_video_length, size=image_size, windows=total_windows,
+                                   files={**wan_model.draft_files, **(draft_loras if loras_selected else {})},
+                                   identity=dict(engine=WanGP_version, adapter=1, model=transformer_type,
+                                                 pipeline=type(wan_model).__name__, config=loaded_config,
+                                                 quantization=loaded_quantization, attention=attn, torch=torch.__version__,
+                                                 loras=loras_selected, dtype=transformer_dtype_policy))
                 samples = call_with_default_device(model_def, model_type, wan_model.generate,
+                    **({"draft_context": draft} if draft else {}),
                     input_prompt = prompt,
                     alt_prompt = current_alt_prompt,
                     image_start = image_start_tensor,  
@@ -9362,7 +9426,7 @@ def generate_media(
                 #     torch.compiler.reset()
                 #     torch._dynamo.config.cache_size_limit = cache_size
 
-                reraise = isinstance(e, (DownloadCancelled, DownloadError, MediaProcessingAborted))
+                reraise = isinstance(e, (DownloadCancelled, DownloadError, MediaProcessingAborted, drafts.DraftError))
                 tb = traceback.format_exc().split('\n')[:-1]
                 last_frame = traceback.extract_tb(e.__traceback__)[-1]
                 exc = None if reraise else e
@@ -9424,6 +9488,14 @@ def generate_media(
                     video_file = samples.get("video_file", None)  # a finished video made by the model (a temporary file it hands over), saved instead of "x"
                     samples = samples.get("x", None)
 
+                if samples is not None and (draft or delivery_crop):
+                    if delivery_crop and (draft is None or draft.mode == "finalize"):
+                        w, h = drafts.dimensions(delivery_crop)
+                        drafts.check_crop(f"{samples.shape[-1]}x{samples.shape[-2]}", delivery_crop)
+                        y, x = (samples.shape[-2] - h) // 2, (samples.shape[-1] - w) // 2
+                        samples = samples[..., y:y+h, x:x+w]
+                    overridden_inputs = dict(overridden_inputs or {}, resolution=f"{samples.shape[-1]}x{samples.shape[-2]}")
+
                 if samples is not None and (audio_only or is_image or sample_is_hdr):
                     samples = samples.to("cpu") # a video stays where it was decoded until it is converted to uint8 below, the RAM only gets the uint8 frames
   
@@ -9452,7 +9524,7 @@ def generate_media(
                 #     sample =torch.load("output.pt")
                 if post_decode_pre_trim > 0 :
                     sample = sample[:, post_decode_pre_trim:]
-                if gen.get("extra_windows",0) > 0:
+                if not draft and gen.get("extra_windows",0) > 0:
                     sliding_window = True 
                 if generated_audio is not None and audio_window_alignment and not drop_generated_audio and model_def.get("audio_tail_ms"):
                     # audio past the last kept frame (the model's tail or discarded frames) is saved with the video: continuing it needs no repair
@@ -9670,6 +9742,10 @@ def generate_media(
                     extension = container
                     output_dir = save_path
                 inputs = get_function_arguments(generate_media, locals())
+                inputs.pop("draft_mode")
+                inputs.pop("draft_id")
+                inputs.pop("draft_style")
+                inputs.pop("delivery_crop")
                 if overridden_inputs is not None: inputs.update(overridden_inputs)
                 if scheduler_active and output_frame_count is not None:
                     inputs["video_length"] = output_frame_count
@@ -9867,19 +9943,30 @@ def generate_media(
                 if sliding_window: previous_window_path = video_path  # removed once the next window's file is written, unless every window is kept
                 def record_output(write_output=write_output, video_path=video_path, configs=configs, record_kwargs=record_kwargs, side_files=side_files, output_video_frames=output_video_frames, sample=sample, output_new_audio_data=output_new_audio_data, flashvsr_continue_cache=flashvsr_continue_cache):
                     if write_output is not None: write_output()
-                    record_file_metadata(video_path, configs, is_image, audio_only and video_file is None, gen, **record_kwargs)
+                    # Headless API/CLI collect generated_files from these lists. Interactive drafts use DraftStore.
+                    record_gallery = not (draft and draft.mode in ("create", "preview") and (service_for(state) is not None or isinstance(workspace_storage.host_for_gen(gen), HybridService)))
+                    record_file_metadata(video_path, configs, is_image, audio_only and video_file is None, gen, record_gallery=record_gallery, **record_kwargs)
                     output_side_files = process_side_files(video_path[0] if isinstance(video_path, list) else video_path, side_files, return_files=api_return_side_files)
                     for side_name in output_side_files:  # a saved world file joins the Worlds gallery
                         side_path = os.path.join(os.path.dirname(video_path[0] if isinstance(video_path, list) else video_path), side_name)
                         if has_world_file_extension(side_name) and os.path.isfile(side_path):
                             record_file_metadata(side_path, configs, False, False, gen, notify_generation=False, record_notification=False)
-                    if api_return_video_uint8 or api_return_audio or return_flashvsr_continue_cache or (api_return_side_files and output_side_files):
+                    draft_info = source_id = None
+                    if draft:
+                        if gen.get("abort") or task.get("_api_queue_cancel_requested"):
+                            return
+                        draft_info = draft.publish(video_path)
+                        gen["draft_revision"] = (draft.store.workspace, draft.id, draft.mode, time.time_ns())
+                        if draft.mode == "finalize":
+                            source_id = draft.id
+                        print(f"Draft {draft.mode}: {draft.id}")
+                    if draft or api_return_video_uint8 or api_return_audio or return_flashvsr_continue_cache or (api_return_side_files and output_side_files):
                         media_type = "audio" if audio_only and video_file is None else "3d" if mesh_outputs else "world" if world_only else ("image" if is_image else "video")
                         artifact_audio = output_new_audio_data if api_return_audio else None
                         if artifact_audio is None and api_return_audio and audio_only and sample is not None:
                             artifact_audio = sample.squeeze(0).detach().cpu().float().numpy()
                         artifact_video = output_video_frames if api_return_video_uint8 else None
-                        store_api_output_artifact(gen, client_id, video_path, media_type, artifact_video, artifact_audio, output_audio_sampling_rate, output_fps if not audio_only else None, hdr=bool(sample_is_hdr), flashvsr_continue_cache=flashvsr_continue_cache if return_flashvsr_continue_cache else None, side_files=output_side_files if api_return_side_files else None)
+                        store_api_output_artifact(gen, client_id, video_path, media_type, artifact_video, artifact_audio, output_audio_sampling_rate, output_fps if not audio_only else None, hdr=bool(sample_is_hdr), flashvsr_continue_cache=flashvsr_continue_cache if return_flashvsr_continue_cache else None, side_files=output_side_files if api_return_side_files else None, draft=draft_info, source_draft_id=source_id)
                     # Play notification sound for single video
                     try:
                         if server_config.get("notification_sound_enabled", 0):
@@ -9890,7 +9977,10 @@ def generate_media(
                             )
                     except Exception as e:
                         print(f"Error playing notification sound for individual video: {e}")
-                    send_cmd("output")
+                    if record_gallery:
+                        send_cmd("output")
+                    else:
+                        send_cmd("output", {"record_gallery": False})
                 if background_save:
                     saver.submit(record_output, video_path)
                 else:
@@ -9901,7 +9991,8 @@ def generate_media(
                                spatial_postprocessing_parameters=spatial_postprocessing_parameters, temporal_postprocessing_parameters=temporal_postprocessing_parameters,
                                postprocessing_reference_images=postprocessing_reference_images, client_id=client_id, plugin_data=plugin_data)
 
-        seed = set_seed(-1)
+        if not draft:
+            seed = set_seed(-1)
     gen_state = plugin_data = None
     gen["loaded_source_plan"] = None
     clear_status(state)
@@ -10178,7 +10269,7 @@ def _process_tasks(state):
                 service.generation_event(cmd, data)
         elif cmd == "output":
             gen["preview"] = None
-            gen["refresh_tab"] = not gen.get("api_active_queue_task", {}).get("workspace_background")  # agent outputs leave the shown gallery tab alone
+            gen["refresh_tab"] = not gen.get("api_active_queue_task", {}).get("workspace_background") and not (isinstance(data, dict) and data.get("record_gallery") is False)  # drafts and agent outputs leave the shown gallery tab alone
             yield time.time(), time.time(), gr.update()
         elif cmd == "progress":
             gen["last_progress_args"] = gen["progress_args"] = data
@@ -10235,6 +10326,17 @@ def _is_world_exploration(model_type, inputs):
 def validate_task(task, state, skip_validate_settings=False):
     """Validate a task's settings. Returns (updated params dict or None, validation error)."""
     params = task.get('params', {})
+    if params.get("draft_mode") in drafts.RESUME:
+        if isinstance(task, drafts.QueuedDraft) and "model_type" in params:
+            return params.copy(), ""
+        try:
+            lease = drafts.reserve(draft_store(state), params)
+            try:
+                return drafts.resolve(lease, params), ""
+            finally:
+                lease.close()
+        except drafts.DraftError as exc:
+            return None, str(exc)
     if _is_edit_task_params(params):
         inputs = primary_settings.copy()
         inputs.update(params)
@@ -10305,9 +10407,16 @@ def validate_task(task, state, skip_validate_settings=False):
         return None, "No model_type specified"
 
     inputs = params.copy()
+    if inputs.get("draft_mode") == "create":
+        inputs.setdefault("guidance_phases", 2)
     clean_settings(model_type, inputs)
 
     inputs.setdefault('mode', "")
+    if inputs.get("draft_mode", "off") != "off" or inputs.get("draft_id"):
+        try:
+            drafts.plan(inputs)
+        except drafts.DraftError as exc:
+            return None, str(exc)
     if skip_validate_settings or _is_world_exploration(model_type, inputs):
         return inputs, ""
     if "api" in task.get("plugin_data", {}) or str(inputs.get("client_id", "")).startswith("ai_"):
@@ -10627,7 +10736,10 @@ def _get_builtin_lset_groups(model_type):
     builtin_groups = []
     for group_id, title, prop_name in group_defs:
         paths = []
-        for dir_name in _normalize_builtin_lset_dirs(get_model_recursive_prop(model_type, prop_name, return_list=False)):
+        profile_dirs = _normalize_builtin_lset_dirs(get_model_recursive_prop(model_type, prop_name, return_list=False))
+        if group_id == "preset_settings" and model_type in drafts.LTX and local_drafts_enabled():
+            profile_dirs.append("ltx2_25_draft_presets")
+        for dir_name in profile_dirs:
             for root in _normalize_model_profile_roots(model_type):
                 cur_path = os.path.join(root, dir_name)
                 if not os.path.isdir(cur_path):
@@ -11093,6 +11205,10 @@ def switch_advanced(state, new_advanced, lset_name):
 
 
 def prepare_inputs_dict(target, inputs, model_type = None, model_filename = None ):
+    if target not in ("state", "edit_state"):
+        inputs.pop("draft_mode", None)
+    inputs.pop("draft_id", None)
+    inputs.pop("draft_style", None)
     state = inputs.pop("state")
 
     plugin_data = inputs.pop("plugin_data", {})
@@ -11779,6 +11895,7 @@ def get_settings_from_file(state, file_path, allow_json, merge_with_defaults, sw
         model_type = current_model_type
     old_loras_selected = old_loras_multipliers = None
     if merge_with_defaults:
+        configs.setdefault("draft_mode", "off")
         current_settings = get_model_settings(state, model_type)
         defaults = get_factory_settings(model_type) if merge_factory_defaults else (get_default_settings(model_type) if current_settings is None else current_settings.copy())
         if PRESERVE_MEDIA_ON_SETTINGS_IMPORT and current_settings is not None:
@@ -12123,6 +12240,9 @@ def save_inputs(
             image_mask = Image.new("RGB", image_guide.size, (0, 0, 0))
         image_mask_guide = None
     inputs = get_function_arguments(save_inputs, locals())
+    # The dropdown combines two settings. Keep saved tasks and presets in their original format.
+    inputs["guidance_phases"] = DRAFT_PHASES.get(guidance_phases, guidance_phases)
+    inputs["draft_mode"] = "create" if guidance_phases in DRAFT_PHASES else "off"
     inputs.pop("target")
     inputs.pop("image_mask_guide")
     cleaned_inputs = prepare_inputs_dict(target, inputs)
@@ -12164,8 +12284,9 @@ def handle_queue_action(state, action_string):
         
         if task_index != -1:
             task_data = queue[task_index]
-            if _is_edit_task_params(task_data.get("params", {})):
-                if action == "edit": gr.Info("Post-processing tasks cannot be edited.")
+            restriction = _queue_edit_restriction(task_data.get("params", {}))
+            if restriction:
+                if action == "edit": gr.Info(restriction)
                 return update_queue_data(queue), gr.Tabs(), gr.update(), gr.update()
 
             state["editing_task_id"] = task_id
@@ -12394,6 +12515,15 @@ def audio_inputs_visibility(model_def, image_mode, video_prompt_type, audio_prom
 
 def normalize_phase_2_tiling_selection(model_def, guidance_phases, video_prompt_type):
     return resolution_utils.normalize_phase_2_tiling_selection(model_def, guidance_phases, video_prompt_type)
+
+def draft_phase_choices(model_type, phase_2_spatial_tiling):
+    capability = drafts.capability(model_type)
+    if not local_drafts_enabled() or not capability["enabled"]:
+        return []
+    choices = [("Draft First", "draft")]
+    if phase_2_spatial_tiling and capability["experimental"]:
+        choices.append(("Draft First with Tiling", "draft~"))
+    return choices
 
 def get_prompt_enhancer_letters_filter(prompt_enhancer_def, prompt_enhancer_choices):
     if prompt_enhancer_def is not None and len(prompt_enhancer_def.get("letters_filter", "")): return prompt_enhancer_def["letters_filter"]
@@ -12900,6 +13030,7 @@ def get_max_duration(seconds):
 def change_guidance_phases(state, guidance_phases, video_prompt_type):
     model_type = get_state_model_type(state)
     model_def = get_model_def(model_type)
+    guidance_phases = DRAFT_PHASES.get(guidance_phases, guidance_phases)
     tiled_phase_2 = model_def.get("phase_2_spatial_tiling", False) and guidance_phases == PHASE_2_TILING_GUIDANCE_VALUE
     guidance_phases = 2 if tiled_phase_2 else guidance_phases
     video_prompt_type = add_to_sequence(video_prompt_type, PHASE_2_TILING_VIDEO_PROMPT_FLAG) if tiled_phase_2 else del_in_sequence(video_prompt_type, PHASE_2_TILING_VIDEO_PROMPT_FLAG)
@@ -12943,6 +13074,7 @@ attention_modes_choices= [
 ]
 
 def refresh_attention_header(state, overrides, guidance_phases=1, video_prompt_type=""):
+    guidance_phases = DRAFT_PHASES.get(guidance_phases, guidance_phases)
     return generate_attention_header(get_state_model_type(state), compile, attention_mode, overrides, guidance_phases, video_prompt_type)
 
 def serialize_overrides(*values):
@@ -13077,11 +13209,18 @@ def set_video_info_tab(evt:gr.SelectData):
 # Late post processing tab of each gallery that has one
 GALLERY_POSTPROCESSING_TABS = {VIDEO.id: "post_processing", "audio": "audio_postprocessing", MESH.id: "post_processing"}
 
-def set_gallery_tab(state, video_info_tab, evt:gr.SelectData):
+def set_gallery_tab(state, video_info_tab, has_drafts, evt:gr.SelectData):
     # The clicked tab gives the gallery: with a shared gallery (hybrid mode), the browser's selection message updates the shared
     # state concurrently and may arrive after this event.
     gen = get_gen_info(state)
     index = evt.index
+    # The local Drafts tab follows Video / Images. Keep shared source indices unchanged.
+    if has_drafts:
+        state["draft_tab_open"] = index == 1
+        if index == 1:
+            return (gr.skip(),) * 4
+        if index > 1:
+            index -= 1
     source_id = GALLERY_SOURCES[index].id
     if service_for(state) is None:
         gen["current_gallery_source"] = source_id
@@ -13896,6 +14035,21 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 show_reset_button=False,
             )
 
+            if model_def.get("lock_guidance_phases", False):
+                guidance_phases_value = model_def.get("guidance_max_phases", 0)
+            else:
+                guidance_phases_value = ui_get("guidance_phases")
+            guidance_phases_count = 2 if guidance_phases_value == PHASE_2_TILING_GUIDANCE_VALUE else guidance_phases_value
+            phase_2_spatial_tiling = model_def.get("phase_2_spatial_tiling", False)
+            if phase_2_spatial_tiling and guidance_phases_count == 2 and PHASE_2_TILING_VIDEO_PROMPT_FLAG in video_prompt_type_value:
+                guidance_phases_value = PHASE_2_TILING_GUIDANCE_VALUE
+            draft_choices = draft_phase_choices(model_type, phase_2_spatial_tiling)
+            if ui_get("draft_mode", "off") == "create":
+                for _, choice in draft_choices:
+                    if DRAFT_PHASES[choice] == guidance_phases_value:
+                        guidance_phases_value = choice
+                        break
+
             with gr.Column(visible=not audio_only and not model_def.get("mesh_outputs", False)) as resolution_row:  # 3D models size their own inputs
                 fit_canvas = server_config.get("fit_canvas", 0)
                 if fit_canvas == 1:
@@ -13924,6 +14078,11 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                         with gr.Row(visible=picker_mode == "mp") as resolution_mp_row:
                             resolution_ratio = gr.Dropdown(choices=mp_values["ratios"], value=mp_values["ratio"], label="Aspect Ratio", min_width=130)
                             resolution_mp = gr.Slider(minimum=mp_values["minimum"], maximum=mp_values["maximum"], value=mp_values["value"], step=0.05, label=resolution_mp_label(mp_resolution), scale=5, min_width=180, show_reset_button=False)
+                draft_size_text = ""
+                if guidance_phases_value in DRAFT_PHASES:
+                    width, height = drafts.dimensions(mp_resolution)
+                    draft_size_text = f"{drafts.preview_size(width, height)} preview → {mp_resolution} final"
+                draft_size = gr.Markdown(value=draft_size_text, visible=bool(draft_size_text))
             with gr.Row(visible= not audio_only) as number_frames_row:
                 batch_label = model_def.get("batch_size_label", "Number of Images to Generate")
                 batch_size_max = max(1, int(model_def.get("image_batch_size_max", 16)))
@@ -13965,17 +14124,13 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     with gr.Column():
                         with gr.Row():                        
                             seed = gr.Slider(-1, 999999999, value=ui_get("seed"), step=1, label="Seed (-1 for random)", scale=2, show_reset_button= False) 
-                            if model_def.get("lock_guidance_phases", False):
-                                guidance_phases_value = model_def.get("guidance_max_phases", 0)
-                            else:
-                                guidance_phases_value = ui_get("guidance_phases") 
-                            guidance_phases_count = 2 if guidance_phases_value == PHASE_2_TILING_GUIDANCE_VALUE else guidance_phases_value
-                            phase_2_spatial_tiling = model_def.get("phase_2_spatial_tiling", False)
-                            if phase_2_spatial_tiling and guidance_phases_count == 2 and PHASE_2_TILING_VIDEO_PROMPT_FLAG in video_prompt_type_value:
-                                guidance_phases_value = PHASE_2_TILING_GUIDANCE_VALUE
-                            visible_phases = model_def.get("visible_phases", 3) 
+                            visible_phases = model_def.get("visible_phases", 3)
                             guidance_phases = gr.Dropdown(
-                                choices= (["none", 0] if guidance_phases_count == 0 else []) + [("One Phase", 1),("Two Phases", 2)] + ([("Two Phases with Tiling", PHASE_2_TILING_GUIDANCE_VALUE)] if phase_2_spatial_tiling else []) + ([("Three Phases", 3)] if guidance_max_phases >=3 else []),
+                                choices=(["none", 0] if guidance_phases_count == 0 else [])
+                                        + [("One Phase", 1), ("Two Phases", 2)]
+                                        + ([("Two Phases with Tiling", PHASE_2_TILING_GUIDANCE_VALUE)] if phase_2_spatial_tiling else [])
+                                        + ([("Three Phases", 3)] if guidance_max_phases >= 3 else [])
+                                        + draft_choices,
                                 value= guidance_phases_value,
                                 label="Guidance Phases" if visible_phases>=2 else "Phases",
                                 visible= guidance_max_phases >=2,
@@ -14546,6 +14701,11 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 with gr.Tabs(elem_id='wangp-gallery-tabs' if main_bridge_elem_ids else None) as gallery_tabs:
                     with gr.Tab(VIDEO.tab_label, id=VIDEO.tab_id):
                         output = gr.Gallery(value =default_files, label="Generated videos", preview= True, show_label=False, elem_id="gallery" , columns=[3], rows=[1], object_fit="contain", height=450, selected_index=0, interactive= False)
+                    bind_draft_selection = None
+                    if tab_id == "generate" and local_drafts_enabled():
+                        from shared.drafts.ui import browser
+                        with gr.Tab("Drafts", id="drafts") as draft_tab:
+                            bind_draft_selection = browser(state, draft_store, get_gen_info, load_queue_trigger, draft_tab)
                     strip_galleries, strip_tabs = {}, {}
                     for strip_source in STRIP_SOURCES:
                         with gr.Tab(strip_source.tab_label, id=strip_source.tab_id, visible=strip_source is not APP or python_apps_level() != "off") as strip_tabs[strip_source.id]:
@@ -14718,6 +14878,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                                       number_frames_row, negative_prompt_row, config_column, *config_group_dropdowns, *config_group_help, *overrides_inputs, quantization_overrides_col,
                                       self_refiner_col, self_refiner_rules_ui, pause_row, world_output_row, resolution_picker_toggle, resolution_presets_row, resolution_mp_row, resolution_ratio, resolution_mp, custom_sigmas_help, loras_multipliers_help, camera_picker_button, camera_picker_choice, microphone_picker_button, microphone_picker_choice]+\
                                       image_start_extra + image_end_extra + image_refs_extra #  presets_column,
+        extra_inputs.append(draft_size)
         if tab_id == 'generate':
             # Restore the header with the effective performance settings in the same update.
             extra_inputs.append(gr.update(value=generate_attention_header(model_type, compile, attention_mode, overrides_value, ui_get("guidance_phases"), video_prompt_type_value)) if update_form else header)
@@ -14729,6 +14890,14 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             target_state = gr.Text(value = "state", interactive= False, visible= False)
             target_settings = gr.Text(value = "settings", interactive= False, visible= False)
             last_choice = gr.Number(value =-1, interactive= False, visible= False)
+            def show_draft_size(phases, target):
+                if phases not in DRAFT_PHASES or not target:
+                    return gr.update(visible=False)
+                width, height = drafts.dimensions(target)
+                return gr.update(visible=True, value=f"{drafts.preview_size(width, height)} preview → {target} final")
+
+            gr.on(triggers=[guidance_phases.change, resolution.change], fn=show_draft_size,
+                  inputs=[guidance_phases, resolution], outputs=[draft_size], show_progress="hidden", api_name=False)
             PP_spatial_upsampler_help_target = gr.State(PP_spatial_upsampler_help_target_id)
 
             resolution_group.input(fn=change_resolution_group, inputs=[state, resolution_group, resolution], outputs=[resolution], show_progress="hidden").then(fn=sync_resolution_mp, inputs=[state, resolution], outputs=[resolution_ratio, resolution_mp], show_progress="hidden")
@@ -14743,7 +14912,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             select_media_outputs = [last_choice, video_info, video_buttons_row, image_buttons_row, audio_buttons_row, mesh_buttons_row, world_buttons_row, app_buttons_row, deleted_video_buttons_row, deleted_audio_buttons_row, deleted_mesh_buttons_row, deleted_world_buttons_row, deleted_app_buttons_row, audio_postprocessing_tab, video_postprocessing_tab, audio_remuxing_tab, PP_temporal_upsampling, PP_temporal_upsampling_method, PP_temporal_upsampling_multiplier, PP_spatial_upsampling, PP_spatial_upsampling_method, PP_spatial_upsampling_ratio, *PP_spatial_upsampler_media_outputs, *PP_postprocessing_parameter_media_outputs, PP_film_grain_row, video_info_tabs, video_info_tab]
             media_imported = video_info_add_videos_btn.click(fn=add_videos_to_gallery, inputs=[state, output, last_choice, files_to_load], outputs=[gallery_tabs, current_gallery_tab, output, *strip_states, files_to_load, video_info_tabs, gallery_source])
             video_info_tabs.select(fn=set_video_info_tab, outputs=[video_info_tab], show_progress="hidden")
-            gallery_tab_selected = gallery_tabs.select(fn=set_gallery_tab, inputs=[state, video_info_tab], outputs=[current_gallery_tab, gallery_source, video_info_tabs, video_info_tab])
+            gallery_tab_selected = gallery_tabs.select(fn=set_gallery_tab, inputs=[state, video_info_tab, gr.State(bind_draft_selection is not None)], outputs=[current_gallery_tab, gallery_source, video_info_tabs, video_info_tab])
             media_info_options = [PP_spatial_upsampling, PP_spatial_postprocessing_parameters, PP_temporal_postprocessing_parameters, PP_spatial_upsampler_help_target, PP_temporal_upsampling, video_info_tab]
             # The shared gallery updates the panel after accepting the selection. Even a
             # page callback returning gr.skip() would briefly dim the previous item's info.
@@ -14816,6 +14985,8 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 from shared.deepy.hybrid_ui import bind_gallery_sync
                 shared_selection = bind_gallery_sync(_deepy_hybrid, state, refresh_gallery, [gallery_tabs, current_gallery_tab, output, last_choice, *strip_states, gen_info, generate_btn, add_to_queue_btn, current_gen_column, current_gen_buttons_row, queue_html, abort_btn, earlystop_btn, onemorewindow_btn, gen_info_accordion], gallery=output, strip_states=strip_states, main=main)
                 shared_selection.change(fn=select_shared_media, inputs=[shared_selection, state, current_gallery_tab, output, last_choice, *media_info_options], outputs=select_media_outputs, show_progress="hidden").then(fn=None, inputs=None, outputs=None, js=PROMPT_TOOLS_ATTACH_JS)
+                if bind_draft_selection:
+                    bind_draft_selection(shared_selection)
                 from shared.gradio import world_explorer
                 world_explorer.bind(state, lambda state_value: workspace_storage.output_config(server_config, state=state_value)['save_path'], get_model_def, get_model_handler, explore_world_outside_queue,
                                     server_config, lambda choices: update_config(server_config, server_config_filename, {"world_explorer": choices}), world_memory_profile)
@@ -15648,8 +15819,9 @@ def create_ui():
                         gr.Warning("Task to edit not found in queue. It might have been processed or deleted.")
                         state["editing_task_id"] = None
                         return default_return
-                    if _is_edit_task_params(task.get("params", {})):
-                        gr.Info("Post-processing tasks cannot be edited.")
+                    restriction = _queue_edit_restriction(task.get("params", {}))
+                    if restriction:
+                        gr.Info(restriction)
                         state["editing_task_id"] = None
                         return default_return
 
@@ -15985,6 +16157,7 @@ if __name__ == "__main__":
         server_name=server_name,
         server_port=server_port,
         share=args.share,
+        blocked_paths=[str(drafts.cache_root(server_config))],
         allowed_paths=list({save_path, image_save_path, audio_save_path, mesh_save_path, args.workspaces_dir or server_config.get('workspaces_dir') or os.path.join(wgp_root, 'workspaces'), "icons", os.path.join("shared", "gradio", "vendor")}),
     )
     close_application()

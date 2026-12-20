@@ -1430,396 +1430,437 @@ class LTX2:
         gen_state=None,
         input_video_is_hdr: bool = False,
         lora_dir: str | None = None,
+        draft_context=None,
         **kwargs,
     ):
         if self._interrupt:
             return None
-        joyai_context = None
-        joyai_memory_bank = None
-        joyai_store_mem_selectors = []
-        if self.model_def.get("joyai_echo", False):
-            from .joyai_echo import prepare_joyai_echo_context
-            joyai_context, joyai_memory_bank, joyai_store_mem_selectors, clear_joyai_control_inputs = prepare_joyai_echo_context(self, gen_state, custom_settings, video_guide, frame_window_options, fps, video_prompt_type, height, width, guide_phases, VAE_tile_size, window_no)
-            if clear_joyai_control_inputs:
-                input_frames = input_frames2 = input_masks = input_masks2 = None
-                video_prompt_type = ""
-        distill = self.model_def.get("ltx2_pipeline", "two_stage") == "distilled"
-        editanything = _is_editanything_model(self.model_def)
-        msr = self.model_def.get("ltx2_msr", False)
-        alpha_gen = self.model_def.get("ltx2_alpha_gen", False)
-        layout_to_render = self.model_def.get("ltx2_layout_to_render", False)
-        alpha_source = None
-        if alpha_gen:
-            alpha_source = input_frames
-            height, width = input_frames.shape[-2:]
-            if max(height, width) > 1920 or min(height, width) > 1088:
-                raise ValueError("Alpha Gen supports source videos up to 1920Ã—1088. Resize the source before loading it.")
-            frame_num = min(frame_num, input_frames.shape[1])
-            input_prompt = ""
-            guide_phases = 1
-            denoising_strength, masking_strength = 1.0, 0.0
-            input_frames = torch.nn.functional.pad(input_frames, (0, -width % 32, 0, -height % 32), mode="replicate")
-        ltx25 = self.base_model_type in {"ltx2_25_22B", "ltx2_25_22B_msr", "ltx2_25_22B_alpha_gen", "ltx2_25_22B_layout_to_render"}
-        main_ingredients = not (msr or layout_to_render) and _ltx2_main_ingredients_enabled(self.base_model_type, video_prompt_type)
-        output_frame_num = frame_num
-        msr_frame_count = 0
-        if msr and "I" in video_prompt_type and input_ref_images is not None:
-            msr_frame_count = _resolve_msr_reference_frame_count(
-                self.model_def,
-                custom_settings,
-                input_ref_images,
-                "K" in video_prompt_type,
+        from .ltx_pipelines import drafts
+        if draft_context is not None:
+            drafts.ExecutionPlan.resolve(False, draft_context)
+            drafts.check_supported(
+                model_family=self.base_model_type != "ltx2_25_22B",
+                joyai=self.model_def.get("joyai_echo", False),
+                editanything=_is_editanything_model(self.model_def),
+                control_video=input_frames is not None or input_frames2 is not None,
+                masks=input_masks is not None or input_masks2 is not None,
+                references=input_ref_images is not None,
+                outpainting=outpainting_dims is not None,
+                continuation=int(window_no or 1) > 1 or (input_video is not None and prefix_frames_count > 1),
+                image_mode=image_mode > 0,
+                hdr=VIDEO_PROMPT_HDR_OUTPUT_FLAG in video_prompt_type,
             )
-            if not ltx25:
-                frame_num = max(frame_num, msr_frame_count)
-
-        hdr_enabled = _ltx2_main_loras_compatible(self.base_model_type) and VIDEO_PROMPT_HDR_OUTPUT_FLAG in video_prompt_type
-        hdr_transform = self.model_def["ltx2_hdr_transform"] if hdr_enabled else None
-        input_video_is_hdr = bool(input_video_is_hdr)
-        hdr_scene_context = self._load_hdr_scene_context(lora_dir) if hdr_enabled else None
-        if hdr_enabled or alpha_gen:
-            NAG_scale = 1.0
-            audio_prompt_type = ""
-            input_waveform = None
-        audio_from_control_video = "2" in audio_prompt_type
-        image_start = _coerce_image_list(image_start)
-        image_end = _coerce_image_list(image_end)
-        if frames_to_inject is None:
-            frames_to_inject = []
-        if frames_relative_positions_list is None:
-            frames_relative_positions_list = []
-        elif isinstance(frames_relative_positions_list, (list, tuple)):
-            frames_relative_positions_list = list(frames_relative_positions_list)
-        else:
-            frames_relative_positions_list = [frames_relative_positions_list]
-        if image_start is None:
-            new_frames_to_inject = []
-            new_frames_relative_positions_list = []
-            for frame_to_inject, frame_relative_position in zip(frames_to_inject,frames_relative_positions_list):
-                if frame_relative_position == 0:
-                    image_start = frame_to_inject
-                else:
-                    new_frames_to_inject.append(frame_to_inject)
-                    new_frames_relative_positions_list.append(frame_relative_position)
-            frames_to_inject = new_frames_to_inject 
-            frames_relative_positions_list = new_frames_relative_positions_list
-
-        outpainting_dims = _normalize_outpainting_dims(outpainting_dims)
-        any_outpainting = outpainting_dims is not None and "V" in video_prompt_type
-        ltx2_inpainting = _ltx2_inpainting_enabled(video_prompt_type)
-        new_outpainting = any_outpainting and LTX2_OUTPAINTING_METHOD == 2
-        self_refiner_max_plans = self.model_def.get("self_refiner_max_plans", 1)
-        requested_outpaint_gamma_roundtrip = _ltx2_main_loras_compatible(self.base_model_type) and any_outpainting and LTX2_OUTPAINTING_METHOD == 1
-        if hdr_enabled:
-            requested_outpaint_gamma_roundtrip = False
-        if any_outpainting and LTX2_OUTPAINTING_METHOD == 1:
-            guide_phases = 1
-        if new_outpainting:
-            input_masks = _merge_ltx2_masks(input_masks, _build_outpainting_mask_cthw(input_frames, outpainting_dims))
-            input_masks2 = _merge_ltx2_masks(input_masks2, _build_outpainting_mask_cthw(input_frames2, outpainting_dims))
-        if ltx2_inpainting:
-            input_frames, input_masks = _apply_ltx2_inpaint_preprocess_dilation(input_frames, input_masks, LTX2_INPAINTING_PREPROCESS_MASK_DILATION)
-            input_frames2, input_masks2 = _apply_ltx2_inpaint_preprocess_dilation(input_frames2, input_masks2, LTX2_INPAINTING_PREPROCESS_MASK_DILATION)
-        use_outpaint_gamma_roundtrip = False
-        latent_stride = 8
-        if hasattr(self.pipeline, "pipeline_components"):
-            scale_factors = getattr(self.pipeline.pipeline_components, "video_scale_factors", None)
-            if scale_factors is not None:
-                latent_stride = int(getattr(scale_factors, "time", scale_factors[0]))
-        if image_mode > 0 and "V" in video_prompt_type and any(letter in video_prompt_type for letter in "PODE") and ((int(frame_num) - 1) // latent_stride + 1) <= 1:
-            frame_num = latent_stride + 1
-            print(f"[WAN2GP][LTX2] Expanding image pose/depth/edge control from one latent to two latents ({frame_num} frames) to allow denoised image generation.")
-
-        input_video_strength = max(0.0, min(1.0, input_video_strength))
-        if requested_outpaint_gamma_roundtrip:
-            conditioning_gamma_applied = _apply_gamma_to_media(image_start, LTX2_OUTPAINT_GAMMA)
-            conditioning_gamma_applied = _apply_gamma_to_media(image_end, LTX2_OUTPAINT_GAMMA) or conditioning_gamma_applied
-            if torch.is_tensor(input_video) and prefix_frames_count > 0:
-                conditioning_gamma_applied = _apply_gamma_to_media(input_video[:, :prefix_frames_count], LTX2_OUTPAINT_GAMMA) or conditioning_gamma_applied
-            for ref_image in frames_to_inject:
-                conditioning_gamma_applied = _apply_gamma_to_media(ref_image, LTX2_OUTPAINT_GAMMA) or conditioning_gamma_applied
-            if conditioning_gamma_applied:
-                print("[WAN2GP][LTX2] Applying full-frame gamma preprocessing for outpainting IC-LoRA conditioning images.")
-                use_outpaint_gamma_roundtrip = True
-        if "G" not in video_prompt_type:
-            denoising_strength = 1.0
-            masking_strength = 0.0
-        if ltx2_inpainting or new_outpainting:
-            masking_strength = 0.0
-        if hdr_enabled and torch.is_tensor(input_video) and (input_video_is_hdr or hdr_transform == "acescct"):
-            to_working_space = hdr_linear_to_vae_range if input_video_is_hdr else sdr_to_vae_range
-            input_video = to_working_space(input_video, transform=hdr_transform, channel_dim=0).to(dtype=input_video.dtype)
-        control_strength = denoising_strength
-        ic_lora_downscale_factor = None
-        ic_lora_downscale_factor = _infer_ic_lora_downscale_factor(loras_selected)
-        video_conditioning_downscale_factor = ic_lora_downscale_factor or 1
-        if video_conditioning_downscale_factor > 1 and ((int(frame_num) - 1) // latent_stride + 1) <= 1:
-            print("[WAN2GP][LTX2] Disabling downscaled control conditioning for single-latent-frame generation.")
-            video_conditioning_downscale_factor = 1
-         # merge_conditioning_and_guide = False
-        has_prefix_frames = input_video is not None 
-        is_start_image_only = image_start is not None and (not has_prefix_frames or prefix_frames_count <= 1)
-        merge_conditioning_and_guide = continuous_conditioning_and_guide = False
-        video_conditioning = None
-        frozen_control_video = None
-        masking_source = None
-        if input_frames is not None or input_frames2 is not None:
-            if audio_from_control_video:
-                frozen_control_video = _build_frozen_control_video(input_frames, input_video, frame_num, prefix_frames_count, latent_stride)
-                frame_num = int(frozen_control_video.shape[1])
-            else:
-                # continuous_conditioning_and_guide = has_prefix_frames and (ic_lora_downscale_factor or 1) == 1 and not is_start_image_only
-                # merge_conditioning_and_guide = has_prefix_frames and any_outpainting
-                continuous_conditioning_and_guide = has_prefix_frames and any_outpainting
-                skip_first_guide_latent = has_prefix_frames and (not is_start_image_only) and not (merge_conditioning_and_guide or continuous_conditioning_and_guide)
-                if requested_outpaint_gamma_roundtrip:
-                    control_tensor = input_frames if input_frames is not None else input_frames2
-                    control_rect = None if control_tensor is None else _get_outpainting_inner_rect(control_tensor.shape[-2], control_tensor.shape[-1], outpainting_dims)
-                    if control_rect is not None and _apply_gamma_to_video_rect(control_tensor, control_rect, LTX2_OUTPAINT_GAMMA):
-                        print("[WAN2GP][LTX2] Applying preserved-area gamma preprocessing for outpainting IC-LoRA control video.")
-                        use_outpaint_gamma_roundtrip = True
-
-                control_start_frame = prefix_frames_count
-                if merge_conditioning_and_guide or continuous_conditioning_and_guide:
-                    if prefix_frames_count == 1:
-                        input_frames[:, 0] = input_video[:, 0]
-                        if new_outpainting and input_masks is not None:
-                            input_masks[:, 0] = 0
-                    else:
-                        input_frames = torch.concat( [input_video[:, :prefix_frames_count],  input_frames[:, 1:]], dim=1)
-                        if new_outpainting and input_masks is not None:
-                            input_masks = torch.concat([torch.zeros_like(input_video[:1, :prefix_frames_count], dtype=input_masks.dtype, device=input_masks.device), input_masks[:, 1:]], dim=1)
-                    if continuous_conditioning_and_guide:
-                        control_start_frame = -prefix_frames_count
-                    else:
-                        prefix_frames_count = 0
-                        control_start_frame =  0
-                    input_video = None
-                elif skip_first_guide_latent:
-                    control_start_frame = -prefix_frames_count
-
-                if LTX2_PAD_MASKED_CONTROL_VIDEO_TAIL and new_outpainting:
-                    target_control_frames = int(frame_num) - int(control_start_frame) if control_start_frame > 0 else int(frame_num)
-                    input_frames, input_masks = _pad_ltx2_masked_control_video_tail(input_frames, input_masks, target_control_frames)
-                    input_frames2, input_masks2 = _pad_ltx2_masked_control_video_tail(input_frames2, input_masks2, target_control_frames)
-
-                conditioning_entries = []
-                for control_frames in (input_frames, input_frames2):
-                    if control_frames is not None:
-                        conditioning_entries.append((UInt8Guide(control_frames) if control_frames.dtype == torch.uint8 else control_frames, control_start_frame, control_strength))
-                if conditioning_entries:
-                    video_conditioning = conditioning_entries
-                if masking_strength > 0.0:
-                    if input_masks is not None and input_frames is not None:
-                        masking_source = {
-                            "video": UInt8Guide(input_frames) if input_frames.dtype == torch.uint8 else input_frames,
-                            "mask": input_masks,
-                            "start_frame": control_start_frame,
-                        }
-                    elif input_masks2 is not None and input_frames2 is not None:
-                        masking_source = {
-                            "video": UInt8Guide(input_frames2) if input_frames2.dtype == torch.uint8 else input_frames2,
-                            "mask": input_masks2,
-                            "start_frame": control_start_frame,
-                        }
-
-        force_stage2_ref_video_conditioning = False
-        if msr and "I" in video_prompt_type and input_ref_images is not None:
-            if ltx25:
-                from .msr import MSRReferenceImages, load_slot_embeddings
-
-                slots = load_slot_embeddings(fl.locate_file(self.model_def["ltx2_msr_slot_embeddings_file"]))
-                refs = list(input_ref_images) if isinstance(input_ref_images, (list, tuple)) else [input_ref_images]
-                if "K" in video_prompt_type:
-                    refs = refs[1:] + refs[:1]
-                frames = [_msr_ref_image_to_frame(ref, int(width), int(height)) for ref in refs]
-                video_conditioning = MSRReferenceImages(frames, slots, msr_frame_count, control_strength)
-            else:
-                ref_video = _build_msr_reference_video(
-                    input_ref_images,
-                    msr_frame_count,
-                    int(width),
-                    int(height),
-                    "K" in video_prompt_type,
-                    _is_msr_v2_model_def(self.model_def),
-                )
-                if video_conditioning is None:
-                    video_conditioning = []
-                video_conditioning.append((ref_video, 0, control_strength))
-            force_stage2_ref_video_conditioning = True
-        elif main_ingredients and "I" in video_prompt_type and input_ref_images is not None:
-            ref_frame_count = int(frame_num)
-            ref_video = _duplicate_ref_image_as_video(input_ref_images, ref_frame_count)
-            if ref_video is not None:
-                if video_conditioning is None:
-                    video_conditioning = []
-                video_conditioning.append((ref_video, 0, control_strength))
-                force_stage2_ref_video_conditioning = True
-        elif not (editanything or layout_to_render) and "I" in video_prompt_type and "F" not in video_prompt_type and "K" not in video_prompt_type and input_ref_images is not None:
-            ref_frame_count = self.model_def.get("ltx2_ic_lora_ref_video_frames", 1)
-            ref_video = _duplicate_ref_image_as_video(input_ref_images, ref_frame_count)
-            if ref_video is not None:
-                if video_conditioning is None:
-                    video_conditioning = []
-                video_conditioning.append((ref_video, 0, control_strength))
-
-        latent_conditioning_stage2 = None
-
-        images = []
-        guiding_images = []
-        guiding_images_stage2 = []
-        images_stage2 = []
-        if layout_to_render:
-            # The appearance is an appended keyframe at -1, never a replacement
-            # of the first generated latent. Both passes receive the same guide.
-            entry = (input_ref_images[0], -1, input_video_strength, "lanczos", True)
-            guiding_images.append(entry)
-            guiding_images_stage2.append(entry)
-            force_stage2_ref_video_conditioning = True
-        stage2_override = False
-
-        def _append_prefix_entries(target_list, extra_list=None):
-            if input_video is None or is_start_image_only:
-                return
-            frame_count = min(prefix_frames_count, input_video.shape[1])
-            if frame_count <= 0:
-                return
-            entry = (input_video[:, :frame_count].permute(1, 2, 3, 0), 0, input_video_strength)
-            target_list.append(entry)
-            if extra_list is not None:
-                extra_list.append(entry)
-
-        def _append_injected_ref_entries(target_list, extra_list=None):
-            injected_ref_count = min(len(frames_to_inject), len(frames_relative_positions_list))
-            for ref_image, frame_idx in zip(frames_to_inject[:injected_ref_count], frames_relative_positions_list[:injected_ref_count]):
-                entry = (ref_image, int(frame_idx), input_video_strength, "lanczos")
-                target_list.append(entry)
-                if extra_list is not None:
-                    extra_list.append(entry)
-
-        if image_start is None:
-            _append_prefix_entries(images, images_stage2)
-        else:
-            entry = (image_start, _to_latent_index(0, latent_stride), input_video_strength, "lanczos")
-            images.append(entry)
-            images_stage2.append(entry)
-
-        if image_end is not None:
-            entry = (image_end, output_frame_num - 1 if image_end_frame_position is None else int(image_end_frame_position), input_video_strength)
-            guiding_images.append(entry)
-            guiding_images_stage2.append(entry)
-
-        _append_injected_ref_entries(guiding_images, guiding_images_stage2)
-
-        tiling_config = _build_tiling_config(VAE_tile_size, fps, self.vae.tile_latents)
+            guide_phases = 2
         def interrupt_check():
             if callback is not None:
                 callback(-1, None, False, True)
             return self._interrupt
-        text_connectors = text_connectors or getattr(self, "_text_connectors", None)
-        editanything_ref_images = input_ref_images if editanything else None
-
-        audio_conditionings = None
-        audio_conditionings_stage2 = None
-        audio_identity_guidance_scale = 0.0
-        if input_waveform is not None:
-            if audio_scale is None:
-                audio_scale = 1.0
-            audio_strength = max(0.0, min(1.0, float(audio_scale)))
-            if audio_strength > 0.0:
-                if self._interrupt:
-                    return None
-                waveform, waveform_sample_rate =  torch.from_numpy(input_waveform), input_waveform_sample_rate
-                if self._interrupt:
-                    return None
-                if waveform.ndim == 1:
-                    waveform = waveform.unsqueeze(0).unsqueeze(0)
-                elif waveform.ndim == 2:
-                    waveform = waveform.T.unsqueeze(0)
-                target_channels = int(getattr(self.audio_encoder, "in_channels", waveform.shape[1]))
-                if target_channels <= 0:
-                    target_channels = waveform.shape[1]
-                if waveform.shape[1] != target_channels:
-                    if waveform.shape[1] == 1 and target_channels > 1:
-                        waveform = waveform.repeat(1, target_channels, 1)
-                    elif target_channels == 1:
-                        waveform = waveform.mean(dim=1, keepdim=True)
-                    else:
-                        waveform = waveform[:, :target_channels, :]
-                        if waveform.shape[1] < target_channels:
-                            pad_channels = target_channels - waveform.shape[1]
-                            pad = waveform.new_zeros((waveform.shape[0], pad_channels, waveform.shape[2]))
-                            waveform = torch.cat([waveform, pad], dim=1)
-
-                waveform = waveform.to(device="cpu", dtype=torch.float32)
-                if "1" in audio_prompt_type:
-                    max_samples = int(round(float(waveform_sample_rate) * LTX2_ID_LORA_MAX_REFERENCE_SECONDS))
-                    waveform = waveform[:, :, :max_samples]
-                audio_processor = AudioProcessor(
-                    sample_rate=self.audio_encoder.sample_rate,
-                    mel_bins=self.audio_encoder.mel_bins,
-                    mel_hop_length=self.audio_encoder.mel_hop_length,
-                    n_fft=self.audio_encoder.n_fft,
-                    device=self.device,
+        if draft_context is not None and draft_context.mode in {"finalize", "preview"}:
+            # Restored jobs have scalar settings only; all conditioning is in the handoff.
+            joyai_context = joyai_memory_bank = None
+            joyai_store_mem_selectors = []
+            distill = self.model_def.get("ltx2_pipeline", "two_stage") == "distilled"
+            editanything = msr = alpha_gen = layout_to_render = False
+            ltx25 = True
+            hdr_enabled = False
+            hdr_transform = hdr_scene_context = None
+            output_frame_num = frame_num
+            self_refiner_max_plans = self.model_def.get("self_refiner_max_plans", 1)
+            new_outpainting = ltx2_inpainting = is_start_image_only = False
+            continuous_conditioning_and_guide = False
+            use_outpaint_gamma_roundtrip = False
+            video_conditioning_downscale_factor = 1
+            video_conditioning = frozen_control_video = masking_source = None
+            latent_conditioning_stage2 = None
+            images, guiding_images, guiding_images_stage2, images_stage2 = [], [], [], []
+            stage2_override = force_stage2_ref_video_conditioning = False
+            audio_conditionings = audio_conditionings_stage2 = None
+            audio_identity_guidance_scale = 0.0
+            editanything_ref_images = None
+            tiling_config = _build_tiling_config(VAE_tile_size, fps, self.vae.tile_latents)
+        else:
+            joyai_context = None
+            joyai_memory_bank = None
+            joyai_store_mem_selectors = []
+            if self.model_def.get("joyai_echo", False):
+                from .joyai_echo import prepare_joyai_echo_context
+                joyai_context, joyai_memory_bank, joyai_store_mem_selectors, clear_joyai_control_inputs = prepare_joyai_echo_context(self, gen_state, custom_settings, video_guide, frame_window_options, fps, video_prompt_type, height, width, guide_phases, VAE_tile_size, window_no)
+                if clear_joyai_control_inputs:
+                    input_frames = input_frames2 = input_masks = input_masks2 = None
+                    video_prompt_type = ""
+            distill = self.model_def.get("ltx2_pipeline", "two_stage") == "distilled"
+            editanything = _is_editanything_model(self.model_def)
+            msr = self.model_def.get("ltx2_msr", False)
+            alpha_gen = self.model_def.get("ltx2_alpha_gen", False)
+            layout_to_render = self.model_def.get("ltx2_layout_to_render", False)
+            alpha_source = None
+            if alpha_gen:
+                alpha_source = input_frames
+                height, width = input_frames.shape[-2:]
+                if max(height, width) > 1920 or min(height, width) > 1088:
+                    raise ValueError("Alpha Gen supports source videos up to 1920Ã—1088. Resize the source before loading it.")
+                frame_num = min(frame_num, input_frames.shape[1])
+                input_prompt = ""
+                guide_phases = 1
+                denoising_strength, masking_strength = 1.0, 0.0
+                input_frames = torch.nn.functional.pad(input_frames, (0, -width % 32, 0, -height % 32), mode="replicate")
+            ltx25 = self.base_model_type in {"ltx2_25_22B", "ltx2_25_22B_msr", "ltx2_25_22B_alpha_gen", "ltx2_25_22B_layout_to_render"}
+            main_ingredients = not (msr or layout_to_render) and _ltx2_main_ingredients_enabled(self.base_model_type, video_prompt_type)
+            output_frame_num = frame_num
+            msr_frame_count = 0
+            if msr and "I" in video_prompt_type and input_ref_images is not None:
+                msr_frame_count = _resolve_msr_reference_frame_count(
+                    self.model_def,
+                    custom_settings,
+                    input_ref_images,
+                    "K" in video_prompt_type,
                 )
-                skip_audio_conditioning = False
-                waveform_sample_rate = int(waveform_sample_rate or 0)
-                input_samples = int(waveform.shape[-1])
-                if "1" not in audio_prompt_type and audio_processor.waveform_too_short_for_mel(waveform, waveform_sample_rate):
-                    print(f"[WAN2GP][LTX2] Audio conditioning is too short for mel encoding ({input_samples} samples at {waveform_sample_rate} Hz); disabling it so audio frames are denoised.")
-                    skip_audio_conditioning = True
-                if not skip_audio_conditioning:
-                    audio_processor = audio_processor.to(waveform.device)
-                    mel = audio_processor.waveform_to_mel(waveform, waveform_sample_rate)
-                    if self._interrupt:
-                        return None
-                    audio_params = next(self.audio_encoder.parameters(), None)
-                    audio_device = audio_params.device if audio_params is not None else self.device
-                    audio_dtype = audio_params.dtype if audio_params is not None else self.dtype
-                    mel = mel.to(device=audio_device, dtype=audio_dtype)
-                    with torch.inference_mode():
-                        audio_latent = self.audio_encoder(mel)
-                    if self._interrupt:
-                        return None
-                    audio_downsample = getattr(
-                        getattr(self.audio_encoder, "patchifier", None),
-                        "audio_latent_downsample_factor",
-                        4,
-                    )
-                    audio_latent = audio_latent.to(device=self.device, dtype=self.dtype)
-                    if audio_conditioning_end is not None and "1" not in audio_prompt_type:
-                        # Keep the reliable prefix fixed; the remaining target tokens retain their noise.
-                        token_seconds = self.audio_encoder.mel_hop_length * audio_downsample / self.audio_encoder.sample_rate
-                        prefix_tokens = max(0, math.floor(audio_conditioning_end / token_seconds + 1e-9))
-                        audio_latent = audio_latent[:, :, :prefix_tokens, :]
-                    if "1" in audio_prompt_type:
-                        audio_conditionings = [AudioConditionByReferenceLatent(audio_latent)]
-                        audio_conditionings_stage2 = []
-                        audio_identity_guidance_scale = LTX2_ID_LORA_GUIDANCE_SCALE
+                if not ltx25:
+                    frame_num = max(frame_num, msr_frame_count)
+
+            hdr_enabled = _ltx2_main_loras_compatible(self.base_model_type) and VIDEO_PROMPT_HDR_OUTPUT_FLAG in video_prompt_type
+            hdr_transform = self.model_def["ltx2_hdr_transform"] if hdr_enabled else None
+            input_video_is_hdr = bool(input_video_is_hdr)
+            hdr_scene_context = self._load_hdr_scene_context(lora_dir) if hdr_enabled else None
+            if hdr_enabled or alpha_gen:
+                NAG_scale = 1.0
+                audio_prompt_type = ""
+                input_waveform = None
+            audio_from_control_video = "2" in audio_prompt_type
+            image_start = _coerce_image_list(image_start)
+            image_end = _coerce_image_list(image_end)
+            if frames_to_inject is None:
+                frames_to_inject = []
+            if frames_relative_positions_list is None:
+                frames_relative_positions_list = []
+            elif isinstance(frames_relative_positions_list, (list, tuple)):
+                frames_relative_positions_list = list(frames_relative_positions_list)
+            else:
+                frames_relative_positions_list = [frames_relative_positions_list]
+            if image_start is None:
+                new_frames_to_inject = []
+                new_frames_relative_positions_list = []
+                for frame_to_inject, frame_relative_position in zip(frames_to_inject,frames_relative_positions_list):
+                    if frame_relative_position == 0:
+                        image_start = frame_to_inject
                     else:
-                        target_shape = AudioLatentShape.from_video_pixel_shape(
-                            VideoPixelShape(
-                                batch=audio_latent.shape[0],
-                                frames=int(frame_num),
-                                width=1,
-                                height=1,
-                                fps=float(fps),
-                            ),
-                            channels=audio_latent.shape[1],
-                            mel_bins=audio_latent.shape[3],
-                            sample_rate=self.audio_encoder.sample_rate,
-                            hop_length=self.audio_encoder.mel_hop_length,
-                            audio_latent_downsample_factor=audio_downsample,
-                        )
-                        target_frames = target_shape.frames
-                        if audio_latent.shape[2] == 0:
-                            audio_conditionings = None
-                        elif audio_latent.shape[2] < target_frames:
-                            audio_conditionings = [AudioConditionByLatentPrefix(audio_latent)]
+                        new_frames_to_inject.append(frame_to_inject)
+                        new_frames_relative_positions_list.append(frame_relative_position)
+                frames_to_inject = new_frames_to_inject
+                frames_relative_positions_list = new_frames_relative_positions_list
+
+            outpainting_dims = _normalize_outpainting_dims(outpainting_dims)
+            any_outpainting = outpainting_dims is not None and "V" in video_prompt_type
+            ltx2_inpainting = _ltx2_inpainting_enabled(video_prompt_type)
+            new_outpainting = any_outpainting and LTX2_OUTPAINTING_METHOD == 2
+            self_refiner_max_plans = self.model_def.get("self_refiner_max_plans", 1)
+            requested_outpaint_gamma_roundtrip = _ltx2_main_loras_compatible(self.base_model_type) and any_outpainting and LTX2_OUTPAINTING_METHOD == 1
+            if hdr_enabled:
+                requested_outpaint_gamma_roundtrip = False
+            if any_outpainting and LTX2_OUTPAINTING_METHOD == 1:
+                guide_phases = 1
+            if new_outpainting:
+                input_masks = _merge_ltx2_masks(input_masks, _build_outpainting_mask_cthw(input_frames, outpainting_dims))
+                input_masks2 = _merge_ltx2_masks(input_masks2, _build_outpainting_mask_cthw(input_frames2, outpainting_dims))
+            if ltx2_inpainting:
+                input_frames, input_masks = _apply_ltx2_inpaint_preprocess_dilation(input_frames, input_masks, LTX2_INPAINTING_PREPROCESS_MASK_DILATION)
+                input_frames2, input_masks2 = _apply_ltx2_inpaint_preprocess_dilation(input_frames2, input_masks2, LTX2_INPAINTING_PREPROCESS_MASK_DILATION)
+            use_outpaint_gamma_roundtrip = False
+            latent_stride = 8
+            if hasattr(self.pipeline, "pipeline_components"):
+                scale_factors = getattr(self.pipeline.pipeline_components, "video_scale_factors", None)
+                if scale_factors is not None:
+                    latent_stride = int(getattr(scale_factors, "time", scale_factors[0]))
+            if image_mode > 0 and "V" in video_prompt_type and any(letter in video_prompt_type for letter in "PODE") and ((int(frame_num) - 1) // latent_stride + 1) <= 1:
+                frame_num = latent_stride + 1
+                print(f"[WAN2GP][LTX2] Expanding image pose/depth/edge control from one latent to two latents ({frame_num} frames) to allow denoised image generation.")
+
+            input_video_strength = max(0.0, min(1.0, input_video_strength))
+            if requested_outpaint_gamma_roundtrip:
+                conditioning_gamma_applied = _apply_gamma_to_media(image_start, LTX2_OUTPAINT_GAMMA)
+                conditioning_gamma_applied = _apply_gamma_to_media(image_end, LTX2_OUTPAINT_GAMMA) or conditioning_gamma_applied
+                if torch.is_tensor(input_video) and prefix_frames_count > 0:
+                    conditioning_gamma_applied = _apply_gamma_to_media(input_video[:, :prefix_frames_count], LTX2_OUTPAINT_GAMMA) or conditioning_gamma_applied
+                for ref_image in frames_to_inject:
+                    conditioning_gamma_applied = _apply_gamma_to_media(ref_image, LTX2_OUTPAINT_GAMMA) or conditioning_gamma_applied
+                if conditioning_gamma_applied:
+                    print("[WAN2GP][LTX2] Applying full-frame gamma preprocessing for outpainting IC-LoRA conditioning images.")
+                    use_outpaint_gamma_roundtrip = True
+            if "G" not in video_prompt_type:
+                denoising_strength = 1.0
+                masking_strength = 0.0
+            if ltx2_inpainting or new_outpainting:
+                masking_strength = 0.0
+            if hdr_enabled and torch.is_tensor(input_video) and (input_video_is_hdr or hdr_transform == "acescct"):
+                to_working_space = hdr_linear_to_vae_range if input_video_is_hdr else sdr_to_vae_range
+                input_video = to_working_space(input_video, transform=hdr_transform, channel_dim=0).to(dtype=input_video.dtype)
+            control_strength = denoising_strength
+            ic_lora_downscale_factor = None
+            ic_lora_downscale_factor = _infer_ic_lora_downscale_factor(loras_selected)
+            video_conditioning_downscale_factor = ic_lora_downscale_factor or 1
+            if video_conditioning_downscale_factor > 1 and ((int(frame_num) - 1) // latent_stride + 1) <= 1:
+                print("[WAN2GP][LTX2] Disabling downscaled control conditioning for single-latent-frame generation.")
+                video_conditioning_downscale_factor = 1
+             # merge_conditioning_and_guide = False
+            has_prefix_frames = input_video is not None
+            is_start_image_only = image_start is not None and (not has_prefix_frames or prefix_frames_count <= 1)
+            merge_conditioning_and_guide = continuous_conditioning_and_guide = False
+            video_conditioning = None
+            frozen_control_video = None
+            masking_source = None
+            if input_frames is not None or input_frames2 is not None:
+                if audio_from_control_video:
+                    frozen_control_video = _build_frozen_control_video(input_frames, input_video, frame_num, prefix_frames_count, latent_stride)
+                    frame_num = int(frozen_control_video.shape[1])
+                else:
+                    # continuous_conditioning_and_guide = has_prefix_frames and (ic_lora_downscale_factor or 1) == 1 and not is_start_image_only
+                    # merge_conditioning_and_guide = has_prefix_frames and any_outpainting
+                    continuous_conditioning_and_guide = has_prefix_frames and any_outpainting
+                    skip_first_guide_latent = has_prefix_frames and (not is_start_image_only) and not (merge_conditioning_and_guide or continuous_conditioning_and_guide)
+                    if requested_outpaint_gamma_roundtrip:
+                        control_tensor = input_frames if input_frames is not None else input_frames2
+                        control_rect = None if control_tensor is None else _get_outpainting_inner_rect(control_tensor.shape[-2], control_tensor.shape[-1], outpainting_dims)
+                        if control_rect is not None and _apply_gamma_to_video_rect(control_tensor, control_rect, LTX2_OUTPAINT_GAMMA):
+                            print("[WAN2GP][LTX2] Applying preserved-area gamma preprocessing for outpainting IC-LoRA control video.")
+                            use_outpaint_gamma_roundtrip = True
+
+                    control_start_frame = prefix_frames_count
+                    if merge_conditioning_and_guide or continuous_conditioning_and_guide:
+                        if prefix_frames_count == 1:
+                            input_frames[:, 0] = input_video[:, 0]
+                            if new_outpainting and input_masks is not None:
+                                input_masks[:, 0] = 0
                         else:
-                            if audio_latent.shape[2] > target_frames:
-                                audio_latent = audio_latent[:, :, :target_frames, :]
-                            audio_conditionings = [AudioConditionByLatent(audio_latent, audio_strength)]
+                            input_frames = torch.concat( [input_video[:, :prefix_frames_count],  input_frames[:, 1:]], dim=1)
+                            if new_outpainting and input_masks is not None:
+                                input_masks = torch.concat([torch.zeros_like(input_video[:1, :prefix_frames_count], dtype=input_masks.dtype, device=input_masks.device), input_masks[:, 1:]], dim=1)
+                        if continuous_conditioning_and_guide:
+                            control_start_frame = -prefix_frames_count
+                        else:
+                            prefix_frames_count = 0
+                            control_start_frame =  0
+                        input_video = None
+                    elif skip_first_guide_latent:
+                        control_start_frame = -prefix_frames_count
+
+                    if LTX2_PAD_MASKED_CONTROL_VIDEO_TAIL and new_outpainting:
+                        target_control_frames = int(frame_num) - int(control_start_frame) if control_start_frame > 0 else int(frame_num)
+                        input_frames, input_masks = _pad_ltx2_masked_control_video_tail(input_frames, input_masks, target_control_frames)
+                        input_frames2, input_masks2 = _pad_ltx2_masked_control_video_tail(input_frames2, input_masks2, target_control_frames)
+
+                    conditioning_entries = []
+                    for control_frames in (input_frames, input_frames2):
+                        if control_frames is not None:
+                            conditioning_entries.append((UInt8Guide(control_frames) if control_frames.dtype == torch.uint8 else control_frames, control_start_frame, control_strength))
+                    if conditioning_entries:
+                        video_conditioning = conditioning_entries
+                    if masking_strength > 0.0:
+                        if input_masks is not None and input_frames is not None:
+                            masking_source = {
+                                "video": UInt8Guide(input_frames) if input_frames.dtype == torch.uint8 else input_frames,
+                                "mask": input_masks,
+                                "start_frame": control_start_frame,
+                            }
+                        elif input_masks2 is not None and input_frames2 is not None:
+                            masking_source = {
+                                "video": UInt8Guide(input_frames2) if input_frames2.dtype == torch.uint8 else input_frames2,
+                                "mask": input_masks2,
+                                "start_frame": control_start_frame,
+                            }
+
+            force_stage2_ref_video_conditioning = False
+            if msr and "I" in video_prompt_type and input_ref_images is not None:
+                if ltx25:
+                    from .msr import MSRReferenceImages, load_slot_embeddings
+
+                    slots = load_slot_embeddings(fl.locate_file(self.model_def["ltx2_msr_slot_embeddings_file"]))
+                    refs = list(input_ref_images) if isinstance(input_ref_images, (list, tuple)) else [input_ref_images]
+                    if "K" in video_prompt_type:
+                        refs = refs[1:] + refs[:1]
+                    frames = [_msr_ref_image_to_frame(ref, int(width), int(height)) for ref in refs]
+                    video_conditioning = MSRReferenceImages(frames, slots, msr_frame_count, control_strength)
+                else:
+                    ref_video = _build_msr_reference_video(
+                        input_ref_images,
+                        msr_frame_count,
+                        int(width),
+                        int(height),
+                        "K" in video_prompt_type,
+                        _is_msr_v2_model_def(self.model_def),
+                    )
+                    if video_conditioning is None:
+                        video_conditioning = []
+                    video_conditioning.append((ref_video, 0, control_strength))
+                force_stage2_ref_video_conditioning = True
+            elif main_ingredients and "I" in video_prompt_type and input_ref_images is not None:
+                ref_frame_count = int(frame_num)
+                ref_video = _duplicate_ref_image_as_video(input_ref_images, ref_frame_count)
+                if ref_video is not None:
+                    if video_conditioning is None:
+                        video_conditioning = []
+                    video_conditioning.append((ref_video, 0, control_strength))
+                    force_stage2_ref_video_conditioning = True
+            elif not (editanything or layout_to_render) and "I" in video_prompt_type and "F" not in video_prompt_type and "K" not in video_prompt_type and input_ref_images is not None:
+                ref_frame_count = self.model_def.get("ltx2_ic_lora_ref_video_frames", 1)
+                ref_video = _duplicate_ref_image_as_video(input_ref_images, ref_frame_count)
+                if ref_video is not None:
+                    if video_conditioning is None:
+                        video_conditioning = []
+                    video_conditioning.append((ref_video, 0, control_strength))
+
+            latent_conditioning_stage2 = None
+
+            images = []
+            guiding_images = []
+            guiding_images_stage2 = []
+            images_stage2 = []
+            if layout_to_render:
+                # The appearance is an appended keyframe at -1, never a replacement
+                # of the first generated latent. Both passes receive the same guide.
+                entry = (input_ref_images[0], -1, input_video_strength, "lanczos", True)
+                guiding_images.append(entry)
+                guiding_images_stage2.append(entry)
+                force_stage2_ref_video_conditioning = True
+            stage2_override = False
+
+            def _append_prefix_entries(target_list, extra_list=None):
+                if input_video is None or is_start_image_only:
+                    return
+                frame_count = min(prefix_frames_count, input_video.shape[1])
+                if frame_count <= 0:
+                    return
+                entry = (input_video[:, :frame_count].permute(1, 2, 3, 0), 0, input_video_strength)
+                target_list.append(entry)
+                if extra_list is not None:
+                    extra_list.append(entry)
+
+            def _append_injected_ref_entries(target_list, extra_list=None):
+                injected_ref_count = min(len(frames_to_inject), len(frames_relative_positions_list))
+                for ref_image, frame_idx in zip(frames_to_inject[:injected_ref_count], frames_relative_positions_list[:injected_ref_count]):
+                    entry = (ref_image, int(frame_idx), input_video_strength, "lanczos")
+                    target_list.append(entry)
+                    if extra_list is not None:
+                        extra_list.append(entry)
+
+            if image_start is None:
+                _append_prefix_entries(images, images_stage2)
+            else:
+                entry = (image_start, _to_latent_index(0, latent_stride), input_video_strength, "lanczos")
+                images.append(entry)
+                images_stage2.append(entry)
+
+            if image_end is not None:
+                entry = (image_end, output_frame_num - 1 if image_end_frame_position is None else int(image_end_frame_position), input_video_strength)
+                guiding_images.append(entry)
+                guiding_images_stage2.append(entry)
+
+            _append_injected_ref_entries(guiding_images, guiding_images_stage2)
+
+            tiling_config = _build_tiling_config(VAE_tile_size, fps, self.vae.tile_latents)
+            text_connectors = text_connectors or getattr(self, "_text_connectors", None)
+            editanything_ref_images = input_ref_images if editanything else None
+
+            audio_conditionings = None
+            audio_conditionings_stage2 = None
+            audio_identity_guidance_scale = 0.0
+            if input_waveform is not None:
+                if audio_scale is None:
+                    audio_scale = 1.0
+                audio_strength = max(0.0, min(1.0, float(audio_scale)))
+                if audio_strength > 0.0:
+                    if self._interrupt:
+                        return None
+                    waveform, waveform_sample_rate =  torch.from_numpy(input_waveform), input_waveform_sample_rate
+                    if self._interrupt:
+                        return None
+                    if waveform.ndim == 1:
+                        waveform = waveform.unsqueeze(0).unsqueeze(0)
+                    elif waveform.ndim == 2:
+                        waveform = waveform.T.unsqueeze(0)
+                    target_channels = int(getattr(self.audio_encoder, "in_channels", waveform.shape[1]))
+                    if target_channels <= 0:
+                        target_channels = waveform.shape[1]
+                    if waveform.shape[1] != target_channels:
+                        if waveform.shape[1] == 1 and target_channels > 1:
+                            waveform = waveform.repeat(1, target_channels, 1)
+                        elif target_channels == 1:
+                            waveform = waveform.mean(dim=1, keepdim=True)
+                        else:
+                            waveform = waveform[:, :target_channels, :]
+                            if waveform.shape[1] < target_channels:
+                                pad_channels = target_channels - waveform.shape[1]
+                                pad = waveform.new_zeros((waveform.shape[0], pad_channels, waveform.shape[2]))
+                                waveform = torch.cat([waveform, pad], dim=1)
+
+                    waveform = waveform.to(device="cpu", dtype=torch.float32)
+                    if "1" in audio_prompt_type:
+                        max_samples = int(round(float(waveform_sample_rate) * LTX2_ID_LORA_MAX_REFERENCE_SECONDS))
+                        waveform = waveform[:, :, :max_samples]
+                    audio_processor = AudioProcessor(
+                        sample_rate=self.audio_encoder.sample_rate,
+                        mel_bins=self.audio_encoder.mel_bins,
+                        mel_hop_length=self.audio_encoder.mel_hop_length,
+                        n_fft=self.audio_encoder.n_fft,
+                        device=self.device,
+                    )
+                    skip_audio_conditioning = False
+                    waveform_sample_rate = int(waveform_sample_rate or 0)
+                    input_samples = int(waveform.shape[-1])
+                    if "1" not in audio_prompt_type and audio_processor.waveform_too_short_for_mel(waveform, waveform_sample_rate):
+                        print(f"[WAN2GP][LTX2] Audio conditioning is too short for mel encoding ({input_samples} samples at {waveform_sample_rate} Hz); disabling it so audio frames are denoised.")
+                        skip_audio_conditioning = True
+                    if not skip_audio_conditioning:
+                        audio_processor = audio_processor.to(waveform.device)
+                        mel = audio_processor.waveform_to_mel(waveform, waveform_sample_rate)
+                        if self._interrupt:
+                            return None
+                        audio_params = next(self.audio_encoder.parameters(), None)
+                        audio_device = audio_params.device if audio_params is not None else self.device
+                        audio_dtype = audio_params.dtype if audio_params is not None else self.dtype
+                        mel = mel.to(device=audio_device, dtype=audio_dtype)
+                        with torch.inference_mode():
+                            audio_latent = self.audio_encoder(mel)
+                        if self._interrupt:
+                            return None
+                        audio_downsample = getattr(
+                            getattr(self.audio_encoder, "patchifier", None),
+                            "audio_latent_downsample_factor",
+                            4,
+                        )
+                        audio_latent = audio_latent.to(device=self.device, dtype=self.dtype)
+                        if audio_conditioning_end is not None and "1" not in audio_prompt_type:
+                            # Keep the reliable prefix fixed; the remaining target tokens retain their noise.
+                            token_seconds = self.audio_encoder.mel_hop_length * audio_downsample / self.audio_encoder.sample_rate
+                            prefix_tokens = max(0, math.floor(audio_conditioning_end / token_seconds + 1e-9))
+                            audio_latent = audio_latent[:, :, :prefix_tokens, :]
+                        if "1" in audio_prompt_type:
+                            audio_conditionings = [AudioConditionByReferenceLatent(audio_latent)]
+                            audio_conditionings_stage2 = []
+                            audio_identity_guidance_scale = LTX2_ID_LORA_GUIDANCE_SCALE
+                        else:
+                            target_shape = AudioLatentShape.from_video_pixel_shape(
+                                VideoPixelShape(
+                                    batch=audio_latent.shape[0],
+                                    frames=int(frame_num),
+                                    width=1,
+                                    height=1,
+                                    fps=float(fps),
+                                ),
+                                channels=audio_latent.shape[1],
+                                mel_bins=audio_latent.shape[3],
+                                sample_rate=self.audio_encoder.sample_rate,
+                                hop_length=self.audio_encoder.mel_hop_length,
+                                audio_latent_downsample_factor=audio_downsample,
+                            )
+                            target_frames = target_shape.frames
+                            if audio_latent.shape[2] == 0:
+                                audio_conditionings = None
+                            elif audio_latent.shape[2] < target_frames:
+                                audio_conditionings = [AudioConditionByLatentPrefix(audio_latent)]
+                            else:
+                                if audio_latent.shape[2] > target_frames:
+                                    audio_latent = audio_latent[:, :, :target_frames, :]
+                                audio_conditionings = [AudioConditionByLatent(audio_latent, audio_strength)]
 
         target_height = int(height)
         target_width = int(width)
@@ -1868,6 +1909,8 @@ class LTX2:
 
         def run_ltx2_pipeline(**pipeline_kwargs):
             pipeline_kwargs["custom_sigmas"] = custom_sigmas
+            if draft_context is not None:
+                pipeline_kwargs["draft_context"] = draft_context
             pipeline_context = self.pipeline.joyai_echo_context(joyai_context) if joyai_context is not None else nullcontext()
             with pipeline_context:
                 return self.pipeline(**pipeline_kwargs)
@@ -2010,17 +2053,20 @@ class LTX2:
 
         if self._interrupt:
             return None
+        output_height, output_width = height, width
+        if draft_context is not None and draft_context.mode in {"create", "preview"}:
+            output_height, output_width = target_height // 2, target_width // 2
         video_tensor = _collect_video_chunks(
             video,
             interrupt_check=interrupt_check,
             expected_frames=int(frame_num),
-            expected_height=int(height),
-            expected_width=int(width),
+            expected_height=int(output_height),
+            expected_width=int(output_width),
         )
         if video_tensor is None:
             return None
 
-        video_tensor = video_tensor[:, :output_frame_num, :height, :width]
+        video_tensor = video_tensor[:, :output_frame_num, :output_height, :output_width]
         if alpha_gen:
             from .vfx import alpha_result
             if set_progress_status is not None:
@@ -2055,6 +2101,10 @@ class LTX2:
             "audio": audio_np,
             "audio_sampling_rate": output_audio_sampling_rate,
         }
+        if draft_context is not None and draft_context.mode in {"create", "preview"}:
+            result["overridden_inputs"] = {"resolution": f"{output_width}x{output_height}"}
+        elif draft_context is not None and draft_context.mode == "finalize":
+            result["overridden_inputs"] = {"num_inference_steps2": len(drafts.FINALIZE_SIGMAS) - 1}
         if hdr_enabled:
             result["hdr"] = True
             result["hdr_format"] = "linear_srgb"
