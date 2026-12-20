@@ -1,0 +1,1502 @@
+{
+  "schema_version": 1,
+  "models": {
+    "hunyuan": {
+      "legacy_level": 2
+    },
+    "hunyuan_t2v_accvideo": {
+      "legacy_level": 2
+    },
+    "hunyuan_t2v_fast": {
+      "legacy_level": 2
+    },
+    "k5_lite_t2v": {
+      "legacy_level": 2
+    },
+    "k5_lite_t2v_5s_distil": {
+      "legacy_level": 2
+    },
+    "k5_pro_t2v": {
+      "legacy_level": 2
+    },
+    "t2v": {
+      "legacy_level": 2
+    },
+    "t2v_fusionix": {
+      "legacy_level": 2
+    },
+    "t2v_sf": {
+      "legacy_level": 2
+    },
+    "hunyuan_1_5_480_t2v": {
+      "legacy_level": 2
+    },
+    "hunyuan_1_5_480_t2v_lightx2v": {
+      "legacy_level": 2
+    },
+    "hunyuan_1_5_t2v": {
+      "legacy_level": 3
+    },
+    "t2v_1.3B": {
+      "legacy_level": 2
+    },
+    "t2v_2_2": {
+      "legacy_level": 2
+    },
+    "k5_lite_t2v_10s_distil": {
+      "legacy_level": 2
+    },
+    "k5_pro_t2v_10s_sft": {
+      "legacy_level": 2
+    },
+    "moviigen": {
+      "legacy_level": 2
+    },
+    "t2v_1.3B_nvfp4": {
+      "legacy_level": 2
+    },
+    "t2v_nexus_1.3B": {
+      "legacy_level": 2
+    },
+    "flf2v_720p": {
+      "legacy_level": 2
+    },
+    "hunyuan_1_5_480_i2v": {
+      "legacy_level": 2
+    },
+    "hunyuan_1_5_480_i2v_step_distilled": {
+      "legacy_level": 2
+    },
+    "hunyuan_1_5_i2v": {
+      "legacy_level": 3
+    },
+    "i2v_2_2": {
+      "legacy_level": 2
+    },
+    "i2v_2_2_svi2pro": {
+      "legacy_level": 3
+    },
+    "fun_inp": {
+      "legacy_level": 2
+    },
+    "fun_inp_1.3B": {
+      "legacy_level": 2
+    },
+    "i2v_2_2_Enhanced_Lightning_v2": {
+      "legacy_level": 2
+    },
+    "i2v_2_2_Enhanced_Lightning_v2_svi2pro": {
+      "legacy_level": 3
+    },
+    "i2v_nvfp4": {
+      "legacy_level": 2
+    },
+    "hunyuan_i2v": {
+      "legacy_level": 2
+    },
+    "i2v": {
+      "legacy_level": 2
+    },
+    "i2v_720p": {
+      "legacy_level": 2
+    },
+    "i2v_fusionix": {
+      "legacy_level": 2
+    },
+    "k5_lite_i2v": {
+      "legacy_level": 2
+    },
+    "k5_pro_i2v": {
+      "legacy_level": 2
+    },
+    "longcat_video": {
+      "legacy_level": 2
+    },
+    "ltxv_13B": {
+      "legacy_level": 2
+    },
+    "ltxv_distilled": {
+      "legacy_level": 2
+    },
+    "ti2v_2_2": {
+      "legacy_level": 2
+    },
+    "ti2v_2_2_fastwan": {
+      "legacy_level": 2
+    },
+    "k6_lite_distill": {
+      "legacy_level": 0
+    },
+    "k6_pro_distill": {
+      "legacy_level": 0
+    },
+    "k6_pro_pdd": {
+      "legacy_level": 0
+    },
+    "ltx2_22B_distilled_gguf_q4_k_m": {
+      "legacy_level": 2
+    },
+    "ltx2_22B_distilled_gguf_q6_k": {
+      "legacy_level": 2
+    },
+    "ltx2_22B_distilled_gguf_q8_0": {
+      "legacy_level": 2
+    },
+    "ltx2_25_22B": {
+      "legacy_level": 0
+    },
+    "ltx2_25_22B_distilled": {
+      "legacy_level": 0,
+      "recommended_for": [
+        "continuation_and_injected_frames"
+      ]
+    },
+    "ltx2_25_22B_distilled_nvfp4": {
+      "legacy_level": 0
+    },
+    "magi2": {
+      "legacy_level": 0
+    },
+    "magi2_1080p": {
+      "legacy_level": 0
+    },
+    "minimax_h3_fasth3_omni": {
+      "legacy_level": 0
+    },
+    "minimax_h3_fasth3_omni_nvfp4": {
+      "legacy_level": 0
+    },
+    "minimax_h3_fl2va": {
+      "legacy_level": 2,
+      "recommended_for": [
+        "video_from_endpoints"
+      ]
+    },
+    "minimax_h3_fl2va_hyperflow": {
+      "legacy_level": 0
+    },
+    "minimax_h3_fl2va_pi_dwd_2step": {
+      "legacy_level": 2
+    },
+    "minimax_h3_fl2va_pi_dwd_4step": {
+      "legacy_level": 2
+    },
+    "minimax_h3_fl2va_pruned": {
+      "legacy_level": 0
+    },
+    "minimax_h3_fl2va_pruned_pi_dwd_2step": {
+      "legacy_level": 0
+    },
+    "minimax_h3_fl2va_pruned_pi_dwd_4step": {
+      "legacy_level": 0
+    },
+    "minimax_h3_ref2va": {
+      "legacy_level": 2,
+      "recommended_for": [
+        "video_from_references"
+      ]
+    },
+    "minimax_h3_ref2va_hyperflow": {
+      "legacy_level": 0
+    },
+    "minimax_h3_ref2va_pruned": {
+      "legacy_level": 0
+    },
+    "minimax_h3_vdn": {
+      "legacy_level": 2
+    },
+    "minimax_h3_vdn_pruned": {
+      "legacy_level": 0
+    },
+    "ltx2_19B": {
+      "legacy_level": 2
+    },
+    "ltx2_19B_nvfp4": {
+      "legacy_level": 2
+    },
+    "ltx2_22B_1_1": {
+      "legacy_level": 2
+    },
+    "ltx2_22B_distilled_1_1": {
+      "legacy_level": 2
+    },
+    "ltx2_22B_nvfp4": {
+      "legacy_level": 2
+    },
+    "ltx2_distilled": {
+      "legacy_level": 2
+    },
+    "ltx2_distilled_gguf_q4_k_m": {
+      "legacy_level": 2
+    },
+    "ltx2_distilled_gguf_q6_k": {
+      "legacy_level": 2
+    },
+    "ltx2_distilled_gguf_q8_0": {
+      "legacy_level": 2
+    },
+    "ltx2_22B": {
+      "legacy_level": 1
+    },
+    "ltx2_22B_distilled": {
+      "legacy_level": 1
+    },
+    "minimax_h3_singularity_v1.3_pruned": {
+      "legacy_level": 1
+    },
+    "ovi": {
+      "legacy_level": 1
+    },
+    "ovi_fastwan": {
+      "legacy_level": 1
+    },
+    "minimax_h3_fl2va_pdd": {
+      "legacy_level": 2
+    },
+    "minimax_h3_fl2va_pruned_pdd": {
+      "legacy_level": 3
+    },
+    "minimax_h3_fl2va_pruned_veda": {
+      "legacy_level": 3
+    },
+    "minimax_h3_fl2va_veda": {
+      "legacy_level": 2
+    },
+    "minimax_h3_ref2va_pdd": {
+      "legacy_level": 2
+    },
+    "minimax_h3_ref2va_pruned_pdd": {
+      "legacy_level": 3
+    },
+    "minimax_h3_ref2va_pruned_ptd_refasymopd": {
+      "legacy_level": 3
+    },
+    "minimax_h3_ref2va_pruned_ultraframe": {
+      "legacy_level": 0
+    },
+    "minimax_h3_ref2va_pruned_veda": {
+      "legacy_level": 3
+    },
+    "minimax_h3_ref2va_ptd_refasymopd": {
+      "legacy_level": 2
+    },
+    "minimax_h3_ref2va_veda": {
+      "legacy_level": 2
+    },
+    "minimax_h3_singularity_v2": {
+      "legacy_level": 2
+    },
+    "minimax_h3_singularity_v2_pruned": {
+      "legacy_level": 0
+    },
+    "ovi_1_1": {
+      "legacy_level": 2
+    },
+    "ovi_1_1_10s": {
+      "legacy_level": 2
+    },
+    "ovi_1_1_10s_fastwan": {
+      "legacy_level": 2
+    },
+    "ovi_1_1_fastwan": {
+      "legacy_level": 2
+    },
+    "prism": {
+      "legacy_level": 2
+    },
+    "hunyuan_custom": {
+      "legacy_level": 2
+    },
+    "lynx": {
+      "legacy_level": 2
+    },
+    "phantom_1.3B": {
+      "legacy_level": 2
+    },
+    "phantom_14B": {
+      "legacy_level": 2
+    },
+    "standin": {
+      "legacy_level": 2
+    },
+    "ltx2_22B_msr": {
+      "legacy_level": 1
+    },
+    "ltx2_22B_msr_v2": {
+      "legacy_level": 2
+    },
+    "ltx2_25_22B_msr": {
+      "legacy_level": 0
+    },
+    "joyai_echo": {
+      "legacy_level": 2
+    },
+    "shotplan_t2v_2_2": {
+      "legacy_level": 2
+    },
+    "sky_df_1.3B": {
+      "legacy_level": 2
+    },
+    "joyai_echo_surgical": {
+      "legacy_level": 2
+    },
+    "sky_df_14B": {
+      "legacy_level": 2
+    },
+    "sky_df_720p_14B": {
+      "legacy_level": 2
+    },
+    "shotplan_t2v": {
+      "legacy_level": 2
+    },
+    "alpha": {
+      "legacy_level": 1
+    },
+    "alpha_sf": {
+      "legacy_level": 1
+    },
+    "alpha2": {
+      "legacy_level": 2
+    },
+    "alpha2_sf": {
+      "legacy_level": 2
+    },
+    "bernini": {
+      "legacy_level": 3
+    },
+    "bernini_1.3B": {
+      "legacy_level": 3
+    },
+    "hunyuan_custom_edit": {
+      "legacy_level": 2
+    },
+    "kiwi_edit_instruct_only": {
+      "legacy_level": 2
+    },
+    "kiwi_edit_reference_only": {
+      "legacy_level": 2
+    },
+    "lucy_edit_1_1": {
+      "legacy_level": 3
+    },
+    "lucy_edit_fastwan_1_1": {
+      "legacy_level": 3
+    },
+    "kiwi_edit": {
+      "legacy_level": 3
+    },
+    "ltx2_22B_1_1_edit_anything": {
+      "legacy_level": 2
+    },
+    "ltx2_22B_distilled_1_1_edit_anything": {
+      "legacy_level": 2
+    },
+    "vace_ditto_14B": {
+      "legacy_level": 2
+    },
+    "vidu_s3_editing_mini": {
+      "legacy_level": 0,
+      "recommended_for": [
+        "instruction_and_reference_edits"
+      ]
+    },
+    "vidu_s3_editing_mini_nvfp4": {
+      "legacy_level": 0
+    },
+    "vidu_s3_editing_mini_w4a8": {
+      "legacy_level": 0
+    },
+    "viggle_remake_edit": {
+      "legacy_level": 0
+    },
+    "ltx2_22B_distilled_edit_anything": {
+      "legacy_level": 1
+    },
+    "ltx2_22B_edit_anything": {
+      "legacy_level": 1
+    },
+    "lucy_edit": {
+      "legacy_level": 1
+    },
+    "lucy_edit_fastwan": {
+      "legacy_level": 1
+    },
+    "mocha": {
+      "legacy_level": 2
+    },
+    "viggle_animate": {
+      "legacy_level": 0
+    },
+    "viggle_remake": {
+      "legacy_level": 0
+    },
+    "wearact": {
+      "legacy_level": 3
+    },
+    "wearact_nvfp4": {
+      "legacy_level": 3
+    },
+    "wearact_w4a8": {
+      "legacy_level": 3
+    },
+    "fun_camera_1.3B": {
+      "legacy_level": 2
+    },
+    "uni3c": {
+      "legacy_level": 2
+    },
+    "vista4d": {
+      "legacy_level": 2
+    },
+    "vista4d_720p": {
+      "legacy_level": 2
+    },
+    "wanmove": {
+      "legacy_level": 2
+    },
+    "recam_1.3B": {
+      "legacy_level": 2
+    },
+    "minimax_h3_control": {
+      "legacy_level": 2
+    },
+    "minimax_h3_control_pruned": {
+      "legacy_level": 0
+    },
+    "vace_1.3B": {
+      "legacy_level": 2
+    },
+    "vace_14B": {
+      "legacy_level": 2
+    },
+    "vace_14B_2_2": {
+      "legacy_level": 2
+    },
+    "vace_14B_cocktail": {
+      "legacy_level": 2
+    },
+    "vace_14B_cocktail_2_2": {
+      "legacy_level": 2
+    },
+    "vace_14B_fusionix": {
+      "legacy_level": 2
+    },
+    "vace_14B_lightning_3p_2_2": {
+      "legacy_level": 2
+    },
+    "vace_14B_sf": {
+      "legacy_level": 2
+    },
+    "vace_fun_14B_2_2": {
+      "legacy_level": 2
+    },
+    "vace_fun_14B_cocktail_2_2": {
+      "legacy_level": 2
+    },
+    "vace_lynx_14B": {
+      "legacy_level": 2
+    },
+    "vace_standin_14B": {
+      "legacy_level": 2
+    },
+    "ltx2_25_22B_layout_to_render": {
+      "legacy_level": 0
+    },
+    "ltx2_25_22B_alpha_gen": {
+      "legacy_level": 0
+    },
+    "hunyuan_1_5_upsampler": {
+      "legacy_level": 2
+    },
+    "hunyuan_1_5_upsampler_1080": {
+      "legacy_level": 3
+    },
+    "magi2_refiner": {
+      "legacy_level": 0
+    },
+    "fantasy": {
+      "legacy_level": 2
+    },
+    "hunyuan_avatar": {
+      "legacy_level": 2
+    },
+    "hunyuan_custom_audio": {
+      "legacy_level": 2
+    },
+    "longcat_avatar": {
+      "legacy_level": 2
+    },
+    "longcat_avatar_v1_5": {
+      "legacy_level": 2
+    },
+    "multitalk": {
+      "legacy_level": 2
+    },
+    "multitalk_720p": {
+      "legacy_level": 2
+    },
+    "infinitetalk": {
+      "legacy_level": 2
+    },
+    "infinitetalk_multi": {
+      "legacy_level": 2
+    },
+    "longcat_avatar_multi": {
+      "legacy_level": 2
+    },
+    "magi_human": {
+      "legacy_level": 2
+    },
+    "magi_human_distill": {
+      "legacy_level": 2
+    },
+    "magi_human_distill_sr1080": {
+      "legacy_level": 2
+    },
+    "magi_human_sr1080": {
+      "legacy_level": 2
+    },
+    "vace_multitalk_14B": {
+      "legacy_level": 2
+    },
+    "longcat_avatar_v1_6": {
+      "legacy_level": 0
+    },
+    "vidu_s3_avatar_mini": {
+      "legacy_level": 0,
+      "recommended_for": [
+        "lip_sync_and_expressive_presenter"
+      ]
+    },
+    "vidu_s3_avatar_mini_nvfp4": {
+      "legacy_level": 0
+    },
+    "vidu_s3_avatar_mini_w4a8": {
+      "legacy_level": 0
+    },
+    "animate": {
+      "legacy_level": 2
+    },
+    "scail": {
+      "legacy_level": 2
+    },
+    "animate2": {
+      "legacy_level": 0
+    },
+    "animate2_distilled": {
+      "legacy_level": 0
+    },
+    "scail2_14B": {
+      "legacy_level": 2
+    },
+    "steadydancer": {
+      "legacy_level": 2
+    },
+    "fibo2_dev": {
+      "legacy_level": 0
+    },
+    "flux3_klein": {
+      "legacy_level": 0
+    },
+    "flux3_klein_base": {
+      "legacy_level": 2
+    },
+    "flux3_klein_base_nvfp4": {
+      "legacy_level": 2
+    },
+    "flux3_klein_nvfp4": {
+      "legacy_level": 0
+    },
+    "ideogram4_6": {
+      "legacy_level": 0
+    },
+    "krea2_turbo": {
+      "legacy_level": 0
+    },
+    "ming_image_0_2_design": {
+      "legacy_level": 0,
+      "recommended_for": [
+        "graphic_design_and_ui_mockups"
+      ]
+    },
+    "minimax_h3_image": {
+      "legacy_level": 2,
+      "recommended_for": [
+        "instruction_and_reference_editing"
+      ]
+    },
+    "minimax_h3_image_pruned": {
+      "legacy_level": 0
+    },
+    "minimax_p_h3_image": {
+      "legacy_level": 0
+    },
+    "qwen_image_21_7B": {
+      "legacy_level": 0,
+      "recommended_for": [
+        "general_stills"
+      ]
+    },
+    "qwen_image_21_turbo_7B": {
+      "legacy_level": 0
+    },
+    "qwen_image_21_turbo_dwd_7B": {
+      "legacy_level": 0
+    },
+    "z_image": {
+      "legacy_level": 0
+    },
+    "z_image_base": {
+      "legacy_level": 0
+    },
+    "z_image_nunchaku_r128_fp4": {
+      "legacy_level": 0
+    },
+    "z_image_nunchaku_r256_int4": {
+      "legacy_level": 0
+    },
+    "z_image_twinflow_turbo": {
+      "legacy_level": 0
+    },
+    "flux": {
+      "legacy_level": 2
+    },
+    "flux_krea": {
+      "legacy_level": 2
+    },
+    "flux_srpo": {
+      "legacy_level": 2
+    },
+    "hidream_o1_dev": {
+      "legacy_level": 2
+    },
+    "ideogram4": {
+      "legacy_level": 2
+    },
+    "qwen_image_20B": {
+      "legacy_level": 2
+    },
+    "sensenova_u1_5_8b_mot": {
+      "legacy_level": 2
+    },
+    "flux2_dev": {
+      "legacy_level": 2
+    },
+    "flux2_dev_nvfp4": {
+      "legacy_level": 2
+    },
+    "flux2_klein_4b": {
+      "legacy_level": 2
+    },
+    "flux2_klein_9b": {
+      "legacy_level": 2
+    },
+    "flux2_klein_9b_kv": {
+      "legacy_level": 2
+    },
+    "flux2_klein_base_4b": {
+      "legacy_level": 2
+    },
+    "flux2_klein_base_9b": {
+      "legacy_level": 2
+    },
+    "flux_chroma": {
+      "legacy_level": 2
+    },
+    "flux_chroma_radiance": {
+      "legacy_level": 2
+    },
+    "flux_schnell": {
+      "legacy_level": 2
+    },
+    "hidream_o1": {
+      "legacy_level": 2
+    },
+    "hidream_o1_dev_2604": {
+      "legacy_level": 3
+    },
+    "ideogram4_nf4": {
+      "legacy_level": 2
+    },
+    "ideogram4_turbotime": {
+      "legacy_level": 2
+    },
+    "krea2_raw": {
+      "legacy_level": 3
+    },
+    "moss_image": {
+      "legacy_level": 2
+    },
+    "moss_image_sft": {
+      "legacy_level": 0
+    },
+    "pi_flux2": {
+      "legacy_level": 2
+    },
+    "pi_flux2_nvfp4": {
+      "legacy_level": 2
+    },
+    "qwen_image_2512_20B": {
+      "legacy_level": 2
+    },
+    "sensenova_u1_6_8b_mot": {
+      "legacy_level": 3
+    },
+    "z_image_nitrofusion2": {
+      "legacy_level": 3
+    },
+    "ming_image_0_1_design": {
+      "legacy_level": 1
+    },
+    "z_image_control": {
+      "legacy_level": 2
+    },
+    "z_image_control2": {
+      "legacy_level": 2
+    },
+    "z_image_control2_1": {
+      "legacy_level": 0
+    },
+    "chrono_edit": {
+      "legacy_level": 2
+    },
+    "chrono_edit_distill": {
+      "legacy_level": 2
+    },
+    "flux_dev_kontext": {
+      "legacy_level": 2
+    },
+    "qwen_image_edit_20B": {
+      "legacy_level": 2
+    },
+    "qwen_image_edit_plus_20B": {
+      "legacy_level": 2
+    },
+    "fibo2_edit_turbo": {
+      "legacy_level": 0
+    },
+    "krea2_turbo_general_edit_v2": {
+      "legacy_level": 0
+    },
+    "krea2_turbo_identity_edit_v2": {
+      "legacy_level": 0
+    },
+    "qwen_image_21_viggle_image_swap_7B": {
+      "legacy_level": 0
+    },
+    "flux_dev_kontext_dreamomni2": {
+      "legacy_level": 2
+    },
+    "flux_dev_umo": {
+      "legacy_level": 2
+    },
+    "flux_dev_uso": {
+      "legacy_level": 2
+    },
+    "flux_srpo_uso": {
+      "legacy_level": 2
+    },
+    "krea2_raw_edit": {
+      "legacy_level": 3
+    },
+    "krea2_turbo_edit": {
+      "legacy_level": 2
+    },
+    "moss_image_edit": {
+      "legacy_level": 0
+    },
+    "moss_image_edit_hq": {
+      "legacy_level": 3
+    },
+    "qwen_image_edit_plus2_20B": {
+      "legacy_level": 2
+    },
+    "qwen_image_edit_plus_20B_nunchaku_r128_fp4": {
+      "legacy_level": 2
+    },
+    "qwen_image_edit_plus_20B_nunchaku_r128_int4": {
+      "legacy_level": 2
+    },
+    "ming_image_0_1_design_layer": {
+      "legacy_level": 1
+    },
+    "ming_image_0_2_design_layer": {
+      "legacy_level": 0
+    },
+    "qwen_image_layered_20B": {
+      "legacy_level": 2
+    },
+    "fibo2_rmbg3": {
+      "legacy_level": 0
+    },
+    "ace_music_v1_flash": {
+      "legacy_level": 0,
+      "recommended_for": [
+        "vocal_songs"
+      ]
+    },
+    "ace_step_v1_5": {
+      "legacy_level": 2
+    },
+    "ace_step_v1_5_xl": {
+      "legacy_level": 0
+    },
+    "ace_step_v1_5_xl_turbo_lm_4b": {
+      "legacy_level": 0
+    },
+    "minimax_music3": {
+      "legacy_level": 0
+    },
+    "stable_audio3_medium": {
+      "legacy_level": 0
+    },
+    "stable_audio3_small": {
+      "legacy_level": 2
+    },
+    "yue2": {
+      "legacy_level": 0
+    },
+    "ace_step_v1": {
+      "legacy_level": 2
+    },
+    "heartmula_oss_3b": {
+      "legacy_level": 2
+    },
+    "ace_step_v1_5_turbo_lm_0_6b": {
+      "legacy_level": 2
+    },
+    "ace_step_v1_5_turbo_lm_1_7b": {
+      "legacy_level": 2
+    },
+    "ace_step_v1_5_turbo_lm_4b": {
+      "legacy_level": 2
+    },
+    "ace_step_v1_5_xl_turbo_lm_0_6b": {
+      "legacy_level": 0
+    },
+    "ace_step_v1_5_xl_turbo_lm_1_7b": {
+      "legacy_level": 0
+    },
+    "heartmula_rl_oss_3b_20260123": {
+      "legacy_level": 3
+    },
+    "yue2_hum": {
+      "legacy_level": 0
+    },
+    "stable_audio3_small_sfx": {
+      "legacy_level": 0,
+      "recommended_for": [
+        "foley_and_short_effects"
+      ]
+    },
+    "auk": {
+      "legacy_level": 0
+    },
+    "auk_flash": {
+      "legacy_level": 0
+    },
+    "fish_drama3": {
+      "legacy_level": 0,
+      "recommended_for": [
+        "narration"
+      ]
+    },
+    "fish_drama3_int4": {
+      "legacy_level": 0
+    },
+    "index_tts25": {
+      "legacy_level": 0
+    },
+    "omnivoice": {
+      "legacy_level": 0
+    },
+    "qwen3_tts_voicedesign": {
+      "legacy_level": 0
+    },
+    "scenema_audio": {
+      "legacy_level": 2
+    },
+    "zonos3_mini": {
+      "legacy_level": 0
+    },
+    "chatterbox": {
+      "legacy_level": 2
+    },
+    "dramabox_audio": {
+      "legacy_level": 2
+    },
+    "kugelaudio_0_open": {
+      "legacy_level": 2
+    },
+    "minimax_h3_tts_ref2va_pruned": {
+      "legacy_level": 3
+    },
+    "moss_tts_local_v1_5": {
+      "legacy_level": 0
+    },
+    "moss_tts_v1_5": {
+      "legacy_level": 2
+    },
+    "qwen3_tts_base": {
+      "legacy_level": 0
+    },
+    "qwen3_tts_customvoice": {
+      "legacy_level": 0
+    },
+    "index_tts2": {
+      "legacy_level": 2
+    },
+    "nemotron_transcribe": {
+      "legacy_level": 0,
+      "recommended_for": [
+        "speech_to_text_and_subtitles"
+      ]
+    },
+    "nemotron_transcribe_q4": {
+      "legacy_level": 0
+    },
+    "hunyuan3d_21_shape": {
+      "legacy_level": 3
+    },
+    "triposg": {
+      "legacy_level": 3
+    },
+    "partcrafter": {
+      "legacy_level": 0
+    },
+    "pixal3d": {
+      "legacy_level": 0,
+      "recommended_for": [
+        "single_image_mesh"
+      ]
+    },
+    "pixal3d_mv_shape": {
+      "legacy_level": 0
+    },
+    "qwen35_glb_coder": {
+      "legacy_level": 0
+    },
+    "trellis2_shape": {
+      "legacy_level": 0
+    },
+    "triposplat": {
+      "legacy_level": 0
+    },
+    "triposplat_idol": {
+      "legacy_level": 0
+    },
+    "hunyuan3d_21_paint": {
+      "legacy_level": 3
+    },
+    "pixal3d_texture": {
+      "legacy_level": 0
+    },
+    "supratex_texture": {
+      "legacy_level": 0
+    },
+    "trellis2_texture": {
+      "legacy_level": 0
+    },
+    "geosam2": {
+      "legacy_level": 0
+    },
+    "hi3d": {
+      "legacy_level": 0
+    },
+    "animate_any_mesh": {
+      "legacy_level": 0
+    },
+    "da3_points": {
+      "legacy_level": 0
+    },
+    "lingbot_map2": {
+      "legacy_level": 0
+    },
+    "mapanything": {
+      "legacy_level": 0
+    },
+    "moge2": {
+      "legacy_level": 0
+    },
+    "worldmirror_2": {
+      "legacy_level": 0,
+      "recommended_for": [
+        "static_scenes_and_cameras"
+      ]
+    },
+    "grog3d": {
+      "legacy_level": 0
+    },
+    "abot_world_iris_5b": {
+      "legacy_level": 0
+    },
+    "evoke_turbo": {
+      "legacy_level": 0,
+      "recommended_for": [
+        "explore_a_starting_image"
+      ]
+    },
+    "hy_nomas": {
+      "legacy_level": 0
+    },
+    "minimax_h3_solarwm": {
+      "legacy_level": 3
+    }
+  },
+  "profiles": {
+    "minimax_h3_ref2va/HyperFlow Ref2VA 8 Steps.json": {
+      "legacy_level": 0
+    },
+    "minimax_h3_ref2va/Lightx2v Ref2V 4 Steps v0.1.json": {
+      "legacy_level": 1
+    },
+    "minimax_h3_ref2va/Lightx2v Ref2V 4 Steps v1.0 768p.json": {
+      "legacy_level": 0
+    },
+    "minimax_h3_ref2va/Lightx2v Ref2V 8 Steps v1.0 768p.json": {
+      "legacy_level": 1
+    },
+    "minimax_h3_ref2va/Lightx2v Ref2V 8 Steps v1.1 768p.json": {
+      "legacy_level": 0
+    },
+    "minimax_h3_ref2va/Lightx2v Ref2V Fusion 4 Steps v1.0.json": {
+      "legacy_level": 3
+    },
+    "minimax_h3_ref2va/Lightx2v Ref2V Fusion 8 Steps v1.0.json": {
+      "legacy_level": 3
+    },
+    "minimax_h3_ref2va/Pika H3 Flex Ref2VA 6 Steps.json": {
+      "legacy_level": 0
+    },
+    "ltx2_25_dev_accelerators/Single-Stage Dev DistilledLoRA (8 Steps).json": {
+      "legacy_level": 0
+    },
+    "ltx2_25_dev_accelerators/Single-Stage Dev Multimodal Res2S (15 Steps).json": {
+      "legacy_level": 3
+    },
+    "ltx2_25_dev_accelerators/Two-Stage Dev DistilledLoRA (8+3 Steps).json": {
+      "legacy_level": 0
+    },
+    "ltx2_25_dev_accelerators/Two-Stage Dev HQ Res2S (15+3 Steps).json": {
+      "legacy_level": 0
+    },
+    "ltx2_25_dev_accelerators/Two-Stage Modality Guidance (30+3 Steps).json": {
+      "legacy_level": 0
+    },
+    "wan_2_2/Fun Inp HPS2 Reward 2 Phases - 4 Steps.json": {
+      "legacy_level": 3
+    },
+    "wan_2_2/Fun Inp MPS Reward 2 Phases - 4 Steps.json": {
+      "legacy_level": 3
+    },
+    "wan_2_2/FusioniX  t2v - 10 Steps.json": {
+      "legacy_level": 3
+    },
+    "wan_2_2/Lightning i2v v1.0 2 Phases - 4 Steps.json": {
+      "legacy_level": 1
+    },
+    "wan_2_2/Lightning i2v v1.0 3 Phases - 8 Steps.json": {
+      "legacy_level": 1
+    },
+    "wan_2_2/Lightning i2v v2025-10-14 2 Phases - 4 Steps.json": {
+      "legacy_level": 0
+    },
+    "wan_2_2/Lightning i2v v2025-10-14 3 Phases - 8 Steps.json": {
+      "legacy_level": 0
+    },
+    "wan_2_2/Lightning t2v v1.0 2 Phases - 4 Steps.json": {
+      "legacy_level": 1
+    },
+    "wan_2_2/Lightning t2v v1.0 3 Phases - 8 Steps.json": {
+      "legacy_level": 1
+    },
+    "wan_2_2/Lightning t2v v2025-09-28 2 Phases - 4 Steps.json": {
+      "legacy_level": 1
+    },
+    "wan_2_2/Lightning t2v v2025-09-28 3 Phases - 8 Steps.json": {
+      "legacy_level": 1
+    },
+    "wan_2_2/Lightning t2v v2025-12-17 2 Phases - 4 Steps.json": {
+      "legacy_level": 0
+    },
+    "wan_2_2/Lightning t2v v2025-12-17 3 Phases - 8 Steps.json": {
+      "legacy_level": 0
+    }
+  },
+  "tasks": {
+    "text_to_video": "Text to video",
+    "video_from_endpoints": "Image or first and last frames",
+    "combined_text_and_image_generation": "Combined text and image generation",
+    "video_with_sound": "Video with sound",
+    "video_from_references": "Identity and reference continuity",
+    "continuation_and_injected_frames": "Continuation and injected frames",
+    "connected_scenes": "Connected scenes",
+    "planned_hard_cuts": "Planned hard cuts",
+    "transparent_generation": "Transparent generation",
+    "instruction_and_reference_edits": "Instruction and reference edits",
+    "character_replacement": "Character replacement",
+    "virtual_try_on": "Virtual try-on",
+    "camera_from_a_still": "Camera from a still",
+    "reshoot_existing_footage": "Reshoot existing footage",
+    "object_motion_paths": "Object motion paths",
+    "video_conditioning_and_masked_inpainting": "Video conditioning and masked inpainting",
+    "playblast_to_render": "Playblast to render",
+    "video_alpha_extraction": "Video alpha extraction",
+    "upscaling_and_refinement": "Upscaling and refinement",
+    "lip_sync_and_expressive_presenter": "Lip sync and expressive presenter",
+    "two_person_performance": "Two-person performance",
+    "pose_and_performance_transfer": "Pose and performance transfer",
+    "general_stills": "General stills",
+    "graphic_design_and_ui_mockups": "Graphic design and UI mockups",
+    "typography_and_posters": "Typography and posters",
+    "rapid_concepts_and_bounding_boxes": "Rapid concepts and bounding boxes",
+    "photoreal_editorial_stills": "Photoreal editorial stills",
+    "pose_edges_depth_or_sketch": "Pose, edges, depth or sketch",
+    "instruction_and_reference_editing": "Instruction and reference editing",
+    "inpainting_and_outpainting": "Inpainting and outpainting",
+    "identity_preserving_restaging": "Identity-preserving restaging",
+    "layer_separation_and_rigging": "Layer separation and rigging",
+    "background_removal": "Background removal",
+    "vocal_songs": "Vocal songs",
+    "instrumentals_and_timing": "Instrumentals and timing",
+    "humming_to_song": "Humming to song",
+    "foley_and_short_effects": "Foley and short effects",
+    "ambience_and_soundscapes": "Ambience and soundscapes",
+    "narration": "Narration",
+    "voice_cloning": "Voice cloning",
+    "voice_design_from_text": "Voice design from text",
+    "acted_dialogue": "Acted dialogue",
+    "multilingual_speech": "Multilingual speech",
+    "speech_editing_and_separation": "Speech editing and separation",
+    "speech_to_text_and_subtitles": "Speech to text and subtitles",
+    "single_image_mesh": "Single-image mesh",
+    "multi_view_mesh": "Multi-view mesh",
+    "part_aware_mesh_generation": "Part-aware mesh generation",
+    "text_to_low_poly_scene": "Text to low-poly scene",
+    "gaussian_splats": "Gaussian splats",
+    "single_view_pbr_texture": "Single-view PBR texture",
+    "multi_view_pbr_texture": "Multi-view PBR texture",
+    "mesh_refinement": "Mesh refinement",
+    "mesh_segmentation": "Mesh segmentation",
+    "mesh_animation": "Mesh animation",
+    "static_scenes_and_cameras": "Static scenes and cameras",
+    "long_camera_paths": "Long camera paths",
+    "single_image_geometry": "Single-image geometry",
+    "scene_completion": "Scene completion",
+    "explore_a_starting_image": "Explore a starting image",
+    "text_to_world": "Text to world",
+    "controllable_character_actions": "Controllable character actions"
+  },
+  "recommendation_seed": [
+    {
+      "task": "text_to_video",
+      "model_id": "minimax_h3_fl2va",
+      "status": "Review"
+    },
+    {
+      "task": "video_from_endpoints",
+      "model_id": "minimax_h3_fl2va",
+      "status": "Pilot"
+    },
+    {
+      "task": "combined_text_and_image_generation",
+      "model_id": "ltx2_25_22B_distilled",
+      "status": "Review"
+    },
+    {
+      "task": "video_with_sound",
+      "model_id": "minimax_h3_fl2va",
+      "status": "Review"
+    },
+    {
+      "task": "video_from_references",
+      "model_id": "minimax_h3_ref2va",
+      "status": "Pilot"
+    },
+    {
+      "task": "continuation_and_injected_frames",
+      "model_id": "ltx2_25_22B_distilled",
+      "status": "Pilot"
+    },
+    {
+      "task": "connected_scenes",
+      "model_id": "joyai_echo",
+      "status": "Review"
+    },
+    {
+      "task": "planned_hard_cuts",
+      "model_id": "shotplan_t2v_2_2",
+      "status": "Review"
+    },
+    {
+      "task": "transparent_generation",
+      "model_id": "alpha2",
+      "status": "Review"
+    },
+    {
+      "task": "instruction_and_reference_edits",
+      "model_id": "vidu_s3_editing_mini",
+      "status": "Pilot"
+    },
+    {
+      "task": "character_replacement",
+      "model_id": "viggle_remake",
+      "status": "Review"
+    },
+    {
+      "task": "virtual_try_on",
+      "model_id": "wearact",
+      "status": "Review"
+    },
+    {
+      "task": "camera_from_a_still",
+      "model_id": "uni3c",
+      "status": "Review"
+    },
+    {
+      "task": "reshoot_existing_footage",
+      "model_id": "vista4d_720p",
+      "status": "Review"
+    },
+    {
+      "task": "object_motion_paths",
+      "model_id": "wanmove",
+      "status": "Review"
+    },
+    {
+      "task": "video_conditioning_and_masked_inpainting",
+      "model_id": "minimax_h3_control",
+      "status": "Review"
+    },
+    {
+      "task": "playblast_to_render",
+      "model_id": "ltx2_25_22B_layout_to_render",
+      "status": "Review"
+    },
+    {
+      "task": "video_alpha_extraction",
+      "model_id": "ltx2_25_22B_alpha_gen",
+      "status": "Review"
+    },
+    {
+      "task": "upscaling_and_refinement",
+      "model_id": "hunyuan_1_5_upsampler_1080",
+      "status": "Review"
+    },
+    {
+      "task": "lip_sync_and_expressive_presenter",
+      "model_id": "vidu_s3_avatar_mini",
+      "status": "Pilot"
+    },
+    {
+      "task": "two_person_performance",
+      "model_id": "longcat_avatar_v1_6",
+      "status": "Review"
+    },
+    {
+      "task": "pose_and_performance_transfer",
+      "model_id": "scail2_14B",
+      "status": "Review"
+    },
+    {
+      "task": "general_stills",
+      "model_id": "qwen_image_21_7B",
+      "status": "Pilot"
+    },
+    {
+      "task": "graphic_design_and_ui_mockups",
+      "model_id": "ming_image_0_2_design",
+      "status": "Pilot"
+    },
+    {
+      "task": "typography_and_posters",
+      "model_id": "ideogram4_6",
+      "status": "Review"
+    },
+    {
+      "task": "rapid_concepts_and_bounding_boxes",
+      "model_id": "flux3_klein",
+      "status": "Review"
+    },
+    {
+      "task": "photoreal_editorial_stills",
+      "model_id": "minimax_p_h3_image",
+      "status": "Review"
+    },
+    {
+      "task": "pose_edges_depth_or_sketch",
+      "model_id": "z_image_control2_1",
+      "status": "Review"
+    },
+    {
+      "task": "instruction_and_reference_editing",
+      "model_id": "minimax_h3_image",
+      "status": "Pilot"
+    },
+    {
+      "task": "inpainting_and_outpainting",
+      "model_id": "qwen_image_21_7B",
+      "status": "Review"
+    },
+    {
+      "task": "identity_preserving_restaging",
+      "model_id": "krea2_turbo_identity_edit_v2",
+      "status": "Review"
+    },
+    {
+      "task": "layer_separation_and_rigging",
+      "model_id": "ming_image_0_2_design_layer",
+      "status": "Review"
+    },
+    {
+      "task": "background_removal",
+      "model_id": "fibo2_rmbg3",
+      "status": "Review"
+    },
+    {
+      "task": "vocal_songs",
+      "model_id": "ace_music_v1_flash",
+      "status": "Pilot"
+    },
+    {
+      "task": "instrumentals_and_timing",
+      "model_id": "ace_step_v1_5_xl",
+      "status": "Review"
+    },
+    {
+      "task": "humming_to_song",
+      "model_id": "yue2_hum",
+      "status": "Review"
+    },
+    {
+      "task": "foley_and_short_effects",
+      "model_id": "stable_audio3_small_sfx",
+      "status": "Pilot"
+    },
+    {
+      "task": "ambience_and_soundscapes",
+      "model_id": "stable_audio3_medium",
+      "status": "Review"
+    },
+    {
+      "task": "narration",
+      "model_id": "fish_drama3",
+      "status": "Pilot"
+    },
+    {
+      "task": "voice_cloning",
+      "model_id": "fish_drama3",
+      "status": "Review"
+    },
+    {
+      "task": "voice_design_from_text",
+      "model_id": "qwen3_tts_voicedesign",
+      "status": "Review"
+    },
+    {
+      "task": "acted_dialogue",
+      "model_id": "fish_drama3",
+      "status": "Review"
+    },
+    {
+      "task": "multilingual_speech",
+      "model_id": "omnivoice",
+      "status": "Review"
+    },
+    {
+      "task": "speech_editing_and_separation",
+      "model_id": "auk",
+      "status": "Review"
+    },
+    {
+      "task": "speech_to_text_and_subtitles",
+      "model_id": "nemotron_transcribe",
+      "status": "Pilot"
+    },
+    {
+      "task": "single_image_mesh",
+      "model_id": "pixal3d",
+      "status": "Pilot"
+    },
+    {
+      "task": "multi_view_mesh",
+      "model_id": "pixal3d_mv_shape",
+      "status": "Review"
+    },
+    {
+      "task": "part_aware_mesh_generation",
+      "model_id": "partcrafter",
+      "status": "Review"
+    },
+    {
+      "task": "text_to_low_poly_scene",
+      "model_id": "qwen35_glb_coder",
+      "status": "Review"
+    },
+    {
+      "task": "gaussian_splats",
+      "model_id": "triposplat_idol",
+      "status": "Review"
+    },
+    {
+      "task": "single_view_pbr_texture",
+      "model_id": "supratex_texture",
+      "status": "Review"
+    },
+    {
+      "task": "multi_view_pbr_texture",
+      "model_id": "pixal3d_texture",
+      "status": "Review"
+    },
+    {
+      "task": "mesh_refinement",
+      "model_id": "hi3d",
+      "status": "Review"
+    },
+    {
+      "task": "mesh_segmentation",
+      "model_id": "geosam2",
+      "status": "Review"
+    },
+    {
+      "task": "mesh_animation",
+      "model_id": "animate_any_mesh",
+      "status": "Review"
+    },
+    {
+      "task": "static_scenes_and_cameras",
+      "model_id": "worldmirror_2",
+      "status": "Pilot"
+    },
+    {
+      "task": "long_camera_paths",
+      "model_id": "lingbot_map2",
+      "status": "Review"
+    },
+    {
+      "task": "single_image_geometry",
+      "model_id": "moge2",
+      "status": "Review"
+    },
+    {
+      "task": "scene_completion",
+      "model_id": "grog3d",
+      "status": "Review"
+    },
+    {
+      "task": "explore_a_starting_image",
+      "model_id": "evoke_turbo",
+      "status": "Pilot"
+    },
+    {
+      "task": "text_to_world",
+      "model_id": "hy_nomas",
+      "status": "Review"
+    },
+    {
+      "task": "controllable_character_actions",
+      "model_id": "abot_world_iris_5b",
+      "status": "Review"
+    }
+  ]
+}

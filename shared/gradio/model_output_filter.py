@@ -103,10 +103,12 @@ def apply_filter_selection(deps, state, requested_filter, current_model_type_get
     selected_filter = model_dropdowns.normalize_model_output_filter(requested_filter)
     if selected_filter == model_dropdowns.MODEL_OUTPUT_FILTER_ALL and not deps.server_config.get(model_dropdowns.SHOW_ALL_MODEL_FILTER_CONFIG_KEY, False):
         return gr.update()
-    if isinstance(state, dict):
-        state[model_dropdowns.MODEL_OUTPUT_FILTER_CONFIG_KEY] = selected_filter
     current_model_type = current_model_type_getter(state)
     selected_model_type = model_dropdowns.select_model_for_output_filter(deps, state, current_model_type, selected_filter)
+    if not selected_model_type:
+        return gr.update()
+    if isinstance(state, dict):
+        state[model_dropdowns.MODEL_OUTPUT_FILTER_CONFIG_KEY] = selected_filter
     model_dropdowns.debug_model_selector_event("filter.click", requested_filter=selected_filter, current_model=current_model_type, target=selected_model_type)
     return f"{selected_model_type}|{time.time()}"
 

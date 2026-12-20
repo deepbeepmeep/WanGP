@@ -1,3 +1,4 @@
+<!-- Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) -->
 <svelte:options accessors={true} />
 
 <script>
@@ -38,6 +39,8 @@
 	let itemLabels = {};
 	let ancestorsByValue = {};
 	let folderValues = new Set();
+	let membersByFolder = {};
+	let leafValues = new Set();
 	let panelStyle = "";
 	const rowHeight = 28;
 	const panelPadding = 8;
@@ -45,12 +48,16 @@
 	const viewportPadding = 8;
 	const uniqueId = `hierarchy-selector-${Math.random().toString(36).slice(2)}`;
 
-	$: selectedValue = normalizeValue(value);
+	$: selectedValue = compactSelection ? positiveLeafIds(value, leafValues) : normalizeValue(value);
+	$: compactSelection = hierarchy?.compact_selection === true;
 	$: normalizedHierarchy = normalizeHierarchy(hierarchy, sort_hierarchy);
 	$: breadcrumbMode = display_mode === "breadcrumb";
 	$: itemLabels = collectLabels(normalizedHierarchy, breadcrumbMode, breadcrumb_separator);
 	$: flatItems = flattenItems(normalizedHierarchy, breadcrumbMode, breadcrumb_separator);
-	$: ({ ancestorsByValue, folderValues } = collectFolderSelection(normalizedHierarchy));
+	$: ({ ancestorsByValue, folderValues, membersByFolder, leafValues } = collectFolderSelection(normalizedHierarchy));
+	$: checkedLeaves = compactSelection ? new Set(selectedValue) : null;
+	$: folderStates = compactSelection ? collectFolderStates(membersByFolder, checkedLeaves) : null;
+	$: chipValues = compactSelection && checkedLeaves.size > 5 ? [] : selectedValue;
 	$: checkboxes = folderValues.size > 0;
 	$: searchTerm = searchQuery.trim().toLowerCase();
 	$: searchMode = searchTerm.length > 0;
@@ -62,6 +69,7 @@
 	$: panelHeight = panelRows * rowHeight + panelPadding;
 	$: classes = [
 		"hierarchy-selector",
+		compactSelection ? "hierarchy-selector-compact" : "",
 		container ? "hierarchy-selector-container" : "",
 		focused ? "hierarchy-selector-focused" : "",
 		...(Array.isArray(elem_classes) ? elem_classes : [])
@@ -75,6 +83,9 @@
 		if (Array.isArray(next)) return next.map((item) => String(item));
 		if (next === null || next === undefined || next === "") return [];
 		return [String(next)];
+	}
+	function positiveLeafIds(next, leaves) {
+		return [...new Set(normalizeValue(next).filter((id) => leaves.has(id)))];
 	}
 
 	function normalizeHierarchy(next, shouldSort) {
@@ -140,24 +151,46 @@
 	function collectFolderSelection(root) {
 		const ancestors = {};
 		const folders = new Set();
+		const members = {};
+		const leaves = new Set();
 		function add(entryValue, chain) {
 			if (!ancestors[entryValue]) ancestors[entryValue] = [];
 			ancestors[entryValue].push(chain);
 		}
 		function visit(folder, chain) {
-			for (const item of folder.items || []) add(valueForItem(item), chain);
+			const descendants = new Set();
+			for (const item of folder.items || []) {
+				const itemValue = valueForItem(item);
+				add(itemValue, chain);
+				leaves.add(itemValue);
+				descendants.add(itemValue);
+			}
 			for (const child of folder.folders || []) {
 				const childValue = valueForFolder(child);
 				if (childValue) {
 					add(childValue, chain);
 					folders.add(childValue);
 				}
-				visit(child, childValue ? [...chain, childValue] : chain);
+				const childMembers = visit(child, childValue ? [...chain, childValue] : chain);
+				for (const member of childMembers) descendants.add(member);
+				if (childValue) members[childValue] = [...new Set([...(members[childValue] || []), ...childMembers])];
 			}
+			return descendants;
 		}
 		visit(root, []);
-		return { ancestorsByValue: ancestors, folderValues: folders };
+		return { ancestorsByValue: ancestors, folderValues: folders, membersByFolder: members, leafValues: leaves };
 	}
+
+
+	function collectFolderStates(members, checked) {
+		const states = {};
+		for (const [token, descendants] of Object.entries(members)) {
+			const count = descendants.filter((member) => checked.has(member)).length;
+			states[token] = { all: descendants.length > 0 && count === descendants.length, partial: count > 0 && count < descendants.length };
+		}
+		return states;
+	}
+
 
 	function isIncluded(entryValue, chosen) {
 		const chains = ancestorsByValue[entryValue];
@@ -201,11 +234,11 @@
 	}
 
 	function displayLabelForItem(item, folderPath = "") {
-		return displayLabelForPath(pathForItem(item, folderPath) || String(item.value || ""));
+		return displayLabelForPath(item.display_path || pathForItem(item, folderPath) || String(item.value || ""));
 	}
 
 	function searchTextForItem(item, folderPath = "") {
-		return breadcrumbMode ? displayLabelForItem(item, folderPath) : labelForItem(item);
+		return breadcrumbMode ? displayLabelForPath(pathForItem(item, folderPath)) : String(item.search_name || labelForItem(item));
 	}
 
 	function flattenItems(root, _breadcrumbMode, _breadcrumbSeparator) {
@@ -215,7 +248,7 @@
 				const itemPath = pathForItem(item, folderPath);
 				const slash = itemPath.lastIndexOf("/");
 				const parentPath = slash > -1 ? itemPath.slice(0, slash) : folderPath;
-				items.push({ ...item, search_key: `i:${valueForItem(item)}`, search_ancestors: ancestors, search_name: labelForItem(item), search_path: parentPath, search_text: searchTextForItem(item, folderPath), search_display: displayLabelForItem(item, folderPath) });
+				items.push({ ...item, search_key: `i:${valueForItem(item)}`, search_ancestors: ancestors, search_name: item.search_name || labelForItem(item), search_path: parentPath, search_text: searchTextForItem(item, folderPath), search_display: displayLabelForItem(item, folderPath) });
 			}
 			for (const child of folder.folders || []) {
 				const childPath = folderPathForFolder(child, folderPath);
@@ -235,10 +268,10 @@
 				const path = String(item.search_path || "");
 				const text = String(item.search_text || name);
 				const display = String(item.search_display || name);
-				return { item, index: text.toLowerCase().indexOf(term), name: display, path };
+				return { item, index: text.toLowerCase().indexOf(term), name: display, sort_name: text, path };
 			})
 			.filter((match) => match.index > -1)
-			.sort((a, b) => a.index - b.index || a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) || a.path.localeCompare(b.path, undefined, { sensitivity: "base" }))
+			.sort((a, b) => a.index - b.index || a.sort_name.localeCompare(b.sort_name, undefined, { sensitivity: "base" }) || a.path.localeCompare(b.path, undefined, { sensitivity: "base" }))
 			.map((match) => match.item);
 	}
 
@@ -251,7 +284,7 @@
 	}
 
 	function dispatch(next, event = "change", data = undefined) {
-		value = normalizeValue(next);
+		value = compactSelection ? positiveLeafIds(next, leafValues) : normalizeValue(next);
 		gradio?.dispatch?.("input");
 		if (event === "select") gradio?.dispatch?.("select", data);
 		gradio?.dispatch?.("change");
@@ -261,6 +294,11 @@
 	function toggleItem(item, covered = false) {
 		if (!interactive) return;
 		const itemValue = valueForItem(item);
+		if (compactSelection) {
+			const selected = checkedLeaves.has(itemValue);
+			dispatch(selected ? selectedValue.filter((id) => id !== itemValue) : [...selectedValue, itemValue], "select", { value: itemValue, selected: !selected });
+			return;
+		}
 		if (selectedValue.includes(itemValue)) dispatch(selectedValue.filter((selected) => selected !== itemValue), "select", { value: itemValue, selected: false });
 		else if (!covered) dispatch([...selectedValue, itemValue], "select", { value: itemValue, selected: true });
 	}
@@ -268,6 +306,14 @@
 	function toggleFolderSelection(folder, covered = false) {
 		if (!interactive) return;
 		const folderValue = valueForFolder(folder);
+		if (compactSelection) {
+			const members = positiveLeafIds(membersByFolder[folderValue] || [], leafValues);
+			if (!folderValue || members.length === 0) return;
+			const allSelected = members.every((member) => checkedLeaves.has(member));
+			const next = allSelected ? selectedValue.filter((id) => !members.includes(id)) : [...selectedValue, ...members];
+			dispatch(next, "select", { value: members, selected: !allSelected });
+			return;
+		}
 		if (selectedValue.includes(folderValue)) dispatch(selectedValue.filter((selected) => selected !== folderValue), "select", { value: folderValue, selected: false });
 		else if (!covered) dispatch(withoutIncluded([...selectedValue, folderValue]), "select", { value: folderValue, selected: true });
 	}
@@ -288,6 +334,11 @@
 		const previous = selectedValue;
 		searchQuery = "";
 		dispatch([], "select", { value: previous, selected: false });
+	}
+	function selectAllValues() {
+		if (!interactive || !compactSelection) return;
+		const all = [...leafValues];
+		dispatch(all, "select", { value: all, selected: true });
 	}
 
 	function toggleFolder(path) {
@@ -387,7 +438,7 @@
 		} else if (event.key === "ArrowDown") {
 			event.preventDefault();
 			openPanel();
-		} else if (event.key === "Backspace" && !searchQuery && selectedValue.length) {
+		} else if (event.key === "Backspace" && !searchQuery && chipValues.length) {
 			removeValue(selectedValue.length - 1);
 		}
 	}
@@ -402,7 +453,7 @@
 	}
 
 	export function get_value() {
-		return normalizeValue(value);
+		return compactSelection ? positiveLeafIds(value, leafValues) : normalizeValue(value);
 	}
 
 	$: if (open && (selectedValue || searchQuery || expanded || normalizedHierarchy || searchResults || autoPanelHeight || panelHeight)) tick().then(updatePanelPosition);
@@ -438,7 +489,10 @@
 				on:keydown={onInputKeydown}
 			>
 				<div class="hierarchy-selector-chips">
-					{#each selectedValue as selected, index}
+					{#if compactSelection}
+						<span class="hierarchy-selector-summary" aria-live="polite">{checkedLeaves.size} of {leafValues.size} selected</span>
+					{/if}
+					{#each chipValues as selected, index}
 						<span
 							class="hierarchy-selector-chip"
 							class:hierarchy-selector-chip-dragging={draggedIndex === index}
@@ -472,15 +526,18 @@
 						spellcheck="false"
 						disabled={!interactive}
 						tabindex={interactive ? 0 : -1}
-						placeholder={show_placeholder && selectedValue.length === 0 ? label : ""}
+						placeholder={compactSelection ? "Search choices…" : show_placeholder && selectedValue.length === 0 ? label : ""}
 						aria-label={label}
 						on:focus={onSearchFocus}
 						on:input={onSearchInput}
 						on:keydown|stopPropagation={onInputKeydown}
 					/>
 				</div>
-				{#if selectedValue.length > 0}
-					<button type="button" class="hierarchy-selector-clear" aria-label="Clear selection" on:click|stopPropagation={clearValues}>x</button>
+				{#if compactSelection}
+					<button type="button" class="hierarchy-selector-clear" aria-label="Select all choices" disabled={!interactive || checkedLeaves.size === leafValues.size} on:click|stopPropagation={selectAllValues}>Select all</button>
+				{/if}
+				{#if compactSelection || selectedValue.length > 0}
+					<button type="button" class="hierarchy-selector-clear" aria-label="Clear selection" disabled={compactSelection && (!interactive || selectedValue.length === 0)} on:click|stopPropagation={clearValues}>{compactSelection ? "Clear" : "x"}</button>
 				{/if}
 			</div>
 			{#if open}
@@ -489,8 +546,10 @@
 						{#if searchMode}
 							{#if searchResults.length}
 								{#each searchResults as item (item.search_key)}
-									{@const selected = selectedValue.includes(item.search_folder ? valueForFolder(item) : valueForItem(item))}
-									{@const covered = isEntryCovered(item, selectedValue)}
+									{@const state = folderStates?.[valueForFolder(item)]}
+									{@const selected = compactSelection ? (item.search_folder ? state?.all : checkedLeaves.has(valueForItem(item))) : selectedValue.includes(item.search_folder ? valueForFolder(item) : valueForItem(item))}
+									{@const partial = item.search_folder && state?.partial}
+									{@const covered = !compactSelection && isEntryCovered(item, selectedValue)}
 									<div
 										class="hierarchy-search-row"
 										class:hierarchy-search-row-check={checkboxes}
@@ -499,7 +558,7 @@
 										title={covered && !selected ? "Included by a selected folder" : item.search_display || selectedLabelForItem(item)}
 										role="button"
 										tabindex="0"
-										aria-pressed={selected}
+										aria-pressed={partial ? "mixed" : Boolean(selected)}
 										on:click={() => toggleEntry(item, covered)}
 										on:keydown={(event) => {
 											if (event.key === "Enter" || event.key === " ") {
@@ -510,8 +569,8 @@
 									>
 										<span class="hierarchy-search-spacer"></span>
 										{#if checkboxes}
-											<span class="hierarchy-check" class:hierarchy-check-on={selected} class:hierarchy-check-covered={covered && !selected} aria-hidden="true">
-												<svg viewBox="0 0 16 16"><path d="M3.5 8.3l3 3 6-6.6" /></svg>
+											<span class="hierarchy-check" class:hierarchy-check-on={selected} class:hierarchy-check-partial={partial} class:hierarchy-check-covered={covered && !selected} aria-hidden="true">
+												<svg viewBox="0 0 16 16"><path d={partial ? "M3.5 8h9" : "M3.5 8.3l3 3 6-6.6"} /></svg>
 											</span>
 										{/if}
 										<svg class="hierarchy-search-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -539,7 +598,7 @@
 								<div class="hierarchy-search-empty">{search_empty_label}</div>
 							{/if}
 						{:else}
-							<TreeNodes folders={normalizedHierarchy.folders || []} items={normalizedHierarchy.items || []} depth={0} {expanded} value={selectedValue} {checkboxes} {toggleItem} {toggleFolder} {toggleFolderSelection} {valueForItem} {valueForFolder} {labelForItem} />
+							<TreeNodes folders={normalizedHierarchy.folders || []} items={normalizedHierarchy.items || []} depth={0} {expanded} value={selectedValue} {checkedLeaves} {folderStates} {checkboxes} {toggleItem} {toggleFolder} {toggleFolderSelection} {valueForItem} {valueForFolder} {labelForItem} />
 						{/if}
 					</div>
 				</div>
@@ -552,6 +611,19 @@
 {/if}
 
 <style>
+	.hierarchy-selector-summary {
+		font-size: var(--text-sm);
+		color: var(--body-text-color-subdued);
+		white-space: nowrap;
+		padding: 2px 4px;
+	}
+	.hierarchy-selector-compact .hierarchy-selector-clear {
+		width: auto;
+		padding: 0 8px;
+	}
+	.hierarchy-selector-compact .hierarchy-selector-search-input {
+		flex-basis: 160px;
+	}
 	.hierarchy-selector {
 		position: relative;
 		box-sizing: border-box;
@@ -825,7 +897,8 @@
 		border-color: var(--checkbox-border-color-hover, var(--color-accent));
 	}
 
-	:global(.hierarchy-check.hierarchy-check-on) {
+	:global(.hierarchy-check.hierarchy-check-on),
+	:global(.hierarchy-check.hierarchy-check-partial) {
 		border-color: var(--checkbox-border-color-selected, var(--color-accent));
 		background: var(--checkbox-background-color-selected, var(--color-accent));
 		color: #fff;

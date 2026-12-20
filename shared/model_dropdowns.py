@@ -5,6 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 import gradio as gr
+from shared import model_catalogue
 
 
 MODEL_FILE_STATUS_MISSING = 0
@@ -17,6 +18,8 @@ MODEL_STATUS_PREFIXES = {
 }
 MODEL_OUTPUT_FILTER_CONFIG_KEY = "model_output_filter"
 SHOW_ALL_MODEL_FILTER_CONFIG_KEY = "show_all_model_filter"
+HIDDEN_MODEL_TYPES = "hidden_model_types"
+VARIANT_CHECKS = "model_variant_checks"
 MODEL_OUTPUT_FILTER_ALL = "all"
 MODEL_OUTPUT_FILTER_VIDEO = "video"
 MODEL_OUTPUT_FILTER_IMAGE = "image"
@@ -45,9 +48,7 @@ def debug_model_selector_event(event, **values):
 
 @dataclass
 class DropdownDeps:
-    transformer_types: list
     displayed_model_types: list
-    transformer_type: str
     families_infos: dict
     server_config: dict
     transformer_quantization: str
@@ -64,6 +65,13 @@ class DropdownDeps:
     get_model_name: callable
     get_transformer_dtype: callable
     list_model_defs: callable = None
+    catalogue_builtin_ids: set = None
+    catalogue_groups: callable = None
+    catalogue_status: callable = None
+    compatible_variants: callable = None
+    variant_family: callable = None
+    variant_ids: frozenset = frozenset()
+    variant_precision: callable = None
 
 
 def compact_name(family_name, model_name):
@@ -76,14 +84,18 @@ def compact_name(family_name, model_name):
     return model_name
 
 
-def decorate_model_dropdown_label(label, status):
+def decorate_model_dropdown_label(label, status, recommended=False):
     if not isinstance(label, str):
         return label
+    for prefix in (*MODEL_STATUS_PREFIXES.values(), "★"):
+        label = label.removeprefix(prefix + " ")
+    if recommended:
+        label = "★ " + label
     prefix = MODEL_STATUS_PREFIXES.get(status, "")
     return f"{prefix} {label}" if len(prefix) > 0 else label
 
 
-def decorate_dropdown_choices_with_status(choices, status_map):
+def decorate_dropdown_choices_with_status(choices, status_map, recommended_ids=()):
     decorated = []
     for choice in choices:
         if not isinstance(choice, tuple) or len(choice) < 2:
@@ -91,8 +103,16 @@ def decorate_dropdown_choices_with_status(choices, status_map):
             continue
         label, value = choice[0], choice[1]
         status = status_map.get(value, MODEL_FILE_STATUS_MISSING)
-        decorated.append((decorate_model_dropdown_label(label, status), value, *choice[2:]))
+        decorated.append((decorate_model_dropdown_label(label, status, value in recommended_ids), value, *choice[2:]))
     return decorated
+
+
+def get_recommended_model_ids(deps):
+    picks = model_catalogue.recommended_ids(deps.server_config, deps.catalogue_builtin_ids or set())
+    if not picks or deps.server_config.get("model_variant_mode") not in ("quality", "memory"):
+        return picks
+    groups = get_catalogue_groups(deps, get_dropdown_model_types(deps, group_variants=False))
+    return picks | {mid for mid, members in groups.items() if not picks.isdisjoint(members)}
 
 
 def is_finetune_model(deps, model_type):
@@ -113,8 +133,7 @@ def decorate_finetune_dropdown_choices(deps, choices):
     return decorated
 
 
-# Selectable model entries: "1:<family>" a whole family, "2:<parent_model_type>" a model with all its finetunes, a bare model type that model alone.
-# Family and model entries are expanded when read, so they include finetunes added after the selection was saved.
+# Older selections used 1:<family>, 2:<parent_model_type> and bare model IDs.
 def parse_model_selection(entry):
     level, sep, key = entry.partition(":")
     return (int(level), key) if sep and level in ("1", "2") else (3, entry)
@@ -132,11 +151,58 @@ def expand_model_selection(selection, model_types, get_parent_model_type, get_mo
     return list(dict.fromkeys(expanded))
 
 
-def get_dropdown_model_types(deps):
-    dropdown_types = expand_model_selection(deps.transformer_types, deps.displayed_model_types, deps.get_parent_model_type, deps.get_model_family) if len(deps.transformer_types) > 0 else list(deps.displayed_model_types)
-    if deps.transformer_type not in dropdown_types:
-        dropdown_types.append(deps.transformer_type)
-    return list(dict.fromkeys(dropdown_types))
+def get_catalogue_model_types(deps):
+    """Every displayed definition stays editable, including unchecked models."""
+    return list(dict.fromkeys(deps.displayed_model_types))
+
+
+def _selected_model_types(deps):
+    return models_except(get_catalogue_model_types(deps), deps.server_config.get(HIDDEN_MODEL_TYPES, ()))
+
+
+def preset_hidden_ids(model_types, config, builtin_ids):
+    shown = set(model_catalogue.visible_ids(model_types, config, builtin_ids))
+    return [mid for mid in model_types if mid not in shown]
+
+
+def saved_hidden_ids(config, model_types, builtin_ids, get_parent_model_type, get_model_family, rename):
+    """Freeze legacy folder rules against the current registry. Only exact IDs can stay hidden."""
+    if HIDDEN_MODEL_TYPES in config:
+        return list(dict.fromkeys(map(rename, config[HIDDEN_MODEL_TYPES])))
+    tokens = list(dict.fromkeys(map(rename, config.get("transformer_types", []))))
+    if not tokens:
+        return preset_hidden_ids(model_types, config, builtin_ids)
+    checked = expand_model_selection(tokens, model_types, get_parent_model_type, get_model_family)
+    return models_except(model_types, checked)
+
+
+def models_except(model_types, excluded):
+    excluded = set(excluded)
+    return [mid for mid in model_types if mid not in excluded]
+
+
+def get_catalogue_groups(deps, model_types):
+    if deps.catalogue_groups is None:
+        return {}
+    allowed = set(model_types)
+    return {representative: list(members) for representative, members in deps.catalogue_groups(model_types, deps.server_config).items()
+            if representative in allowed and representative in members and len(members) > 1 and set(members) <= allowed}
+
+
+def _apply_variant_checks(deps, ids, *, group_variants=True):
+    """Suggest formats first, then honor individual checks without changing the ranking."""
+    checks = deps.server_config.get(VARIANT_CHECKS, {})
+    if model_catalogue.settings(deps.server_config)["model_variant_mode"] == "all":
+        return [mid for mid in ids if checks.get(mid, True)] if checks else ids
+    eligible = deps.compatible_variants(ids) if deps.compatible_variants else ids
+    groups = get_catalogue_groups(deps, eligible) if group_variants else {}
+    represented = {mid for members in groups.values() for mid in members}
+    suggested = set(eligible).difference(represented).union(groups)
+    return [mid for mid in ids if checks.get(mid, mid in suggested)]
+
+
+def get_dropdown_model_types(deps, *, group_variants=True):
+    return _apply_variant_checks(deps, _selected_model_types(deps), group_variants=group_variants)
 
 
 def normalize_model_output_filter(model_filter):
@@ -227,11 +293,11 @@ def model_type_matches_output_filter(deps, model_type, model_filter):
 
 
 def get_filtered_dropdown_model_types(deps, model_filter=None, dropdown_types=None):
-    dropdown_types = get_dropdown_model_types(deps) if dropdown_types is None else list(dict.fromkeys(dropdown_types))
+    permitted = _selected_model_types(deps)
+    dropdown_types = permitted if dropdown_types is None else [mid for mid in dict.fromkeys(dropdown_types) if mid in permitted]
     allowed_model_types = _get_model_types_for_output_filter(deps, get_model_output_filter(deps) if model_filter is None else model_filter, dropdown_types)
-    if allowed_model_types is None:
-        return dropdown_types
-    return [model_type for model_type in dropdown_types if model_type in allowed_model_types]
+    eligible = dropdown_types if allowed_model_types is None else [model_type for model_type in dropdown_types if model_type in allowed_model_types]
+    return _apply_variant_checks(deps, eligible)
 
 
 def _main_outputs_for_model_type(deps, model_type):
@@ -305,8 +371,24 @@ def select_model_for_output_filter(deps, state, current_model_type, model_filter
     if current_model_type in dropdown_types:
         return current_model_type
     if len(dropdown_types) == 0:
-        return current_model_type
+        return ""
     return _first_model_type_for_filter(deps, state, model_filter, dropdown_types)
+
+
+def select_visible_model(deps, state, current_model_type):
+    """Keep the same workflow across format changes before falling back to the output tab."""
+    available = get_dropdown_model_types(deps)
+    if deps.variant_family and current_model_type not in available:
+        family = deps.variant_family(current_model_type)
+        replacement = next((mid for mid in available if deps.variant_family(mid) == family), None)
+        if replacement:
+            reconcile_model_output_filter_for_model_type(deps, state, replacement)
+            return replacement
+    target = select_model_for_output_filter(deps, state, current_model_type)
+    if not target and available:
+        target = current_model_type if current_model_type in available else available[0]
+        reconcile_model_output_filter_for_model_type(deps, state, target)
+    return target
 
 
 def get_family_dropdown_model_types(deps, current_model_family, dropdown_types=None):
@@ -336,8 +418,10 @@ def _get_module_files_for_status(deps, model_type, quantization, dtype_policy):
     return module_files
 
 
-def _get_status_quantization_and_dtype(deps):
+def _get_status_quantization_and_dtype(deps, model_type):
     quantization = deps.server_config.get("transformer_quantization", deps.transformer_quantization)
+    if deps.variant_precision is not None:
+        quantization = deps.variant_precision(model_type, deps.server_config) or quantization
     dtype_policy = deps.server_config.get("transformer_dtype_policy", deps.transformer_dtype_policy)
     return quantization, dtype_policy
 
@@ -372,7 +456,7 @@ def get_expected_core_file_entries_for_status(deps, model_type):
     model_def = deps.get_model_def(model_type)
     if model_def is None:
         return []
-    quantization, dtype_policy = _get_status_quantization_and_dtype(deps)
+    quantization, dtype_policy = _get_status_quantization_and_dtype(deps, model_type)
     entries = []
     seen = set()
 
@@ -496,7 +580,7 @@ def has_secondary_model_files_for_status(deps, model_type, quantization, dtype_p
 
 
 def get_model_download_status(deps, model_type):
-    quantization, dtype_policy = _get_status_quantization_and_dtype(deps)
+    quantization, dtype_policy = _get_status_quantization_and_dtype(deps, model_type)
     model_def = deps.get_model_def(model_type)
     expected_filenames = []
     expected_filename = deps.get_model_filename(model_type, quantization=quantization, dtype_policy=dtype_policy)
@@ -550,7 +634,9 @@ def get_model_download_status_maps(deps, dropdown_types=None):
     for model_type in dropdown_types:
         if deps.get_model_def(model_type) is None:
             continue
-        status = get_model_download_status(deps, model_type)
+        status = deps.catalogue_status(model_type, deps.server_config) if deps.catalogue_status is not None else None
+        if status is None:
+            status = get_model_download_status(deps, model_type)
         direct_status_map[model_type] = status
         parent_model_type = _selector_parent(deps, model_type)
         if parent_model_type is not None:
@@ -710,7 +796,10 @@ def create_models_hierarchy(rows):
 
 
 def create_models_selector_hierarchy(deps, dropdown_types=None):
+    recommended_ids = model_catalogue.recommended_ids(deps.server_config, deps.catalogue_builtin_ids or set())
     dropdown_types = get_filtered_dropdown_model_types(deps) if dropdown_types is None else list(dict.fromkeys(dropdown_types))
+    eligible = set(get_catalogue_model_types(deps))
+    dropdown_types = [mid for mid in dropdown_types if mid in eligible]
     family_model_types = defaultdict(list)
     for model_type in dropdown_types:
         family = deps.get_model_family(model_type, for_ui=True)
@@ -734,7 +823,10 @@ def create_models_selector_hierarchy(deps, dropdown_types=None):
             for child_name, child_model_type in children_by_parent.get(parent_model_type, []):
                 if is_finetune_model(deps, child_model_type) and not child_name.rstrip().endswith("*"):
                     child_name = child_name.rstrip() + " *"
-                parent_folder["items"].append({"name": child_name, "value": child_model_type})
+                path = f"{parent_path}/{child_name}"
+                recommended = child_model_type in recommended_ids
+                status = deps.catalogue_status(child_model_type, deps.server_config) if deps.catalogue_status is not None else None
+                parent_folder["items"].append({"name": decorate_model_dropdown_label(child_name, status, recommended), "path": path, "display_path": decorate_model_dropdown_label(path, status, recommended), "search_name": child_name, "value": child_model_type})
             family_folder["folders"].append(parent_folder)
         tree["folders"].append(family_folder)
     return tree
@@ -757,25 +849,36 @@ def get_sorted_dropdown(deps, dropdown_types, current_model_family, current_mode
     dropdown_choices = sorted(dropdown_choices, key=lambda c: (c[0], c[1]))
     dropdown_choices = [(*model[1:], _selector_parent(deps, model[2])) for model in dropdown_choices]
     sorted_choices, finetunes_dict = create_models_hierarchy(dropdown_choices)
-    return sorted_familes, sorted_choices, finetunes_dict[_selector_parent(deps, current_model_type)]
+    return sorted_familes, sorted_choices, finetunes_dict.get(_selector_parent(deps, current_model_type), [])
 
 
-def generate_dropdown_model_list(deps, current_model_type, state=None):
+def generate_dropdown_model_list(deps, current_model_type, state=None, *, temporary_model_type=None, temporary_reason="Current selection · hidden by filter"):
     model_filter = get_model_output_filter(deps, state)
-    dropdown_types = get_dropdown_model_types(deps)
-    dropdown_types = get_filtered_dropdown_model_types(deps, model_filter, dropdown_types)
-    if current_model_type not in dropdown_types:
+    dropdown_types = get_filtered_dropdown_model_types(deps, model_filter)
+    temporary = temporary_model_type == current_model_type and current_model_type not in dropdown_types and deps.get_model_def(current_model_type) is not None
+    if temporary:
         dropdown_types.append(current_model_type)
+    if current_model_type not in dropdown_types:
+        current_model_type = _first_model_type_for_filter(deps, state, model_filter, dropdown_types)
+    if not current_model_type:
+        message = "No models selected. Check models in Configuration or choose Select all."
+        return (gr.Dropdown(choices=[], value=None, interactive=False),
+                gr.Dropdown(choices=[], value=None, interactive=False, label=message, show_label=True),
+                gr.Dropdown(choices=[], value=None, interactive=False, visible=False))
     current_model_family = deps.get_model_family(current_model_type, for_ui=True)
     sorted_familes, sorted_models, sorted_finetunes = get_sorted_dropdown(deps, dropdown_types, current_model_family, current_model_type)
     status_model_types = get_family_dropdown_model_types(deps, current_model_family, dropdown_types)
     if current_model_type not in status_model_types:
         status_model_types.append(current_model_type)
     direct_status_map, aggregated_parent_status_map = get_model_download_status_maps(deps, status_model_types)
-    sorted_models = decorate_dropdown_choices_with_status(sorted_models, aggregated_parent_status_map)
+    recommended_ids = get_recommended_model_ids(deps)
+    sorted_models = decorate_dropdown_choices_with_status(sorted_models, aggregated_parent_status_map, recommended_ids)
     sorted_finetunes = decorate_finetune_dropdown_choices(deps, sorted_finetunes)
-    sorted_finetunes = decorate_dropdown_choices_with_status(sorted_finetunes, direct_status_map)
+    sorted_finetunes = decorate_dropdown_choices_with_status(sorted_finetunes, direct_status_map, recommended_ids)
 
+    if temporary:
+        sorted_finetunes = [(f"{label} · {temporary_reason}" if mid == current_model_type else label, mid) for label, mid in sorted_finetunes]
+        sorted_models = [(f"{label} · {temporary_reason}" if mid == _selector_parent(deps, current_model_type) else label, mid) for label, mid in sorted_models]
     dropdown_families = gr.Dropdown(choices=sorted_familes, value=current_model_family, show_label=False, scale=2, elem_id="family_list", min_width=50, interactive=True)
     dropdown_models = gr.Dropdown(choices=sorted_models, value=_selector_parent(deps, current_model_type), show_label=False, scale=3 if len(sorted_finetunes) > 1 else 6, elem_id="model_base_types_list", interactive=True)
     dropdown_finetunes = gr.Dropdown(choices=sorted_finetunes, value=current_model_type, show_label=False, scale=3, visible=len(sorted_finetunes) > 1, elem_id="model_list", interactive=True)
@@ -784,6 +887,8 @@ def generate_dropdown_model_list(deps, current_model_type, state=None):
 
 def change_model_family(deps, state, current_model_family, *, target_only=False):
     dropdown_types = get_filtered_dropdown_model_types(deps, get_model_output_filter(deps, state))
+    if current_model_family not in deps.families_infos:
+        return "" if target_only else (gr.Dropdown(choices=[], value=None), gr.Dropdown(choices=[], value=None, visible=False))
     current_family_name = deps.families_infos[current_model_family][1]
     models_families = [deps.get_model_family(t, for_ui=True) for t in dropdown_types]
     dropdown_choices = [(compact_name(current_family_name, deps.get_model_name(model_type)), model_type) for model_type, family in zip(dropdown_types, models_families) if family == current_model_family]
@@ -800,9 +905,10 @@ def change_model_family(deps, state, current_model_family, *, target_only=False)
     parent_model_type = _selector_parent(deps, model_type)
     dropdown_choices = [(*tup, _selector_parent(deps, tup[1])) for tup in dropdown_choices]
     dropdown_base_types_choices, finetunes_dict = create_models_hierarchy(dropdown_choices)
-    dropdown_choices = decorate_finetune_dropdown_choices(deps, finetunes_dict[parent_model_type])
-    dropdown_choices = decorate_dropdown_choices_with_status(dropdown_choices, direct_status_map)
-    dropdown_base_types_choices = decorate_dropdown_choices_with_status(dropdown_base_types_choices, aggregated_parent_status_map)
+    dropdown_choices = decorate_finetune_dropdown_choices(deps, finetunes_dict.get(parent_model_type, []))
+    recommended_ids = get_recommended_model_ids(deps)
+    dropdown_choices = decorate_dropdown_choices_with_status(dropdown_choices, direct_status_map, recommended_ids)
+    dropdown_base_types_choices = decorate_dropdown_choices_with_status(dropdown_base_types_choices, aggregated_parent_status_map, recommended_ids)
     model_finetunes_visible = len(dropdown_choices) > 1
 
     return gr.Dropdown(choices=dropdown_base_types_choices, value=parent_model_type, scale=3 if model_finetunes_visible else 6), gr.Dropdown(choices=dropdown_choices, value=model_type, visible=model_finetunes_visible)
@@ -810,6 +916,8 @@ def change_model_family(deps, state, current_model_family, *, target_only=False)
 
 def change_model_base_types(deps, state, current_model_family, model_base_type_choice, *, target_only=False):
     dropdown_types = get_filtered_dropdown_model_types(deps, get_model_output_filter(deps, state))
+    if current_model_family not in deps.families_infos:
+        return "" if target_only else (gr.update(), gr.Dropdown(choices=[], value=None, visible=False))
     current_family_name = deps.families_infos[current_model_family][1]
     dropdown_choices = [(compact_name(current_family_name, deps.get_model_name(model_type)), model_type, model_base_type_choice) for model_type in dropdown_types if _selector_parent(deps, model_type) == model_base_type_choice and deps.get_model_family(model_type, for_ui=True) == current_model_family]
     dropdown_choices = sorted(dropdown_choices, key=lambda c: c[0])
@@ -824,7 +932,7 @@ def change_model_base_types(deps, state, current_model_family, model_base_type_c
 
     _, finetunes_dict = create_models_hierarchy(dropdown_choices)
     direct_status_map, _ = get_model_download_status_maps(deps, base_dropdown_types)
-    finetunes_dict[model_base_type_choice] = decorate_finetune_dropdown_choices(deps, finetunes_dict[model_base_type_choice])
-    dropdown_choices = decorate_dropdown_choices_with_status(finetunes_dict[model_base_type_choice], direct_status_map)
+    finetunes_dict[model_base_type_choice] = decorate_finetune_dropdown_choices(deps, finetunes_dict.get(model_base_type_choice, []))
+    dropdown_choices = decorate_dropdown_choices_with_status(finetunes_dict.get(model_base_type_choice, []), direct_status_map, get_recommended_model_ids(deps))
     model_finetunes_visible = len(dropdown_choices) > 1
     return gr.update(scale=3 if model_finetunes_visible else 6), gr.Dropdown(choices=dropdown_choices, value=model_type, visible=model_finetunes_visible)

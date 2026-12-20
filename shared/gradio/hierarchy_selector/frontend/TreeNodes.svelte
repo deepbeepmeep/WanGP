@@ -1,3 +1,4 @@
+<!-- Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) -->
 <script>
 	export let folders = [];
 	export let items = [];
@@ -5,6 +6,8 @@
 	export let expanded;
 	export let value;
 	export let covered = false;
+	export let checkedLeaves = null;
+	export let folderStates = null;
 	export let checkboxes = false;
 	export let toggleItem;
 	export let toggleFolder;
@@ -25,7 +28,9 @@
 {#each folders as folder (folderPath(folder))}
 	{@const path = folderPath(folder)}
 	{@const folderValue = valueForFolder(folder)}
-	{@const selected = folderValue !== "" && value.includes(folderValue)}
+	{@const state = folderStates?.[folderValue]}
+	{@const selected = state ? state.all : folderValue !== "" && value.includes(folderValue)}
+	{@const partial = state?.partial}
 	<div
 		class="hierarchy-row hierarchy-folder"
 		class:hierarchy-row-check={checkboxes}
@@ -52,15 +57,16 @@
 				type="button"
 				class="hierarchy-check"
 				class:hierarchy-check-on={selected}
+				class:hierarchy-check-partial={partial}
 				class:hierarchy-check-covered={covered && !selected}
-				aria-pressed={selected}
+				aria-pressed={partial ? "mixed" : selected}
 				aria-disabled={covered && !selected}
 				aria-label={`Select all of ${folderLabel(folder)}`}
 				title={covered && !selected ? "Included by a selected folder" : `Select all of ${folderLabel(folder)}`}
 				on:click|stopPropagation={() => toggleFolderSelection(folder, covered)}
 				on:keydown|stopPropagation={() => {}}
 			>
-				<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.3l3 3 6-6.6" /></svg>
+				<svg viewBox="0 0 16 16" aria-hidden="true"><path d={partial ? "M3.5 8h9" : "M3.5 8.3l3 3 6-6.6"} /></svg>
 			</button>
 		{/if}
 		<svg class="hierarchy-icon hierarchy-folder-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -76,7 +82,9 @@
 			depth={depth + 1}
 			{expanded}
 			{value}
-			covered={covered || selected}
+			{checkedLeaves}
+			{folderStates}
+			covered={checkedLeaves ? false : covered || selected}
 			{checkboxes}
 			{toggleItem}
 			{toggleFolder}
@@ -89,7 +97,7 @@
 {/each}
 
 {#each items as item (valueForItem(item))}
-	{@const selected = value.includes(valueForItem(item))}
+	{@const selected = checkedLeaves ? checkedLeaves.has(valueForItem(item)) : value.includes(valueForItem(item))}
 	<div
 		class="hierarchy-row hierarchy-item"
 		class:hierarchy-row-check={checkboxes}

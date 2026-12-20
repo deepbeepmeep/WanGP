@@ -143,6 +143,7 @@ def render_search_results(deps, state, query):
     results = _search_results(deps, state, query)
     if len(results) == 0:
         return gr.update(value="<div class='wangp-model-search-popup'><div class='wangp-model-search-empty'>No matching models</div></div>", visible=True)
+    recommended_ids = model_dropdowns.get_recommended_model_ids(deps)
     items = []
     for index, result in enumerate(results):
         type_line = "<span class='wangp-model-search-result-meta'>{scope} · {path}</span>".format(scope=html.escape(result["scope"]), path=html.escape(result["path"])) if SHOW_SEARCH_RESULT_TYPE_LINE else ""
@@ -152,7 +153,7 @@ def render_search_results(deps, state, query):
             "{type_line}"
             "</button>".format(
                 model_type=html.escape(result["model_type"], quote=True),
-                label=html.escape(result["label"]),
+                label=html.escape(model_dropdowns.decorate_model_dropdown_label(result["label"], None, result["model_type"] in recommended_ids)),
                 type_line=type_line,
             )
         )

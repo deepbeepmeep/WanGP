@@ -67,6 +67,8 @@ class modelsManagerPlugin(WAN2GPPlugin):
         self.request_global("transformer_dtype_policy")
         self.request_global("text_encoder_quantization")
         self.request_global("displayed_model_types")
+        self.request_global("catalogue_model_ids")
+        self.request_global("invalidate_catalogue_status")
         self.request_global("transformer_types")
         self.request_global("get_transformer_dtype")
         self.request_global("app")
@@ -88,6 +90,8 @@ class modelsManagerPlugin(WAN2GPPlugin):
                 self.refresh_button = gr.Button("Refresh", variant="secondary", elem_id="ckpt_refresh_btn", scale=1, elem_classes="btn_centered")
             with gr.Tabs(visible=False) as self.inventory_tabs:
                 with gr.Tab("Models"):
+                    include_hidden = gr.Checkbox(label="Include hidden models", value=False,
+                                                 info="Storage totals and shared file ownership always include all models.")
                     with gr.Row():
                         self.filter_input = gr.Textbox(label="Filter Finetunes", show_label=False, placeholder="Type at least 3 characters from a model name", lines=1, scale=5, visible=False, elem_id="ckpt_filter_input")
                         self.filter_button = gr.Button("Filter", variant="primary", scale=1, visible=False, elem_id="ckpt_filter_btn", elem_classes="btn_centered")
@@ -115,7 +119,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
             show_progress="hidden",
         ).then(
             fn=self._build_tree,
-            inputs=[],
+            inputs=[include_hidden],
             outputs=self.on_tab_outputs,
             show_progress="hidden",
         ).then(
@@ -125,17 +129,18 @@ class modelsManagerPlugin(WAN2GPPlugin):
             show_progress="hidden",
         ).then(fn=None, js="() => window.wangpModelInventoryFinished()", api_name=False)
 
+        include_hidden.input(self._build_tree, inputs=[include_hidden], outputs=self.on_tab_outputs)
         gr.on(
             triggers=[self.filter_button.click, self.filter_input.submit],
             fn=self._build_filtered_tree,
-            inputs=[self.filter_input],
+            inputs=[self.filter_input, include_hidden],
             outputs=model_outputs,
             show_progress="full",
         )
 
         self.action_input.change(
             fn=self._handle_action,
-            inputs=[self.action_input],
+            inputs=[self.action_input, include_hidden],
             outputs=self.on_tab_outputs,
             show_progress="hidden",
         )
@@ -393,12 +398,12 @@ class modelsManagerPlugin(WAN2GPPlugin):
         filter_button_hidden = gr.update(visible=False)
         return "", view_hidden, refresh_hidden, filter_input_hidden, filter_button_hidden, tree_loading, "", "", gr.update(visible=False)
 
-    def _build_tree(self):
+    def _build_tree(self, include_hidden=False):
         self._build_cache()
         self._expanded_nodes = set()
         self._current_tree_mode = "full"
         self._current_filter_text = ""
-        tree_html = self._build_tree_html()
+        tree_html = self._build_tree_html(include_hidden)
         view_html = self._build_empty_view_html()
         view_visible = gr.update(value=view_html, visible=True)
         refresh_visible = gr.update(visible=True)
@@ -407,7 +412,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
         stats = self._tree_styles() + self._build_stats_html()
         return tree_html, view_visible, refresh_visible, filter_input_visible, filter_button_visible, stats, self._build_system_tree_html(), view_html, gr.update(visible=True)
 
-    def _build_filtered_tree(self, filter_text):
+    def _build_filtered_tree(self, filter_text, include_hidden=False):
         text = str(filter_text or "").strip()
         if len(text) < 3:
             gr.Info("Please enter at least 3 characters to filter finetunes.")
@@ -418,7 +423,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
         self._expanded_nodes = set()
         self._current_tree_mode = "filtered"
         self._current_filter_text = text
-        tree_html = self._build_filtered_tree_html(text)
+        tree_html = self._build_filtered_tree_html(text, include_hidden)
         view_html = self._build_empty_view_html()
         view_visible = gr.update(value=view_html, visible=True)
         refresh_visible = gr.update(visible=True)
@@ -426,7 +431,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
         filter_button_visible = gr.update(visible=True)
         return tree_html, view_visible, refresh_visible, filter_input_visible, filter_button_visible
 
-    def _handle_action(self, payload: str):
+    def _handle_action(self, payload: str, include_hidden=False):
         if not payload:
             yield gr.skip()
             return
@@ -451,15 +456,19 @@ class modelsManagerPlugin(WAN2GPPlugin):
             else:
                 self._expanded_nodes.discard(node_id)
             if self._current_tree_mode == "filtered" and len(self._current_filter_text) >= 3:
-                tree_html = self._build_filtered_tree_html(self._current_filter_text)
+                tree_html = self._build_filtered_tree_html(self._current_filter_text, include_hidden)
             else:
-                tree_html = self._build_tree_html()
+                tree_html = self._build_tree_html(include_hidden)
             if data.get("view"):
                 view_html = self._build_view_html(node_id)
                 yield {self.tree_html: tree_html, self.view_html: view_html}
             else:
                 yield {self.tree_html: tree_html}
         elif action == "delete":
+            if not include_hidden and not node_id.startswith("system::") and self._node_map[node_id]["models"].difference(self.catalogue_model_ids()):
+                gr.Warning("Enable Include hidden models to inspect the entire branch before deleting it.")
+                yield gr.skip()
+                return
             yield self._show_loading()
             delete_shared = bool(data.get("delete_shared"))
             removed, missing, errors = self._delete_files_for_node(
@@ -469,7 +478,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
                 gr.Warning(f"Delete completed with errors: {len(errors)}")
             else:
                 gr.Info(f"Deleted {len(removed)} files (missing: {len(missing)})")
-            yield self._build_tree()
+            yield self._build_tree(include_hidden)
         else:
             yield gr.skip()
 
@@ -496,6 +505,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
         return removed, missing, errors
 
     def _build_cache(self):
+        self.invalidate_catalogue_status()
         self._node_map = {}
         self._tree_data = []
         self._model_files = {}
@@ -585,11 +595,8 @@ class modelsManagerPlugin(WAN2GPPlugin):
     def _build_dropdown_deps(self, model_types):
         if not model_types:
             return None
-        fallback_type = model_types[0]
         return model_dropdowns.DropdownDeps(
-            transformer_types=list(model_types),
             displayed_model_types=list(model_types),
-            transformer_type=fallback_type,
             families_infos=self.families_infos,
             server_config=self.server_config,
             transformer_quantization=self.transformer_quantization,
@@ -2271,7 +2278,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
         </style>
         """
 
-    def _build_tree_html(self):
+    def _build_tree_html(self, include_hidden=False):
         self._last_rendered_nodes_count = 0
         tree_parts = [
             "<div id='ckpt_tree_root' data-status='ready' class='ckpt-wrap'>",
@@ -2281,8 +2288,9 @@ class modelsManagerPlugin(WAN2GPPlugin):
         tree_parts.append("<div class='ckpt-panel'><div class='ckpt-panel-inner'>")
         tree_parts.append(self._model_assumption_html())
         rendered_nodes_html = []
+        visible = None if include_hidden else set(self.catalogue_model_ids())
         for family in self._tree_data:
-            rendered_nodes_html.append(self._render_node(family, is_family=True))
+            rendered_nodes_html.append(self._render_node(family, is_family=True, visible=visible))
         tree_parts.append("<div class='ckpt-tree'>")
         tree_parts.extend(rendered_nodes_html)
         tree_parts.append("</div></div></div></div>")
@@ -2294,11 +2302,12 @@ class modelsManagerPlugin(WAN2GPPlugin):
         errors_html = "<br>".join(html.escape(err) for err in self._errors[:10])
         return f"<div class='ckpt-errors'>{errors_html}</div>"
 
-    def _build_filtered_tree_html(self, filter_text):
+    def _build_filtered_tree_html(self, filter_text, include_hidden=False):
         query = str(filter_text).strip()
         self._current_tree_mode = "filtered"
         self._current_filter_text = query
         query_lower = query.casefold()
+        visible = None if include_hidden else set(self.catalogue_model_ids())
         matches = []
         for node_id, info in self._node_map.items():
             if info.get("type") != "model":
@@ -2307,6 +2316,8 @@ class modelsManagerPlugin(WAN2GPPlugin):
             if len(model_types) != 1:
                 continue
             model_type = model_types[0]
+            if visible is not None and model_type not in visible:
+                continue
             model_name = self.get_model_name(model_type)
             if not isinstance(model_name, str):
                 continue
@@ -2386,10 +2397,12 @@ class modelsManagerPlugin(WAN2GPPlugin):
             f"{drive_html}</div>"
         )
 
-    def _render_node(self, node, is_family=False, native_expand=False):
-        self._last_rendered_nodes_count += 1
+    def _render_node(self, node, is_family=False, native_expand=False, visible=None):
         node_id = node["id"]
         info = self._node_map.get(node_id, {})
+        if visible is not None and info["models"].isdisjoint(visible):
+            return ""
+        self._last_rendered_nodes_count += 1
         label = node.get("label", info.get("label", node_id))
         unique_size_value = info.get("unique_size", 0)
         shared_size_value = info.get("shared_size", 0)
@@ -2412,6 +2425,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
             node_type,
             missing_count=missing_count,
             click_view=click_view,
+            allow_delete=visible is None or info["models"] <= visible,
         )
         if children:
             node_id_attr = html.escape(node_id, quote=True)
@@ -2419,7 +2433,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
             open_attr = " open" if is_open else ""
             child_html = ""
             if is_open or native_expand:
-                child_html = "".join(self._render_node(child, native_expand=native_expand) for child in children)
+                child_html = "".join(self._render_node(child, native_expand=native_expand, visible=visible) for child in children)
             click = "" if native_expand else " onclick='handlemodelSummaryClick(event, this);'"
             return (
                 f"<details class='ckpt-node' data-node-id=\"{node_id_attr}\"{open_attr}>"
@@ -2439,6 +2453,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
         node_type,
         missing_count=0,
         click_view=False,
+        allow_delete=True,
     ):
         label_display = html.escape(label)
         for status, prefix in model_dropdowns.MODEL_STATUS_PREFIXES.items():
@@ -2490,7 +2505,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
             action_buttons.append(
                 f"<button class='ckpt-action-btn ckpt-view-btn' data-node-id=\"{node_id_attr}\" onclick='event.preventDefault(); event.stopPropagation(); handlemodelAction(this, \"view\");'>View</button>"
             )
-        if show_delete_button:
+        if show_delete_button and allow_delete:
             action_buttons.append(
                 f"<button class='ckpt-action-btn ckpt-delete' data-node-id=\"{node_id_attr}\" data-node-label=\"{label_attr}\" data-exclusive-size=\"{exclusive_label}\" data-total-size=\"{total_label}\" onclick='event.preventDefault(); event.stopPropagation(); handlemodelAction(this, \"delete\");'>Delete</button>"
             )

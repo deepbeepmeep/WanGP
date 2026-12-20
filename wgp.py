@@ -56,9 +56,9 @@ from shared.cuda_memory import apply_startup_settings, write_vram_debug_report, 
 
 import time
 import threading
-from functools import partial, wraps
+from functools import lru_cache, partial, wraps
 from shared.utils.download_progress import DownloadCancelled, check_download_cancelled
-from shared.utils.download import DownloadError, generation_downloads
+from shared.utils.download import DownloadError, generation_downloads, _offline
 from shared.utils.media_control import MediaProcessingAborted, controlled_model_loading, media_abort_requested
 from shared.utils.default_device import call_with_default_device
 from shared.gradio import metadata_events
@@ -189,7 +189,7 @@ from shared.llm_engines.lmgp.vllm_support import resolve_lm_features, resolve_pr
 resolve_prompt_enhancer_lm_features()
 from shared.gradio import assistant_chat, camera_picker, microphone_picker, field_help, finetune_editor, gallery_files, local_file_picker, model_infos, model_output_filter, model_selector_toolbar, ui_studio
 from shared.gradio.magic_mask import MagicMaskUI, video_mask_area_visible, video_mask_controls_visible, video_mask_dropdown_visible
-from shared import model_dropdowns
+from shared import checkpoint_runtime, checkpoint_selection, model_catalogue, model_dropdowns, model_variants
 from shared import settings_metadata
 from postprocessing import audio_processors as audio_processor_api
 from postprocessing import temporal_upsamplers as temporal_upsampler_api
@@ -259,6 +259,7 @@ loaded_output_type = "video" # kind of output of the current model: its VRAM Pre
 loaded_config = ""
 loaded_compile = "disabled"
 loaded_quantization = None
+loaded_checkpoint = None
 reload_needed = True
 _HANDLER_MODULES = [
     "shared.qtypes.scaled_fp8",
@@ -566,9 +567,10 @@ def edit_task_in_queue( state ):
     model_type = get_state_model_type(state)
     new_inputs["model_type"] = model_type 
     new_inputs["state"] = state 
-    new_inputs["model_filename"] = get_model_filename(model_type, transformer_quantization, transformer_dtype_policy)
+    freeze_checkpoint(new_inputs, model_type)
 
     task_to_edit = queue[task_to_edit_index]
+    task_to_edit["checkpoint_missing"] = new_inputs.pop("_checkpoint_missing", ())
             
     task_to_edit['params'] = new_inputs
     task_to_edit['prompt'] = new_inputs.get('prompt')
@@ -600,12 +602,17 @@ def process_prompt_and_add_tasks(state, current_gallery_tab, model_choice):
     model_type = get_state_model_type(state)
     inputs = get_model_settings(state, model_type)
 
+    if not model_choice:
+        raise gr.Error("No models selected. Check a model or choose Select all in Configuration.")
     if model_choice != model_type or inputs ==None:
         raise gr.Error("Webform can not be used as the App has been restarted since the form was displayed. Please refresh the page")
     
     inputs = inputs.copy()
     inputs["state"] =  state
     inputs["model_type"] = model_type
+    if not _is_edit_task_params(inputs):
+        freeze_checkpoint(inputs, model_type)
+        model_type = inputs["model_type"]
     for key in ["lset_name", "lset_filter", "lset_picks"]:
         inputs.pop(key, None)
     if inputs == None:
@@ -1204,7 +1211,7 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
             gr.Info(error)
         return None, None, None, None, error
 
-    unknown_error = settings_error(inputs)
+    unknown_error = settings_error({k: v for k, v in inputs.items() if k not in ("_checkpoint_missing", "checkpoint_choice", "checkpoint_preview")})
     if unknown_error:
         return err(unknown_error)
     video_source = inputs.get("video_source")
@@ -1925,6 +1932,7 @@ def add_video_task(**inputs):
     
     queue.append({
         "id": current_task_id,
+        "checkpoint_missing": inputs.pop("_checkpoint_missing", ()),
         **({"workspace_id": workspace_storage.current_binding(state)[1]} if workspace_storage.current_binding(state) else {}),
         "params": inputs.copy(),
         "plugin_data": plugin_data,
@@ -2220,6 +2228,7 @@ def _build_runtime_task(task_id_val, params, plugin_data=None):
 
     return {
         "id": task_id_val,
+        "checkpoint_missing": params.pop("_checkpoint_missing", ()),
         "params": params,
         "plugin_data": plugin_data or {},
         "repeats": params.get('repeat_generation', 1),
@@ -2897,7 +2906,7 @@ def get_lora_root():
     lora_root = cli_lora_root or config_lora_root or DEFAULT_LORA_ROOT
     return lora_root
 
-def get_lora_dir(model_type):
+def get_lora_dir(model_type, *, create=True):
     base_model_type = get_base_model_type(model_type)
     if base_model_type is None:
         raise Exception("loras unknown")
@@ -2913,11 +2922,12 @@ def get_lora_dir(model_type):
         # Legacy handlers return a resolved path, not a LoRA config key.
         lora_dir = get_dir(base_model_type, args, get_lora_root())
         if lora_dir is None: raise Exception("loras unknown")
-        os.makedirs(lora_dir, exist_ok=True)
+        if create:
+            os.makedirs(lora_dir, exist_ok=True)
         return lora_dir
     lora_key = get_dir(base_model_type)
     if lora_key is None: raise Exception("loras unknown")
-    return resolve_lora_dir(lora_key, get_lora_root(), args.lora_config)
+    return resolve_lora_dir(lora_key, get_lora_root(), args.lora_config, create=create)
 
 attention_modes_installed = get_attention_modes()
 attention_modes_supported = get_supported_attention_modes()
@@ -2996,8 +3006,8 @@ for src_name, tgt_name in zip(src_move, tgt_move):
 
 if not Path(config_load_filename).is_file():
     server_config = {
+        **model_catalogue.FRESH_DEFAULTS,
         "attention_mode" : "auto",  
-        "transformer_types": [], 
         "transformer_quantization": "int8",
         "text_encoder_quantization" : "int8",
         "save_path": "outputs",  
@@ -3056,6 +3066,8 @@ if not Path(config_load_filename).is_file():
     write_config(server_config, server_config_filename)
 else:
     server_config = read_config(config_load_filename)
+    # Validate only. Missing catalogue preferences remain absent until an explicit Save.
+    model_catalogue.settings(server_config)
 
 server_config.setdefault("prevent_power_throttling", True)  # applied at the start of this file (apply_startup_power_throttling)
 
@@ -3408,69 +3420,13 @@ def migrate_model_config(model_type, settings, model_def=None):
         settings["config"] = model_config_groups.normalize_config_selection(groups, settings["config"])
 
 
-def get_model_filename(model_type, quantization ="int8", dtype_policy = "", module_type = None, submodel_no = 1, URLs = None, stack=[], model_def = None):
-    if URLs is not None:
-        pass
-    elif module_type is not None:
-        base_model_type = get_base_model_type(model_type) 
-        # model_type_handler = model_types_handlers[base_model_type]
-        # modules_files = model_type_handler.query_modules_files() if hasattr(model_type_handler, "query_modules_files") else {}
-        if isinstance(module_type, list):
-            URLs = module_type
-        else:
-            if "#" not in module_type:
-                sub_prop_name = "_list"
-            else:
-                pos = module_type.rfind("#")
-                sub_prop_name =  module_type[pos+1:]
-                module_type = module_type[:pos]  
-            URLs = get_model_recursive_prop(module_type, "modules", sub_prop_name =sub_prop_name, return_list= False)
-
-        # choices = modules_files.get(module_type, None)
-        # if choices == None: raise Exception(f"Invalid Module Id '{module_type}'")
-    else:
-        key_name = "URLs" if submodel_no  <= 1 else f"URLs{submodel_no}"
-
-        if model_def is None: model_def = models_def.get(model_type, None)
-        if model_def == None: return ""
-        URLs = model_def.get(key_name, [])
-        if isinstance(URLs, str):
-            if len(stack) > 10: raise Exception(f"Circular Reference in Model {key_name} dependencies: {stack}")
-            return get_model_filename(URLs, quantization=quantization, dtype_policy=dtype_policy, submodel_no = submodel_no, stack = stack + [URLs])
-
-    choices = URLs if isinstance(URLs, list) else [URLs]
-    if len(choices) == 0:
-        return ""
-    if len(quantization) == 0:
-        quantization = "bf16"
-
-    dtype = get_transformer_dtype(model_type, dtype_policy)
-    if len(choices) <= 1:
-        raw_filename = choices[0]
-    else:
-        quant_tokens = []
-        quant_order = []
-        if quantization != "bf16":
-            if quantization == "int8":
-                quant_order =["int8", "fp8"]
-            elif quantization == "fp8":
-                quant_order =["fp8", "int8"]
-
-        for quant_type in quant_order:
-            quant_tokens += quant_router.get_quantization_tokens(quant_type) or []
-        sub_choices = []
-        for token in quant_tokens:
-            sub_choices += [name for name in choices if token in os.path.basename(name).lower()]
-
-        if len(sub_choices) > 0:
-            dtype_str = "fp16" if dtype == torch.float16 else "bf16"
-            new_sub_choices = [ name for name in sub_choices if dtype_str in os.path.basename(name) or dtype_str.upper() in os.path.basename(name)]
-            sub_choices = new_sub_choices if len(new_sub_choices) > 0 else sub_choices
-            raw_filename = sub_choices[0]
-        else:
-            raw_filename = choices[0]
-
-    return raw_filename
+def get_model_filename(model_type, quantization="int8", dtype_policy="", module_type=None, submodel_no=1, URLs=None, stack=(), model_def=None):
+    return checkpoint_selection.legacy_model_filename(
+        model_type, models_def, quantization, dtype_policy, module_type, submodel_no, URLs, stack, model_def,
+        dtype_resolver=lambda key, policy: "fp16" if get_transformer_dtype(key, policy) == torch.float16 else "bf16",
+        tokens={key: quant_router.get_quantization_tokens(key) or () for key in ("int8", "fp8")},
+        module_resolver=lambda key, prop: get_model_recursive_prop(key, "modules", sub_prop_name=prop, return_list=False),
+    )
 
 def get_transformer_dtype(model_type, transformer_dtype_policy):
     base_model_type = get_base_model_type(model_type)
@@ -3748,8 +3704,10 @@ def init_model_def(model_type, model_def):
     return _store_model_metadata(model_type, default_model_def)
 
 
+catalogue_builtin_ids = set()
+
 def refresh_model_defs():
-    global models_def, model_types, displayed_model_types
+    global models_def, model_types, displayed_model_types, checkpoint_groups, transformer_types, variant_index, variant_ids
     new_models_def, parse_errors, previous_models_def, old_model_types = {}, [], models_def.copy(), set()
     defaults_paths = set()
     for source in model_definition_sources:
@@ -3812,17 +3770,24 @@ def refresh_model_defs():
     models_def = new_models_def
     model_types = models_def.keys()
     displayed_model_types = [model_type for model_type, model_def in models_def.items() if model_def.get("visible", True)]
+    defaults = Path(__file__).resolve().parent / "defaults"
+    catalogue_builtin_ids.clear()
+    catalogue_builtin_ids.update(key for key, definition in models_def.items()
+                                 if Path(definition["path"]).resolve() == defaults / (key + ".json"))
+    model_catalogue.reload_policy()
+    hidden = model_dropdowns.saved_hidden_ids(server_config, displayed_model_types, catalogue_builtin_ids,
+                                             get_parent_model_type, get_model_family, retired_model_selection)
+    server_config[model_dropdowns.HIDDEN_MODEL_TYPES] = hidden
+    transformer_types = model_dropdowns.models_except(displayed_model_types, hidden)
+    checkpoint_groups = checkpoint_runtime.load_groups(models_def, catalogue_builtin_ids)
+    variant_index = model_variants.build_index(models_def, catalogue_builtin_ids)
+    variant_ids = frozenset(model_variants.checkbox_variants(variant_index))
+    if "invalidate_catalogue_status" in globals():
+        invalidate_catalogue_status()
     return parse_errors
 
 refresh_model_defs()
 
-transformer_types = []
-for model_entry in dict.fromkeys(map(retired_model_selection, server_config.get("transformer_types", []))):
-    model_level, model_key = model_dropdowns.parse_model_selection(model_entry)
-    if get_model_def(model_key) is None if model_level == 3 else len(model_dropdowns.expand_model_selection([model_entry], displayed_model_types, get_parent_model_type, get_model_family)) == 0:
-        print(f"Model '{model_entry}' is missing. Either install it in the finetune folder or remove this model from key 'transformer_types' in {CONFIG_FILENAME}")
-    else:
-        transformer_types.append(model_entry)
 transformer_type = server_config.get("last_model_type", None)
 if transformer_type in retired_model_types:
     transformer_type = retired_model_types[transformer_type][1]
@@ -3830,10 +3795,10 @@ advanced = server_config.get("last_advanced_choice", False)
 last_resolution = server_config.get("last_resolution_choice", None)
 if args.advanced: advanced = True 
 
-if transformer_type != None and not transformer_type in model_types and not transformer_type in models_def: transformer_type = None
-if transformer_type == None:
-    selected_model_types = model_dropdowns.expand_model_selection(transformer_types, displayed_model_types, get_parent_model_type, get_model_family)
-    transformer_type = selected_model_types[0] if len(selected_model_types) > 0 else "t2v"
+if transformer_type not in transformer_types and not (args.lock_model and transformer_type in models_def):
+    # The form needs a real schema even when the picker is empty. No job can use an empty picker.
+    transformer_type = ("t2v" if not server_config[model_dropdowns.HIDDEN_MODEL_TYPES] and "t2v" in transformer_types else
+                        transformer_types[0] if transformer_types else displayed_model_types[0])
 
 transformer_quantization =server_config.get("transformer_quantization", "int8")
 
@@ -3939,7 +3904,8 @@ set_deepy_runtime_config(server_config, server_config_filename)
 if "int8_kernels" not in server_config: server_config["int8_kernels"] = "auto"
 if "fp8_kernels" not in server_config: server_config["fp8_kernels"] = "auto"
 
-preload_model_policy = server_config.get("preload_model_policy", []) 
+preload_model_policy = server_config.get("preload_model_policy", [])
+explicit_start_model = args.lock_model or args.t2v_14B or args.t2v or args.i2v_14B or args.i2v or args.t2v_1_3B or args.i2v_1_3B or args.vace_1_3B
 
 
 if args.t2v_14B or args.t2v: 
@@ -4639,32 +4605,307 @@ def enhance_prompts_in_process(texts, instructions, max_tokens, seed):
 
 prompt_enhancer_in_process.register(enhance_prompts_in_process, lambda: server_config.get("enhancer_enabled", 0) > 0)
 
-@controlled_model_loading
-def load_models(model_type, override_profile = -1, output_type="video", config_id = None, runtime_model_type=None, track_as_main=True, gen=None, loading_callback=None, overrides={}, extension=None, **model_kwargs):
-    global transformer_type, loaded_profile, loaded_config, loaded_compile, loaded_quantization, loaded_output_type
-    compilation = compute_compile(overrides.get("compilation", ""), compile)
-    transformer_qtype, text_encoder_qtype = compute_quantization(overrides)
-    ram_debug_mark(f"loading {model_type}")
-    def _load_models_info(message):
-        if int(verbose_level) > 0:
-            print(message)
+def _get_dropdown_deps(*, catalogue=True):
+    return model_dropdowns.DropdownDeps(
+        catalogue_builtin_ids=catalogue_builtin_ids,
+        catalogue_groups=catalogue_groups if catalogue else None,
+        compatible_variants=compatible_variants if catalogue else None,
+        variant_family=model_variant_family if catalogue else None,
+        variant_ids=variant_ids,
+        variant_precision=variant_precision if catalogue else None,
+        catalogue_status=catalogue_status if catalogue else None,
+        displayed_model_types=displayed_model_types,
+        families_infos=families_infos,
+        server_config=server_config,
+        transformer_quantization=transformer_quantization,
+        transformer_dtype_policy=transformer_dtype_policy,
+        text_encoder_quantization=text_encoder_quantization,
+        get_model_def=get_model_def,
+        get_model_recursive_prop=get_model_recursive_prop,
+        get_model_filename=get_model_filename,
+        get_local_model_filename=fl.get_local_model_filename,
+        get_lora_dir=partial(get_lora_dir, create=False),
+        get_lora_local_path=get_lora_local_path,
+        get_parent_model_type=get_parent_model_type,
+        get_model_family=get_model_family,
+        get_model_name=get_model_name,
+        get_transformer_dtype=get_transformer_dtype,
+        list_model_defs=list_model_defs,
+    )
 
-    base_model_type = get_base_model_type(model_type)
+@controlled_model_loading
+def runtime_model_definition(model_type, config_id, transformer_qtype, text_encoder_qtype):
     model_def = get_model_def(model_type)
     if config_id is not None and len(config_id):
         config_groups = get_model_config_groups(model_type, model_def)
         model_def = model_def.copy()
         for _, _, current_config in model_config_groups.selected_model_configs(config_groups, config_id):
             model_def.update(current_config)
-    resolver = getattr(model_types_handlers[base_model_type], "resolve_runtime_model_def", None)
+    resolver = getattr(get_model_handler(model_type), "resolve_runtime_model_def", None)
     if resolver is not None:
-        model_def = resolver(model_def, dict(server_config, transformer_quantization=transformer_qtype,
+        model_def = resolver(model_def.copy(), dict(server_config, transformer_quantization=transformer_qtype,
             text_encoder_quantization=text_encoder_qtype, mixed_precision=server_config.get("mixed_precision", "0"),
             vae_precision="16"))  # VAEs always run in 16-bit
+    return model_def
+
+def _checkpoint_url(definition, basename):
+    matches = [url for url in definition["URLs"] if os.path.basename(url) == basename]
+    if len(matches) != 1:
+        raise ValueError(f"Missing or ambiguous registered checkpoint {basename}")
+    return matches[0]
+
+def _checkpoint_capabilities(model_type):
+    handler = get_model_handler(model_type)
+    query = getattr(handler, "checkpoint_capabilities", None)
+    capabilities = query() if query and handler.__module__ in checkpoint_runtime.PREVIEW_HANDLERS else {}
+    return {**capabilities, "nvfp4": _catalogue_cuda_major() >= 12, "w4a8": 8 <= _catalogue_cuda_major() < 10}
+
+def _catalogue_cuda_major():
+    return gpu_major if torch.version.cuda and not torch.version.hip and not is_mps else 0
+
+def compatible_variants(ids):
+    return model_variants.compatible_ids(ids, variant_index, _catalogue_cuda_major())
+
+def model_variant_family(model_type):
+    variant = variant_index.get(model_type)
+    return variant.group if variant else model_type
+
+def resolve_checkpoint_choice(model_type, *, config=None, overrides=None, config_id="", option=None, record=None, offline=None, profile=None):
+    config = server_config if config is None else config
+    group = checkpoint_groups.get(model_type)
+    if not group or get_model_handler(model_type).__module__ not in checkpoint_runtime.PREVIEW_HANDLERS or args.save_quantized or (model_catalogue.settings(config)["model_variant_mode"] == "all" and not option and record is None):
+        if option or record is not None:
+            raise ValueError("This exact checkpoint is unavailable. Clear the saved option or restore its original definition.")
+        return None
+    deps = _get_dropdown_deps(catalogue=False)
+    policy = transformer_dtype_policy if config is server_config else config.get("transformer_dtype_policy", transformer_dtype_policy)
+    dtype = "fp16" if get_transformer_dtype(model_type, policy) == torch.float16 else "bf16"
+    config_id = model_config_groups.normalize_config_selection(get_model_config_groups(model_type), config_id)
+    def inspect_member(key, item, quantization, encoder, dtype, cache):
+        definition = runtime_model_definition(key, config_id, quantization, encoder)
+        primary = _checkpoint_url(definition, item["components"]["URLs"])
+        return checkpoint_runtime.inspect_assets(key, definition, get_model_handler(key), primary, quantization, encoder, dtype, deps, cache)
+    try:
+        return checkpoint_runtime.choose(group, model_type, config, overrides or {}, dtype, inspect_member, capabilities=_checkpoint_capabilities(model_type),
+                                         option=option, record=record, profile=profile, config_id=config_id,
+                                         offline=_offline() if offline is None else offline)
+    except checkpoint_selection.SelectionError as error:
+        if error.code == "incompatible" and not option and record is None:
+            return None
+        raise
+
+def catalogue_groups(eligible_ids, config):
+    mode = model_catalogue.settings(config)["model_variant_mode"]
+    return model_variants.ranked_groups(eligible_ids, variant_index, mode, config.get("transformer_quantization", "int8"))
+
+def variant_precision(model_type, config):
+    if args.save_quantized or model_type not in catalogue_builtin_ids:
+        return None
+    return model_variants.inline_precision(variant_index.get(model_type), config.get("model_variant_mode"),
+                                           config.get("transformer_quantization", "int8"))
+
+def _picker_overrides(model_type, overrides):
+    precision = variant_precision(model_type, server_config)
+    if precision and not overrides.get("transformer_quantization"):
+        return dict(overrides, transformer_quantization=precision)
+    return overrides
+
+def _legacy_assets(model_type, config_id, overrides, config=None):
+    handler = get_model_handler(model_type)
+    if model_type not in catalogue_builtin_ids or handler.__module__ not in checkpoint_runtime.PREVIEW_HANDLERS:
+        return None
+    config = server_config if config is None else config
+    quantization = overrides.get("transformer_quantization") or variant_precision(model_type, config) or config.get("transformer_quantization", transformer_quantization)
+    encoder = overrides.get("text_encoder_quantization") or config.get("text_encoder_quantization", text_encoder_quantization)
+    definition = runtime_model_definition(model_type, config_id, quantization, encoder)
+    dtype = "fp16" if get_transformer_dtype(model_type, config.get("transformer_dtype_policy", transformer_dtype_policy)) == torch.float16 else "bf16"
+    primary = get_model_filename(model_type, "" if args.save_quantized else quantization, dtype, model_def=definition)
+    components, found = checkpoint_runtime.inspect_assets(model_type, definition, handler, primary, quantization, encoder, dtype, _get_dropdown_deps(catalogue=False), {})
+    return sorted({item for files in components.values() for item in files}), found
+
+def catalogue_details(model_type, *, eligible=None, option=None, config_id="", overrides=None):
+    if model_type not in models_def:
+        raise ValueError(f"Unknown model_type: {model_type}")
+    deps = _get_dropdown_deps()
+    if eligible is None:
+        eligible = model_type in model_dropdowns.get_dropdown_model_types(deps)
+    result = dict(model_type=model_type, name=get_model_name(model_type), eligible=eligible,
+                  visible_reason="eligible" if eligible else "outside picker selection",
+                  recommended_tasks=model_catalogue.recommended_tasks(model_type, catalogue_builtin_ids),
+                  group=None, options=[], selected_option=None, missing_assets=[], availability="unknown")
+    try:
+        choice = resolve_checkpoint_choice(model_type, overrides=overrides, config_id=config_id, option=option)
+    except ValueError as error:
+        if option:
+            raise
+        result.update(reason=str(error), reason_code="offline_missing" if _offline() else "incompatible")
+        choice = resolve_checkpoint_choice(model_type, overrides=overrides, config_id=config_id, offline=False)
+    if choice:
+        decision, candidates, snapshot = choice
+        result.update(model_type=decision.model_type, group=decision.candidate.group,
+                      options=[dict(key=c.key, model_type=c.model_type, encoding=c.encoding,
+                                    availability=checkpoint_selection.inspect_checkpoint_files(c, snapshot).state) for c in candidates],
+                      selected_option=decision.option_key, availability=checkpoint_selection.inspect_checkpoint_files(decision, snapshot).state,
+                      missing_assets=list(decision.missing_files), checkpoint=checkpoint_selection.serialize_checkpoint(decision),
+                      warning=decision.warning)
+        result.setdefault("reason", decision.reason)
+        result.setdefault("reason_code", decision.reason_code)
+    else:
+        result.update(reason="Using the existing model definition and precision settings.", reason_code="legacy")
+        try:
+            assets = _legacy_assets(model_type, config_id, overrides or {})
+        except (KeyError, TypeError, ValueError):
+            assets = None
+        if assets:
+            required, found = assets
+            missing = sorted(set(required) - found)
+            result.update(missing_assets=missing, availability="complete" if not missing else "partial" if found else "missing")
+    return result
+
+def invalidate_catalogue_status():
+    _catalogue_status.cache_clear()
+
+def catalogue_status(model_type, config):
+    preferences = model_catalogue.settings(config)
+    return _catalogue_status(model_type, config.get("transformer_quantization", transformer_quantization),
+                             config.get("transformer_dtype_policy", transformer_dtype_policy), text_encoder_quantization,
+                             preferences["model_variant_mode"], preferences["prefer_downloaded_variants"],
+                             tuple(server_config.get("checkpoints_paths", ())))
+
+@lru_cache(maxsize=1024)
+def _catalogue_status(model_type, quantization, dtype, encoder, mode, prefer_downloaded, paths):
+    if model_type not in catalogue_builtin_ids:
+        return None
+    config = dict(server_config, transformer_quantization=quantization, transformer_dtype_policy=dtype,
+                  text_encoder_quantization=encoder, model_variant_mode=mode, prefer_downloaded_variants=prefer_downloaded)
+    try:
+        choice = resolve_checkpoint_choice(model_type, config=config)
+        if choice:
+            decision = choice[0]
+            if not decision.missing_files:
+                return model_dropdowns.MODEL_FILE_STATUS_EXPECTED
+            return model_dropdowns.MODEL_FILE_STATUS_PARTIAL if len(decision.missing_files) < len(decision.required_files) else model_dropdowns.MODEL_FILE_STATUS_MISSING
+        if get_model_handler(model_type).__module__ in checkpoint_runtime.PREVIEW_HANDLERS:
+            deps = _get_dropdown_deps()
+            deps.server_config = config
+            status = model_dropdowns.get_model_download_status(deps, model_type)
+            if status == model_dropdowns.MODEL_FILE_STATUS_EXPECTED:
+                assets = _legacy_assets(model_type, "", {}, config)
+                if assets and set(assets[0]) - assets[1]:
+                    return model_dropdowns.MODEL_FILE_STATUS_PARTIAL
+            return status
+    except (KeyError, TypeError, ValueError):
+        return None
+    return None
+
+def checkpoint_for_inputs(model_type, inputs, *, offline=None):
+    if model_type not in checkpoint_groups and not any(inputs.get(key) for key in ("checkpoint", "checkpoint_choice")):
+        return None
+    if inputs.get("checkpoint_choice") == "legacy" and inputs.get("checkpoint") is None:
+        return None
+    profile = inputs.get("lset_name")
+    if profile and _get_builtin_lset_type(model_type, profile) is not None:
+        profile = model_catalogue.profile_key(_builtin_lset_file_path(profile))
+    else:
+        profile = None
+    # Ranking picks the concrete row before the form opens. Never switch IDs at submission.
+    return resolve_checkpoint_choice(model_type, config_id=inputs.get("config", ""),
+        overrides=generation_overrides.parse_overrides(inputs.get("overrides", "")),
+        option=inputs.get("checkpoint_choice"), record=inputs.get("checkpoint"), offline=offline, profile=profile)
+
+def freeze_checkpoint(inputs, model_type, *, exporting=False):
+    preview = inputs.pop("checkpoint_preview", None) or {}
+    if preview.get("saved") is not None:
+        inputs["checkpoint"] = preview["saved"]
+    try:
+        choice = checkpoint_for_inputs(model_type, inputs, offline=False if exporting else None)
+    except ValueError as error:
+        raise gr.Error(str(error)) from error
+    legacy = inputs.pop("checkpoint_choice", None) == "legacy"
+    if choice is None:
+        overrides = generation_overrides.parse_overrides(inputs.get("overrides", ""))
+        effective = overrides if legacy else _picker_overrides(model_type, overrides)
+        if effective != overrides:
+            inputs["overrides"] = generation_overrides.format_overrides(effective)
+        inputs["model_filename"] = get_model_filename(model_type, compute_quantization(effective)[0], transformer_dtype_policy)
+        return
+    decision = choice[0]
+    if preview and (decision.option_key != preview.get("key") or set(decision.missing_files).difference(preview.get("missing", ()))):
+        raise gr.Error("Checkpoint availability changed. Review Choose another variant before submitting again.")
+    inputs["model_type"] = decision.model_type
+    inputs["checkpoint"] = checkpoint_selection.serialize_checkpoint(decision)
+    inputs["model_filename"] = decision.candidate.components["URLs"][0]
+    if not exporting:
+        inputs["_checkpoint_missing"] = decision.missing_files
+
+def checkpoint_controls(model_type, inputs):
+    saved = inputs.get("checkpoint") or (inputs.get("checkpoint_preview") or {}).get("saved")
+    option = inputs.get("checkpoint_choice") or ""
+    if isinstance(saved, dict):
+        option = saved.get("option_key") or option
+    choices = [("Use configuration", "")]
+    preview = {}
+    if option == "legacy" and saved is None:
+        return dict(choices=choices + [("Original precision settings", "legacy")], value="legacy", visible=True,
+                    interactive=True, info="This job predates exact checkpoint records."), {}
+    try:
+        choice = checkpoint_for_inputs(model_type, dict(inputs, checkpoint=saved))
+        if choice is None:
+            return dict(choices=choices, value="", visible=False), {}
+        decision, candidates, _ = choice
+        choices.extend((c.encoding.upper().replace("_", " "), c.key) for c in candidates)
+        info = decision.reason
+        if decision.warning:
+            info += " " + decision.warning
+        if decision.missing_files:
+            info += " Download required for " + ", ".join(decision.missing_files)
+        preview = {"key": decision.option_key, "missing": list(decision.missing_files)}
+    except ValueError as error:
+        info = str(error)
+        if model_type in checkpoint_groups:
+            capabilities = _checkpoint_capabilities(model_type)
+            choices.extend((item["encoding"].upper().replace("_", " "), item["key"])
+                           for item in checkpoint_groups[model_type]["options"]
+                           if item["model_type"] == model_type and checkpoint_runtime.available_option(item, capabilities))
+        if option and option not in dict(choices).values():
+            choices.append(("Unavailable saved choice", option))
+        elif not option and saved is not None:
+            option = "unavailable"
+            choices.append(("Unsupported saved choice", option))
+    if saved is not None:
+        preview["saved"] = saved
+    return dict(choices=choices, value=option, visible=True, interactive=True, info=info), preview
+
+def update_checkpoint_preview(state, option, overrides, config, current):
+    saved = (current or {}).get("saved")
+    if not isinstance(saved, dict) or saved.get("option_key") != option:
+        saved = None
+    props, preview = checkpoint_controls(get_state_model_type(state), dict(checkpoint_choice=option, overrides=overrides, config=config, checkpoint=saved))
+    return gr.Dropdown(**props), preview
+
+def load_models(model_type, override_profile = -1, output_type="video", config_id = None, runtime_model_type=None, track_as_main=True, gen=None, loading_callback=None, overrides={}, extension=None, checkpoint=None, **model_kwargs):
+    global transformer_type, loaded_profile, loaded_config, loaded_compile, loaded_quantization, loaded_output_type, loaded_checkpoint
+    compilation = compute_compile(overrides.get("compilation", ""), compile)
+    transformer_qtype, text_encoder_qtype = compute_quantization(overrides)
+    dtype_policy = transformer_dtype_policy
+    if checkpoint is not None:
+        if checkpoint.model_type != model_type or args.save_quantized:
+            raise ValueError("The requested checkpoint is incompatible with this load.")
+        transformer_qtype = checkpoint.quantization
+        text_encoder_qtype = checkpoint.config["text_encoder_quantization"]
+        dtype_policy = checkpoint.dtype
+    ram_debug_mark(f"loading {model_type}")
+    def _load_models_info(message):
+        if int(verbose_level) > 0:
+            print(message)
+
+    base_model_type = get_base_model_type(model_type)
+    model_def = runtime_model_definition(model_type, config_id, transformer_qtype, text_encoder_qtype)
     save_quantized = args.save_quantized and model_def != None
-    model_filename = get_model_filename(model_type=model_type, quantization= "" if save_quantized else transformer_qtype, dtype_policy = transformer_dtype_policy, model_def=model_def)
+    model_filename = (_checkpoint_url(model_def, checkpoint.candidate.components["URLs"][0]) if checkpoint is not None else
+                      get_model_filename(model_type=model_type, quantization="" if save_quantized else transformer_qtype, dtype_policy=dtype_policy, model_def=model_def))
     if "URLs2" in model_def:
-        model_filename2 = get_model_filename(model_type=model_type, quantization= "" if save_quantized else transformer_qtype, dtype_policy = transformer_dtype_policy, submodel_no=2, model_def=model_def) # !!!!
+        model_filename2 = get_model_filename(model_type=model_type, quantization= "" if save_quantized else transformer_qtype, dtype_policy=dtype_policy, submodel_no=2, model_def=model_def)
     else:
         model_filename2 = None
     modules = get_model_recursive_prop(model_type, "modules", return_list=True, model_def=model_def)
@@ -4680,7 +4921,7 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         print(f"Autoquantize is not yet supported if some modules are declared")
         quantizeTransformer = False
     model_family = get_model_family(model_type)
-    transformer_dtype = get_transformer_dtype(model_type, transformer_dtype_policy)
+    transformer_dtype = get_transformer_dtype(model_type, dtype_policy)
     if quantizeTransformer or "quanto" in model_filename:
         transformer_dtype = torch.bfloat16 if "bf16" in model_filename or "BF16" in model_filename else transformer_dtype
         transformer_dtype = torch.float16 if "fp16" in model_filename or"FP16" in model_filename else transformer_dtype
@@ -4735,7 +4976,7 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
     model_type_handler = model_types_handlers[base_model_type] 
     text_encoder_URLs= get_model_recursive_prop(model_type, "text_encoder_URLs", return_list=True, model_def=model_def)
     if text_encoder_URLs is not None:
-        text_encoder_filename = get_model_filename(model_type=model_type, quantization= text_encoder_qtype, dtype_policy = transformer_dtype_policy, URLs=text_encoder_URLs)
+        text_encoder_filename = get_model_filename(model_type=model_type, quantization= text_encoder_qtype, dtype_policy=dtype_policy, URLs=text_encoder_URLs)
     if text_encoder_filename is not None and len(text_encoder_filename):
         text_encoder_folder = model_def.get("text_encoder_folder", None)
         if text_encoder_filename is not None:
@@ -4822,9 +5063,11 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         torch.set_default_device(args.gpu)
     if track_as_main:
         transformer_type = model_type
+        invalidate_catalogue_status()
         loaded_profile = profile
         loaded_output_type = output_type
-        loaded_config = model_config_groups.normalize_config_selection(config_groups, config_id) if config_id else ""
+        loaded_config = model_config_groups.normalize_config_selection(get_model_config_groups(model_type), config_id) if config_id else ""
+        loaded_checkpoint = checkpoint_selection.serialize_checkpoint(checkpoint) if checkpoint is not None else None
         loaded_compile = compilation
         loaded_quantization = (transformer_qtype, text_encoder_qtype)
     if GC_FREEZE_LOADED_MODELS:
@@ -4832,12 +5075,22 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         gc.freeze()
     return wan_model, offloadobj
 
+startup_choice = transformer_type
+if not explicit_start_model:
+    startup_choice = model_dropdowns.select_visible_model(_get_dropdown_deps(), server_config, transformer_type)
+    if startup_choice:
+        transformer_type = startup_choice
+    else:
+        preload_model_policy = [mode for mode in preload_model_policy if mode != "P"]
 if not "P" in preload_model_policy:
     wan_model, offloadobj, transformer = None, None, None
     reload_needed = True
 else:
+    startup_checkpoint = resolve_checkpoint_choice(transformer_type)
     wan_model, offloadobj = load_models(
         transformer_type,
+        checkpoint=startup_checkpoint[0] if startup_checkpoint else None,
+        overrides={} if explicit_start_model else _picker_overrides(transformer_type, {}),
         output_type=get_profile_type_for_model(transformer_type, 0),
     )
     if check_loras:
@@ -7977,6 +8230,15 @@ def generate_media(
     config_groups = get_model_config_groups(model_type, model_def)
     config = model_config_groups.normalize_config_selection(config_groups, config)
     override_values = generation_overrides.parse_overrides(overrides)
+    record = task["params"].get("checkpoint")
+    checkpoint = None
+    if record is not None:
+        checkpoint = resolve_checkpoint_choice(model_type, config_id=config, overrides=override_values, record=record)[0]
+        disappeared = set(checkpoint.missing_files).difference(task.get("checkpoint_missing", ()))
+        if disappeared:
+            raise ValueError("Queued checkpoint files disappeared. Restore or re-queue " + ", ".join(sorted(disappeared)))
+        override_values.update(transformer_quantization=checkpoint.quantization,
+                               text_encoder_quantization=checkpoint.config["text_encoder_quantization"])
     override_profile, override_attention = override_values.get("memory_profile", -1), override_values.get("attention_mode", "")
     is_image = image_mode > 0
     audio_only = model_def.get("audio_only", False)
@@ -8063,7 +8325,7 @@ def generate_media(
     output_type = get_profile_type_for_model(model_type, image_mode)
     profile = compute_profile(override_profile, output_type, main=True)
     compilation = compute_compile(override_values.get("compilation", ""), compile)
-    if model_type != transformer_type or reload_needed or profile != loaded_profile or config != loaded_config or compilation != loaded_compile or compute_quantization(override_values) != loaded_quantization:
+    if model_type != transformer_type or reload_needed or profile != loaded_profile or config != loaded_config or compilation != loaded_compile or compute_quantization(override_values) != loaded_quantization or record != loaded_checkpoint:
         if saver is not None and saver.pending() and nvenc_in_use(server_config.get("video_output_codec", None)):
             saver.wait(raise_error=False)  # NVENC's VRAM would be read as another program's by the loading decisions (preload)
         release_model()
@@ -8075,7 +8337,7 @@ def generate_media(
             send_cmd("progress", [(completed, total), title, total, "blocks" if phase == "Pinning" else "phases"])
 
         try:
-            wan_model, offloadobj = load_models(model_type, override_profile, output_type=output_type, config_id=config, gen=gen, loading_callback=offload.LoadingCallback(lambda: gen.get("abort", False), loading_progress), overrides=override_values, **model_kwargs)
+            wan_model, offloadobj = load_models(model_type, override_profile, output_type=output_type, config_id=config, gen=gen, loading_callback=offload.LoadingCallback(lambda: gen.get("abort", False), loading_progress), overrides=override_values, checkpoint=checkpoint, **model_kwargs)
         except offload.LoadingCancelled as error:
             traceback.clear_frames(error.__traceback__)
             gc.collect()
@@ -9831,7 +10093,11 @@ def generate_media(
                 inputs.pop("task")
                 inputs.pop("mode")
                 inputs["model_type"] = model_type
-                inputs["model_filename"] = get_model_filename(model_type, compute_quantization(override_values)[0], transformer_dtype_policy)
+                if checkpoint is not None:
+                    inputs["checkpoint"] = checkpoint_selection.serialize_checkpoint(checkpoint)
+                    inputs["model_filename"] = checkpoint.candidate.components["URLs"][0]
+                else:
+                    inputs["model_filename"] = get_model_filename(model_type, compute_quantization(override_values)[0], transformer_dtype_policy)
                 if is_image:
                     inputs["image_quality"] = server_config.get("image_output_codec", None)
                 else:
@@ -10069,7 +10335,7 @@ def _process_tasks(state):
                 task_id = task["id"] 
                 params = task['params']
                 send_cmd("status", get_task_status_text(task))
-                for key in ["model_filename", "lset_name"]:
+                for key in ["lset_name"]:
                     params.pop(key, None)
                 
                 try:
@@ -10306,6 +10572,13 @@ def validate_task(task, state, skip_validate_settings=False):
 
     inputs = params.copy()
     clean_settings(model_type, inputs)
+    if inputs.get("checkpoint") is not None:
+        try:
+            decision = checkpoint_for_inputs(model_type, inputs)[0]
+            inputs["_checkpoint_missing"] = decision.missing_files
+            inputs["model_filename"] = decision.candidate.components["URLs"][0]
+        except ValueError as error:
+            return None, str(error)
 
     inputs.setdefault('mode', "")
     if skip_validate_settings or _is_world_exploration(model_type, inputs):
@@ -10647,6 +10920,28 @@ def _get_builtin_lset_type(model_type, lset_name):
     return None
 
 
+def _get_presented_lset_groups(model_type):
+    trusted = model_type in catalogue_builtin_ids
+    trusted = trusted and all(os.path.realpath(root) == os.path.realpath("profiles")
+                              for root in _normalize_model_profile_roots(model_type))
+    groups = []
+    for group_id, title, paths in _get_builtin_lset_groups(model_type):
+        by_path = {_builtin_lset_file_path(path): path for path in paths}
+        choices = [(label, by_path[path]) for label, path in model_catalogue.profile_choices(by_path, server_config, trusted)]
+        if choices:
+            groups.append((group_id, title, choices))
+    return groups
+
+
+def _available_lset_filter(model_type, lset_filter, lset_name=""):
+    available = {LSET_USER_FILTER, *(group_id for group_id, _, _ in _get_presented_lset_groups(model_type))}
+    # An explicitly loaded hidden profile belongs only to the current form.
+    current_type = _get_builtin_lset_type(model_type, lset_name)
+    if current_type is not None:
+        available.add(current_type)
+    return (lset_filter if lset_filter in available else LSET_USER_FILTER), available
+
+
 def get_state_lset_filter(state):
     return state.get("lset_filter", {}).get(state.get("active_form", "add"), LSET_USER_FILTER)
 
@@ -10663,16 +10958,21 @@ def resolve_lset(model_type, loras_presets, lset_name, lset_filter):
 
 def get_lset_dropdown_props(state, model_type, lset_filter, lset_name):
     loras_presets = state["loras_presets"]
-    message = get_new_preset_msg(state["advanced"], lset_filter)
     found_filter, lset_name = resolve_lset(model_type, loras_presets, lset_name, lset_filter)
-    user_list = lset_filter == LSET_USER_FILTER  # the only list where a new name can be typed
+    lset_filter, _ = _available_lset_filter(model_type, lset_filter, lset_name)
+    state.setdefault("lset_filter", {})[state.get("active_form", "add")] = lset_filter
+    message = get_new_preset_msg(state["advanced"], lset_filter)
+    user_list = lset_filter == LSET_USER_FILTER
     value = lset_name if found_filter == lset_filter else ""
-    return {"choices": compute_lset_choices(model_type, loras_presets, lset_filter) + [(message, "")], "value": value or (message if user_list else ""), "allow_custom_value": user_list}
+    choices = compute_lset_choices(model_type, loras_presets, lset_filter)
+    if value and not user_list and value not in [path for _, path in choices]:
+        choices.append((os.path.splitext(os.path.basename(value))[0] + " · Current selection · hidden by filter", value))
+    return {"choices": choices + [(message, "")], "value": value or (message if user_list else ""), "allow_custom_value": user_list}
 
 
 def compute_lset_choices(model_type, loras_presets, lset_filter=LSET_USER_FILTER):
     if lset_filter != LSET_USER_FILTER:
-        return [(os.path.splitext(os.path.basename(path))[0], path) for group_id, _, paths in _get_builtin_lset_groups(model_type) if group_id == lset_filter for path in paths]
+        return [choice for group_id, _, choices in _get_presented_lset_groups(model_type) if group_id == lset_filter for choice in choices]
     lset_list = []
     settings_list = []
     for item in loras_presets:
@@ -10867,8 +11167,8 @@ def refresh_lora_list(state, lset_name, loras_choices):
 
     return gr.Dropdown(**get_lset_dropdown_props(state, model_type, get_state_lset_filter(state), lset_name)), gr.update(hierarchy=new_loras_hierarchy, value=loras_choices)
 
-def get_lset_filter_buttons(model_type, lset_filter):
-    available = {LSET_USER_FILTER, *(group_id for group_id, _, _ in _get_builtin_lset_groups(model_type))}
+def get_lset_filter_buttons(model_type, lset_filter, lset_name=""):
+    lset_filter, available = _available_lset_filter(model_type, lset_filter, lset_name)
     return [{"variant": "primary" if filter_id == lset_filter else "secondary", "visible": filter_id in available} for filter_id in LSET_FILTERS]
 
 def switch_lset_filter(state, lset_filter, lset_name):
@@ -10877,8 +11177,9 @@ def switch_lset_filter(state, lset_filter, lset_name):
     picks[get_state_lset_filter(state)] = get_lset_name(state, lset_name)
     state.setdefault("lset_filter", {})[state.get("active_form", "add")] = lset_filter
     props = get_lset_dropdown_props(state, model_type, lset_filter, picks.get(lset_filter, ""))
+    lset_filter = get_state_lset_filter(state)
     save_row_visible = lset_filter == LSET_USER_FILTER and (state["advanced"] or not only_allow_edit_in_advanced)
-    return [gr.Dropdown(**props), *[gr.Button(**button) for button in get_lset_filter_buttons(model_type, lset_filter)], gr.Row(visible=save_row_visible), *cancel_lset()[:-1], gr.Dropdown(value=update_lset_type(state, props["value"]), visible=False)]
+    return [gr.Dropdown(**props), *[gr.Button(**button) for button in get_lset_filter_buttons(model_type, lset_filter, props["value"])], gr.Row(visible=save_row_visible), *cancel_lset()[:-1], gr.Dropdown(value=update_lset_type(state, props["value"]), visible=False)]
 
 def update_lset_type(state, lset_name):
     if lset_name.endswith(".lset"):
@@ -11578,7 +11879,7 @@ def collect_current_model_settings(state):
     settings["state"] = state
     settings = prepare_inputs_dict("metadata", settings)
     settings.pop("client_id", None)  # one run's id (kept in output metadata): a saved settings file must not hand it to later tasks
-    settings["model_filename"] = get_model_filename(model_type, transformer_quantization, transformer_dtype_policy)
+    freeze_checkpoint(settings, model_type, exporting=True)
     settings["model_type"] = model_type
     return settings
 
@@ -11588,7 +11889,7 @@ def collect_current_model_settings_with_media(state):
     settings = (get_model_settings(state, model_type) or {}).copy()
     for key in ["client_id", "lset_filter", "lset_picks"]:
         settings.pop(key, None)
-    settings["model_filename"] = get_model_filename(model_type, transformer_quantization, transformer_dtype_policy)
+    freeze_checkpoint(settings, model_type, exporting=True)
     settings["model_type"] = model_type
     return settings
 
@@ -11658,7 +11959,9 @@ def use_video_settings(state, input_file_list, choice, source):
             combine_prompt_history("prompt", "enhanced_prompt", multi_prompts_gen_type)
             alt_prompt_mode = multi_prompts_gen_type if metadata_model_def.get("alt_prompt_inherits_prompt_paragraphs", False) else "FG"
             combine_prompt_history("alt_prompt", "enhanced_alt_prompt", alt_prompt_mode)
-            models_compatible = are_model_types_compatible(model_type,current_model_type) 
+            models_compatible = model_type == current_model_type
+            if "checkpoint" not in configs and model_type in checkpoint_groups:
+                configs["checkpoint_choice"] = "legacy"
             if models_compatible:
                 model_type = current_model_type
             defaults = get_factory_settings(model_type)
@@ -11775,8 +12078,10 @@ def get_settings_from_file(state, file_path, allow_json, merge_with_defaults, sw
             model_type = current_model_type
     elif not model_type in model_types:
         model_type = current_model_type
-    if switch_type_if_compatible and are_model_types_compatible(model_type,current_model_type):
+    if switch_type_if_compatible and "checkpoint" not in configs and not merge_factory_defaults and are_model_types_compatible(model_type,current_model_type):
         model_type = current_model_type
+    if merge_factory_defaults and "checkpoint" not in configs and model_type in checkpoint_groups:
+        configs["checkpoint_choice"] = "legacy"
     old_loras_selected = old_loras_multipliers = None
     if merge_with_defaults:
         current_settings = get_model_settings(state, model_type)
@@ -11915,7 +12220,7 @@ def goto_model_type(state, model_type):
     model_type = _model_choice_target_model_type(model_type)
     if len(model_type) == 0:
         return gr.update(), gr.update(), gr.update(), gr.update()
-    dropdowns = generate_dropdown_model_list(model_type, state)
+    dropdowns = generate_dropdown_model_list(model_type, state, explicit=True)
     model_dropdowns.debug_model_selector_event("target.render", target=model_type, filter=model_dropdowns.get_model_output_filter(_get_dropdown_deps(), state), dropdown_value=dropdowns[2].constructor_args.get("value"))
     return *dropdowns, gr.update()
 
@@ -11924,7 +12229,7 @@ def goto_model_type_with_filter(state, model_type):
     if len(model_type) == 0:
         return gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
     filter_update = model_output_filter.refresh_for_model_target(_get_dropdown_deps(), state, model_type)
-    dropdowns = generate_dropdown_model_list(model_type, state)
+    dropdowns = generate_dropdown_model_list(model_type, state, explicit=True)
     model_dropdowns.debug_model_selector_event("target.render_with_filter", target=model_type, filter=model_dropdowns.get_model_output_filter(_get_dropdown_deps(), state), dropdown_value=dropdowns[2].constructor_args.get("value"), filter_update=filter_update)
     return *dropdowns, gr.update(), filter_update
 
@@ -11934,6 +12239,7 @@ def change_model_from_target(state, model_type):
     return change_model(state, model_type)[0]
 
 def refresh_model_dropdowns(state):
+    invalidate_catalogue_status()
     model_type = get_state_model_type(state)
     dropdowns = generate_dropdown_model_list(model_type, state)
     model_dropdowns.debug_model_selector_event("dropdowns.refresh", state_model=model_type, filter=model_dropdowns.get_model_output_filter(_get_dropdown_deps(), state), dropdown_value=dropdowns[2].constructor_args.get("value"))
@@ -12105,6 +12411,8 @@ def save_inputs(
             output_filename,
             config,
             mode,
+            checkpoint_choice,
+            checkpoint_preview,
             state,
             plugin_data,
 ):
@@ -12125,6 +12433,9 @@ def save_inputs(
     inputs = get_function_arguments(save_inputs, locals())
     inputs.pop("target")
     inputs.pop("image_mask_guide")
+    if target == "settings":
+        inputs.pop("checkpoint_preview", None)
+        inputs.pop("checkpoint_choice", None)
     cleaned_inputs = prepare_inputs_dict(target, inputs)
     if target == "settings":
         defaults_filename = get_settings_file_name(model_type)
@@ -12223,6 +12534,7 @@ def change_model(state, model_choice, *, refresh_header=True):
         write_config_deferred(server_config, server_config_filename)
 
     state["model_type"] = model_choice
+    state.pop("catalogue_empty", None)
     if hasattr(app, "plugin_manager"):
         app.plugin_manager.notify_model_change(state, model_choice)
     if not refresh_header:
@@ -12293,10 +12605,16 @@ def preload_model_when_switching(state):
                 progress = WangpProgress()
                 progress.status("Loading...")
                 yield progress.render(model_name=get_model_name(model_type))
-                override_values = generation_overrides.parse_overrides(get_current_model_settings(state).get("overrides", ""))
+                settings = get_current_model_settings(state)
+                override_values = generation_overrides.parse_overrides(settings.get("overrides", ""))
+                choice = checkpoint_for_inputs(model_type, settings)
+                if choice is None and settings.get("checkpoint_choice") != "legacy":
+                    override_values = _picker_overrides(model_type, override_values)
                 wan_model, offloadobj = load_models(
                     model_type,
-                    override_values.get("memory_profile", -1),
+                    config_id=settings.get("config", ""),
+                    checkpoint=choice[0] if choice else None,
+                    override_profile=override_values.get("memory_profile", -1),
                     output_type=get_profile_type_for_model(model_type, 0),
                     overrides=override_values,
                 )
@@ -13158,6 +13476,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
         ui_defaults=  get_default_settings(model_type)
         state_dict = {}
         state_dict["model_type"] = model_type
+        state_dict["catalogue_empty"] = not startup_choice
         state_dict["advanced"] = advanced_ui
         state_dict["last_model_per_family"] = server_config.get("last_model_per_family", {})
         state_dict["last_model_per_type"] = server_config.get("last_model_per_type", {})
@@ -13221,6 +13540,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
     if len(launch_preset) == 0:
         launch_preset = ui_defaults.get("lset_name","")
     lset_filter_value, launch_preset = resolve_lset(model_type, loras_presets, launch_preset, ui_defaults.get("lset_filter", ""))
+    lset_filter_value, _ = _available_lset_filter(model_type, lset_filter_value, launch_preset)
     state_dict.setdefault("lset_filter", {})["edit" if edit_mode else "add"] = lset_filter_value
     if "lset_picks" in ui_defaults:
         state_dict.setdefault("lset_picks", {}).setdefault(model_type, ui_defaults["lset_picks"])
@@ -13241,7 +13561,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             with gr.Row(visible= True): #len(loras)>0) as presets_column:
                 with gr.Column(scale=6):
                     with gr.Row(elem_classes=["wangp-lset-picker"]):
-                        lset_filter_buttons_props = get_lset_filter_buttons(model_type, lset_filter_value)
+                        lset_filter_buttons_props = get_lset_filter_buttons(model_type, lset_filter_value, launch_preset)
                         with gr.Row(visible=sum(button["visible"] for button in lset_filter_buttons_props) > 1, elem_classes=["wangp-lset-filters"]) as lset_filters_row:
                             lset_filter_buttons = [gr.Button(title, size="sm", scale=0, min_width=0, elem_classes=["wangp-lset-filter", f"is-{filter_id}"], **button) for (filter_id, title), button in zip(LSET_FILTERS.items(), lset_filter_buttons_props)]
                         lset_name = gr.Dropdown(show_label=False, scale=6, filterable=True, elem_classes=["wangp-lset-name"], **get_lset_dropdown_props(state_dict, model_type, lset_filter_value, launch_preset))
@@ -14489,6 +14809,9 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                                 config_help_html = field_help.render_marker(config_target_id, "config", title=config_group_labels[index], markdown=model_config_groups.get_config_infos(config_groups[index]) if group_configs else "", keep_empty=True)
                                 config_group_help.append(gr.HTML(config_help_html, elem_classes=["wangp-field-help-inline-host"]))
                         config = gr.Text(value=config_value, interactive=False, visible=False)
+                    choice_props, preview = checkpoint_controls(model_type, ui_defaults)
+                    checkpoint_choice = gr.Dropdown(label="Choose another variant", **choice_props)
+                    checkpoint_preview = gr.JSON(value=preview, visible=False)
 
             if not update_form:
                 with gr.Row(visible=(tab_id == 'edit'), elem_classes=["wangp-settings-actions"] if floating_generate_button else None):
@@ -14727,6 +15050,9 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             return gen_inputs
         else:
             target_state = gr.Text(value = "state", interactive= False, visible= False)
+            gr.on(triggers=[checkpoint_choice.input, overrides.change, config.change], fn=update_checkpoint_preview,
+                  inputs=[state, checkpoint_choice, overrides, config, checkpoint_preview],
+                  outputs=[checkpoint_choice, checkpoint_preview], show_progress="hidden")
             target_settings = gr.Text(value = "settings", interactive= False, visible= False)
             last_choice = gr.Number(value =-1, interactive= False, visible= False)
             PP_spatial_upsampler_help_target = gr.State(PP_spatial_upsampler_help_target_id)
@@ -15193,7 +15519,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             if tab_id == 'generate':
                 # main_tabs.select(fn=detect_auto_save_form, inputs= [state], outputs= save_form_trigger, trigger_mode="multiple")
                 model_family.select(fn=change_model_family_target, inputs=[state], outputs=[model_choice_target], show_progress="hidden", queue=False)
-                model_base_type_choice.select(fn=change_model_base_types_target, inputs=[state], outputs=[model_choice_target], show_progress="hidden", queue=False)
+                model_base_type_choice.select(fn=change_model_base_types_target, inputs=[state, model_family], outputs=[model_choice_target], show_progress="hidden", queue=False)
                 if model_filter is not None:
                     model_output_filter.bind_filter(model_filter, deps_factory=_get_dropdown_deps, state=state, model_choice_target=model_choice_target, current_model_type_getter=get_state_model_type)
                 refresh_models_trigger.change(fn=refresh_model_dropdowns, inputs=[state], outputs=[model_family, model_base_type_choice, model_choice, refresh_form_trigger], show_progress="hidden")
@@ -15364,28 +15690,10 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
 def compact_name(family_name, model_name):
     return model_dropdowns.compact_name(family_name, model_name)
 
-def _get_dropdown_deps():
-    return model_dropdowns.DropdownDeps(
-        transformer_types=transformer_types,
-        displayed_model_types=displayed_model_types,
-        transformer_type=transformer_type,
-        families_infos=families_infos,
-        server_config=server_config,
-        transformer_quantization=transformer_quantization,
-        transformer_dtype_policy=transformer_dtype_policy,
-        text_encoder_quantization=text_encoder_quantization,
-        get_model_def=get_model_def,
-        get_model_recursive_prop=get_model_recursive_prop,
-        get_model_filename=get_model_filename,
-        get_local_model_filename=fl.get_local_model_filename,
-        get_lora_dir=get_lora_dir,
-        get_lora_local_path=get_lora_local_path,
-        get_parent_model_type=get_parent_model_type,
-        get_model_family=get_model_family,
-        get_model_name=get_model_name,
-        get_transformer_dtype=get_transformer_dtype,
-        list_model_defs=list_model_defs,
-    )
+def catalogue_model_ids():
+    return model_dropdowns.get_dropdown_model_types(_get_dropdown_deps())
+
+
 
 def _get_finetune_editor_deps():
     return finetune_editor.FinetuneEditorDeps(
@@ -15421,8 +15729,10 @@ def create_models_selector_hierarchy(dropdown_types=None):
 def get_sorted_dropdown(dropdown_types, current_model_family, current_model_type):
     return model_dropdowns.get_sorted_dropdown(_get_dropdown_deps(), dropdown_types, current_model_family, current_model_type)
 
-def generate_dropdown_model_list(current_model_type, state=None):
-    return model_dropdowns.generate_dropdown_model_list(_get_dropdown_deps(), current_model_type, state)
+def generate_dropdown_model_list(current_model_type, state=None, *, explicit=False):
+    active = state is not None and not state.get("catalogue_empty") and state.get("model_type") == current_model_type
+    temporary = current_model_type if explicit or active or (state is None and explicit_start_model) else None
+    return model_dropdowns.generate_dropdown_model_list(_get_dropdown_deps(), current_model_type, state, temporary_model_type=temporary)
 
 def change_model_family_target(state, evt: gr.SelectData):
     current_model_family = evt.value
@@ -15431,10 +15741,9 @@ def change_model_family_target(state, evt: gr.SelectData):
     model_dropdowns.debug_model_selector_event("selector.family.select", family=current_model_family, target=target, filter=model_dropdowns.get_model_output_filter(deps, state))
     return _model_choice_target_value(target)
 
-def change_model_base_types_target(state, evt: gr.SelectData):
+def change_model_base_types_target(state, current_model_family, evt: gr.SelectData):
     model_base_type_choice = evt.value
     deps = _get_dropdown_deps()
-    current_model_family = deps.get_model_family(model_base_type_choice, for_ui=True)
     target = model_dropdowns.change_model_base_types(deps, state, current_model_family, model_base_type_choice, target_only=True)
     model_dropdowns.debug_model_selector_event("selector.base.select", family=current_model_family, base=model_base_type_choice, target=target, filter=model_dropdowns.get_model_output_filter(deps, state))
     return _model_choice_target_value(target)
@@ -15510,8 +15819,6 @@ def get_js():
 
 def create_ui():
     global transformer_type, custom_setting_visible
-    if not args.lock_model:
-        transformer_type = model_dropdowns.select_model_for_output_filter(_get_dropdown_deps(), server_config, transformer_type)
     gradio_downloads.install_routes()
     gallery_files.install(deepy_filesystem.build_file_access_policy(server_config))
     # Load CSS from external file
@@ -15656,6 +15963,8 @@ def create_ui():
                     prompt_text = task.get('prompt', 'Unknown Prompt')[:80]
                     edit_title_text = f"<div align='center'><h2>Editing task ID {editing_task_id}: '{prompt_text}...'</h2></div>"
                     ui_defaults=task['params'].copy()
+                    if "checkpoint" not in ui_defaults and ui_defaults["model_type"] in checkpoint_groups:
+                        ui_defaults["checkpoint_choice"] = "legacy"
                     state["edit_model_type"] = ui_defaults["model_type"] 
                     all_new_component_values = generate_media_tab(update_form=True, state_dict=state, ui_defaults=ui_defaults, tab_id='edit', )
                     return [edit_title_text] + all_new_component_values
