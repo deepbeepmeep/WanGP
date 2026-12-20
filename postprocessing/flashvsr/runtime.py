@@ -551,10 +551,17 @@ class FlashVSRRuntime:
         if self.dit is not None and self.variant == variant and self.profile == profile and self.model == model and self.transformer_path == paths.transformer:
             return
         self.release()
+        try:
+            self._load_pipeline(paths, variant, profile, init_pipe)
+        except Exception:
+            self.release()
+            raise
         self.variant = variant
         self.profile = profile
         self.model = model
         self.transformer_path = paths.transformer
+
+    def _load_pipeline(self, paths: FlashVSRPaths, variant: str, profile, init_pipe) -> None:
         with init_empty_weights(include_buffers=True), _default_dtype(self.dtype):
             self.dit = WanModel(**WAN_1_3B_CONFIG).eval()
             self.lq_proj = Causal_LQ4x_Proj(in_dim=3, out_dim=1536, layer_num=1).eval()

@@ -207,19 +207,6 @@ def create_config_ui(self, api_session):
             initial_process_form_memory[form_controller.memory_key(slot_form.process_name, media_kind, batch_mode_value)] = slot_form.form_state.to_dict()
             initial_process_form_memory[form_controller.memory_selection_key(media_kind, batch_mode_value)] = slot_form.process_name
 
-    process_runner = ProcessRunner(
-        plugin=self,
-        api_session=api_session,
-        library=library,
-        get_model_def=get_model_def,
-        active_job=active_job,
-        preview_state=preview_state,
-        ui_skip=ui_skip,
-        ui_update=_ui_update,
-        info_exit=_info_exit,
-        reset_live_chunk_status=reset_live_chunk_status,
-    )
-
     def image_parameter(name, state, refs):
         return parameter_ui.images_parameter(library.spatial_upsampler_parameters(name, state, refs))
 
@@ -229,6 +216,19 @@ def create_config_ui(self, api_session):
         if image_parameter(name, state, refs) is not None:
             paths = [get_gradio_file_path(item) for item in images or []]
             values = parameter_ui.runtime_values(values, [path for path in paths if path])
+        # Keep api_session in the click callback so WanGP runs the generator on its plugin worker.
+        process_runner = ProcessRunner(
+            plugin=self,
+            api_session=api_session,
+            library=library,
+            get_model_def=get_model_def,
+            active_job=active_job,
+            preview_state=preview_state,
+            ui_skip=ui_skip,
+            ui_update=_ui_update,
+            info_exit=_info_exit,
+            reset_live_chunk_status=reset_live_chunk_status,
+        )
         yield from process_runner.start_process(*args[:-2], values)
 
     def stop_process():

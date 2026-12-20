@@ -223,7 +223,14 @@ class SeedVR2Runtime:
         self.release()
         if not torch.cuda.is_available():
             raise RuntimeError("SeedVR2 requires CUDA.")
+        try:
+            self._load_pipeline(paths, model, init_pipe, profile)
+        except Exception:
+            self.release()
+            raise
         self.profile, self.model = profile, model
+
+    def _load_pipeline(self, paths: SeedVR2Paths, model: str, init_pipe, profile) -> None:
         with init_empty_weights(include_buffers=True), _default_dtype(self.dtype):
             self.dit = NaDiT(**DIT_CONFIGS[model]).eval()
             self.vae = VideoAutoencoderKLWrapper(**VAE_CONFIG).eval()

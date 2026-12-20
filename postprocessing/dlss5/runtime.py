@@ -90,9 +90,10 @@ def _raft_model(device: torch.device):
         model = RAFT(argparse.Namespace(small=False, mixed_precision=False, alternate_corr=False))
         weights = torch.load(fl.locate_file("flow/raft-things.pth"), map_location="cpu", weights_only=True)
         model.load_state_dict({name.removeprefix("module."): value for name, value in weights.items()})
-        _RAFT_MODELS[key] = model.eval()
+        model.eval()
         if device.type == "cuda":
             _offload_guide_model("DLSS Motion Vectors", model)
+        _RAFT_MODELS[key] = model
     return _RAFT_MODELS[key]
 
 
@@ -121,14 +122,15 @@ def _depth_model(device: torch.device):
         if variant == "da3_metric_large":
             from preprocessing.depth_anything_v3.depth import DepthV3VideoAnnotator
 
-            _DEPTH_MODELS[key] = DepthV3VideoAnnotator({"PRETRAINED_MODEL": fl.locate_file("depth/depth_anything_v3_metric_large_bf16.safetensors"), "MODEL_NAME": "da3metric-large", "PROCESS_RES": 0, "CHUNK_SIZE": 1, "CHUNK_OVERLAP": 8}, device=torch.device("cpu"))
+            annotator = DepthV3VideoAnnotator({"PRETRAINED_MODEL": fl.locate_file("depth/depth_anything_v3_metric_large_bf16.safetensors"), "MODEL_NAME": "da3metric-large", "PROCESS_RES": 0, "CHUNK_SIZE": 1, "CHUNK_OVERLAP": 8}, device=torch.device("cpu"))
         else:
             from preprocessing.depth_anything_v2.depth import DepthV2Annotator, gpu_dtype
 
             filename = f"depth/depth_anything_v2_{variant}.pth"
-            _DEPTH_MODELS[key] = DepthV2Annotator({"PRETRAINED_MODEL": fl.locate_file(filename), "MODEL_VARIANT": variant}, device=torch.device("cpu"), dtype=gpu_dtype(device))
+            annotator = DepthV2Annotator({"PRETRAINED_MODEL": fl.locate_file(filename), "MODEL_VARIANT": variant}, device=torch.device("cpu"), dtype=gpu_dtype(device))
         if device.type == "cuda":
-            _offload_guide_model(f"DLSS Depth ({variant})", _DEPTH_MODELS[key].model)
+            _offload_guide_model(f"DLSS Depth ({variant})", annotator.model)
+        _DEPTH_MODELS[key] = annotator
     return _DEPTH_MODELS[key]
 
 

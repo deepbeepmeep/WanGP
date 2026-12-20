@@ -213,16 +213,17 @@ def write_vram_debug_report(output_dir, label):
     the next one. With the offload diagnostics (--vram-debug or MMGP_DIAGNOSTICS=1): their report in output_dir/offload_diagnostics, and
     what they flag in the console."""
     from mmgp import diagnostics
+    label = label or "generation"  # Postprocessing jobs can run without a model type.
     stamp = time.strftime('%Y-%m-%d-%Hh%Mm%Ss')
     if _vram_debug:
         from mmgp.allocator import debug
-        path = os.path.join(output_dir, "vram_debug", f"{stamp}_{label or 'generation'}.json")
+        path = os.path.join(output_dir, "vram_debug", f"{stamp}_{label}.json")
         debug.report(path)
         debug.reset()
         print(f"[VRAM debug] Report: {path} (summary: {os.path.splitext(path)[0]}.md)")
     if diagnostics.enabled:
         lines, flags = diagnostics.report(label)
-        path = os.path.join(output_dir, "offload_diagnostics", f"{stamp}_{label or 'generation'}.md")
+        path = os.path.join(output_dir, "offload_diagnostics", f"{stamp}_{label}.md")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as file:
             file.write("\n".join(lines) + "\n")
