@@ -783,6 +783,12 @@ class GradioWanGPSession:
     def get_model_defs(self, **filters: Any) -> list[dict[str, Any]]:
         return self.list_model_defs(**filters)
 
+    def list_model_catalogue(self, **filters: Any) -> list[dict[str, Any]]:
+        return self._ensure_session().list_model_catalogue(**filters)
+
+    def resolve_model_variant(self, model_type: str, **options: Any) -> dict[str, Any]:
+        return self._ensure_session().resolve_model_variant(model_type, **options)
+
     def list_model_metadata(self, **filters: Any) -> list[dict[str, Any]]:
         return self._ensure_session().list_model_metadata(**filters)
 

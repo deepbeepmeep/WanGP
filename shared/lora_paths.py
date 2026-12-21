@@ -18,9 +18,10 @@ def load_lora_config(filename):
         raise argparse.ArgumentTypeError(f"Cannot load LoRA config '{filename}': {exc}") from exc
 
 
-def resolve_lora_dir(key, root, config):
+def resolve_lora_dir(key, root, config, *, create=True):
     directory = Path(config.get(key, Path(root) / key))
     if directory.is_file():
         raise ValueError(f"LoRA path '{directory}' exists and is not a directory")
-    directory.mkdir(parents=True, exist_ok=True)
+    if create:
+        directory.mkdir(parents=True, exist_ok=True)
     return str(directory)

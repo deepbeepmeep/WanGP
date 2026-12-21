@@ -1,0 +1,126 @@
+{
+  "copyright": "Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)",
+  "version": 1,
+  "groups": [
+    {
+      "group": "flux3_klein_distilled",
+      "options": [
+        {
+          "key": "bf16",
+          "model_type": "flux3_klein",
+          "encoding": "bf16",
+          "components": {"URLs": "flux3_image_klein_sd_bf16.safetensors"},
+          "quality_order": 0
+        },
+        {
+          "key": "int8_convrot",
+          "model_type": "flux3_klein",
+          "encoding": "int8_convrot",
+          "components": {"URLs": "flux3_image_klein_sd_int8_convrot.safetensors"},
+          "quality_order": 1
+        },
+        {
+          "key": "nvfp4",
+          "model_type": "flux3_klein_nvfp4",
+          "encoding": "nvfp4",
+          "components": {"URLs": "flux3_image_klein_sd_nvfp4.safetensors"},
+          "requires": ["nvfp4_loader", "flux3_klein_nvfp4_verified"],
+          "quality_order": 2
+        }
+      ]
+    },
+    {
+      "group": "ltx2_25_22B_distilled",
+      "options": [
+        {
+          "key": "bf16",
+          "model_type": "ltx2_25_22B_distilled",
+          "encoding": "bf16",
+          "components": {"URLs": "ltx-2.5-22b-distilled_diffusion_model_bf16.safetensors"},
+          "quality_order": 0
+        },
+        {
+          "key": "int8_convrot",
+          "model_type": "ltx2_25_22B_distilled",
+          "encoding": "int8_convrot",
+          "components": {"URLs": "ltx-2.5-22b-distilled_diffusion_model_int8_convrot.safetensors"},
+          "quality_order": 1
+        },
+        {
+          "key": "nvfp4",
+          "model_type": "ltx2_25_22B_distilled_nvfp4",
+          "encoding": "nvfp4",
+          "components": {"URLs": "ltx-2.5-22b-distilled_diffusion_model_nvfp4.safetensors"},
+          "requires": ["nvfp4_loader", "ltx2_25_nvfp4_verified"],
+          "quality_order": 2
+        }
+      ]
+    },
+    {
+      "group": "vidu_s3_editing_mini",
+      "options": [
+        {
+          "key": "bf16",
+          "model_type": "vidu_s3_editing_mini",
+          "encoding": "bf16",
+          "components": {"URLs": "vidu_s3_editing_mini_bf16.safetensors"},
+          "quality_order": 0
+        },
+        {
+          "key": "int8_convrot",
+          "model_type": "vidu_s3_editing_mini",
+          "encoding": "int8_convrot",
+          "components": {"URLs": "vidu_s3_editing_mini_int8_convrot.safetensors"},
+          "quality_order": 1
+        },
+        {
+          "key": "w4a8",
+          "model_type": "vidu_s3_editing_mini_w4a8",
+          "encoding": "w4a8",
+          "components": {"URLs": "vidu_s3_editing_mini_w4a8.safetensors"},
+          "quality_order": 2
+        },
+        {
+          "key": "nvfp4",
+          "model_type": "vidu_s3_editing_mini_nvfp4",
+          "encoding": "nvfp4",
+          "components": {"URLs": "vidu_s3_editing_mini_nvfp4_mixed.safetensors"},
+          "quality_order": 2
+        }
+      ]
+    },
+    {
+      "group": "vidu_s3_avatar_mini",
+      "options": [
+        {
+          "key": "bf16",
+          "model_type": "vidu_s3_avatar_mini",
+          "encoding": "bf16",
+          "components": {"URLs": "vidu_s3_avatar_mini_bf16.safetensors"},
+          "quality_order": 0
+        },
+        {
+          "key": "int8_convrot",
+          "model_type": "vidu_s3_avatar_mini",
+          "encoding": "int8_convrot",
+          "components": {"URLs": "vidu_s3_avatar_mini_int8_convrot.safetensors"},
+          "quality_order": 1
+        },
+        {
+          "key": "w4a8",
+          "model_type": "vidu_s3_avatar_mini_w4a8",
+          "encoding": "w4a8",
+          "components": {"URLs": "vidu_s3_avatar_mini_w4a8.safetensors"},
+          "quality_order": 2
+        },
+        {
+          "key": "nvfp4",
+          "model_type": "vidu_s3_avatar_mini_nvfp4",
+          "encoding": "nvfp4",
+          "components": {"URLs": "vidu_s3_avatar_mini_nvfp4.safetensors"},
+          "quality_order": 2
+        }
+      ]
+    }
+  ]
+}

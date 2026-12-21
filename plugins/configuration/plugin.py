@@ -1,3 +1,4 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from postprocessing import memory as processor_memory
 from shared.kernels import fp8_backend, int8_backend, kernel_policy, triton_cache
 from shared import attention_kit, model_dropdowns
@@ -11,7 +12,8 @@ import html
 import json
 import os
 from shared.utils.config_store import config_snapshot, update_config
-from plugins.configuration import processor_menus
+from plugins.configuration import processor_menus, catalogue
+from shared import model_catalogue
 from plugins.configuration.memory_tab import memory_tab
 from plugins.configuration.skills_tab import skills_tab
 from preprocessing.processors import DEPTH_VARIANT_CHOICES
@@ -301,11 +303,9 @@ class ConfigTabPlugin(WAN2GPPlugin):
         self.request_global("preload_model_policy")
         self.request_global("transformer_quantization")
         self.request_global("transformer_dtype_policy")
-        self.request_global("transformer_types")
         self.request_global("text_encoder_quantization")
         self.request_global("attention_modes_installed")
         self.request_global("attention_modes_supported")
-        self.request_global("displayed_model_types")
         self.request_global("memory_profile_choices")
         self.request_global("attention_modes_choices")
         self.request_global("save_path")
@@ -322,8 +322,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
         self.request_global("is_generation_in_progress")
         self.request_global("generate_header")
         self.request_global("generate_dropdown_model_list")
+        self.request_global("_model_choice_target_value")
         self.request_global("_get_dropdown_deps")
-        self.request_global("create_models_selector_hierarchy")
         self.request_global("get_unique_id")
         self.request_global("reset_prompt_enhancer")
         self.request_global("reset_prompt_enhancer_if_requested")
@@ -338,6 +338,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
         self.request_component("model_family")
         self.request_component("model_base_type_choice")
         self.request_component("model_choice")
+        self.request_component("model_choice_target")
         self.request_component("model_filter")
         self.request_component("refresh_form_trigger")
         processor_menus.request_components(self)
@@ -354,6 +355,10 @@ class ConfigTabPlugin(WAN2GPPlugin):
             component_constructor=self.create_config_ui,
         )
 
+    def on_tab_select(self, state):
+        # The registry can change while this form is open, for example after a fine-tune import.
+        return self.get_unique_id()
+
     def create_config_ui(self):
         first_event = len(gr.context.get_blocks_context().fns)
         migrate_extension_defaults(self.server_config, self.server_config_filename)
@@ -362,16 +367,23 @@ class ConfigTabPlugin(WAN2GPPlugin):
         with gr.Column():
             with gr.Tabs():
                 with gr.Tab("General"):
+                    tree, selected, counts, rendered = self._catalogue_preview(self.server_config, self.server_config[model_dropdowns.HIDDEN_MODEL_TYPES])
+                    self.catalogue_rendered = gr.JSON(value=rendered, visible=False)
+                    self.catalogue_refresh = gr.Textbox(visible=False)
+                    self.on_tab_outputs = [self.catalogue_refresh]
                     with gr.Group():
-                        model_selection_label = "Selectable Generative Models: whole families, models with all their finetunes, or single finetunes (leave empty for all)"
+                        model_selection_label = "Selectable Generative Models"
                         gr.HTML(
                             f'<div class="configuration-action-row ckpt-selection-heading"><span>{model_selection_label}</span>'
                             f'<button type="button" class="wangp-action-pill" data-app-route="plugin_model_manager" title="Open the Models Manager [Alt+M]">'
                             f'{app_icon("models_manager")} <span>Manage Models &amp; Disk Space</span> <kbd>Alt+M</kbd></button></div>'
                         )
+                        self._create_catalogue_controls()
+                        gr.Markdown("Checked models appear in the picker. New models and fine-tunes start checked, even in unchecked folders.")
+                        self.catalogue_counts = gr.Markdown(counts)
                         self.transformer_types_choices = HierarchySelector(
-                            hierarchy=self.create_models_selector_hierarchy(self.displayed_model_types),
-                            value=self.transformer_types,
+                            hierarchy=tree,
+                            value=selected,
                             height=0,
                             label=model_selection_label,
                             show_label=False,
@@ -1220,9 +1232,11 @@ class ConfigTabPlugin(WAN2GPPlugin):
             show_progress="hidden",
         )
 
+        self._bind_catalogue_preview()
         inputs = [
             self.state,
-            self.transformer_types_choices, self.show_all_model_filter_choice, self.fit_canvas_choice,
+            *self.catalogue_choices,
+            self.catalogue_hidden, self.show_all_model_filter_choice, self.fit_canvas_choice,
             self.attention_choice, self.sage2_first_step_precise_choice, self.generation_preview_choice, self.preload_model_policy_choice, self.clear_file_list_choice, self.multi_prompts_gen_type_choice, self.keep_intermediate_sliding_windows_choice,
             self.display_stats_choice, self.max_frames_multiplier_choice, self.keep_resolution_on_model_switch_choice, self.enable_4k_resolutions_choice, self.checkpoints_paths_choice, self.loras_root_choice, self.save_queue_if_crash_choice,
             self.UI_theme_choice, self.floating_generate_button_choice, self.queue_color_scheme_choice, self.process_queues_when_browser_unfocused_choice, self.prevent_power_throttling_choice, self.compute_cache_choice, self.compute_cache_path_choice,
@@ -1263,6 +1277,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
                        and all(component in form_components for component in event.inputs)
                        and all(kind in ('input', 'change') for _, kind in event.targets)]
         self.synced_form = GradioForm(self.state.value.service.forms, 'configuration', form_components, view_events=view_events)
+        # User actions must never become replayable FormSync view derivations.
+        self._bind_catalogue_actions()
         processor_menus.bind(self, self.synced_form.baseline.change)
         self.synced_form.baseline.change(fn=None, js=SHOW_LLM_TAB_JS)
         saved = self.synced_form.bind_save(
@@ -1299,8 +1315,18 @@ class ConfigTabPlugin(WAN2GPPlugin):
                 return gr.update(value=model_output_filter.render_filter(selected_filter, model_dropdowns.available_output_filters(deps))), *self.generate_dropdown_model_list(state["model_type"], state)
 
             filter_outputs = [self.model_filter.html, self.model_family, self.model_base_type_choice, self.model_choice]
-            saved.then(refresh_model_filters, inputs=[self.state], outputs=filter_outputs, show_progress="hidden")
+            saved.then(lambda state: gr.update(value=model_output_filter.render_filter(
+                model_dropdowns.get_model_output_filter(self._get_dropdown_deps(), state),
+                model_dropdowns.available_output_filters(self._get_dropdown_deps()))),
+                inputs=[self.state], outputs=[self.model_filter.html], show_progress="hidden")
             self.show_all_model_filter_choice.change(refresh_model_filters, inputs=[self.state], outputs=filter_outputs, show_progress="hidden")
+
+        def switch_to_visible_model(state, model_type):
+            if not model_type or model_type == state["model_type"]:
+                return gr.update()
+            return self._model_choice_target_value(model_type)
+
+        saved.then(switch_to_visible_model, inputs=[self.state, self.model_choice], outputs=[self.model_choice_target], show_progress="hidden")
 
         def release_ram_and_notify(state):
             unload_models_from_ram(
@@ -1316,6 +1342,84 @@ class ConfigTabPlugin(WAN2GPPlugin):
 
         self.release_RAM_btn.click(fn=release_ram_and_notify, inputs=[self.state])
         return [self.release_RAM_btn]
+
+    def _catalogue_preview(self, config, hidden):
+        return catalogue.preview(self._get_dropdown_deps(), config, hidden)
+
+    def _saved_catalogue_visibility(self):
+        deps = self._get_dropdown_deps()
+        preset = model_dropdowns.preset_hidden_ids(model_dropdowns.get_catalogue_model_types(deps), self.server_config, deps.catalogue_builtin_ids)
+        return catalogue.visibility_state(self.server_config, self.server_config[model_dropdowns.HIDDEN_MODEL_TYPES], preset)
+
+    def _create_catalogue_controls(self):
+        values = model_catalogue.settings(self.server_config)
+        visibility = self._saved_catalogue_visibility()
+        unlocked = not self.args.lock_config
+        self.catalogue_visibility = gr.Radio(choices=[("All models", 0), ("Recommended", 2), ("Essentials", 3), ("Custom", "custom")], value=catalogue.visibility_choice(visibility), label="Model visibility",
+                         info="Choose a preset to replace the checks below. Editing checks switches to Custom.", interactive=unlocked)
+        profiles = gr.Checkbox(value=values["filter_builtin_profiles"], label="Filter built-in accelerators and presets", interactive=unlocked and values["model_catalogue_level"] != 0)
+        stars = gr.Checkbox(value=values["highlight_recommended"], label="Highlight recommended choices", interactive=unlocked)
+        mode = values["model_variant_mode"]
+        self.catalogue_variants = gr.Radio(choices=[("All variants", "all"), ("Automatic", "auto"), ("Highest quality", "quality"), ("Lowest memory", "memory"), ("Custom", "custom")],
+                            value=catalogue.variant_choice(visibility, mode), label="Model variants",
+                            info="Automatic checks formats suited to your GPU. Highest quality follows Transformer Model Quantization. Lowest memory favors compact formats. Editing variant checks switches to Custom.", interactive=unlocked)
+        self.catalogue_preference = gr.Markdown(f"Transformer Model Quantization: {html.escape(str(self.transformer_quantization))}. Change it in the existing Transformer Model Quantization control.")
+        downloaded = gr.Checkbox(value=values["prefer_downloaded_variants"], label="Prefer downloaded variants", interactive=unlocked and values["model_variant_mode"] == "auto")
+        # The radios show Custom independently. Retain the underlying preset for checkpoint selection.
+        self.catalogue_choices = [gr.JSON(value=visibility, visible=False), profiles, stars, gr.Textbox(value=mode, visible=False), downloaded]
+        self.catalogue_hidden = gr.JSON(value=list(self.server_config[model_dropdowns.HIDDEN_MODEL_TYPES]), visible=False)
+
+    def _bind_catalogue_preview(self):
+        profiles, downloaded = self.catalogue_choices[1], self.catalogue_choices[4]
+
+        def preview(hidden, *values):
+            config = catalogue.draft_config({**self.server_config, "transformer_quantization": values[5], "transformer_dtype_policy": values[6]}, values[:5])
+            tree, selected, counts, rendered = self._catalogue_preview(config, hidden)
+            return (gr.update(hierarchy=tree, value=selected), counts, rendered,
+                    gr.update(interactive=not self.args.lock_config and config["model_catalogue_level"] != 0),
+                    gr.update(interactive=not self.args.lock_config and values[3] == "auto"),
+                    f"Transformer Model Quantization: {html.escape(str(values[5]))}, data type: {html.escape(str(values[6]))}. Change these in the existing Transformer controls.",
+                    gr.update(value=catalogue.variant_choice(values[0], values[3])),
+                    gr.update(value=catalogue.visibility_choice(values[0])))
+
+        draft_inputs = [self.catalogue_hidden, *self.catalogue_choices]
+        preview_inputs = [*draft_inputs, self.quantization_choice, self.transformer_dtype_policy_choice]
+        preview_outputs = [self.transformer_types_choices, self.catalogue_counts, self.catalogue_rendered, profiles, downloaded, self.catalogue_preference, self.catalogue_variants, self.catalogue_visibility]
+        for component in [*preview_inputs, self.catalogue_refresh]:
+            component.change(preview, inputs=preview_inputs, outputs=preview_outputs, show_progress="hidden")
+
+    def _bind_catalogue_actions(self):
+        visibility = self.catalogue_choices[0]
+
+        def apply_preset(preset, current):
+            if self.args.lock_config or preset not in (0, 2, 3, "custom"):
+                return gr.update(), gr.update()
+            if preset == "custom":
+                return {**current, catalogue.CUSTOM_KEY: True}, gr.update()
+            deps = self._get_dropdown_deps()
+            hidden = model_dropdowns.preset_hidden_ids(model_dropdowns.get_catalogue_model_types(deps),
+                                                      {"model_catalogue_level": preset}, deps.catalogue_builtin_ids)
+            return {"model_catalogue_level": preset, catalogue.CUSTOM_KEY: False}, hidden
+
+        self.catalogue_visibility.input(apply_preset, inputs=[self.catalogue_visibility, visibility],
+                                        outputs=[visibility, self.catalogue_hidden], show_progress="hidden", trigger_mode="always_last")
+
+        def apply_variant(preset, current):
+            if self.args.lock_config or preset not in ("all", "auto", "quality", "memory", "custom"):
+                return gr.update(), gr.update()
+            if preset == "custom":
+                return {**current, catalogue.VARIANT_CUSTOM_KEY: True}, gr.update()
+            return {key: current[key] for key in ("model_catalogue_level", catalogue.CUSTOM_KEY)}, preset
+
+        self.catalogue_variants.input(apply_variant, inputs=[self.catalogue_variants, visibility],
+                                      outputs=[visibility, self.catalogue_choices[3]], show_progress="hidden", trigger_mode="always_last")
+
+        def edit(hidden, selected, rendered, current):
+            if self.args.lock_config:
+                return gr.update(), gr.update()
+            return catalogue.edit_selection(self._get_dropdown_deps(), hidden, selected, rendered, current)
+
+        self.transformer_types_choices.input(edit, inputs=[self.catalogue_hidden, self.transformer_types_choices, self.catalogue_rendered, visibility], outputs=[self.catalogue_hidden, visibility], show_progress="hidden", trigger_mode="always_last")
 
     def _request_triton_purge(self):
         if self.args.lock_config:
@@ -1333,6 +1437,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
         if self.args.lock_config:
             return "<div style='color:red; text-align:center;'>Configuration is locked by command-line arguments.</div>", *[gr.update()]*9
 
+        catalogue_values, args = args[:len(catalogue.KEYS)], args[len(catalogue.KEYS):]
         old_server_config = config_snapshot(self.server_config)
         audio_processor_component_count = len(getattr(self, "audio_processor_config_components", []))
         temporal_upsampler_component_count = len(getattr(self, "temporal_upsampler_config_components", []))
@@ -1351,7 +1456,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             fixed_args = args
 
         (
-            transformer_types_choices, show_all_model_filter_choice, fit_canvas_choice,
+            hidden_model_types, show_all_model_filter_choice, fit_canvas_choice,
             attention_choice, sage2_first_step_precise_choice, generation_preview_choice, preload_model_policy_choice, clear_file_list_choice, multi_prompts_gen_type_choice, keep_intermediate_sliding_windows_choice,
             display_stats_choice, max_frames_multiplier_choice, keep_resolution_on_model_switch_choice, enable_4k_resolutions_choice, checkpoints_paths_choice, loras_root_choice, save_queue_if_crash_choice,
             UI_theme_choice, floating_generate_button_choice, queue_color_scheme_choice, process_queues_when_browser_unfocused_choice, prevent_power_throttling_choice, compute_cache_choice, compute_cache_path_choice,
@@ -1491,10 +1596,11 @@ class ConfigTabPlugin(WAN2GPPlugin):
             gr.Info(f"Configuration was not saved: {exc}")
             return f"<div style='color:red; text-align:center;'>Configuration was not saved: {exc}</div>", *[gr.update()]*9
 
-        new_server_config = copy.deepcopy(old_server_config)
+        new_server_config = catalogue.draft_config(copy.deepcopy(old_server_config), catalogue_values)
+        new_server_config.pop("transformer_types", None)
         new_server_config.update({
             "attention_mode": attention_choice, "sage2_first_step_precise": sage2_first_step_precise_choice,
-            "transformer_types": transformer_types_choices,
+            model_dropdowns.HIDDEN_MODEL_TYPES: hidden_model_types,
             model_dropdowns.SHOW_ALL_MODEL_FILTER_CONFIG_KEY: show_all_model_filter_choice,
             "generation_preview": generation_preview_choice,
             "text_encoder_quantization": text_encoder_quantization_choice, "save_path": save_path_choice,
@@ -1648,6 +1754,11 @@ class ConfigTabPlugin(WAN2GPPlugin):
         changes = list(updates)
 
         no_reload_keys = [
+            *catalogue.KEYS,
+            catalogue.CUSTOM_KEY,
+            catalogue.VARIANT_CUSTOM_KEY,
+            model_dropdowns.VARIANT_CHECKS,
+            model_dropdowns.HIDDEN_MODEL_TYPES,
             model_dropdowns.SHOW_ALL_MODEL_FILTER_CONFIG_KEY, model_dropdowns.MODEL_OUTPUT_FILTER_CONFIG_KEY,
             processor_memory.MODE_KEY, processor_memory.PRELOAD_KEY,
             'workspace_storage_mode', 'workspaces_dir', 'mcp_workspace_mode', 'mcp_port', 'mcp_webui', 'mcp_workspace_visibility', 'mcp_visual_inspection',
@@ -1686,7 +1797,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
         self.set_global("preload_model_policy", new_server_config["preload_model_policy"])
         self.set_global("transformer_quantization", new_server_config["transformer_quantization"])
         self.set_global("transformer_dtype_policy", new_server_config["transformer_dtype_policy"])
-        self.set_global("transformer_types", new_server_config["transformer_types"])
+        self.set_global("transformer_types", model_dropdowns.models_except(self._get_dropdown_deps().displayed_model_types, hidden_model_types))
         set_deepy_runtime_config(self.server_config, self.server_config_filename)
         if needs_reload: self.set_global("reload_needed", True)
 
@@ -1734,8 +1845,14 @@ class ConfigTabPlugin(WAN2GPPlugin):
             mmgp_read_ahead.set_direct_mode("auto_cache" if mmgp_runtime.shared_memory() else new_server_config["direct_checkpoint_reads"])
 
         model_type = state["model_type"]
-        model_dropdowns.reconcile_model_output_filter_for_model_type(self._get_dropdown_deps(), state, model_type)
-        model_family_update, model_base_type_update, model_choice_update = self.generate_dropdown_model_list(model_type, state)
+        deps = self._get_dropdown_deps()
+        target = model_type
+        if not self.args.lock_model and any(key in changes for key in (model_dropdowns.HIDDEN_MODEL_TYPES, model_dropdowns.VARIANT_CHECKS, "model_variant_mode", "transformer_quantization")):
+            target = model_dropdowns.select_visible_model(deps, state, model_type)
+            state["catalogue_empty"] = not target
+        if target:
+            model_dropdowns.reconcile_model_output_filter_for_model_type(deps, state, target)
+        model_family_update, model_base_type_update, model_choice_update = self.generate_dropdown_model_list(target or model_type, state)
         description_update, header_update = self.generate_header(model_type, compile=new_server_config["compile"], attention_mode=new_server_config["attention_mode"], overrides=overrides)
 
         if gen_in_progress:
@@ -1760,7 +1877,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             model_family_update,
             model_base_type_update,
             model_choice_update,
-            self.get_unique_id() if refresh_form else gr.update(),
+            self.get_unique_id() if refresh_form and target == model_type else gr.update(),
             launcher_update,
             panel_update,
             chat_event_update,

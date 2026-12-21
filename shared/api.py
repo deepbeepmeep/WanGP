@@ -654,6 +654,28 @@ class WanGPSession:
     def get_model_defs(self, **filters: Any) -> list[dict[str, Any]]:
         return self.list_model_defs(**filters)
 
+    def list_model_catalogue(self, *, limit: int | None = None, offset: int = 0, **filters: Any) -> list[dict[str, Any]]:
+        """Opt into the configured picker, with eligibility and grouping applied before pagination."""
+        runtime = self._ensure_runtime()
+        records = self.list_model_defs(**filters)
+        with _pushd(runtime.root):
+            module = runtime.module
+            deps = module._get_dropdown_deps()
+            allowed = set(module.model_dropdowns.get_dropdown_model_types(deps))
+            ids = [row["model_type"] for row in records if row["model_type"] in allowed]
+            start = max(0, int(offset))
+            end = None if limit is None else start + max(1, min(int(limit), 500))
+            return [module.catalogue_details(key, eligible=True) for key in ids[start:end]]
+
+    def resolve_model_variant(self, model_type: str, *, option: str | None = None, dry_run: bool = True,
+                              config_id: str = "", overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Inspect one real ID without loading or downloading anything."""
+        if dry_run is not True:
+            raise ValueError("resolve_model_variant only supports dry_run=True")
+        runtime = self._ensure_runtime()
+        with _pushd(runtime.root):
+            return runtime.module.catalogue_details(model_type, option=option, config_id=config_id, overrides=overrides)
+
     def list_model_metadata(self, include_availability: bool = False, include_selection: bool = False, **filters: Any) -> list[dict[str, Any]]:
         metadata_records = []
         for model_def in self.list_model_defs(**filters):
@@ -805,7 +827,7 @@ class WanGPSession:
     def _get_model_availability_records(self, model_types: Sequence[str]) -> list[dict[str, Any]]:
         runtime = self._ensure_runtime()
         with _pushd(runtime.root):
-            dropdown_deps = runtime.module._get_dropdown_deps()
+            dropdown_deps = runtime.module._get_dropdown_deps(catalogue=False)
             return [
                 _model_availability_to_dict(model_type, runtime.module.model_dropdowns.get_model_download_status(dropdown_deps, model_type))
                 for model_type in model_types
