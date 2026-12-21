@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from postprocessing.obssplat.core import check_abort
+from postprocessing.obssplat.core import advance, check_abort
 from postprocessing.obssplat.core.models.clip_model import ClipModel, WindowShare, flat_targets
 from postprocessing.obssplat.core.models.config import EXPOSURE_COND_CHANNELS, ObsSplatConfig
 from postprocessing.obssplat.core.models.decoders.s2d import S2DDecoder
@@ -52,8 +52,8 @@ class Direction:
 @dataclass
 class ClipState:
     frames: torch.Tensor  # [B, T, 3, H, W]
-    flows: ClipFlows
-    feats: torch.Tensor  # [B, T, C, H, W]
+    flows: ClipFlows | None
+    feats: torch.Tensor | None  # [B, T, C, H, W]
     fwd: Direction
     bwd: Direction
     payload: torch.Tensor  # [BT, C_p + 3, H, W]
@@ -111,6 +111,12 @@ class ObsSplat(ClipModel):
         return exposure.float()[..., None, None].expand(b, t, d, *hw)
 
     # ------------------------------------------------------------------ encode
+    def stream_encode(self, frames, exposure=None):
+        state = super().stream_encode(frames, exposure)
+        # Rendering only reads the derived trajectories, visibility and payload.
+        state.flows = state.feats = None
+        return state
+
     def _direction(self, inp, coeffs, vis, z) -> Direction:
         c = self.visibility.consistency(inp.err[:, 0], inp.var[:, 0])
         if not self.cfg.consistency_weight:
@@ -153,6 +159,7 @@ class ObsSplat(ClipModel):
         if flows is None:
             flows = self.flow(frames)
         check_abort()
+        advance("Estimating Motion")
         needed = None
         if intervals is not None:
             f0, f1 = max(0, intervals[0]), min(t, intervals[1] + 2)
@@ -165,7 +172,9 @@ class ObsSplat(ClipModel):
         else:
             feats = self.encoder(frames, flows, shallow=shallow, needed=needed)
         check_abort()
-        return self._encode_heads(frames, flows, feats, exposure, needed)
+        state = self._encode_heads(frames, flows, feats, exposure, needed)
+        advance("Preparing Motion Maps")
+        return state
 
     def _encode_heads(self, frames, flows, feats, exposure, needed):
         from postprocessing.obssplat.core.utils.triton_compat import gluon_supported, triton_enabled
@@ -187,7 +196,7 @@ class ObsSplat(ClipModel):
         ):
             from postprocessing.obssplat.core.models.motion.packed import pack_motion
 
-            x, pair, err, c = pack_motion(
+            packing = (
                 feats,
                 flows.fwd,
                 flows.bwd,
@@ -195,7 +204,7 @@ class ObsSplat(ClipModel):
                 self.visibility.log_beta.exp(),
                 self.motion.flow_scale,
                 self.cfg.consistency_weight,
-                aligned=gluon_supported()
+                gluon_supported()
                 and torch.cuda.get_device_capability(feats.device) in ((8, 0), (8, 6), (8, 9), (12, 0)),
             )
             if (
@@ -215,9 +224,8 @@ class ObsSplat(ClipModel):
                     self.payload.payload[0],
                     self.payload.payload[2],
                 ]
-                maps, payload = head_convs(
-                    x,
-                    feats.flatten(0, 1),
+                maps, payload, pair, err, c = head_convs(
+                    *packing,
                     frames.flatten(0, 1),
                     [m.weight for m in layers],
                     [m.bias for m in layers],
@@ -225,6 +233,7 @@ class ObsSplat(ClipModel):
                 coeffs = maps[..., :32].unflatten(-1, (2, 16)).permute(0, 3, 1, 2, 4)
                 vis, z = maps[..., 32:36], maps[..., 36]
             else:
+                x, pair, err, c = pack_motion(*packing)
                 coeffs, vis, z = self.motion.from_packed(x)
 
             def direction(d):
@@ -430,8 +439,10 @@ class ObsSplat(ClipModel):
             a, b = _select(flat, indices[0]), _select(flat, indices[1])
             exposure = torch.cat([a[:, :2], b[:, :2]], 1)
         if project:
+            x_list = [tokens]
+            del tokens
             x = self.decoder._decode(
-                tokens, tau_m, learned_scale, exposure, tokens.dtype, base if self.cfg.rgb_base else None
+                x_list, tau_m, learned_scale, exposure, x_list[0].dtype, base if self.cfg.rgb_base else None
             )
         else:
             x = self.decoder(tokens, tau_m, return_features=learned_scale, exposure=exposure)

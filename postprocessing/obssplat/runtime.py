@@ -90,7 +90,7 @@ def _render_shot(engine, frames, space, multiplier, skip_first):
             idx = intervals[offset:offset + count]
             a = torch.lerp(alpha[idx], alpha[idx + 1], tau[offset:offset + count, None, None, None])
             piece = torch.cat((piece, F.interpolate(a, scale_factor=space, mode="bilinear").to(piece.device)), dim=1)
-        piece = piece.clamp(0, 1)
+        piece.clamp_(0, 1)
         piece = piece.mul_(255).add_(.5) if frames.dtype == torch.uint8 else piece.mul_(2).sub_(1)
         piece = piece.to(frames)
         if space == 1:
@@ -150,6 +150,57 @@ def _write_video(engine, sample, space, multiplier, previous, output):
             written = first + sum(piece.shape[1] for piece in pieces)
 
 
+class _ChunkProgress:
+    """Track submitted work without waiting for CUDA or reading any device tensors."""
+
+    def __init__(self, model, callback):
+        rvrt = model.encoder.rvrt
+        self.clip = rvrt.cfg.clip
+        self.passes = len(rvrt.backbone)
+        self.callback = callback
+        self.last = time.monotonic()
+        self.bar = None
+
+    def begin(self, frames, targets, tiles=1, group_size=None):
+        # Each group repeats the flow, recurrent pairs and motion heads per tile.
+        pairs = (frames + self.clip - 1) // self.clip
+        groups = (targets + group_size - 1) // group_size if group_size else 1
+        self.total = tiles * (groups * (2 + self.passes * pairs) + targets)
+        self.tiles = tiles
+        self.tile = 1
+        self.done = 0
+
+    def advance(self, phase, steps):
+        self.done += steps
+        if self.done == self.total:
+            self.close()
+            return
+        now = time.monotonic()
+        if now - self.last < 1 / 3:
+            return
+        self.last = now
+        label = f"ObsSplat - Tile {self.tile}/{self.tiles} - {phase}" if self.tiles > 1 else f"ObsSplat - {phase}"
+        if self.bar is None:
+            self.bar = tqdm(total=self.total, desc=label, initial=self.done, leave=False, mininterval=0)
+        else:
+            self.bar.set_description_str(label, refresh=False)
+            self.bar.update(self.done - self.bar.n)
+        if self.callback is not None:
+            self.callback(label, self.done, self.total)
+
+    def frames_written(self, title, written, count):
+        if self.callback is None:
+            return
+        if written == count or (self.bar is None and time.monotonic() - self.last >= 1 / 3):
+            self.callback(title, written, count)
+            self.last = time.monotonic()
+
+    def close(self):
+        if self.bar is not None:
+            self.bar.close()
+            self.bar = None
+
+
 @torch.inference_mode()
 def offline(handler, sample, space, multiplier, *, previous=None, processing_device=None, init_pipe=None,
             abort_callback=None, progress_callback=None, **kwargs):
@@ -166,7 +217,7 @@ def offline(handler, sample, space, multiplier, *, previous=None, processing_dev
     count = (sample.shape[1] - 1) * multiplier + (multiplier if previous is not None else 1)
     title = "Upsampling Video With ObsSplat"
     output = sample.new_empty((sample.shape[0], count, sample.shape[2] * space, sample.shape[3] * space))
-    last_poll = last_progress = 0.
+    last_poll = 0.
 
     def cancelled():
         nonlocal last_poll
@@ -176,19 +227,18 @@ def offline(handler, sample, space, multiplier, *, previous=None, processing_dev
             return abort_callback()
         return False
 
+    tracker = _ChunkProgress(engine.model, progress_callback)
+    progress_token = core.progress.set(tracker)
     token = core.abort.set(cancelled)
     try:
         if progress_callback is not None:
             progress_callback(title, 0, count)
-            last_progress = time.monotonic()
         with tqdm(total=count, desc=title, unit="frames") as bar:
             prior = None if previous is None else previous.transpose(0, 1)
             written = 0
             for written in _write_video(engine, sample, space, multiplier, prior, output):
                 bar.update(written - bar.n)
-                if progress_callback is not None and (written == count or time.monotonic() - last_progress >= 1 / 3):
-                    progress_callback(title, written, count)
-                    last_progress = time.monotonic()
+                tracker.frames_written(title, written, count)
             if written != count:
                 raise RuntimeError(f"ObsSplat returned {written} frames, expected {count}")
         return output
@@ -196,6 +246,8 @@ def offline(handler, sample, space, multiplier, *, previous=None, processing_dev
         return None
     finally:
         core.abort.reset(token)
+        core.progress.reset(progress_token)
+        tracker.close()
         engine.clear_scratch()
 
 

@@ -1,3 +1,4 @@
+import ast
 import copy
 import functools
 import glob
@@ -910,8 +911,42 @@ class PluginManager:
         except Exception as e:
             print(f"[PluginManager] Failed to write JSON to {path}: {e}")
 
-    def _load_plugin_metadata(self, plugin_path: str) -> Optional[Dict[str, Any]]:
-        metadata_path = os.path.join(plugin_path, PLUGIN_METADATA_FILENAME)
+    @staticmethod
+    def _legacy_plugin_fields(path):
+        """Read literal declarations in a disabled plugin without importing it or running its constructor."""
+        try:
+            with open(path, "rb") as source:
+                tree = ast.parse(source.read(), filename=path)
+        except (OSError, SyntaxError, ValueError) as error:
+            tqdm.write(f"[PluginManager] Could not read {path}: {error}")
+            return {}
+        fields = {}
+        for cls in tree.body:
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            if not any(getattr(base, "id", None) == "WAN2GPPlugin" or getattr(base, "attr", None) == "WAN2GPPlugin" for base in cls.bases):
+                continue
+            init = next((node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"), None)
+            if init is None:
+                break
+            for stmt in init.body:
+                if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+                    continue
+                target = stmt.targets[0]
+                if not isinstance(target, ast.Attribute) or not isinstance(target.value, ast.Name) or target.value.id != "self":
+                    continue
+                key = target.attr
+                if key in ("name", "description", "version", "type") and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                    fields[key] = stmt.value.value
+                elif key == "type" and isinstance(stmt.value, (ast.List, ast.Tuple)):
+                    fields[key] = [item.value for item in stmt.value.elts if isinstance(item, ast.Constant) and isinstance(item.value, str)]
+                elif key == "uninstallable" and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, bool):
+                    fields[key] = stmt.value.value
+            break
+        return fields
+
+    def _load_plugin_metadata(self, plugin_path: str, *, legacy=False) -> Optional[Dict[str, Any]]:
+        metadata_path = os.path.join(plugin_path, "plugin.py" if legacy else PLUGIN_METADATA_FILENAME)
         try:
             mtime_ns = os.stat(metadata_path).st_mtime_ns
         except FileNotFoundError:
@@ -922,16 +957,17 @@ class PluginManager:
         cached = self._plugin_metadata_cache.get(metadata_path)
         if cached is not None and cached[0] == mtime_ns:
             return dict(cached[1]) if cached[1] is not None else None
-        payload = self._load_json_file(metadata_path)
-        if not isinstance(payload, dict):
-            self._plugin_metadata_cache[metadata_path] = (mtime_ns, None)
-            return None
-        metadata = self._normalize_plugin_metadata(payload)
-        self._plugin_metadata_cache[metadata_path] = (mtime_ns, dict(metadata))
-        return dict(metadata)
+        if legacy:
+            metadata = self._legacy_plugin_fields(metadata_path) if mtime_ns is not None else None
+        else:
+            payload = self._load_json_file(metadata_path)
+            metadata = self._normalize_plugin_metadata(payload) if isinstance(payload, dict) else None
+        self._plugin_metadata_cache[metadata_path] = (mtime_ns, metadata)
+        return dict(metadata) if metadata is not None else None
 
     def _invalidate_plugin_metadata_cache(self, plugin_path: str) -> None:
         self._plugin_metadata_cache.pop(os.path.join(plugin_path, PLUGIN_METADATA_FILENAME), None)
+        self._plugin_metadata_cache.pop(os.path.join(plugin_path, "plugin.py"), None)
 
     def _normalize_discovery_metadata(self, metadata):
         if "app_url" in metadata:
@@ -1475,9 +1511,11 @@ class PluginManager:
 
     def get_plugins_info(self) -> List[Dict[str, Any]]:
         plugins_info = []
+        merged_catalog = self.get_merged_catalog_entries(use_remote=False)
         for dir_name in self.discover_plugins():
             plugin_path = os.path.join(self.plugins_dir, dir_name)
             is_system = dir_name in SYSTEM_PLUGINS
+            catalog_entry = merged_catalog.get(dir_name) if not is_system else None
             info = {
                 'id': dir_name,
                 'name': dir_name,
@@ -1493,6 +1531,14 @@ class PluginManager:
                 'uninstallable': True,
             }
             metadata = self._load_plugin_metadata(plugin_path)
+            if not metadata:
+                plugin = self.plugins.get(dir_name)
+                if plugin is not None:
+                    metadata = {key: value for key, value in vars(plugin).items() if key in ("name", "version", "description", "type", "uninstallable")}
+                else:
+                    metadata = self._load_plugin_metadata(plugin_path, legacy=True) or {}
+            if catalog_entry:
+                metadata = self._merge_entry_fields(metadata, self._extract_catalog_metadata(catalog_entry))
             if metadata:
                 info['name'] = metadata.get('name', info['name'])
                 info['version'] = metadata.get('version', info['version'])
@@ -1504,29 +1550,10 @@ class PluginManager:
                 info['wan2gp_version'] = metadata.get('wan2gp_version', info['wan2gp_version'])
                 info['uninstallable'] = bool(metadata.get('uninstallable', info['uninstallable']))
                 info.update({key: metadata[key] for key in ('important', 'info_card', 'app_url', 'app_tab', 'fullscreen') if key in metadata})
-            else:
-                try:
-                    module = importlib.import_module(f"{dir_name}.plugin")
-                    for name, obj in inspect.getmembers(module, inspect.isclass):
-                        if issubclass(obj, WAN2GPPlugin) and obj != WAN2GPPlugin:
-                            instance = obj()
-                            info['name'] = instance.name
-                            info['version'] = instance.version
-                            info['description'] = instance.description
-                            info['type'] = normalize_plugin_types(getattr(instance, 'type', info['type']))
-                            info['uninstallable'] = bool(getattr(instance, 'uninstallable', True))
-                            break
-                except Exception as e:
-                    print(f"Could not load metadata for plugin {dir_name}: {e}")
             if is_system:
                 info['uninstallable'] = False
             if info['id'] in BUNDLED_PLUGINS:
                 info['uninstallable'] = False
-            if not is_system:
-                merged_catalog = self.get_merged_catalog_entries(use_remote=False)
-                catalog_entry = merged_catalog.get(info.get("id", ""))
-                if catalog_entry:
-                    info = self._merge_entry_fields(info, self._extract_catalog_metadata(catalog_entry))
             plugins_info.append(info)
         
         plugins_info.sort(key=lambda p: (not p['system'], p['name']))

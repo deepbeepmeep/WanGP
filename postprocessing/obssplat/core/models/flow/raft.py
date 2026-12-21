@@ -239,10 +239,12 @@ class RAFTFlow(nn.Module):
                         ctx = self.raft.context_encoder(images)
                     _, c, hh, ww = fmap.shape
                     feats = fmap.float().flatten(2)
-                    corr = torch.bmm(feats[:-1].transpose(1, 2), feats[1:]) / c**0.5
+                    corr = torch.bmm(feats[:-1].transpose(1, 2), feats[1:]).div_(c**0.5)
                     level = torch.cat((corr, corr.transpose(1, 2))).reshape(-1, 1, hh, ww)
+                    del corr, feats, fmap, images
                     pyramid = _pyramid(level, self.raft.corr_block.num_levels)
                     flow = self.raft.refine(torch.cat((ctx[:-1], ctx[1:])), pyramid, self.iters)
+                    del level, pyramid, ctx
                     ff, bb = flow[..., :h, :w].chunk(2)
                     f.append(ff)
                     b.append(bb)

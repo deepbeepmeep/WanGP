@@ -12,6 +12,13 @@ class Cancelled(Exception):
 
 
 abort = ContextVar("obssplat_abort", default=None)
+progress = ContextVar("obssplat_progress", default=None)
+
+
+def advance(phase, steps=1):
+    tracker = progress.get()
+    if tracker is not None:
+        tracker.advance(phase, steps)
 
 
 def check_abort():

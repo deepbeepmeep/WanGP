@@ -17,7 +17,6 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 from postprocessing.obssplat.core.models.encoders.rvrt.deform_attn import deform_attn_reference
-from postprocessing.obssplat.core.models.encoders.rvrt.guided_offset import _offset_features, offset_features_reference
 
 
 def _tap_base(h, w, device):
@@ -626,7 +625,9 @@ def _spatial_sample(q, k, v, hidden, weight, bias, f1, f2, residue, need_mean):
     # Round the filter once per call rather than in each projection tile.
     args, m1, m2 = _position_inputs(hidden, weight.bfloat16(), bias, f1, f2, need_mean)
     scratch = _spatial_workspace(hidden, step)
-    out = torch.empty_like(q)
+    # Each tile reads its own query rows and writes those same rows exactly
+    # once. Only K and V are sampled across tiles. Q is private to this op.
+    out = q
     for start in range(0, tiles, step):
         count = min(step, tiles - start)
         if ada and need_mean:
@@ -638,6 +639,7 @@ def _spatial_sample(q, k, v, hidden, weight, bias, f1, f2, residue, need_mean):
         _sample_kernel[(count, 8, b * t)](
             q, k, v, scratch, out, h, w, 8, 64, width, start, UNROLL=9 if ada else 1, num_warps=8
         )
+    torch.autograd.graph.increment_version(out)
     return (out, m1.sum(2), m2.sum(2)) if need_mean else (out, m1, m2)
 
 
@@ -712,18 +714,17 @@ def _(x, weights, biases):
     return x.new_empty((*x.shape[:-1], 128))
 
 
-def guided_alignment_reference(x, q, k, v, f1, f2, weights, biases, residue, need_mean):
-    """Reference for the alignment after constructing the offset network's input."""
-    hidden = offset_features_reference(x, weights[:5], biases[:5]).reshape(*q.shape[:-1], 64)
-    pos, mean1, mean2 = guided_positions_reference(hidden, weights[5], biases[5], f1, f2, residue, need_mean)
-    query, key, value = project_qkv_reference(q, k, v, weights[6:9], biases[6:9])
+def guided_alignment_reference(hidden, q, k, v, f1, f2, weights, biases, residue, need_mean):
+    """Reference for alignment from the offset features."""
+    pos, mean1, mean2 = guided_positions_reference(hidden, weights[0], biases[0], f1, f2, residue, need_mean)
+    query, key, value = project_qkv_reference(q, k, v, weights[1:4], biases[1:4])
     sample = guided_sample_reference(query, key, value, pos)
-    return guided_output_reference(sample, weights[9:], biases[9:]), mean1, mean2
+    return guided_output_reference(sample, weights[4:], biases[4:]), mean1, mean2
 
 
 @torch.library.custom_op("wangp_obssplat::rvrt_guided_alignment", mutates_args=(), device_types="cuda")
 def guided_alignment(
-    x: torch.Tensor,
+    hidden: torch.Tensor,
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -737,31 +738,28 @@ def guided_alignment(
     """Two-frame alignment. Keep the tile-local intermediates within a single dispatch."""
     b, t, h, w, _ = q.shape
     if (
-        len(weights) != 12
-        or len(biases) != 12
-        or x.shape != (b * t, h, w, 388)
-        or any(a.device != q.device for a in (x, k, v, f1, f2, *weights, *biases))
+        len(weights) != 7
+        or len(biases) != 7
+        or hidden.shape != (b, t, h, w, 64)
+        or any(a.device != q.device for a in (hidden, k, v, f1, f2, *weights, *biases))
     ):
         raise ValueError("incompatible guided alignment inputs or parameters")
     with torch.cuda.device(q.device):
-        hidden = _offset_features(x, weights[:5], biases[:5]).reshape(b, t, h, w, 64)
         if torch.cuda.get_device_capability(q.device) in ((8, 0), (8, 6), (8, 9), (12, 0)):
-            query, key, value = _project_qkv(q, k, v, weights[6:9], biases[6:9])
+            query, key, value = _project_qkv(q, k, v, weights[1:4], biases[1:4])
             sampled, mean1, mean2 = _spatial_sample(
-                query, key, value, hidden, weights[5], biases[5], f1, f2, residue, need_mean
+                query, key, value, hidden, weights[0], biases[0], f1, f2, residue, need_mean
             )
-            del hidden
         else:
-            pos, mean1, mean2 = _guided_positions(hidden, weights[5], biases[5], f1, f2, residue, need_mean)
-            del hidden
-            query, key, value = _project_qkv(q, k, v, weights[6:9], biases[6:9])
+            pos, mean1, mean2 = _guided_positions(hidden, weights[0], biases[0], f1, f2, residue, need_mean)
+            query, key, value = _project_qkv(q, k, v, weights[1:4], biases[1:4])
             sampled = _guided_sample(query, key, value, pos)
             del pos
         del query, key, value
-        return _guided_output(sampled, weights[9:], biases[9:]), mean1, mean2
+        return _guided_output(sampled, weights[4:], biases[4:]), mean1, mean2
 
 
 @guided_alignment.register_fake
-def _(x, q, k, v, f1, f2, weights, biases, residue, need_mean):
+def _(hidden, q, k, v, f1, f2, weights, biases, residue, need_mean):
     shape = f1.shape if need_mean else (0,)
     return q.new_empty(q.shape, dtype=torch.bfloat16), f1.new_empty(shape), f2.new_empty(shape)

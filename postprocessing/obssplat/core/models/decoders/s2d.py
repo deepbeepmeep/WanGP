@@ -54,7 +54,7 @@ class FiLMResBlock(nn.Module):
             and torch.is_autocast_enabled("cuda")
             and torch.get_autocast_dtype("cuda") == torch.bfloat16
         ):
-            from postprocessing.obssplat.core.models.decoders.film import film_epilogue, get_film_ops
+            from postprocessing.obssplat.core.models.decoders.film import film_epilogue_, get_film_ops
 
             film_conv, _ = get_film_ops()
             if (
@@ -66,8 +66,11 @@ class FiLMResBlock(nn.Module):
                 h = film_conv(x, self.conv1.weight, self.conv1.bias, film, True)
                 return film_conv(h, self.conv2.weight, self.conv2.bias, x, False)
 
-            h = film_epilogue(F.conv2d(x, self.conv1.weight, padding=1), self.conv1.bias, film, True)
-            return film_epilogue(F.conv2d(h, self.conv2.weight, padding=1), self.conv2.bias, x, False)
+            h = F.conv2d(x, self.conv1.weight, padding=1)
+            film_epilogue_(h, self.conv1.bias, film, True)
+            out = F.conv2d(h, self.conv2.weight, padding=1)
+            film_epilogue_(out, self.conv2.bias, x, False)
+            return out
         gamma, beta = film.unsqueeze(-1).unsqueeze(-1).chunk(2, dim=1)
         h = self.conv1(x) * (1 + gamma) + beta
         return x + self.conv2(F.relu(h))
@@ -109,11 +112,11 @@ class S2DDecoder(nn.Module):
         """``tokens [N, in_ch, H, W]``, ``tau [N]`` → RGB residual ``[N, 3, sH, sW]`` (FP32); with
         ``return_features`` also the last feature map ``[N, width, H, W]`` (scale head).
         ``exposure [N, exposure_dim]``: the targets' exposure inputs (with ``exposure_dim``)."""
-        return self._decode(self.inp(tokens), tau, return_features, exposure, tokens.dtype)
+        return self._decode([self.inp(tokens)], tau, return_features, exposure, tokens.dtype)
 
     def _decode(
         self,
-        x: torch.Tensor,
+        x_list: list[torch.Tensor],
         tau: torch.Tensor,
         return_features: bool,
         exposure: torch.Tensor | None,
@@ -121,6 +124,7 @@ class S2DDecoder(nn.Module):
         base: torch.Tensor | None = None,
     ):
         """Modulated residual stack after the decoder input projection."""
+        x = x_list.pop()
         cond = self.tau_mlp(tau_embedding(tau).to(cond_dtype))
         if self.exposure_mlp is not None:
             if exposure is None:

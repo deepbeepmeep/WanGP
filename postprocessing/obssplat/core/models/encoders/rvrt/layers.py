@@ -50,6 +50,19 @@ class Mlp(nn.Module):
     ) -> torch.Tensor:
         if norm is not None:
             x = norm(x)
+        if (
+            x.is_cuda and x.ndim == 5 and not torch.is_grad_enabled() and x.is_contiguous()
+            and residual is not None and residual.is_contiguous()
+        ):
+            # The two RVRT callers own their freshly projected residual. The
+            # packed window stack already computes the MLP in 64-row tiles.
+            from shared.kernels import ops
+
+            frame_rows = x.shape[2] * x.shape[3]
+            x_list = [x]
+            del x
+            act = "gelu" if self.act.approximate == "tanh" else "gelu_erf"
+            return ops.mlp(x_list, self.fc1, self.fc2, act, residual=residual, row_multiple=frame_rows)
         out = self.fc2(self.act(self.fc1(x)))
         return out if residual is None else residual + out
 

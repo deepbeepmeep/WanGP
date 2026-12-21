@@ -57,7 +57,7 @@ def _pack_query(X, F1, F2, QIN, BASE, OUT, H, W, N, C: tl.constexpr, P: tl.const
 
 
 @triton.jit
-def _paired_queries(X, F1, F2, QW, QB, Q, BASE, OUT, H, W, N, B: tl.constexpr):
+def _paired_queries(X, F1, F2, QW, QB, BASE, OUT, H, W, N, B: tl.constexpr):
     # Share the target-feature part of both query linears. Only the 32
     # positional inputs differ. Keep the common accumulator in FP32.
     i = tl.program_id(0) * B + tl.arange(0, B)
@@ -97,7 +97,8 @@ def _paired_queries(X, F1, F2, QW, QB, Q, BASE, OUT, H, W, N, B: tl.constexpr):
         angle = tl.div_rn(frac * (2.0 * math.pi / (2.0 + 1e-6)), freq[None, :])
         pe = tl.reshape(tl.join(libdevice.sin(angle), libdevice.cos(angle)), (B, 32))
         q = tl.dot(pe.to(tl.bfloat16), tl.trans(we), proj) + bias[None, :]
-        tl.store(Q + dst[:, None] * 128 + ch[None, :], q, valid[:, None])
+        # A query and its aligned output have the same owner (pixel, direction, head).
+        tl.store(packed[:, None] + (1 + direction) * 128 + ch[None, :], q, valid[:, None])
     # Write the entire 32-byte sector containing the four flow values.
     tl.store(packed[:, None] + 384 + p[None, :], tail, valid[:, None])
 
@@ -148,7 +149,9 @@ def _attend(
     v = (tl.load(kp + width, mask[:, None, None], other=0.0) + tl.load(bp + width)[None, :, :]).to(
         tl.bfloat16
     )
-    q = tl.load(Q + dst[:, None] * C + cols[None, :], mask[:, None], other=0.0)
+    packed = OUT + (frame * hw + i) * PITCH + (1 + direction) * C
+    queries = packed if PITCH == 400 else Q + dst * C
+    q = tl.load(queries[:, None] + cols[None, :], mask[:, None], other=0.0)
     # CUDA autocast: the elementwise products round to BF16, but sum and softmax run in FP32.
     products = (q.to(tl.float32)[:, None, :] * k.to(tl.float32)).to(tl.bfloat16)
     logits = tl.sum(products.to(tl.float32), 2) * (D**-0.5)
@@ -156,7 +159,6 @@ def _attend(
     probs = (probs / tl.sum(probs, 1)[:, None]).to(tl.bfloat16)
     products = (probs.to(tl.float32)[:, :, None] * v.to(tl.float32)).to(tl.bfloat16)
     result = tl.sum(products.to(tl.float32), 1)
-    packed = OUT + (frame * hw + i) * PITCH + (1 + direction) * C
     tl.store(packed[:, None] + cols[None, :], result, mask[:, None])
 
 
@@ -212,14 +214,13 @@ def iart_pair(
         pitch = 400 if aligned else 3 * c + 4
         out = y.new_empty((*y.shape[:-1], pitch), dtype=torch.bfloat16)
         if aligned:
-            q = out.new_empty((2, n, h, w, c))
+            q = out
             _paired_queries[(triton.cdiv(h * w, 16), n)](
                 x.contiguous(),
                 f1.contiguous(),
                 f2.contiguous(),
                 qw.bfloat16().contiguous(),
                 qb.contiguous(),
-                q,
                 base,
                 out,
                 h,
@@ -234,17 +235,17 @@ def iart_pair(
                 x.contiguous(), f1.contiguous(), f2.contiguous(), qin, base, out, h, w, n, c, p, 16
             )
             q = F.linear(qin, qw.bfloat16(), qb.bfloat16())
+            del qin
         step = n
         single = False
         if aligned:
-            # Both directions read the same projected frame. When it fits,
-            # consume FP32 K/V in L2-sized groups, reserving space for queries
-            # and output stores. Larger frames keep the batched GEMM.
+            # Both directions read the same projected frame. Even when a
+            # single frame exceeds L2, avoid holding the next frame's FP32 K/V.
             cache = getattr(torch.cuda.get_device_properties(y.device), "L2_cache_size", 0)
             frame_bytes = h * w * 2 * c * 4
             capacity = (cache * 5 // 8) // frame_bytes if cache else 0
-            if capacity and n * frame_bytes > cache:
-                step = capacity
+            if cache and n * frame_bytes > cache:
+                step = max(1, capacity)
             if torch.cuda.get_device_capability(y.device) in ((8, 0), (8, 9)):
                 # Keep the BF16 source and one FP32 K/V head in L2, reserving
                 # half of the cache for queries, flow indices and output stores.
@@ -294,6 +295,7 @@ def iart_pair(
                     num_warps=1,
                 )
                 del kv
+        torch.autograd.graph.increment_version(out)
         return out[..., : 3 * c + 4]
 
 

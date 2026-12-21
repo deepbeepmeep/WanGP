@@ -76,12 +76,24 @@ def _payload(
 
 @torch.library.custom_op("wangp_obssplat::frame_head_convs", mutates_args=(), device_types="cuda")
 def head_convs(
-    x: torch.Tensor,
     feat: torch.Tensor,
+    fwd: torch.Tensor,
+    bwd: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    consistency: bool,
+    aligned: bool,
     rgb: torch.Tensor,
     weights: list[torch.Tensor],
     biases: list[torch.Tensor],
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Pack inside the op. Passing the two 136-channel directions through the
+    # dispatcher would keep them alive until both heads have finished.
+    from .packed import pack_motion
+
+    x, pair, err, confidence = pack_motion(feat, fwd, bwd, alpha, beta, scale, consistency, aligned)
+    feat = feat.flatten(0, 1)
     n, c, h, w = feat.shape
     if (
         c != 64
@@ -124,9 +136,9 @@ def head_convs(
             if direct is not None:
                 return direct(a, weights[i], biases[i])
             v = F.conv2d(a, kernel_w(weights[i]), padding=1).contiguous(memory_format=torch.channels_last)
-            out = torch.empty_like(v)
-            _bias[(triton.cdiv(v.numel(), 1024),)](v, biases[i].contiguous(), out, v.numel(), 64, True, 1024)
-            return out
+            _bias[(triton.cdiv(v.numel(), 1024),)](v, biases[i].contiguous(), v, v.numel(), 64, True, 1024)
+            torch.autograd.graph.increment_version(v)
+            return v
 
         for i in range(3):
             x = act(x, i)
@@ -136,24 +148,31 @@ def head_convs(
             raw = F.conv2d(x, kernel_w(torch.cat(weights[3:5])), padding=1).contiguous(
                 memory_format=torch.channels_last
             )
+            del x
             maps = raw.new_empty((2 * n, h, w, 37), dtype=torch.float32)
             _bias[(triton.cdiv(raw.numel(), 1024),)](
                 raw, torch.cat(biases[3:5]), maps, raw.numel(), 37, False, 1024
             )
+            del raw
         if direct is not None and capability in ((8, 0), (8, 6), (8, 9), (12, 0)):
             payload = weights[6].contiguous(), biases[6].contiguous(), rgb
-            return maps, direct(feat, weights[5], biases[5], payload)
+            return maps, direct(feat, weights[5], biases[5], payload), pair, err, confidence
         hidden = act(feat, 5)
         out = feat.new_empty((n, h, w, 19))
         _payload[(triton.cdiv(h * w, 64), n)](
             hidden, weights[6].contiguous(), biases[6].contiguous(), rgb, out, h, w, *rgb.stride(), 64
         )
-        return maps, out.permute(0, 3, 1, 2)
+        return maps, out.permute(0, 3, 1, 2), pair, err, confidence
 
 
 @head_convs.register_fake
-def _(x, feat, rgb, weights, biases):
-    n, _, h, w = feat.shape
-    return feat.new_empty((2 * n, h, w, 37), dtype=torch.float32), feat.new_empty((n, h, w, 19)).permute(
-        0, 3, 1, 2
+def _(feat, fwd, bwd, alpha, beta, scale, consistency, aligned, rgb, weights, biases):
+    b, t, _, h, w = feat.shape
+    n = b * t
+    return (
+        fwd.new_empty((2 * n, h, w, 37)),
+        feat.new_empty((n, h, w, 19)).permute(0, 3, 1, 2),
+        fwd.new_empty((2, n, 2, h, w)),
+        fwd.new_empty((2, n, h, w)),
+        fwd.new_empty((2, n, h, w)),
     )

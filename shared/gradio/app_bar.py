@@ -78,17 +78,17 @@ class AppBar:
             return json.dumps(self.config[VISITED_KEY])
         return gr.skip()
 
-    def refresh_default(self):
+    def refresh_default(self, plugins_info=None):
         # Gradio serves new pages from its serialized Blocks config. A session output
         # alone would leave new pages showing the startup order and badges.
         with self._default_lock:
-            html = self.render()
+            html = self.render(plugins_info)
             self.component.value = html
             component = next(c for c in self.root.config["components"] if c["id"] == self.component._id)
             component["props"]["value"] = html
             return html
 
-    def render(self):
+    def render(self, plugins_info=None):
         order = {pid: index for index, pid in enumerate(self.config.get("enabled_plugins", []))}
         enabled = set(order)
         visited = set(self.config.get(VISITED_KEY, []))
@@ -116,7 +116,7 @@ class AppBar:
             button = f'<button type="button" class="app-bar-link{" app-bar-utility" if utility else ""}" data-app-route="{escape(target, quote=True)}" data-app-plugin="{escape(pid, quote=True)}" data-app-intro-pending="{str(intro_pending).lower()}"{navigation_data}{initial_state} aria-label="{escape(label, quote=True)}"{hint}>{svg}<span class="app-bar-label" data-label="{escape(label, quote=True)}"><span>{escape(label)}</span></span>{badge}</button>'
             (utilities if utility else apps).append(button)
         manager = self.app.plugin_manager.plugins["plugin_manager"]
-        intros = manager.information_cards_html()
+        intros = manager.information_cards_html(plugins_info)
         removed = [entry['id'] for entry in self.entries if entry['plugin'] in FEATURED_APPS and entry['plugin'] not in enabled]
         return self.stylesheet() + f'''<nav class="app-bar" aria-label="WanGP Apps" data-removed-apps="{escape(json.dumps(removed), quote=True)}">
             <div class="app-bar-viewport"><wangp-app-links class="app-bar-apps">{''.join(apps)}</wangp-app-links></div>

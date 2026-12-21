@@ -66,10 +66,10 @@ def _epilogue(CONV, BIAS, OPERAND, Y, elements, C: tl.constexpr, MODULATE: tl.co
     tl.store(Y + address, v, j < elements)
 
 
-@torch.library.custom_op("wangp_obssplat::film_epilogue", mutates_args=(), device_types="cuda")
-def film_epilogue(
+@torch.library.custom_op("wangp_obssplat::film_epilogue_", mutates_args=("conv",), device_types="cuda")
+def film_epilogue_(
     conv: torch.Tensor, bias: torch.Tensor, operand: torch.Tensor, modulate: bool
-) -> torch.Tensor:
+) -> None:
     b, c, h, w = conv.shape
     if (
         conv.dtype != torch.bfloat16
@@ -83,14 +83,7 @@ def film_epilogue(
     ):
         raise ValueError("invalid BF16 convolution epilogue")
     operand = operand.contiguous() if modulate else operand.contiguous(memory_format=torch.channels_last)
-    out = torch.empty_like(conv, memory_format=torch.channels_last)
     with torch.cuda.device(conv.device):
         _epilogue[(triton.cdiv(h * w * c, 2048), b)](
-            conv, bias.contiguous(), operand, out, h * w * c, c, modulate, 2048
+            conv, bias.contiguous(), operand, conv, h * w * c, c, modulate, 2048
         )
-    return out
-
-
-@film_epilogue.register_fake
-def _(conv, bias, operand, modulate):
-    return torch.empty_like(conv, memory_format=torch.channels_last)

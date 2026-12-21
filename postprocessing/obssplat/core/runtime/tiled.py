@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from mmgp.runtime import free_vram
-from postprocessing.obssplat.core import check_abort
+from postprocessing.obssplat.core import check_abort, progress
 from postprocessing.obssplat.core.models.clip_model import CORE_SCALE, ClipModel
 
 DEFAULT_TILE = 448
@@ -197,9 +197,8 @@ def tiled_video(
     max_group_bytes: int = 8 << 30,
 ) -> Iterator[torch.Tensor]:
     """``ClipModel.video`` with spatial tiling (see the module docstring)."""
-    frames = lr.float() / 255.0 if lr.dtype == torch.uint8 else lr  # [T, 3, h, w]
-    num_in, _, h, w = frames.shape
-    s, dev = space_scale, frames.device
+    num_in, _, h, w = lr.shape
+    s, dev = space_scale, lr.device
     tile_sz, eff_overlap = resolve_tile_plan(
         tile,
         h,
@@ -213,6 +212,7 @@ def tiled_video(
     if max(h, w) <= tile_sz:
         yield from model.video(lr, space_scale, time_scale, exposure, targets)
         return
+    frames = lr.float().div_(255.0) if lr.dtype == torch.uint8 else lr
     if halo < 0:
         raise ValueError(f"halo must be non-negative, got {halo}")
     if exposure is not None:
@@ -249,11 +249,16 @@ def tiled_video(
             else:
                 sel = (t_int >= own0) & (t_int < own1)
                 interval, tau = t_int[sel] - w0, t_tau[sel]
+            tracker = progress.get()
+            if tracker is not None:
+                tracker.begin(w1 - w0, len(tau), len(contexts), group)
             for g0 in range(0, len(tau), group):
                 iv, ta = interval[g0 : g0 + group], tau[g0 : g0 + group]
                 out = torch.zeros(len(ta), 3, h * s, w * s, device=stitch_dev)
-                for (cy0, cx0, cy1, cx1), members in contexts.items():
+                for tile_no, ((cy0, cx0, cy1, cx1), members) in enumerate(contexts.items(), 1):
                     check_abort()
+                    if tracker is not None:
+                        tracker.tile = tile_no
                     patch = frames[w0:w1, :, cy0:cy1, cx0:cx1].unsqueeze(0)
                     window = None if exposure is None else exposure[w0:w1].unsqueeze(0)
                     if hasattr(model, "stream_encode"):
@@ -286,5 +291,7 @@ def tiled_video(
                             if stitch_dev != crop.device:
                                 crop = crop.to(stitch_dev)
                             out[c0:c1, :, y0 * s : y1 * s, x0 * s : x1 * s] += crop * wt
+                        del crop, o
                     del state
-                yield out / norm
+                yield out.div_(norm)
+                del out

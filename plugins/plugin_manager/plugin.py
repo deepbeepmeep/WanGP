@@ -44,16 +44,20 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             component_constructor=self.create_plugin_manager_ui,
         )
 
-    def _build_navigation_html(self):
-        return self.app.app_bar.refresh_default()
-
-    def information_cards_html(self):
+    def information_cards_html(self, plugins_info=None):
+        if plugins_info is None:
+            plugins_info = self.app.plugin_manager.get_plugins_info()
         catalog = dict(getattr(self, '_community_plugins_cache', None) or {})
-        catalog.update({p['id']: p for p in self.app.plugin_manager.get_plugins_info()})
+        catalog.update({p['id']: p for p in plugins_info})
         return ''.join(discovery.information_card(dict(plugin, id=pid)) for pid, plugin in catalog.items())
 
     def refresh_html(self):
-        return self._build_plugins_html(), *self._build_available_plugins_html_outputs()
+        plugins_info = self.app.plugin_manager.get_plugins_info()
+        installed_ids = {plugin["id"] for plugin in plugins_info}
+        enabled = self._build_plugins_html(plugins_info)
+        local = [self._build_local_available_plugins_html(kind, plugins_info) for _, _, kind in DISCOVER_PLUGIN_TYPE_TABS]
+        community = [self._build_community_plugins_html(kind, installed_ids) for _, _, kind in DISCOVER_PLUGIN_TYPE_TABS]
+        return enabled, *local, *community, self.app.app_bar.refresh_default(plugins_info)
 
     def _get_js_script_html(self):
         js_code = """
@@ -262,12 +266,6 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             self._community_plugins_cache = {}
             return {}
 
-    def _build_community_plugins_html_outputs(self):
-        return [self._build_community_plugins_html(plugin_type) for _, _, plugin_type in DISCOVER_PLUGIN_TYPE_TABS]
-
-    def _build_available_plugins_html_outputs(self):
-        return self._build_local_available_plugins_html_outputs() + self._build_community_plugins_html_outputs() + [self._build_navigation_html()]
-
     def _available_outputs_count(self):
         return len(DISCOVER_PLUGIN_TYPE_TABS) * 2 + 1
 
@@ -291,9 +289,10 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         label = next(label for _, label, tab_type in DISCOVER_PLUGIN_TYPE_TABS if tab_type == plugin_type)
         return f"No available {label.lower()} found."
 
-    def _build_community_plugins_html(self, plugin_type=None):
+    def _build_community_plugins_html(self, plugin_type=None, installed_plugin_ids=None):
         try:
-            installed_plugin_ids = {p['id'] for p in self.app.plugin_manager.get_plugins_info()}
+            if installed_plugin_ids is None:
+                installed_plugin_ids = {p["id"] for p in self.app.plugin_manager.get_plugins_info()}
             remote_plugins = self._get_community_plugins_info()
             community_plugins = [
                 dict(p, id=plugin_id) for plugin_id, p in remote_plugins.items()
@@ -338,17 +337,15 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
 
         return f"<div class='plugin-list'>{items_html}</div>"
 
-    def _build_local_available_plugins_html_outputs(self):
-        return [self._build_local_available_plugins_html(plugin_type) for _, _, plugin_type in DISCOVER_PLUGIN_TYPE_TABS]
-
     def _empty_local_available_message(self, plugin_type):
         if plugin_type is None:
             return "All local apps and plugins are enabled."
         label = next(label for _, label, tab_type in DISCOVER_PLUGIN_TYPE_TABS if tab_type == plugin_type)
         return f"No disabled local {label.lower()} available."
 
-    def _build_local_available_plugins_html(self, plugin_type=None):
-        plugins_info = self.app.plugin_manager.get_plugins_info()
+    def _build_local_available_plugins_html(self, plugin_type=None, plugins_info=None):
+        if plugins_info is None:
+            plugins_info = self.app.plugin_manager.get_plugins_info()
         enabled_user_plugins = set(self.server_config.get("enabled_plugins", []))
         installed_remote_plugins = set(self.server_config.get(INSTALLED_REMOTE_PLUGINS_KEY, []))
         local_plugins = [
@@ -389,8 +386,9 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             """
         return f"<div class='plugin-list'>{items_html}</div>"
 
-    def _build_plugins_html(self):
-        plugins_info = self.app.plugin_manager.get_plugins_info()
+    def _build_plugins_html(self, plugins_info=None):
+        if plugins_info is None:
+            plugins_info = self.app.plugin_manager.get_plugins_info()
         enabled_user_plugins = self.server_config.get("enabled_plugins", [])
         all_user_plugins_info = [p for p in plugins_info if not p.get('system')]
         remote_plugins_info = self.app.plugin_manager.get_merged_catalog_entries(use_remote=False)
@@ -620,9 +618,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         if hasattr(self, '_community_plugins_cache'):
             del self._community_plugins_cache
 
-        installed_html = self._build_plugins_html()
-        available_outputs = [gr.update(value=html) for html in self._build_available_plugins_html_outputs()]
-        return gr.update(value=installed_html), *available_outputs
+        return tuple(gr.update(value=html) for html in self.refresh_html())
 
     def _refresh_catalog(self, progress=WangpProgress()):
         self.app.plugin_manager.refresh_catalog(installed_only=True, use_remote=False)
@@ -635,7 +631,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             gr.Info("One app or plugin update is available")
         else:
             gr.Info(f"{updates_available} app and plugin updates are available")
-        return self._build_plugins_html(), *self._build_available_plugins_html_outputs()
+        return self.refresh_html()
 
     def _count_available_updates(self) -> int:
         try:
@@ -727,7 +723,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             gr.Warning(result_message)
         if hasattr(self, '_community_plugins_cache'):
             del self._community_plugins_cache
-        return self._build_plugins_html(), *self._build_available_plugins_html_outputs(), ""
+        return (*self.refresh_html(), "")
 
     def _handle_plugin_action_from_json(self, payload_str: str, progress=WangpProgress()):
         if not payload_str:
@@ -798,4 +794,4 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         if hasattr(self, '_community_plugins_cache'):
             del self._community_plugins_cache
 
-        return self._build_plugins_html(), *self._build_available_plugins_html_outputs()
+        return self.refresh_html()

@@ -807,7 +807,7 @@ def frame_mlp(x_list, fc1, fc2, act, residual, gate):
     return mlp(x_list, fc1, fc2, act, residual=residual, segments=gate_segments(gate, batch, tokens))
 
 
-def _mlp_ranged(x_list, fc1, fc2, act, up, prefix, residual, gate, segments, lora_rows):
+def _mlp_ranged(x_list, fc1, fc2, act, up, prefix, residual, gate, segments, lora_rows, row_multiple):
     """mlp() with one of the model's own LoRAs on some rows: these rows through the FFN apart with the LoRA on, the rows before and
     after them without it, each range by its own chunks."""
     x = take(x_list)
@@ -824,11 +824,11 @@ def _mlp_ranged(x_list, fc1, fc2, act, up, prefix, residual, gate, segments, lor
                                                                        None if source.fill_at is None else lambda start, step, count, first=first: source.fill_at(first + start, step, count))
         with lora_rows.on() if on else nullcontext():
             mlp([rows], fc1, fc2, act, up=up, prefix=None if prefix is None else prefix[first:last], residual=None if target is None else target[first:last],
-                gate=gate, segments=_span_segments(segments, first, last))
+                gate=gate, segments=_span_segments(segments, first, last), row_multiple=row_multiple)
     return (x if target is None else target).view(shape)
 
 
-def mlp(x_list, fc1, fc2, act, *, up=None, prefix=None, residual=None, gate=None, segments=None, lora_rows=None):
+def mlp(x_list, fc1, fc2, act, *, up=None, prefix=None, residual=None, gate=None, segments=None, lora_rows=None, row_multiple=1):
     """fc2(act(fc1(x))) by chunks of tokens (mlp_chunk_rows): each chunk's output replaces its input rows, or is added to residual
     scaled by gate and written into residual. x, handed off in x_list, and residual have shape (..., dim) and are contiguous.
     act: 'gelu' (tanh approximation), 'gelu_erf', 'silu', 'situ' (fc1 rows value | gate), 'swiglu' (fc1 rows gate | value), or
@@ -842,9 +842,10 @@ def mlp(x_list, fc1, fc2, act, *, up=None, prefix=None, residual=None, gate=None
     x may be an mmgp offload.RowSource: each chunk of rows is made (its fill) just before fc1 reads it, so that the input is never whole (a
     normalized and modulated copy of the residual: a chunk reads its own rows before its output is added; without residual the output is a new
     tensor), or prepared for fc1 in one pass where the source makes fc1's format's form (its fused kinds: rms_norm_modulate_source).
+    row_multiple rounds the chunk size up to whole groups within each segment when smaller GEMMs change projection rounding.
     lora_rows: the rows (flattened tokens) that one of the model's own LoRAs applies to (an mmgp offload.InternalLoraRows)."""
     if _own_lora(lora_rows, fc1, fc2, up):
-        return _mlp_ranged(x_list, fc1, fc2, act, up, prefix, residual, gate, segments, lora_rows)
+        return _mlp_ranged(x_list, fc1, fc2, act, up, prefix, residual, gate, segments, lora_rows, row_multiple)
     x = take(x_list)
     source = x if isinstance(x, offload.RowSource) else None
     shape, dim = x.shape, x.shape[-1]
@@ -859,7 +860,9 @@ def mlp(x_list, fc1, fc2, act, *, up=None, prefix=None, residual=None, gate=None
     # working set per row: the fc1 (and up) output, plus the concatenated fc2 input that coexists with it for a prefix MLP
     width = fc1.out_features + (0 if up is None else up.out_features) + (0 if prefix is None else prefix.shape[-1] + fc1.out_features)
     rows = total if _mlp_probing else mlp_chunk_rows(total, width * x.dtype.itemsize, x.device, double=up is not None or prefix is not None)
-    if (MLP_PROBE and not _mlp_probing and prefix is None and rows < total
+    if row_multiple > 1:
+        rows = min(total, -(-rows // row_multiple) * row_multiple)
+    elif (MLP_PROBE and not _mlp_probing and prefix is None and rows < total
             and cuda_inference(source.fill(0, 1) if source is not None else x, dtypes=_LORA_DTYPES)):
         # a chunk size that this GPU computes faster per row than the rule's, when its probe knows one
         rows = _probed_chunk_rows(x, out, fc1, fc2, act, up, residual, gate if segments is None else segments[0][2], rows)

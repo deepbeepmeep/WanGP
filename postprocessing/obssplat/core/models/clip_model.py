@@ -19,7 +19,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from mmgp.runtime import free_vram
-from postprocessing.obssplat.core import check_abort
+from postprocessing.obssplat.core import advance, check_abort, progress
 
 CORE_SCALE = 4
 
@@ -237,7 +237,7 @@ class ClipModel(nn.Module):
         """``exposure [T, 2]`` (e, known) per input frame, for models that use it (None: unknown).
         ``targets`` = (interval [N] in input indices, ascending, ≤ T − 2; τ [N] in [0, 1]) replaces the
         regular output grid of ``time_scale``."""
-        frames = lr.float() / 255.0 if lr.dtype == torch.uint8 else lr  # [T, 3, h, w]
+        frames = lr.float().div_(255.0) if lr.dtype == torch.uint8 else lr  # [T, 3, h, w]
         if exposure is not None and len(exposure) != len(frames):
             raise ValueError(f"exposure for {len(exposure)} frames, the clip has {len(frames)}")
         if exposure is not None:
@@ -271,6 +271,8 @@ class ClipModel(nn.Module):
                 else:
                     sel = (t_int >= own0) & (t_int < own1)
                     interval, tau = t_int[sel] - w0, t_tau[sel]
+                if (tracker := progress.get()) is not None:
+                    tracker.begin(w1 - w0, len(tau))
                 # slice, then add the batch dim: its stride then follows the window length. A slice of
                 # [1, T, ...] keeps the clip-length stride (still "contiguous" for a size-1 dim), and
                 # torch.compile guards on strides: one recompilation per clip length otherwise.
@@ -307,6 +309,7 @@ class ClipModel(nn.Module):
                             state, interval[start:stop], tau[start:stop], time_scale, scale=space_scale
                         )
                         yield out
+                        del out
                         continue
                     out = self._render_padded(state, interval[start:stop], tau[start:stop], time_scale)
                     if space_scale != CORE_SCALE:
@@ -317,6 +320,7 @@ class ClipModel(nn.Module):
                             antialias=space_scale < CORE_SCALE,
                         )
                     yield out
+                    del out
                 del state
 
     def render_batch_size(self, height: int, width: int, scale: int, count: int) -> int:
@@ -379,4 +383,6 @@ class ClipModel(nn.Module):
         if extra:
             interval = torch.cat([interval, interval[-1:].expand(extra)])
             tau = torch.cat([tau, tau[-1:].expand(extra)])
-        return self.render(state, interval, tau, **render_kw)[:valid].float()  # one clip (B = 1)
+        out = self.render(state, interval, tau, **render_kw)[:valid].float()  # one clip (B = 1)
+        advance("Rendering Frames", valid)
+        return out

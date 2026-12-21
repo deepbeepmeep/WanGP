@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from postprocessing.obssplat.core import check_abort
+from postprocessing.obssplat.core import advance, check_abort
 from postprocessing.obssplat.core.models.encoders.iart_align import ImplicitWarp
 from postprocessing.obssplat.core.models.encoders.rvrt.deform_attn import deform_attn, deform_attn_triton
 from postprocessing.obssplat.core.models.encoders.rvrt.layers import Mlp, RSTBWithInputConv, flow_warp
@@ -36,6 +36,7 @@ if deform_attn_triton is not None:
             pass
 
     from postprocessing.obssplat.core.models.encoders.rvrt.branch_flows import branch_flows
+    from postprocessing.obssplat.core.models.encoders.rvrt.guided_offset import offset_features
     from postprocessing.obssplat.core.models.encoders.rvrt.guided_sample import guided_alignment
     from postprocessing.obssplat.core.models.encoders.rvrt.shallow_input import shallow_input
 
@@ -254,9 +255,12 @@ class GuidedDeformAttn(nn.Module):
             and self.cfg.gda_heads == 8
         ):
             convs = [self.conv_offset[i] for i in range(0, len(self.conv_offset), 2)]
-            stages = (*convs, self.proj_q, self.proj_k, self.proj_v, self.proj, self.mlp.fc1, self.mlp.fc2)
+            # Drop the wide IART input before projecting the three attention operands.
+            hidden = offset_features(x, [m.weight for m in convs[:-1]], [m.bias for m in convs[:-1]])
+            del x
+            stages = (convs[-1], self.proj_q, self.proj_k, self.proj_v, self.proj, self.mlp.fc1, self.mlp.fc2)
             out, mean1, mean2 = guided_alignment(
-                x,
+                hidden.reshape(n, clip, h, w, 64),
                 q,
                 k,
                 v,
@@ -328,25 +332,36 @@ class RVRT(nn.Module):
     def shallow_features(self, lqs: torch.Tensor, extra: torch.Tensor | None = None) -> torch.Tensor:
         """The shallow extractor's features ``[B, T, H, W, dim]``: a function of each frame alone (per-frame
         convolution, windows of one frame, per-token norms)."""
-        b, t, h, w = lqs.shape[:4]
-        if _bf16_cuda_infer(lqs) and t > self.cfg.clip:
-            # feat_extract has temporal window 1 (per-frame); chunking by clip keeps peak VRAM
-            # bounded when the Gluon plane-bank path is unavailable (Triton < 3.8 / Windows / PyTorch).
-            step = self.cfg.clip
-            prepared = self.feat_extract.prepare_windows((step, h, w))
-            out = lqs.new_empty((b, t, h, w, self.cfg.dim), dtype=torch.bfloat16)
-            for start in range(0, t, step):
-                stop = min(t, start + step)
-                prep = prepared if stop - start == step else None
-                conv_out = self.feat_extract.conv_in(lqs[:, start:stop])
-                delta = None if extra is None else extra[:, start:stop]
-                out[:, start:stop] = self.feat_extract.body(
-                    conv_out, input_delta=delta, prepared=prep, bf16_output=True
-                )
-            return out
+        if _bf16_cuda_infer(lqs) and lqs.shape[1] > self.cfg.clip:
+            return self.shallow_clips(lqs, lambda s: (lqs[:, s], None if extra is None else extra[:, s]))
         if extra is None:
             return self.feat_extract(lqs)
         return self.feat_extract.body(self.feat_extract.conv_in(lqs), input_delta=extra)
+
+    def shallow_clips(self, grid, inputs):
+        # Only the shallow extractor has independent input frames. Its window
+        # projections and FFNs can run a frame at a time under memory pressure.
+        from shared import attention_kit
+
+        b, t, h, w = grid.shape[:4]
+        step = self.cfg.clip
+        out = grid.new_empty((b, t, h, w, self.cfg.dim), dtype=torch.bfloat16)
+        # In BF16 feature maps, the unfused path holds the RGB and exposure
+        # convolutions, residuals, FP32 norms, projected QKV and window output.
+        pair_bytes = b * step * h * w * self.cfg.dim * out.element_size()
+        if attention_kit.chunking_needed(grid.device, 16 * pair_bytes, ("obssplat_shallow", grid.device, grid.shape)):
+            step = 1
+        prepared = self.feat_extract.prepare_windows((step, h, w))
+        for start in range(0, t, step):
+            check_abort()
+            s = slice(start, start + step)
+            lqs, delta = inputs(s)
+            prep = prepared if lqs.shape[1] == step else None
+            out[:, s] = self.feat_extract.body(
+                self.feat_extract.conv_in(lqs), input_delta=delta, prepared=prep, bf16_output=True
+            )
+            del lqs, delta
+        return out
 
     def propagate(
         self,
@@ -356,6 +371,7 @@ class RVRT(nn.Module):
         updated: dict,
         planes: torch.Tensor | None = None,
         keep: bool = True,
+        consume=None,
     ) -> None:
         """Propagate in traversal order; retain chronological intermediates when requested.
 
@@ -461,6 +477,7 @@ class RVRT(nn.Module):
                     updated[f"{name}_n2"].append(flow_n2)
                 else:
                     feat_prop = align(feat_q, feat_k, feat_prop, None, [flow_n1, flow_n2], False)
+                del feat_q, feat_k
             if per_clip:
                 parts = [feats[k][idx] for k in keys]
                 if cuda_per_clip:
@@ -479,6 +496,8 @@ class RVRT(nn.Module):
                             prepared=prepared,
                             bf16_output=not keep,
                         )
+                        del rec
+                    del x, parts
                 else:
                     x = frames(backbone.conv_in(parts, 0, channels))
                     # At the first step both the bias-free recurrent convolution
@@ -532,10 +551,22 @@ class RVRT(nn.Module):
                 feat_prop = feat_prop + backbone(torch.cat(inputs, -1))
             if planes is not None:
                 _copy_clip(output[idx], feat_prop, backward != bool(_REVERSED_PLANES >> plane & 1))
-            if planes is None or keep:
+            if consume is not None:
+                # The next alignment still reads the preceding branch's current pair.
+                consume([feats[k][idx] for k in keys] + [feat_prop])
+                for k in keys[:-1]:
+                    feats[k][idx] = None
+                if i:
+                    feats[last][clip_idx[i - 1]] = None
+            elif planes is None or keep:
                 feats[name].append(feat_prop)
+            advance("Encoding Frame Pairs")
         if backward and (planes is None or keep):
-            feats[name] = [f.flip(1) for f in feats[name][::-1]]
+            # Restore chronological order one pair at a time without duplicating a branch.
+            pairs = feats[name]
+            pairs.reverse()
+            for i in range(len(pairs)):
+                pairs[i] = pairs[i].flip(1)
 
     def forward(
         self,
@@ -594,6 +625,21 @@ class RVRT(nn.Module):
             if not intermediates:
                 feats["shallow"].clear()
                 del shallow
+        # Without the plane bank, reconstruct each terminal pair as soon as it is
+        # available. No later pass needs the five full-resolution feature streams.
+        consume = None
+        if planes is None and frames is None and not intermediates and _bf16_cuda_infer(shallow):
+            clip = self.cfg.clip
+            prepared_rec = self.reconstruction.prepare_windows((clip, h, w))
+            reconstructed = []
+
+            def consume(parts):
+                check_abort()
+                inp = self.reconstruction.conv_in(parts)
+                hr = self.reconstruction.body(inp, prepared=prepared_rec, bf16_output=True)
+                y = self.conv_before_upsampler(hr.reshape(b * clip, h, w, -1).permute(0, 3, 1, 2))
+                reconstructed.append(F.leaky_relu(y, 0.1).permute(0, 2, 3, 1).reshape(b, clip, h, w, -1))
+
         updated: dict = {}
         for name in MODULES:
             feats[name] = []
@@ -606,7 +652,12 @@ class RVRT(nn.Module):
                 stop = reconstruct[1]
                 flow = flow[:, : stop - 1]
                 bank = planes[:, :stop]
-            self.propagate(feats, flow, name, updated, bank, intermediates)
+            self.propagate(feats, flow, name, updated, bank, intermediates, consume if name == "forward_2" else None)
+            if name.endswith("_2"):
+                first = name.replace("_2", "_1")
+                del updated[f"{first}_n1"], updated[f"{first}_n2"]
+        if consume is not None:
+            return torch.cat(reconstructed, dim=1)
         if planes is not None and frames is None:
             if reconstruct is not None:
                 # Propagation above still consumes the full window. Reconstruction
@@ -639,23 +690,6 @@ class RVRT(nn.Module):
             return (out, stacked) if intermediates else out
         f0, f1 = (0, t) if frames is None else frames
         n = f1 - f0
-        if planes is None and frames is None and not intermediates and _bf16_cuda_infer(shallow):
-            # Per-clip reconstruction on CUDA when the Gluon plane bank is unavailable:
-            # avoids concatenating all 5 branches across the full window (>25 GiB on 480x480 tiles).
-            clip = self.cfg.clip
-            n_clips = t // clip
-            prepared_rec = self.reconstruction.prepare_windows((clip, h, w))
-            out = shallow.new_empty((b, t, h, w, self.cfg.out_channels), dtype=torch.bfloat16)
-            conv = self.conv_before_upsampler
-            for i in range(n_clips):
-                check_abort()
-                parts = [v[i] for v in feats.values()]
-                inp = self.reconstruction.conv_in(parts)
-                hr = self.reconstruction.body(inp, prepared=prepared_rec, bf16_output=True)
-                y = F.leaky_relu(conv(hr.reshape(b * clip, h, w, -1).permute(0, 3, 1, 2)), 0.1)
-                out[:, i * clip : (i + 1) * clip] = y.permute(0, 2, 3, 1).reshape(b, clip, h, w, -1)
-            del feats
-            return out
         if intermediates or n == t:
             stacked = {k: torch.cat(v, 1) for k, v in feats.items()}
             parts = [p[:, f0:f1] for p in stacked.values()] if n != t else list(stacked.values())
@@ -775,17 +809,31 @@ class RVRTEncoder(nn.Module):
             shallow_out = self._conditioned_shallow(frames, cond, pad)
             out = self.rvrt._from_shallow(shallow_out, flows_backward, flows_forward)[:, :t]
             return out.permute(0, 1, 4, 2, 3)
-        if shallow is None:
-            lqs, extra = self._inputs(frames, cond)
-        else:
-            lqs, extra = frames.permute(0, 1, 3, 4, 2), None  # (only its shape is read)
+
+        def padded(x):
+            return torch.cat([x, x[:, -1:].expand(-1, pad, -1, -1, -1)], 1)
+
+        def inputs(s):
+            if s.start >= t:
+                s = slice(t - 1, t)
+            rgb, exposure = self._inputs(frames[:, s], None if cond is None else cond[:, s])
+            if pad and s.stop > t:
+                return padded(rgb), None if exposure is None else padded(exposure)
+            if pad and exposure is not None:
+                # Padding originally concatenated the full window in THWC
+                # order. Its layout selects the fused window kernel.
+                exposure = exposure.contiguous()
+            return rgb, exposure
+
+        lqs = frames.permute(0, 1, 3, 4, 2)
         if pad:
-            lqs = torch.cat([lqs, lqs[:, -1:].expand(-1, pad, -1, -1, -1)], 1)
-            if extra is not None:
-                extra = torch.cat([extra, extra[:, -1:].expand(-1, pad, -1, -1, -1)], 1)
-            if shallow is not None:  # the padding frames repeat the last one: so do their shallow features
-                shallow = torch.cat([shallow, shallow[:, -1:].expand(-1, pad, -1, -1, -1)], 1)
-        out = self.rvrt(lqs, flows_backward, flows_forward, extra=extra, shallow=shallow, frames=needed)[
-            :, :t
-        ]
+            lqs = padded(lqs)
+        if shallow is not None:
+            if pad:
+                shallow = padded(shallow)
+        elif _bf16_cuda_infer(frames) and t + pad > self.rvrt.cfg.clip:
+            shallow = self.rvrt.shallow_clips(lqs, inputs)
+        else:
+            shallow = self.rvrt.shallow_features(*inputs(slice(0, t + pad)))
+        out = self.rvrt(lqs, flows_backward, flows_forward, shallow=shallow, frames=needed)[:, :t]
         return out.permute(0, 1, 4, 2, 3)
