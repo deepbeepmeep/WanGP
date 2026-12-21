@@ -1,0 +1,9 @@
+{
+    "dim": 3072,
+    "ffn_dim": 14336,
+    "freq_dim": 256,
+    "num_heads": 24,
+    "num_layers": 30,
+    "text_len": 512,
+    "eps": 1e-6
+}

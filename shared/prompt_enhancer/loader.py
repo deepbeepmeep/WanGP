@@ -1,12 +1,16 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Tuple
 
 import torch
-from mmgp import offload
+from mmgp import allocator, offload
 from safetensors import safe_open
+from tqdm import tqdm
+from shared.remote_llm.config import LM_ENGINE_ENHANCER_IDS
 from shared.utils import files_locator as fl
 from shared.utils.cancellation import check_cancelled
 
@@ -16,16 +20,13 @@ from .florence2.image_processing_florence2 import Florence2ImageProcessorLite
 from transformers import AutoTokenizer, BartTokenizer, BartTokenizerFast
 
 from .assets import (
-    FLORENCE2_FILES,
+    florence_llama_download_def,
     FLORENCE2_FOLDER,
-    LLAMA32_FILES,
     LLAMA32_FOLDER,
-    LLAMAJOY_FILES,
     LLAMAJOY_FOLDER,
-    PROMPT_ENHANCER_REPO,
 )
-from shared.deepy.config import resolve_deepy_kv_cache_quantization
-from .config import resolve_prompt_enhancer_speculative_decoding, speculative_decoding_runtime
+from shared.deepy.config import gguf_kernels_warning, resolve_deepy_kv_cache_quantization
+from .config import block_draft_auto_long_drafts, mtp_auto_long_drafts, other_programs_vram_advice, resolve_prompt_enhancer_speculative_decoding, speculative_decoding_runtime, split_speculative_decoding
 
 
 @dataclass(slots=True)
@@ -41,30 +42,14 @@ class PromptEnhancerRuntime:
 
 def ensure_prompt_enhancer_assets(process_files_def, enhancer_enabled: int, qwen_backend: str = "quanto_int8", speculative_decoding: bool = False):
     enhancer_enabled = int(enhancer_enabled)
-    if enhancer_enabled == 1:
-        process_files_def(
-            repoId=PROMPT_ENHANCER_REPO,
-            sourceFolderList=[FLORENCE2_FOLDER, LLAMA32_FOLDER],
-            fileList=[
-                FLORENCE2_FILES,
-                LLAMA32_FILES,
-            ],
-        )
+    if enhancer_enabled in (1, 2):
+        process_files_def(**florence_llama_download_def(enhancer_enabled))
         return
-    if enhancer_enabled == 2:
-        process_files_def(
-            repoId=PROMPT_ENHANCER_REPO,
-            sourceFolderList=[FLORENCE2_FOLDER, LLAMAJOY_FOLDER],
-            fileList=[
-                FLORENCE2_FILES,
-                LLAMAJOY_FILES,
-            ],
-        )
-        return
-    if enhancer_enabled in (3, 4, 5, 6):
+    if enhancer_enabled in LM_ENGINE_ENHANCER_IDS:
         from .qwen35_vl import ensure_qwen35_prompt_enhancer_assets, get_qwen35_prompt_enhancer_variant
 
-        speculative_decoding = resolve_prompt_enhancer_speculative_decoding(enhancer_enabled, speculative_decoding, qwen_backend=qwen_backend)[0]
+        # Auto: the drafter's files whenever it may run (the choice is made at load, from the model's fit in VRAM)
+        speculative_decoding = resolve_prompt_enhancer_speculative_decoding(enhancer_enabled, speculative_decoding, qwen_backend=qwen_backend, fit=lambda: (0, 0, 1))[0]
         speculative_decoding, _ = speculative_decoding_runtime(speculative_decoding)
         ensure_qwen35_prompt_enhancer_assets(process_files_def, backend=qwen_backend, variant=get_qwen35_prompt_enhancer_variant(enhancer_enabled), speculative_decoding=speculative_decoding)
 
@@ -148,7 +133,7 @@ def _load_joycaption_prompt_enhancer():
     return llm_model, llm_tokenizer, 10000
 
 
-def load_prompt_enhancer_runtime(process_files_def, enhancer_enabled: int, lm_decoder_engine: str = "", qwen_backend: str = "quanto_int8", speculative_decoding: bool = False, deepy_kv_cache_quantization: str = "") -> PromptEnhancerRuntime:
+def load_prompt_enhancer_runtime(process_files_def, enhancer_enabled: int, qwen_backend: str = "quanto_int8", speculative_decoding: bool = False, deepy_kv_cache_quantization: str = "") -> PromptEnhancerRuntime:
     enhancer_enabled = int(enhancer_enabled)
     runtime = PromptEnhancerRuntime()
     if enhancer_enabled <= 0:
@@ -156,21 +141,16 @@ def load_prompt_enhancer_runtime(process_files_def, enhancer_enabled: int, lm_de
 
     ensure_prompt_enhancer_assets(process_files_def, enhancer_enabled=enhancer_enabled, qwen_backend=qwen_backend, speculative_decoding=speculative_decoding)
 
-    if enhancer_enabled in (3, 4, 5, 6):
-        speculative_decoding, speculative_decoding_message = resolve_prompt_enhancer_speculative_decoding(enhancer_enabled, speculative_decoding, qwen_backend=qwen_backend)
-        speculative_decoding, speculative_tokens = speculative_decoding_runtime(speculative_decoding)
+    if enhancer_enabled in LM_ENGINE_ENHANCER_IDS:
+        kernels_warning = gguf_kernels_warning() if torch.cuda.is_available() else ""  # the kernels exist for NVIDIA and AMD GPUs only
+        if kernels_warning:
+            tqdm.write(f"\033[91m[Deepy / Prompt Enhancer] {kernels_warning}\033[0m")
         deepy_kv_cache_quantization, kv_cache_message = resolve_deepy_kv_cache_quantization(deepy_kv_cache_quantization)
-        if speculative_decoding_message:
-            print(f"[Prompt Enhancer / Deepy] {speculative_decoding_message}")
         if kv_cache_message:
-            print(f"[Prompt Enhancer / Deepy] {kv_cache_message}")
-        from .qwen35_text import load_qwen35_text_prompt_enhancer
+            print(f"[Deepy / Prompt Enhancer] {kv_cache_message}")
+        from .qwen35_text import load_qwen35_text_prompt_enhancer, qwen35_mtp_fit
         from .qwen35_vl import (
             enhancer_quantization_GGUF,
-            enhancer_quantization_GGUF_Q3,
-            enhancer_quantization_GGUF_Q2,
-            enhancer_quantization_GGUF_PTQ1,
-            enhancer_quantization_GGUF_Q8,
             enhancer_quantization_QUANTO_INT8,
             alias_qwen35_text_embedding_for_mmgp,
             get_qwen35_assets_dir_name,
@@ -178,69 +158,106 @@ def load_prompt_enhancer_runtime(process_files_def, enhancer_enabled: int, lm_de
             get_qwen35_quantization,
             get_qwen35_text_gguf_path,
             get_qwen35_variant_spec,
+            load_inkling2_vl_prompt_enhancer,
             load_qwen35_vl_prompt_enhancer,
+            locate_qwen35_folder,
         )
 
         qwen35_variant = get_qwen35_prompt_enhancer_variant(enhancer_enabled)
         spec = get_qwen35_variant_spec(qwen35_variant)
         quantization = get_qwen35_quantization(qwen_backend or enhancer_quantization_QUANTO_INT8, variant=qwen35_variant)
-        backend = enhancer_quantization_GGUF if quantization in (enhancer_quantization_GGUF_Q3, enhancer_quantization_GGUF_Q2, enhancer_quantization_GGUF_PTQ1, enhancer_quantization_GGUF_Q8) else quantization
+        backend = enhancer_quantization_GGUF if quantization.startswith("gguf") else quantization
         assets_dir_name = get_qwen35_assets_dir_name(qwen35_variant)
-        assets_dir = fl.locate_folder(assets_dir_name, error_if_none=False) or fl.get_download_location(assets_dir_name)
+        assets_dir = locate_qwen35_folder(assets_dir_name) or fl.get_download_location(assets_dir_name)
         if backend == enhancer_quantization_GGUF:
             from shared.qtypes.gguf import get_gguf_compute_dtype
             default_dtype = get_gguf_compute_dtype()
         else:
             default_dtype = torch.bfloat16
         text_model_path = get_qwen35_text_gguf_path(assets_dir, variant=qwen35_variant, backend=quantization) if backend == enhancer_quantization_GGUF else None
+        fit = functools.cache(lambda: qwen35_mtp_fit(assets_dir, qwen35_variant, backend, text_model_path, deepy_kv_cache_quantization))
+        auto_draft_count = split_speculative_decoding(speculative_decoding)[1] is None  # Auto, or MTP with an automatic draft count
+        other_programs_advice = other_programs_vram_advice(enhancer_enabled, speculative_decoding, fit, allocator.other_programs(), qwen_backend=qwen_backend)
+        speculative_decoding, speculative_decoding_message = resolve_prompt_enhancer_speculative_decoding(enhancer_enabled, speculative_decoding, qwen_backend=qwen_backend, fit=fit)
+        speculative_decoding, speculative_tokens = speculative_decoding_runtime(speculative_decoding)
+        if speculative_decoding_message:
+            print(f"[Deepy / Prompt Enhancer] {speculative_decoding_message}")
+        if other_programs_advice:
+            tqdm.write(f"\033[91m[Deepy / Prompt Enhancer] {other_programs_advice}\033[0m")
         runtime.llm_model = load_qwen35_text_prompt_enhancer(
             model_path=text_model_path,
             assets_dir=assets_dir,
             default_dtype=default_dtype,
             backend=backend,
             attn_implementation="sdpa",
-            requested_lm_engine=lm_decoder_engine,
             variant=qwen35_variant,
             speculative_decoding=speculative_decoding,
-            kv_cache_int8=deepy_kv_cache_quantization == "int8",
+            kv_cache_int8=deepy_kv_cache_quantization != "",
+            kv_cache_layout=deepy_kv_cache_quantization,
         )
         if speculative_tokens is not None:
             speculative_tokens = min(speculative_tokens, getattr(runtime.llm_model, "_block_draft_max_tokens", speculative_tokens))
+            if backend == enhancer_quantization_GGUF:
+                # 8 drafts verify 9 rows, beyond the 2-8 row GGUF decode kernels: the verification falls to MMQ (36.5 ms a pass instead
+                # of 26 for 4 drafts on an RTX 4090, Qwen3.8 27B Q4_K_M) for no more emitted tokens
+                speculative_tokens = min(speculative_tokens, 7)
             runtime.llm_model._prompt_enhancer_speculative_tokens = speculative_tokens
             runtime.llm_model._prompt_enhancer_speculative_sampling_tokens = speculative_tokens
+            if auto_draft_count and (speculative_decoding == 1 or getattr(runtime.llm_model, "_block_draft", False)):
+                if speculative_decoding == 1:
+                    long_tokens = mtp_auto_long_drafts(enhancer_enabled, qwen_backend, speculative_tokens)
+                else:  # a block drafter's long windows only where they keep the tokens of plain decoding (GGUF kernels with the row limit)
+                    from shared.qtypes.gguf import window_rows_exact
+                    long_tokens = block_draft_auto_long_drafts(enhancer_enabled, speculative_decoding, speculative_tokens)
+                    long_tokens = long_tokens if backend != enhancer_quantization_GGUF or window_rows_exact(long_tokens + 1) else 0
+                if long_tokens and torch.cuda.is_available():  # this GPU's verdicts on the long chain, one per range of experts in VRAM: read by the runner at each pass
+                    from shared.llm_engines.lmgp.engine import chain_verdicts
+                    runtime.llm_model._prompt_enhancer_long_chain_key = chain_verdicts.key(torch.device("cuda"), text_model_path or qwen35_variant, deepy_kv_cache_quantization, speculative_tokens, long_tokens)
+                runtime.llm_model._prompt_enhancer_speculative_long_tokens = long_tokens
         runtime.llm_tokenizer = getattr(runtime.llm_model, "_prompt_enhancer_tokenizer", None)
         runtime.llm_model.eval()
-        caption_embedding_model = alias_qwen35_text_embedding_for_mmgp(runtime.llm_model)
-        runtime.image_caption_model, vision_tower_model = load_qwen35_vl_prompt_enhancer(
-            assets_dir=assets_dir,
-            attn_implementation="sdpa",
-            text_model=runtime.llm_model,
-            input_embedding_model=caption_embedding_model,
-            backend=backend,
-            variant=qwen35_variant,
-        )
+        if spec.get("architecture") == "inkling2":
+            runtime.image_caption_model, vision_tower_model, caption_embedding_model = load_inkling2_vl_prompt_enhancer(assets_dir, runtime.llm_model, variant=qwen35_variant)
+        else:
+            caption_embedding_model = alias_qwen35_text_embedding_for_mmgp(runtime.llm_model)
+            runtime.image_caption_model, vision_tower_model = load_qwen35_vl_prompt_enhancer(
+                assets_dir=assets_dir,
+                attn_implementation="sdpa",
+                text_model=runtime.llm_model,
+                input_embedding_model=caption_embedding_model,
+                backend=backend,
+                variant=qwen35_variant,
+            )
         runtime.image_caption_processor = getattr(runtime.image_caption_model, "_prompt_enhancer_processor", None)
         runtime.image_caption_model.eval()
-        runtime.pipe_models["prompt_enhancer_image_caption_vision_tower_model"] = vision_tower_model
-        runtime.pipe_models["prompt_enhancer_image_caption_embedding_model"] = caption_embedding_model
-        runtime.pipe_models["prompt_enhancer_llm_model"] = runtime.llm_model
-        runtime.budgets["prompt_enhancer_image_caption_vision_tower_model"] = spec.get("vision_budget", 3000)
-        runtime.budgets["prompt_enhancer_image_caption_embedding_model"] = spec.get("embedding_budget", 2000)
-        runtime.budgets["prompt_enhancer_llm_model"] = spec.get("llm_budget", 10000)
-        runtime.co_tenants["prompt_enhancer_image_caption_vision_tower_model"] = ["prompt_enhancer_image_caption_embedding_model"]
-        runtime.co_tenants["prompt_enhancer_image_caption_embedding_model"] = ["prompt_enhancer_image_caption_vision_tower_model"]
+        runtime.pipe_models["vision_tower_model"] = vision_tower_model
+        runtime.pipe_models["embedding_model"] = caption_embedding_model
+        # Keep the resolved variant and weight format for diagnostics, without the checkpoint path.
+        runtime.llm_model._prompt_enhancer_variant = qwen35_variant
+        runtime.llm_model._prompt_enhancer_quantization = quantization
+        runtime.llm_model._mm_pinned_pool = True  # the prompt enhancer's and Deepy Prime's language model decodes token by token: its blocks enter MMGP's pinned pool
+        # Deepy's Keep in Reserved RAM: pinned for good and never given back to other models' RAM needs ("experts": its expert banks too)
+        from shared.deepy.config import deepy_reserved_ram, deepy_reserved_ram_attributes, get_deepy_runtime_config
+        runtime.llm_model._mm_keep_in_ram, runtime.llm_model._mm_keep_experts_bytes = deepy_reserved_ram_attributes(deepy_reserved_ram(get_deepy_runtime_config()))
+        runtime.pipe_models["llm_model"] = runtime.llm_model
+        runtime.budgets["vision_tower_model"] = spec.get("vision_budget", 3000)
+        runtime.budgets["embedding_model"] = spec.get("embedding_budget", 2000)
+        runtime.budgets["llm_model"] = spec.get("llm_budget", 10000)
+        runtime.co_tenants["vision_tower_model"] = ["embedding_model"]
+        runtime.co_tenants["embedding_model"] = ["vision_tower_model"]
         return runtime
 
     runtime.image_caption_model, runtime.image_caption_processor = load_florence2(fl.locate_folder(FLORENCE2_FOLDER), attn_implementation="sdpa")
     runtime.image_caption_model._model_dtype = torch.float
     runtime.image_caption_model.eval()
-    runtime.pipe_models["prompt_enhancer_image_caption_model"] = runtime.image_caption_model
+    runtime.pipe_models["image_caption_model"] = runtime.image_caption_model
     if enhancer_enabled == 1:
         runtime.llm_model, runtime.llm_tokenizer, budget = _load_llama32_prompt_enhancer()
     else:
         runtime.llm_model, runtime.llm_tokenizer, budget = _load_joycaption_prompt_enhancer()
-    runtime.pipe_models["prompt_enhancer_llm_model"] = runtime.llm_model
-    runtime.budgets["prompt_enhancer_llm_model"] = budget
+    runtime.llm_model._mm_pinned_pool = True  # decodes token by token: its blocks enter MMGP's pinned pool
+    runtime.pipe_models["llm_model"] = runtime.llm_model
+    runtime.budgets["llm_model"] = budget
     return runtime
 
 

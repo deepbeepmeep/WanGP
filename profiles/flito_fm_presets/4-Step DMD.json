@@ -1,0 +1,7 @@
+{
+    "config": "",
+    "num_inference_steps": 4,
+    "guidance_scale": 1,
+    "settings_version": 2.82,
+    "help": "4-Step DMD checkpoint. Keeps the selected output and post-processing settings."
+}

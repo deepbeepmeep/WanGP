@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) */
 
 #assistant_chat_dock {
     --dock-gap: 14px;
@@ -133,6 +134,11 @@
     display: none;
 }
 
+#assistant_chat_panel.is-drop-target {
+    outline: 2px dashed rgba(39, 133, 173, 0.5);
+    outline-offset: -4px;
+}
+
 #assistant_chat_dock.is-open #assistant_chat_panel {
     display: block;
     opacity: 1;
@@ -145,6 +151,7 @@
 #assistant_chat_panel.has-fixed-composer-layout {
     display: flex !important;
     flex-direction: column !important;
+    gap: 0 !important;
     min-height: 0 !important;
     max-height: calc(100vh - 36px);
 }
@@ -394,7 +401,7 @@
 #assistant_chat_request[aria-busy=true] textarea { outline: 2px solid #2785ad; outline-offset: 2px; }
 #assistant_chat_microphone.is-transcribing { opacity: 1; }
 #assistant_chat_microphone.is-transcribing svg { display: none; }
-#assistant_chat_microphone.is-transcribing::after { content: ''; width: 17px; height: 17px; border: 2px solid #b7d4e0; border-top-color: #155778; border-radius: 50%; animation: deepy-voice-spin .8s linear infinite; }
+#assistant_chat_microphone.is-transcribing::after { content: ''; width: 17px; height: 17px; border: 2px solid #b7d4e0; border-top-color: #155778; border-radius: 50%; animation: deepy-voice-spin var(--wangp-spin-time, 2.4s) steps(8) infinite; }  /* by steps, as the status dots: see wangp-assistant-chat-pulse */
 @keyframes deepy-voice-spin { to { transform: rotate(360deg); } }
 #assistant_chat_shell_block,
 #assistant_chat_stats_block,
@@ -623,6 +630,18 @@
     inset: 0;
     background: none;
     pointer-events: none;
+}
+
+.chat__plugin-session {
+    flex: none;
+    padding: 6px 14px;
+    background: var(--tool-bg);
+    color: var(--user-text);
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .chat__scroll {
@@ -967,6 +986,10 @@
     padding: 22px 18px calc(var(--chat-status-offset) + var(--chat-status-reserved-height) + var(--chat-status-gap));
 }
 
+.chat__transcript:empty {
+    display: none;
+}
+
 #assistant_chat_html > .chat.is-replaying *,
 #assistant_chat_html > .chat.is-replaying *::before,
 #assistant_chat_html > .chat.is-replaying *::after {
@@ -1038,6 +1061,20 @@
     color: #eefbff;
     background: linear-gradient(180deg, rgba(11, 72, 103, 0.96) 0%, rgba(7, 48, 70, 0.96) 100%);
     border: 1px solid rgba(7, 39, 57, 0.35);
+}
+
+.chat__message--assistant .chat__avatar--named {
+    box-sizing: border-box;
+    width: auto;
+    max-width: 32%;
+    height: auto;
+    min-height: 36px;
+    padding: 8px 10px;
+    border-radius: 18px;
+    line-height: 1.2;
+    text-align: center;
+    text-transform: none;
+    overflow-wrap: anywhere;
 }
 
 .chat__message--user .chat__avatar {
@@ -1337,6 +1374,15 @@
     font: inherit;
 }
 
+.chat__stream-gap {
+    display: block;
+    height: 0.85em;  /* a paragraph margin, as in the final rendering */
+}
+
+.chat__body pre .chat__stream-tail {
+    white-space: inherit;  /* in code the line being written lays out like the finished ones (no wrapping): a wrapped tail made the block shrink back at every newline */
+}
+
 .chat__stream-text > span {
     background: transparent !important;
 }
@@ -1558,6 +1604,55 @@
     letter-spacing: 0.02em;
 }
 
+.chat__disclosure--tool > summary {
+    position: relative;
+}
+
+.chat__tool-progress {
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: 3px;
+    height: 3px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: rgba(229, 160, 38, 0.18);
+    pointer-events: none;
+}
+
+.chat__tool-progress > span {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: #e5a026;
+    transition: width 0.3s ease;
+}
+
+.chat__tool-live-meta {
+    overflow-wrap: anywhere;
+}
+
+.chat__tool-section-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.chat__tool-stdout {
+    white-space: pre-wrap;  /* grows with the output: no inner scrollbar */
+}
+
+.chat__tool-stack {  /* a Python run's Status, Output and Result, one under the other beside its arguments */
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+}
+
+.chat__tool-json:has(> .chat__tool-stdout:empty) {  /* a running script that has not printed yet */
+    display: none;
+}
+
 #assistant_chat_html .chat__tool-status--running {
     background: rgba(229, 160, 38, 0.14);
     color: #90600f;
@@ -1774,6 +1869,10 @@
     background: linear-gradient(145deg, rgba(239, 249, 254, 0.98), rgba(219, 239, 249, 0.96));
 }
 
+.chat__attachment-thumb[hidden] {
+    display: none;
+}
+
 .chat__attachment-thumb--icon svg {
     width: 46px;
     height: 46px;
@@ -1806,6 +1905,69 @@
     font-size: calc(0.84rem * var(--dock-font-scale));
     line-height: 1.45;
     word-break: break-word;
+}
+
+.chat__message--user .chat__attachments {
+    margin: 0 0 10px;
+}
+
+#assistant_chat_pending_uploads {
+    flex: 0 0 auto;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 6px 4px 8px;
+}
+
+#assistant_chat_pending_uploads[hidden] {
+    display: none;
+}
+
+.chat__pending-upload {
+    position: relative;
+    flex: 0 0 auto;
+}
+
+.chat__pending-upload-link {
+    display: block;
+}
+
+.chat__pending-upload .chat__attachment-title {
+    display: none;
+}
+
+.chat__pending-upload .chat__attachment-thumb {
+    width: 56px;
+    height: 56px;
+    border-radius: 10px;
+}
+
+.chat__pending-upload .chat__attachment-thumb--icon svg {
+    width: 30px;
+    height: 30px;
+}
+
+.chat__pending-upload button {
+    position: absolute;
+    top: -7px;
+    right: -7px;
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 1px solid #fff;
+    border-radius: 50%;
+    background: #1b587e;
+    color: #fff;
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.chat__pending-upload button:disabled {
+    opacity: .5;
+    cursor: progress;
 }
 
 .chat__status {
@@ -1841,6 +2003,75 @@
     transform: translateY(0);
 }
 
+.chat__status-main {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    grid-template-columns: minmax(0, max-content) minmax(40%, 1fr);  /* a running script's progress shares the first line with its title */
+    align-items: baseline;
+    column-gap: 10px;
+    row-gap: 4px;
+    pointer-events: none;
+}
+
+.chat__status-main:has(> .chat__status-detail[hidden]) {
+    grid-template-columns: minmax(0, 1fr);
+}
+
+.chat__status-main > .chat__status-progress,
+.chat__status-main > .chat__status-sub {
+    grid-column: 1 / -1;
+}
+
+.chat__status-main:has(> .chat__status-detail:not([hidden])) > .chat__status-text {
+    display: block;
+    max-height: none;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.chat__status-detail {
+    font-size: calc(0.76rem * var(--dock-font-scale));
+    line-height: 1.35;
+    opacity: 0.82;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--status-text);
+}
+
+.chat__status-progress {
+    height: 4px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.18);
+}
+
+.chat__status-progress > span {
+    display: block;
+    width: 0;
+    height: 100%;
+    border-radius: inherit;
+    background: var(--status-text);
+    transition: width 0.3s ease;
+}
+
+.chat__status-sub {  /* the tool a running script calls, as the status bar shows a direct call, on one line */
+    font-size: calc(0.86rem * var(--dock-font-scale));
+    line-height: 1.4;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--status-text);
+}
+
+.chat__status-detail[hidden],
+.chat__status-sub[hidden],
+.chat__status-progress[hidden] {
+    display: none;
+}
+
 .chat__status-text {
     display: -webkit-box;
     -webkit-box-orient: vertical;
@@ -1867,15 +2098,15 @@
     height: 7px;
     border-radius: 50%;
     background: rgba(255, 255, 255, 0.9);
-    animation: wangp-assistant-chat-pulse 1.18s infinite ease-in-out;
+    animation: var(--wangp-dots-animation, wangp-assistant-chat-pulse) 1.2s infinite var(--wangp-dots-steps, step-end);
 }
 
 .chat__status-dots span:nth-child(2) {
-    animation-delay: 0.15s;
+    animation-delay: -0.8s;
 }
 
 .chat__status-dots span:nth-child(3) {
-    animation-delay: 0.3s;
+    animation-delay: -0.4s;
 }
 
 .chat__status-pause,
@@ -2521,31 +2752,47 @@
     color: #ecf4f9 !important;
 }
 
+/* Held values that the three dots change at the same instants (their delays are steps of the cycle): 2.5 new pictures a second.
+   A dot that moves at every frame makes the browser present, and the desktop recompose, at every screen refresh for as long as
+   Deepy works: on a 4K 240 Hz screen that took a third of the GPU's time from the generation Deepy was waiting for. */
 @keyframes wangp-assistant-chat-pulse {
-    0%, 80%, 100% { transform: scale(0.66); opacity: 0.46; }
-    40% { transform: scale(1); opacity: 1; }
+    0% { transform: scale(1); opacity: 1; }
+    33.3333% { transform: scale(0.82); opacity: 0.72; }
+    66.6667%, 100% { transform: scale(0.66); opacity: 0.46; }
+}
+
+/* A page the browser draws with a GPU (page_gpu.js): a picture costs four times less there, so a wave of 10 pictures a second.
+   Custom properties carry the choice: Gradio rewrites this file's selectors, and a rule under :root would lose to the rewritten ones. */
+@keyframes wangp-assistant-chat-wave {
+    0%, 66.6667%, 100% { transform: scale(0.66); opacity: 0.46; }
+    33.3333% { transform: scale(1); opacity: 1; }
+}
+
+:root.wangp-gpu-page {
+    --wangp-dots-animation: wangp-assistant-chat-wave;
+    --wangp-dots-steps: steps(4, end);
+    --wangp-spin-time: 0.8s;
 }
 
 @media (max-width: 900px) {
     #assistant_chat_dock {
+        --dock-launcher-width: 24px;
         top: auto;
         bottom: 18px;
-        width: 36px;
         transform: none;
     }
 
     #assistant_chat_toggle {
         min-height: 152px;
-        width: 36px;
-        min-width: 36px;
-        padding: 14px 5px;
-        border-radius: 0 18px 18px 0;
+        padding: 14px 2px;
+        border-radius: 0 12px 12px 0;
+        transform: translateX(-2px);
     }
 
     #assistant_chat_panel {
         top: auto;
         bottom: 0;
-        left: calc(36px + var(--dock-gap));
+        left: calc(var(--dock-launcher-width) + var(--dock-gap));
         width: min(360px, calc(100vw - 72px));
         padding: 12px;
         transform: translateX(-20px) scale(0.98);
@@ -2787,3 +3034,8 @@
 .media-card > .media-play { top: calc(var(--media-thumbnail-height) / 2); }
 .media-play:hover { filter: brightness(1.2); }
 .media-play:focus-visible { outline: 3px solid #339ec6; outline-offset: 3px; }
+
+/* A tab hiding the gallery is displayed while its full-screen viewer shows chat media. */
+.tabitem.wangp-gallery-viewer-host { display: flex !important; }
+/* The 3D viewer of a chat asset is only shown full screen. */
+.wangp-chat-mesh-viewer:not(:fullscreen) { display: none; }

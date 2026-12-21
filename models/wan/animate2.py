@@ -2,27 +2,31 @@ import math
 
 import torch
 
+from shared import attention_kit
 from shared.attention import pay_attention
+from shared.kernels import ops as kernels
 from .modules.posemb_layers import apply_rotary_emb, apply_rotary_emb_single
 
 
-_attention_backends = {}
+
+# The KV cache of the driving-video branch (animate2_kv_cache): the branch is modulated at a fixed timestep and never attends the
+# generation, so each block's reference input and keys / values are the same at every step. Kept on the GPU as the exact hidden states
+# (K/V recomputed each step), or as INT8 K/V (attention_kit q8 prefix, no recomputation) on the GPU or in RAM.
+def store_kv(ref_kv_list, device):
+    """A block's reference keys / values (not consumed) as an attention_kit q8 prefix on device."""
+    prefix = attention_kit.cache_prefix(list(ref_kv_list), native=False)
+    return attention_kit.KVPrefix(*(None if tensor is None else tensor.to(device) for tensor in prefix))
+
+
+def load_cached(entry, device, dtype):
+    """A cached entry back on device: the reference input in dtype, or a q8 K/V prefix (attention_kit.KVPrefix)."""
+    if isinstance(entry, attention_kit.KVPrefix):
+        return attention_kit.KVPrefix(*(None if tensor is None else tensor.to(device) for tensor in entry))
+    return entry.to(device=device, dtype=dtype)
 
 
 def _attention_with_lse(q, k, v):
-    q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-    backend_key = (q.device, q.dtype, q.shape[-1])
-    backend = _attention_backends.get(backend_key)
-    if backend is None:
-        can_use_cudnn = getattr(torch.backends.cuda, "can_use_cudnn_attention", None)
-        backend = "cudnn" if can_use_cudnn is not None and can_use_cudnn(torch.backends.cuda.SDPAParams(q, k, v, None, 0.0, False, False)) else "efficient"
-        _attention_backends[backend_key] = backend
-        print(f"[Wan Animate 2] Exact attention backend: {backend}")
-    if backend == "cudnn":
-        output, lse, *_ = torch.ops.aten._scaled_dot_product_cudnn_attention.default(q, k, v, None, True, 0.0, False, False, scale=None)
-        return output.transpose(1, 2), lse.squeeze(-1)
-    output, lse, *_ = torch.ops.aten._scaled_dot_product_efficient_attention.default(q, k, v, None, True, 0.0, False, scale=None)
-    return output.transpose(1, 2), lse[..., :q.shape[2]]
+    return attention_kit.attention_with_lse([q, k, v])  # cuDNN where PyTorch accepts the call, else the memory-efficient kernel
 
 
 def _generation_attention(qkv_list, ref_kv_list, frames, tokens_per_frame, log_scale):
@@ -59,24 +63,11 @@ def _generation_attention(qkv_list, ref_kv_list, frames, tokens_per_frame, log_s
     return output
 
 
-def _reshape_frames(x, frames):
-    return x.reshape(x.shape[0], frames, -1, x.shape[-1])
-
-
-def _restore_tokens(x):
-    return x.reshape(x.shape[0], -1, x.shape[-1])
-
-
 def _modulated_self_attention_input(block, x, e):
-    e = e.to(x)
+    from .modules import model as wan_model
     dtype = x.dtype
-    attention_dtype = block.self_attn.q.weight.dtype
-    frames = e.shape[0]
-    e = (block.modulation.weight + e).chunk(6, dim=1)
-    x_mod = _reshape_frames(block.norm1(x), frames)
-    x_mod *= 1 + e[1]
-    x_mod += e[0]
-    x_mod = _restore_tokens(x_mod).to(attention_dtype)
+    e = wan_model.frame_modulation(block.modulation.weight, e.to(x))
+    x_mod = wan_model.modulate_frames(x, block.norm1, e[0], e[1]).to(block.self_attn.q.weight.dtype)
     return x_mod, e, dtype
 
 
@@ -109,17 +100,13 @@ def _reference_kv(block, x, e, freqs):
 
 
 def _post_attention_block(block, x_handoff, attention_handoff, e, context, grid_sizes, dtype):
+    from .modules import model as wan_model
     x = x_handoff[0]
     x_handoff.clear()
     attention_output = attention_handoff[0]
     attention_handoff.clear()
-    y = block.self_attn.o(attention_output.flatten(2)).to(dtype)
+    x = block.self_attn._project(attention_output.flatten(2), x, e[2][0])
     attention_output = None
-    frames = e[0].shape[0]
-    x = _reshape_frames(x, frames)
-    y = _reshape_frames(y, frames)
-    x.addcmul_(y, e[2])
-    x = _restore_tokens(x)
 
     if context is not None:
         context = context.to(x.device)
@@ -128,22 +115,8 @@ def _post_attention_block(block, x_handoff, attention_handoff, e, context, grid_
         y = None
         x += block.cross_attn(y_list, context, grid_sizes, audio_proj=None, audio_scale=None, audio_context_lens=None).to(dtype)
 
-    y = _reshape_frames(block.norm2(x), frames)
-    y *= 1 + e[4]
-    y += e[3]
-    y = _restore_tokens(y).to(block.ffn[0].weight.dtype)
-    y_shape = y.shape
-    y = y.view(-1, y_shape[-1])
-    chunk_size = int(y.shape[0] / 2.7)
-    for y_chunk in torch.split(y, chunk_size):
-        mlp_chunk = block.ffn[1](block.ffn[0](y_chunk))
-        y_chunk[...] = block.ffn[2](mlp_chunk)
-        mlp_chunk = None
-    y = y.view(y_shape).to(dtype)
-    x = _reshape_frames(x, frames)
-    y = _reshape_frames(y, frames)
-    x.addcmul_(y, e[5])
-    return _restore_tokens(x)
+    y_list = [wan_model.modulate_frames(x, block.norm2, e[3], e[4]).to(block.ffn[0].weight.dtype)]
+    return kernels.mlp(y_list, block.ffn[0], block.ffn[2], "gelu", residual=x, segments=kernels.gate_segments(e[5], x.shape[0], x.shape[1]))
 
 
 def animate2_reference_block(block, x_handoff, e, context, grid_sizes, freqs):
@@ -184,13 +157,19 @@ def _animate2_generation_blocks(block, ref_kv_list, ref_grid_sizes, generation):
 
 def animate2_attention_block(block, ref_x_list, ref_e, ref_context, ref_grid_sizes, ref_freqs, generation):
     ref_x, ref_kv_list = animate2_reference_block(block, ref_x_list, ref_e, ref_context, ref_grid_sizes, ref_freqs)
+    if generation.get("store_kv") is not None:  # the INT8 K/V cache
+        generation["store_kv"](ref_kv_list)
     outputs = _animate2_generation_blocks(block, ref_kv_list, ref_grid_sizes, generation)
     return ref_x, outputs
 
 
 def animate2_cached_attention_block(block, ref_x_list, ref_e, ref_grid_sizes, ref_freqs, generation):
+    """ref_x_list: the block's cached reference input, or its cached q8 keys / values."""
     ref_x = ref_x_list[0]
     ref_x_list.clear()
-    ref_kv_list = _reference_kv(block, ref_x, ref_e, ref_freqs)
+    if isinstance(ref_x, attention_kit.KVPrefix):
+        ref_kv_list = list(attention_kit.dequantize_prefix(ref_x, block.self_attn.q.weight.dtype))
+    else:
+        ref_kv_list = _reference_kv(block, ref_x, ref_e, ref_freqs)
     ref_x = None
     return _animate2_generation_blocks(block, ref_kv_list, ref_grid_sizes, generation)

@@ -1,9 +1,11 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Forward chat pause to the media worker's existing cooperative checkpoint."""
 from uuid import uuid4
 import time
 import threading
 
 from shared.utils.process_locks import gen_lock
+from shared.utils.generation_state import pause_state, set_generation_state
 
 
 def postprocessing_pause_checkpoint(gen):
@@ -18,17 +20,15 @@ def postprocessing_pause_checkpoint(gen):
 
 def generation_pause_controls(state, previous):
     import gradio as gr
-    status = state.get('gen', {}).get('process_status', '') or ''
-    pending = status == 'request:pause' or status.startswith('request:deepy_pause_')
-    paused = status == 'process:pause' or status.startswith('process:deepy_pause_')
-    current = (pending, paused)
+    current = pending, paused = pause_state(state.get('gen', {}))
     if current == previous:
         return gr.skip(), gr.skip(), current
     return gr.update(visible=not paused, interactive=not pending), gr.update(visible=paused), current
 
 
 class MediaToolPause:
-    def __init__(self, session, gen, client_ids, send_cmd):
+    def __init__(self, session, gen, client_ids, send_cmd, *, suspendable=True):
+        self.suspendable = suspendable
         self.session = session
         self.gen = gen
         self.client_ids = set(client_ids)
@@ -40,18 +40,37 @@ class MediaToolPause:
         self.announced_paused = False
         self.closed = threading.Event()
         self.watcher = None
+        self.summon = None
 
     def _owns_active_task(self):
         task = self.gen.get('api_active_queue_task')
         if task is None:
             queue = self.gen.get('queue') or []
             task = queue[0] if queue else {}
+        return self.owns(task)
+
+    def owns(self, task):
         params = task.get('params', task.get('settings', task))
         return params.get('client_id') in self.client_ids
 
+    def yield_to_summon(self, resume_wait):
+        if self.summon is None:
+            return False
+        with self.session.turn_lock:
+            if self.session.interrupt_requested or not self.session.steering_pending:
+                return False
+            turn = self.session.current_turn
+            self.summon.resume_wait = resume_wait
+            self.summon.original = (turn["user_message_id"], turn["user_text"])
+            turn["interruption_notice_override"] = "The user summoned Deepy during a generation. WanGP is tracking the pending result. Do not submit the job again."
+            return True
+
     def __enter__(self):
         if self.session is not None:
-            self.session.media_tool_active = True
+            with self.session.turn_lock:
+                self.session.media_tool_active = True
+                if self.suspendable:
+                    self.session.media_waiter = self
             def watch():
                 while not self.closed.wait(.1):
                     self.poll()
@@ -63,7 +82,7 @@ class MediaToolPause:
         if self.manual_pause:
             self.gen['resume'] = True
         if self.gen.get('process_status') in (self.request, self.process):
-            self.gen['process_status'] = 'process:main' if self.gen.get('main_process_running') else None
+            set_generation_state(self.gen, process_status='process:main' if self.gen.get('main_process_running') else None)
         self.gen.get('process_names', {}).pop(self.owner, None)
 
     def poll(self):
@@ -102,7 +121,7 @@ class MediaToolPause:
                     if self._owns_active_task():
                         self.gen.setdefault('process_names', {})[self.owner] = 'Deepy Pause'
                         self.gen['pause_msg'] = 'Media Processing Paused - Resume in Deepy'
-                        self.gen['process_status'] = self.request
+                        set_generation_state(self.gen, process_status=self.request)
             if interrupted:
                 self.send_cmd('chat_output', build_status_event('Stopping generation...', kind='stop_pending', session=session))
             if resuming:
@@ -119,6 +138,9 @@ class MediaToolPause:
             self._release_locked()
         if self.session is not None:
             with self.session.turn_lock:
+                self.summon = None
+                if self.session.media_waiter is self:
+                    self.session.media_waiter = None
                 self.session.media_tool_active = False
                 # If a tool ends while paused (completion/error), hand the
                 # pending request back to the assistant's normal pause gate.

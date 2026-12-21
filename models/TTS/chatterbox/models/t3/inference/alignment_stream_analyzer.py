@@ -5,7 +5,7 @@ import logging
 import torch
 import contextlib
 from dataclasses import dataclass
-from types import MethodType
+from weakref import ref
 import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
@@ -122,7 +122,6 @@ class  AlignmentStreamAnalyzer:
 
         # Collect per-probed-head attention from the last step
         self.last_aligned_attns = []
-        self._orig_forwards = {}  # keep originals in case you want to restore
 
         for buf_idx, (layer_idx, head_idx) in enumerate(LLAMA_ALIGNED_HEADS):
             self.last_aligned_attns.append(None)
@@ -139,30 +138,21 @@ class  AlignmentStreamAnalyzer:
         """
         attn_mod = tfmr.layers[layer_idx].self_attn
 
-        # Save original forward once
-        if id(attn_mod) not in self._orig_forwards:
-            self._orig_forwards[id(attn_mod)] = attn_mod.forward
+        # The layer owns the spy. A bound method here would keep that layer alive.
+        attention = ref(attn_mod)
 
-        orig_forward = self._orig_forwards[id(attn_mod)]
-        analyzer = self  # to close over
-
-
-        # Keep a handle to the real sdpa module; we won't copy or move any params
-        original_class = type(attn_mod)  # LlamaSdpaAttention subclass of LlamaAttention
-
-        def wrapped_forward(self_attn, *args, **kwargs):
+        def wrapped_forward(*args, **kwargs):
             # Force this call to produce attention weights, regardless of upstream flags
             kwargs = dict(kwargs)
             kwargs["output_attentions"] = True
 
-            out = forward_eager(self_attn, *args, **kwargs)
+            out = forward_eager(attention(), *args, **kwargs)
 
             step_attention = out[1].detach().cpu()  # (B, H, Tq, Tk)
-            analyzer.last_aligned_attns[buffer_idx] = step_attention[0, head_idx]  # (Tq, Tk)
+            self.last_aligned_attns[buffer_idx] = step_attention[0, head_idx]  # (Tq, Tk)
             return out
 
-        # Bind our wrapper as a method of this module instance
-        attn_mod.forward = MethodType(wrapped_forward, attn_mod)
+        attn_mod.forward = wrapped_forward
 
         # IMPORTANT: We do NOT touch tfmr.config.output_attentions here.
         # Keeping it False avoids the global SDPA conflict.

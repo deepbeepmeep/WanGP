@@ -1,0 +1,14 @@
+{
+    "model": {
+        "name": "Grog3D Scene Completion",
+        "architecture": "grog3d",
+        "description": "Builds a complete, optionally textured 3D mesh of a room or place from one to sixteen photos or a video, inventing the parts no photo shows. Slower than the point-cloud reconstructors, but its result is a closed scene to walk through. Non-commercial research license.",
+        "group": "recon3d",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/grog3d_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/grog3d_int8_convrot.safetensors"
+        ]
+    },
+    "prompt": "Living room",
+    "batch_size": 1
+}

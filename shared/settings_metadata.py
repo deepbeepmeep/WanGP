@@ -1,3 +1,4 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from __future__ import annotations
 
 from typing import Any
@@ -57,6 +58,7 @@ def clean_metadata_settings(settings: dict[str, Any], model_def: dict[str, Any],
         (audio_only and model_def.get("temperature", True), {"temperature"}),
         (model_def.get("duration_slider") is not None, {"duration_seconds"}),
         (model_def.get("pause_between_sentences", False), {"pause_seconds"}),
+        (model_def.get("world_outputs", False), {"world_output"}),
         (model_def.get("inference_steps", True), {"num_inference_steps"}),
         (model_def.get("sample_solvers") is not None, {"sample_solver"}),
         (model_def.get("self_refiner", False), {"self_refiner_setting", "self_refiner_plan", "self_refiner_f_uncertainty", "self_refiner_certain_percentage"}),
@@ -74,9 +76,11 @@ def clean_metadata_settings(settings: dict[str, Any], model_def: dict[str, Any],
         (model_def.get("alt_prompt") is not None, {"alt_prompt"}),
         (model_def.get("custom_settings") is not None, {"custom_settings"}),
         (model_def.get("model_modes") is not None, {"model_mode"}),
+        (attention_mode == "sol3", {"sol3_tau"}),
         (model_def.get("custom_attention_modes", {}).get(attention_mode, {}).get("supports_sparsity", False), {"attention_sparsity"}),
         (not audio_only, {"resolution", "batch_size", "video_length", "force_fps", "image_mode", "image_prompt_type", "video_prompt_type", "RIFLEx_setting", "skip_steps_cache_type", *_SLIDING, *_VISUAL_POSTPROCESSING, *_VIDEO_MEDIA_OPTIONS}),
-        (video_output, {"video_length", "force_fps", "keep_frames_video_source", "keep_frames_video_guide", "RIFLEx_setting", "skip_steps_cache_type", "temporal_upsampling", *_SLIDING}),
+        (video_output, {"video_length", "force_fps", "keep_frames_video_source", "keep_frames_video_guide", "RIFLEx_setting", "skip_steps_cache_type", *_SLIDING}),
+        (video_output or model_def.get("mesh_outputs", False), {"temporal_upsampling"}),  # the Texturer of 3D assets
         (image_output, {"batch_size"}),
         (not image_output, _AUDIO_POSTPROCESSING),
         (guide_choices is not None or model_def.get("guide_preprocessing") is not None, {"keep_frames_video_guide", "mask_expand"}),

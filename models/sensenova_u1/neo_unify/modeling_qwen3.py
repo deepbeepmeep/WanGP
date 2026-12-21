@@ -25,8 +25,11 @@ from transformers.utils import TransformersKwargs, can_return_tuple
 from transformers.utils.deprecation import deprecate_kwarg
 from transformers import Qwen3Config
 
+from mmgp import cuda_graphs
 from shared import attention_kit
 from shared.attention import pay_attention
+from shared.kernels import ops
+from shared.utils.layerwise_encoding import run_together
 
 from .transformers_compat import causal_mask_kwargs, model_input_compat, tied_weights_keys
 
@@ -121,12 +124,11 @@ class Qwen3RMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        input_dtype = hidden_states.dtype
-        hidden_states = F.rms_norm(hidden_states.float(), (hidden_states.shape[-1],), eps=self.variance_epsilon)
-        return hidden_states.to(input_dtype).mul_(self.weight)
+        hidden_states_list, hidden_states = [hidden_states], None
+        return self.forward_list(hidden_states_list)
 
     def forward_list(self, hidden_states_list) -> torch.Tensor:
-        return self.forward(_take_tensor(hidden_states_list))
+        return ops.rms_norm_rounded(hidden_states_list, self.variance_epsilon).mul_(self.weight)
 
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
@@ -147,46 +149,112 @@ class Qwen3MLP(nn.Module):
         x = _take_tensor(x_list)
         seq_len = x.shape[-2]
         if seq_len <= 512:
-            hidden_states = self.act_fn(self.gate_proj(x))
-            hidden_states.mul_(self.up_proj(x))
-            del x
-            hidden_states_list = [hidden_states]
-            del hidden_states
-            return _linear_disposable(self.down_proj, hidden_states_list)
+            x_list, x = [x], None
+            return ops.gated_mlp(x_list, self.gate_proj, self.up_proj, self.down_proj, self.act_fn)
         chunk_size = max(128, min(seq_len, seq_len * self.hidden_size // self.intermediate_size))
         output = x.new_empty(*x.shape[:-1], self.hidden_size)
         for start in range(0, seq_len, chunk_size):
             chunk = x.narrow(-2, start, min(chunk_size, seq_len - start))
-            chunk_hidden_states = self.act_fn(self.gate_proj(chunk))
-            chunk_hidden_states.mul_(self.up_proj(chunk))
-            chunk_hidden_states_list = [chunk_hidden_states]
-            del chunk_hidden_states
-            chunk_output = _linear_disposable(self.down_proj, chunk_hidden_states_list)
+            chunk_list, chunk = [chunk], None
+            chunk_output = ops.gated_mlp(chunk_list, self.gate_proj, self.up_proj, self.down_proj, self.act_fn)
             output.narrow(-2, start, chunk_output.shape[-2]).copy_(chunk_output)
             del chunk_output
         return output
 
 
 def _apply_rotary_inplace(x, cos, sin, scratch, unsqueeze_dim):
-    cos = cos.unsqueeze(unsqueeze_dim)
-    sin = sin.unsqueeze(unsqueeze_dim)
-    half = x.shape[-1] // 2
-    x1 = x[..., :half]
-    x2 = x[..., half:]
-    scratch = scratch[tuple(slice(0, size) for size in x1.shape)]
-    scratch.copy_(x1)
-    x1.mul_(cos).addcmul_(x2, sin, value=-1)
-    x2.mul_(cos).addcmul_(scratch, sin)
-    return x
+    return ops.paired_rope_(x, cos.unsqueeze(unsqueeze_dim), sin.unsqueeze(unsqueeze_dim), scratch)
+
+
+def _cached_prefix(past_key_values, layer_idx):
+    """The cached prompt/reference keys and values of a layer, (batch, tokens, kv heads, head_dim) views, or None. A prompt cache expanded
+    to the batch gives its single row: _forward_gen_kit expands it inside the layer, as CUDA graph buffers cannot hold expanded views."""
+    layer = None if past_key_values is None else past_key_values.layers[layer_idx]
+    if layer is None or layer.keys is None:
+        return None
+    keys, values = (layer.keys[:1], layer.values[:1]) if layer.keys.stride(0) == 0 else (layer.keys, layer.values)
+    return keys.transpose(1, 2), values.transpose(1, 2)
+
+
+class _StaticCacheLayer:
+    def __init__(self, cache, index):
+        self.cache, self.index = cache, index
+
+    @property
+    def keys(self):  # (batch, kv heads, tokens, head_dim) views of the tokens written, as a transformers cache layer gives
+        return self.cache.k[self.index][:, :self.cache.lengths[self.index]].transpose(1, 2)
+
+    @property
+    def values(self):
+        return self.cache.v[self.index][:, :self.cache.lengths[self.index]].transpose(1, 2)
+
+
+class StaticKVCache:
+    """A KV cache of fixed capacity for interleaved generation (self-correction). Prompts and image appends write through update(), as into
+    a transformers DynamicCache; a written token goes through decode steps (Qwen3Model.decode_step) that write at the device slot `position`
+    and attend to the slots up to it, with fixed shapes: CUDA graphs replay them (the cache is their registered state). Token-major storage
+    (batch, slots, kv heads, head_dim): a layer's prefix is then a contiguous slice."""
+
+    def __init__(self, config, capacity, rotary_emb_hw, device, dtype=torch.bfloat16):
+        shape = (1, capacity, config.num_key_value_heads, getattr(config, "head_dim", config.hidden_size // config.num_attention_heads))
+        self.k = [torch.zeros(shape, dtype=dtype, device=device) for _ in range(config.num_hidden_layers)]
+        self.v = [torch.zeros(shape, dtype=dtype, device=device) for _ in range(config.num_hidden_layers)]
+        self.lengths = [0] * config.num_hidden_layers
+        self.layers = [_StaticCacheLayer(self, index) for index in range(config.num_hidden_layers)]
+        self.capacity = capacity
+        self.position = torch.zeros(1, dtype=torch.long, device=device)  # the slot of the token a decode step writes
+        self.slots = torch.arange(capacity, device=device)
+        # a written token's height and width positions are 0: their rotary tables, computed once (the module reads its frequencies from RAM)
+        self.rope_hw = rotary_emb_hw(self.k[0], torch.zeros(1, 1, dtype=torch.long, device=device))
+
+    def get_seq_length(self, layer_idx=0):
+        return self.lengths[layer_idx]
+
+    def reserve(self, count):
+        """Room for count more tokens: a larger cache, its tokens copied layer by layer (one layer's copy at a time). New tensors: their CUDA
+        graphs go (register the cache again)."""
+        capacity = self.lengths[0] + count
+        if capacity <= self.capacity:
+            return False
+        for index, length in enumerate(self.lengths):
+            for tensors in (self.k, self.v):
+                grown = tensors[index].new_zeros((1, capacity, *tensors[index].shape[2:]))
+                grown[:, :length].copy_(tensors[index][:, :length])
+                tensors[index] = grown
+        self.capacity = capacity
+        self.slots = torch.arange(capacity, device=self.slots.device)
+        return True
+
+    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+        start, count = self.lengths[layer_idx], key_states.shape[2]
+        if start + count > self.capacity:
+            raise RuntimeError(f"SenseNova KV cache capacity {self.capacity} exceeded")
+        self.k[layer_idx][:, start:start + count].copy_(key_states.transpose(1, 2))
+        self.v[layer_idx][:, start:start + count].copy_(value_states.transpose(1, 2))
+        self.lengths[layer_idx] = start + count
+        return self.layers[layer_idx].keys, self.layers[layer_idx].values
+
+    def decode_bias(self, dtype):
+        """Additive mask of a decode step: the slots up to `position`, (batch, tokens, 1, slots) as _pay_attention_gqa takes it."""
+        return torch.zeros(1, 1, 1, self.capacity, dtype=dtype, device=self.slots.device).masked_fill_(self.slots > self.position, float("-inf"))
+
+    def begin_decode(self):
+        """Before a decode step: its token goes to the slot after the tokens written (prompts and images included)."""
+        if self.lengths[0] >= self.capacity:
+            raise RuntimeError(f"SenseNova KV cache capacity {self.capacity} exceeded")
+        self.position.fill_(self.lengths[0])
+
+    def end_decode(self):
+        self.lengths = [length + 1 for length in self.lengths]
 
 
 def _norm_rope_rows(x, norm_t, norm_hw, cos, sin, partner):
     """forward_gen's norms of the t and hw halves of the head dimension, then RoPE of its t, h and w parts, of rows x (batch, tokens,
     heads, head_dim), in one pass each: the same arithmetic as the Qwen3RMSNorm calls and the three rotate-half passes."""
-    normed = F.rms_norm(x.unflatten(-1, (2, -1)).float(), (x.shape[-1] // 2,), eps=norm_t.variance_epsilon)
-    normed = normed.to(x.dtype).mul_(torch.stack((norm_t.weight, norm_hw.weight))).flatten(-2)
-    rotated = normed[..., partner]
-    return normed.mul_(cos).addcmul_(rotated, sin)
+    normed = ops.rms_norm_rounded([x.unflatten(-1, (2, -1))], norm_t.variance_epsilon)
+    normed = normed.mul_(torch.stack((norm_t.weight, norm_hw.weight))).flatten(-2)
+    normed_list, normed = [normed], None
+    return ops.indexed_rope(normed_list, cos, sin, partner)
 
 
 def apply_rotary_pos_emb(qk_list, cos, sin, scratch, position_ids=None, unsqueeze_dim=1):
@@ -471,6 +539,40 @@ class Qwen3Attention(nn.Module):
         attn_output = _linear_disposable(self.o_proj, attn_output_list)
         return attn_output, attn_weights
 
+    def forward_decode(self, hidden_states_list, cache, rope, bias):
+        """forward_und for one written token (batch 1), with fixed shapes for CUDA graphs: its keys/values go to the slot cache.position and
+        it attends to the slots up to it (bias). rope: the (cos, sin) tables of its time, height and width positions."""
+        hidden_states = _take_tensor(hidden_states_list)
+        hidden_shape = (1, 1, -1, self.head_dim)
+        (cos_t, sin_t), (cos_h, sin_h), (cos_w, sin_w) = rope
+        query_states = self.q_proj(hidden_states).view(hidden_shape)
+        key_states = self.k_proj(hidden_states).view(hidden_shape)
+        hidden_states_list = [hidden_states]
+        del hidden_states
+        value_states = _linear_disposable(self.v_proj, hidden_states_list).view(hidden_shape)
+        # the norms and rotations of forward_und, in place on views of query_states / key_states
+        for states, norm_t, norm_hw in ((query_states, self.q_norm, self.q_norm_hw), (key_states, self.k_norm, self.k_norm_hw)):
+            states_t, states_hw = states.chunk(2, dim=-1)
+            states_t.copy_(norm_t(states_t))
+            states_hw.copy_(norm_hw(states_hw))
+        query_t, query_hw = query_states.chunk(2, dim=-1)
+        key_t, key_hw = key_states.chunk(2, dim=-1)
+        query_t, query_hw, key_t, key_hw = query_t.transpose(1, 2), query_hw.transpose(1, 2), key_t.transpose(1, 2), key_hw.transpose(1, 2)
+        query_h, query_w = query_hw.chunk(2, dim=-1)
+        key_h, key_w = key_hw.chunk(2, dim=-1)
+        rope_scratch = torch.empty_like(query_t[..., :query_t.shape[-1] // 2])
+        for query, key, cos, sin in ((query_t, key_t, cos_t, sin_t), (query_h, key_h, cos_h, sin_h), (query_w, key_w, cos_w, sin_w)):
+            apply_rotary_pos_emb([query, key], cos, sin, rope_scratch)
+        del query_t, query_hw, query_h, query_w, key_t, key_hw, key_h, key_w, rope_scratch
+        k_cache, v_cache = cache.k[self.layer_idx], cache.v[self.layer_idx]
+        k_cache.index_copy_(1, cache.position, key_states)
+        v_cache.index_copy_(1, cache.position, value_states)
+        del key_states, value_states
+        qkv_list = [query_states, k_cache, v_cache]
+        del query_states
+        attn_output = _pay_attention_gqa(qkv_list, softmax_scale=self.scaling, attention_mask=bias).reshape(1, 1, -1)
+        return _linear_disposable(self.o_proj, [attn_output])
+
     # def forward_gen(
     #     self,
     #     hidden_states: torch.Tensor,
@@ -568,21 +670,26 @@ class Qwen3Attention(nn.Module):
             if tensor is not None:
                 attention_kit.rows_(tensor, lambda part, first, last: _norm_rope_rows(part, norm_t, norm_hw, cos[:, first:last], sin[:, first:last], partner))
 
-    def _forward_gen_kit(self, hidden_states_list, indexes, past_key_values, rope):
-        """forward_gen without mask: the current tokens attend to the cached prefix and themselves through attention_kit; rope: the
-        step's gen_rope_tables, computed here when not given."""
+    def _o_proj_gen(self, attn_output_list, residual):
+        """o_proj_mot_gen of the handed-off attention output, or added into residual (returned) when given."""
+        if residual is None:
+            return _linear_disposable(self.o_proj_mot_gen, attn_output_list)
+        return ops.linear_residual_(self.o_proj_mot_gen, attn_output_list, residual)
+
+    def _forward_gen_kit(self, hidden_states_list, indexes, kv_prefix, rope, residual):
+        """forward_gen without mask: the current tokens attend to the cached prefix kv_prefix and themselves through attention_kit;
+        rope: the step's gen_rope_tables, computed here when not given."""
         if rope is None:
             rope = self.gen_rope_tables(hidden_states_list[0], indexes)
-        kv_prefix = None
-        if past_key_values is not None and past_key_values.layers[self.layer_idx].keys is not None:  # cached prefix (batch, kv heads, tokens, head_dim)
-            layer = past_key_values.layers[self.layer_idx]
-            kv_prefix = (layer.keys.transpose(1, 2), layer.values.transpose(1, 2))
+        batch = hidden_states_list[0].shape[0]
+        if kv_prefix is not None and kv_prefix[0].shape[0] != batch:  # one prompt for the whole batch
+            kv_prefix = tuple(tensor.expand(batch, *tensor.shape[1:]) for tensor in kv_prefix)
         attn_output = attention_kit.qkv_attention(hidden_states_list, self.q_proj_mot_gen, self.k_proj_mot_gen, self.v_proj_mot_gen,
                                                   self.config.num_attention_heads, self.head_dim, lambda query, key, group: self._norm_rope_gen_(query, key, rope),
                                                   kv_heads=self.config.num_key_value_heads, kv_prefix=kv_prefix)
         attn_output_list = [attn_output.flatten(2)]
         del attn_output, kv_prefix
-        return _linear_disposable(self.o_proj_mot_gen, attn_output_list)
+        return self._o_proj_gen(attn_output_list, residual)
 
     def forward_gen(
         self,
@@ -591,11 +698,14 @@ class Qwen3Attention(nn.Module):
         attention_mask: Optional[torch.Tensor],
         past_key_values: Optional[Cache] = None,
         cache_position: Optional[torch.LongTensor] = None,
+        residual: Optional[torch.Tensor] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """residual given: the output projection is added into it (returned in place of the attention output)."""
         update_cache = kwargs.get("update_cache", True)
         if attention_mask is None and (past_key_values is None or not update_cache):
-            return self._forward_gen_kit(hidden_states_list, indexes, past_key_values, kwargs.get("rope")), None
+            kv_prefix = kwargs["kv_prefix"] if "kv_prefix" in kwargs else _cached_prefix(past_key_values, self.layer_idx)
+            return self._forward_gen_kit(hidden_states_list, indexes, kv_prefix, kwargs.get("rope"), residual), None
         hidden_states = _take_tensor(hidden_states_list)
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
@@ -683,8 +793,7 @@ class Qwen3Attention(nn.Module):
         attn_output = attn_output.reshape(*input_shape, -1)
         attn_output_list = [attn_output]
         del attn_output
-        attn_output = _linear_disposable(self.o_proj_mot_gen, attn_output_list)
-        return attn_output, attn_weights
+        return self._o_proj_gen(attn_output_list, residual), attn_weights
 
     @deprecate_kwarg("past_key_value", new_name="past_key_values", version="4.58")
     def forward(
@@ -910,7 +1019,7 @@ class Qwen3DecoderLayer(GradientCheckpointingLayer):
         hidden_states = self.input_layernorm_mot_gen(residual)
         hidden_states_list = [hidden_states]
         del hidden_states
-        # Self Attention
+        # Self Attention, its output projection added into the residual
         hidden_states, _ = self.self_attn(
             hidden_states=hidden_states_list,
             image_gen_indicators=image_gen_indicators,
@@ -922,18 +1031,43 @@ class Qwen3DecoderLayer(GradientCheckpointingLayer):
             past_key_values=past_key_values,
             use_cache=use_cache,
             cache_position=cache_position,
+            residual=residual,
             **kwargs,
         )
-        hidden_states = residual.add_(hidden_states)
 
-        # Fully Connected
+        # Fully Connected, by chunks of tokens added into the residual (hidden_act silu)
+        hidden_states_list = [self.post_attention_layernorm_mot_gen(hidden_states)]
+        mlp = self.mlp_mot_gen
+        return ops.mlp(hidden_states_list, mlp.gate_proj, mlp.down_proj, "swiglu", up=mlp.up_proj, residual=hidden_states)
+
+    def forward_decode(self, hidden_states_list, cache, rope, bias):
+        """forward_und for one written token through a StaticKVCache (Qwen3Model.decode_step)."""
+        residual = _take_tensor(hidden_states_list)
+        hidden_states_list = [self.input_layernorm(residual)]
+        hidden_states = residual.add_(self.self_attn.forward_decode(hidden_states_list, cache, rope, bias))
         residual = hidden_states
-        hidden_states = self.post_attention_layernorm_mot_gen(hidden_states)
-        hidden_states_list = [hidden_states]
-        del hidden_states
-        hidden_states = self.mlp_mot_gen(hidden_states_list)
-        hidden_states = residual.add_(hidden_states)
-        return hidden_states
+        hidden_states_list = [self.post_attention_layernorm(hidden_states)]
+        return residual.add_(self.mlp(hidden_states_list))
+
+    cuda_graph_replay_outputs = "inputs"
+
+    # The norm and concatenation kernels pack these small addresses alongside integers.
+    cuda_graph_stage_parameters = ("input_layernorm_mot_gen.weight", "post_attention_layernorm_mot_gen.weight",
+                                   "self_attn.q_norm_mot_gen.weight", "self_attn.k_norm_mot_gen.weight",
+                                   "self_attn.q_norm_hw_mot_gen.weight", "self_attn.k_norm_hw_mot_gen.weight")
+
+    def cuda_graph_replay_key(self, hidden_states, *args, branches=None, **kwargs):
+        # Unmasked generation receives each layer's cached K/V tensors directly. Each guidance
+        # branch returns its own residual, in the same order. Decoding and cache writes stay separate.
+        attn = self.self_attn
+        if (type(self) is not Qwen3DecoderLayer or type(attn) is not Qwen3Attention or args or not branches
+                or len(branches) != len(hidden_states) or any(b["past_key_values"] is not None
+                or b["attention_mask"][self.attention_type] is not None or "kv_prefix" not in b for b in branches)):
+            return None
+        return (self.attention_type, attn.head_dim, attn.config.num_attention_heads, attn.config.num_key_value_heads,
+                self.input_layernorm_mot_gen.variance_epsilon, self.post_attention_layernorm_mot_gen.variance_epsilon,
+                attn.q_norm_mot_gen.variance_epsilon, attn.k_norm_mot_gen.variance_epsilon,
+                attn.q_norm_hw_mot_gen.variance_epsilon, attn.k_norm_hw_mot_gen.variance_epsilon)
 
     def forward_gen_branches(self, hidden_states, branches):
         outputs = []
@@ -950,6 +1084,7 @@ class Qwen3DecoderLayer(GradientCheckpointingLayer):
                 use_cache=True,
                 update_cache=False,
                 rope=branch["rope"],
+                kv_prefix=branch["kv_prefix"],
             ))
         return outputs
 
@@ -967,10 +1102,15 @@ class Qwen3DecoderLayer(GradientCheckpointingLayer):
         use_cache: Optional[bool] = False,
         cache_position: Optional[torch.LongTensor] = None,
         branches=None,
+        decode_cache=None,
+        decode_rope=None,
+        decode_bias=None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         if branches is not None:
             return self.forward_gen_branches(hidden_states, branches)
+        if decode_cache is not None:
+            return self.forward_decode(hidden_states, decode_cache, decode_rope, decode_bias)
         if exist_non_image_gen_tokens and not exist_image_gen_tokens:
             return self.forward_und(hidden_states, image_gen_indicators, exist_non_image_gen_tokens, exist_image_gen_tokens, indexes, attention_mask, position_ids, past_key_values, use_cache, cache_position, **kwargs)
         if not exist_non_image_gen_tokens and exist_image_gen_tokens:
@@ -1073,9 +1213,16 @@ class Qwen3Model(Qwen3PreTrainedModel):
         inputs_embeds_list=None,
         use_cache: Optional[bool] = None,
         cache_position: Optional[torch.LongTensor] = None,
+        prompts: Optional[list[dict]] = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPast:
-        
+    ) -> BaseModelOutputWithPast | list[BaseModelOutputWithPast]:
+        if prompts is not None:  # the arguments of several calls: each layer runs for all of them before the next one
+            return run_together(self._encode(**arguments) for arguments in prompts)
+        return run_together([self._encode(input_ids, image_gen_indicators, indexes, attention_mask, position_ids, past_key_values, inputs_embeds,
+                                          inputs_embeds_list, use_cache, cache_position, **kwargs)])[0]
+
+    def _encode(self, input_ids=None, image_gen_indicators=None, indexes=None, attention_mask=None, position_ids=None, past_key_values=None,
+                inputs_embeds=None, inputs_embeds_list=None, use_cache=None, cache_position=None, **kwargs):
         # assert position_ids is not None
         # assert cache_position is not None
         # assert past_key_values is not None 
@@ -1148,6 +1295,7 @@ class Qwen3Model(Qwen3PreTrainedModel):
         del inputs_embeds
 
         for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+            yield
             hidden_states_list = [hidden_states]
             del hidden_states
             hidden_states = decoder_layer(
@@ -1183,6 +1331,16 @@ class Qwen3Model(Qwen3PreTrainedModel):
             past_key_values=past_key_values if use_cache else None,
         )
 
+    def decode_step(self, hidden_states, cos_t, sin_t, cache):
+        """One written token (embedded, (1, 1, hidden)) through the layers: its keys/values go to the slot cache.position, its final hidden
+        state is returned. Fixed shapes and the cache as registered state: one CUDA graph when the layers are in VRAM, else a graph per
+        layer (shared.llm_engines.cudagraph_kit). cos_t / sin_t: the rotary tables of its time position."""
+        bias = cache.decode_bias(hidden_states.dtype)
+        rope = ((cos_t, sin_t), cache.rope_hw, cache.rope_hw)
+        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+            hidden_states = decoder_layer([hidden_states], image_gen_indicators=None, exist_non_image_gen_tokens=True, exist_image_gen_tokens=False, decode_cache=cache, decode_rope=rope, decode_bias=bias)
+        return self.norm.forward_list([hidden_states])
+
     def forward_gen_branches(self, input_embeds_list, branches):
         input_embeds = _take_tensor(input_embeds_list)
         # the rotary tables depend on the positions only: computed once per branch for all the layers
@@ -1191,15 +1349,36 @@ class Qwen3Model(Qwen3PreTrainedModel):
         hidden_states = [input_embeds]
         hidden_states.extend(input_embeds.clone() for _ in branches[1:])
         del input_embeds
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
-            hidden_states = decoder_layer(hidden_states, image_gen_indicators=None, exist_non_image_gen_tokens=False, exist_image_gen_tokens=True, branches=branches)
-            if getattr(self, "_interrupt", False):
-                raise InterruptedError("SenseNova-U1 generation aborted")
+        # without masks, each layer gets its cached prefix as tensors, not the cache: its calls can then replay CUDA graphs
+        unmasked = all(mask is None for branch in branches for mask in branch["attention_mask"].values())
+        with cuda_graphs.scope(unmasked):
+            for index, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+                layer_branches = [dict(branch, past_key_values=None, kv_prefix=_cached_prefix(branch["past_key_values"], index)) if unmasked else dict(branch, kv_prefix=None)
+                                  for branch in branches]
+                hidden_states = decoder_layer(hidden_states, image_gen_indicators=None, exist_non_image_gen_tokens=False, exist_image_gen_tokens=True, branches=layer_branches)
+                if getattr(self, "_interrupt", False):
+                    raise InterruptedError("SenseNova-U1 generation aborted")
         outputs = []
         while hidden_states:
             hidden_states_list = [hidden_states.pop(0)]
             outputs.append(self.norm_mot_gen.forward_list(hidden_states_list))
         return outputs
+
+
+def keep_branch(language_model, generation):
+    """Leaves a Qwen3ForCausalLM the modules of one branch: the generation branch (_mot_gen, the transformer that denoises) or the
+    understanding one (the text encoder). Their names stay those of the native checkpoint."""
+    model = language_model.model
+    for layer in model.layers:
+        for parent in (layer, layer.self_attn):
+            for name in [name for name, _ in parent.named_children()]:
+                if not name.startswith(("self_attn", "rotary_emb")) and name.endswith("_mot_gen") != generation:
+                    delattr(parent, name)
+    if generation:
+        del model.embed_tokens, model.norm, language_model.lm_head
+    else:
+        del model.norm_mot_gen
+    return language_model
 
 
 class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):

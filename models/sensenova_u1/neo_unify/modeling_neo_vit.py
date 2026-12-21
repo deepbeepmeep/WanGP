@@ -5,6 +5,7 @@ import torch.utils.checkpoint
 from torch import nn
 from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.modeling_utils import PreTrainedModel
+from shared.kernels import ops
 
 from .configuration_neo_vit import NEOVisionConfig
 
@@ -73,13 +74,7 @@ def apply_rotary_emb_1d(
     cos = cos_cached[positions] # Shape: (positions.shape, dim_part / 2)
     sin = sin_cached[positions] # Shape: (positions.shape, dim_part / 2)
     
-    x1 = x[..., 0::2]
-    x2 = x[..., 1::2]
-    
-    scratch.copy_(x1)
-    x1.mul_(cos).addcmul_(x2, sin, value=-1)
-    x2.mul_(cos).addcmul_(scratch, sin)
-    return x
+    return ops.paired_rope_(x, cos, sin, scratch, interleaved=True)
 
 
 def apply_2d_rotary_pos_emb(
@@ -144,6 +139,8 @@ class NEOVisionEmbeddings(nn.Module):
         self.register_buffer("cos_cached_y", None, persistent=False)
         self.register_buffer("sin_cached_y", None, persistent=False)
 
+    cpu_rope_tables = False  # model def `vision_rope_cpu_tables` (U1.6): FP32 tables computed on the CPU like the checkpoint's training code, then moved
+
     def _ensure_rope_cache(self, device: torch.device) -> None:
         if self.cos_cached_x is not None and self.cos_cached_x.device == device:
             return
@@ -152,8 +149,9 @@ class NEOVisionEmbeddings(nn.Module):
             self.rope_dim_part,
             self.max_position_embeddings_vision,
             base=self.rope_theta_vision,
-            device=device,
+            device="cpu" if self.cpu_rope_tables else device,
         )
+        cos, sin = cos.to(device), sin.to(device)
         self.cos_cached_x = cos
         self.sin_cached_x = sin
         self.cos_cached_y = cos

@@ -1,0 +1,23 @@
+{
+    "model": {
+        "name": "Vidu S3 Editing Mini 13B",
+        "architecture": "vidu_s3_editing_mini",
+        "description": "Edits a video from a text instruction and optional reference images, keeping its motion, timing and sound: either a prerecorded video, or what a camera films, edited live on high-end GPUs (real time at 480p on an RTX 5090 using Memory Profile 1 or 3). For best Prompt Adherence, use Prompt Enhancer with Live video started or with a Control Video already loaded.",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_editing_mini_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_editing_mini_int8_convrot.safetensors"
+        ],
+        "URLs2": [
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_editing_mini_refiner_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_editing_mini_refiner_int8_convrot.safetensors"
+        ],
+        "group": "vidu_s3"
+    },
+    "prompt": "Change the person's clothes into a red leather jacket, keep everything else unchanged.",
+    "video_prompt_type": "UV",
+    "video_length": 241,
+    "resolution": "1920x1088",
+    "num_inference_steps": 2,
+    "guidance_scale": 1,
+    "multi_prompts_gen_type": "FG"
+}

@@ -1,5 +1,7 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -11,11 +13,14 @@ from typing import Any
 from uuid import uuid4
 
 import torch
+from mmgp import pinned, transfer
+from tqdm import tqdm
 
-from shared.llm_engines.nanovllm import SamplingParams
-from shared.llm_engines.nanovllm.engine.block_manager import BlockManager
-from shared.llm_engines.nanovllm.engine.sequence import Sequence, SequenceStatus
-from shared.prompt_enhancer import qwen35_text
+from shared.llm_engines.lmgp import SamplingParams
+from shared.llm_engines.lmgp.engine.block_manager import BlockManager
+from shared.llm_engines.lmgp.layers.kv_formats import overlay_slots as _kv_overlay_slots
+from shared.llm_engines.lmgp.engine.sequence import Sequence, SequenceStatus
+from shared.prompt_enhancer import chat_formats, qwen35_text
 from shared.prompt_enhancer.streaming import ThrottledStreamEmitter
 
 
@@ -29,10 +34,15 @@ _ASSISTANT_PREFILL_CHUNK_TOKENS = 1024
 ASSISTANT_THOUGHT_BUDGET_TOKENS = 4096
 ASSISTANT_STATEMENT_BUDGET_TOKENS = 4096
 ASSISTANT_TOOL_BATCH_BUDGET_TOKENS = 4096
+ASSISTANT_ACTION_BUDGET_SMALL_CONTEXT_TOKENS = 16386
+ASSISTANT_ACTION_BUDGET_BASE_CONTEXT_TOKENS = 32000
 ASSISTANT_ACTION_BUDGET_MEDIUM_CONTEXT_TOKENS = 48000
 ASSISTANT_ACTION_BUDGET_LARGE_CONTEXT_TOKENS = 64000
+ASSISTANT_ACTION_BUDGET_SMALL_TOKENS = 2048
 ASSISTANT_ACTION_BUDGET_MEDIUM_TOKENS = 6144
 ASSISTANT_ACTION_BUDGET_LARGE_TOKENS = 8192
+ASSISTANT_ACTION_BUDGET_MAX_TOKENS = 16384
+ASSISTANT_ACTION_MINIMUM_TOKENS = 1024
 DEEPY_TELEMETRY_ENV = "WAN2GP_DEEPY_TELEMETRY"
 _DEEPY_TELEMETRY_ENABLED = str(os.environ.get(DEEPY_TELEMETRY_ENV, "0")).strip().lower() in {"1", "true", "yes", "y", "on"}
 
@@ -44,12 +54,22 @@ The preceding thought reached its budget of {int(budget_tokens)} tokens. Continu
 
 
 ASSISTANT_THOUGHT_BUDGET_UPDATE = assistant_thought_budget_update(ASSISTANT_THOUGHT_BUDGET_TOKENS)
+ASSISTANT_THOUGHT_REPETITION_UPDATE = """<wangp_runtime_update>
+The preceding thought kept repeating the same text and was stopped. Do not write it again: answer, call a tool, or start a fresh thought only if needed.
+</wangp_runtime_update>"""
+_THOUGHT_REPETITION_SUFFIX = f"\n{ASSISTANT_THOUGHT_REPETITION_UPDATE}\n</think>"
 
 
 def assistant_action_budget_tokens(context_window_tokens: int) -> int:
     context_window_tokens = int(context_window_tokens)
+    if context_window_tokens <= ASSISTANT_ACTION_BUDGET_SMALL_CONTEXT_TOKENS:
+        return ASSISTANT_ACTION_BUDGET_SMALL_TOKENS
+    if context_window_tokens < ASSISTANT_ACTION_BUDGET_BASE_CONTEXT_TOKENS:
+        context_growth = context_window_tokens - ASSISTANT_ACTION_BUDGET_SMALL_CONTEXT_TOKENS
+        budget_growth = ASSISTANT_THOUGHT_BUDGET_TOKENS - ASSISTANT_ACTION_BUDGET_SMALL_TOKENS
+        return ASSISTANT_ACTION_BUDGET_SMALL_TOKENS + budget_growth * context_growth // (ASSISTANT_ACTION_BUDGET_BASE_CONTEXT_TOKENS - ASSISTANT_ACTION_BUDGET_SMALL_CONTEXT_TOKENS)
     if context_window_tokens >= ASSISTANT_ACTION_BUDGET_LARGE_CONTEXT_TOKENS:
-        return ASSISTANT_ACTION_BUDGET_LARGE_TOKENS * context_window_tokens // ASSISTANT_ACTION_BUDGET_LARGE_CONTEXT_TOKENS
+        return min(ASSISTANT_ACTION_BUDGET_MAX_TOKENS, ASSISTANT_ACTION_BUDGET_LARGE_TOKENS * context_window_tokens // ASSISTANT_ACTION_BUDGET_LARGE_CONTEXT_TOKENS)
     if context_window_tokens >= ASSISTANT_ACTION_BUDGET_MEDIUM_CONTEXT_TOKENS:
         return ASSISTANT_ACTION_BUDGET_MEDIUM_TOKENS
     return ASSISTANT_THOUGHT_BUDGET_TOKENS
@@ -138,62 +158,19 @@ class AssistantActionState:
 
 
 def render_assistant_messages(tokenizer, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, add_generation_prompt: bool, thinking_enabled: bool) -> list[int]:
-    rendered = tokenizer.apply_chat_template(
-        messages,
-        tools=tools,
-        add_generation_prompt=bool(add_generation_prompt),
-        tokenize=True,
-        enable_thinking=bool(thinking_enabled),
-    )
-    if torch.is_tensor(rendered):
-        rendered = rendered.tolist()
-    return [int(token_id) for token_id in rendered]
+    return chat_formats.of(tokenizer).render_messages(tokenizer, messages, tools, add_generation_prompt, thinking_enabled)
 
 
 def render_text_user_turn_suffix(tokenizer, user_content: str, thinking_enabled: bool) -> list[int]:
-    user_content = str(user_content or "").strip()
-    if len(user_content) == 0:
-        return []
-    suffix = f"<|im_start|>user\n{user_content}<|im_end|>\n<|im_start|>assistant\n"
-    suffix += "<think>\n" if bool(thinking_enabled) else "<think>\n\n</think>\n\n"
-    token_ids = tokenizer.encode(suffix, add_special_tokens=False)
-    if torch.is_tensor(token_ids):
-        token_ids = token_ids.tolist()
-    return [int(token_id) for token_id in token_ids]
+    return chat_formats.of(tokenizer).render_user_turn(tokenizer, user_content, thinking_enabled)
 
 
-def render_tool_turn_suffix(tokenizer, tool_contents: list[str], thinking_enabled: bool) -> list[int]:
-    normalized_contents = [str(content or "").strip() for content in list(tool_contents or []) if len(str(content or "").strip()) > 0]
-    if len(normalized_contents) == 0:
-        return []
-    suffix = "<|im_end|>\n<|im_start|>user"
-    for tool_content in normalized_contents:
-        suffix += f"\n<tool_response>\n{tool_content}\n</tool_response>"
-    suffix += "<|im_end|>\n<|im_start|>assistant\n"
-    suffix += "<think>\n" if bool(thinking_enabled) else "<think>\n\n</think>\n\n"
-    token_ids = tokenizer.encode(suffix, add_special_tokens=False)
-    if torch.is_tensor(token_ids):
-        token_ids = token_ids.tolist()
-    return [int(token_id) for token_id in token_ids]
+def render_tool_turn_suffix(tokenizer, tool_contents: list[str], thinking_enabled: bool, tool_names: list[str] | None = None) -> list[int]:
+    return chat_formats.of(tokenizer).render_tool_turn(tokenizer, tool_contents, thinking_enabled, tool_names)
 
 
 def render_assistant_text_suffix(tokenizer, assistant_content: str, thinking_enabled: bool, prompt_open: bool) -> list[int]:
-    assistant_content = str(assistant_content or "").strip()
-    if len(assistant_content) == 0:
-        return []
-    if prompt_open:
-        if bool(thinking_enabled) and assistant_content.startswith("<think>"):
-            suffix = assistant_content[len("<think>") :]
-            suffix = suffix[2:] if suffix.startswith("\r\n") else suffix[1:] if suffix.startswith("\n") else suffix
-            suffix += "<|im_end|>\n"
-        else:
-            suffix = ("</think>\n\n" if bool(thinking_enabled) else "") + assistant_content + "<|im_end|>\n"
-    else:
-        suffix = f"<|im_start|>assistant\n<think>\n\n</think>\n\n{assistant_content}<|im_end|>\n"
-    token_ids = tokenizer.encode(suffix, add_special_tokens=False)
-    if torch.is_tensor(token_ids):
-        token_ids = token_ids.tolist()
-    return [int(token_id) for token_id in token_ids]
+    return chat_formats.of(tokenizer).render_assistant_text(tokenizer, assistant_content, thinking_enabled, prompt_open)
 
 
 def strip_tool_blocks(raw_text: str) -> str:
@@ -309,6 +286,35 @@ def _normalize_tool_call_dict(parsed: dict[str, Any]) -> dict[str, Any] | None:
     return {"name": name, "arguments": arguments}
 
 
+RUNAWAY_PHASE_WORDS = {"thought": "reasoning", "statement": "answer", "tool": "tool call"}
+RUNAWAY_MIN_REPEATS, RUNAWAY_MIN_CHARS, RUNAWAY_MAX_PERIOD = 40, 3000, 400  # a tool call ending in this much of one fragment has stopped progressing
+
+
+def repeated_tail(text: str) -> tuple[str, int] | None:
+    """The fragment the end of a text keeps repeating and its count, once the repetition is long enough to be a runaway generation."""
+    if len(text) < RUNAWAY_MIN_CHARS:
+        return None
+    text = text[-RUNAWAY_MIN_REPEATS * RUNAWAY_MAX_PERIOD:]
+    for period in range(2, RUNAWAY_MAX_PERIOD + 1):
+        unit, count = text[-period:], 1
+        while text[-(count + 1) * period:-count * period] == unit:
+            count += 1
+        if count >= RUNAWAY_MIN_REPEATS and count * period >= RUNAWAY_MIN_CHARS:
+            return unit, count
+    return None
+
+
+def _cut_repeated_answer(raw_text: str, repeated: tuple[str, int]) -> str:
+    """Keep one copy of each stopped loop, including earlier reasoning still in this completion."""
+    parts = raw_text.split(_THOUGHT_REPETITION_SUFFIX)
+    for index, part in enumerate(parts):
+        tail = repeated if index == len(parts) - 1 else repeated_tail(part)
+        if tail is not None:
+            unit, count = tail
+            parts[index] = part[:len(part) - (count - 1) * len(unit)]
+    return _THOUGHT_REPETITION_SUFFIX.join(parts)
+
+
 def validate_tool_call_structure(raw_text: str) -> str:
     text = str(raw_text or "")
     markers = _tool_call_markers(text)
@@ -345,10 +351,32 @@ def extract_incomplete_tool_name(raw_text: str) -> str:
     open_markers = [(start, end) for start, end, closing in _tool_call_markers(text) if not closing]
     candidate = text if len(open_markers) == 0 else text[open_markers[-1][1]:]
     json_name = re.search(r"[\"']name[\"']\s*:\s*[\"']([^\"']+)", candidate, flags=re.IGNORECASE)
-    if json_name is not None:
-        return _clean_tag_name(json_name.group(1))
     function_start = _FUNCTION_START_RE.search(candidate)
-    return "" if function_start is None else _clean_tag_name(function_start.group(1))
+    if json_name is None and function_start is None:
+        return ""
+    # Whichever comes first names the tool: a "name" after <function=...> belongs to the call's arguments, and a <function=...> after "name" to its text.
+    first = json_name if function_start is None or json_name is not None and json_name.start() < function_start.start() else function_start
+    return _clean_tag_name(first.group(1))
+
+
+def extract_incomplete_tool_parameters(raw_text: str) -> dict[str, Any]:
+    """The parameters an interrupted <function=...> call has written, enough to name it: the finished ones (JSON decoded) and {} for the one it stopped in."""
+    text = str(raw_text or "")
+    open_markers = [(start, end) for start, end, closing in _tool_call_markers(text) if not closing]
+    candidate = text if len(open_markers) == 0 else text[open_markers[-1][1]:]
+    function_start = _FUNCTION_START_RE.search(candidate)
+    if function_start is None:
+        return {}
+    parameters: dict[str, Any] = {}
+    for name, value, closing in re.findall(r"<parameter(?:=|\s+name=)([^\s>]+)[^>]*>(.*?)(</parameter>|$)", candidate[function_start.end():], flags=re.DOTALL | re.IGNORECASE):
+        value = value.strip()
+        if value[:1] in ("{", "["):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                value = {}
+        parameters[_clean_tag_name(name)] = value if closing else {}
+    return parameters
 
 
 def _decode_completed_object_members(source: str, open_brace_index: int) -> dict[str, Any]:
@@ -491,6 +519,94 @@ def has_complete_tool_call(raw_text: str, allow_untagged: bool = True) -> bool:
     return _extract_inline_tool_call(answer_text)[0] is not None
 
 
+def _page_ranges(block_ids):
+    """Combine adjacent KV pages in the supplied order so snapshot prefixes stay reusable."""
+    ranges = []
+    for block_id in block_ids:
+        if ranges and ranges[-1][1] == block_id:
+            ranges[-1] = (ranges[-1][0], block_id + 1)
+        else:
+            ranges.append((block_id, block_id + 1))
+    return ranges
+
+
+def _reserve_context(llm, tokens):
+    """The assistant drives the scheduler directly, bypassing LLMEngine.step's KV growth.
+    Its single active sequence can grow on either a prompt append or a sampled token."""
+    config = getattr(llm, "config", None)
+    if not getattr(config, "kv_cache_initial_tokens", 0):
+        return
+    blocks = llm.scheduler.block_manager
+    if tokens > len(blocks.blocks) * blocks.block_size:
+        needed = (tokens + blocks.block_size - 1) // blocks.block_size
+        live = blocks.used_block_ids.union(blocks.hash_to_block_id.values())
+        blocks.grow(llm.model_runner.call("grow_kv_cache", needed, _page_ranges(sorted(live))))
+
+
+def prefill_suffix_chunk(llm, seq: Sequence, chunk: list[int], processed: int, *, speculative: bool) -> None:
+    """Append known tokens to a live sequence and bring its decoding caches to the new end."""
+    old_num_tokens = seq.num_tokens
+    _reserve_context(llm, old_num_tokens + len(chunk))
+    blocks = llm.scheduler.block_manager
+    seq.token_ids.extend(chunk)
+    seq.last_token = seq.token_ids[-1]
+    seq.num_tokens = len(seq.token_ids)
+    if not blocks.can_prompt_append(seq, old_num_tokens):
+        del seq.token_ids[old_num_tokens:]
+        seq.num_tokens = old_num_tokens
+        seq.last_token = seq.token_ids[-1] if seq.token_ids else 0
+        seq.num_cached_tokens = min(seq.num_cached_tokens, old_num_tokens)
+        raise RuntimeError("Assistant chunk prefill exceeded the available KV cache blocks.")
+    blocks.begin_prompt_append(seq, old_num_tokens)
+    if speculative:
+        seq.num_cached_tokens = old_num_tokens
+        llm.model_runner.call("prefill_mtp_suffix", [seq], old_num_tokens)
+    elif seq.num_tokens - 1 > processed:
+        full_token_ids = seq.token_ids
+        seq.num_cached_tokens, seq.num_tokens, seq.token_ids = processed, len(full_token_ids) - 1, full_token_ids[:-1]
+        try:
+            llm.model_runner.call("prefill_only", [seq])
+        finally:
+            seq.num_tokens, seq.token_ids = len(full_token_ids), full_token_ids
+    blocks.finalize_prompt_append(seq, old_num_tokens)
+    seq.num_cached_tokens = seq.num_tokens if speculative else seq.num_tokens - 1
+
+
+def rewind_state_from_snapshot(snapshot):
+    """Keep immutable RAM state only. The token prefix and KV pages belong to the conversation."""
+    seq = snapshot["sequence"]
+    saved = snapshot.get("speculative_state")
+    return {
+        "context_id": snapshot["context_id"], "offset": len(seq["token_ids"]),
+        "num_prompt_tokens": seq["num_prompt_tokens"], "num_cached_tokens": seq["num_cached_tokens"],
+        "block_table": seq["block_table"], "linear_states": snapshot["linear_states"],
+        "position_states": snapshot.get("position_states"),
+        "speculative_state": None if saved is None else {
+            "mtp_cache_length": saved["mtp_cache"]["seq_length"], "draft": saved["draft"], "pending": saved["pending"],
+        },
+    }
+
+
+def _parked_rewind_prefix(parked, state):
+    """Use CPU views to transfer only retained pages. The block manager is
+    shortened by restore_rewind_state, exactly as with a resident sequence."""
+    from shared.llm_engines.snapshot_cache import cache_prefix
+    pages = len(state["block_table"])
+    kv = {name: cache_prefix(value, pages) for name, value in parked["kv_tensors"].items()}
+    # Paged MTP can share the same prefix views. Other drafters use rings or
+    # a sliding window and own the truncation in restore_speculative_rewind_state.
+    speculative = parked.get("speculative_state")
+    cache = speculative and speculative.get("mtp_cache")
+    if cache and "key_cache" in cache:
+        count = state["speculative_state"]["mtp_cache_length"]
+        prefix = dict(cache, seq_length=count)
+        for key in ("key_cache", "value_cache"):
+            prefix[key] = [None if layer is None else cache_prefix(layer, count) for layer in cache[key]]
+        speculative = dict(speculative, mtp_cache=prefix)
+    return dict(parked, kv_tensors=kv, kv_overlay=None, linear_states=state["linear_states"],
+                position_states=state["position_states"], speculative_state=speculative)
+
+
 class Qwen35AssistantRuntime:
     def __init__(self, model, debug_enabled: bool = False):
         self.model = model
@@ -498,6 +614,8 @@ class Qwen35AssistantRuntime:
         if self.tokenizer is None:
             raise RuntimeError("Prompt enhancer tokenizer is missing for assistant runtime.")
         self.debug_enabled = bool(debug_enabled)
+        self.context_progress = None  # (prepared context tokens, target context tokens)
+        self.prefill_setup_seconds = 0.0  # of the prefill being timed: preparing the runtime (engine, graph capture), which is no measure of its speed
         self.telemetry_enabled = self.debug_enabled and _DEEPY_TELEMETRY_ENABLED
         self._runtime_extra_tokens = getattr(model, "_prompt_enhancer_thinking_extra_tokens", 0)
         self._assistant_presence_state = None
@@ -507,6 +625,10 @@ class Qwen35AssistantRuntime:
         self._nvml_clock_event_counters = None
         self._nvml_process_names = {}
         self._last_decode_window = None
+
+    @property
+    def chat_format(self) -> chat_formats.ChatFormat:
+        return chat_formats.of(self.tokenizer)
 
     def _log(self, message: str) -> None:
         if self.debug_enabled:
@@ -521,7 +643,8 @@ class Qwen35AssistantRuntime:
 
                 pynvml.nvmlInit()
                 self._nvml_module = pynvml
-                self._nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(torch.cuda.current_device())
+                # NVML numbers every card of the machine, whatever CUDA_VISIBLE_DEVICES selects: found by its UUID
+                self._nvml_handle = pynvml.nvmlDeviceGetHandleByUUID(f"GPU-{torch.cuda.get_device_properties(torch.cuda.current_device()).uuid}")
             nvml = self._nvml_module
             utilization = nvml.nvmlDeviceGetUtilizationRates(self._nvml_handle)
             temperature = nvml.nvmlDeviceGetTemperature(self._nvml_handle, nvml.NVML_TEMPERATURE_GPU)
@@ -838,7 +961,8 @@ class Qwen35AssistantRuntime:
             f"by_position={position_rates} emitted={emitted} target_passes={target_passes} "
             f"tokens_per_pass={tokens_per_pass:.3f} sequence={current['sequence_tokens']} "
             f"mtp_cache={current['mtp_cache_tokens']} sync_delta={current['sync_delta']:+d} "
-            f"pending={current['pending']} draft={current['draft']}"
+            f"pending={current['pending']} draft={current['draft']} pass_ms={current['pass_ms']} long_chain_rate={current['long_chain_rate']}"
+            + (f" copied={current['lookup_accepted'] - baseline.get('lookup_accepted', 0)}/{current['lookup_drafted'] - baseline.get('lookup_drafted', 0)} in {current['lookup_windows'] - baseline.get('lookup_windows', 0)} windows" if "lookup_windows" in current else "")
         )
         return current
 
@@ -910,27 +1034,47 @@ class Qwen35AssistantRuntime:
         engine.reserve_runtime(prompt_len=max_context_tokens, max_tokens=max_new_tokens, cfg_scale=1.0, min_model_len=min_model_len)
         engine._ensure_llm()
         if engine._llm is None:
-            raise RuntimeError("Assistant NanoVLLM runtime is not available.")
+            raise RuntimeError("Assistant LM engine runtime is not available.")
         self._log(f"Assistant engine ready after reserve: {self._describe_engine_state(engine)}")
         return engine
 
     def _get_linear_state_modules(self):
         return [module for module in self._get_live_llm().model_runner.model.blk if module.layer_type == "linear_attention"]
 
+    def _get_position_state_modules(self):
+        # state kept by position beside the recurrent layers (the rings of indexed attention, of the n-gram layer, of windowed attention and of short convolutions)
+        return [module for module in self._get_live_llm().model_runner.model.modules() if hasattr(module, "snapshot_sequence_state") and module.__class__.__name__ in ("IndexedAttention", "Qwen4ExpPLE", "Inkling2PagedState", "Inkling2WindowState")]
+
+    def _snapshot_position_states(self):
+        return [module.snapshot_sequence_state() for module in self._get_position_state_modules()]
+
+    def _restore_position_states(self, saved):
+        for module, state in zip(self._get_position_state_modules(), saved or ()):
+            module.restore_sequence_state(state)
+
     def _snapshot_linear_states(self):
         sources = [tensor.detach().as_subclass(torch.Tensor) for module in self._get_linear_state_modules() for tensor in (module.conv_state_buffer, module.recurrent_state_buffer)]
         if not sources:
             return []
-        stream = torch.cuda.current_stream(sources[0].device) if sources[0].is_cuda else None
-        saved = [torch.empty_like(source, device="cpu", pin_memory=stream is not None) for source in sources]
-        try:
+        # in ordinary RAM: a snapshot may be kept for long (rewind points, conversations kept in RAM), and freed locked blocks of pin_memory would stay
+        # locked outside MMGP's budget; the GPU copies go through the model's reusable locked staging (MMGP's "lm" budget), pageable RAM if refused
+        saved = [torch.empty(source.shape, dtype=source.dtype, device="cpu") for source in sources]
+        staging = None
+        if sources[0].is_cuda:
+            if getattr(self.model, "_linear_state_staging", None) is None:
+                self.model._linear_state_staging = pinned.Buffer("lm")
+            starts = list(itertools.accumulate((-(-source.numel() * source.element_size() // 256) * 256 for source in sources), initial=0))
+            staging = self.model._linear_state_staging.get(starts[-1])
+        if staging is None:
             for target, source in zip(saved, sources):
-                target.copy_(source, non_blocking=stream is not None)
-        finally:
-            # Pinned destinations plus same-stream ordering: finish every transfer before
-            # a caller can read the snapshot, mutate the source, or release the runtime.
-            if stream is not None:
-                stream.synchronize()
+                transfer.ram_copy_(target, source)  # (on this thread alone for a state in RAM: PyTorch's CPU threads spin after a copy)
+        else:
+            views = [staging[start:start + source.numel() * source.element_size()].view(source.dtype).view(source.shape) for start, source in zip(starts, sources)]
+            for view, source in zip(views, sources):
+                view.copy_(source, non_blocking=True) if source.is_cuda else transfer.ram_copy_(view, source)  # (a state in RAM: on this thread alone)
+            torch.cuda.current_stream(sources[0].device).synchronize()  # every transfer done before the snapshot is read or the source changes
+            for target, view in zip(saved, views):
+                transfer.ram_copy_(target, view)
         return [{"conv": saved[index], "recurrent": saved[index + 1]} for index in range(0, len(saved), 2)]
 
     def _get_live_llm(self):
@@ -986,7 +1130,7 @@ class Qwen35AssistantRuntime:
         llm.reset()
         llm.model_runner.ensure_runtime_ready()
         if llm.config.num_kvcache_blocks > 0 and len(llm.scheduler.block_manager.blocks) != llm.config.num_kvcache_blocks:
-            llm.scheduler.block_manager = BlockManager(llm.config.num_kvcache_blocks, llm.config.kvcache_block_size)
+            llm.scheduler.block_manager = BlockManager(llm.config.num_kvcache_blocks, llm.config.kvcache_block_size, _kv_overlay_slots(llm.config))
         llm.model_runner.reset_generation_state()
         llm.model_runner.call("set_sampling_seed", None if seed is None else int(seed))
         llm.scheduler.waiting.clear()
@@ -1059,11 +1203,19 @@ class Qwen35AssistantRuntime:
         normalized_token_ids = [int(token_id) for token_id in token_ids]
         if len(normalized_token_ids) == 0:
             raise ValueError("Cannot prefill assistant context with an empty token sequence.")
+        if self.context_progress is not None:
+            self.context_progress(0, len(normalized_token_ids))
+        setup_started_at = time.perf_counter()
         _engine, llm = self._ensure_clean_runtime(max_context_tokens=len(normalized_token_ids), max_new_tokens=1, seed=seed)
+        self.prefill_setup_seconds += time.perf_counter() - setup_started_at
         speculative = bool(getattr(self.model, "_prompt_enhancer_speculative_decoding", False))
         # Without MTP, the first decode step processes the final context token,
         # so the scheduled prefill leaves it for the suffix path below.
-        initial_token_ids = normalized_token_ids[:_ASSISTANT_PREFILL_CHUNK_TOKENS if speculative else min(_ASSISTANT_PREFILL_CHUNK_TOKENS, len(normalized_token_ids) - 1)]
+        _reserve_context(llm, len(normalized_token_ids))
+        chunk_tokens = self._prefill_chunk_tokens(len(normalized_token_ids))
+        initial_token_ids = normalized_token_ids[:chunk_tokens if speculative else min(chunk_tokens, len(normalized_token_ids) - 1)]
+        self._read_ahead(normalized_token_ids, 0, len(initial_token_ids))
+        self._read_ahead(normalized_token_ids, len(initial_token_ids), len(initial_token_ids) + chunk_tokens)
         seq = Sequence(initial_token_ids, SamplingParams(max_tokens=1, ignore_eos=True))
         seq._assistant_context_id = uuid4().hex
         llm.scheduler.add(seq)
@@ -1075,17 +1227,45 @@ class Qwen35AssistantRuntime:
         else:
             llm.model_runner.call("run", scheduled, is_prefill)
         seq = scheduled[0]
+        if self.context_progress is not None:
+            self.context_progress(len(initial_token_ids), len(normalized_token_ids))
         seq = self._chunk_prefill_suffix(seq, normalized_token_ids[len(initial_token_ids):], processed_tokens=len(initial_token_ids))
         self._seal_sequence(seq)
         self._log_speculative_alignment(seq, "after context prefill")
         self._log(f"Primed assistant context with {len(normalized_token_ids)} tokens.")
         return seq
 
-    def _chunk_prefill_suffix(self, seq: Sequence, token_ids: list[int], chunk_tokens: int = _ASSISTANT_PREFILL_CHUNK_TOKENS, processed_tokens: int | None = None) -> Sequence:
+    def _read_ahead(self, token_ids: list[int], start: int, stop: int) -> None:
+        read_ahead = getattr(self.model, "lm_engine_read_ahead", None)
+        if read_ahead is not None:
+            read_ahead(token_ids, start, min(stop, len(token_ids)))
+
+    def _prefill_chunk_tokens(self, tokens: int | None = None) -> int:
+        # tokens about to be read: a model may choose its chunks by the free VRAM
+        choose = getattr(self.model, "lm_engine_prefill_chunk", None)
+        if tokens and choose is not None:
+            return choose(tokens)
+        limited_chunk = getattr(self.model, "_assistant_large_cache_chunk", 0)
+        if limited_chunk:
+            config = self._get_live_llm().config
+            # At large cache sizes, halve the temporary GDN prompt activations. The
+            # ordinary prompt and single-token decoding still use their usual paths.
+            if config.num_kvcache_blocks * config.kvcache_block_size > qwen35_text.QWEN35_INITIAL_CACHE_TOKENS:
+                return limited_chunk
+        return int(getattr(self.model, "_prefill_chunk_tokens", 0)) or _ASSISTANT_PREFILL_CHUNK_TOKENS
+
+    def _chunk_prefill_suffix(self, seq: Sequence, token_ids: list[int], chunk_tokens: int | None = None, processed_tokens: int | None = None) -> Sequence:
         suffix = [int(token_id) for token_id in list(token_ids or [])]
+        if suffix and seq.token_ids and suffix[0] == int(seq.token_ids[-1]) == self._single_token_id(self.chat_format.turn_end):
+            suffix = suffix[1:]  # a response that sampled its own end of turn (after parallel tool calls) keeps it once, as the chat format writes it
         if len(suffix) == 0:
             return seq
+        target_tokens = len(seq.token_ids) + len(suffix)
+        if self.context_progress is not None and processed_tokens is None:
+            self.context_progress(len(seq.token_ids), target_tokens)
         llm = self._get_live_llm()
+        _reserve_context(llm, target_tokens)
+        chunk_tokens = chunk_tokens or self._prefill_chunk_tokens(len(suffix))
         speculative = bool(getattr(self.model, "_prompt_enhancer_speculative_decoding", False))
         # Without MTP, decode processes the last token (a sampled token or the
         # final context token): prefill resumes at it and stops before the new one.
@@ -1103,35 +1283,16 @@ class Qwen35AssistantRuntime:
             for chunk_index, chunk_start in enumerate(range(0, total_suffix_tokens, chunk_tokens), start=1):
                 chunk_started_at = time.perf_counter()
                 chunk = suffix[chunk_start : chunk_start + chunk_tokens]
-                old_num_tokens = int(seq.num_tokens)
-                seq.token_ids.extend(chunk)
-                seq.last_token = int(seq.token_ids[-1])
-                seq.num_tokens = len(seq.token_ids)
-                if not llm.scheduler.block_manager.can_prompt_append(seq, old_num_tokens):
-                    del seq.token_ids[old_num_tokens:]
-                    seq.num_tokens = old_num_tokens
-                    seq.last_token = int(seq.token_ids[-1]) if seq.token_ids else 0
-                    seq.num_cached_tokens = min(int(getattr(seq, "num_cached_tokens", old_num_tokens) or 0), old_num_tokens)
-                    raise RuntimeError("Assistant chunk prefill exceeded the available KV cache blocks.")
-                llm.scheduler.block_manager.begin_prompt_append(seq, old_num_tokens)
-                if speculative:
-                    seq.num_cached_tokens = old_num_tokens
-                    llm.model_runner.call("prefill_mtp_suffix", [seq], old_num_tokens)
-                elif seq.num_tokens - 1 > processed:
-                    full_token_ids = seq.token_ids
-                    seq.num_cached_tokens, seq.num_tokens, seq.token_ids = processed, len(full_token_ids) - 1, full_token_ids[:-1]
-                    try:
-                        llm.model_runner.call("prefill_only", [seq])
-                    finally:
-                        seq.num_tokens, seq.token_ids = len(full_token_ids), full_token_ids
-                llm.scheduler.block_manager.finalize_prompt_append(seq, old_num_tokens)
+                self._read_ahead(suffix, chunk_start + chunk_tokens, chunk_start + 2 * chunk_tokens)
+                prefill_suffix_chunk(llm, seq, chunk, processed, speculative=speculative)
                 processed = seq.num_tokens - 1
-                seq.num_cached_tokens = seq.num_tokens if speculative else processed
                 self._log(
                     f"Chunk-prefilled assistant suffix chunk {chunk_index}/{total_chunks} "
                     f"with {len(chunk)} tokens in {time.perf_counter() - chunk_started_at:.3f}s (context={int(seq.num_tokens)})."
                 )
                 self._log_speculative_alignment(seq, f"after suffix chunk {chunk_index}/{total_chunks}")
+                if self.context_progress is not None:
+                    self.context_progress(seq.num_tokens, target_tokens)
         finally:
             seq.logits_processor = original_processor
             seq.logits_processor_update_state = original_update
@@ -1142,16 +1303,19 @@ class Qwen35AssistantRuntime:
         return self._prefill_context(token_ids, seed=seed)
 
     def restore_or_replay(self, snapshot: dict[str, Any] | None, fallback_tokens: list[int], seed: int | None = None) -> tuple[str, str]:
+        replay_reason = "no exact runtime snapshot was available"
         if snapshot:
             try:
                 self.restore_snapshot(snapshot)
                 return "restored", "exact KV snapshot restored"
+            except torch.OutOfMemoryError:
+                raise
             except Exception as exc:
                 self._log(f"Exact restore failed, falling back to prefill: {exc}")
-                self.prime_context(fallback_tokens, seed=seed)
-                return "prefilled", f"exact KV restore failed: {exc}"
+                replay_reason = f"exact KV restore failed: {exc}"
+        # Leave the exception handler before replay so its traceback releases GPU temporaries.
         self.prime_context(fallback_tokens, seed=seed)
-        return "prefilled", "no exact runtime snapshot was available"
+        return "prefilled", replay_reason
 
     def extend_context(self, target_token_ids: list[int]) -> str:
         seq = self._get_active_sequence()
@@ -1203,6 +1367,7 @@ class Qwen35AssistantRuntime:
         top_k: int | None,
         min_model_len: int | None = None,
         restore_snapshot: dict[str, Any] | None = None,
+        stream_callback=None,
     ) -> str:
         self._log(
             "Embedded decode request "
@@ -1210,6 +1375,18 @@ class Qwen35AssistantRuntime:
             f"prompt_position_ids={self._describe_tensor(prompt_position_ids)} position_offset={int(position_offset or 0)} "
             f"max_new={int(max_new_tokens)} seed={seed} do_sample={bool(do_sample)}"
         )
+        temp, normalized_top_p, normalized_top_k = qwen35_text._normalize_vllm_sampling(do_sample=bool(do_sample), temperature=temperature, top_p=top_p, top_k=top_k)
+        live_engine = getattr(self.model, "_prompt_enhancer_vllm_engine", None)
+        if live_engine is not None and live_engine.has_live_context() and live_engine._llm.can_aside(len(prompt_token_ids) + int(max_new_tokens)):
+            # beside the live context, in the free pages of its cache: its pages stay in place, only its per-sequence state is set aside
+            self._log("Embedded decode beside the live assistant context.")
+            with live_engine._llm.aside():
+                response = live_engine.generate_embedded(prompt_token_ids=[int(token_id) for token_id in prompt_token_ids], prompt_embeds=prompt_embeds, prompt_position_ids=prompt_position_ids,
+                                                         max_tokens=int(max_new_tokens), temperature=temp, top_p=normalized_top_p, top_k=normalized_top_k, cfg_scale=1.0, seed=seed,
+                                                         use_tqdm=True, release_vram_after=False, ignore_eos=False, position_offset=int(position_offset or 0), stream_callback=stream_callback)
+            cleaned = qwen35_text._clean_generated_text(chat_formats.decode_response(self.tokenizer, response, prompt_token_ids))
+            self._log(f"Embedded decode response preview={self._format_preview(cleaned)}")
+            return cleaned
         snapshot = self.snapshot_context() or restore_snapshot
         engine = self._get_engine(
             max_context_tokens=len(prompt_token_ids),
@@ -1238,8 +1415,9 @@ class Qwen35AssistantRuntime:
                 release_vram_after=False,
                 ignore_eos=False,
                 position_offset=int(position_offset or 0),
+                stream_callback=stream_callback,
             )
-            cleaned = qwen35_text._clean_generated_text("" if response is None else response.get("text", ""))
+            cleaned = qwen35_text._clean_generated_text(chat_formats.decode_response(self.tokenizer, response, prompt_token_ids))
             self._log(f"Embedded decode response preview={self._format_preview(cleaned)}")
             return cleaned
         finally:
@@ -1291,6 +1469,8 @@ class Qwen35AssistantRuntime:
         seq.repetition_penalty = sampling_params.repetition_penalty
         seq.predictive_penalty = sampling_params.predictive_penalty
         seq.repetition_penalty_start = seq.num_prompt_tokens
+        if seq.repetition_penalty != 1.0:  # compaction summaries copy media ids and file names too
+            self._set_repetition_rules(seq)
         seq.logits_processor = sampling_params.logits_processor
         seq.logits_processor_update_state = sampling_params.logits_processor_update_state
         seq.logits_bias = sampling_params.logits_bias
@@ -1306,6 +1486,20 @@ class Qwen35AssistantRuntime:
         if normalized_phase not in {"thought", "statement", "tool"}:
             raise ValueError(f"Unknown assistant action phase: {phase}")
         return assistant_action_budget_tokens(self.get_max_model_len())
+
+    def _set_repetition_rules(self, seq: Sequence) -> None:
+        """The repetition penalty keeps Deepy's prose and reasoning from looping on words; ids, paths and code are copied, not repeated. Only words
+        are penalized: a space then letters, or letters of a script without ASCII (CJK). Symbols, digits and the pieces glued to them in ids and
+        paths (outputs, _seed, the h of 16h37) never are, and inside code fences, backticks and double quotes the penalty is suspended
+        (shared.llm_engines.lmgp.engine.model_runner). The vocabulary is classified once per model (about 1.3 s for 248K tokens, 4 MiB kept): the
+        rules stay with the model, which outlives the runtimes rebuilt after each unload from VRAM."""
+        rules = getattr(self.model, "_prompt_enhancer_repetition_rules", None)
+        if rules is None:
+            texts = self.tokenizer.batch_decode([[token_id] for token_id in range(len(self.tokenizer))], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+            exempt = frozenset(token_id for token_id, text in enumerate(texts) if not (text.strip().isalpha() and (text[:1] == " " or not text.isascii())))
+            marks = {token_id: text for token_id, text in enumerate(texts) if "`" in text or '"' in text or "\n" in text}
+            rules = self.model._prompt_enhancer_repetition_rules = exempt, marks
+        seq.repetition_exempt_ids, seq.repetition_span_marks = rules
 
     def _install_action_processors(self, seq: Sequence, phase: str, phase_limit: int, continuing_response: bool) -> None:
         penalty_enabled = phase in {"thought", "statement"}
@@ -1360,7 +1554,7 @@ class Qwen35AssistantRuntime:
         seq.logits_processor = logits_processor
         seq.logits_processor_update_state = update_state
 
-    def start_generation_action(self, phase: str, seed: int | None, do_sample: bool, temperature: float | None, top_p: float | None, top_k: int | None, thinking_enabled: bool, continuing_response: bool = False, apply_repetition_penalty: bool = True, remaining_action_tokens: int | None = None, resume_action: bool = False) -> tuple[Sequence, AssistantActionState]:
+    def start_generation_action(self, phase: str, seed: int | None, do_sample: bool, temperature: float | None, top_p: float | None, top_k: int | None, thinking_enabled: bool, continuing_response: bool = False, apply_repetition_penalty: bool = True, remaining_action_tokens: int | None = None, resume_action: bool = False, allowed_token_ids: tuple[int, ...] | None = None) -> tuple[Sequence, AssistantActionState]:
         phase = str(phase or "").strip().lower()
         phase_limit = self.action_budget(phase)
         generation_limit = phase_limit if remaining_action_tokens is None else min(phase_limit, max(0, int(remaining_action_tokens)))
@@ -1370,7 +1564,11 @@ class Qwen35AssistantRuntime:
         llm = self._get_live_llm()
         available_tokens = max(0, int(llm.config.max_model_len) - int(seq.num_tokens))
         if available_tokens < generation_limit:
-            raise RuntimeError(f"Assistant {phase} action requires {generation_limit} reserved tokens but only {available_tokens} remain.")
+            # Just after a compaction with nothing older left to summarize, the context can sit a little above what a full action reserves.
+            # The action gets what is left, which it rarely uses all of, and the next one can compact.
+            if available_tokens < ASSISTANT_ACTION_MINIMUM_TOKENS:
+                raise RuntimeError(f"Assistant {phase} action requires {generation_limit} reserved tokens but only {available_tokens} remain.")
+            generation_limit = available_tokens - 16
         temp, normalized_top_p, normalized_top_k = qwen35_text._normalize_vllm_sampling(do_sample=bool(do_sample), temperature=temperature, top_p=top_p, top_k=qwen35_text._resolve_prompt_top_k(self.model, top_k))
         existing_completion_tokens = int(seq.num_completion_tokens) if continuing_response else 0
         if not continuing_response:
@@ -1382,31 +1580,84 @@ class Qwen35AssistantRuntime:
         seq.top_p = normalized_top_p
         seq.min_p = qwen35_text._resolve_prompt_min_p(self.model)
         seq.cfg_scale = 1.0
-        seq.repetition_penalty = qwen35_text._resolve_prompt_repetition_penalty(self.model) if apply_repetition_penalty else 1.0
+        # Tool calls are code and JSON, whose brackets, quotes and names repeat by design: penalizing the tokens a call already used tips close choices
+        # to wrong ones (os.makedirs/assets for os.makedirs(assets). Thinking and prose keep it, as they keep the presence penalty.
+        seq.repetition_penalty = qwen35_text._resolve_prompt_repetition_penalty(self.model) if apply_repetition_penalty and phase in {"thought", "statement"} else 1.0
         seq.predictive_penalty = qwen35_text._resolve_predictive_penalty_enabled(self.model)
+        if seq.repetition_penalty != 1.0:
+            self._set_repetition_rules(seq)
         if not resume_action:
             seq.repetition_penalty_start = seq.num_tokens
-        seq.logits_bias = qwen35_text._build_suppressed_token_logits_bias(self.model, thinking_enabled=thinking_enabled)
+        seq.logits_bias = qwen35_text._build_suppressed_token_logits_bias(self.model, thinking_enabled=thinking_enabled) if allowed_token_ids is None else self._allowed_tokens_bias(tuple(allowed_token_ids))
         self._install_action_processors(seq, phase, generation_limit, continuing_response=continuing_response)
         if not continuing_response:
             llm.model_runner.call("set_sampling_seed", None if seed is None else int(seed))
         return seq, AssistantActionState(phase=phase, limit=generation_limit)
 
     def _append_action_suffix(self, text: str) -> None:
-        token_ids = self.tokenizer.encode(str(text or ""), add_special_tokens=False)
-        if torch.is_tensor(token_ids):
-            token_ids = token_ids.tolist()
+        token_ids = self.chat_format.encode_action_text(self.tokenizer, text)
         if token_ids:
-            self.append_completion_suffix([int(token_id) for token_id in token_ids])
+            self.append_completion_suffix(token_ids)
+
+    def _trim_repeated_thought(self, seq: Sequence, repeated: tuple[str, int]) -> Sequence:
+        # The answer continues this same sequence. Rebuild both the KV and recurrent states without
+        # the loop, retaining the original prompt tokens and the model's native completion markers.
+        unit, count = repeated
+        completion = self.tokenizer.decode(seq.completion_token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        kept = completion[:-(count - 1) * len(unit)]
+        prompt_len = seq.num_prompt_tokens
+        tokens = list(seq.token_ids[:prompt_len]) + list(self.tokenizer.encode(kept, add_special_tokens=False))
+        sampling = self.snapshot_sampling_state()
+        try:
+            seq = self.prime_context(tokens)
+            seq.num_prompt_tokens = prompt_len
+            return seq
+        finally:
+            self.restore_sampling_state(sampling)
+
+    def decode_completion(self, seq: Sequence) -> str:
+        """The response being generated as turn text (chat_formats), whatever the model's own tokens for it."""
+        return chat_formats.decode_completion(self.tokenizer, seq)
+
+    def tool_call_follows(self, seed: int | None, do_sample: bool, temperature: float | None, top_p: float | None, top_k: int | None, thinking_enabled: bool, stop_requested=None, apply_repetition_penalty: bool = True) -> bool:
+        """After a complete tool call, whether the model opens another one in the same response (the chat format of parallel calls).
+        One or two decode steps restricted to the format's choices - for ChatML a newline then <tool_call>, or the end of the turn - so nothing
+        is rewound and no state is snapshotted. A sampled end of turn stays where the format writes it; the tool results' suffix
+        does not repeat it (_chunk_prefill_suffix)."""
+        for allowed in (tuple(self._single_token_id(text) for text in step) for step in self.chat_format.follow_up_steps):
+            result = self.generate_action(phase="statement", seed=seed, do_sample=do_sample, temperature=temperature, top_p=top_p, top_k=top_k, thinking_enabled=thinking_enabled,
+                                          stop_requested=stop_requested, continuing_response=True, apply_repetition_penalty=apply_repetition_penalty, remaining_action_tokens=1, allowed_token_ids=allowed)
+            if result.stop_reason != "statement_budget_exhausted":  # a newline uses up the one-token step: the second step decides
+                return result.stop_reason == "tool_start"
+        return False
+
+    def _single_token_id(self, text: str) -> int:
+        cache = self.__dict__.setdefault("_single_token_ids", {})
+        if text not in cache:
+            token_ids = self.tokenizer.encode(text, add_special_tokens=False)
+            token_ids = token_ids.tolist() if torch.is_tensor(token_ids) else list(token_ids)
+            if len(token_ids) != 1:
+                raise RuntimeError(f"{text!r} is not a single token for this tokenizer.")
+            cache[text] = int(token_ids[0])
+        return cache[text]
+
+    def _allowed_tokens_bias(self, token_ids: tuple[int, ...]):
+        """A full-vocabulary bias that leaves only token_ids possible; cached, so that its device copy is made once."""
+        cache = self.__dict__.setdefault("_allowed_tokens_biases", {})
+        if token_ids not in cache:
+            bias = torch.full((int(self.model.config.vocab_size),), float(qwen35_text.QWEN35_PROMPT_SUPPRESS_LOGITS_BIAS), dtype=torch.float32)
+            bias[list(token_ids)] = 0
+            cache[token_ids] = bias
+        return cache[token_ids]
 
     def _close_exhausted_thought(self, budget_tokens: int) -> None:
         self._append_action_suffix(f"\n{assistant_thought_budget_update(budget_tokens)}\n</think>")
 
-    def generate_action(self, phase: str, seed: int | None, do_sample: bool, temperature: float | None, top_p: float | None, top_k: int | None, thinking_enabled: bool, stop_requested=None, stream_callback=None, stream_interval_seconds: float = 1.0, continuing_response: bool = False, apply_repetition_penalty: bool = True, remaining_action_tokens: int | None = None, resume_action: bool = False, pause_requested=None) -> AssistantDecodeResult:
-        seq, action = self.start_generation_action(phase=phase, seed=seed, do_sample=do_sample, temperature=temperature, top_p=top_p, top_k=top_k, thinking_enabled=thinking_enabled, continuing_response=continuing_response, apply_repetition_penalty=apply_repetition_penalty, remaining_action_tokens=remaining_action_tokens, resume_action=resume_action)
+    def generate_action(self, phase: str, seed: int | None, do_sample: bool, temperature: float | None, top_p: float | None, top_k: int | None, thinking_enabled: bool, stop_requested=None, stream_callback=None, stream_interval_seconds: float = 1.0, continuing_response: bool = False, apply_repetition_penalty: bool = True, remaining_action_tokens: int | None = None, resume_action: bool = False, pause_requested=None, allowed_token_ids: tuple[int, ...] | None = None) -> AssistantDecodeResult:
+        seq, action = self.start_generation_action(phase=phase, seed=seed, do_sample=do_sample, temperature=temperature, top_p=top_p, top_k=top_k, thinking_enabled=thinking_enabled, continuing_response=continuing_response, apply_repetition_penalty=apply_repetition_penalty, remaining_action_tokens=remaining_action_tokens, resume_action=resume_action, allowed_token_ids=allowed_token_ids)
         stop_token_ids = {int(token_id) for token_id in getattr(self.model, "_prompt_enhancer_stop_token_ids", []) or [] if int(token_id) >= 0}
         speculative = bool(getattr(self.model, "_prompt_enhancer_speculative_decoding", False))
-        boundary_markers = ["</think>"] if action.phase == "thought" else ["<tool_call>", *(["<think>"] if thinking_enabled else [])] if action.phase == "statement" else ["</tool_call>"]
+        boundary_markers = self.chat_format.boundary_markers(action.phase, thinking_enabled)
         boundary_token_sequences = []
         for marker in boundary_markers:
             marker_token_ids = self.tokenizer.encode(marker, add_special_tokens=False)
@@ -1420,7 +1671,7 @@ class Qwen35AssistantRuntime:
                     boundary_token_ids.add(int(marker_token_ids[0]))
             seq.speculative_stop_token_ids = boundary_token_ids
         stream_emitter = ThrottledStreamEmitter(stream_interval_seconds) if callable(stream_callback) else None
-        raw_text = self.tokenizer.decode(seq.completion_token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        raw_text = self.decode_completion(seq)
         baseline_close_think = len(re.findall(r"</think>", raw_text, flags=re.IGNORECASE))
         baseline_open_think = len(re.findall(r"<think>", raw_text, flags=re.IGNORECASE))
         baseline_open_tool = len(re.findall(r"<tool_call>", raw_text, flags=re.IGNORECASE))
@@ -1428,11 +1679,12 @@ class Qwen35AssistantRuntime:
         boundary_tail_tokens = list(seq.completion_token_ids[-boundary_tail_size:]) if boundary_tail_size else []
         telemetry_baseline = self._speculative_telemetry(seq)
         decode_telemetry = self._start_decode_telemetry(seq, f"action={action.phase}")
+        runaway_checked = action.generated_tokens
 
         def finish(stop_reason: str, stop_token_id: int | None = None, current_text: str | None = None) -> AssistantDecodeResult:
             decode_started = time.perf_counter() if decode_telemetry is not None and current_text is None else 0.0
             if current_text is None:
-                current_text = self.tokenizer.decode(seq.completion_token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+                current_text = self.decode_completion(seq)
             decode_seconds = time.perf_counter() - decode_started if decode_started else 0.0
             stream_started = time.perf_counter() if decode_telemetry is not None and stream_emitter is not None else 0.0
             stream_callback_called = False
@@ -1452,6 +1704,7 @@ class Qwen35AssistantRuntime:
             llm = self._get_live_llm()
             if len(seq.token_ids) >= int(llm.config.max_model_len):
                 return finish("context_limit")
+            _reserve_context(llm, len(seq.token_ids))
             scheduler_started = time.perf_counter() if decode_telemetry is not None else 0.0
             try:
                 scheduled, is_prefill = llm.scheduler.schedule()
@@ -1481,7 +1734,7 @@ class Qwen35AssistantRuntime:
             boundary_candidate = canonical_boundary or ">" in probe_text or action.phase == "tool" and "}" in probe_text
             stream_due = stream_emitter is not None and stream_emitter.is_due()
             if boundary_candidate or stream_due:
-                raw_text = self.tokenizer.decode(seq.completion_token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+                raw_text = self.decode_completion(seq)
             decode_seconds = time.perf_counter() - decode_started if decode_telemetry is not None else 0.0
             stream_started = time.perf_counter() if decode_telemetry is not None and stream_due else 0.0
             stream_callback_called = False
@@ -1501,6 +1754,21 @@ class Qwen35AssistantRuntime:
                     stop_reason = "thought_start"
             if stop_reason is None and any(int(token_id) in stop_token_ids for token_id in sampled_tokens):
                 stop_reason = "tool_call" if action.phase == "tool" else "stop_token"
+            if stop_reason is None and action.generated_tokens - runaway_checked >= 128:  # every phase: an answer or a thought can loop too
+                runaway_checked = action.generated_tokens
+                if not (boundary_candidate or stream_due):
+                    raw_text = self.decode_completion(seq)
+                if repeated := repeated_tail(raw_text):  # said in the console, for the user's report: a model or a state that gives such text is a fault to find
+                    model_file = os.path.basename(str(getattr(self.model, "_prompt_enhancer_vllm_model_path", "") or "")) or type(self.model).__name__
+                    tqdm.write(f"[Deepy] The {RUNAWAY_PHASE_WORDS[action.phase]} kept repeating {ascii(repeated[0][-60:])} ({repeated[1]} times, {action.generated_tokens} tokens) and was stopped. Model: {model_file}. Please report this line with your WanGP version.")
+                if repeated and action.phase == "tool":
+                    stop_reason = "tool_repetition"
+                elif repeated and action.phase == "thought":
+                    seq = self._trim_repeated_thought(seq, repeated)
+                    self._append_action_suffix(_THOUGHT_REPETITION_SUFFIX)
+                    return finish("thought_repetition")
+                elif repeated:  # the answer is shown and kept with one copy of what it repeated; the context is rendered again from it
+                    return finish("statement_repetition", last_token_id, _cut_repeated_answer(raw_text, repeated))
             parse_seconds = time.perf_counter() - parse_started if decode_telemetry is not None else 0.0
             self._update_decode_telemetry(decode_telemetry, seq, emitted_tokens, runner_seconds, scheduler_seconds, postprocess_seconds, decode_seconds, parse_seconds, stream_seconds, stream_emitter is not None, stream_callback_called)
             if stop_reason is not None:
@@ -1510,7 +1778,7 @@ class Qwen35AssistantRuntime:
             self._close_exhausted_thought(self.action_budget(action.phase))
             return finish("thought_budget_exhausted")
         if action.phase == "tool":
-            raw_text = self.tokenizer.decode(seq.completion_token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+            raw_text = self.decode_completion(seq)
             if not validate_tool_call_structure(raw_text) and has_complete_tool_call(raw_text):
                 return finish("tool_call", current_text=raw_text)
             return finish("tool_budget_exhausted", current_text=raw_text)
@@ -1525,7 +1793,7 @@ class Qwen35AssistantRuntime:
         speculative = bool(getattr(self.model, "_prompt_enhancer_speculative_decoding", False))
         if speculative:
             seq.speculative_stop_token_ids = stop_token_ids
-        boundary_token_ids = self.tokenizer.encode("</tool_call>", add_special_tokens=False)
+        boundary_token_ids = self.tokenizer.encode(self.chat_format.tool_close, add_special_tokens=False)
         if torch.is_tensor(boundary_token_ids):
             boundary_token_ids = boundary_token_ids.tolist()
         boundary_token_ids = tuple(int(token_id) for token_id in boundary_token_ids)
@@ -1541,7 +1809,7 @@ class Qwen35AssistantRuntime:
             nonlocal raw_text
             decode_started = time.perf_counter() if decode_telemetry is not None and current_text is None else 0.0
             if current_text is None:
-                current_text = self.tokenizer.decode(seq.completion_token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+                current_text = self.decode_completion(seq)
             raw_text = current_text
             decode_seconds = time.perf_counter() - decode_started if decode_started else 0.0
             stream_started = time.perf_counter() if decode_telemetry is not None and stream_emitter is not None else 0.0
@@ -1562,6 +1830,7 @@ class Qwen35AssistantRuntime:
             llm = self._get_live_llm()
             if len(seq.token_ids) >= int(llm.config.max_model_len):
                 return finish("context_limit")
+            _reserve_context(llm, len(seq.token_ids))
             scheduler_started = time.perf_counter() if decode_telemetry is not None else 0.0
             try:
                 scheduled, is_prefill = llm.scheduler.schedule()
@@ -1591,7 +1860,7 @@ class Qwen35AssistantRuntime:
             boundary_candidate = canonical_boundary or ">" in probe_text or "}" in probe_text
             stream_due = stream_emitter is not None and stream_emitter.is_due()
             if boundary_candidate or stream_due:
-                raw_text = self.tokenizer.decode(seq.completion_token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+                raw_text = self.decode_completion(seq)
             decode_seconds = time.perf_counter() - decode_started if decode_telemetry is not None else 0.0
             stream_started = time.perf_counter() if decode_telemetry is not None and stream_due else 0.0
             stream_callback_called = False
@@ -1607,7 +1876,7 @@ class Qwen35AssistantRuntime:
             if stop_reason is not None:
                 return finish(stop_reason, last_token_id, current_text=raw_text)
         seq.max_tokens = existing_completion_tokens + requested_segment_tokens
-        raw_text = self.tokenizer.decode(seq.completion_token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        raw_text = self.decode_completion(seq)
         return finish("max_tokens", token_count=requested_segment_tokens, current_text=raw_text)
 
     def snapshot_context(self, previous: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -1625,15 +1894,13 @@ class Qwen35AssistantRuntime:
             saved_tokens = previous["sequence"]["token_ids"]
             if seq.token_ids[:len(saved_tokens)] == saved_tokens:
                 reuse_tokens = max(0, len(saved_tokens) - 1)
+            elif len(seq.token_ids) < len(saved_tokens) and saved_tokens[:len(seq.token_ids)] == seq.token_ids:
+                # The shortened context after a rewind still owns the same prefix pages.
+                reuse_tokens = max(0, len(seq.token_ids) - 1)
         reuse_blocks = reuse_tokens // llm.config.kvcache_block_size
         if reuse_blocks and previous["sequence"]["block_table"][:reuse_blocks] != seq.block_table[:reuse_blocks]:
             reuse_tokens = reuse_blocks = 0
-        ranges = []
-        for block_id in seq.block_table:
-            if ranges and ranges[-1][1] == block_id:
-                ranges[-1] = (ranges[-1][0], block_id + 1)
-            else:
-                ranges.append((block_id, block_id + 1))
+        ranges = _page_ranges(seq.block_table)
         snapshot = {
             "context_id": seq._assistant_context_id,
             "max_model_len_hint": getattr(getattr(self.model, "_prompt_enhancer_vllm_engine", None), "_max_model_len_hint", None),
@@ -1655,6 +1922,8 @@ class Qwen35AssistantRuntime:
                 "repetition_penalty": None if seq.repetition_penalty is None else float(seq.repetition_penalty),
                 "predictive_penalty": bool(seq.predictive_penalty),
                 "repetition_penalty_start": int(seq.repetition_penalty_start),
+                "overlay_slot": int(seq.overlay_slot),
+                "ring_high": int(seq.ring_high),
             },
             "block_manager": {
                 "block_size": int(llm.scheduler.block_manager.block_size),
@@ -1669,10 +1938,13 @@ class Qwen35AssistantRuntime:
                 "hash_to_block_id": {int(hash_key): int(block_id) for hash_key, block_id in llm.scheduler.block_manager.hash_to_block_id.items()},
                 "free_block_ids": [int(block_id) for block_id in llm.scheduler.block_manager.free_block_ids],
                 "used_block_ids": [int(block_id) for block_id in llm.scheduler.block_manager.used_block_ids],
+                "free_overlay_slots": [int(slot) for slot in llm.scheduler.block_manager.free_overlay_slots],
             },
-            "kv_cache": snapshot_cache(runner.kv_cache, ranges, axis=2, previous=None if previous is None else previous["kv_cache"], reuse=reuse_blocks),
-            "kv_cache_scales": None if not hasattr(runner, "kv_cache_scales") else snapshot_cache(runner.kv_cache_scales, ranges, axis=2, previous=None if previous is None else previous["kv_cache_scales"], reuse=reuse_blocks),
+            "kv_tensors": {name: snapshot_cache(tensor, ranges, axis=axis, previous=None if previous is None else previous["kv_tensors"][name], reuse=reuse_blocks)
+                           for name, (tensor, axis) in runner.kv_snapshot_items().items()},
+            "kv_overlay": runner.snapshot_overlay(seq),
             "linear_states": self._snapshot_linear_states(),
+            "position_states": self._snapshot_position_states(),
             "speculative_state": runner.snapshot_speculative_state(seq.seq_id, previous=None if previous is None else previous["speculative_state"], reuse_tokens=reuse_tokens) if bool(getattr(self.model, "_prompt_enhancer_speculative_decoding", False)) else None,
             "generation_state": {
                 "sampling": self.snapshot_sampling_state(),
@@ -1693,26 +1965,48 @@ class Qwen35AssistantRuntime:
         seq = self._get_active_sequence()
         if seq is None:
             return None
+        if context_snapshot is not None:
+            return dict(rewind_state_from_snapshot(context_snapshot), token_ids=list(seq.token_ids))
         llm = self._get_live_llm()
         runner = llm.model_runner
         speculative_state = None
         if bool(getattr(self.model, "_prompt_enhancer_speculative_decoding", False)):
-            if context_snapshot is None:
-                speculative_state = runner.snapshot_speculative_rewind_state(seq.seq_id)
-            else:
-                saved = context_snapshot["speculative_state"]
-                speculative_state = {"mtp_cache_length": saved["mtp_cache"]["seq_length"], "draft": saved["draft"], "pending": saved["pending"]}
+            speculative_state = runner.snapshot_speculative_rewind_state(seq.seq_id)
         return {
             "context_id": seq._assistant_context_id,
             "token_ids": [int(token_id) for token_id in seq.token_ids],
             "num_prompt_tokens": int(seq.num_prompt_tokens),
             "num_cached_tokens": int(seq.num_cached_tokens),
             "block_table": [int(block_id) for block_id in seq.block_table],
-            "linear_states": context_snapshot["linear_states"] if context_snapshot is not None else self._snapshot_linear_states(),
+            "linear_states": self._snapshot_linear_states(),
+            "position_states": self._snapshot_position_states(),
             "speculative_state": speculative_state,
         }
 
-    def restore_rewind_state(self, snapshot: dict[str, Any]) -> None:
+    def restore_checkpoint_prefix(self, state, parked, tokens):
+        """Try live pages first, then the parked prefix. A miss is replayed by Deepy."""
+        seq = self._get_active_sequence()
+        offset, blocks = state["offset"], state["block_table"]
+        def matches(ids, table):
+            return ids[:offset] == tokens and table[:len(blocks)] == blocks
+        live = seq is not None and seq._assistant_context_id == state["context_id"] and matches(seq.token_ids, seq.block_table)
+        if not live:
+            if parked is None or parked["context_id"] != state["context_id"]:
+                return False
+            saved = parked["sequence"]
+            if not matches(saved["token_ids"], saved["block_table"]):
+                return False
+            try:
+                self.restore_snapshot(_parked_rewind_prefix(parked, state))
+            except torch.OutOfMemoryError:
+                raise
+            except (RuntimeError, ValueError, KeyError) as exc:
+                self._log(f"Checkpoint pages unavailable, replaying the prompt: {exc}")
+                return False
+        self.restore_rewind_state(dict(state, token_ids=tokens), states_loaded=not live)
+        return True
+
+    def restore_rewind_state(self, snapshot: dict[str, Any], *, states_loaded=False) -> None:
         llm = self._get_live_llm()
         runner = llm.model_runner
         seq = self._get_active_sequence()
@@ -1725,6 +2019,12 @@ class Qwen35AssistantRuntime:
             raise RuntimeError("Assistant live context no longer contains the semantic-boundary prefix.")
         block_manager = llm.scheduler.block_manager
         kept_block_table = [int(block_id) for block_id in snapshot["block_table"]]
+        if seq.block_table[:len(kept_block_table)] != kept_block_table:
+            raise RuntimeError("The live KV pages no longer match the checkpoint.")
+        linear_modules = self._get_linear_state_modules()
+        linear_states = snapshot["linear_states"]
+        if len(linear_modules) != len(linear_states):
+            raise RuntimeError("Assistant semantic-boundary recurrent state layout changed.")
         for block_id in reversed(seq.block_table[len(kept_block_table):]):
             block = block_manager.blocks[int(block_id)]
             block.ref_count -= 1
@@ -1744,14 +2044,15 @@ class Qwen35AssistantRuntime:
                 del block_manager.hash_to_block_id[tail.hash]
             tail.hash = -1
             tail.token_ids = []
-        linear_modules = self._get_linear_state_modules()
-        linear_states = snapshot["linear_states"]
-        if len(linear_modules) != len(linear_states):
-            raise RuntimeError("Assistant semantic-boundary recurrent state layout changed.")
-        with torch.inference_mode():
-            for module, saved_state in zip(linear_modules, linear_states):
-                module.conv_state_buffer.copy_(saved_state["conv"])
-                module.recurrent_state_buffer.copy_(saved_state["recurrent"])
+        # A quantized cache's rolling overlay may contain rows from the discarded
+        # future. The next pass refills it from the retained KV body, as on a prefix hit.
+        seq.ring_high = 0
+        if not states_loaded:
+            with torch.inference_mode():
+                for module, saved_state in zip(linear_modules, linear_states):
+                    module.conv_state_buffer.copy_(saved_state["conv"])
+                    module.recurrent_state_buffer.copy_(saved_state["recurrent"])
+                self._restore_position_states(snapshot.get("position_states"))
         speculative_state = snapshot.get("speculative_state")
         if speculative_state is not None:
             runner.restore_speculative_rewind_state(seq.seq_id, speculative_state)
@@ -1788,21 +2089,28 @@ class Qwen35AssistantRuntime:
         runner = llm.model_runner
         if not hasattr(runner, "kv_cache"):
             raise RuntimeError("Assistant runtime has no KV cache to restore into.")
-        kv_cache = snapshot.get("kv_cache")
-        if kv_cache is None or kv_cache["shape"] != tuple(runner.kv_cache.shape):
-            saved_shape = None if kv_cache is None else kv_cache["shape"]
-            live_shape = tuple(int(x) for x in runner.kv_cache.shape)
-            self._log(f"Assistant KV cache snapshot mismatch saved_shape={saved_shape} live_shape={live_shape}")
+        saved_block_manager = snapshot["block_manager"]
+        capacity = len(saved_block_manager["blocks"])
+        growing = bool(getattr(llm.config, "kv_cache_initial_tokens", 0))
+        if growing and capacity > llm.config.num_kvcache_blocks:
+            runner.call("grow_kv_cache", capacity, ())  # snapshot replaces all pages after reset
+        saved_tensors = snapshot.get("kv_tensors") or {}
+        live_tensors = runner.kv_snapshot_items()
+        def fits(name, tensor, axis):
+            shape = list(tensor.shape)
+            if growing and capacity <= shape[axis]:
+                shape[axis] = capacity  # a smaller snapshot can be restored into a runtime already grown
+            return tuple(saved_tensors[name]["shape"]) == tuple(shape)
+        if set(saved_tensors) != set(live_tensors) or any(not fits(name, tensor, axis) for name, (tensor, axis) in live_tensors.items()):
+            saved_shapes = {name: saved["shape"] for name, saved in saved_tensors.items()}
+            live_shapes = {name: tuple(int(x) for x in tensor.shape) for name, (tensor, _axis) in live_tensors.items()}
+            self._log(f"Assistant KV cache snapshot mismatch saved_shape={saved_shapes} live_shape={live_shapes}")
             raise RuntimeError("Assistant KV cache snapshot shape does not match current runtime.")
         with torch.inference_mode():
             from shared.llm_engines.snapshot_cache import restore_cache
 
-            restore_cache(runner.kv_cache, kv_cache)
-            if hasattr(runner, "kv_cache_scales"):
-                kv_cache_scales = snapshot.get("kv_cache_scales")
-                if kv_cache_scales is None or kv_cache_scales["shape"] != tuple(runner.kv_cache_scales.shape):
-                    raise RuntimeError("Assistant KV cache scale snapshot does not match current runtime.")
-                restore_cache(runner.kv_cache_scales, kv_cache_scales)
+            for name, (tensor, _axis) in live_tensors.items():
+                restore_cache(tensor, saved_tensors[name])
         linear_modules = self._get_linear_state_modules()
         linear_states = snapshot.get("linear_states", [])
         if len(linear_modules) != len(linear_states):
@@ -1815,8 +2123,8 @@ class Qwen35AssistantRuntime:
                     raise RuntimeError("Assistant linear-state snapshot tensor shape mismatch.")
                 module.conv_state_buffer.copy_(saved_conv)
                 module.recurrent_state_buffer.copy_(saved_recurrent)
-        saved_block_manager = snapshot["block_manager"]
-        llm.scheduler.block_manager = BlockManager(len(saved_block_manager["blocks"]), int(saved_block_manager["block_size"]))
+            self._restore_position_states(snapshot.get("position_states"))
+        llm.scheduler.block_manager = BlockManager(len(saved_block_manager["blocks"]), int(saved_block_manager["block_size"]), _kv_overlay_slots(llm.config))
         for block, saved_block in zip(llm.scheduler.block_manager.blocks, saved_block_manager["blocks"]):
             block.ref_count = int(saved_block["ref_count"])
             block.hash = int(saved_block["hash"])
@@ -1824,6 +2132,9 @@ class Qwen35AssistantRuntime:
         llm.scheduler.block_manager.hash_to_block_id = {int(hash_key): int(block_id) for hash_key, block_id in saved_block_manager["hash_to_block_id"].items()}
         llm.scheduler.block_manager.free_block_ids = deque(int(block_id) for block_id in saved_block_manager["free_block_ids"])
         llm.scheduler.block_manager.used_block_ids = set(int(block_id) for block_id in saved_block_manager["used_block_ids"])
+        if growing:
+            llm.scheduler.block_manager.grow(llm.config.num_kvcache_blocks)
+        llm.scheduler.block_manager.free_overlay_slots = deque(int(slot) for slot in saved_block_manager.get("free_overlay_slots", []))
         saved_seq = snapshot["sequence"]
         restored_seq = Sequence([int(token_id) for token_id in saved_seq["token_ids"]], SamplingParams(max_tokens=int(saved_seq["max_tokens"]), ignore_eos=bool(saved_seq["ignore_eos"])))
         restored_seq._assistant_context_id = snapshot["context_id"]
@@ -1840,6 +2151,10 @@ class Qwen35AssistantRuntime:
         restored_seq.repetition_penalty = None if saved_seq["repetition_penalty"] is None else float(saved_seq["repetition_penalty"])
         restored_seq.predictive_penalty = bool(saved_seq["predictive_penalty"])
         restored_seq.repetition_penalty_start = int(saved_seq["repetition_penalty_start"])
+        restored_seq.overlay_slot = int(saved_seq.get("overlay_slot", -1))
+        restored_seq.ring_high = int(saved_seq.get("ring_high", 0))
+        with torch.inference_mode():
+            runner.restore_overlay(restored_seq, snapshot.get("kv_overlay"))
         restored_seq.logits_processor = None
         restored_seq.logits_processor_update_state = None
         llm.scheduler.waiting.clear()

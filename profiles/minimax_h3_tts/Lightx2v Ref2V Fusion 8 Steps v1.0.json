@@ -1,0 +1,10 @@
+{
+    "activated_loras": [
+        "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/loras/minimax_h3_lightx2v_ref2v_turbo_fusion_8step_v1.0_lite_r32_bf16.safetensors"
+    ],
+    "loras_multipliers": "1.0",
+    "num_inference_steps": 8,
+    "guidance_scale": 1,
+    "flow_shift": 12,
+    "sample_solver": "euler"
+}

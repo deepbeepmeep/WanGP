@@ -14,6 +14,7 @@ from diffusers.models.modeling_utils import ModelMixin
 from diffusers.models.normalization import AdaLayerNormSingle
 from diffusers.utils import BaseOutput, is_torch_version
 from diffusers.utils import logging
+from mmgp import runtime
 from torch import nn
 from safetensors import safe_open
 from .attention import BasicTransformerBlock, reshape_hidden_states, restore_hidden_states_shape
@@ -179,7 +180,7 @@ class Transformer3DModel(ModelMixin, ConfigMixin):
             return None
         num_layers = len(self.transformer_blocks)
         mask = torch.ones(
-            (num_layers, batch_size * num_conds), device=self.device, dtype=self.dtype
+            (num_layers, batch_size * num_conds), device=runtime.execution_device(self), dtype=self.dtype
         )
         for block_idx in skip_block_list:
             mask[block_idx, ptb_index::num_conds] = 0

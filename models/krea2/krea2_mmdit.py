@@ -2,6 +2,7 @@ import math
 from dataclasses import dataclass
 
 import torch
+from mmgp import cuda_graphs
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
@@ -9,6 +10,7 @@ from torch import Tensor
 
 from shared import attention_kit
 from shared.attention import pay_attention
+from shared.kernels import ops
 from shared.utils.lora_mapping import convert_lora_keys
 
 
@@ -22,15 +24,9 @@ def rope(pos: Tensor, dim: int, theta: float = 1e4, ntk: float = 1.0) -> Tensor:
 
 
 def _apply_rope_inplace(x: Tensor, freqs: Tensor) -> Tensor:
-    freqs = freqs[:, None, :, :, :]
-    cos = freqs[..., 0, 0].to(x.dtype)
-    sin = freqs[..., 1, 0].to(x.dtype)
-    x_pair = x.reshape(*x.shape[:-1], -1, 2)
-    x0 = x_pair[..., 0].clone()
-    x1 = x_pair[..., 1]
-    x_pair[..., 0].mul_(cos).sub_(x1 * sin)
-    x_pair[..., 1].mul_(cos).add_(x0 * sin)
-    return x
+    """RoPE of x (batch, heads, tokens, head_dim) in place, channels paired (2i, 2i + 1), cos / sin of freqs in x's dtype."""
+    freqs = freqs[:, None]
+    return ops.paired_rope_(x, freqs[..., 0, 0].to(x.dtype), freqs[..., 1, 0].to(x.dtype), interleaved=True)
 
 
 def _norm_rope_(query, key, qknorm, freqs):
@@ -39,6 +35,13 @@ def _norm_rope_(query, key, qknorm, freqs):
     for tensor, norm in ((query, qknorm.qnorm), (key, qknorm.knorm)):
         if tensor is not None:
             attention_kit.rows_(tensor, lambda part, first, last: _norm_rope_rows(norm.forward(part), None if freqs is None else freqs[:, first:last]))
+
+
+def _norm_rope_quant(query, key, qknorm, freqs, core, settings):
+    """attention_kit fused_quant: the staged Sage 2 quantization of q and/or k with their zero-centered QKNorm (scale + 1 in the scale's
+    dtype, as RMSNorm.forward) and RoPE (freqs (batch, tokens, pairs, 2, 2) viewed with a head axis)."""
+    norms = [None if tensor is None else (norm.scale + 1, norm.eps) for tensor, norm in ((query, qknorm.qnorm), (key, qknorm.knorm))]
+    return ops.split_half_norm_rope_quant_(query, key, None if freqs is None else freqs.unsqueeze(2), *norms, core, settings, interleaved=True)
 
 
 def _norm_rope_rows(x: Tensor, freqs: Tensor | None) -> Tensor:
@@ -136,13 +139,8 @@ def attention(
     return out
 
 
-def key_padding_mask(mask: Tensor) -> Tensor:
-    return mask.unsqueeze(1).unsqueeze(2)
-
-
-def modulate_inplace(x_list: list[Tensor], scale: Tensor, shift: Tensor):
-    x = x_list[0]
-    x.mul_(scale.add_(1)).add_(shift)
+def key_padding_mask(mask: Tensor | None) -> Tensor | None:
+    return None if mask is None else mask[:, None, None, :]
 
 
 def temb(t: Tensor, dim: int, period: float = 1e4, tfactor: float = 1e3, device: torch.device = None, dtype: torch.dtype = None) -> Tensor:
@@ -238,10 +236,8 @@ class RMSNorm(nn.Module):
         else:
             x = x_list
             del x_list
-        dtype = x.dtype
-        out = F.rms_norm(x, (self.features,), eps=self.eps, weight=(self.scale + 1.0))
-        del x
-        return out.to(dtype)
+        x_list, x = [x], None
+        return ops.zero_center_rms_norm(x_list, self.scale, self.eps, offset_in_weight_dtype=True)
 
 
 class QKNorm(nn.Module):
@@ -269,32 +265,11 @@ class SwiGLU(nn.Module):
         self.features = features
         self.mlpdim = mlpdim
 
-    def forward(self, x: Tensor | list[Tensor]) -> Tensor:
-        if isinstance(x, list):
-            x_ = x[0]
-            x.clear()
-            x = x_
-        seq_len = x.shape[-2]
-        chunk_size = 0 if seq_len <= 1024 else max(128, min(seq_len, seq_len * self.features // max(2 * self.mlpdim, 1)))
-        if chunk_size == 0:
-            gate = F.silu(self.gate(x))
-            up = self.up(x)
-            del x
-            gate.mul_(up)
-            del up
-            return self.down(gate)
-        out = x.new_empty(*x.shape[:-1], self.features)
-        for start in range(0, seq_len, chunk_size):
-            chunk = x.narrow(-2, start, min(chunk_size, seq_len - start))
-            gate = F.silu(self.gate(chunk))
-            up = self.up(chunk)
-            gate.mul_(up)
-            del up
-            chunk_out = self.down(gate)
-            out.narrow(-2, start, chunk_out.shape[-2]).copy_(chunk_out)
-            del chunk, gate, chunk_out
-        del x
-        return out
+    def forward(self, x_list: list[Tensor], residual: Tensor | None = None, gate: Tensor | None = None) -> Tensor:
+        """The shared chunked FFN of the activation handed off in x_list: in place, or added to residual scaled by gate (batch, 1,
+        features) when given."""
+        segments = None if gate is None else ops.gate_segments(gate, residual.shape[0], residual.shape[1])
+        return ops.mlp(x_list, self.gate, self.down, "swiglu", up=self.up, residual=residual, segments=segments)
 
 
 class Attention(nn.Module):
@@ -328,8 +303,10 @@ class Attention(nn.Module):
             qkv = None
             out = attention_kit.qkv_attention(x_list, self.wq, self.wk, self.wv, self.heads, self.headdim,
                                               lambda query, key, group: _norm_rope_(query, key, self.qknorm, freqs),
-                                              kv_heads=self.kvheads, attention_mask=None if mask is None else mask.transpose(1, 2)).flatten(2)
-            out.mul_(gate.sigmoid_())
+                                              fused_quant=lambda query, key, group, core, settings: _norm_rope_quant(query, key, self.qknorm, freqs, core, settings),
+                                              kv_heads=self.kvheads, attention_mask=None if mask is None else mask.transpose(1, 2),
+                                              sol3_prefix_tokens=txt_len or 0).flatten(2)
+            ops.sigmoid_gate_(out, [gate])
             del gate
             return self.wo(out)
         if isinstance(qkv, list):
@@ -360,10 +337,9 @@ class Attention(nn.Module):
         q = k = v = None
         out = attention(qkv_list, mask=mask, gqa=self.gqa, txt_len=txt_len, NAG=NAG, neg_k=neg_k, neg_v=neg_v, neg_mask=neg_mask)
         neg_k = neg_v = neg_mask = None
-        gate = F.sigmoid(self.gate(qkv))
+        gate_list = [self.gate(qkv)]
         del qkv
-        out.mul_(gate)
-        del gate
+        ops.sigmoid_gate_(out, gate_list)
         return self.wo(out)
 
 
@@ -377,9 +353,7 @@ class LastLayer(nn.Module):
     def forward(self, x: Tensor | list[Tensor], tvec: Tensor) -> Tensor:
         scale, shift = self.modulation(tvec)
         x_list = x if isinstance(x, list) else [x]
-        x_list = [self.norm.forward(x_list)]
-        modulate_inplace(x_list, scale, shift)
-        return self.linear(x_list.pop())
+        return self.linear(ops.norm_scale_shift(x_list, self.norm, scale, shift))
 
 
 class TextFusionBlock(nn.Module):
@@ -395,10 +369,7 @@ class TextFusionBlock(nn.Module):
         attn_out = self.attn(x_list, mask=mask)
         x.add_(attn_out)
         del attn_out
-        x_list = [self.postnorm(x)]
-        mlp_out = self.mlp(x_list)
-        x.add_(mlp_out)
-        del mlp_out
+        self.mlp([self.postnorm(x)], residual=x)
         return x
 
 
@@ -446,22 +417,14 @@ class SingleStreamBlock(nn.Module):
         neg_mask: Tensor | None = None,
     ) -> Tensor:
         prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
-        x_list = [self.prenorm(x)]
-        modulate_inplace(x_list, prescale, preshift)
+        x_list = [ops.norm_scale_shift([x], self.prenorm, prescale, preshift)]
         if NAG is not None:
-            neg_context = self.prenorm(neg_context)
-            neg_context.mul_(prescale).add_(preshift)
+            neg_context = ops.norm_scale_shift([neg_context], self.prenorm, prescale, preshift)
         attn_out = self.attn(x_list, freqs, mask, txt_len=txt_len, NAG=NAG, neg_context=neg_context, neg_mask=neg_mask)
         neg_context = neg_mask = None
-        attn_out.mul_(pregate)
-        x.add_(attn_out)
+        ops.gated_residual_(x, [attn_out], pregate)
         del attn_out
-        x_list = [self.postnorm(x)]
-        modulate_inplace(x_list, postscale, postshift)
-        mlp_out = self.mlp(x_list)
-        mlp_out.mul_(postgate)
-        x.add_(mlp_out)
-        del mlp_out
+        self.mlp([ops.norm_scale_shift([x], self.postnorm, postscale, postshift)], residual=x, gate=postgate)
         return x
 
 
@@ -549,7 +512,7 @@ class SingleStreamDiT(nn.Module):
         self.last = LastLayer(config.features, config.patch, config.channels)
         self.tproj = nn.Sequential(nn.GELU(approximate="tanh"), nn.Linear(config.features, config.features * 6))
 
-    def prepare_context(self, context: Tensor | list[Tensor], mask: Tensor, output_len: int | None = None) -> Tensor | None:
+    def prepare_context(self, context: Tensor | list[Tensor], mask: Tensor | None, output_len: int | None = None) -> Tensor | None:
         self.txtfusion._interrupt = getattr(self, "_interrupt", False)
         if isinstance(context, list):
             context_ = context[0]
@@ -557,13 +520,14 @@ class SingleStreamDiT(nn.Module):
             context = context_
         else:
             context = context.clone()
-        valid_mask = mask[:, : context.shape[1]]
+        valid_mask = None if mask is None else mask[:, : context.shape[1]]
         txtmask = key_padding_mask(valid_mask)
         context = self.txtfusion(context, mask=txtmask)
         if context is None:
             return None
         context = self.txtmlp(context)
-        context.masked_fill_(~valid_mask.unsqueeze(-1), 0)
+        if valid_mask is not None:
+            context.masked_fill_(~valid_mask.unsqueeze(-1), 0)
         if output_len is not None and context.shape[1] < output_len:
             context = F.pad(context, (0, 0, 0, output_len - context.shape[1]))
         return context
@@ -572,18 +536,12 @@ class SingleStreamDiT(nn.Module):
         t = self.tmlp(temb(t, self.config.tdim, device=t.device, dtype=t.dtype))
         return t, self.tproj(t)
 
-    def _build_stream(self, img: Tensor, context: Tensor, pos: Tensor, mask: Tensor, freqs: Tensor | None = None):
+    def _build_stream(self, img: Tensor, context: Tensor, pos: Tensor, mask: Tensor | None, freqs: Tensor | None = None):
         txtlen, imglen = context.shape[1], img.shape[1]
         combined = img.new_empty(img.shape[0], txtlen + imglen, img.shape[-1])
         combined[:, :txtlen].copy_(context)
         combined[:, txtlen:].copy_(img)
         del context
-        fulllen = combined.shape[1]
-        padlen = (-fulllen) % 256
-        if padlen > 0:
-            combined = F.pad(combined, (0, 0, 0, padlen))
-            mask = F.pad(mask, (0, padlen), value=False)
-            pos = F.pad(pos, (0, 0, 0, padlen))
         mask = key_padding_mask(mask)
         if freqs is None:
             freqs = self.posemb(pos)
@@ -606,26 +564,28 @@ class SingleStreamDiT(nn.Module):
         img = self.first(img)
         combined, txtlen, imglen, freqs, mask = self._build_stream(img, context, pos, mask)
         del img, context, pos
-        for block in self.blocks:
-            combined = block(combined, tvec, freqs, mask, txt_len=txtlen, NAG=NAG, neg_context=neg_context, neg_mask=neg_mask)
-            if getattr(self, "_interrupt", False):
-                return None
-            self.txtfusion._interrupt = getattr(self, "_interrupt", False)
+        with cuda_graphs.scope():
+            for block in self.blocks:
+                combined = block(combined, tvec, freqs, mask, txt_len=txtlen, NAG=NAG, neg_context=neg_context, neg_mask=neg_mask)
+                if getattr(self, "_interrupt", False):
+                    return None
+                self.txtfusion._interrupt = getattr(self, "_interrupt", False)
         target_len = imglen if target_len is None else target_len
         return self.last([combined[:, txtlen + imglen - target_len : txtlen + imglen]], t)
 
-    def forward_cfg(self, img: Tensor, context: Tensor, uncond_context: Tensor, t: Tensor, tvec: Tensor, pos: Tensor, uncond_pos: Tensor, mask: Tensor, uncond_mask: Tensor, target_len: int | None = None) -> tuple[Tensor | None, Tensor | None]:
+    def forward_cfg(self, img: Tensor, context: Tensor, uncond_context: Tensor, t: Tensor, tvec: Tensor, pos: Tensor, uncond_pos: Tensor, mask: Tensor | None, uncond_mask: Tensor | None, target_len: int | None = None) -> tuple[Tensor | None, Tensor | None]:
         img = self.first(img)
         share_freqs = pos.shape == uncond_pos.shape
         combined, txtlen, imglen, freqs, mask = self._build_stream(img, context, pos, mask)
         uncond_combined, uncond_txtlen, uncond_imglen, uncond_freqs, uncond_mask = self._build_stream(img, uncond_context, uncond_pos, uncond_mask, freqs=freqs if share_freqs else None)
         del img, context, uncond_context, pos, uncond_pos
-        for block in self.blocks:
-            combined = block(combined, tvec, freqs, mask)
-            if getattr(self, "_interrupt", False):
-                return None, None
-            uncond_combined = block(uncond_combined, tvec, uncond_freqs, uncond_mask)
-            if getattr(self, "_interrupt", False):
-                return None, None
+        with cuda_graphs.scope():
+            for block in self.blocks:
+                combined = block(combined, tvec, freqs, mask, txt_len=txtlen)
+                if getattr(self, "_interrupt", False):
+                    return None, None
+                uncond_combined = block(uncond_combined, tvec, uncond_freqs, uncond_mask, txt_len=uncond_txtlen)
+                if getattr(self, "_interrupt", False):
+                    return None, None
         target_len = imglen if target_len is None else target_len
         return self.last([combined[:, txtlen + imglen - target_len : txtlen + imglen]], t), self.last([uncond_combined[:, uncond_txtlen + uncond_imglen - target_len : uncond_txtlen + uncond_imglen]], t)

@@ -1,19 +1,16 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+from models.help_shared import merge_help
+from .help import OMNIVOICE_HELP
 import os
 import re
 
 import torch
 
-from shared.deepy.transcription import (
-    WHISPER_MEDIUM_CONFIG_FILENAME,
-    WHISPER_MEDIUM_FOLDER,
-    WHISPER_MEDIUM_REPO,
-    WHISPER_MEDIUM_WEIGHTS_FILENAME,
-    _load_whisper_medium,
-)
+from shared.deepy.assets import whisper_download_def
 from shared.mps import mps_device_or
 from shared.utils import files_locator as fl
 
-from .omnivoice.pipeline import (
+from .omnivoice.settings import (
     OMNIVOICE_ASSET_DIR,
     OMNIVOICE_AUDIO_TOKENIZER_DIR,
     OMNIVOICE_AUDIO_TOKENIZER_WEIGHTS,
@@ -27,7 +24,6 @@ from .omnivoice.pipeline import (
     is_omnivoice_voice_instruction,
     normalize_omnivoice_voice_instruction,
 )
-from .omnivoice.modeling_omnivoice import _resolve_instruct
 from .omnivoice.utils.voice_design import _INSTRUCT_VALID_EN, _INSTRUCT_VALID_ZH, _ZH_RE
 from .prompt_enhancers import TTS_MONOLOGUE_PROMPT, TTS_QWEN3_DIALOGUE_PROMPT
 
@@ -45,10 +41,6 @@ OMNIVOICE_AUDIO_TOKENIZER_FILES = [
     "config.json",
     "preprocessor_config.json",
     OMNIVOICE_AUDIO_TOKENIZER_WEIGHTS,
-]
-OMNIVOICE_WHISPER_FILES = [
-    WHISPER_MEDIUM_CONFIG_FILENAME,
-    WHISPER_MEDIUM_WEIGHTS_FILENAME,
 ]
 OMNIVOICE_LANGUAGE_CHOICES = [
     ("Auto", "auto"),
@@ -139,6 +131,7 @@ def _read_omnivoice_text_input(value):
 
 
 def _validate_omnivoice_instruction(instruction, target_text):
+    from .omnivoice.modeling_omnivoice import _resolve_instruct  # here: the model code is heavy to import
     try:
         _resolve_instruct(instruction, use_zh=bool(target_text and _ZH_RE.search(target_text)))
     except ValueError as error:
@@ -193,21 +186,6 @@ Speaker 2: Exact words spoken in the second reference audio.
 Speaker 3: Exact words spoken in the third reference audio.
 ```
 """
-
-
-def _detach_whisper_alignment_heads(whisper_model):
-    alignment_heads = getattr(whisper_model, "alignment_heads", None)
-    if alignment_heads is not None and getattr(alignment_heads, "layout", None) == torch.sparse_coo:
-        whisper_model._buffers.pop("alignment_heads", None)
-        object.__setattr__(whisper_model, "alignment_heads", alignment_heads)
-
-
-def _load_omnivoice_whisper_medium():
-    whisper_model = _load_whisper_medium(torch.device("cpu"))
-    _detach_whisper_alignment_heads(whisper_model)
-    whisper_model.eval().requires_grad_(False)
-    whisper_model._model_dtype = torch.float32
-    return whisper_model
 
 
 def _get_omnivoice_model_def():
@@ -268,11 +246,7 @@ def _get_omnivoice_download_def():
             "sourceFolderList": [OMNIVOICE_ASSET_DIR, OMNIVOICE_AUDIO_TOKENIZER_DIR],
             "fileList": [OMNIVOICE_TOKENIZER_FILES, OMNIVOICE_AUDIO_TOKENIZER_FILES],
         },
-        {
-            "repoId": WHISPER_MEDIUM_REPO,
-            "sourceFolderList": [WHISPER_MEDIUM_FOLDER],
-            "fileList": [OMNIVOICE_WHISPER_FILES],
-        }
+        whisper_download_def(),
     ]
 
 
@@ -299,7 +273,7 @@ class family_handler:
 
     @staticmethod
     def query_model_def(base_model_type, model_def):
-        return {**_get_omnivoice_model_def(), "device_explicit": True}
+        return merge_help({**_get_omnivoice_model_def(), "device_explicit": True}, OMNIVOICE_HELP)
 
     @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
@@ -320,7 +294,6 @@ class family_handler:
         submodel_no_list=None,
         text_encoder_filename=None,
         profile=0,
-        lm_decoder_engine="legacy",
         **kwargs,
     ):
         from .omnivoice.pipeline import OmniVoicePipeline
@@ -332,12 +305,9 @@ class family_handler:
             device=mps_device_or(torch.device("cpu")),
             dtype=dtype or torch.bfloat16,
         )
-        whisper_model = _load_omnivoice_whisper_medium()
-        pipeline.set_whisper_model(whisper_model)
         pipe = {
             "transformer": pipeline.model,
             "audio_tokenizer": pipeline.audio_tokenizer,
-            "whisper": whisper_model,
         }
 
         if save_quantized and weights_path:

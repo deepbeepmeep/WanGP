@@ -437,7 +437,7 @@ The Prompt Enhancer can use a local model on the WanGP machine or the same exter
 
 ### Where It Is Enabled
 
-Open **Configuration > Prompt Enhancer / Deepy**, then select **Prompt Enhancer / Deepy LLM Engine**.
+Open **Configuration > Deepy / Prompt Enhancer**, then select **Deepy / Prompt Enhancer LLM Engine**.
 
 That global configuration decides:
 
@@ -463,8 +463,10 @@ Depending on your configuration, it either:
 | **Florence 2 + Llama Joy 8B** | Produces richer local rewriting than the 3B option but uses more memory. | Use when you prefer this writing style and do not need Deepy Prime. |
 | **Qwen3.5 VL Abliterated 4B** | Handles text and images in one local model with relatively low memory use. | Recommended local starting point for most users. |
 | **Qwen3.5 VL Abliterated 9B** | Better instruction following and richer prompts than 4B, with higher VRAM/RAM use. | Use when quality matters and it fits comfortably beside your generation model. |
-| **Qwen3.8 VL Uncensored 9B** | Instruction following close to the 27B in about a third of its memory, with less general knowledge, longer thinking and weaker image understanding. It supports Deepy Prime. | Use for Deepy Prime or quality prompts on GPUs with about 8 to 12 GB of VRAM. |
-| **Qwen3.8 VL Uncensored 27B** | Strongest local understanding and rewriting, but much heavier to load and run. It supports Deepy Prime. | Use for quality-first work and complex visual instructions on high-memory systems. |
+| **Qwen3.8 VL Uncensored 27B** | Strongest local understanding and rewriting, but much heavier to load and run. It supports Deepy Prime. | Use for quality-first work and complex visual instructions on high-memory systems; on GPUs with less than 16 GB of VRAM, choose one of its Bonsai PTQ1_0 quantizations (2.0 or 2.5). |
+| **Qwen3.8 VL Flash-Next 125B** | The largest local model, kept mostly in RAM and on the drive with what the text needs in VRAM. It supports Deepy Prime. | Use on a PC with about 64 GB of RAM and a fast SSD (an 80 GB download). |
+| **Inkling 2 Mini VL Uncensored** | A fast, uncensored local model for text and images that follows system instructions closely and reads text inside pictures. The default NVFP4 text checkpoint is about 20 GB. The GSQ-RCO Q2_K_XL text checkpoint is 9.98 GB and uses the same vision tower and optional DSpark drafter. Both support Deepy Prime. | Choose Q2_K_XL for 12 GB VRAM, or NVFP4 for original precision. |
+| **Qwen4 35B-A3B VL** | Flash-Next's architecture at 35B parameters (3B per token): fast, close to Flash-Next on agent tasks, whole in the VRAM of a 24 GB GPU, about two thirds of its experts in VRAM on a 16 GB one. It supports Deepy Prime; it is not uncensored. | Use for fast, capable local work on GPUs with 16 GB of VRAM or more (a 33 GB download). |
 | **Codex** | Uses the selected external Codex model and does not occupy WanGP's local GPU memory. | Use when you already have Codex configured and want strong remote instruction following. |
 | **Claude Code** | Uses the selected external Claude model and does not occupy WanGP's local GPU memory. | Use when Claude is your preferred writing/reasoning provider. |
 | **OpenCode** | Connects through OpenCode to its configured provider, including supported cloud or local OpenAI-compatible services. | Use when you need provider flexibility or already manage models through OpenCode. |
@@ -511,7 +513,7 @@ She steps onto the dimly lit stage, spotlight cutting through haze. "Welcome guy
 
 ### Images And Window Commands During Enhancement
 
-Local Qwen enhancement can use all Reference Images together with the current Start Image, End Image, and Control Image where supported. You can refer to them in your prompt as `Image reference no 1`, `start image`, `end image`, and `Control Image`. When the first reference is selected as the main image, it is named `Main Ref. Image`; subsequent references keep their numbers. Injected references also have a time label, such as `Image reference no 2 (Frame 2s/15s)`; a reference at the window's endpoint is identified as `end image`. Florence-based enhancers use one image caption per prompt.
+Local Qwen enhancement and remote LLMs can use all Reference Images together with the current Start Image, End Image, and Control Image where supported; a remote LLM receives the images of each prompt with their names. You can refer to them in your prompt as `Image reference no 1`, `start image`, `end image`, and `Control Image`. When the first reference is selected as the main image, it is named `Main Ref. Image`; subsequent references keep their numbers. Injected references also have a time label, such as `Image reference no 2 (Frame 2s/15s)`; a reference at the window's endpoint is identified as `end image`. Florence-based enhancers use one image caption per prompt.
 
 When continuing a video, its last retained frame (after source trimming) is available to the enhancer as `start image`. `[/new_shot]` omits this visual anchor.
 
@@ -534,7 +536,7 @@ For Qwen3.8:
 - **GGUF IQ3_S** provides the recommended balance of quality and memory for most local Qwen3.8 users.
 - **GGUF Q2** has the lowest memory use and the greatest quality loss. Use it only when Q3 or Q4 cannot fit.
 
-The shared **Configuration > Performance > Language Models Decoder Engine** can accelerate supported local Qwen engines. **Auto** is recommended. CUDA Graph and vLLM can be much faster but load the whole language model into VRAM; vLLM also requires Triton and Flash Attention 2. Use the PyTorch option for maximum compatibility.
+The local Qwen engines always run at the fastest speed your installation allows: WanGP uses CUDA graphs and every accelerated kernel that is installed (Triton, FlashAttention 2, the GGUF kernels), with no setting to choose. Installing Triton and FlashAttention 2 makes them faster. When the language model does not fit in VRAM beside your other needs, WanGP keeps as many of its layers in VRAM as fit and streams the others from RAM: responses are slower, but they still work. **Configuration > Performance > Language Models CPU Compute** makes this case faster: the CPU processes the layers left in RAM while the model writes. **Auto** (default) lets the CPU help when it is faster on your PC, which with the Reserved RAM that these models borrow while they write (Memory Profile 0, which they always use) answers about twice as fast. See the Deepy guide for details. The audio and music models that use a language model work the same way, each optimization used wherever it is supported.
 
 ### Speculative Decoding (MTP)
 
@@ -542,7 +544,10 @@ Speculative decoding can make supported local Qwen text generation faster by pre
 
 - **Auto** is recommended. It normally enables acceleration with at least 12 GB VRAM for Qwen3.5 9B or 24 GB for Qwen3.8 27B.
 - **Disabled** saves the additional VRAM and is appropriate when the generation model needs that memory.
-- **2, 3, or 4 draft tokens** allows manual tuning. More draft tokens are not always faster; start with 2 and compare repeated prompts if you want to tune it.
+- **A method with Number of Tokens on Auto** keeps that method on and lets WanGP choose the draft count for your model and GPU.
+- **A method with a fixed Number of Tokens** allows manual tuning. More draft tokens are not always faster; compare repeated prompts if you want to tune it.
+
+Inkling 2 Mini shows its own drafter, **DSpark**, as its method: with **Number of Tokens** on **Auto** it uses 0 to 7 draft tokens per prediction, by what they bring on your GPU (several on code and structured text, few or none on long prose).
 
 Qwen3.5 4B and the Florence/Llama engines do not support this option. Quantization, speculative decoding, local sampling controls, and local VRAM-loading controls are hidden when an external engine is selected because the external provider owns its runtime behavior.
 
@@ -711,7 +716,7 @@ Use this only when you know exactly what format you want. It is powerful, but ea
 
 ## Think Mode
 
-With local Qwen3.5- and Qwen3.8-based prompt enhancers, WanGP can show a `Think` checkbox. External engines use their configured model and reasoning-effort controls instead.
+With local Qwen3.5-, Qwen3.8- and Inkling 2-based prompt enhancers, WanGP can show a `Think` checkbox. External engines use their configured model and reasoning-effort controls instead.
 
 Practical use:
 
@@ -795,7 +800,7 @@ If your line-processing mode is set to add each new line as a new request, WanGP
 - If you want several separate prompt ideas queued at once, choose `Each New Line Will Add a new ... Request to the Generation Queue`.
 - If `Match images and text prompts` fails, the number of images and prompts must match cleanly.
 - If `@` or `@@` seems ignored, the Prompt Enhancer is probably disabled or not used for that run.
-- If an external engine cannot be saved, enable **Deepy Prime** and complete that engine's setup in **Configuration > Prompt Enhancer / Deepy**.
+- If an external engine cannot be saved, enable **Deepy Prime** and complete that engine's setup in **Configuration > Deepy / Prompt Enhancer**.
 - If remote enhancement cannot inspect an image, confirm that the selected provider/model accepts images and that the external tool is authenticated.
 - If you do not want prompts or visual inputs to leave the machine, select a local engine instead of Codex, Claude Code, or a cloud-backed OpenCode provider.
 

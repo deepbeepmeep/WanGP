@@ -1,3 +1,4 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Shared adapter format helpers for LoRA and linear LoKr checkpoints.
 
 ``convert_lora_keys`` changes names only by default. Linear model loaders can
@@ -73,8 +74,9 @@ def compose_linear_lokr_factors(state_dict):
     return state_dict
 
 
-def convert_lora_keys(state_dict, module_names, target="wangp", fused_split_map=None, split_linear_modules_map=None, *, compose_lokr=False):
-    """Normalize adapter names, optionally composing linear LoKr factors for loading."""
+def convert_lora_keys(state_dict, module_names, target="wangp", fused_split_map=None, split_linear_modules_map=None,
+                      *, compose_lokr=False, module_aliases=None):
+    """Normalize adapter names. Optional module aliases map source names to native module names."""
     if target not in ("wangp", "diffusers", "kohya"):
         raise ValueError(f"Unknown LoRA naming format: {target}")
     if compose_lokr:
@@ -91,6 +93,8 @@ def convert_lora_keys(state_dict, module_names, target="wangp", fused_split_map=
             for split in spec["mapped_modules"]:
                 if name == split or name.endswith("." + split):
                     module_names.add(name[:-len(split)] + fused)
+    aliases = module_aliases or {}
+    module_names.update(aliases)
     encoded = {}
     for name in module_names:
         key = name.replace(".", "_")
@@ -100,8 +104,13 @@ def convert_lora_keys(state_dict, module_names, target="wangp", fused_split_map=
     result = {}
     suffixes = (".lora_A.weight", ".lora_B.weight", ".lora_down.weight", ".lora_up.weight", ".alpha", ".dora_scale", ".lokr_w1", ".lokr_w2")
     suffixes += tuple("." + suffix for suffix in _DECOMPOSED_LOKR)
+    if aliases:
+        # Full-weight adapter differences can target the same aliases as the factors.
+        suffixes += (".diff", ".diff_b")
     for key, value in state_dict.items():
         normalized = key.replace(".lora.", ".lora_").replace(".default.weight", ".weight")
+        if normalized.endswith((".lora_A", ".lora_B")):
+            normalized += ".weight"
         suffix = next((suffix for suffix in suffixes if normalized.endswith(suffix)), None)
         if suffix is None:
             result[key] = value
@@ -113,9 +122,16 @@ def convert_lora_keys(state_dict, module_names, target="wangp", fused_split_map=
                 raise ValueError(f"Unknown Kohya LoRA module: {encoded_name}")
             module = encoded[encoded_name]
         else:
-            for prefix in ("base_model.model.", "model.diffusion_model.", "diffusion_model.", "transformer."):
-                if module.startswith(prefix):
-                    module = module[len(prefix):]
+            # A checkpoint can genuinely have a child named "transformer".
+            # Strip serialization wrappers only until an actual target is found.
+            while module not in module_names:
+                for prefix in ("base_model.model.", "model.diffusion_model.", "diffusion_model.", "transformer."):
+                    if module.startswith(prefix):
+                        module = module[len(prefix):]
+                        break
+                else:
+                    break
+        module = aliases.get(module, module)
         if target == "kohya":
             suffix = suffix.replace(".lora_A.", ".lora_down.").replace(".lora_B.", ".lora_up.")
             destination = "lora_unet_" + module.replace(".", "_") + suffix

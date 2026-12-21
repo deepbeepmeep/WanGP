@@ -10,8 +10,10 @@ from typing import Optional
 
 import numpy as np
 import torch
+from mmgp import runtime
 from omegaconf import OmegaConf
 
+from shared.utils.cancellation import weak_callback
 from shared.utils import files_locator as fl
 
 from .infer_v2 import IndexTTS2
@@ -72,27 +74,21 @@ class IndexTTS2Pipeline:
         device: Optional[torch.device] = None,
         gpt_weights_path: Optional[str | Path] = None,
         show_load_logs: bool = False,
-        lm_decoder_engine: Optional[str] = None,
+        lm_features=None,
         architecture: str = "index_tts2",
     ) -> None:
         self._interrupt = False
         self._early_stop = False
         self.device = device or torch.device("cpu")
         self.show_load_logs = bool(show_load_logs)
-        self.lm_decoder_engine = str(lm_decoder_engine or "legacy").strip().lower()
+        self.lm_features = lm_features  # the LM decoder optimizations (LMFeatures)
         self.architecture = str(architecture)
         self.is_v25 = self.architecture == "index_tts25"
-        if self.lm_decoder_engine == "cudagraph":
-            self.lm_decoder_engine = "cg"
-        if self.lm_decoder_engine not in ("legacy", "cg", "vllm"):
-            self.lm_decoder_engine = "legacy"
         self.ckpt_root = Path(ckpt_root) if ckpt_root is not None else Path(fl.get_download_location())
         self.gpt_weights_path = Path(gpt_weights_path) if gpt_weights_path is not None else None
         self.model_dir = self._resolve_model_dir()
         cfg_path = self._resolve_config_path()
         runtime_cfg_path = self._build_runtime_cfg(cfg_path)
-        use_accel_engine = self.lm_decoder_engine in ("cg", "vllm")
-        allow_vllm_kernels = self.lm_decoder_engine == "vllm"
 
         device_str = str(self.device)
         if device_str == "cuda":
@@ -105,23 +101,22 @@ class IndexTTS2Pipeline:
             device=device_str,
             use_cuda_kernel=False,
             use_deepspeed=False,
-            use_accel=use_accel_engine,
+            use_accel=lm_features.graphs,
             use_torch_compile=False,
             show_load_logs=self.show_load_logs,
-            lm_decoder_engine=self.lm_decoder_engine,
-            force_no_flash2=bool(_FORCE_NO_FLASH2 or (not allow_vllm_kernels)),
-            accel_allow_vllm_kernels=allow_vllm_kernels,
+            cuda_graphs=lm_features.graphs,
+            force_no_flash2=bool(_FORCE_NO_FLASH2 or not lm_features.flash),
+            accel_allow_triton_kernels=lm_features.triton,
         )
-        engine = self.lm_decoder_engine
         flash_status = "n/a"
         backend = "n/a"
-        if engine in ("cg", "vllm"):
+        if lm_features.graphs:
             if getattr(self.model.gpt, "accel_engine", None) is None:
                 flash_status = "disabled"
             else:
                 flash_status = "on" if getattr(self.model.gpt, "accel_flash2_available", False) else "off(sdpa)"
                 backend = str(getattr(self.model.gpt, "accel_kernel_mode", "sdpa"))
-        print(f"[IndexTTS2] LM Engine='{engine}', flash2={flash_status}, backend={backend}")
+        print(f"[IndexTTS2] LM: {lm_features.describe()}; flash2={flash_status}, backend={backend}")
         self.sample_rate = 22050
         self._mark_model_dtypes()
 
@@ -251,6 +246,9 @@ class IndexTTS2Pipeline:
 
     def _early_stop_requested(self) -> bool:
         return bool(self._early_stop)
+
+    def _generation_stop_requested(self) -> bool:
+        return self._abort_requested() or self._early_stop_requested()
 
     def request_early_stop(self) -> None:
         self._early_stop = True
@@ -563,7 +561,7 @@ class IndexTTS2Pipeline:
                 )
         self._interrupt = False
         self._early_stop = False
-        self.model.abort_checker = lambda: self._abort_requested() or self._early_stop_requested()
+        self.model.abort_checker = weak_callback(self._generation_stop_requested)
 
         text = _read_text_or_file(input_prompt, "Prompt").strip()
         if len(text) == 0:
@@ -800,7 +798,7 @@ class IndexTTS2Pipeline:
                         collected_segment_payloads[-1]["pause_after_ms"] = pause_after_ms
                     seg_payloads.clear()
                     del seg_payloads, segment_output
-                    gc.collect()
+                    runtime.collect_if_needed()
                     if reached_duration_limit:
                         break
             except RuntimeError as exc:
@@ -829,14 +827,14 @@ class IndexTTS2Pipeline:
                 collected_vc_targets = self.model.synthesize_from_segment_payloads(collected_segment_payloads, verbose=False)
                 collected_segment_payloads.clear()
                 del collected_segment_payloads
-                gc.collect()
+                runtime.collect_if_needed()
                 self.model._release_runtime_gpu_caches()
                 _set_progress_phase("Generating waveform")
                 output = self.model.synthesize_from_vc_targets(collected_vc_targets, interval_silence=0, verbose=False)
                 if isinstance(collected_vc_targets, list):
                     collected_vc_targets.clear()
                 del collected_vc_targets
-                gc.collect()
+                runtime.collect_if_needed()
                 self.model._release_runtime_gpu_caches()
             except RuntimeError as exc:
                 if _ABORT_ERROR in str(exc) or self._abort_requested():
@@ -988,7 +986,7 @@ class IndexTTS2Pipeline:
                     collected_segment_payloads[-1]["pause_after_ms"] = pause_after_ms
                 seg_payloads.clear()
                 del seg_payloads, segment_output
-                gc.collect()
+                runtime.collect_if_needed()
                 if reached_duration_limit:
                     break
         except RuntimeError as exc:
@@ -1017,14 +1015,14 @@ class IndexTTS2Pipeline:
             collected_vc_targets = self.model.synthesize_from_segment_payloads(collected_segment_payloads, verbose=False)
             collected_segment_payloads.clear()
             del collected_segment_payloads
-            gc.collect()
+            runtime.collect_if_needed()
             self.model._release_runtime_gpu_caches()
             _set_progress_phase("Generating waveform")
             output = self.model.synthesize_from_vc_targets(collected_vc_targets, interval_silence=0, verbose=False)
             if isinstance(collected_vc_targets, list):
                 collected_vc_targets.clear()
             del collected_vc_targets
-            gc.collect()
+            runtime.collect_if_needed()
             self.model._release_runtime_gpu_caches()
         except RuntimeError as exc:
             if _ABORT_ERROR in str(exc) or self._abort_requested():

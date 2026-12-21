@@ -1,3 +1,7 @@
+# Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+from models.help_shared import merge_help
+from models.moss_image import mossfet
+from .infos import flux_help
 import torch
 import gradio as gr
 from PIL import Image
@@ -5,7 +9,7 @@ from shared.utils import files_locator as fl
 from shared.utils.hf import build_hf_url
 
 def test_flux2(base_model_type):
-    return base_model_type in ["flux2_dev", "pi_flux2", "flux2_klein_4b", "flux2_klein_9b"]
+    return base_model_type in ["flux2_dev", "pi_flux2", "flux2_klein_4b", "flux2_klein_9b", "flux2_klein_9b_kv"]
 
 
 def get_text_encoder_name(base_model_type, text_encoder_quantization):
@@ -13,9 +17,9 @@ def get_text_encoder_name(base_model_type, text_encoder_quantization):
         if text_encoder_quantization == "int8":
             return "qwen3_quanto_bf16_int8.safetensors"
         return "qwen3_bf16.safetensors"
-    if base_model_type == "flux2_klein_9b":
+    if base_model_type in ("flux2_klein_9b", "flux2_klein_9b_kv"):
         if text_encoder_quantization == "int8":
-            return "qwen3_8b_quanto_bf16_int8.safetensors"
+            return "qwen3_8b_int8_convrot.safetensors" if base_model_type == "flux2_klein_9b_kv" else "qwen3_8b_quanto_bf16_int8.safetensors"
         return "qwen3_8b_bf16.safetensors"
     if text_encoder_quantization == "int8":
         return "mistral3_small_quanto_bf16_int8.safetensors" if test_flux2(base_model_type) else "T5_xxl_1.1_enc_quanto_bf16_int8.safetensors"
@@ -31,6 +35,7 @@ class family_handler():
             "pi_flux2",
             "flux2_klein_4b",
             "flux2_klein_9b",
+            "flux2_klein_9b_kv",
             "flux_chroma",
             "flux_chroma_radiance",
             "flux_dev_kontext",
@@ -55,11 +60,13 @@ class family_handler():
             "pi_flux2": "flux",
             "flux2_klein_4b": "flux",
             "flux2_klein_9b": "flux",
+            "flux2_klein_9b_kv": "flux",
         }
 
         models_comp_map = {
                     "flux": ["flux2_dev", "pi_flux2", "flux2_klein_4b", "flux2_klein_9b", "flux_chroma", "flux_chroma_radiance", "flux_dev_kontext", "flux_dev_umo", "flux_dev_uso", "flux_schnell", "flux_dev_kontext_dreamomni2" ]
                     }
+        models_comp_map["flux"].append("flux2_klein_9b_kv")
         return models_eqv_map, models_comp_map
     @staticmethod
     def query_model_def(base_model_type, model_def):
@@ -67,7 +74,8 @@ class family_handler():
         flux_dev = base_model_type == "flux"
         pi_flux2 = base_model_type == "pi_flux2"
         flux2_klein_4b = base_model_type == "flux2_klein_4b"
-        flux2_klein_9b = base_model_type == "flux2_klein_9b"
+        flux2_klein_kv = base_model_type == "flux2_klein_9b_kv"
+        flux2_klein_9b = base_model_type in ("flux2_klein_9b", "flux2_klein_9b_kv")
         flux2_klein = flux2_klein_4b or flux2_klein_9b
         flux2 = flux_model.startswith("flux2") or pi_flux2
         flux_schnell = flux_model == "flux-schnell"
@@ -83,7 +91,8 @@ class family_handler():
             "no_negative_prompt" :  flux_chroma or flux_chroma_radiance,
             "flux-model": flux_model,
             "flux2": flux2,
-            "device_explicit": base_model_type in ("flux", "flux_schnell", "flux2_klein_4b", "flux2_klein_9b", "flux2_dev", "flux_chroma_radiance", "flux_dev_uso", "pi_flux2"),
+            "device_explicit": base_model_type in ("flux", "flux_schnell", "flux2_klein_4b", "flux2_klein_9b", "flux2_klein_9b_kv", "flux2_dev", "flux_chroma_radiance", "flux_dev_uso", "pi_flux2"),
+            "cuda_graphs": ["transformer"],
         }
         if flux_chroma or flux_chroma_radiance:
             extra_model_def["guidance_max_phases"] = 1
@@ -132,7 +141,7 @@ class family_handler():
                     text_encoder_repo = "DeepBeepMeep/Flux2"
                     text_encoder_urls = [
                         build_hf_url(text_encoder_repo, text_encoder_folder, "qwen3_8b_bf16.safetensors"),
-                        build_hf_url(text_encoder_repo, text_encoder_folder, "qwen3_8b_quanto_bf16_int8.safetensors"),
+                        build_hf_url(text_encoder_repo, text_encoder_folder, "qwen3_8b_int8_convrot.safetensors" if flux2_klein_kv else "qwen3_8b_quanto_bf16_int8.safetensors"),
                     ]
                 extra_model_def["text_encoder_type"] = "qwen3"
                 extra_model_def["text_encoder_URLs"] = text_encoder_urls
@@ -226,11 +235,18 @@ class family_handler():
         if pi_flux2:
             extra_model_def["piflow"] = True
 
+        if flux2_klein_kv:
+            extra_model_def.update(NAG=False, no_negative_prompt=True, guidance_max_phases=0, profiles_dir=["flux2_klein_9b_kv"],
+                                   vae_filename=mossfet.ENCODER)
+            for key in ("infos", "prompt_infos", "deepy_infos", "deepy_prompt_infos"):
+                del extra_model_def[key]
+
         extra_model_def["fit_into_canvas_image_refs"] = 0
         if not flux_chroma_radiance:
             extra_model_def["tiny_vae_architecture"] = "flux2_klein_4b" if flux2 else "flux"
 
-        return extra_model_def
+        definition = merge_help(extra_model_def, flux_help(base_model_type, {**extra_model_def, **model_def}))
+        return mossfet.with_choice(definition) if flux2 else definition
 
 
     @staticmethod
@@ -277,6 +293,8 @@ class family_handler():
 
     @staticmethod
     def get_lora_dir(base_model_type):
+        if base_model_type == "flux2_klein_9b_kv":
+            return "flux2_klein_9b_kv"
         if base_model_type == "flux2_klein_4b":
             return "flux2_klein_4b"
         if base_model_type == "flux2_klein_9b":
@@ -286,8 +304,17 @@ class family_handler():
         return "flux"
 
     @staticmethod
+    def query_retired_files(model_type):
+        """Checkpoints that earlier releases of a model type downloaded and its current definition no longer names (Models Manager
+        lists them with the model, to delete them)."""
+        return {
+            "flux2_klein_4b": ["flux-2-klein-4b_bf16.safetensors"],
+            "flux2_klein_9b": ["flux-2-klein-9b_bf16.safetensors"],
+        }.get(model_type, [])
+
+    @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
-        if base_model_type in ["flux2_klein_4b", "flux2_klein_9b"]:
+        if base_model_type in ["flux2_klein_4b", "flux2_klein_9b", "flux2_klein_9b_kv"]:
             if base_model_type == "flux2_klein_4b":
                 text_encoder_folder = "Qwen3"
                 text_encoder_repo = "DeepBeepMeep/Z-Image"
@@ -297,29 +324,11 @@ class family_handler():
 
             tokenizer_files = ["config.json", "generation_config.json", "added_tokens.json", "chat_template.jinja", "merges.txt", "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json", "vocab.json"]
 
-            ret = [
-                {
-                    "repoId": text_encoder_repo,
-                    "sourceFolderList": [text_encoder_folder],
-                    "fileList": [tokenizer_files],
-                },
-                {
-                    "repoId": "DeepBeepMeep/Flux2",
-                    "sourceFolderList": [""],
-                    "fileList": [["flux2_vae.safetensors"]],
-                },
-            ]
+            ret = [{"repoId": text_encoder_repo, "sourceFolderList": [text_encoder_folder], "fileList": [tokenizer_files]}]
         elif test_flux2(base_model_type):
-            ret = [
-                {
-                "repoId": "DeepBeepMeep/Flux2",
-                "sourceFolderList": ["mistral3small", ""],
-                "fileList": [
-                    [ "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "processor_config.json", "config.json", "preprocessor_config.json", "chat_template.jinja", ],
-                    [ "flux2_vae.safetensors", ],
-                ],
-                }
-            ]
+            tokenizer_files = ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "processor_config.json",
+                               "config.json", "preprocessor_config.json", "chat_template.jinja"]
+            ret = [{"repoId": "DeepBeepMeep/Flux2", "sourceFolderList": ["mistral3small"], "fileList": [tokenizer_files]}]
         else:
             ret = [
                 {  
@@ -357,6 +366,12 @@ class family_handler():
                     "fileList" : [ ["Qwen2.5-VL-7B-DreamOmni2_quanto_bf16_int8.safetensors", "merges.txt", "tokenizer_config.json", "config.json", "vocab.json", "video_preprocessor_config.json", "preprocessor_config.json", "chat_template.jinja"] ]
                     }]
             
+        if test_flux2(base_model_type):
+            if (model_def or {}).get("mossfet"):
+                ret.extend(mossfet.files(model_def))
+            else:
+                folder, _, name = (mossfet.ENCODER if base_model_type == "flux2_klein_9b_kv" else "flux2_vae.safetensors").rpartition("/")
+                ret.append({"repoId": "DeepBeepMeep/Flux2", "sourceFolderList": [folder], "fileList": [[name]]})
         return ret
 
     @staticmethod
@@ -416,9 +431,10 @@ class family_handler():
         flux_kontext = flux_model == "flux-dev-kontext"
         flux_kontext_dreamomni2 = flux_model == "flux-dev-kontext-dreamomni2"
         flux2 = flux_model.startswith("flux2")
-        flux2_klein = base_model_type in ["flux2_klein_4b", "flux2_klein_9b"]
+        flux2_klein = base_model_type in ["flux2_klein_4b", "flux2_klein_9b", "flux2_klein_9b_kv"]
 
         ui_defaults.update({
+            "image_mode": 1,
             "embedded_guidance_scale":  2.5,
         })
 

@@ -1,12 +1,11 @@
 # Copyright 2025 Alibaba Z-Image Team and The HuggingFace Team. All rights reserved.
-##### Enjoy this spagheti VRAM optimizations done by DeepBeepMeep !
-# I am sure you are a nice person and as you copy this code, you will give me officially proper credits:
-# Please link to https://github.com/deepbeepmeep/Wan2GP and @deepbeepmeep on twitter  
+# Modifications Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 import math
 from typing import List, Optional, Tuple
 
 import torch
+from mmgp import cuda_graphs
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
@@ -131,9 +130,8 @@ class Attention(nn.Module):
     def forward(self, h_list: list, freqs_cis: torch.Tensor, NAG= None) -> torch.Tensor:
         """Compute self-attention with RoPE. h_list is cleared to free memory early."""
         if NAG is None:
-            out = attention_kit.qkv_attention(h_list, self.to_q, self.to_k, self.to_v, self.n_heads, self.head_dim,
-                                              lambda query, key, group: self._norm_rope_(query, key, freqs_cis))
-            return self.to_out(out.flatten(2, 3))
+            return attention_kit.qkv_attention(h_list, self.to_q, self.to_k, self.to_v, self.n_heads, self.head_dim,
+                                               lambda query, key, group: self._norm_rope_(query, key, freqs_cis), out_proj=self.to_out[0])
         h = h_list.pop()
         query = self.to_q(h)
         key = self.to_k(h)
@@ -404,6 +402,8 @@ class RopeEmbedder:
 
 
 class ZImageTransformer2DModel(nn.Module):
+    _cuda_graph_towers = ("noise_refiner", "context_refiner")
+
     def preprocess_loras(self, model_type, sd):
         first = next(iter(sd), None)
         if first is None:
@@ -536,6 +536,8 @@ class ZImageTransformer2DModel(nn.Module):
             ]
         )
         self.t_embedder = TimestepEmbedder(min(dim, ADALN_EMBED_DIM), mid_size=1024)
+        # It holds no weights itself: its lock keeps MMGP from rounding `t * t_scale` (computed in FP32 below) to BF16 before the FP32 sinusoid
+        self.t_embedder._lock_dtype = torch.float32
         self.cap_embedder = nn.Sequential(
             RMSNorm(cap_feat_dim, eps=norm_eps),
             nn.Linear(cap_feat_dim, dim, bias=True),
@@ -1104,21 +1106,22 @@ class ZImageTransformer2DModel(nn.Module):
                 ctrl_seqlens_list.append(ctrl_seqlens[0])
                 x_batch = cap_embedded_ref = control_ctx_input = None
 
-        # Noise refiner
-        for layer in self.noise_refiner:
-            for i, x_i in enumerate(embedded_x_list):
-                kwargs = dict(
-                    attn_mask=per_sample_kwargs[i]["x_attn_mask"],
-                    freqs_cis=per_sample_kwargs[i]["x_freqs"],
-                    adaln_input=adaln_input,
-                )
-                if control_V2:  # v2 control
-                    # kwargs["hints"] = refiner_hints_tuple_list[i]
-                    kwargs["hints"] = refiner_hints_tuple_list[i]
-                    kwargs["hints_kwargs"] = refiner_hints_kwargs_list[i]                        
-                    kwargs["context_scale"] = control_context_scale
-                embedded_x_list[i] = layer(x_i, **kwargs)
-                x_i = None
+        with cuda_graphs.scope():
+            # Noise refiner
+            for layer in self.noise_refiner:
+                for i, x_i in enumerate(embedded_x_list):
+                    kwargs = dict(
+                        attn_mask=per_sample_kwargs[i]["x_attn_mask"],
+                        freqs_cis=per_sample_kwargs[i]["x_freqs"],
+                        adaln_input=adaln_input,
+                    )
+                    if control_V2:  # v2 control
+                        # kwargs["hints"] = refiner_hints_tuple_list[i]
+                        kwargs["hints"] = refiner_hints_tuple_list[i]
+                        kwargs["hints_kwargs"] = refiner_hints_kwargs_list[i]                        
+                        kwargs["context_scale"] = control_context_scale
+                    embedded_x_list[i] = layer(x_i, **kwargs)
+                    x_i = None
 
         if control_V2:
             # finish processing v2 control hints
@@ -1157,14 +1160,15 @@ class ZImageTransformer2DModel(nn.Module):
             NAG["cap_embed_len"] = neg_cap_embedded.shape[1]
             neg_feats =  None
 
-        for layer in self.context_refiner:
-            for i, cap_i in enumerate(cap_embedded_list):
-                cap_embedded_list[i] = layer(
-                    cap_i,
-                    attn_mask=per_sample_kwargs[i]["cap_attn_mask"],
-                    freqs_cis=per_sample_kwargs[i]["cap_freqs"],
-                )
-                cap_i = None
+        with cuda_graphs.scope():
+            for layer in self.context_refiner:
+                for i, cap_i in enumerate(cap_embedded_list):
+                    cap_embedded_list[i] = layer(
+                        cap_i,
+                        attn_mask=per_sample_kwargs[i]["cap_attn_mask"],
+                        freqs_cis=per_sample_kwargs[i]["cap_freqs"],
+                    )
+                    cap_i = None
 
         # Create unified (x + cap) for each sample
         unified_list = []
@@ -1238,26 +1242,27 @@ class ZImageTransformer2DModel(nn.Module):
             hints_list = [None] * len(x_list)
             hints_kwargs_list = [None] * len(x_list)
 
-        # Main layers
-        for layer in self.layers:
-            if callback is not None:
-                callback(-1, None, False, True)
-            if pipeline is not None and getattr(pipeline, "_interrupt", False):
-                return None
+        with cuda_graphs.scope():
+            # Main layers
+            for layer in self.layers:
+                if callback is not None:
+                    callback(-1, None, False, True)
+                if pipeline is not None and getattr(pipeline, "_interrupt", False):
+                    return None
 
-            for i, (unified_i, hints, hints_kwargs) in enumerate(zip(unified_list, hints_list, hints_kwargs_list)):
-                kwargs = {}
-                if hints is not None:
-                    kwargs.update(dict(hints= hints, hints_kwargs = hints_kwargs, context_scale = control_context_scale))
-                if NAG_index == i: kwargs["NAG"]= NAG
-                unified_list[i] = layer(
-                    unified_i,
-                    attn_mask=unified_attn_masks[i],
-                    freqs_cis=unified_freqs_list[i],
-                    adaln_input=adaln_input,
-                    **kwargs,
-                )
-                unified_i = hints = kwargs = hints_kwargs = None
+                for i, (unified_i, hints, hints_kwargs) in enumerate(zip(unified_list, hints_list, hints_kwargs_list)):
+                    kwargs = {}
+                    if hints is not None:
+                        kwargs.update(dict(hints= hints, hints_kwargs = hints_kwargs, context_scale = control_context_scale))
+                    if NAG_index == i: kwargs["NAG"]= NAG
+                    unified_list[i] = layer(
+                        unified_i,
+                        attn_mask=unified_attn_masks[i],
+                        freqs_cis=unified_freqs_list[i],
+                        adaln_input=adaln_input,
+                        **kwargs,
+                    )
+                    unified_i = hints = kwargs = hints_kwargs = None
 
         # Final layer and unpatchify
         output_list = []

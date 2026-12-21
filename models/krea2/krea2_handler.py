@@ -1,4 +1,4 @@
-import os
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 import gradio as gr
 import torch
@@ -8,10 +8,10 @@ from models.qwen.vae_variants import query_vae_files, vae_configs
 
 
 _PROJECT_REPO = "DeepBeepMeep/krea-2"
+_ENCODER_REPO = "DeepBeepMeep/Fibo2"  # the Qwen3-VL-4B encoder is shared with Fibo 2 and Flux 3: one file holds the language model and the vision tower
 _TEXT_ENCODER_FOLDER = "Qwen3-VL-4B-Instruct"
-_TEXT_ENCODER_BF16_FILENAME = "Qwen3-VL-4B-Instruct_text_bf16.safetensors"
-_TEXT_ENCODER_INT8_FILENAME = "Qwen3-VL-4B-Instruct_quanto_bf16_int8.safetensors"
-_VISION_ENCODER_FILENAME = "Qwen3-VL-4B-Instruct_vision_bf16.safetensors"
+_TEXT_ENCODER_BF16_FILENAME = "Qwen3-VL-4B-Instruct_bf16.safetensors"
+_TEXT_ENCODER_INT8_FILENAME = "Qwen3-VL-4B-Instruct_int8_convrot.safetensors"
 _RAW_MODEL_TYPE = "krea2_raw"
 _TURBO_MODEL_TYPE = "krea2_turbo"
 _RAW_EDIT_MODEL_TYPE = "krea2_raw_edit"
@@ -32,6 +32,7 @@ class family_handler:
         result = {
             **({"accelerated": "native"} if base_model_type in (_TURBO_MODEL_TYPE, _TURBO_EDIT_MODEL_TYPE) else {}),
             "device_explicit": True,
+            "cuda_graphs": ["transformer"],
             "image_outputs": True,
             "system_configs": vae_configs(),
             "tiny_vae_architecture": "t2v",
@@ -63,12 +64,12 @@ class family_handler:
             "profiles_dir": [_PROFILE_DIR],
             "text_encoder_folder": _TEXT_ENCODER_FOLDER,
             "text_encoder_URLs": [
-                build_hf_url(_PROJECT_REPO, _TEXT_ENCODER_FOLDER, _TEXT_ENCODER_BF16_FILENAME),
-                build_hf_url(_PROJECT_REPO, _TEXT_ENCODER_FOLDER, _TEXT_ENCODER_INT8_FILENAME),
+                build_hf_url(_ENCODER_REPO, _TEXT_ENCODER_FOLDER, _TEXT_ENCODER_BF16_FILENAME),
+                build_hf_url(_ENCODER_REPO, _TEXT_ENCODER_FOLDER, _TEXT_ENCODER_INT8_FILENAME),
             ],
             "no_negative_prompt": False,
             "no_background_removal": True,
-            "resolutions_categories": ["<=2k"],
+            "resolution_budget": "2048x2048",
             "vae_block_size": 16,
             "vae_upsampler": [1],
             "vae_upsamplers": {"qwen_vae_pid(1.5)": [1]},
@@ -84,12 +85,13 @@ class family_handler:
         if edit:
             result.update({
                 "specialities": [{"name": "identity-preserving edits", "aliases": ["identity preservation"]}, {"name": "subject placement"}],
-                "infos": "Edit images with the built-in Identity Edit LoRA by combining the Text Prompt (`prompt`) with Reference Images (`image_refs`). One reference supplies the image to edit; with two, use the scene first and the person or object second, and identify their roles in the prompt. Reference mode `KI` keeps the first image as the main scene; `I` treats references as people or objects. Text-only generation is also available.\n\nInpainting combines a Control Image and mask with the prompt; choose Masked Denoising or a LanPaint method. A Control Image is placed before other references, so it becomes image 1 in the prompt. Outpainting extends the source canvas using the selected margins. Enable background removal only for references whose surrounding scene should be discarded.",
+                "infos": "Edit images with the built-in Identity Edit LoRA by combining the Text Prompt (`prompt`) with Reference Images (`image_refs`). One reference supplies the image to edit; with two, use the scene first and the person or object second, and identify their roles in the prompt. Reference mode `KI` keeps the first image as the main scene; `I` treats references as people or objects. Text-only generation is also available.\n\nInpainting combines a Control Image and mask with the prompt; choose Masked Denoising or a LanPaint method. The Control Image is image 1. Select People / Objects to add one reference as image 2. Outpainting extends the source canvas using the selected margins. Enable background removal only for references whose surrounding scene should be discarded.",
                 "prompt_infos": 'Use a short, direct editing instruction and name what must remain unchanged. For example: "Change the car to matte black; keep its shape, camera angle, lighting and surroundings." For two-image composition: "Place the person from image 2 at the table in image 1; preserve their face and clothing, and match the scene lighting." Image numbers follow input order, including a Control Image placed first.\n\nState identity, pose, clothing or background constraints explicitly when they matter. For inpainting, identify the replacement inside the mask; for outpainting, describe the scene continuing into the new area. Quote exact visible text. For text-only generation, describe the finished image instead of referring to a source.',
-                "deepy_infos": "Identity Edit combines `prompt` and ordered `image_refs`: one source, or scene first + person/object second. `KI` keeps the first image as the main scene; `I` uses people/objects. A Control Image is prepended as image 1. Inpainting uses source + mask with Masked Denoising or LanPaint; outpainting extends the canvas. Text-only generation is supported.",
+                "deepy_infos": "Identity Edit combines `prompt` and ordered `image_refs`: one source, or scene first + person/object second. `KI` keeps the first image as the main scene; `I` uses people/objects. Inpainting uses a Control Image (image 1) and mask with Masked Denoising or LanPaint. Add `I` to include one optional reference as image 2. Outpainting extends the canvas. Text-only generation is supported.",
                 "deepy_prompt_infos": "Give a direct edit instruction and preservation constraints: 'Place the person from image 2 at the table in image 1; keep their face/clothing and match scene lighting.' Number inputs in order, including any Control Image first. Describe masked replacements or continuation into outpainted margins; quote exact lettering. Text-only: describe the finished image.",
                 "inpaint_support": True,
                 "inpaint_video_prompt_type": "VAG",
+                "inpaint_with_image_ref": True,
                 "image_ref_choices": {
                     "choices": [
                         ("None",""),
@@ -104,11 +106,6 @@ class family_handler:
                 "background_removal_label": "Remove Backgrounds only behind People / Objects except main Subject / Landscape",
                 "video_guide_outpainting": [1, 2],
                 "outpainting_quantize_margins": 16,
-                "vision_encoder_filename": os.path.join(_TEXT_ENCODER_FOLDER, _VISION_ENCODER_FILENAME),
-                "preload_URLs": [
-                    build_hf_url(_PROJECT_REPO, _TEXT_ENCODER_FOLDER, _VISION_ENCODER_FILENAME)
-                    + f"|{_TEXT_ENCODER_FOLDER}"
-                ],
                 "model_modes": {
                     "choices": [("Masked Denoising: inpainted area may reuse masked content", 0)] + lanpaint_choices,
                     "default": 0,
@@ -234,6 +231,8 @@ class family_handler:
         if base_model_type in (_RAW_EDIT_MODEL_TYPE, _TURBO_EDIT_MODEL_TYPE):
             max_refs = 1 if inputs.get("image_mode") == 2 else 2
             if len(inputs.get("image_refs") or []) > max_refs:
+                if max_refs == 1:
+                    return "Krea 2 Edit inpainting uses the Control Image as image 1 and supports one additional Reference Image."
                 return "Krea 2 Edit supports at most two Reference Images."
         model_mode_int = family_handler.normalize_lanpaint_strengths(inputs)
         if inputs.get("denoising_strength", 1) < 1 and model_mode_int != 0:

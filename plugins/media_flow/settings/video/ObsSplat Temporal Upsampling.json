@@ -1,0 +1,13 @@
+{
+  "model_type": "__system_flashvsr",
+  "model_label": "WanGP System Video Postprocessing",
+  "system_handler": "obssplat_t",
+  "target_ratio": "obssplat_t*2",
+  "chunk_size_seconds": 3.0,
+  "sliding_window_overlap": 0,
+  "prompt": "",
+  "process": {
+    "task": "interpolate",
+    "summary": "Double the frame rate with ObsSplat while keeping every original frame."
+  }
+}

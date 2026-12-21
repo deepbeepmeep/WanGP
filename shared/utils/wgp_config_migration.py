@@ -1,35 +1,43 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+import importlib
 from shared.utils.config_store import write_config
 from decimal import Decimal, InvalidOperation
 
 from postprocessing.mmaudio import MMAUDIO_DEFAULT_MODE
 from postprocessing.mmaudio.audio_processor import MMAudioProcessor
-from postprocessing.seedvc.audio_processor import SeedVCProcessor
-from shared.deepy.config import DEEPY_ENABLED_KEY, DEEPY_TEMPLATE_CONFIG_MIGRATIONS
+from postprocessing.seedvc_processor.audio_processor import SeedVCProcessor
+from shared.deepy.config import DEEPY_CONTEXT_TOKENS_KEY, DEEPY_CONTEXT_TOKENS_MIN, DEEPY_ENABLED_KEY, DEEPY_TEMPLATE_CONFIG_MIGRATIONS
+from shared.remote_llm.config import (ENHANCER_FLORENCE_LLAMA32, ENHANCER_FLORENCE_LLAMAJOY, ENHANCER_INKLING2_MINI, ENHANCER_QWEN35_4B, ENHANCER_QWEN35_9B, ENHANCER_QWEN38_27B, ENHANCER_QWEN38_FLASH_NEXT,
+                                      ENHANCER_QWEN4_35B_A3B, INKLING2_MINI_VISIBLE, QWEN38_FLASH_NEXT_VISIBLE, QWEN4_35B_A3B_VISIBLE)
+from shared.utils.generation_overrides import ATTENTION_MODE_ALIASES
 
 
 LEGACY_EXTENSIONS_DEFAULTS_MIGRATED_KEY = "_extensions_defaults_migrated"
 EXTENSIONS_DEFAULTS_VERSION_KEY = "extensions_defaults_version"
-EXTENSIONS_DEFAULTS_TARGET_VERSION = Decimal("1.25")
+EXTENSIONS_DEFAULTS_TARGET_VERSION = Decimal("1.40")
 EXTENSIONS_DEFAULTS_TARGET_VERSION_TEXT = str(EXTENSIONS_DEFAULTS_TARGET_VERSION)
 INSTALLED_REMOTE_PLUGINS_KEY = "installed_remote_plugins"
 
-SEEDVC_MODE_CHOICES = [("v1.0 Speech", 1), ("v1.0 Singing / F0 44k", 2), ("v2 Speech", 3)]
+SEEDVC_MODE_CHOICES = [("v1.0 Singing", 2), ("v1.0 Speech", 1), ("v2 Speech", 3)]
 PROMPT_ENHANCER_CHOICES = [
-    ("Florence 2 (image captioning) + LLama 3.2 3B (text generation)", 1),
-    ("Florence 2 (image captioning) + Llama Joy 8B (uncensored, richer)", 2),
-    ("Qwen3.5VL Abliterated 4B (recommended, captioning + uncensored text enhancement, vllm accelerated if available)", 3),
-    ("Qwen3.5VL Abliterated 9B (captioning + uncensored high end text enhancement, vllm accelerated if available)", 4),
-    ("Qwen3.8VL Uncensored 27B by Jonathan Coletti (highest quality, choose GGUF Q2, Q3 or Q4 below)", 5),
-    ("Qwen3.8VL Uncensored 9B (distilled from Qwen3.8, Deepy Prime in about 6.5 GB VRAM, choose GGUF Q4 or Q8 below)", 6),
+    ("Florence 2 (image captioning) + LLama 3.2 3B (text generation)", ENHANCER_FLORENCE_LLAMA32),
+    ("Florence 2 (image captioning) + Llama Joy 8B (uncensored, richer)", ENHANCER_FLORENCE_LLAMAJOY),
+    ("Qwen3.5VL Abliterated 4B (recommended, captioning + uncensored text enhancement, vllm accelerated if available)", ENHANCER_QWEN35_4B),
+    ("Qwen3.5VL Abliterated 9B (captioning + uncensored high end text enhancement, vllm accelerated if available)", ENHANCER_QWEN35_9B),
+    ("Qwen3.8VL 27B (Loyal, Bonsai, or uncensored Q2, Q3 and Q4 by Jonathan Coletti)", ENHANCER_QWEN38_27B),
+    *([("Qwen3.8VL Flash-Next 125B (80 GB download, 64 GB of RAM)", ENHANCER_QWEN38_FLASH_NEXT)] if QWEN38_FLASH_NEXT_VISIBLE else []),
+    *([("Inkling 2 Mini VL Uncensored (fast captioning + uncensored text enhancement, 20 GB download, for 24 GB of VRAM)", ENHANCER_INKLING2_MINI)] if INKLING2_MINI_VISIBLE else []),
+    *([("Qwen4 35B-A3B VL (fast captioning + text enhancement, 25 to 33 GB download, for 8 GB of VRAM or more)", ENHANCER_QWEN4_35B_A3B)] if QWEN4_35B_A3B_VISIBLE else []),
 ]
 
 SEEDVC_DEFAULT_MODE = 2
 PROMPT_ENHANCER_LOW_VRAM_DEFAULT_MODE = PROMPT_ENHANCER_CHOICES[0][1]
-PROMPT_ENHANCER_HIGH_VRAM_DEFAULT_MODE = 3
+PROMPT_ENHANCER_HIGH_VRAM_DEFAULT_MODE = ENHANCER_QWEN35_4B
 PROMPT_ENHANCER_QWEN_MIN_VRAM_GB = 10
 DEEPY_DEFAULT_ENABLED = 1
 MEDIAFLOW_PLUGIN_ID = "media_flow"
 PLUGIN_ID_MIGRATIONS = {
+    "avatar": "soulmancer",
     "wan2gp-about": "about",
     "wan2gp-configuration": "configuration",
     "wan2gp-downloads": "downloads",
@@ -49,6 +57,7 @@ PLUGIN_ID_MIGRATIONS = {
     "video-mask-creator": "video_mask_creator",
 }
 PROTECTED_PLUGIN_IDS = {
+    "soulmancer",
     "about",
     "configuration",
     "downloads",
@@ -164,6 +173,11 @@ def _migrate_audio_processors_config(server_config, version: Decimal) -> bool:
                 del server_config[key]
                 changed = True
         changed = True
+    if version < Decimal("1.32"):
+        seedvc_config = audio_processor_api.read_config_section(server_config, SeedVCProcessor)
+        if sections.get("seedvc") != seedvc_config:
+            sections["seedvc"] = seedvc_config  # the former Off choice now selects v1.0 Singing; keep speech choices
+            changed = True
     changed = audio_processor_api.migrate_audio_processor_config(server_config) or changed
     return changed
 
@@ -221,7 +235,11 @@ def _migrate_int8_kernels(server_config) -> bool:
     return changed
 
 
-def migrate_extension_defaults(server_config, server_config_filename="") -> bool:
+def migrate_extension_defaults(server_config, server_config_filename="", *, workspace_root=None, family_handlers=()) -> bool:
+    """`family_handlers`: module paths of the model family handlers. Each one's optional `migrate_config(server_config, config_version)` is
+    called once per startup with the config version saved before this migration (a Decimal) and returns whether it changed the config.
+    A handler migration acts below the target version it was introduced with (bump EXTENSIONS_DEFAULTS_TARGET_VERSION in the same
+    change), so it runs once."""
     if not isinstance(server_config, dict):
         return False
 
@@ -297,9 +315,64 @@ def migrate_extension_defaults(server_config, server_config_filename="") -> bool
             server_config[f"{output_type}_preload_mode"] = "manual" if value > 0 else "default"
         changed = True
 
+    if version < Decimal("1.29") and server_config.get("compile", "") == "":
+        # Compilation off is "disabled" (1.26); 1.29 also corrects the configs that got an empty value again after 1.26, which
+        # the Configuration tab could not save.
+        server_config["compile"] = "disabled"
+        changed = True
+
+    if version < Decimal("1.30") and DEEPY_CONTEXT_TOKENS_KEY in server_config and _to_int(server_config[DEEPY_CONTEXT_TOKENS_KEY]) < DEEPY_CONTEXT_TOKENS_MIN:
+        server_config[DEEPY_CONTEXT_TOKENS_KEY] = DEEPY_CONTEXT_TOKENS_MIN  # Deepy context window: 20,480 tokens at least
+        changed = True
+
+    if version < Decimal("1.33"):  # Attention Head Split became the Smart Inputs Chunker under a new key: its Auto (any level) is On
+        head_split = server_config.pop("attention_head_split", 0)
+        server_config.setdefault("inputs_chunker", "off" if _is_off(head_split) else "on")
+        changed = True
+
+    if version < Decimal("1.34") and server_config.get("compile") == "cudagraph":  # CUDA graphs only where they save time
+        server_config["compile"] = "auto"
+        changed = True
+
+    if version < Decimal("1.35") and server_config.get("attention_mode") in ATTENTION_MODE_ALIASES:  # attention modes that were removed
+        server_config["attention_mode"] = ATTENTION_MODE_ALIASES[server_config["attention_mode"]]
+        changed = True
+
+    if version < Decimal("1.37") and server_config.get("direct_checkpoint_reads") != "auto_cache":  # Direct Checkpoint Reads: Auto - Cache First for every installation
+        server_config["direct_checkpoint_reads"] = "auto_cache"
+        changed = True
+
+    if version < Decimal("1.38") and server_config.get("prompt_enhancer_quantization") in ("gguf_ptq1", "gguf_ptq1_25"):
+        from shared.deepy.config import DEEPY_QWEN38_UNCENSORED_KEY
+        if DEEPY_QWEN38_UNCENSORED_KEY not in server_config:
+            server_config[DEEPY_QWEN38_UNCENSORED_KEY] = True
+            changed = True
+
+    if version < Decimal("1.39"):
+        from shared.deepy.config import DEEPY_MULTI_SESSION_KEY, DEEPY_MULTI_SESSION_SELECTABLE, normalize_deepy_multi_session
+        if not normalize_deepy_multi_session(server_config.get(DEEPY_MULTI_SESSION_KEY)):
+            server_config[DEEPY_MULTI_SESSION_KEY] = DEEPY_MULTI_SESSION_SELECTABLE
+            changed = True
+
+    if workspace_root is not None and version < Decimal('1.28'):
+        # Also correct 1.27's overly broad skip of stale session lock files.
+        from shared.deepy.session_store import migrate_session_folders
+        from shared.utils.workspaces import migrate_session_references
+        blocked = migrate_session_references(workspace_root)
+        migrate_session_folders(blocked=blocked)
+
     changed = _migrate_audio_processors_config(server_config, version) or changed
     changed = _migrate_temporal_upsamplers_config(server_config) or changed
+    from postprocessing.memory import migrate_config as migrate_postprocessor_memory
+    changed = migrate_postprocessor_memory(server_config) or changed
+    for path in family_handlers:
+        migrate_config = getattr(importlib.import_module(path).family_handler, "migrate_config", None)
+        if migrate_config is not None:
+            changed = migrate_config(server_config, version) or changed
 
+    if "smart_memory_pinning" in server_config:
+        del server_config["smart_memory_pinning"]
+        changed = True
     if server_config.pop(LEGACY_EXTENSIONS_DEFAULTS_MIGRATED_KEY, None) is not None:
         changed = True
     if server_config.get(EXTENSIONS_DEFAULTS_VERSION_KEY) != EXTENSIONS_DEFAULTS_TARGET_VERSION_TEXT:
@@ -339,6 +412,13 @@ def migrate_bundled_plugin_ids(server_config, server_config_filename="") -> bool
         return False
     changed = _migrate_plugin_id_list(server_config, "enabled_plugins")
     changed = _migrate_plugin_id_list(server_config, "pending_plugin_deletions") or changed
+    changed = _migrate_plugin_id_list(server_config, "bundled_apps_visited") or changed
+    reviewed = server_config.get("bundled_apps_reviewed")
+    if isinstance(reviewed, dict):
+        for old, new in PLUGIN_ID_MIGRATIONS.items():
+            if old in reviewed:
+                reviewed.setdefault(new, reviewed.pop(old))
+                changed = True
     if changed:
         _write_config(server_config, server_config_filename)
     return changed

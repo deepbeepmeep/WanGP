@@ -18,6 +18,7 @@ from transformers.generation import StoppingCriteria, StoppingCriteriaList
 
 from mmgp import offload
 from shared.utils import files_locator as fl
+from shared.utils.cancellation import weak_callback
 
 from .. import qwen3_handler as qwen3_defs
 from .core.models.configuration_qwen3_tts import Qwen3TTSConfig
@@ -133,11 +134,11 @@ class Qwen3TTSPipeline:
         *,
         ckpt_root: Optional[Path] = None,
         device: Optional[torch.device] = None,
-        lm_decoder_engine: Optional[str] = None,
+        cuda_graphs: bool = False,
     ) -> None:
         self.device = device or torch.device("cpu")
         self.base_model_type = base_model_type
-        self.lm_decoder_engine = str(lm_decoder_engine or "legacy").strip().lower()
+        self.cuda_graphs = bool(cuda_graphs)
         self.ckpt_root = Path(ckpt_root) if ckpt_root is not None else Path(fl.get_download_location())
         self._interrupt = False
         self._early_stop = False
@@ -149,7 +150,7 @@ class Qwen3TTSPipeline:
         self.processor = self._load_text_processor(assets)
 
         self.model.load_speech_tokenizer(self.speech_tokenizer)
-        self.model.set_lm_decoder_engine(self.lm_decoder_engine)
+        self.model.set_cuda_graphs(self.cuda_graphs)
         self.tts = Qwen3TTSModel(
             model=self.model,
             processor=self.processor,
@@ -158,13 +159,13 @@ class Qwen3TTSPipeline:
         self.tts._device = self.device
         self.sample_rate = int(self.speech_tokenizer.get_output_sample_rate())
 
-        _set_interrupt_check(self.model, self._abort_requested)
-        _set_interrupt_check(self.speech_tokenizer.model, self._abort_requested)
+        check = weak_callback(self._abort_requested)
+        _set_interrupt_check(self.model, check)
+        _set_interrupt_check(self.speech_tokenizer.model, check)
 
         self.supported_speakers = sorted(self.tts.get_supported_speakers() or [])
         self.supported_languages = sorted(self.tts.get_supported_languages() or [])
-        engine = "cg" if self.lm_decoder_engine == "cg" else "legacy"
-        print(f"[Qwen3TTS] LM Engine='{engine}'")
+        print(f"[Qwen3TTS] CUDA graphs: {'on' if self.cuda_graphs else 'off'}")
 
     def _abort_requested(self) -> bool:
         return bool(self._interrupt)
@@ -393,24 +394,8 @@ class Qwen3TTSPipeline:
 
     @staticmethod
     def _parse_two_speaker_dialogue(text: str, speaker_count: int = 2) -> list[tuple[int, str]]:
-        speaker_matches = list(re.finditer(r"Speaker\s*(\d+)\s*:\s*", text, flags=re.IGNORECASE))
-        if not speaker_matches:
-            raise ValueError(f"{speaker_count}-speaker mode requires prompt lines using Speaker 1: to Speaker {speaker_count}: (or any {speaker_count} numeric speaker IDs).")
-        speaker_ids = sorted({int(match.group(1)) for match in speaker_matches})
-        if len(speaker_ids) != speaker_count:
-            raise ValueError(f"{speaker_count}-speaker mode requires exactly {speaker_count} speaker IDs. Use Speaker 1: to Speaker {speaker_count}:.")
-        speaker_id_to_internal = {speaker_id: index for index, speaker_id in enumerate(speaker_ids)}
-
-        segments: list[tuple[int, str]] = []
-        for index, match in enumerate(speaker_matches):
-            start = match.end()
-            end = speaker_matches[index + 1].start() if index + 1 < len(speaker_matches) else len(text)
-            segment_text = text[start:end].strip()
-            if segment_text:
-                segments.append((speaker_id_to_internal[int(match.group(1))], segment_text))
-        if not segments:
-            raise ValueError("No dialogue text found after Speaker tags.")
-        return segments
+        from shared.utils.speech_dialogue import parse_dialogue
+        return parse_dialogue(text, speaker_count)
 
     @staticmethod
     def _resolve_two_speaker_ref_scripts(raw_ref_text: str, speaker_count: int = 2) -> tuple[list[Optional[str]], list[bool]]:
@@ -478,7 +463,7 @@ class Qwen3TTSPipeline:
             raise
         speaker_prompts = dict(enumerate(prompt_items))
 
-        keep_shared_graph = self.lm_decoder_engine == "cg"
+        keep_shared_graph = self.cuda_graphs
         shared_gen_kwargs = {}
         if keep_shared_graph:
             max_prompt_tokens = self._estimate_two_speaker_prompt_tokens(
@@ -892,7 +877,7 @@ class Qwen3TTSPipeline:
                     if max_total_samples is not None and elapsed_samples >= max_total_samples:
                         break
             finally:
-                if self.base_model_type == "qwen3_tts_base" and self.lm_decoder_engine == "cg":
+                if self.base_model_type == "qwen3_tts_base" and self.cuda_graphs:
                     self.model.release_decode_cuda_graph()
 
             if len(audio_segments) == 0:

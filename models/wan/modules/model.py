@@ -1,7 +1,5 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
-##### Enjoy this spagheti VRAM optimizations done by DeepBeepMeep !
-# I am sure you are a nice person and as you copy this code, you will give me officially proper credits:
-# Please link to https://github.com/deepbeepmeep/Wan2GP and @deepbeepmeep on twitter  
+# Modifications Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 import math
 from einops import rearrange
 import torch
@@ -11,9 +9,10 @@ from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
 import numpy as np
 from typing import Union,Optional
-from mmgp import offload
+from mmgp import cuda_graphs, offload
 from mmgp.offload import get_cache, clear_caches
 from shared import attention_kit
+from shared.kernels import ops as kernels
 from shared.attention import pay_attention
 from torch.backends.cuda import sdp_kernel
 from ..multitalk.multitalk_utils import get_attn_map_with_target
@@ -25,9 +24,23 @@ from ..scail2 import build_scail2_pose_tokens
 from ..steadydancer.small_archs import FactorConv3d, PoseRefNetNoBNV3
 from ..steadydancer.mobilenetv2_dcd import DYModule
 from ..shotplan import inject_shotplan_tokens
-from ..animate2 import animate2_attention_block, animate2_cached_attention_block
+from ..animate2 import animate2_attention_block, animate2_cached_attention_block, load_cached as animate2_load_cached, store_kv as animate2_store_kv
+from ..taomate import audio_attention as taomate_audio_attention
 
 __all__ = ['WanModel']
+HEAD_CHUNK_ROWS = 8192  # rows of the output head per chunk while the attention heads are split
+FFN_BY_ROWS = True  # comparison switch: False makes the FFN's normed and modulated input whole first
+CROSS_BY_CHUNKS = True  # comparison switch: False runs the text cross attention on all tokens at once (WanT2VCrossAttention.add_by_chunks_)
+
+
+def _wan_graph_key():
+    # Text cross-attention reads NAG from shared state, including the branch between one and two attention calls.
+    state = offload.shared_state
+    scale = state.get("_nag_scale") or 0
+    return FFN_BY_ROWS, CROSS_BY_CHUNKS, (scale, state.get("_nag_tau"), state.get("_nag_alpha")) if scale > 1 else None
+
+
+cuda_graphs.register_key(_wan_graph_key)
 
 
 def sinusoidal_embedding_1d(dim, position):
@@ -48,6 +61,36 @@ def reshape_latent(latent, latent_frames):
 
 def restore_latent_shape(latent):
     return latent.reshape(latent.shape[0], -1, latent.shape[-1] )
+
+def frame_modulation(modulation, e):
+    """modulation (1, n, dim) + e (frames, n or 1, dim) as n contiguous (1, frames, dim) rows: per latent frame shifts, scales and gates
+    for modulate_frames, gated_frames_, the output projection's gate and kernels.gate_segments; the same sums as before."""
+    return (modulation + e).transpose(0, 1).contiguous().chunk(modulation.shape[1])
+
+def frame_segments(batch, tokens, frames):
+    """(start, stop, frame) row ranges of the flattened (batch * tokens) rows, one per latent frame: segments of kernels.norm_modulate
+    and kernels.gated_linear for (frames, dim) tables."""
+    span = tokens // frames
+    return [(b * tokens + f * span, b * tokens + (f + 1) * span, f) for b in range(batch) for f in range(frames)]
+
+def modulate_frames(x, norm, shift, scale, dtype=None):
+    """norm(x) * (1 + scale) + shift per latent frame (shift, scale: (1, frames, dim) rows of frame_modulation), x (batch, tokens, dim)
+    borrowed; the norm output cast to dtype first when given."""
+    segments = frame_segments(x.shape[0], x.shape[1], shift.shape[1])
+    return kernels.norm_modulate([x.view(-1, x.shape[-1])], norm, shift[0], scale[0], segments, dtype=dtype).view(x.shape)
+
+def modulate_frames_rows(x, norm, shift, scale, dtype):
+    """modulate_frames(x, norm, shift, scale).to(dtype) as an mmgp RowSource made by ranges of rows of (batch * tokens, dim), for an
+    FFN that reads it chunk by chunk (shared.kernels.ops.mlp) or a self-attention that makes it again by head group (extreme low VRAM):
+    never whole beside x. Rows as from the whole (row-wise operations)."""
+    rows, segments = x.view(-1, x.shape[-1]), frame_segments(x.shape[0], x.shape[1], shift.shape[1])
+    return kernels.norm_modulate_rows(rows, norm, shift[0], scale[0], segments, x.shape, None if dtype == x.dtype else dtype)
+
+def gated_frames_(x, y_list, gate):
+    """x += y * gate per latent frame, in place (gate (1, frames, dim), y handed off in y_list); returns x."""
+    frames = gate.shape[1]
+    y_list[0] = reshape_latent(y_list[0], frames)
+    return restore_latent_shape(kernels.gated_residual_(reshape_latent(x, frames), y_list, gate.unsqueeze(2), fused=True))
 
 
 def identify_k( b: float, d: int, N: int):
@@ -319,9 +362,19 @@ class WanSelfAttention(nn.Module):
             return x, q
         else:
             return x, None
-    
+
+    def _project(self, x, residual, gate):
+        """o(x), or residual += gate * o(x) per latent frame (gate (frames, dim)) written into residual and returned."""
+        if residual is None:
+            return self.o(x)
+        x_list, x = [x.reshape(-1, x.shape[-1])], None
+        rows = residual.view(-1, residual.shape[-1])
+        return kernels.gated_linear(self.o, x_list, rows, gate, frame_segments(residual.shape[0], residual.shape[1], gate.shape[0])).view(residual.shape)
+
     def _norm_rope_(self, query, key, group, freqs):
-        """attention_kit callback: norm_q/norm_k (over all heads) and RoPE of q and/or k in place."""
+        """attention_kit callback: norm_q/norm_k (over all heads) and RoPE of q and/or k in place (the tokens of group.rows when given)."""
+        if group.rows is not None:
+            freqs = (freqs[0][group.rows.start:group.rows.stop], freqs[1][group.rows.start:group.rows.stop])
         for tensor, norm, heads, index in ((query, self.norm_q, group.q, 0), (key, self.norm_k, group.kv, 1)):
             if tensor is None:
                 continue
@@ -329,25 +382,28 @@ class WanSelfAttention(nn.Module):
             if group.mean_squares is None:
                 norm(rows)
             else:
-                rows.mul_(group.mean_squares[index].add(norm.eps).rsqrt_())
-                rows.mul_(norm.weight[heads.start * self.head_dim:heads.stop * self.head_dim])
+                kernels.mean_square_scale_(rows, group.mean_squares[index], norm.eps, norm.weight[heads.start * self.head_dim:heads.stop * self.head_dim])
             apply_rotary_emb_single([tensor], freqs, head_first=False)
 
-    def forward(self, xlist, grid_sizes, freqs, block_mask = None, ref_target_masks = None, ref_images_count = 0, standin_phase =-1, lynx_ref_buffer = None, lynx_ref_scale = 0, sub_x_no=0):
+    def forward(self, xlist, grid_sizes, freqs, block_mask = None, ref_target_masks = None, ref_images_count = 0, standin_phase =-1, lynx_ref_buffer = None, lynx_ref_scale = 0, sub_x_no=0, residual=None, gate=None):
         r"""
         Args:
             x(Tensor): Shape [B, L, num_heads, C / num_heads]
             grid_sizes(Tensor): Shape [B, 3], the second dimension contains (F, H, W)
             freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
         """
-        if (block_mask is None and ref_target_masks is None and standin_phase < 1 and lynx_ref_buffer is None and isinstance(freqs, tuple)
-                and not offload.shared_state.get("_chipmunk", False) and not offload.shared_state.get("_radial", False)):
+        if (block_mask is None and ref_target_masks is None and standin_phase < 1 and lynx_ref_buffer is None and isinstance(freqs, tuple)):
+            # the kit applies o as _project does: with the heads split, it reads each group's output as o's weight format allows
+            rows = None if residual is None else residual.view(-1, residual.shape[-1])
+            segments = None if residual is None else frame_segments(residual.shape[0], residual.shape[1], gate.shape[0])
             x = attention_kit.qkv_attention(xlist, self.q, self.k, self.v, self.num_heads, self.head_dim,
                                             lambda query, key, group: self._norm_rope_(query, key, group, freqs),
-                                            norm_spans_heads=isinstance(self.norm_q, WanRMSNorm))
-            return self.o(x.flatten(2)), None
+                                            norm_spans_heads=isinstance(self.norm_q, WanRMSNorm), norm_rows="heads", out_proj=self.o, residual=rows, gate=gate, segments=segments)
+            return (x if residual is None else residual), None
         x = xlist[0]
         xlist.clear()
+        if isinstance(x, offload.RowSource):  # extreme low VRAM: read whole by the paths other than the kit's
+            x = x.materialize()
 
         b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
 
@@ -395,23 +451,7 @@ class WanSelfAttention(nn.Module):
         else:
             x_ref_attn_map = None
 
-        chipmunk = offload.shared_state.get("_chipmunk", False) 
-        radial = offload.shared_state.get("_radial", False) 
-
-        if chipmunk and self.__class__ == WanSelfAttention:
-            q = q.transpose(1,2)
-            k = k.transpose(1,2)
-            v = v.transpose(1,2)
-            attn_layers = offload.shared_state["_chipmunk_layers"]
-            x = attn_layers[self.block_no](q, k, v)
-            x = x.transpose(1,2)
-        elif radial and self.__class__ == WanSelfAttention:
-            qkv_list = [q,k,v]
-            del q,k,v
-            radial_cache = get_cache("radial")
-            no_step_no = offload.shared_state["step_no"] 
-            x = radial_cache[self.block_no](qkv_list=qkv_list, timestep_no=no_step_no)
-        elif block_mask == None:
+        if block_mask == None:
             qkv_list = [q,k,v]
             del q,k,v
 
@@ -435,12 +475,36 @@ class WanSelfAttention(nn.Module):
             else:
                 x.add_(ref_hidden_states, alpha= lynx_ref_scale) 
 
-        x = x.flatten(2)
-        x = self.o(x)
-        return x, x_ref_attn_map
+        return self._project(x.flatten(2), residual, gate), x_ref_attn_map
 
 
 class WanT2VCrossAttention(WanSelfAttention):
+
+    QUERY_CHUNK_BYTES = 64 << 20  # 16-bit queries of all heads per chunk of tokens (add_by_chunks_)
+
+    def add_by_chunks_(self, x, norm, context, attention_dtype):
+        """x += cross_attn(norm(x)) by chunks of tokens: each chunk normed, projected, attended against the whole context, projected
+        by o and added into its rows, so that neither norm(x) nor q nor the output of all tokens exists. Every step is row-wise: a
+        chunk reads its own rows only, before its output is added to them."""
+        b, tokens, dim = x.shape
+        n, d = self.num_heads, self.head_dim
+        k = self.k(context)
+        self.norm_k(k)
+        k = k.view(context.shape[0], -1, n, d)
+        v = self.v(context).view(context.shape[0], -1, n, d)
+        chunk = max(128, self.QUERY_CHUNK_BYTES // (dim * 2) // 128 * 128)
+        for item in range(b):
+            item_k, item_v = (k[item:item + 1], v[item:item + 1]) if k.shape[0] > 1 else (k, v)
+            for start in range(0, tokens, chunk):
+                rows = x[item:item + 1, start:start + chunk]
+                q = self.q(norm(rows).to(attention_dtype))
+                self.norm_q(q)
+                qkv_list = [q.view(1, -1, n, d), item_k, item_v]
+                q = None
+                attention = pay_attention(qkv_list, recycle_q=True).flatten(2, 3)
+                rows += self.o(attention).to(rows.dtype)
+                attention = None
+        return x
 
     def forward(self, xlist, context, grid_sizes, lynx_ip_embeds = None, lynx_ip_scale = 0, *args, **kwargs):
         r"""
@@ -541,6 +605,25 @@ WAN_CROSSATTENTION_CLASSES = {
 
 class WanAttentionBlock(nn.Module):
 
+    # PyTorch packs these addresses beside scalar fields in elementwise kernels. Stable input slots
+    # let MMGP reuse the recording even at addresses indistinguishable from two adjacent integers.
+    cuda_graph_stage_parameters = ("self_attn.norm_q.weight", "self_attn.norm_k.weight",
+                                   "cross_attn.norm_q.weight", "cross_attn.norm_k.weight", "modulation.weight",
+                                   "norm3.weight", "norm3.bias")
+    # Only the projections themselves use their activation scales.
+    cuda_graph_skip_unused_scales = True
+
+    def cuda_graph_replay_key(self, x, *args, **kwargs):
+        # The ordinary Wan 2.2 block updates x in place. Its block number is only used by the auxiliary paths.
+        if (args or type(self) is not WanAttentionBlock or type(self.self_attn) is not WanSelfAttention
+                or type(self.cross_attn) is not WanT2VCrossAttention or self.block_id is not None
+                or kwargs.get("lynx_feature_extractor") or kwargs.get("standin_phase", -1) != -1
+                or any(kwargs.get(name) is not None for name in (
+                    "hints", "cam_emb", "block_mask", "audio_proj", "multitalk_audio", "multitalk_masks", "motion_vec",
+                    "lynx_ip_embeds", "lynx_ref_buffer", "animate2_generation", "taomate_audio"))):
+            return None
+        return (self.dim, self.ffn_dim, self.num_heads, self.window_size, self.qk_norm, self.cross_attn_norm, self.eps)
+
     def __init__(self,
                  cross_attn_type,
                  dim,
@@ -632,6 +715,7 @@ class WanAttentionBlock(nn.Module):
         sub_x_no =0,         
         animate2_generation = None,
         animate2_cached = False,
+        taomate_audio = None,
     ):
         r"""
         Args:
@@ -661,44 +745,48 @@ class WanAttentionBlock(nn.Module):
                 else:
                     hints_processed.append(self.vace(hint, x, **kwargs) if self.block_id == 0 else self.vace(hint, None, **kwargs))
                      
-        latent_frames = e.shape[0]
-        e = (self.modulation.weight + e).chunk(6, dim=1)
+        e = frame_modulation(self.modulation.weight, e)
         # self-attention
-        x_mod = self.norm1(x)
-        x_mod = reshape_latent(x_mod , latent_frames)
-        x_mod *= 1 + e[1]
-        x_mod += e[0]
-        x_mod = restore_latent_shape(x_mod)
+        if cam_emb is None and not lynx_feature_extractor and attention_kit.extreme_low_vram():
+            # extreme low VRAM: the input by ranges of rows, made again by the attention for each head group, never whole beside x
+            xlist = [modulate_frames_rows(x, self.norm1, e[0], e[1], attention_dtype)]
+        else:
+            x_mod = modulate_frames(x, self.norm1, e[0], e[1])
 
-        if cam_emb != None:
-            cam_emb = self.cam_encoder(cam_emb)
-            if cam_emb.ndim == 3 and cam_emb.shape[1] == x_mod.shape[1]:
-                x_mod += cam_emb
-            else:
-                cam_emb = cam_emb.repeat(1, 2, 1)
-                cam_emb = cam_emb.unsqueeze(2).unsqueeze(3).repeat(1, 1, grid_sizes[1], grid_sizes[2], 1)
-                cam_emb = rearrange(cam_emb, 'b f h w d -> b (f h w) d')
-                x_mod += cam_emb
+            if cam_emb != None:
+                cam_emb = self.cam_encoder(cam_emb)
+                if cam_emb.ndim == 3 and cam_emb.shape[1] == x_mod.shape[1]:
+                    x_mod += cam_emb
+                else:
+                    cam_emb = cam_emb.repeat(1, 2, 1)
+                    cam_emb = cam_emb.unsqueeze(2).unsqueeze(3).repeat(1, 1, grid_sizes[1], grid_sizes[2], 1)
+                    cam_emb = rearrange(cam_emb, 'b f h w d -> b (f h w) d')
+                    x_mod += cam_emb
 
-        xlist = [x_mod.to(attention_dtype)]
-        if lynx_feature_extractor: get_cache("lynx_ref_buffer")[sub_x_no][self.block_no] = xlist[0]
-        del x_mod
-        y, x_ref_attn_map = self.self_attn( xlist, grid_sizes, freqs, block_mask = block_mask, ref_target_masks = multitalk_masks, ref_images_count = ref_images_count, standin_phase= standin_phase, lynx_ref_buffer = lynx_ref_buffer, lynx_ref_scale = lynx_ref_scale, sub_x_no = sub_x_no)
-        y = y.to(dtype)
-
-        if cam_emb != None: y = self.projector(y)
-
-        x, y = reshape_latent(x , latent_frames), reshape_latent(y , latent_frames)
-        x.addcmul_(y, e[2])
-        x, y = restore_latent_shape(x), restore_latent_shape(y)
+            xlist = [x_mod.to(attention_dtype)]
+            if lynx_feature_extractor: get_cache("lynx_ref_buffer")[sub_x_no][self.block_no] = xlist[0]
+            del x_mod
+        gated = cam_emb is None  # the output projection adds its output, gated per latent frame, into x
+        y, x_ref_attn_map = self.self_attn( xlist, grid_sizes, freqs, block_mask = block_mask, ref_target_masks = multitalk_masks, ref_images_count = ref_images_count, standin_phase= standin_phase, lynx_ref_buffer = lynx_ref_buffer, lynx_ref_scale = lynx_ref_scale, sub_x_no = sub_x_no,
+                                            residual = x if gated else None, gate = e[2][0])
+        if gated:
+            x = y
+        else:
+            y_list = [self.projector(y.to(dtype))]
+            x = gated_frames_(x, y_list, e[2])
         del y
 
-        if context is not None:
+        if context is not None and CROSS_BY_CHUNKS and type(self.cross_attn) is WanT2VCrossAttention and lynx_ip_embeds is None and (offload.shared_state.get("_nag_scale", 0) <= 1 or len(context) == 1):
+            self.cross_attn.add_by_chunks_(x, self.norm3, context, attention_dtype)  # no norm3(x), q or output of all tokens
+        elif context is not None:
             y = self.norm3(x)
             y = y.to(attention_dtype)
             ylist= [y]
             del y
             x += self.cross_attn(ylist, context, grid_sizes, audio_proj = audio_proj, audio_scale = audio_scale, audio_context_lens = audio_context_lens, lynx_ip_embeds=lynx_ip_embeds, lynx_ip_scale=lynx_ip_scale).to(dtype)
+
+        if taomate_audio is not None:
+            x = taomate_audio_attention(self, x, taomate_audio, attention_dtype)
 
         if multitalk_audio != None:
             # cross attn of multitalk audio
@@ -716,33 +804,11 @@ class WanAttentionBlock(nn.Module):
                 x = fuse_with_image_ref(x, y, ref_images_count, grid_sizes)
                 del y
 
-        y = self.norm2(x)
+        # the FFN by chunks of rows, its input normed and modulated chunk by chunk, its output gated per latent frame into x
+        y = modulate_frames_rows(x, self.norm2, e[3], e[4], attention_dtype) if FFN_BY_ROWS else modulate_frames(x, self.norm2, e[3], e[4]).to(attention_dtype)
 
-        y = reshape_latent(y , latent_frames)
-        y *= 1 + e[4]
-        y += e[3]
-        y = restore_latent_shape(y)
-        y = y.to(attention_dtype)
-
-        ffn = self.ffn[0]
-        gelu = self.ffn[1]
-        ffn2= self.ffn[2]
-
-        y_shape = y.shape
-        y = y.view(-1, y_shape[-1])
-        chunk_size = max(1, int(y.shape[0]/5.4)) # expanded chunks of about half the hidden states
-        chunks =torch.split(y, chunk_size)
-        for y_chunk  in chunks:
-            mlp_chunk = ffn(y_chunk)
-            for part in torch.split(mlp_chunk, max(1, (64 << 20) // (mlp_chunk.shape[-1] * mlp_chunk.element_size()))):
-                part.copy_(gelu(part)) # in place by rows: the same values without a second expanded chunk
-            y_chunk[...] = ffn2(mlp_chunk)
-            del mlp_chunk
-        y = y.view(y_shape)
-        y = y.to(dtype)
-        x, y = reshape_latent(x , latent_frames), reshape_latent(y , latent_frames)
-        x.addcmul_(y, e[5])
-        x, y = restore_latent_shape(x), restore_latent_shape(y)
+        y_list, y = [y], None
+        kernels.mlp(y_list, self.ffn[0], self.ffn[2], "gelu", residual=x, segments=kernels.gate_segments(e[5], x.shape[0], x.shape[1]))
 
         if hints_processed is not None:
             for hint, scale in zip(hints_processed, context_scale):
@@ -887,18 +953,28 @@ class Head(nn.Module):
         # assert e.dtype == torch.float32
         x = x_list[0]  # handed off: the hidden states are released once normalized, before the float32 copy
         x_list.clear()
-        dtype = x.dtype
 
-        latent_frames = e.shape[0]
-        e = (self.modulation.weight + e.unsqueeze(1)).chunk(2, dim=1)
-        x = self.norm(x).to(dtype)
-        x = reshape_latent(x , latent_frames)
-        x *= (1 + e[1])
-        x += e[0]
-        x = restore_latent_shape(x)
-        x= x.to(self.head.weight.dtype)
-        x = self.head(x)
-        return x
+        e = frame_modulation(self.modulation.weight, e.unsqueeze(1))
+        batch, tokens, dim = x.shape
+        whole = batch * tokens * (dim * x.element_size() + (dim + self.head.out_features) * self.head.weight.element_size())  # the norm output, its copy, the head's output
+        if batch * tokens <= HEAD_CHUNK_ROWS or not attention_kit.chunking_needed(x.device, whole, ("wan head", batch * tokens, dim)):
+            x = modulate_frames(x, self.norm, e[0], e[1])
+            x= x.to(self.head.weight.dtype)
+            x = self.head(x)
+            return x
+        # Smart Inputs Chunker: the norm output and its copy in the head's dtype by chunks of rows, where the whole stream's
+        # (with the other CFG branch's stream) would be the call's VRAM peak. cuBLAS sums the head's output in another order per row count.
+        rows, segments, out = x.view(-1, dim), frame_segments(batch, tokens, e[0].shape[1]), None
+        x = None
+        for start in range(0, rows.shape[0], HEAD_CHUNK_ROWS):
+            stop = min(start + HEAD_CHUNK_ROWS, rows.shape[0])
+            spans = [(max(first, start) - start, min(last, stop) - start, row) for first, last, row in segments if first < stop and last > start]
+            part = self.head(kernels.norm_modulate([rows[start:stop]], self.norm, e[0][0], e[1][0], spans).to(self.head.weight.dtype))
+            if out is None:
+                out = part.new_empty((rows.shape[0], part.shape[-1]))
+            out[start:stop] = part
+            part = None
+        return out.view(batch, tokens, -1)
 
 
 class MLPProj(torch.nn.Module):
@@ -925,26 +1001,7 @@ class MLPProj(torch.nn.Module):
         return clip_extra_context_tokens
 
 class WanModel(ModelMixin, ConfigMixin):
-    def setup_chipmunk(self):
-        # from chipmunk.util import LayerCounter
-        # from chipmunk.modules import SparseDiffMlp, SparseDiffAttn
-        seq_shape = (21, 45, 80)
-        chipmunk_layers =[]
-        for i in range(self.num_layers):
-            layer_num, layer_counter = LayerCounter.build_for_layer(is_attn_sparse=True, is_mlp_sparse=False)            
-            chipmunk_layers.append( SparseDiffAttn(layer_num, layer_counter))
-        offload.shared_state["_chipmunk_layers"] = chipmunk_layers
-
-        chipmunk_layers[0].initialize_static_mask(
-            seq_shape=seq_shape,
-            txt_len=0,
-            local_heads_num=self.num_heads,
-            device='cuda'
-        )
-        chipmunk_layers[0].layer_counter.reset()
-
-    def release_chipmunk(self):
-        offload.shared_state["_chipmunk_layers"] = None
+    _offload_hooks = ["project_audio"]
 
     @staticmethod
     def preprocess_sd_with_dtype(dtype, sd):
@@ -1121,11 +1178,17 @@ class WanModel(ModelMixin, ConfigMixin):
                  vista4d = False,
                  vista4d_positional_embedding_offset = 31,
                  shotplan = False,
+                 add_control_adapter = False,
+                 in_dim_control_adapter = 24,
+                 downscale_factor_control_adapter = 8,
+                 uni3c_controlnet = None,
+                 taomate = False,
                  ):
 
         super().__init__()
 
         self.model_type = model_type
+        self.taomate = taomate
 
         self.patch_size = patch_size
         self.text_len = text_len
@@ -1254,6 +1317,18 @@ class WanModel(ModelMixin, ConfigMixin):
             from ..vista4d.runtime import add_vista4d_modules
             add_vista4d_modules(self)
 
+        if taomate:
+            from ..taomate import add_modules as add_taomate_modules
+            add_taomate_modules(self)
+
+        if add_control_adapter: # Wan Fun Control-Camera
+            from ..camera_control.fun_camera import SimpleAdapter
+            self.control_adapter = SimpleAdapter(in_dim_control_adapter, dim, kernel_size=patch_size[1:], stride=patch_size[1:], downscale_factor=downscale_factor_control_adapter)
+
+        if uni3c_controlnet is not None:
+            from ..camera_control.uni3c import Uni3CControlNet
+            self.uni3c = Uni3CControlNet(in_dim, dim, patch_size=patch_size, **uni3c_controlnet)
+
         if fantasytalking_dim > 0:
             from ..fantasytalking.model import WanCrossAttentionProcessor
             for block in self.blocks:
@@ -1324,6 +1399,10 @@ class WanModel(ModelMixin, ConfigMixin):
                                                     hidden_dim=128,
                                                     num_heads=8)
 
+    def project_audio(self, features):
+        """TaoMate-FVSR: audio tokens (frames, window, dim) of hidden-state windows (frames, window, features). A hooked entry point of its own: they stay the same for the whole window."""
+        return self.audio_embedding(features.to(self.audio_embedding.proj_in.bias.dtype))
+
     def adapt_modulation(self, block_name ='blocks'):
         def move(v, param_name = "modulation"):
             module = torch.nn.Module()
@@ -1358,10 +1437,18 @@ class WanModel(ModelMixin, ConfigMixin):
             setattr(target, "face_adapter_fuser_blocks", module )
         delattr(self, "face_adapter")
 
+    def adapt_uni3c_model(self):
+        # each Uni3C ControlNet block runs with the main block it feeds, so that mmgp loads them together
+        for block, uni3c_block in zip(self.blocks, self.uni3c.blocks):
+            block.uni3c = uni3c_block
+        self.uni3c_layers = len(self.uni3c.blocks)
+        del self.uni3c.blocks
+
     def apply_post_init_changes(self):
         self.adapt_modulation()
         if hasattr(self, "vace_blocks"): self.adapt_vace_model()
         if hasattr(self, "face_adapter"): self.adapt_animate_model()
+        if hasattr(self, "uni3c"): self.adapt_uni3c_model()
 
     def lock_layers_dtypes(self, hybrid_dtype = None, dtype = torch.float32):
         layer_list = [self.head, self.head.head, self.head.modulation, self.patch_embedding]
@@ -1371,11 +1458,14 @@ class WanModel(ModelMixin, ConfigMixin):
             layer_list += [self.mask_patch_embedding]
         target_dype= dtype
         
-        layer_list2 = [ self.time_embedding, self.time_embedding[0], self.time_embedding[2], 
+        layer_list2 = [ self.time_embedding, self.time_embedding[0], self.time_embedding[2],
                     self.time_projection, self.time_projection[1]] #, self.text_embedding, self.text_embedding[0], self.text_embedding[2] ]
 
         for block in self.blocks:
-            layer_list2 += [block.norm3]
+            layer_list2 += [block.norm4 if self.taomate else block.norm3]
+
+        if self.taomate:
+            layer_list += [self.spark_ref_proj]
 
         if hasattr(self, "audio_proj"):
             for block in self.blocks:
@@ -1392,6 +1482,9 @@ class WanModel(ModelMixin, ConfigMixin):
 
         if hasattr(self, "latent_encoder"):
             layer_list += [module for module in self.latent_encoder.modules() if isinstance(module, (nn.Conv3d, nn.Linear))]
+
+        if hasattr(self, "uni3c"):
+            layer_list += self.uni3c.fp32_layers()
 
         target_dype2 = hybrid_dtype if hybrid_dtype != None else dtype 
 
@@ -1518,6 +1611,31 @@ class WanModel(ModelMixin, ConfigMixin):
         return best_threshold
 
     
+    EMBED_CHUNK_BYTES = 64 << 20  # 16-bit output of the patch embedding per chunk of latent frames (extreme low VRAM)
+
+    def _patch_embed(self, x, dtype):
+        """patch_embedding(x).to(dtype); with extreme low VRAM (forced) by chunks of latent frames written into the output (the temporal
+        kernel is one frame), so that the whole 16-bit embedding never sits beside it (Wan 2.1 720p 81 frames: 0.74 GB less at this
+        peak, the first of a call). The output keeps the convolution's own memory format."""
+        conv = self.patch_embedding
+        if not attention_kit.extreme_low_vram() or conv.kernel_size[0] != 1 or conv.stride[0] != 1 or x.shape[2] < 4:
+            return conv(x).to(dtype)
+        first = conv(x[:, :, :2])
+        layout = torch.channels_last_3d if first.is_contiguous(memory_format=torch.channels_last_3d) and not first.is_contiguous() else torch.contiguous_format
+        out = torch.empty((*first.shape[:2], x.shape[2], *first.shape[3:]), dtype=dtype, device=first.device, memory_format=layout)
+        out[:, :, :2] = first
+        step = max(1, self.EMBED_CHUNK_BYTES // (first[:, :, :1].numel() * first.element_size()))
+        first = None
+        for start in range(2, x.shape[2], step):
+            out[:, :, start:start + step] = conv(x[:, :, start:start + step])
+        return out
+
+    def _plan_extreme(self, x):
+        """attention_kit.plan_extreme for the self-attention of the blocks (Smart Inputs Chunker Auto), x (batch, tokens, dim)."""
+        attn = self.blocks[0].self_attn
+        return attention_kit.plan_extreme(attn, x.device, attn.q.weight.dtype, x.shape[0] * x.shape[1], x.shape[-1], attn.num_heads, attn.num_heads,
+                                          attn.head_dim, (attn.q, attn.k, attn.v), attn.o)
+
     def forward(
         self,
         x,
@@ -1575,7 +1693,11 @@ class WanModel(ModelMixin, ConfigMixin):
         animate2_ref_clip_fea = None,
         animate2_ref_freqs = None,
         animate2_log_scale = 0.0,
-        animate2_kv_cache = "Disabled",
+        animate2_kv_cache = "Disabled",  # GPU (exact), INT8 (K/V on the GPU), RAM (INT8 K/V in RAM) (animate2.py)
+        camera_adapter_features = None,
+        uni3c_condition = None,
+        taomate_reference = None,  # per branch: the reference canvas, one tensor shared by the branches using it, or None for the all-zero canvas
+        taomate_audio = None,  # per branch: project_audio's tokens
     ):
         # patch_dtype =  self.patch_embedding.weight.dtype
         modulation_dtype = self.time_projection[1].weight.dtype
@@ -1586,16 +1708,13 @@ class WanModel(ModelMixin, ConfigMixin):
         if torch.is_tensor(freqs) and freqs.device != device:
             freqs = freqs.to(device)
 
-        chipmunk = offload.shared_state.get("_chipmunk", False) 
-        if chipmunk:
-            # from chipmunk.ops.voxel import voxel_chunk_no_padding, reverse_voxel_chunk_no_padding
-            voxel_shape = (4, 6, 8)
         real_seq = 0
         x_list = list(x)
         x.clear()
         x = None
         output_slice = None
         output_grid_sizes = None
+        uni3c_x = None
         joint_pass = len(x_list) > 1
         is_source_x = [False] * len(x_list) if bernini_sources is not None else [ x.data_ptr() == x_list[0].data_ptr() and i > 0 for i, x in enumerate(x_list) ]
         last_x_idx  = 0
@@ -1617,7 +1736,7 @@ class WanModel(ModelMixin, ConfigMixin):
             scail2_ref_latents_list = [scail2_ref_latents] * len(x_list)
         bernini_enabled = bernini_sources is not None
         animate2_enabled = animate2_ref_x is not None
-        animate2_cache = get_cache("animate2_kv") if animate2_enabled and animate2_kv_cache in ("GPU", "RAM") else None
+        animate2_cache = get_cache("animate2_kv") if animate2_enabled and animate2_kv_cache != "Disabled" else None
         animate2_cached = animate2_cache is not None and len(animate2_cache.get("blocks", [])) == len(self.blocks)
         bernini_freqs_list = []
         bernini_output_slices = []
@@ -1642,6 +1761,10 @@ class WanModel(ModelMixin, ConfigMixin):
                     scail2_ref_latent = torch.cat([scail2_ref_latent, ref_mask], dim=1)
                     x = torch.cat([scail2_ref_latent.to(device=x.device, dtype=x.dtype), x], dim=2)
                     output_slice = slice(scail2_ref_latent.shape[2], scail2_ref_latent.shape[2] + real_latent_frames)
+                if uni3c_condition is not None and i == 0: # Uni3C ControlNet input: noisy latents and i2v mask, then the render latents
+                    render_latents = uni3c_condition["render_latents"]
+                    uni3c_x = self.uni3c.embed(torch.cat([x[:1, :x.shape[1] - render_latents.shape[1]], render_latents.to(x)], dim=1), uni3c_condition["condition_features"])
+                    render_latents = None
                 # embeddings
                 if bernini_enabled:
                     source_tokens, cos_parts, sin_parts = [], [], []
@@ -1664,7 +1787,9 @@ class WanModel(ModelMixin, ConfigMixin):
                         x = torch.cat([x] + source_tokens, dim=1)
                     source_tokens = cos_parts = sin_parts = None
                 elif not steadydancer:
-                    x = self.patch_embedding(x).to(modulation_dtype)
+                    x = self._patch_embed(x, modulation_dtype)
+                    if camera_adapter_features is not None:
+                        x += camera_adapter_features
                     if scail2_ref_mask is not None:
                         scail2_ref_mask = scail2_ref_mask.unsqueeze(0) if scail2_ref_mask.ndim == 4 else scail2_ref_mask
                         if scail2_ref_mask.shape[0] != bz:
@@ -1742,6 +1867,13 @@ class WanModel(ModelMixin, ConfigMixin):
             output_grid_sizes = grid_sizes
             source_latents = source_masks = point_latents = point_masks = vista_source_tokens = vista_point_tokens = None
 
+        if taomate_reference is not None:
+            reference_tokens = self.spark_ref_proj(next(reference for reference in taomate_reference if reference is not None)).to(modulation_dtype)
+            for i, reference in enumerate(taomate_reference):
+                if reference is not None:
+                    x_list[i] += reference_tokens
+            reference_tokens = None
+
         motion_vec_list = []
         pose_tokens = None
         scail2_pose_tokens = None
@@ -1751,7 +1883,9 @@ class WanModel(ModelMixin, ConfigMixin):
             scail2_pose_tokens = build_scail2_pose_tokens(self, scail2_pose_latents, scail2_driving_masks, modulation_dtype)
         
         if face_pixel_values is None: face_pixel_values =  [None] * len(x_list)
-        for i, (x, one_face_pixel_values) in enumerate(zip(x_list, face_pixel_values)):
+        # by index: enumerate(zip()) keeps its last result tuple, the previous branch's embedded tokens beside this branch's copy
+        for i in range(min(len(x_list), len(face_pixel_values))):
+                x, one_face_pixel_values, x_list[i] = x_list[i], face_pixel_values[i], None
                 # animate/scail embeddings
                 motion_vec = None
                 if pose_latents is not None: 
@@ -1759,12 +1893,10 @@ class WanModel(ModelMixin, ConfigMixin):
                 motion_vec_list.append(motion_vec)
                 if bernini_enabled:
                     pass
-                elif chipmunk:
-                    x = x.unsqueeze(-1)
-                    x_og_shape = x.shape
-                    x = voxel_chunk_no_padding(x, voxel_shape).squeeze(-1).transpose(1, 2)
                 else:
-                    x = x.flatten(2).transpose(1, 2)
+                    # the tokens' rows in order: a transposed view would be copied by every norm of every block (3 norms a block, each
+                    # a temporary as large as the stream) and updated in place with strided writes; TaoMate's fused INT8 kernels write into them
+                    x = x.flatten(2).transpose(1, 2).contiguous()
 
                 if vista_condition_tokens is not None:
                     x = torch.cat((x, vista_condition_tokens), dim=1)
@@ -1797,8 +1929,6 @@ class WanModel(ModelMixin, ConfigMixin):
 
         shotplan_keep_mask = None
         if self.shotplan and shotplan_cut_frames:
-            if offload.shared_state.get("_radial", False):
-                raise RuntimeError("ShotPlan planning tokens are not compatible with radial attention.")
             base_freqs = freqs
             for index, hidden_states in enumerate(x_list):
                 x_list[index], shotplan_freqs, keep_mask = inject_shotplan_tokens(hidden_states, base_freqs, self.hardcut_embedding, shotplan_cut_frames, grid_sizes, self.vae_scale)
@@ -1828,7 +1958,6 @@ class WanModel(ModelMixin, ConfigMixin):
             cam_emb = vista_cam_emb
 
         offload.shared_state["embed_sizes"] = attention_grid_sizes 
-        offload.shared_state["step_no"] = current_step_no 
         offload.shared_state["max_steps"] = max_steps
         # arguments
 
@@ -1888,9 +2017,9 @@ class WanModel(ModelMixin, ConfigMixin):
             else:
                 e0 = e0 + self.fps_projection(fps_emb).unflatten(1, (6, self.dim))
 
-        if not (self.any_kiwi_source or self.any_kiwi_ref):
+        if not (self.any_kiwi_source or self.any_kiwi_ref or self.taomate):
             context = [self.text_embedding(u) for u in context]
-        
+
         if clip_fea is not None:
             context_clip = self.img_emb(clip_fea)  # bs x 257 x dim
             if steadydancer_clip_fea_c is not None:
@@ -2025,53 +2154,74 @@ class WanModel(ModelMixin, ConfigMixin):
                 for i in range(len(x_list)):
                     if x_should_calc[i]: ori_hidden_states[i] = x_list[i].clone()
 
-        if any(x_should_calc):
-            for block_idx, block in enumerate(self.blocks):
-                offload.shared_state["layer"] = block_idx
-                if callback != None:
-                    callback(-1, None, False, True)
-                if pipeline._interrupt:
-                    return [None] * len(x_list)
+        # Smart Inputs Chunker Auto: the extreme low VRAM mode where the chunked self-attention would not fit
+        # Stand-in and Lynx write Python caches indexed by layer. Replay cannot perform those writes.
+        graph = standin_x is None and not lynx_feature_extractor and lynx_ref_buffer is None and not animate2_enabled
+        with self._plan_extreme(x_list[0]), cuda_graphs.scope(enabled=graph):
+            if any(x_should_calc):
+                for block_idx, block in enumerate(self.blocks):
+                    offload.shared_state["layer"] = block_idx
+                    if callback != None:
+                        callback(-1, None, False, True)
+                    if pipeline._interrupt:
+                        return [None] * len(x_list)
 
-                if standin_x is not None:
-                    if not standin_cache_enabled: get_cache("standin").clear()
-                    standin_x = block(standin_x, context = None, grid_sizes = None, e= standin_e0, freqs = standin_freqs, standin_phase = 1)
+                    if standin_x is not None:
+                        if not standin_cache_enabled: get_cache("standin").clear()
+                        standin_x = block(standin_x, context = None, grid_sizes = None, e= standin_e0, freqs = standin_freqs, standin_phase = 1)
 
-                if animate2_enabled:
-                    animate2_generation = {
-                        "x_list": x_list,
-                        "contexts": context_list,
-                        "should_calc": x_should_calc,
-                        "unconditional": [i > 0 if joint_pass else x_id > 0 for i in range(len(x_list))],
-                        "e": e0,
-                        "grid_sizes": attention_grid_sizes,
-                        "freqs": freqs,
-                        "log_scale": animate2_log_scale,
-                    }
-                    if animate2_cached:
-                        animate2_ref_handoff = [animate2_cache["blocks"][block_idx].to(device=x_list[0].device, dtype=modulation_dtype)]
-                        x_list = block(animate2_ref_handoff, e=animate2_ref_e0, context=None, grid_sizes=animate2_ref_grid_sizes, freqs=animate2_ref_freqs, animate2_generation=animate2_generation, animate2_cached=True)
+                    uni3c_block = block.uni3c if uni3c_x is not None and block_idx < self.uni3c_layers else None
+                    if uni3c_block is not None: # shared by all the guidance branches: the ControlNet does not see the text
+                        uni3c_x = uni3c_block(uni3c_x, e, uni3c_condition["freqs"])
+
+                    if animate2_enabled:
+                        animate2_generation = {
+                            "x_list": x_list,
+                            "contexts": context_list,
+                            "should_calc": x_should_calc,
+                            "unconditional": [i > 0 if joint_pass else x_id > 0 for i in range(len(x_list))],
+                            "e": e0,
+                            "grid_sizes": attention_grid_sizes,
+                            "freqs": freqs,
+                            "log_scale": animate2_log_scale,
+                        }
+                        if animate2_cached:
+                            animate2_ref_handoff = [animate2_load_cached(animate2_cache["blocks"][block_idx], x_list[0].device, modulation_dtype)]
+                            x_list = block(animate2_ref_handoff, e=animate2_ref_e0, context=None, grid_sizes=animate2_ref_grid_sizes, freqs=animate2_ref_freqs, animate2_generation=animate2_generation, animate2_cached=True)
+                        else:
+                            if animate2_cache is not None and animate2_kv_cache in ("INT8", "RAM"):  # the block stores its reference K/V
+                                cache_device = "cpu" if animate2_kv_cache == "RAM" else animate2_ref_hidden.device
+                                animate2_generation["store_kv"] = lambda ref_kv_list: animate2_cache["blocks"].append(animate2_store_kv(ref_kv_list, cache_device))
+                            elif animate2_cache is not None:
+                                animate2_cache["blocks"].append(animate2_ref_hidden.detach().to(animate2_ref_hidden.device, copy=True))
+                            animate2_ref_handoff = [animate2_ref_hidden]
+                            animate2_ref_hidden = None
+                            animate2_ref_hidden, x_list = block(animate2_ref_handoff, e=animate2_ref_e0, context=animate2_ref_context_emb, grid_sizes=animate2_ref_grid_sizes, freqs=animate2_ref_freqs, animate2_generation=animate2_generation)
+                        animate2_generation = None
+                    elif perturbation_layers is not None and block_idx in perturbation_layers:
+                        if x_id != 0 or not x_should_calc[0]:
+                            continue
+                        x_list[0] = block(x_list[0], context = context_list[0], audio_scale= audio_scale_list[0], e= e0, **kwargs)
                     else:
-                        if animate2_cache is not None:
-                            animate2_cache["blocks"].append(animate2_ref_hidden.detach().to(animate2_ref_hidden.device if animate2_kv_cache == "GPU" else "cpu", copy=True))
-                        animate2_ref_handoff = [animate2_ref_hidden]
-                        animate2_ref_hidden = None
-                        animate2_ref_hidden, x_list = block(animate2_ref_handoff, e=animate2_ref_e0, context=animate2_ref_context_emb, grid_sizes=animate2_ref_grid_sizes, freqs=animate2_ref_freqs, animate2_generation=animate2_generation)
-                    animate2_generation = None
-                elif perturbation_layers is not None and block_idx in perturbation_layers:
-                    if x_id != 0 or not x_should_calc[0]:
-                        continue
-                    x_list[0] = block(x_list[0], context = context_list[0], audio_scale= audio_scale_list[0], e= e0, **kwargs)
-                else:
-                    for i, (x, context, hints, audio_scale, multitalk_audio, multitalk_masks, should_calc, motion_vec, lynx_ip_embeds,lynx_ref_buffer) in enumerate(zip(x_list, context_list, hints_list, audio_scale_list, multitalk_audio_list, multitalk_masks_list, x_should_calc,motion_vec_list, lynx_ip_embeds_list,lynx_ref_buffer_list)):
-                        if should_calc:
-                            block_kwargs = kwargs
-                            if bernini_enabled:
-                                block_kwargs = dict(kwargs)
-                                block_kwargs["freqs"] = bernini_freqs_list[i]
-                            x_list[i] = block(x, context = context, hints= hints, audio_scale= audio_scale, multitalk_audio = multitalk_audio, multitalk_masks =multitalk_masks, e= e0,  motion_vec = motion_vec, lynx_ip_embeds= lynx_ip_embeds, lynx_ref_buffer = lynx_ref_buffer, sub_x_no =i,  **block_kwargs)
-                            del x
-                    context = hints = None
+                        for i, (x, context, hints, audio_scale, multitalk_audio, multitalk_masks, should_calc, motion_vec, lynx_ip_embeds,lynx_ref_buffer) in enumerate(zip(x_list, context_list, hints_list, audio_scale_list, multitalk_audio_list, multitalk_masks_list, x_should_calc,motion_vec_list, lynx_ip_embeds_list,lynx_ref_buffer_list)):
+                            if should_calc:
+                                block_kwargs = kwargs
+                                if bernini_enabled:
+                                    block_kwargs = dict(kwargs)
+                                    block_kwargs["freqs"] = bernini_freqs_list[i]
+                                elif taomate_audio is not None:
+                                    block_kwargs = dict(kwargs, taomate_audio=taomate_audio[i])
+                                # Only the Lynx feature cache uses the branch index. Equal-shaped CFG branches share a graph.
+                                x_list[i] = block(x, context = context, hints= hints, audio_scale= audio_scale, multitalk_audio = multitalk_audio, multitalk_masks =multitalk_masks, e= e0,  motion_vec = motion_vec, lynx_ip_embeds= lynx_ip_embeds, lynx_ref_buffer = lynx_ref_buffer,
+                                                 sub_x_no=i if lynx_feature_extractor else 0, **block_kwargs)
+                                del x
+                        context = hints = None
+
+                    if uni3c_block is not None:
+                        uni3c_hint = uni3c_block.proj_out(uni3c_x)
+                        for i, should_calc in enumerate(x_should_calc):
+                            if should_calc: x_list[i] += uni3c_hint
+                        uni3c_hint = None
 
         if animate2_enabled:
             animate2_ref_hidden = animate2_ref_context_emb = animate2_ref_e0 = animate2_ref_freqs = None
@@ -2104,10 +2254,6 @@ class WanModel(ModelMixin, ConfigMixin):
         for i in range(len(x_list)):
             x = x_list[i]
             x_list[i] = None
-            if chipmunk:
-                x = reverse_voxel_chunk_no_padding(x.transpose(1, 2).unsqueeze(-1), x_og_shape, voxel_shape).squeeze(-1)
-                x = x.flatten(2).transpose(1, 2)
-
             if shotplan_keep_mask is not None:
                 x = x[:, shotplan_keep_mask]
             if bernini_enabled:

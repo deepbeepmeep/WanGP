@@ -11,8 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Modifications Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
-from shared.utils.phase_progress import text_encoding_progress
+from functools import partial
+from shared.utils.layerwise_encoding import encode_together
 import inspect
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -302,21 +304,13 @@ class ZImagePipeline(DiffusionPipeline, FromSingleFileMixin):
             )
             text_input_ids = text_inputs.input_ids.to(device)
             prompt_masks = text_inputs.attention_mask.to(device).bool()
-            prompt_embeds = self.text_encoder(input_ids=text_input_ids, attention_mask=prompt_masks, output_hidden_states=True).hidden_states[-2]
-            
-            # Strip the GGUF tensor subclass so torch.compile doesn't crash on Q8_0
-            if hasattr(prompt_embeds, "as_subclass"):
-                prompt_embeds = prompt_embeds.as_subclass(torch.Tensor)
-            
-            with text_encoding_progress(self.text_encoder.model.layers, prompt_count=len(prompts)):
-                prompt_embeds = self.text_encoder(input_ids=text_input_ids, attention_mask=prompt_masks, output_hidden_states=True).hidden_states[-2]
-            embeddings_list = []
-            for i in range(len(prompt_embeds)):
-                embeddings_list.append(prompt_embeds[i][prompt_masks[i]])
-            return embeddings_list
+            def encode(i):
+                return self.text_encoder.model(input_ids=text_input_ids[i:i + 1], attention_mask=prompt_masks[i:i + 1], output_hidden_states=True).hidden_states[-2]
+            prompt_embeds = encode_together([partial(encode, i) for i in range(len(prompts))], self.text_encoder.model.layers, hidden_states=(-2,))
+            return [embeds[0][mask] for embeds, mask in zip(prompt_embeds, prompt_masks)]
 
         cache_keys = [(max_sequence_length, p) for p in prompt]
-        return self.text_encoder_cache.encode(encode_fn, prompt, device=device, cache_keys=cache_keys)
+        return self.text_encoder_cache.encode(encode_fn, prompt, device=device, cache_keys=cache_keys, parallel=True)
 
     def prepare_latents(
         self,
@@ -872,13 +866,16 @@ class ZImagePipeline(DiffusionPipeline, FromSingleFileMixin):
 
             latents = final_x_hat
         else:
-            callback(-1, None, True, len(timesteps))
+            # a last step already at sigma 0 has dt = 0 and would leave the latents unchanged: it is not run. Step-based LoRA
+            # multipliers keep their spread over the requested steps
+            num_passes = len(timesteps) - int(self.scheduler.sigmas[len(timesteps) - 1].item() == 0)
+            callback(-1, None, True, override_num_inference_steps=num_passes)
 
             if hasattr(self.transformer, 'loras_slists') and self.transformer.loras_slists is not None:
                 update_loras_slists(self.transformer, self.transformer.loras_slists, len(timesteps))
 
-            with self.progress_bar(total=num_inference_steps) as progress_bar:
-                for i, t in enumerate(timesteps):
+            with self.progress_bar(total=num_passes) as progress_bar:
+                for i, t in enumerate(timesteps[:num_passes]):
                     offload.set_step_no_for_lora(self.transformer, i)
                     if self.interrupt:
                         break
@@ -954,6 +951,7 @@ class ZImagePipeline(DiffusionPipeline, FromSingleFileMixin):
 
                     if self._interrupt:
                         break
+                    progress_bar.update()
                     if callback is not None:
                         latents_preview = latents.unsqueeze(2)
                         if len(latents_preview) > 1:

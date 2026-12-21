@@ -1,0 +1,28 @@
+{
+    "model": {
+        "name": "Music ACE Music V1 Flash",
+        "architecture": "ace_music_v1_flash",
+        "description": "<a href=\"https://acemusic.ai\" target=\"_blank\" rel=\"noopener\">ACE Music</a> V1 Flash creates 48 kHz stereo songs from lyrics and style. Generate a score, use an ABC file, transcribe a melody from audio or compose directly. <a href=\"https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE\" target=\"_blank\" rel=\"noopener\">Model license</a>",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/TTS/resolve/main/ACE_Music_Flash_DiT_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/TTS/resolve/main/ACE_Music_Flash_DiT_int8_convrot.safetensors"
+        ]
+    },
+    "prompt": "[Verse 1 - Close Alto, Fingerpicked Guitar]\nWe drew a map across the table\nWith a coffee ring for Rome\nYou marked the rivers with a pencil\nI marked the road that led us home\n\n[Chorus - Two-Part Harmony]\nFold it twice and keep it close\nTake the train where no one knows\nEvery corner, every crease\nHolds a little piece of peace\n\n[Verse 2 - Brushed Snare, Upright Bass]\nWe took the long way by the station\nJust to hear the engines start\nYou could name each constellation\nI knew all the stops by heart\n\n[Final Chorus - Full Band, Two-Part Harmony]\nFold it twice and keep it close\nTake the train where no one knows\nEvery corner, every crease\nHolds a little piece of peace\n\n[Outro - Guitar Alone]",
+    "alt_prompt": "English folk pop, intimate female alto over a fingerpicked acoustic guitar, brushed snare and upright bass. Two voices meet in close harmony on the chorus. The band fills out for the final refrain, then a single guitar closes the song. Warm, dry mix, 94 BPM.",
+    "duration_seconds": 120,
+    "num_inference_steps": 16,
+    "sample_solver": "ab3",
+    "guidance_scale": 1,
+    "temperature": 1,
+    "top_k": 100,
+    "top_p": 0.95,
+    "audio_prompt_type": "0",
+    "model_mode": 0,
+    "custom_guide": null,
+    "custom_settings": {
+        "save_score": 0
+    },
+    "prompt_enhancer": "",
+    "multi_prompts_gen_type": "FG"
+}

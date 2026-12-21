@@ -1,3 +1,4 @@
+// Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 (() => {
   const WAC = window.__wangpAssistantChatNS;
   // Gradio's hidden textbox can still contain an earlier session snapshot.
@@ -5,8 +6,6 @@
   WAC.readEventSource = () => {};
   WAC.handleEventNodeMutation = () => {};
   WAC.observeEventSourceValue = () => {};
-  clearInterval(WAC.pollTimer);
-  WAC.pollTimer = null;
   let started = false;
   function boot() {
     const marker = document.querySelector('[data-deepy-hybrid]');
@@ -16,7 +15,7 @@
     observer.disconnect();
     const legacyInput = WAC.eventSource();
     if (legacyInput?.__wangpAssistantEventValueObserved) delete legacyInput.value;
-    let galleryRevision = -1, settingsRevision = -1, previewRevision = -1, generating = false, noticeTimer = null, unauthorized = false;
+    let galleryRevision = -1, settingsRevision = -1, previewRevision = -1, noticeTimer = null, unauthorized = false;
     let restoration = null, restoredId = null;
     const base = marker.dataset.deepyHybrid;
     const openApp = document.createElement('a');
@@ -25,6 +24,23 @@
     openApp.title = 'Continue this conversation in the Web app';
     document.querySelector('#assistant_chat_settings_panel .chat__template-modal-titlebar')?.append(openApp);
     function click(id) { document.querySelector('#' + id + ' button, button#' + id)?.click(); }
+    let galleryPending = false, galleryDirty = false, galleryTask = null;
+    function flushGallery() {
+      if (!galleryDirty || galleryPending || document.hidden) return;
+      // Claim the request before Gradio defers the click to its next frame.
+      // Otherwise suspended tabs can dispatch a whole backlog concurrently.
+      galleryPending = true;
+      galleryDirty = false;
+      WAC.setBridgeValue('#wangp-gallery-stale textarea', window.WanGPGallerySelection?.stale() ? '1' : '');
+      click('deepy_hybrid_gallery_sync');
+    }
+    function requestGallery() {
+      galleryDirty = true;
+      // Run after Gradio finishes mounting its event listeners, and combine
+      // snapshot/restoration/focus notifications from the same browser task.
+      if (galleryTask === null) galleryTask = setTimeout(() => {galleryTask = null; flushGallery();}, 0);
+    }
+    WAC.repairGallery = requestGallery;
     let errorSequence = 0;
     function showError(data) {
       // Let Gradio render its native popup, including duration/title/visibility.
@@ -42,40 +58,60 @@
         node.append(' ', link);
       }
     }
+    // The page renders its model lists when it loads: rebuild them only on a later revision, once visible.
+    let modelsRevision = null, modelsDirty = false;
+    function flushModels() {
+      if (!modelsDirty || document.hidden) return;
+      modelsDirty = false;
+      click('deepy_hybrid_models_sync');
+    }
     function refresh(view) {
       const gallery = view.gallery !== galleryRevision, settings = view.settings !== settingsRevision;
       galleryRevision = view.gallery; settingsRevision = view.settings;
-      if (gallery) {click('deepy_hybrid_gallery_sync'); viewer.invalidate();}
+      if (gallery) {requestGallery(); viewer.invalidate();}
       if (settings) click('deepy_hybrid_settings_sync');
       if (view.preview !== previewRevision) {previewRevision = view.preview; click('deepy_hybrid_preview_sync');}
+      if (view.models !== modelsRevision) {modelsDirty = modelsRevision !== null; modelsRevision = view.models; flushModels();}
     }
     function catalog(state) {
       WAC.consumePayload({type: 'session_catalog', sessions: state.sessions, active_session_id: state.active_session_id, multi_session_enabled: state.multi_session});
+      const title = document.querySelector('#assistant_chat_html .chat__plugin-session');
+      if (state.plugin_session) {
+        const label = title || document.createElement('div');
+        label.className = 'chat__plugin-session';
+        label.textContent = label.title = state.active_session_title;
+        if (!title) WAC.shell()?.prepend(label);
+      } else title?.remove();
     }
     function restoring(value) {
       restoration = value;
       const pending = value && (value.pending || restoredId !== value.id);
       WAC.setRestoration(pending ? value : null);
       // Readiness is per browser: retain loading until Gradio applies its gallery outputs.
-      if (pending && !value.pending) click('deepy_hybrid_gallery_sync');
+      if (pending && !value.pending) requestGallery();
     }
     WAC.galleryRestored = (value, appliedRevision) => {
       // A selection can discard the response after its host revision was seen.
       // Complete that refresh even if no further host notification is coming.
-      if (appliedRevision < galleryRevision) click('deepy_hybrid_gallery_sync');
+      if (appliedRevision < galleryRevision) requestGallery();
       if (value && !value.pending && value.id === restoration?.id && !restoration.pending) {
         restoredId = value.id;
         WAC.setRestoration(null);
       }
     };
-    function progress(data) {
-      if (data && !generating) WAC.setBridgeValue('#wangp_main_status_trigger textarea, #wangp_main_status_trigger input', String(Date.now()));
-      generating = !!data;
+    // Always release, including failed requests. Retry failures on the next
+    // notification or focus, rather than looping while the server is down.
+    WAC.galleryRefreshFinished = () => {
+      galleryPending = false;
+      if (galleryDirty) requestGallery();
+    };
+    function generationSnapshot(state) {
+      window.WanGPGenerationState.receive(state.generation_state, true);
     }
     const transport = new DeepyConnection(base, {
-      snapshot: state => {WAC.applyDisplaySettings(state.display_settings); renderWorkspaces(state.workspaces, true); restoring(state.restoration); WAC.consumePayload(state.chat); catalog(state); galleryRevision = settingsRevision = previewRevision = -1; refresh(state.host_view); progress(state.progress); window.WanGPFormSync.refresh(state.forms);},
+      snapshot: state => {generationSnapshot(state); WAC.applyDisplaySettings(state.display_settings); renderWorkspaces(state.workspaces, true); restoring(state.restoration); WAC.consumePayload(state.chat); catalog(state); galleryRevision = settingsRevision = previewRevision = -1; refresh(state.host_view); window.WanGPFormSync.refresh(state.forms);},
       event: event => {
-        if (event.type === 'snapshot') {WAC.applyDisplaySettings(event.data.display_settings); renderWorkspaces(event.data.workspaces); restoring(event.data.restoration); WAC.consumePayload(event.data.chat); catalog(event.data); refresh(event.data.host_view); progress(event.data.progress); window.WanGPFormSync.refresh(event.data.forms);}
+        if (event.type === 'snapshot') {generationSnapshot(event.data); WAC.applyDisplaySettings(event.data.display_settings); renderWorkspaces(event.data.workspaces); restoring(event.data.restoration); WAC.consumePayload(event.data.chat); catalog(event.data); refresh(event.data.host_view); window.WanGPFormSync.refresh(event.data.forms);}
         else if (event.type === 'workspaces') {renderWorkspaces(event.data); viewer.invalidate();}
         else if (event.type === 'forms') window.WanGPFormSync.refresh(event.data);
         else if (event.type === 'display_settings') WAC.applyDisplaySettings(event.data);
@@ -84,14 +120,19 @@
         else if (event.type === 'chat') WAC.consumePayload(event.data);
         else if (event.type === 'host_view') refresh(event.data);
         else if (event.type === 'sessions') catalog(event.data);
-        else if (event.type === 'progress') progress(event.data);
+        else if (event.type === 'generation_state') window.WanGPGenerationState.receive(event.data);
         else if (event.type === 'error') showError(event.data);
       },
       connection: connected => {if (connected) unauthorized = false; notice(connected ? '' : unauthorized ? 'Sign in to the Web app, then return here.' : 'Connection to server lost. Reconnecting…', true);},
       unauthorized: () => {unauthorized = true; notice('Sign in to the Web app, then return here.', true);},
     });
     WAC.saveDisplaySettings = values => transport.request('display-settings', values);
-    WAC.requestCanonicalSync = () => {transport.request('state').then(state => WAC.consumePayload(state.chat)).catch(error => showError(error.notification || error.message)); return true;};
+    WAC.requestCanonicalSync = (opening = false) => WAC.recoverChat(transport.request('chat'), (chat, state) => {
+      WAC.consumePayload(chat);
+      catalog(state);
+      if (opening && state.plugin_session && WAC.dockOpen) WAC.scrollToBottomAfterLayout();
+    }, error => showError(error.notification || error.message));
+    WAC.onChatOpen = () => WAC.requestCanonicalSync(true);
     WAC.submitRequest = async (text, id, steering = false) => {
       WAC.clearRequestInput(text);
       try {await WAC.waitForChatUpload(); WAC.acceptRestorationSubmission(id, await transport.request('messages', {text, submission_id: id, steering}));}
@@ -107,18 +148,22 @@
     const workspaceInfo = message => galleryTabs.dispatchEvent(new CustomEvent('gradio', {bubbles: true, detail: {event: 'info', data: message}}));
     const workspaces = new WanGPWorkspacePicker(galleryTabs, (path, payload) => transport.request(path, payload), notice, {info: workspaceInfo});
     let sessionWorkspaces = null;
-    function syncSessionWorkspaces() {
-      const host = document.querySelector('#deepy-session-workspaces');
+    function mountSessionWorkspaces() {
+      if (sessionWorkspaces?.node.isConnected) return;
+      sessionWorkspaces?.dialog.remove();
+      sessionWorkspaces = null;
+      const host = document.getElementById('deepy-session-workspaces');
       if (!host) return;
-      if (sessionWorkspaces?.node.parentNode !== host) {
-        sessionWorkspaces?.dialog.remove();
-        sessionWorkspaces = new WanGPWorkspacePicker(host, (path, payload) => transport.request(path, payload), notice, {deepy: true, management: false});
-      }
+      sessionWorkspaces = new WanGPWorkspacePicker(host, (path, payload) => transport.request(path, payload), notice, {deepy: true, management: false});
       sessionWorkspaces.render(workspaces.state, true);
     }
     // Gradio mounts this field when its Sessions tab becomes visible.
-    new MutationObserver(syncSessionWorkspaces).observe(document.querySelector('#assistant_chat_settings_panel'), {childList: true, subtree: true});
-    function renderWorkspaces(state, reset = false) {workspaces.render(state, reset); syncSessionWorkspaces();}
+    new MutationObserver(mountSessionWorkspaces).observe(document.querySelector('#assistant_chat_settings_panel'), {childList: true, subtree: true});
+    function renderWorkspaces(state, reset = false) {
+      workspaces.render(state, reset);
+      if (sessionWorkspaces?.node.isConnected) sessionWorkspaces.render(workspaces.state, true);
+      else mountSessionWorkspaces();
+    }
     const viewer = new WanGPWorkspaceViewer(workspaces, transport);
     WAC.queuedRequestAction = (action, message_id, text) => {control('queued', {action, message_id, text}); return true;};
     WAC.stopBridgeTargets = () => [{click: () => control('stop')}];
@@ -130,8 +175,24 @@
       return true;
     };
     WAC.prefillResumedSession = () => {};
+    // Images and videos of the image/video gallery open in its full-screen viewer, 3D assets in the 3D gallery's
+    // viewer (a new tab would only download them); other media keep their new tab and download cards their download.
+    WAC.openAttachment = link => {
+      const kind = link.dataset.mediaKind;
+      if (link.hasAttribute('download') || !(kind === '3d' || WAC.galleryMediaViewer && ['image', 'video'].includes(kind))) return false;
+      const scroll = WAC.captureAutoscrollState(), restore = () => WAC.scheduleComposerLayout(scroll);
+      const query = new URLSearchParams({url: link.getAttribute('href')});
+      const opened = kind === '3d'
+        ? transport.request('media/mesh-viewer?' + query).then(result => window.WanGPGallerySelection.viewMesh(result.html, restore))
+        : transport.request('media/locate?' + query).then(item => {
+          if (!item || !window.WanGPGallerySelection.view(item, restore)) window.open(link.href, '_blank', 'noopener');
+        });
+      opened.catch(error => showError(error.notification || error.message));
+      return true;
+    };
     window.addEventListener('online', () => transport.connect());
-    window.addEventListener('focus', () => {if (!transport.source) transport.connect();});
+    window.addEventListener('focus', () => {if (!transport.source) transport.connect(); requestGallery();});
+    document.addEventListener('visibilitychange', () => {if (!document.hidden) {requestGallery(); flushModels();}});
     window.addEventListener('pagehide', () => transport.close());
     window.addEventListener('pageshow', event => {if (event.persisted) transport.connect();});
     WAC.mountChatUpload((path, body) => transport.request(path, body), notice);

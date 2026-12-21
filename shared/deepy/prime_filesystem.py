@@ -1,15 +1,21 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Prime filesystem access: free workspace, create-only outputs, configured folders."""
 
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from shared.deepy.filesystem import FileAccessPolicy, _inside, _unique_paths
+from shared.deepy.filesystem import FileAccessPolicy, _inside, _resolved_path, _unique_paths
+from shared.utils.virtual_media import VIEW_FOLDER
 
 
 @dataclass(frozen=True)
 class PrimeFileAccessPolicy(FileAccessPolicy):
     workspace: Path | None = None
     prompt_read_only: bool = True
+    session_memory: Path | None = None  # the session's notes, @session_memory (shared.deepy.memory)
+    shared_memory: Path | None = None  # the notes kept across sessions, @memory, when enabled for the session
+    memory_listed_at: float = 0.0  # when the session's system prompt listed the shared notes
 
     @property
     def read_enabled(self):
@@ -20,8 +26,12 @@ class PrimeFileAccessPolicy(FileAccessPolicy):
         return True
 
     @property
+    def memory_roots(self):
+        return tuple(root for root in (self.session_memory, self.shared_memory) if root is not None)
+
+    @property
     def base_roots(self):
-        return _unique_paths([*self.output_roots, *([self.workspace] if self.workspace is not None else [])])
+        return _unique_paths([*self.output_roots, *([self.workspace] if self.workspace is not None else []), *self.memory_roots])
 
     @property
     def read_roots(self):
@@ -29,18 +39,31 @@ class PrimeFileAccessPolicy(FileAccessPolicy):
 
     @property
     def write_roots(self):
-        return _unique_paths([*([self.workspace] if self.workspace is not None else []), *([*self.output_roots, *self.selected_roots] if self.mode == "read_write" else [])])
+        return _unique_paths([*([self.workspace] if self.workspace is not None else []), *self.memory_roots, *([*self.output_roots, *self.selected_roots] if self.mode == "read_write" else [])])
 
     @property
     def mounts(self):
         all_roots = _unique_paths([*self.output_roots, *self.selected_roots])
-        return tuple((alias, root) for alias, root in zip(self.root_aliases, all_roots) if root in self.read_roots)
+        return (*((alias, root) for alias, root in zip(self.root_aliases, all_roots) if root in self.read_roots), ("views", self.views))
+
+    @property
+    def views(self):
+        """Where extract_video and Showrunner keep parts of videos as views: @views, inside the first output folder."""
+        return _resolved_path(self.output_roots[0]) / VIEW_FOLDER
+
+    def roots(self):
+        return [*super().roots(), {"path": "@views", "exists": True, "writable": False}]
+
+    def require_read(self, path, *, file=False, directory=False):
+        if directory and self.resolve_path(path) == self.views:  # listed before the first view: an empty folder, made only then, so that an output folder holds none for nothing
+            self.views.mkdir(parents=True, exist_ok=True)
+        return super().require_read(path, file=file, directory=directory)
 
     def with_root(self, path, alias):
         root = Path(path).expanduser().resolve()
         if alias in self.root_aliases:
             raise ValueError(f"Filesystem root alias already exists: {alias}")
-        return replace(self, selected_roots=(*self.selected_roots, root), root_aliases=(*self.root_aliases, alias), workspace=root if alias.startswith("workspace") else self.workspace)
+        return replace(self, selected_roots=(*self.selected_roots, root), root_aliases=(*self.root_aliases, alias), workspace=root if alias.startswith("documents") else self.workspace)
 
     def create_only(self, path):
         target = self.resolve_path(path)
@@ -70,7 +93,22 @@ def build_prime_policy(base, workspace):
     for alias, root in zip(base.aliases, base.read_roots):
         if root == workspace:
             return replace(policy, workspace=workspace)
-    alias, index = "workspace", 2
+    alias, index = "documents", 2
     while alias in base.aliases:
-        alias, index = f"workspace{index}", index + 1
+        alias, index = f"documents{index}", index + 1
     return policy.with_root(workspace, alias)
+
+
+def with_memory(policy, session_memory, shared_memory=None):
+    """Deepy Prime's memory folders, writable whatever the filesystem access: @session_memory for the session's notes and, when given,
+    @memory for the notes kept across sessions (numbered like @documents when a configured folder took the name)."""
+    for field, base, root in (("session_memory", "session_memory", session_memory), ("shared_memory", "memory", shared_memory)):
+        if root is None:
+            continue
+        root = Path(root).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        alias, index = base, 2
+        while alias in policy.root_aliases:
+            alias, index = f"{base}{index}", index + 1
+        policy = replace(policy.with_root(root, alias), **{field: root})
+    return replace(policy, memory_listed_at=time.time())

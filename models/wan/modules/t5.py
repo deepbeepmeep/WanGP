@@ -1,5 +1,6 @@
 # Modified from transformers.models.t5.modeling_t5
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
+# Modifications Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 import logging
 import math
 from functools import lru_cache
@@ -304,11 +305,19 @@ class T5Encoder(nn.Module):
         self.apply(init_weights)
 
     def forward(self, ids, mask=None):
+        from shared.utils.layerwise_encoding import run_together
+        if isinstance(ids, list):  # prompts of different lengths
+            return run_together(self._encode(prompt, prompt_mask) for prompt, prompt_mask in zip(ids, mask))
+        # one prompt per row: the blocks run for each of them in turn
+        return torch.cat(run_together(self._encode(ids[row:row + 1], None if mask is None else mask[row:row + 1]) for row in range(ids.size(0))))
+
+    def _encode(self, ids, mask):
         x = self.token_embedding(ids)
         x = self.dropout(x)
         e = self.pos_embedding(x.size(1),
                                x.size(1)) if self.shared_pos else None
         for block in self.blocks:
+            yield
             x = block(x, mask, pos_bias=e)
         x = self.norm(x)
         x = self.dropout(x)
@@ -672,7 +681,7 @@ class T5EncoderModel:
         self,
         text_len,
         dtype=torch.bfloat16,
-        device=torch.cuda.current_device(),
+        device="cpu",
         checkpoint_path=None,
         tokenizer_path=None,
     ):
@@ -691,7 +700,7 @@ class T5EncoderModel:
                 dtype=dtype,
                 device=device).eval().requires_grad_(False)
         logging.info(f'loading {checkpoint_path}')
-        from mmgp import offload
+        from mmgp import offload, runtime
         offload.load_model_data(
             model,
             checkpoint_path,
@@ -699,6 +708,7 @@ class T5EncoderModel:
             default_dtype=torch.bfloat16,
             preprocess_sd=_preprocess_umt5_state_dict,
         )
+        runtime.lookup_on_cpu(model.token_embedding)  # the 2 GB token table stays in RAM: mmgp looks up the prompt's rows on the CPU
 
         self.model = model
         self.model.to(self.device)
@@ -706,13 +716,13 @@ class T5EncoderModel:
         self.tokenizer = HuggingfaceTokenizer(
             name=tokenizer_path, seq_len=text_len, clean='whitespace')
 
-    def __call__(self, texts, device):
+    def __call__(self, texts, device, padding="max_length"):
         ids, mask = self.tokenizer(
-            texts, return_mask=True, add_special_tokens=True)
+            texts, return_mask=True, add_special_tokens=True, padding=padding)
         ids = ids.to(device)
         mask = mask.to(device)
         seq_lens = mask.gt(0).sum(dim=1).long()
         from shared.utils.phase_progress import text_encoding_progress
-        with text_encoding_progress(self.model.blocks, prompt_count=len(texts)):
+        with text_encoding_progress(self.model.blocks, prompt_count=len(texts), calls=len(texts)):
             context = self.model(ids, mask)
         return [u[:v] for u, v in zip(context, seq_lens)]

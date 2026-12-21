@@ -1,0 +1,36 @@
+TaoMate-RefVSR
+https://github.com/TaoLiveAIGC/TaoMate-RefVSR/tree/adc42fc98561a0019d087ad93864512f8c8aaca7
+https://huggingface.co/TaoLiveAIGC/TaoMate-RefVSR
+
+WanGP implements the full-clip inference procedure of the TaoLive AIGC Team's
+1550-raw release using its existing MiniMax H3 components. The original TaoMate
+inference code is licensed under Apache-2.0 (REFVSR_APACHE_LICENSE). The
+spatial residual extends the LBH-123-AI latent upscaler, licensed below.
+
+The released adapter and paired upsampler are for academic research and
+demonstrations only. No commercial use. MiniMax H3 model and derivative terms,
+including territorial restrictions, are in REFVSR_H3_LICENSE.
+
+MiniMax H3 is licensed under the MiniMax H3 Community License Agreement, Copyright © 2026 MiniMax. All Rights Reserved.
+
+MIT License
+
+Copyright (c) 2026 LBH-123-AI
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

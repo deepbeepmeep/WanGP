@@ -8,7 +8,7 @@ import torch
 from optimum.quanto import QModuleMixin, register_qmodule
 from optimum.quanto.tensor.qtype import qtype as _quanto_qtype
 
-from . import safetensors2
+from . import row_views, safetensors2
 
 
 _QTYPE_QMODULE_CACHE = None
@@ -81,6 +81,15 @@ def _get_qmodule_for_qtype(qtype_obj):
     if _QTYPE_QMODULE_CACHE is None or qtype_obj not in _QTYPE_QMODULE_CACHE:
         _QTYPE_QMODULE_CACHE = _build_qmodule_cache()
     return _QTYPE_QMODULE_CACHE.get(qtype_obj)
+
+
+def checkpoint_linear_classes():
+    """Registered linear classes that load their checkpoint directly on the final module."""
+    global _QTYPE_QMODULE_CACHE
+    if _QTYPE_QMODULE_CACHE is None:
+        _QTYPE_QMODULE_CACHE = _build_qmodule_cache()
+    return {qt.name: cls for qt, cls in _QTYPE_QMODULE_CACHE.items()
+            if getattr(cls, "direct_load_qtype", None) is qt}
 
 
 def _load_with_qmodule(
@@ -213,11 +222,7 @@ class QLinearQuantoRouter(QModuleMixin, torch.nn.Linear):
         )
 
 
-_FP8_QUANTO_BRIDGE_MODULE = ".fp8_quanto_bridge"
-
-_HANDLER_MODULES = [
-    _FP8_QUANTO_BRIDGE_MODULE,
-]
+_HANDLER_MODULES = []
 _HANDLER_OBJECTS = []
 
 
@@ -270,6 +275,81 @@ def _load_handlers():
 
 def _handler_name(handler):
     return getattr(handler, "HANDLER_NAME", handler.__name__.split(".")[-1])
+
+
+def expert_formats():
+    """Routed-expert storage formats (mmgp.expert_compute.ExpertFormat) of the registered handlers: their optional EXPERT_FORMATS."""
+    return [format for handler in _load_handlers() for format in getattr(handler, "EXPERT_FORMATS", ())]
+
+def cpu_compute_supported(tensor):
+    """Whether a registered handler computes linears with this weight on the CPU, in its storage (its optional cpu_compute_supported(tensor)):
+    the blocks that MMGP leaves on the CPU then compute it there (cpuCompute)."""
+    return any(getattr(handler, "cpu_compute_supported", None) is not None and handler.cpu_compute_supported(tensor) for handler in _load_handlers())
+
+def column_input(module, rows, dtype, device, segments=None, residual=None, lora_rows=None):
+    """For a linear module whose input (rows, in_features) in dtype comes by ranges of columns and is then read once: the object of the
+    first registered handler that keeps such an input in its weight format's own, smaller form (its optional column_input(module, rows,
+    dtype, device, segments, residual), None for a module it cannot serve), or None. The object takes the ranges in order
+    (append(x_list): a (..., columns) tensor handed off) and gives linear(), (rows, out_features); linear_residual(residual, scale),
+    the output added to residual; gated_linear(residual, gate, segments), residual[start:stop] += gate[row] * output for each segment
+    (start, stop, row) over the rows. segments and residual announce the read that will follow. lora_rows: the rows one of the
+    model's own LoRAs applies to (offload.InternalLoraRows), given to the handler as a seventh argument only when there is one."""
+    for handler in _load_handlers():
+        factory = getattr(handler, "column_input", None)
+        kept = None if factory is None else factory(module, rows, dtype, device, segments, residual) if lora_rows is None else factory(module, rows, dtype, device, segments, residual, lora_rows)
+        if kept is not None:
+            return kept
+    return None
+
+_HOOKS = {}  # name -> the registered handlers having a function of that name (fused_input), made again when the handlers change
+
+
+def _hooks(name):
+    found = _HOOKS.get(name)
+    if found is None or found[0] != (len(_HANDLER_MODULES), len(_HANDLER_OBJECTS)):
+        found = _HOOKS[name] = ((len(_HANDLER_MODULES), len(_HANDLER_OBJECTS)), [handler for handler in _load_handlers() if hasattr(handler, name)])
+    return found[1]
+
+
+def fused_input(module, x, act):
+    """Whether a registered handler's weight format computes module(act(x)) from x in one pass, with the bits of act then the linear (its optional
+    fused_input(module, x, act)): act an input operation of shared.kernels.ops.linear ('swiglu': x holding rows [gate | value])."""
+    return any(handler.fused_input(module, x, act) for handler in _hooks("fused_input"))
+
+
+def rms_modulate_kinds(rows):
+    """The kinds of fused forms (offload.RowSource.fused_kinds) the registered handlers make from the weightless RMSNorm and modulation of these rows in one
+    pass (their optional rms_modulate_kinds(rows)): an empty set where none does."""
+    return set().union(*(handler.rms_modulate_kinds(rows) for handler in _hooks("rms_modulate_kinds")))
+
+
+def rms_modulate_prepare(form, rows, eps, scale, shift, span, first, want_rows):
+    """(the 16-bit rows or None, the prepared input of `form`) of the weightless RMSNorm (eps) of rows times 1 + scale plus shift (segment (first + r) // span),
+    by the handler that makes that form (its rms_modulate_prepare), bit for bit its format's preparation of the rows shared.kernels.ops.rms_norm_modulate gives."""
+    for handler in _hooks("rms_modulate_prepare"):
+        made = handler.rms_modulate_prepare(form, rows, eps, scale, shift, span, first, want_rows)
+        if made is not None:
+            return made
+    raise ValueError(f"No weight format makes the form {form[0]}")
+
+
+def rms_modulate_prepare_many(forms, rows, eps, scale, shift, span, first, want_rows):
+    """rms_modulate_prepare of several forms, in order: those a handler makes together (its optional rms_modulate_prepare_many(forms, ...), a dict form -> made
+    for the forms it groups) in one pass, the others one by one."""
+    made = {}
+    for handler in _hooks("rms_modulate_prepare_many"):
+        made.update(handler.rms_modulate_prepare_many([form for form in forms if form not in made], rows, eps, scale, shift, span, first, want_rows))
+    return [made[form] if form in made else rms_modulate_prepare(form, rows, eps, scale, shift, span, first, want_rows) for form in forms]
+
+
+def fused_linear(module, x, **fusion):
+    """module(act(x)) by the first handler whose fused_input accepts it (its fused_linear(module, x, input_act, act_weight, act_eps, residual,
+    residual_scale, out)): into out without residual, else added to residual (times residual_scale) and residual returned."""
+    act = fusion.get("input_act")
+    for handler in _hooks("fused_input"):
+        if handler.fused_input(module, x, act):
+            return handler.fused_linear(module, x, **fusion)
+    raise ValueError(f"No weight format computes {act} fused with this linear")
 
 _FILE_EXTENSION_HANDLERS = {}
 
@@ -393,9 +473,16 @@ def _get_split_handler(info, field, default_handlers):
         handler = handlers.get(field)
         if handler is not None:
             return handler
+    if info.get("interleaved") and field in ("weight", "bias"):
+        return _split_interleaved
     if default_handlers:
         return default_handlers.get(field)
     return None
+
+
+def _split_interleaved(src, dim, split_sizes, context):
+    # rows interleaved head by head, (heads, projections, head_dim): each projection's rows gathered into a copy
+    return [row_views.gather(src, slot, len(split_sizes), context["info"]["attention_head_dim"]) for slot in range(len(split_sizes))]
 
 
 def _get_split_base_fields(info, split_fields):
@@ -1123,7 +1210,9 @@ def _remap_quantization_entries(quantization_map, base, targets):
             quantization_map[target + suffix] = cfg
 
 
-def split_fused_weights(state_dict, quantization_map, fused_split_map, default_dtype=None, verboseLevel=1):
+def split_fused_weights(state_dict, quantization_map, fused_split_map, default_dtype=None, verboseLevel=1, row_view_bases=None):
+    """Splits the fused weights of fused_split_map. Unquantized weights whose entry declares "interleaved" rows are kept fused when the
+    registered row view kernel computes their projections (appended to row_view_bases as (base, entry), see row_views.install)."""
     if not fused_split_map or not state_dict:
         return state_dict, quantization_map
 
@@ -1162,6 +1251,8 @@ def split_fused_weights(state_dict, quantization_map, fused_split_map, default_d
         qtype_name = info["qtype"]
         if not qtype_name:
             continue
+        if (fused_split_map.get(info["suffix"]) or {}).get("interleaved"):
+            raise ValueError(f"'{base}': quantized weights with rows interleaved head by head are not supported; store them grouped")
         handler = handler_map.get(qtype_name)
         if handler is None:
             continue
@@ -1193,6 +1284,12 @@ def split_fused_weights(state_dict, quantization_map, fused_split_map, default_d
         base for base, info in bases_info.items()
         if not info["qtype"] and base not in handled_bases
     ]
+    if row_view_bases is not None:
+        for base in list(default_bases):
+            info = fused_split_map[bases_info[base]["suffix"]]
+            if info.get("interleaved") and row_views.available(state_dict[base + ".weight"].dtype, info["attention_head_dim"]):
+                row_view_bases.append((base, info))
+                default_bases.remove(base)
     if default_bases:
         state_dict, split_bases = sd_split_linear(
             state_dict,

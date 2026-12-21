@@ -1,3 +1,4 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from __future__ import annotations
 
 import json
@@ -9,18 +10,22 @@ import traceback
 from threading import Event, Thread
 from typing import Any
 import ctypes
+import functools
 
 try:
     import msvcrt
 except Exception:  # pragma: no cover
     msvcrt = None
 
-try:
-    from prompt_toolkit import PromptSession
-    from prompt_toolkit.key_binding import KeyBindings
-except Exception:  # pragma: no cover
-    PromptSession = None
-    KeyBindings = None
+@functools.lru_cache(maxsize=1)
+def _prompt_toolkit():
+    """(PromptSession, KeyBindings), or Nones without prompt_toolkit: imported when a terminal session starts, not with WanGP's server."""
+    try:
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.key_binding import KeyBindings
+    except Exception:  # pragma: no cover
+        return None, None
+    return PromptSession, KeyBindings
 
 from shared.deepy import chat as assistant_chat, tool_settings as deepy_tool_settings, ui_settings as deepy_ui_settings
 from shared.deepy.engine import get_or_create_assistant_session
@@ -67,6 +72,18 @@ _TOOL_ALIASES = {
     "gen_speech_from_sample": "gen_speech_from_sample",
     "speech_from_sample": "gen_speech_from_sample",
     "voice_clone": "gen_speech_from_sample",
+    "gen_world": "gen_world",
+    "world": "gen_world",
+    "gen_3d": "gen_3d",
+    "3d": "gen_3d",
+    "texture_3d": "texture_3d",
+    "texture": "texture_3d",
+    "swap_video": "swap_video",
+    "video_swap": "swap_video",
+    "edit_video": "edit_video",
+    "video_edit": "edit_video",
+    "gen_video_from_mockup": "gen_video_from_mockup",
+    "mockup_video": "gen_video_from_mockup",
 }
 
 
@@ -472,13 +489,7 @@ class DeepyCliSession(GenerationRuntime):
             f"Video frames: {settings['num_frames']}",
             f"Audio duration: {settings['audio_duration']} seconds",
             f"Seed: {settings['seed']}",
-            f"gen_image template: {self._format_template_value(settings['image_generator_variant'])}",
-            f"edit_image template: {self._format_template_value(settings['image_editor_variant'])}",
-            f"gen_video template: {self._format_template_value(settings['video_generator_variant'])}",
-            f"gen_video_with_speech template: {self._format_template_value(settings['video_with_speech_variant'])}",
-            f"gen_song template: {self._format_template_value(settings['song_variant'])}",
-            f"gen_speech_from_description template: {self._format_template_value(settings['speech_from_description_variant'])}",
-            f"gen_speech_from_sample template: {self._format_template_value(settings['speech_from_sample_variant'])}",
+            *(f"{tool} template: {self._format_template_value(settings[key])}" for tool, key in deepy_ui_settings.TEMPLATE_TOOL_UI_KEY.items()),
         ]
 
     def _print_tool_settings(self) -> None:
@@ -486,6 +497,7 @@ class DeepyCliSession(GenerationRuntime):
             self._print(line)
 
     def _build_prompt_session(self, input=None, output=None):
+        PromptSession, KeyBindings = _prompt_toolkit()
         if PromptSession is None or KeyBindings is None:
             return None
         bindings = KeyBindings()
@@ -744,30 +756,11 @@ class DeepyCliSession(GenerationRuntime):
             tool_name, _, tool_value = argument.partition(" ")
             resolved_tool = self._resolve_tool_name(tool_name)
             if resolved_tool is None or len(tool_value.strip()) == 0:
-                self._print("Use /template <gen_image|edit_image|gen_video|gen_video_with_speech|gen_song|gen_speech_from_description|gen_speech_from_sample> <variant>.")
+                self._print(f"Use /template <{'|'.join(deepy_tool_settings.GENERATION_TOOL_IDS)}> <variant>.")
                 return True
             try:
-                if resolved_tool == "gen_image":
-                    settings = self._update_tool_ui_settings(image_generator_variant=tool_value.strip())
-                    value = settings["image_generator_variant"]
-                elif resolved_tool == "edit_image":
-                    settings = self._update_tool_ui_settings(image_editor_variant=tool_value.strip())
-                    value = settings["image_editor_variant"]
-                elif resolved_tool == "gen_video":
-                    settings = self._update_tool_ui_settings(video_generator_variant=tool_value.strip())
-                    value = settings["video_generator_variant"]
-                elif resolved_tool == "gen_video_with_speech":
-                    settings = self._update_tool_ui_settings(video_with_speech_variant=tool_value.strip())
-                    value = settings["video_with_speech_variant"]
-                elif resolved_tool == "gen_song":
-                    settings = self._update_tool_ui_settings(song_variant=tool_value.strip())
-                    value = settings["song_variant"]
-                elif resolved_tool == "gen_speech_from_description":
-                    settings = self._update_tool_ui_settings(speech_from_description_variant=tool_value.strip())
-                    value = settings["speech_from_description_variant"]
-                else:
-                    settings = self._update_tool_ui_settings(speech_from_sample_variant=tool_value.strip())
-                    value = settings["speech_from_sample_variant"]
+                key = deepy_ui_settings.TEMPLATE_TOOL_UI_KEY[resolved_tool]
+                value = self._update_tool_ui_settings(**{key: tool_value.strip()})[key]
             except Exception as exc:
                 self._print(f"[ERROR] {exc}")
             else:
@@ -775,21 +768,14 @@ class DeepyCliSession(GenerationRuntime):
             return True
         if command == "/templates":
             if len(argument) == 0:
-                for tool_name in (
-                    "gen_image",
-                    "edit_image",
-                    "gen_video",
-                    "gen_video_with_speech",
-                    "gen_speech_from_description",
-                    "gen_speech_from_sample",
-                ):
+                for tool_name in deepy_tool_settings.GENERATION_TOOL_IDS:
                     variants = deepy_tool_settings.list_tool_variants(tool_name)
                     suffix = ", ".join(variants) if variants else "(none)"
                     self._print(f"{tool_name}: {suffix}")
                 return True
             resolved_tool = self._resolve_tool_name(argument)
             if resolved_tool is None:
-                self._print("Use /templates [gen_image|edit_image|gen_video|gen_video_with_speech|gen_song|gen_speech_from_description|gen_speech_from_sample].")
+                self._print(f"Use /templates [{'|'.join(deepy_tool_settings.GENERATION_TOOL_IDS)}].")
                 return True
             variants = deepy_tool_settings.list_tool_variants(resolved_tool)
             self._print(f"{resolved_tool}: {', '.join(variants) if variants else '(none)'}")
@@ -850,7 +836,7 @@ class DeepyCliSession(GenerationRuntime):
             warmed_vllm = bool((preload_result or {}).get("warmed_vllm", False)) if isinstance(preload_result, dict) else False
             self._print("[Deepy] Prompt enhancer and vLLM are ready." if warmed_vllm else "[Deepy] Prompt enhancer is ready.")
         self._print("Deepy CLI session. Use /help for commands.")
-        if self._interactive and PromptSession is not None:
+        if self._interactive and _prompt_toolkit()[0] is not None:
             self._print("Multiline input: Enter sends, Ctrl+Enter or Alt+Enter inserts a newline, Ctrl+S stops the active turn.")
         while True:
             try:

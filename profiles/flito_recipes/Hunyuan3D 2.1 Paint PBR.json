@@ -1,0 +1,14 @@
+{
+    "model_mode": "shape",
+    "spatial_upsampling": "",
+    "spatial_postprocessing_parameters": {},
+    "temporal_upsampling": "hunyuan3d_paint",
+    "temporal_postprocessing_parameters": {
+        "texture_views": "8_768",
+        "texture_size": 2048,
+        "texture_max_faces": 40000,
+        "texture_guidance": 3
+    },
+    "settings_version": 2.82,
+    "help": "Generate the mesh with the selected checkpoint, then paint it with Hunyuan3D 2.1 Paint PBR."
+}

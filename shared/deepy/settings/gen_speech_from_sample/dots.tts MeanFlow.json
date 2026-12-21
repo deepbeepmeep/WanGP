@@ -1,0 +1,16 @@
+{
+    "model_type": "dots_tts_mf",
+    "prompt": "",
+    "audio_prompt_type": "A",
+    "duration_seconds": 20,
+    "num_inference_steps": 4,
+    "guidance_scale": 0,
+    "prompt_enhancer": "",
+    "seed": -1,
+    "override_profile": -1,
+    "image_mode": 0,
+    "video_length": 0,
+    "batch_size": 1,
+    "repeat_generation": 1,
+    "settings_version": 2.83
+}

@@ -1,0 +1,14 @@
+{
+  "model_type": "__system_flashvsr",
+  "model_label": "WanGP System Video Postprocessing",
+  "system_handler": "h3_face_refiner",
+  "spatial_upsampling_method": "h3facerefine",
+  "target_ratio": "h3facerefine",
+  "seed": 0,
+  "chunk_size_seconds": 3.0,
+  "prompt": "",
+  "process": {
+    "task": "detail",
+    "summary": "Restore tracked faces at the original resolution using source audio and optional identity photos."
+  }
+}

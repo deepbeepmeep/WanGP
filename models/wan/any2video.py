@@ -1,4 +1,5 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
+# Modifications Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 import gc
 import logging
 import math
@@ -10,7 +11,7 @@ import types
 import math
 from contextlib import contextmanager
 from functools import partial
-from mmgp import offload
+from mmgp import offload, runtime, transfer
 import torch
 import torch.nn as nn
 import torch.cuda.amp as amp
@@ -497,6 +498,7 @@ class WanAny2V:
         self_refiner_f_uncertainty = 0.0,
         self_refiner_certain_percentage = 0.999,
         custom_settings=None,
+        custom_sigmas=None,
         save_masks=False,
         vae_upsampler=None,
         set_progress_status=None,
@@ -545,6 +547,27 @@ class WanAny2V:
             timesteps = sample_scheduler.timesteps
         else:
             raise NotImplementedError(f"Unsupported Scheduler {sample_solver}")
+        if custom_sigmas and any(schedule is not None for schedule in custom_sigmas):
+            default_sigmas = (sample_scheduler.sigmas[:-1].tolist() if sample_solver != "euler"
+                              else (timesteps / self.num_train_timesteps).tolist())
+            thresholds = [1.0] + [float(value) / self.num_train_timesteps for value in (switch_threshold, switch2_threshold)[:len(custom_sigmas) - 1]] + [0.0]
+            combined_sigmas = []
+            for phase, schedule in enumerate(custom_sigmas):
+                values = schedule if schedule is not None else [sigma for sigma in default_sigmas if thresholds[phase + 1] < sigma <= thresholds[phase]]
+                if not values:
+                    raise ValueError(f"Custom Sigmas phase {phase + 1} has no steps in the automatic schedule; increase Steps, adjust the phase switches, or provide that phase's sigmas.")
+                combined_sigmas.extend(values)
+            if sample_solver == "euler":
+                sample_scheduler.num_inference_steps = len(combined_sigmas)
+            else:
+                # set_timesteps resets multistep history. These sigmas already include
+                # any desired shift; passing shift=1 avoids applying it a second time.
+                sample_scheduler.set_timesteps(sigmas=np.asarray(combined_sigmas, dtype=np.float32), device=self.device, shift=1.0)
+            # Scale before rounding to FP32, just like the phase-switch controls.
+            # Rounding sigmas first can move a boundary one step into the next phase.
+            timesteps = torch.tensor([sigma * self.num_train_timesteps for sigma in combined_sigmas], dtype=torch.float32, device=self.device)
+            sample_scheduler.timesteps = timesteps
+            sampling_steps = len(combined_sigmas)
         original_timesteps = timesteps
 
         seed_g = torch.Generator(device=self.device)
@@ -582,11 +605,11 @@ class WanAny2V:
             kiwi_state = build_kiwi_conditions(vae=self.vae, source_frames=input_frames, ref_images=kiwi_ref_images, width=width, height=height, batch_size=batch_size, device=self.device, dtype=self.dtype, source_embedder_file=self.kiwi_source_embedder_file, ref_embedder_file=self.kiwi_ref_embedder_file, vae_tile_size=VAE_tile_size)
             # the Qwen2.5-VL processor and vision code create their tensors on the default device
             with text_encoding_prompts(2 if any_guidance_at_all or NAG_scale > 1 else 1), torch.device(self.device):
-                context = self.kiwi_mllm.encode_from_inputs(input_prompt, input_frames, kiwi_ref_images, use_ref_image=self.kiwi_ref_embedder_file is not None, max_frames=16)
-                context = [context]
+                prompts = [input_prompt, n_prompt] if any_guidance_at_all or NAG_scale > 1 else [input_prompt]
+                contexts = self.kiwi_mllm.encode_from_inputs(prompts, input_frames, kiwi_ref_images, use_ref_image=self.kiwi_ref_embedder_file is not None, max_frames=16)
+                context = contexts[:1]
                 if any_guidance_at_all or NAG_scale > 1:
-                    context_null = self.kiwi_mllm.encode_from_inputs(n_prompt, input_frames, kiwi_ref_images, use_ref_image=self.kiwi_ref_embedder_file is not None, max_frames=16)
-                    context_null = [context_null]
+                    context_null = contexts[1:]
         else:
             text_len = self.model.text_len
             encode_fn = lambda prompts: self.text_encoder(prompts, self.device)
@@ -595,7 +618,7 @@ class WanAny2V:
                 prompts.append(n_prompt)
             if animate2:
                 prompts.append(alt_prompt.strip() or model_def["animate2_ref_prompt"])
-            contexts = iter(self.text_encoder_cache.encode(encode_fn, prompts, device=self.device))
+            contexts = iter(self.text_encoder_cache.encode(encode_fn, prompts, device=self.device, parallel=True))
             context = next(contexts).to(self.dtype)
             context = torch.cat([context, context.new_zeros(text_len -context.size(0), context.size(1)) ]).unsqueeze(0)
             if NAG_scale > 1 or any_guidance_at_all:      
@@ -642,6 +665,7 @@ class WanAny2V:
         scail = model_type in ["scail"] 
         scail2 = model_def.get("scail2", False) or model_type in ["scail2_14B", "scail2_1.3B"]
         vista4d = model_type in ["vista4d"]
+        fun_camera, uni3c = model_def.get("fun_camera", False), model_def.get("uni3c", False)
         svi_pro = model_def.get("svi2pro", False)
         svi_mode = 2 if svi_pro  else 0 
         svi_ref_pad_num = 0
@@ -661,7 +685,7 @@ class WanAny2V:
         extended_input_dim = 0
         ref_images_before = False            
         # image2video 
-        if model_def.get("i2v_class", False) and not (animate or animate2 or scail or scail2):
+        if model_def.get("i2v_class", False) and not (animate or animate2 or scail or scail2 or fun_camera):
             any_end_frame = False
             if infinitetalk:
                 new_shot = "0" in video_prompt_type
@@ -874,7 +898,7 @@ class WanAny2V:
 
         # Animate 2
         if animate2:
-            input_frames = guide_to_float(input_frames[:, :frame_num].to(self.device)).to(self.VAE_dtype)  # uint8 guides converted on the GPU
+            input_frames = guide_to_float(transfer.move(input_frames[:, :frame_num], self.device)).to(self.VAE_dtype)  # uint8 guides converted on the GPU
             if not input_ref_images:
                 input_ref_images = [image_start if image_start is not None else convert_image_to_tensor(pre_video_frame)]
             image_ref = input_ref_images[0].to(device=self.device, dtype=self.VAE_dtype)
@@ -961,6 +985,19 @@ class WanAny2V:
             ref_images_count = 0
             lat_frames = scail2_conditioning["lat_frames"]
 
+        # Wan Fun Control-Camera: start image latent in the first latent frame (no i2v mask) and the camera path adapter features
+        if fun_camera:
+            from .camera_control.fun_camera import prepare_fun_camera
+            lat_h, lat_w = height // self.vae_stride[1], width // self.vae_stride[2]
+            y = torch.zeros(self.vae.model.z_dim, lat_frames, lat_h, lat_w, device=self.device)
+            if input_video is not None:
+                clip_image_start = input_video[:, -1].to(self.device)
+                y[:, :1] = self.vae.encode([clip_image_start.unsqueeze(1).to(self.VAE_dtype)], VAE_tile_size)[0]
+            else:
+                kwargs["clip_fea"] = torch.zeros(1, 257, 1280, device=self.device)  # upstream zeroes the image features without start image
+            kwargs.update({"y": y, "camera_adapter_features": prepare_fun_camera(self, model_mode, input_custom, custom_settings, lat_frames, height, width)})
+            y = None
+
         # Clip image
         if hasattr(self, "clip") and clip_image_start is not None:                                   
             clip_image_size = self.clip.model.image_size
@@ -1002,6 +1039,11 @@ class WanAny2V:
             from .vista4d.preprocess import prepare_vista4d_condition
             kwargs.update(prepare_vista4d_condition(self, input_frames, input_custom, frame_num, height, width, VAE_tile_size, fps=bbargs.get("fps", model_def.get("fps", 16)), custom_settings=custom_settings, model_mode=model_mode))
             freqs = get_vista4d_rotary_pos_embed((lat_frames, height // self.vae_stride[1], width // self.vae_stride[2]), self.device)
+
+        if uni3c: # the start image lifted to a point cloud and rendered along the camera path
+            from .camera_control.uni3c import prepare_uni3c
+            kwargs["uni3c_condition"] = prepare_uni3c(self, input_video[:, -1], model_mode, input_custom, custom_settings, lat_frames, height, width, VAE_tile_size)
+            if kwargs["uni3c_condition"] is None: return None
 
         bernini_sources_by_key = {"": []}
         if bernini:
@@ -1196,7 +1238,7 @@ class WanAny2V:
             from .multitalk.multitalk import get_target_masks
             audio_proj = [audio.to(self.dtype) for audio in audio_proj]
             human_no = len(audio_proj[0])
-            token_ref_target_masks = get_target_masks(human_no, lat_h, lat_w, height, width, face_scale = 0.05, bbox = speakers_bboxes).to(self.dtype) if human_no > 1 else None
+            token_ref_target_masks = get_target_masks(human_no, lat_h, lat_w, height, width, face_scale = 0.05, bbox = speakers_bboxes).to(device=self.device, dtype=self.dtype) if human_no > 1 else None
 
         if fantasy and audio_proj != None:
             kwargs.update({ "audio_proj": audio_proj.to(self.dtype), "audio_context_lens": audio_context_lens, }) 
@@ -1437,18 +1479,6 @@ class WanAny2V:
 
 
         clear_caches()
-        offload.shared_state["_chipmunk"] =  False
-        chipmunk = offload.shared_state.get("_chipmunk", False)        
-        if chipmunk:
-            self.model.setup_chipmunk()
-
-        offload.shared_state["_radial"] =  offload.shared_state["_attention"]=="radial"
-        radial = offload.shared_state.get("_radial", False)        
-        if radial and not animate2:
-            radial_cache = get_cache("radial")
-            from shared.radial_attention.attention import fill_radial_cache
-            fill_radial_cache(radial_cache, len(self.model.blocks), *target_shape[1:])
-
         # init denoising
         updated_num_steps= len(timesteps)
 
@@ -1470,7 +1500,7 @@ class WanAny2V:
         if self.model2 is not None: update_loras_slists(self.model2, loras_slists, len(original_timesteps), phase_switch_step= phase_switch_step, phase_switch_step2= phase_switch_step2)
         callback(-1, None, True, override_num_inference_steps = updated_num_steps, denoising_extra = denoising_extra)
 
-        def clear():
+        def clear(*, completed=False):
             if sub_parallel_windows is not None:
                 if sub_parallel_cache is not None:
                     sub_parallel_cache.previous_residual = None
@@ -1482,7 +1512,10 @@ class WanAny2V:
                         sub_parallel_cache2.previous_modulated_input = None
                     self.model2.cache = sub_parallel_cache2
             clear_caches()
-            gc.collect()
+            if completed:
+                runtime.collect_if_needed()
+            else:
+                gc.collect()
             torch.cuda.empty_cache()
             return None
 
@@ -1497,13 +1530,15 @@ class WanAny2V:
             gauss_mask = load_gauss_mask(fl.locate_file("gauss_mask"))
             latents = apply_alpha_shift(latents, gauss_mask, 0.03)
         if "G" in video_prompt_type: randn = latents
+        if custom_sigmas and custom_sigmas[0] is not None and "G" not in video_prompt_type:
+            latents.mul_(original_timesteps[0] / self.num_train_timesteps)
         if apg_switch != 0:  
             apg_momentum = -0.75
             apg_norm_threshold = 55
             text_momentumbuffer  = MomentumBuffer(apg_momentum) 
             audio_momentumbuffer = MomentumBuffer(apg_momentum) 
         input_frames = input_frames2 = input_masks =input_masks2 = input_video = input_ref_images = input_ref_masks = pre_video_frame = None
-        gc.collect()
+        runtime.collect_if_needed()
         torch.cuda.empty_cache()
         # denoising
         trans = self.model
@@ -1654,7 +1689,11 @@ class WanAny2V:
                     }
 
                 latent_model_input = None
-                run_joint_pass = joint_pass or animate2 and any_guidance
+                # Boost only while it saves time with this model's residency (transfers not hidden behind a prediction's compute): else the
+                # predictions run one after the other, without holding all their activations at once
+                predictions = len(gen_args["x"]) if any_guidance else 1
+                boost = joint_pass and runtime.joint_pass_useful(trans, math.prod(target_shape[1:]) // math.prod(trans.patch_size), trans.dim, predictions)
+                run_joint_pass = boost or animate2 and any_guidance
                 if run_joint_pass and any_guidance:
                     ret_values = trans( **gen_args , **kwargs)
                     if self._interrupt:
@@ -1774,7 +1813,7 @@ class WanAny2V:
                 callback(i, latents_preview[0], False, denoising_extra =denoising_extra )
                 latents_preview = None
 
-        clear()
+        clear(completed=True)
         if timestep_injection:
             latents[:, :, :source_latents.shape[2]] = source_latents
         if extended_overlapped_latents != None:
@@ -1786,9 +1825,6 @@ class WanAny2V:
             latent_slice = latents[:, :, return_latent_slice].clone()
 
         x0 =latents.unbind(dim=0)
-
-        if chipmunk:
-            self.model.release_chipmunk() # need to add it at every exit when in prod
 
         if chrono_edit:
             if frame_num == 5 :

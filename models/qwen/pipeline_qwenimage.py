@@ -11,8 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from shared.utils.phase_progress import text_encoding_prompts, text_encoding_progress
-from mmgp import offload
+# Modifications Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+from functools import partial
+from shared.utils.layerwise_encoding import encode_together
+from shared.utils.phase_progress import text_encoding_prompts
+from mmgp import offload, runtime
 import inspect
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -201,18 +204,10 @@ class QwenImagePipeline(): #DiffusionPipeline
 
         return split_result
 
-    def _get_qwen_prompt_embeds(
-        self,
-        prompt: Union[str, List[str]] = None,
-        image: Optional[torch.Tensor] = None,
-        device: Optional[torch.device] = None,
-        dtype: Optional[torch.dtype] = None,
-    ):
-        device = device or self._execution_device
-        dtype = dtype or self.text_encoder.dtype
-
-        prompt = [prompt] if isinstance(prompt, str) else prompt
-
+    def _encode_contexts(self, prompt, image, device):
+        """The hidden states and the mask of each prompt, in one pass over the text encoder: the images first, once."""
+        if not prompt:
+            return []
         template = self.prompt_template_encode
         drop_idx = self.prompt_template_encode_start_idx
 
@@ -230,41 +225,42 @@ class QwenImagePipeline(): #DiffusionPipeline
             template = self.prompt_template_encode
 
             drop_idx = self.prompt_template_encode_start_idx
-            txt = [template.format(base_img_prompt + e) for e in prompt]
+            inputs = [self.processor(text=[template.format(base_img_prompt + e)], images=image, padding=True, return_tensors="pt", device=device).to(device) for e in prompt]
+            pixels = {"pixel_values": inputs[0].pixel_values, "image_grid_thw": inputs[0].image_grid_thw}
+            return self._encode_tokens([(values.input_ids, values.attention_mask) for values in inputs], drop_idx, **pixels)
 
-            model_inputs = self.processor(
-                text=txt,
-                images=image,
-                padding=True,
-                return_tensors="pt",
-                device=device,
-            ).to(device)
+        def encode_fn(prompts):
+            inputs = [self.tokenizer([template.format(p)], max_length=self.tokenizer_max_length + drop_idx, padding=True, truncation=True, return_tensors="pt").to(device) for p in prompts]
+            return self._encode_tokens([(values.input_ids, values.attention_mask) for values in inputs], drop_idx)
 
-            with text_encoding_progress(self.text_encoder.model.language_model.layers, prompt_count=len(prompt)):
-                outputs = self.text_encoder(input_ids=model_inputs.input_ids, attention_mask=model_inputs.attention_mask, pixel_values=model_inputs.pixel_values, image_grid_thw=model_inputs.image_grid_thw, output_hidden_states=True)
-            hidden_states = outputs.hidden_states[-1]
-            split_hidden_states = self._extract_masked_hidden(hidden_states, model_inputs.attention_mask)
-            split_hidden_states = [e[drop_idx:] for e in split_hidden_states]
-            attn_mask_list = [torch.ones(e.size(0), dtype=torch.long, device=e.device) for e in split_hidden_states]
-        else:
-            def encode_fn(prompts):
-                txt = [template.format(p) for p in prompts]
-                txt_tokens = self.tokenizer(
-                    txt,
-                    max_length=self.tokenizer_max_length + drop_idx,
-                    padding=True,
-                    truncation=True,
-                    return_tensors="pt",
-                ).to(device)
-                with text_encoding_progress(self.text_encoder.model.language_model.layers, prompt_count=len(prompts)):
-                    hidden_states = self.text_encoder(input_ids=txt_tokens.input_ids, attention_mask=txt_tokens.attention_mask, output_hidden_states=True).hidden_states[-1]
-                split_hidden_states = self._extract_masked_hidden(hidden_states, txt_tokens.attention_mask)
-                split_hidden_states = [e[drop_idx:] for e in split_hidden_states]
-                attn_mask_list = [torch.ones(e.size(0), dtype=torch.long, device=e.device) for e in split_hidden_states]
-                return list(zip(split_hidden_states, attn_mask_list))
-            contexts = self.text_encoder_cache.encode(encode_fn, prompt, device=device)
-            split_hidden_states = [ctx[0] for ctx in contexts]
-            attn_mask_list = [ctx[1] for ctx in contexts]
+        return self.text_encoder_cache.encode(encode_fn, prompt, device=device, parallel=True)
+
+    def _encode_tokens(self, inputs, drop_idx, **pixels):
+        model = self.text_encoder.model
+
+        def encode(input_ids, attention_mask):
+            return model(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True, use_cache=False, **pixels).hidden_states[-1]
+
+        hidden_states = encode_together([partial(encode, *values) for values in inputs], model.language_model.layers, vision=model.visual)
+        split_hidden_states = [self._extract_masked_hidden(hidden, mask)[0][drop_idx:] for hidden, (_, mask) in zip(hidden_states, inputs)]
+        return [(e, torch.ones(e.size(0), dtype=torch.long, device=e.device)) for e in split_hidden_states]
+
+    def _get_qwen_prompt_embeds(
+        self,
+        prompt: Union[str, List[str]] = None,
+        image: Optional[torch.Tensor] = None,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+        contexts: Optional[list] = None,
+    ):
+        device = device or self._execution_device
+        dtype = dtype or self.text_encoder.dtype
+
+        prompt = [prompt] if isinstance(prompt, str) else prompt
+        if contexts is None:
+            contexts = self._encode_contexts(prompt, image, device)
+        split_hidden_states = [ctx[0] for ctx in contexts]
+        attn_mask_list = [ctx[1] for ctx in contexts]
         max_seq_len = max([e.size(0) for e in split_hidden_states])
         prompt_embeds = torch.stack(
             [torch.cat([u, u.new_zeros(max_seq_len - u.size(0), u.size(1))]) for u in split_hidden_states]
@@ -286,12 +282,15 @@ class QwenImagePipeline(): #DiffusionPipeline
         prompt_embeds: Optional[torch.Tensor] = None,
         prompt_embeds_mask: Optional[torch.Tensor] = None,
         max_sequence_length: int = 1024,
+        contexts: Optional[list] = None,
     ):
         r"""
 
         Args:
             prompt (`str` or `List[str]`, *optional*):
                 prompt to be encoded
+            contexts (`list`, *optional*):
+                the encodings of the prompts (`_encode_contexts`), when they are already made
             image (`torch.Tensor`, *optional*):
                 image to be encoded
             device: (`torch.device`):
@@ -308,7 +307,7 @@ class QwenImagePipeline(): #DiffusionPipeline
         batch_size = len(prompt) if prompt_embeds is None else prompt_embeds.shape[0]
 
         if prompt_embeds is None:
-            prompt_embeds, prompt_embeds_mask = self._get_qwen_prompt_embeds(prompt, image, device)
+            prompt_embeds, prompt_embeds_mask = self._get_qwen_prompt_embeds(prompt, image, device, contexts=contexts)
 
         _, seq_len, _ = prompt_embeds.shape
         prompt_embeds = prompt_embeds.repeat(1, num_images_per_prompt, 1)
@@ -775,9 +774,12 @@ class QwenImagePipeline(): #DiffusionPipeline
             pending_prompts += [negative_prompt] if isinstance(negative_prompt, str) else negative_prompt
         prompt_count = len(pending_prompts) if condition_images else sum(p not in self.text_encoder_cache._entries for p in dict.fromkeys(pending_prompts))
         with text_encoding_prompts(prompt_count):
+            contexts = self._encode_contexts(pending_prompts, condition_images, device)
+            positive_count = 0 if prompt_embeds is not None else 1 if isinstance(prompt, str) else len(prompt)
             prompt_embeds, prompt_embeds_mask = self.encode_prompt(
                 image=condition_images,
                 prompt=prompt,
+                contexts=contexts[:positive_count],
                 prompt_embeds=prompt_embeds,
                 prompt_embeds_mask=prompt_embeds_mask,
                 device=device,
@@ -788,6 +790,7 @@ class QwenImagePipeline(): #DiffusionPipeline
                 negative_prompt_embeds, negative_prompt_embeds_mask = self.encode_prompt(
                     image=condition_images,
                     prompt=negative_prompt,
+                    contexts=contexts[positive_count:],
                     prompt_embeds=negative_prompt_embeds,
                     prompt_embeds_mask=negative_prompt_embeds_mask,
                     device=device,
@@ -879,7 +882,7 @@ class QwenImagePipeline(): #DiffusionPipeline
                 else:
                     image_latents = image_latents[:, latents.shape[1]:] 
 
-                from shared.inpainting.lanpaint import LanPaint
+                from shared.lanpaint import LanPaint
                 lanpaint_steps = {2: 2, 3: 5, 4: 10, 5: 15}.get(model_mode_int, 5)
                 lanpaint_proc = LanPaint(NSteps=lanpaint_steps)
                 denoising_strength = 1.
@@ -923,7 +926,7 @@ class QwenImagePipeline(): #DiffusionPipeline
                 if image_latents is not None:
                     latent_model_input = torch.cat([latent_model_input, image_latents], dim=1)
                 do_true_cfg = true_cfg_scale > 1
-                if do_true_cfg and joint_pass:
+                if do_true_cfg and joint_pass and runtime.joint_pass_useful(self.transformer, latent_model_input.shape[1] + prompt_embeds.shape[1], self.transformer.inner_dim):
                     noise_pred, neg_noise_pred = self.transformer(
                         hidden_states=latent_model_input,
                         timestep=timestep / 1000,
@@ -1014,10 +1017,13 @@ class QwenImagePipeline(): #DiffusionPipeline
                     preview_latents = latents[:, :seq_len, :]
                 preview = self._unpack_latents(preview_latents, height, width, self.vae_scale_factor)
                 preview = preview.transpose(0,2).squeeze(0)
-                callback(i, preview, False)         
+                callback(i, preview, False)
 
 
         self._current_timestep = None
+        # the text masks take input buffers of the transformer's CUDA graphs (denoise holds them too): released before the VAE decodes, so that the
+        # graphs are kept for the next generations
+        prompt_embeds_mask = negative_prompt_embeds_mask = None
         if output_type == "latent":
             output_image = latents
         else:

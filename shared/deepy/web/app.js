@@ -1,3 +1,4 @@
+// Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 (() => {
   const WAC = window.__wangpAssistantChatNS = window.__wangpAssistantChatNS || {};
   let noticeTimer = null;
@@ -7,7 +8,7 @@
   let backgroundChatState = null;
   let mediaScrollState = null;
   let loadingSession = null, generationProgress = null;
-  let activeSessionTitle = '';
+  let activeSessionTitle = '', pluginSession = false;
   const $ = selector => document.querySelector(selector);
   function notice(text) {
     const node = $('#app-notice'); node.textContent = text; node.hidden = !text;
@@ -65,9 +66,12 @@
         : {...data, type: 'status', data: data.description};
     }
     generationProgress = data;
-    const sessionStatus = WAC.restorationStatus || loadingSession || WAC.state.status;
+    const sessionStatus = WAC.effectiveStatus(WAC.state.status);
     const loading = sessionStatus?.kind === 'session_loading' && currentTab !== 'chat';
-    if (loading) data = {type: 'status', data: sessionStatus.text, aborting: false};
+    if (loading) {
+      const {text, progress} = sessionStatus;
+      data = progress ? {type: 'progress', data: [[progress.done, progress.total], text, null, 'tokens']} : {type: 'status', data: text};
+    }
     $('#abort-generation').hidden = loading;
     const node = $('#generation-progress'); node.hidden = !data;
     if (!data) return;
@@ -93,14 +97,16 @@
     $('#abort-generation span').textContent = data.aborting ? 'Aborting…' : 'Abort';
   }
   function tab(name) {
+    const openingChat = name === 'chat' && currentTab !== 'chat';
     if (currentTab === 'chat' && name !== 'chat') chatScrollState = WAC.captureAutoscrollState();
     currentTab = name;
-    workspaceHost.hidden = name !== 'visual' && name !== 'audio';
-    $('.session-bar').hidden = name !== 'chat' || !WAC.multiSessionEnabled;
+    workspaceHost.hidden = !['visual', 'audio', 'mesh'].includes(name);
+    $('.session-bar').hidden = name !== 'chat' || !(WAC.multiSessionEnabled || pluginSession);
     if (name === 'chat') $('#answer-notice').hidden = true;
     document.querySelectorAll('.view').forEach(node => {node.hidden = node.id !== name + '-view';});
     document.querySelectorAll('[data-tab]').forEach(node => node.setAttribute('aria-selected', String(node.dataset.tab === name)));
     if (name === 'chat') { WAC.setDockOpen(true, false); WAC.scheduleComposerLayout(chatScrollState); chatScrollState = null; }
+    if (openingChat && hasSnapshot) WAC.requestCanonicalSync();
     gallery(galleryItems);
     if (name === 'settings' && settingsSessionId !== WAC.chatSessionId) loadSettings();
     progress(generationProgress);
@@ -229,8 +235,10 @@
   }
   function consumeChat(payload, notify = true) {
     const wasLoading = WAC.state.status?.kind === 'session_loading';
+    const previousSession = WAC.chatSessionId;
     WAC.consumePayload(payload);
-    if (loadingSession) WAC.setStatus(loadingSession);
+    if (previousSession !== WAC.chatSessionId) chatScrollState = {atBottom: true, top: 0};
+    if (loadingSession && !WAC.restorationStatus && WAC.state.status?.kind !== 'session_loading') WAC.setStatus(loadingSession);
     if (wasLoading || WAC.state.status?.kind === 'session_loading') progress(generationProgress);
     const messageId = [...WAC.state.order].reverse().find(id => WAC.state.messages[id].role === 'assistant');
     const message = messageId && WAC.messageNode(messageId);
@@ -250,27 +258,33 @@
   function openMedia(item) {
     const viewer = $('#media-viewer');
     if (currentTab === 'chat') mediaScrollState = {sessionId: WAC.chatSessionId, scroll: WAC.captureAutoscrollState()};
-    const media = viewer.querySelector(item.kind === 'image' ? 'img' : item.kind);
+    viewer.querySelector('wangp-mesh-viewer')?.remove();
+    WanGPImageZoom.destroy(viewer.querySelector('img'));
+    const media = item.kind === '3d' ? WanGPMediaView.mesh(item) : viewer.querySelector(item.kind === 'image' ? 'img' : item.kind);
     for (const node of viewer.querySelectorAll('img, video, audio')) node.hidden = node !== media;
     if (item.kind === 'video') media.poster = item.thumbnail || item.poster || '';
-    media.src = item.url;
+    if (item.kind !== '3d') media.src = item.url;
     media.setAttribute('aria-label', item.name);
     if (item.kind === 'image') media.alt = item.name;
     viewer.showModal();
-    if (item.kind !== 'image') media.play().catch(() => {});
+    if (item.kind === 'image') WanGPImageZoom.mount(media, {viewport: viewer});
+    if (item.kind === '3d') viewer.append(media);
+    else if (item.kind !== 'image') media.play().catch(() => {});
   }
   WAC.openAttachment = link => {
     const kind = link.dataset.mediaKind;
-    if (!['image', 'video', 'audio'].includes(kind)) return false;
-    openMedia({kind, url: link.href, name: link.querySelector('.chat__attachment-title').textContent, poster: link.querySelector('img')?.src || ''});
+    // Without the gallery viewer, images and videos open in a new tab.
+    if (!['image', 'video', 'audio', '3d'].includes(kind) || (!WAC.galleryMediaViewer && ['image', 'video'].includes(kind))) return false;
+    const thumbnail = link.querySelector('img')?.src || '';
+    openMedia({kind, format: link.dataset.mediaFormat, navigation: link.dataset.mediaNavigation, walk_start: link.dataset.mediaWalkStart, level: link.dataset.mediaLevel, url: link.href, name: (link.querySelector('.chat__attachment-title') || link).textContent.trim(), thumbnail, poster: thumbnail});
     return true;
   };
   let galleryItems = [];
   function gallery(items) {
     galleryItems = items;
-    for (const [scope, audio] of [['visual', false], ['audio', true]]) {
+    for (const [scope, kinds] of [['visual', ['image', 'video']], ['audio', ['audio']], ['mesh', ['3d']]]) {
       const container = $('#' + scope + '-gallery');
-      const wanted = items.filter(item => (item.kind === 'audio') === audio);
+      const wanted = items.filter(item => kinds.includes(item.kind));
       const previous = [...container.querySelectorAll('.media-card')];
       const followedLast = !previous.length || previous[previous.length - 1].classList.contains('selected');
       const view = $('#' + scope + '-view');
@@ -306,7 +320,9 @@
           card = document.createElement('article'); card.className = 'media-card'; card.dataset.mediaId = item.id;
           card.dataset.mediaUrl = item.url;
           card.dataset.mediaName = item.name;
-          card.tabIndex = 0; card.setAttribute('aria-label', item.name);
+          card.tabIndex = 0; card.setAttribute('aria-label', item.name); card.draggable = true;
+          // Dropped on the chat, the card attaches its original file, not the thumbnail the browser would drag.
+          card.ondragstart = event => { const source = new URL(item.url, location.href).href; event.dataTransfer.effectAllowed = 'copy'; for (const type of ['application/x-wangp-gallery-media', 'text/uri-list', 'text/plain']) event.dataTransfer.setData(type, source); };
           card.onclick = async event => {
             if (event.target.closest('a, button')) return;
             try { const result = await api('media/' + encodeURIComponent(item.id) + '/select', {}); gallery(result.gallery); }
@@ -319,8 +335,8 @@
           stats.textContent = item.kind.toUpperCase() + ' · ' + (item.size < 1048576 ? Math.ceil(item.size / 1024) + ' KB' : (item.size / 1048576).toFixed(1) + ' MB');
           const actions = document.createElement('div'); actions.className = 'media-actions';
           {
-            const expand = document.createElement('button'); expand.type = 'button'; expand.title = item.kind === 'image' ? 'View full screen' : 'Play ' + item.kind; expand.setAttribute('aria-label', expand.title + ': ' + item.name);
-            expand.innerHTML = item.kind === 'image' ? '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 3H3v6M15 3h6v6M3 15v6h6M21 15v6h-6"/></svg>' : '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m8 4 12 8-12 8Z"/></svg>';
+            const expand = document.createElement('button'); expand.type = 'button'; expand.title = ['image', '3d'].includes(item.kind) ? 'View full screen' : 'Play ' + item.kind; expand.setAttribute('aria-label', expand.title + ': ' + item.name);
+            expand.innerHTML = ['image', '3d'].includes(item.kind) ? '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 3H3v6M15 3h6v6M3 15v6h6M21 15v6h-6"/></svg>' : '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m8 4 12 8-12 8Z"/></svg>';
             expand.onclick = () => openMedia(card.mediaItem); actions.append(expand);
           }
           const download = document.createElement('a'); const downloadUrl = new URL(item.url, location.href); downloadUrl.searchParams.set('download', 'true'); download.href = downloadUrl.href; download.download = item.name; download.title = 'Download'; download.setAttribute('aria-label', 'Download ' + item.name);
@@ -357,12 +373,19 @@
     WAC.multiSessionEnabled = state.multi_session;
     WAC.activeSessionId = state.active_session_id;
     activeSessionTitle = state.active_session_title;
+    pluginSession = !!state.plugin_session;
     const picker = $('#saved-session'); picker.replaceChildren();
-    if (!WAC.activeSessionId) { const current = document.createElement('option'); current.value = ''; current.textContent = activeSessionTitle || 'Current conversation'; current.disabled = true; picker.append(current); }
+    if (!WAC.activeSessionId || pluginSession) {
+      const current = new Option(activeSessionTitle || 'Current conversation', WAC.activeSessionId || '');
+      current.disabled = true;
+      picker.append(current);
+    }
     for (const item of state.sessions) { const option = document.createElement('option'); option.value = item.id; option.textContent = item.title; picker.append(option); }
     picker.value = WAC.activeSessionId;
-    $('#delete-session').disabled = !WAC.activeSessionId;
-    $('.session-bar').hidden = currentTab !== 'chat' || !state.multi_session;
+    picker.disabled = pluginSession;
+    $('#rename-session').disabled = pluginSession;
+    $('#delete-session').disabled = pluginSession || !WAC.activeSessionId;
+    $('.session-bar').hidden = currentTab !== 'chat' || !(state.multi_session || pluginSession);
     WAC.setQueuedEditButtonLabels(!!WAC.queuedEditMessageId);
   }
   const connect = () => transport.connect().then(restoreBackgroundChatScroll);
@@ -409,7 +432,10 @@
   WAC.queuedRequestAction = (action, message_id, text) => {control('queued', {action, message_id, text}); return true;};
   WAC.stopBridgeTargets = () => [{click: () => control('stop')}];
   WAC.pauseBridgeTargets = () => [{click: () => control('pause')}];
-  WAC.requestCanonicalSync = () => {api('state').then(state => snapshot(state, true)).catch(error => notice(error.message)); return true;};
+  WAC.requestCanonicalSync = () => WAC.recoverChat(api('chat'), (chat, state) => {
+    consumeChat(chat);
+    sessions(state);
+  }, error => notice(error.message));
   WAC.resumeSelectedSession = trigger => {const picker = trigger.closest('.chat__session-picker').querySelector('select'); control('resume', {id: picker.value});};
   WAC.prefillResumedSession = () => {};
   WAC.handleEventNodeMutation = () => {};
@@ -486,6 +512,8 @@
     $('#dismiss-answer').onclick = () => {dismissedAnswer = $('#answer-notice').dataset.answerId; $('#answer-notice').hidden = true;};
     $('#close-media-viewer').onclick = () => $('#media-viewer').close();
     $('#media-viewer').addEventListener('close', () => {
+      WanGPImageZoom.destroy($('#media-viewer img'));
+      $('#media-viewer wangp-mesh-viewer')?.remove();
       for (const media of $('#media-viewer').querySelectorAll('img, video, audio')) {
         if (media.tagName !== 'IMG') media.pause();
         media.removeAttribute('src');
@@ -528,7 +556,7 @@
       } catch (error) { $('#rename-session-error').textContent = error.message; $('#rename-session-error').hidden = false; }
       finally { save.disabled = false; }
     };
-    for (const input of document.querySelectorAll('#visual-upload, #audio-upload')) input.onchange = async () => {
+    for (const input of document.querySelectorAll('#visual-upload, #audio-upload, #mesh-upload')) input.onchange = async () => {
       input.disabled = true;
       try { await WAC.uploadMediaFiles(Array.from(input.files), api, notice, gallery); notice('Import complete.'); }
       catch (error) {notice(error.message);} finally {input.disabled = false; input.value = '';}

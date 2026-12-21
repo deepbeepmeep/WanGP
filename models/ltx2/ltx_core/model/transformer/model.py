@@ -1,14 +1,19 @@
+import contextlib
+import weakref
 from collections.abc import Callable
 from enum import Enum
 
 import torch
+from mmgp import cuda_graphs, runtime
 
 from ...guidance.perturbations import BatchedPerturbationConfig
 from .adaln import AdaLayerNormSingle, adaln_embedding_coefficient
 from .attention import AttentionCallable, AttentionFunction
 from .modality import Modality
 from .rope import LTXRopeType
-from .transformer import BasicAVTransformerBlock, TransformerConfig, _apply_scale_shift
+from .transformer import BasicAVTransformerBlock, TransformerConfig
+from shared import attention_kit
+from shared.kernels import ops as kernels
 from .transformer_args import (
     MultiModalTransformerArgsPreprocessor,
     TransformerArgs,
@@ -167,9 +172,6 @@ class LTXModel(torch.nn.Module):
         self.norm_out = torch.nn.LayerNorm(self.inner_dim, elementwise_affine=False, eps=norm_eps)
         self.proj_out = torch.nn.Linear(self.inner_dim, out_channels)
 
-    def _keyframes_embedding(self) -> torch.Tensor | None:
-        return getattr(self, "keyframes_abs_pos_embedding", None)
-
     def _init_audio(
         self,
         in_channels: int,
@@ -232,6 +234,12 @@ class LTXModel(torch.nn.Module):
     ) -> None:
         """Initialize preprocessors for LTX."""
 
+        # Look up the current parameter after offload without owning the transformer.
+        model = weakref.proxy(self)
+
+        def keyframes_embedding() -> torch.Tensor | None:
+            return getattr(model, "keyframes_abs_pos_embedding", None)
+
         if self.model_type.is_video_enabled() and self.model_type.is_audio_enabled():
             self.video_args_preprocessor = MultiModalTransformerArgsPreprocessor(
                 patchify_proj=self.patchify_proj,
@@ -251,7 +259,7 @@ class LTXModel(torch.nn.Module):
                 rope_type=self.rope_type,
                 av_ca_timestep_scale_multiplier=self.av_ca_timestep_scale_multiplier,
                 prompt_adaln=getattr(self, "prompt_adaln_single", None),
-                keyframes_embedding_provider=self._keyframes_embedding,
+                keyframes_embedding_provider=keyframes_embedding,
             )
             self.audio_args_preprocessor = MultiModalTransformerArgsPreprocessor(
                 patchify_proj=self.audio_patchify_proj,
@@ -286,7 +294,7 @@ class LTXModel(torch.nn.Module):
                 positional_embedding_theta=self.positional_embedding_theta,
                 rope_type=self.rope_type,
                 prompt_adaln=getattr(self, "prompt_adaln_single", None),
-                keyframes_embedding_provider=self._keyframes_embedding,
+                keyframes_embedding_provider=keyframes_embedding,
             )
         elif self.model_type.is_audio_enabled():
             self.audio_args_preprocessor = TransformerArgsPreprocessor(
@@ -380,6 +388,15 @@ class LTXModel(torch.nn.Module):
         """
         self._enable_gradient_checkpointing = enable
 
+    def _plan_extreme(self, video: TransformerArgs | None):
+        """attention_kit.plan_extreme for the video self-attention of the blocks (Smart Inputs Chunker Auto), its inputs given by ranges of
+        rows; nothing without video."""
+        if video is None:
+            return contextlib.nullcontext()
+        attn, x = self.transformer_blocks[0].attn1, video.x
+        return attention_kit.plan_extreme(attn, x.device, x.dtype, x.shape[0] * x.shape[1], x.shape[-1], attn.heads, attn.heads, attn.dim_head,
+                                          (attn.to_q, attn.to_k, attn.to_v), attn.to_out[0])
+
     def _process_transformer_blocks(
         self,
         video: TransformerArgs | None,
@@ -389,27 +406,28 @@ class LTXModel(torch.nn.Module):
         """Process transformer blocks for LTXAV."""
 
         # Process transformer blocks
-        for block in self.transformer_blocks:
-            if self.interrupt_check is not None and self.interrupt_check():
-                self.interrupted = True
-                return None, None
-            if self._enable_gradient_checkpointing and self.training:
-                # Use gradient checkpointing to save memory during training.
-                # With use_reentrant=False, we can pass dataclasses directly -
-                # PyTorch will track all tensor leaves in the computation graph.
-                video, audio = torch.utils.checkpoint.checkpoint(
-                    block,
-                    video,
-                    audio,
-                    perturbations,
-                    use_reentrant=False,
-                )
-            else:
-                video, audio = block(
-                    video=video,
-                    audio=audio,
-                    perturbations=perturbations,
-                )
+        with self._plan_extreme(video), cuda_graphs.scope():
+            for block in self.transformer_blocks:
+                if self.interrupt_check is not None and self.interrupt_check():
+                    self.interrupted = True
+                    return None, None
+                if self._enable_gradient_checkpointing and self.training:
+                    # Use gradient checkpointing to save memory during training.
+                    # With use_reentrant=False, we can pass dataclasses directly -
+                    # PyTorch will track all tensor leaves in the computation graph.
+                    video, audio = torch.utils.checkpoint.checkpoint(
+                        block,
+                        video,
+                        audio,
+                        perturbations,
+                        use_reentrant=False,
+                    )
+                else:
+                    video, audio = block(
+                        video=video,
+                        audio=audio,
+                        perturbations=perturbations,
+                    )
 
         return video, audio
 
@@ -423,20 +441,21 @@ class LTXModel(torch.nn.Module):
         perturbations_list = perturbations if isinstance(perturbations, list) else None
         if perturbations_list is not None and len(perturbations_list) != len(video_list):
             raise ValueError("Perturbations list must match number of joint-pass conditions.")
-        for block in self.transformer_blocks:
-            if self.interrupt_check is not None and self.interrupt_check():
-                self.interrupted = True
-                return [None] * len(video_list), [None] * len(audio_list)
+        with self._plan_extreme(next((video for video in video_list if video is not None), None)), cuda_graphs.scope():
+            for block in self.transformer_blocks:
+                if self.interrupt_check is not None and self.interrupt_check():
+                    self.interrupted = True
+                    return [None] * len(video_list), [None] * len(audio_list)
 
-            for idx in range(len(video_list)):
-                condition_perturbations = (
-                    perturbations_list[idx] if perturbations_list is not None else perturbations
-                )
-                video_list[idx], audio_list[idx] = block(
-                    video=video_list[idx],
-                    audio=audio_list[idx],
-                    perturbations=condition_perturbations,
-                )
+                for idx in range(len(video_list)):
+                    condition_perturbations = (
+                        perturbations_list[idx] if perturbations_list is not None else perturbations
+                    )
+                    video_list[idx], audio_list[idx] = block(
+                        video=video_list[idx],
+                        audio=audio_list[idx],
+                        perturbations=condition_perturbations,
+                    )
 
         return video_list, audio_list
 
@@ -455,8 +474,8 @@ class LTXModel(torch.nn.Module):
         )
         shift, scale = scale_shift_values[:, :, 0], scale_shift_values[:, :, 1]
 
-        x = norm_out(x)
-        x = _apply_scale_shift(x, scale, shift)
+        x_list, x = [x], None
+        x = kernels.layer_norm_modulate(x_list, shift, scale, norm_out.eps, frames=True)
         x = proj_out(x)
         return x
 
@@ -471,6 +490,10 @@ class LTXModel(torch.nn.Module):
         Returns:
             Processed output tensors
         """
+        with cuda_graphs.scope():  # with CUDA graphs, the preparation and the head run in the graph pool's idle memory (cuda_graphs.pooled)
+            return self._forward(video, audio, perturbations)
+
+    def _forward(self, video, audio, perturbations):
         if not self.model_type.is_video_enabled() and video is not None:
             raise ValueError("Video is not enabled for this model")
         if not self.model_type.is_audio_enabled() and audio is not None:
@@ -486,6 +509,15 @@ class LTXModel(torch.nn.Module):
                 raise ValueError("Joint-pass inputs must have the same number of video and audio entries.")
             if isinstance(perturbations, list) and len(perturbations) != len(video_list):
                 raise ValueError("Perturbations list must match number of joint-pass conditions.")
+            first_video = next((v for v in video_list if v is not None), None)
+            tokens, width = (first_video.latent.shape[1], self.inner_dim) if first_video is not None else (next(a for a in audio_list if a is not None).latent.shape[1], self.audio_inner_dim)
+            if len(video_list) > 1 and not runtime.joint_pass_useful(self, tokens, width, len(video_list)):  # one prediction after the other
+                outputs = []
+                for index, (v, a) in enumerate(zip(video_list, audio_list)):
+                    outputs.append(self._forward(v, a, perturbations[index] if isinstance(perturbations, list) else perturbations))
+                    if self.interrupted:
+                        return [None] * len(video_list), [None] * len(audio_list)
+                return [output[0] for output in outputs], [output[1] for output in outputs]
 
             if self.model_type.is_video_enabled():
                 video_args_list = [
@@ -508,15 +540,17 @@ class LTXModel(torch.nn.Module):
                 return [None] * len(video_out_list), [None] * len(audio_out_list)
 
             vx_list = [
-                self._process_output(
-                    self.scale_shift_table, self.norm_out, self.proj_out, v_out.x, v_out.embedded_timestep
+                cuda_graphs.pooled(
+                    self, self._process_output, self.scale_shift_table, self.norm_out, self.proj_out, v_out.x, v_out.embedded_timestep
                 )
                 if v_out is not None
                 else None
                 for v_out in video_out_list
             ]
             ax_list = [
-                self._process_output(
+                cuda_graphs.pooled(
+                    self,
+                    self._process_output,
                     self.audio_scale_shift_table,
                     self.audio_norm_out,
                     self.audio_proj_out,
@@ -545,14 +579,16 @@ class LTXModel(torch.nn.Module):
             return None, None
 
         vx = (
-            self._process_output(
-                self.scale_shift_table, self.norm_out, self.proj_out, video_out.x, video_out.embedded_timestep
+            cuda_graphs.pooled(
+                self, self._process_output, self.scale_shift_table, self.norm_out, self.proj_out, video_out.x, video_out.embedded_timestep
             )
             if video_out is not None
             else None
         )
         ax = (
-            self._process_output(
+            cuda_graphs.pooled(
+                self,
+                self._process_output,
                 self.audio_scale_shift_table,
                 self.audio_norm_out,
                 self.audio_proj_out,
@@ -614,6 +650,10 @@ class X0Model(torch.nn.Module):
     Returns fully denoised outputs based on the velocities produced by the base model.
     Applies scaled denoising to the video and audio according to the timesteps = sigma * denoising_mask.
     """
+
+    # MMGP keeps the timestep embedders with the model's base: their weights are read outside their forward (transformer_args._embed_timestep_functional)
+    _offload_base_modules = tuple(f"velocity_model.{name}adaln_single.emb.timestep_embedder" for name in ("", "prompt_", "audio_", "audio_prompt_", "av_ca_video_scale_shift_",
+                                                                                                         "av_ca_audio_scale_shift_", "av_ca_a2v_gate_", "av_ca_v2a_gate_"))
 
     def __init__(self, velocity_model: LTXModel):
         super().__init__()

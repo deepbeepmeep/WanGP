@@ -1,3 +1,6 @@
+# Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+from models.help_shared import merge_help
+from .infos import qwen_help
 import torch
 import gradio as gr
 from shared.utils.hf import build_hf_url
@@ -11,7 +14,9 @@ class family_handler():
             return qwen21.query_model_def(base_model_type, model_def)
         extra_model_def = {
             "image_outputs" : True,
+            "sage_v_scaling": True,  # v overflows the fp16 P.V sums of the SageAttention Triton kernels: NaN without scaling
             "device_explicit": base_model_type in ("qwen_image_20B", "qwen_image_edit_20B", "qwen_image_edit_plus_20B", "qwen_image_edit_plus2_20B", "qwen_image_layered_20B"),
+            "cuda_graphs": ["transformer"],
             "sample_solvers":[
                             ("Default", "default"),
                             ("Lightning", "lightning")],
@@ -108,7 +113,7 @@ class family_handler():
                     "selection": ["", "A"],
                     "visible": True,
                 }
-        return extra_model_def
+        return merge_help(extra_model_def, qwen_help(base_model_type))
 
     @staticmethod
     def query_supported_types():
@@ -225,6 +230,8 @@ class family_handler():
 
     @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):
+        if model_def.get("qwen21_dwd"):  # its head was trained without CFG
+            inputs["guidance_scale"] = 1.0
         if base_model_type in ["qwen_image_20B", "qwen_image_edit_20B", "qwen_image_edit_plus_20B", "qwen_image_edit_plus2_20B"]:
             model_mode = inputs["model_mode"]
             denoising_strength = inputs["denoising_strength"]

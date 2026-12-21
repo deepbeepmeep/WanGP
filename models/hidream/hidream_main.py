@@ -1,7 +1,6 @@
 from shared.utils.phase_progress import generation_progress, set_phase_status
 import os
 import json
-import types
 
 import torch
 from mmgp import offload
@@ -92,35 +91,32 @@ def save_quantized_transformer(model, model_filename, dtype, config_file):
     return quantized_path
 
 
-def _attach_lora_preprocessor(transformer):
-    def preprocess_loras(self, model_type, sd):
-        if not sd:
-            return sd
+def _preprocess_loras(model_type, sd):
+    if not sd:
+        return sd
 
-        qwen3_model_prefixes = (
-            "visual.",
-            "language_model.",
-            "t_embedder1.",
-            "t_embedder2.",
-            "x_embedder.",
-            "final_layer2.",
-        )
-        wrapper_prefixes = ("diffusion_model.", "transformer.")
-        new_sd = {}
-        for key, value in sd.items():
-            for wrapper_prefix in wrapper_prefixes:
-                if key.startswith(wrapper_prefix):
-                    inner_key = key[len(wrapper_prefix):]
-                    if inner_key.startswith(qwen3_model_prefixes):
-                        key = wrapper_prefix + "model." + inner_key
-                    break
-            else:
-                if key.startswith(qwen3_model_prefixes):
-                    key = "model." + key
-            new_sd[key] = value
-        return new_sd
-
-    transformer.preprocess_loras = types.MethodType(preprocess_loras, transformer)
+    qwen3_model_prefixes = (
+        "visual.",
+        "language_model.",
+        "t_embedder1.",
+        "t_embedder2.",
+        "x_embedder.",
+        "final_layer2.",
+    )
+    wrapper_prefixes = ("diffusion_model.", "transformer.")
+    new_sd = {}
+    for key, value in sd.items():
+        for wrapper_prefix in wrapper_prefixes:
+            if key.startswith(wrapper_prefix):
+                inner_key = key[len(wrapper_prefix):]
+                if inner_key.startswith(qwen3_model_prefixes):
+                    key = wrapper_prefix + "model." + inner_key
+                break
+        else:
+            if key.startswith(qwen3_model_prefixes):
+                key = "model." + key
+        new_sd[key] = value
+    return new_sd
 
 
 class model_factory:
@@ -169,7 +165,7 @@ class model_factory:
         )
         self.transformer.eval().requires_grad_(False)
         self.model = self.transformer
-        _attach_lora_preprocessor(self.transformer)
+        self.transformer.preprocess_loras = _preprocess_loras
         self._set_interrupt(False)
 
         if source is not None:

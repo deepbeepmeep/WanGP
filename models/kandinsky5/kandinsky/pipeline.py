@@ -1,10 +1,12 @@
 import json
 import logging
 import struct
+from contextlib import contextmanager
 from typing import Optional, Union
 
 import transformers
 import torch
+from shared.utils.cancellation import interrupt_checker
 import torchvision
 import torchvision.transforms.functional as F
 from peft import PeftConfig, LoraConfig, inject_adapter_in_model, set_peft_model_state_dict
@@ -126,7 +128,7 @@ class Kandinsky5Pipeline:
 
         self._interrupt = False
         if hasattr(self.dit, "_interrupt_check"):
-            self.dit._interrupt_check = lambda: self._interrupt
+            self.dit._interrupt_check = interrupt_checker(self)
 
         if self.mode == "i2v":
             self.max_area = 512 * 768 if self.resolution == 512 else 1024 * 1024
@@ -163,24 +165,13 @@ class Kandinsky5Pipeline:
             self.max_area = 512 * 768 if runtime_res == 512 else 1024 * 1024
             self.divisibility = 16 if runtime_res == 512 else 128
 
-    def _disable_magcache(self):
-        if getattr(self.dit, "_magcache_enabled", False):
-            orig_forward = getattr(self.dit, "_magcache_orig_forward", None)
-            if orig_forward is not None:
-                self.dit.forward = orig_forward
-            self.dit._magcache_enabled = False
-
-    def _apply_magcache(self, num_steps, guidance_weight):
+    @contextmanager
+    def _magcache(self, num_steps, guidance_weight):
         cache = getattr(self.dit, "cache", None)
-        if cache is None or getattr(cache, "cache_type", None) != "mag":
-            self._disable_magcache()
-            return False
         mag_ratios = getattr(cache, "def_mag_ratios", None)
-        if not mag_ratios:
-            self._disable_magcache()
-            return False
-        if not hasattr(self.dit, "_magcache_orig_forward"):
-            self.dit._magcache_orig_forward = self.dit.forward
+        if getattr(cache, "cache_type", None) != "mag" or not mag_ratios:
+            yield
+            return
         no_cfg = abs(guidance_weight - 1.0) <= 1e-6
         speed_factor = getattr(cache, "multiplier", None)
         start_step = getattr(cache, "start_step", 0)
@@ -198,18 +189,27 @@ class Kandinsky5Pipeline:
                 retention_ratio=retention_ratio,
             )
             cache.magcache_thresh = magcache_thresh
-        set_magcache_params(
-            self.dit,
-            mag_ratios,
-            num_steps,
-            no_cfg,
-            start_step=start_step,
-            magcache_thresh=magcache_thresh,
-            magcache_K=magcache_K,
-            retention_ratio=retention_ratio,
-        )
-        self.dit._magcache_enabled = True
-        return True
+        # Keep MMGP's current hook on the stack. A saved bound forward on the
+        # transformer would keep the transformer and its residuals alive.
+        original = vars(self.dit).get("forward")
+        try:
+            set_magcache_params(
+                self.dit,
+                mag_ratios,
+                num_steps,
+                no_cfg,
+                start_step=start_step,
+                magcache_thresh=magcache_thresh,
+                magcache_K=magcache_K,
+                retention_ratio=retention_ratio,
+            )
+            yield
+        finally:
+            if original is None:
+                vars(self.dit).pop("forward", None)
+            else:
+                self.dit.forward = original
+            self.dit.residual_cache = [None, None]
 
     def _expand_prompt_t2v(self, prompt):
         messages = [
@@ -389,9 +389,7 @@ Rewrite Prompt: "{prompt}". Answer only with expanded prompt.""",
 
         seed = self._prepare_seed(seed)
         self._apply_runtime_resolution(width, height)
-        magcache_enabled = self._apply_magcache(num_steps, guidance_weight)
-
-        try:
+        with self._magcache(num_steps, guidance_weight):
             if self.mode in ("t2v", "i2v"):
                 temporal_ratio = getattr(self.vae, "time_compression_ratio", None)
                 if temporal_ratio is None:
@@ -527,10 +525,6 @@ Rewrite Prompt: "{prompt}". Answer only with expanded prompt.""",
                 )
                 if images is None:
                     return None
-        finally:
-            if magcache_enabled:
-                self._disable_magcache()
-
 
         if self.mode in ("t2v", "i2v") and time_length != 0:
             if save_path is not None:

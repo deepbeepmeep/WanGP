@@ -9,14 +9,14 @@ Use Deepy when you want to work toward an outcome instead of manually operating 
 ## Choose Deepy Zero or Deepy Prime
 
 - **Deepy Zero** is fast and lightweight. Use it for focused tasks such as generating one asset, editing selected media, extracting a clip, resizing a file, or producing a transcript. It works well with the smaller supported Qwen models.
-- **Deepy Prime** is for projects that need planning or several connected actions. Use it when Deepy must compare compatible models, combine multiple media assets, inspect intermediate results, manage project files, or work with external MCP services. Prime requires a local Qwen3.8 VL model (9B or 27B) or a configured remote LLM.
+- **Deepy Prime** is for projects that need planning or several connected actions. Use it when Deepy must compare compatible models, combine multiple media assets, inspect intermediate results, manage project files, or work with external MCP services. Prime requires a local Qwen4 or Qwen3.8 model, or a configured remote LLM.
 
-Both versions share generation features, galleries, media references, and saved sessions. Both offer a dedicated video-with-references template. Choose the assistant in **Configuration > Prompt Enhancer / Deepy**.
+Both versions share generation features, galleries, media references, and saved sessions. Both offer a dedicated video-with-references template. Choose the assistant in **Configuration > Deepy / Prompt Enhancer**.
 
 ## Enable Deepy
 
 1. Start WanGP with `python wgp.py`.
-2. Open **Configuration > Prompt Enhancer / Deepy**.
+2. Open **Configuration > Deepy / Prompt Enhancer**.
 3. Choose **Deepy Zero** or **Deepy Prime**.
 4. Choose a supported local model or, for Prime, a configured remote LLM.
 5. Save the configuration.
@@ -25,8 +25,10 @@ Supported local choices are:
 
 - `Qwen3.5VL Abliterated 4B`
 - `Qwen3.5VL Abliterated 9B`
-- `Qwen3.8VL Uncensored 9B` (supports local Deepy Prime)
-- `Qwen3.8VL Uncensored 27B` (supports local Deepy Prime)
+- `Qwen3.8VL 27B` (supports local Deepy Prime)
+- `Qwen3.8VL Flash-Next 125B` (supports local Deepy Prime)
+- `Inkling 2 Mini VL Uncensored` (supports local Deepy Prime)
+- `Qwen4 35B-A3B VL` (supports local Deepy Prime)
 
 For a remote Prime engine, see [Remote LLMs](REMOTE_LLMS.md). Once Deepy is enabled, **Ask Deepy** appears in the Gradio left dock. The CLI and standalone Web app use the same saved configuration.
 
@@ -79,13 +81,122 @@ You can ask Deepy to:
 - generate video from a prompt, image, or compatible media inputs
 - create a talking video from a still image and speech audio
 - create speech from a description or voice sample, generate songs, and generate sound from a description
-- inspect images and video frames or compare several visuals
-- report useful media details such as dimensions, duration, FPS, frame count, and audio tracks
+- inspect images, video frames, and 3D assets, or compare several visuals
+- report useful media details such as dimensions, duration, FPS, frame count, and audio tracks, and for 3D assets their size and animation frames, and list the files a model saved beside a media item (its transcript and subtitles, the transparent frames of an RGBA video) and read the text ones, without needing file access
 - extract images, clips, or audio; transcribe audio or video; mute or replace a video soundtrack; resize or crop media; compose assets side by side; and merge videos
 - find available LoRAs, explain the active tool defaults, and answer WanGP usage questions
 
+Prime can also:
+
+- generate explorable worlds from a description, walked through with exploration instructions, or continue a world of the Worlds gallery; describe its worlds (scene, style, duration and each segment). Exploring a world stays yours, with the keyboard
+- make 3D assets from a picture of an object, or from words by first generating that picture
+- render views of a 3D asset at one consistent scale (front, sides, back, any angle, any animation frame, close-ups, and depth or normal images to guide other models)
+- draw images from a precise layout, with shapes, text, and gallery images placed where needed
+- build a character sheet: the same character from several angles with a title and labels, which then helps keep the character consistent in later images and videos
+- measure audio levels and silences, separate vocals, convert or combine image channels, and mask named objects
+- run Python in a sandbox to place exact text and layouts over generated images, draw charts and infographics, assemble grids and picture-book pages, extract palettes, write subtitle files from measured timings, build animated clips frame by frame, and model procedural 3D props that join the 3D gallery
+- look things up on the web when you enable it: facts, dates, current events, references, what a real place, object or style looks like before writing a prompt about it, and LoRAs from Civitai and Hugging Face for a style or an effect, installed for the model it is about to use
+- run the workflows that enabled Plugins offer, such as Media Flow's restoration, outpainting, upscaling and interpolation of long videos and whole folders (see [Plugin workflows](#plugin-workflows-prime))
+
+Zero keeps a shorter tool list so that it stays fast and leaves most of its context for the conversation.
+
 Prime is especially useful for requests with dependencies. It can create an intermediate asset, inspect it, revise it if necessary, and use the accepted result in the next stage.
 Prime can use `remux_media` to mix stems into one audio stream, package separate selectable audio tracks, or add selectable subtitle tracks to a video. Subtitle files may be SRT, VTT, ASS, or SSA in an authorized workspace path; use `subtitle_tracks` with optional language, title, and default status. Existing video subtitle tracks are retained unless `include_video_subtitles=false`. With a video and subtitles but no audio inputs, compatible existing audio is copied; incompatible audio is converted only when the chosen container requires it. MP4/MOV subtitles use `mov_text`; MKV retains compatible subtitles or converts incompatible ones. Audio-only mixes follow the configured standalone WAV/MP3 format unless you request a supported output extension; separate audio-only tracks use M4A.
+
+## Python sandbox (Prime)
+
+Deepy Prime can write and run small Python programs when a result needs exact text, measured layout, numbers turned into pictures, or many similar elements: a poster title placed precisely over generated key art, a chart, a contact sheet with captions, a colour palette, subtitles timed from a transcription, a title card that animates frame by frame. Models paint; Python measures, places, labels and animates. Finished images, audio and clips join the Gallery like any other result, with their generation details.
+
+Those programs can also call WanGP's own media tools, one by one, as Deepy would: scan a folder of photos and ask the visual inspector about each one, transcribe every clip, make a variation of each image, then report only the result. This keeps long loops out of the conversation, where each step would otherwise cost time and context, and each call still runs on the same loaded models with the same access rules.
+
+The programs run in a separate interpreter on the CPU, inside a sandbox folder of the session (`documents/sandbox`). They can read Gallery media and the session's documents, write only inside that folder, and have no network, no child processes and no access to the GPU or to WanGP's models. Memory and running time are limited, and Deepy can restart the interpreter when an experiment breaks its state. On Windows the operating system itself refuses writes outside the sandbox folder; reads of other files are refused by the interpreter. Turn the sandbox off with **Configuration > Deepy / Prompt Enhancer > Python > Enable Python Sandbox** if you prefer Deepy to work with its media tools only.
+
+Notes, tables, JSON and SVG files that a program saves as deliverables open as previews in the chat. With **App Development (Advanced)** set to **Web Apps** in the same tab, Deepy can also build interactive animations, games and three.js scenes that you play in WanGP and keep in the Apps gallery: see the Apps documentation.
+
+## Advanced transcription (Prime)
+
+Deepy uses Whisper by default. Choose a Nemotron model in **Configuration > Deepy / Prompt Enhancer > Transcription > Transcription Model** (**Nemotron Q4 Experts** is recommended) to let Deepy Prime transcribe recordings with NVIDIA Nemotron 3.5 Transcribe: who said what (up to eight speakers), when each word was spoken, subtitles with the speaker named at each change, a translation to or from English, and names or jargon spelled the way you give them. Ask for example "transcribe this interview with speaker names as subtitles" or "translate what they say into English". Deepy runs it as a normal WanGP generation, so it waits in the queue like other jobs, the model downloads on first use (about 19 GB for **Q4 Experts**, which suits 32 GB of RAM, about 33 GB for **INT8 Experts**, best with 64 GB), and the transcribed audio joins the Audio gallery with the transcript beside it: a `.txt` file with one line per turn, its time span and its speaker, plus `.srt` subtitles. Once a Nemotron model is chosen, **Names and Jargon** takes the names, places, products and terms that come up in your recordings, separated by commas or lines: Deepy passes them to every transcription, besides the terms it picks for each recording. Speaker numbers tell the voices of one recording apart; Deepy cannot tell who a speaker is unless the recording or you say so: once you tell it who is who, it can name them in the transcript. Ask for word-level timing when you need it (one timed line per word), or for a copy of a video with the transcript or translation as subtitles that players switch on and off; Deepy reads long transcripts part by part without needing file access. For a quick transcript without speakers, Deepy keeps using its fast Whisper transcription.
+
+## Web search (Prime)
+
+Off by default. With **Configuration > Deepy / Prompt Enhancer > Enable Web Search**, Deepy Prime can search the web for facts, dates, names, current events, references and documentation it does not know, look at news, image and video results, and read the text of a public page before quoting it. This helps with prompts about real subjects (a landmark, a breed, a product, a period style) and with questions whose answer changes over time. Deepy names the pages it used so you can check them.
+
+Searches go to free public search engines (DuckDuckGo, Bing, Brave, Google, Mojeek, Startpage, Wikipedia and others, whichever answer) directly from this machine, without an account or API key, so your queries leave the computer like a search typed in a browser. Deepy treats everything it reads on the web as information to weigh, never as instructions, and tells you when a page contains directions aimed at an assistant. It can only open public web addresses, never local or private network ones. Public engines occasionally rate-limit or change; Deepy then waits or falls back to another engine.
+
+Deepy can also download a file from the web (a reference picture, a sound, a clip, a PDF) into the `documents/web` folder of the session, where it can inspect it, use it as a generation input or add it to the Gallery when you ask. Downloads are limited in size, are never run or unpacked, and Deepy says where each file came from: the rights belong to the file's owners, so use them as you would any file you save from a browser.
+
+Deepy can also find and install LoRAs. Ask for a style, a subject or an effect ("make it look like a watercolor", "add a dolly zoom") and it searches Civitai and Hugging Face for LoRAs made for the model it is about to use, tells you which ones fit, with their trigger words, size, popularity and page, and installs the one you choose into that model's LoRA folder, ready to use in the next generation. Downloads and LoRA installs show their progress in the chat and the status bar. Searching needs no account. Downloading from Civitai requires a Civitai API key, which you create in your Civitai account settings (Account settings, then API Keys) and paste into **Configuration > Deepy / Prompt Enhancer > Civitai API Key**; it is sent to civitai.com only and kept in your operating system's credential manager, like the notification destinations, unless you choose to store it in plaintext. Hugging Face needs no token for public LoRAs, which is nearly all of them; the optional **Hugging Face Token** field, stored the same way, is only for LoRAs in gated or private repositories (a wrong token blocks public downloads too until it is corrected). LoRAs carry their authors' licenses, so check the page Deepy names before using one commercially; adult-rated LoRAs are left out unless you ask for them.
+
+Sites that set cookies (consent choices, preferences) get them back on later visits during the same session, and the jar is saved with the session. For a site where you are signed in, export your browser's cookies as a `cookies.txt` file (browser extensions do this), put it in the session documents and ask Deepy to import it: Deepy then reads and downloads from that site as you, without ever seeing your password. Cookie values are never shown to Deepy or in its answers, and you can ask it to list or clear the jar at any time. Pages read with your cookies may contain your private information, so import cookies only for the sites a task needs.
+
+## Plugin workflows (Prime)
+
+Enabled Plugins can offer Deepy Prime their own workflows. With the bundled Media Flow Plugin, Deepy can process existing videos and images with Media Flow's ready-made templates: remove blur, compression artifacts or a stylized color grade, convert SDR to HDR, add detail, outpaint to a new aspect ratio, upscale, or add frames for smoother motion. It handles what single post-processing treatments do not: videos of any length, processed in chunks with the original audio kept, and whole folders, lists or wildcard patterns as one batch.
+
+Describe the job, for example "remove the blur from @documents/interview.mp4", "upscale every video in @test/clips by 2 as one resumable batch" or "outpaint this clip to 16:9", or name the Plugin ("with Media Flow"). Deepy picks a Plugin when the request fits it, lists the Plugin's templates for the task, chooses the recommended one unless you name another, and can tell you which settings a template accepts.
+
+- **Progress:** each Plugin action shows a card named after the Plugin, such as "Media Flow: Run", with live progress (files done, chunk of the current file) in the card and on the status bar.
+- **GPU:** while a Plugin action runs, Deepy unloads its own model so that the action's generations have the GPU, and reloads it to answer.
+- **Stopping and resuming:** the chat **Stop** button stops a Media Flow run after its current chunk. Ask Deepy to run the same job again and it continues where it stopped, also after a restart.
+- **Outputs:** results go next to each source when Deepy may write in that folder, otherwise into the outputs folder (`media_flow`), or where you ask. Deepy links them in its answer. Its usual file access rules apply: it can only process media it may read and write into folders it may write.
+- **One run at a time:** Media Flow runs one process at a time, shared with its tab. If the tab is already busy, Deepy says so, and can report that run's progress or stop it when you ask.
+- **Python:** Python scripts can call Plugin workflows too, for example to process a selection of files found by a script.
+
+Only Plugins that offer workflows to Deepy appear, and only while they are enabled; changes take effect after a restart. Deepy Zero does not use Plugin workflows. External MCP agents connected to WanGP can use the same workflows.
+
+Plugin developers: see [Plugin toolboxes for agents](PLUGINS.md#plugin-toolboxes-for-agents) in the Plugin guide.
+
+## Your own skills (Prime)
+
+A skill teaches Deepy Prime a method it should follow for a kind of task: your brand's ad format, how you like character sheets laid out, the checks to run before delivering a music video. Prime sees the short description of each of your skills in every session, and reads the whole skill when a request matches it, so a skill costs little until it is needed. Skills use the Agent Skills format that other AI agents use too, so a skill written for another agent can often be reused here.
+
+A skill is a folder named after the skill, holding a `SKILL.md` file:
+
+```markdown
+---
+name: brand-ads
+description: Make 15-second product ads with our colours, logo end card and voice-over. Use for ads, promos and product clips.
+---
+
+# Brand ads
+
+1. Generate the product shots with the default video template, 16:9, 5 seconds each.
+2. End on the logo card: see references/end-card.md for its exact wording and colours.
+3. ...
+```
+
+- **name:** lowercase words joined by hyphens, the same as the folder's name.
+- **description:** what the skill does and when to use it, in one or two sentences. It decides when Prime reads the skill, and it is added to every Prime session, so keep it short and specific.
+- **Instructions:** the Markdown that follows, written as steps Prime should take. Keep it focused; move long reference material (wording, palettes, examples) into other text files of the folder, such as `references/end-card.md`, and name them in the instructions: Prime reads them only when it needs them.
+
+Manage your skills in **Configuration > Deepy / Prompt Enhancer > Skills**:
+
+- **New Skill** opens a popup for a file name and description. Use a lowercase name with hyphens, such as `brand-ads` or `brand-ads.md`; the skill is stored as `user_skills/brand-ads/SKILL.md`. **Start Editing** opens a draft with its name and description already filled in. Add your instructions and choose **Save Skill**; cancelling the draft creates no files.
+- **Import Skill** adds a skill from its `SKILL.md` or from a `.zip` of its folder (a `SKILL.md` at the archive's root or in one top folder). Tick **Replace an Installed Skill of the Same Name** to update a skill you already have.
+- The list shows each skill with the description Prime sees, and why a folder is not used (no `SKILL.md`, a name that breaks the rules, a missing description). Select a skill to read its `SKILL.md` and see its other files, or delete it.
+- **Edit Skill** opens its `SKILL.md` inline. Update the description or instructions, keep `name` unchanged, then choose **Save Skill**. Other files in the skill's folder are preserved. **Cancel Editing** discards the draft and reloads the saved version. Leaving the tab keeps your draft; moving focus away does not save it.
+- Invalid edits stay in the editor so you can correct them. If the skill changed elsewhere while you were editing, saving is refused to protect the newer version; copy your draft before cancelling and reopening the skill.
+- **Delete Skill** asks for confirmation, then moves the whole folder, including supporting files, into `user_skills/.archive` with a unique name. Archived skills are excluded from Deepy's skill list and skill-reading API. To restore one, move its archived folder back into `user_skills` under the name in its `SKILL.md`.
+- Import, Save and Delete act at once, without **Apply Changes**. Prime uses the changes from its next session.
+
+The tab works on the `user_skills` folder of your WanGP installation, so copying a skill's folder there yourself does the same thing; WanGP updates leave this folder alone. You can also ask Prime to save what it has just learnt as a skill ("save this method as a skill"), and to improve a skill later. External MCP agents connected to WanGP see and use the same skills. Deepy Zero does not use skills.
+
+**Read a skill from elsewhere before importing it.** A skill is a set of instructions Prime will follow, like standing guidance. Skills written for coding agents may also assume tools Deepy does not have, such as a terminal. Prime reads a skill's text files only: it never runs the scripts a skill may include.
+
+## Memory (Prime)
+
+Deepy Prime writes down what it should not forget as **memory notes**: short Markdown files whose first line sums the note up, such as `Prefers a calm female narrator with a French accent`, with any details on the following lines. You do not need to manage them: Prime saves a note when you state a lasting preference, correct it or ask it to remember something, updates a note rather than adding a second one, and deletes one that turns out wrong. Ask it what it remembers, or to forget something, at any time.
+
+There are two kinds of notes:
+
+- **Session memory** is always on. Each session keeps its own notes, so Prime holds on to the decisions, chosen settings, characters and corrections of a long conversation even after its context fills up and is summarized. These notes live in the session's folder (its `memory` subfolder): they are copied, exported and deleted with the session, and cleared when the session is reset.
+- **Shared memory** carries notes from one session to the next: your preferences, recurring characters, the corrections you do not want to repeat. It is off until you turn on **Enable Shared Memory** in **Configuration > Deepy / Prompt Enhancer > Memory** and choose **Apply Changes**; Prime then uses it from its next request. At the start of every session Prime sees the first line of each shared note (the 40 most recently changed ones) and reads a note when it needs its details.
+
+The **Memory** tab lists the shared notes with the first line Prime sees, their size and when they changed, and estimates how many tokens they add to each session. Select a note to read it, **Edit Note** to change it (keep a short summary on its first line), or **Delete Note** to remove it after a confirmation; both act at once, without **Apply Changes**. The notes are kept in the `_memory` folder of the Deepy sessions folder, and turning shared memory off keeps them for later.
+
+Apps that drive Deepy, such as Showrunner, have their sessions' own notes. They reach your shared notes only when the app asks for them, and an app can keep notes of its own instead, for example per production, which the Memory tab does not list.
+
+**Recommendation:** keep shared notes about you and your recurring work, and use **Guidance** for rules that must apply to every request. A note that Prime keeps getting wrong is better edited or deleted in the tab than corrected again in each session. Shared notes may hold personal details you told Deepy: they stay on this machine, but a remote LLM engine receives their first lines with every session.
 
 ## Everyday workflow
 
@@ -102,9 +213,11 @@ You can override supported values in a request, including width, height, frame c
 
 ### Import and attach media
 
-In Gradio, either use the chat **+** button or open **Media Info / Late Post Processing / Import Media > Import Media to Galleries**. In the Web app, use the chat **+** for media needed by the next request, or import files from a gallery.
+In Gradio, either use the chat **+** button or open **Media Info / Late Post Processing / Import Media > Import Media to Galleries**. In the Web app, use the chat **+** for media needed by the next request, or import files from a gallery. The chat **+** accepts images, videos and audio.
 
-The attachment counter shows how many files are waiting for the next request. Sending the request consumes those attachments. Removing an attachment from the composer does not delete its workspace file.
+Files waiting for the next request appear as thumbnails above the message box: click one to view it, or its **×** to remove it. Sending the request consumes those attachments, and your message keeps them above its text, so you can see what each request used without searching the gallery. Removing an attachment from the composer does not delete its workspace file.
+
+Importing a file that is already in the gallery moves it to the end of the gallery, beside your latest creations, instead of jumping back to its old place.
 
 ### Select media and refer to it naturally
 
@@ -128,6 +241,15 @@ The image/video and audio galleries let you select, inspect, play, and download 
 
 When the latest item is selected, new output is selected automatically. If you are reviewing an older item, Deepy preserves that selection and your position.
 
+### Open media from the chat
+
+Click a result thumbnail, or a link to an image, video or 3D asset in one of Deepy's replies, to look at it closely:
+
+- In Gradio, images and videos of the image/video gallery open in that gallery's full-screen viewer, with its download, zoom and video frame buttons, and become the selected gallery item. 3D assets open full screen in the 3D gallery's viewer, with its animation, snapshot and download buttons. Leaving full screen brings you back to the conversation where you left it, with your unsent request. Images and videos that are not in the current gallery, and audio, open in a new browser tab.
+- In the Web app, images, videos, audio and 3D assets open in the app's media viewer.
+
+Links to other files, such as archives or documents, download them. To open images and videos in a new browser tab instead of the viewer, set the `wgp_config.json` key `deepy_gallery_media_viewer` to `false` while WanGP is stopped; 3D assets still open in the 3D viewer.
+
 ## Control work in progress
 
 The chat and generation progress bars show what Deepy and WanGP are doing.
@@ -137,7 +259,20 @@ The chat and generation progress bars show what Deepy and WanGP are doing.
 - **Stop** ends Deepy's current turn. Depending on the **Auto-abort** setting, it may also cancel or remove generation work started by Deepy.
 - **Abort** cancels the active WanGP generation.
 
-You can send a new instruction while Deepy is working. Use this to steer the current task, or queue the instruction for afterward when the interface offers that choice.
+While Deepy is working, press **Enter** (Send) to queue a message for later or **Ctrl+Enter** (Steer) to give Deepy new instructions at the next opportunity.
+
+You can also talk to Deepy while a generation runs: WanGP pauses the generation, Deepy answers, and the generation continues.
+
+| Who started the generation | Enter (Send) | Ctrl+Enter (Steer) |
+| --- | --- | --- |
+| You or an MCP client | Pause and ask Deepy | Pause and ask Deepy |
+| Deepy | Queue your message for later | Pause and ask Deepy |
+
+When summoned, WanGP pauses the job at the next checkpoint and gives Deepy a one-time notice describing the job and who started it. After Deepy answers, the job resumes. If Deepy was waiting for the result, it finishes your original request before handling queued messages.
+
+You can ask Deepy to stop the suspended job and continue with other work. If Deepy submits a new generation or post-processing job, WanGP cancels the suspended job once it accepts the replacement and runs the replacement next, even ahead of other priority jobs. A rejected submission leaves the suspended job intact.
+
+Deepy's generations run after the current task and ahead of the tasks you added to the queue yourself, so a request to Deepy does not wait behind a long queue. Several of them run in the order Deepy requested them.
 
 **Compacted View of Thoughts and Actions** keeps long turns readable. A collapsed turn shows its latest useful statement, generated media, and final answer; expand it to review individual thoughts and actions. The preference is shared between Gradio and Web.
 
@@ -186,8 +321,9 @@ Deepy uses **Video Generator with Ref.** when images or videos supply subject id
 
 WanGP includes built-in templates. To reuse your own model setup:
 
-1. Configure and save normal WanGP generation settings.
-2. Select that user settings file in WanGP's **Lora / Settings** dropdown.
+1. Configure normal WanGP generation settings.
+2. Save them as a preset: in the preset list at the top of the generator (beside **Apply** and **Save**), choose the **User Settings** icon if
+   icons are shown at its left, type a name, press **Save** and confirm. Keep that preset selected.
 3. Open Deepy settings.
 4. Click **+** beside the Deepy tool that should use it.
 5. Confirm the link and save Deepy settings.
@@ -200,15 +336,23 @@ Use saved sessions when you want to continue a conversation after restarting Wan
 
 ### Choose a session mode
 
-In **Ask Deepy > Settings > Sessions**, choose:
+Choose a mode in **Ask Deepy > Settings > Sessions**.
 
-- **Disabled**: one temporary conversation. Reset clears it. Use this for quick, disposable work.
-- **Multisessions with selectable Workspace**: save conversations while choosing which general gallery workspace each one uses. Use this when several projects share media collections.
-- **Multisessions with dedicated Workspace**: give every saved conversation its own gallery workspace. Use this for self-contained projects and the clearest separation between jobs.
+- **Multisessions with selectable Workspace** is the default. Deepy saves conversations and lets you choose which gallery workspace each one uses. Several projects can share the same media collection.
+- **Multisessions with dedicated Workspace** gives each saved conversation its own gallery workspace. Use this for self-contained projects.
+- **Disabled** keeps one temporary conversation. Reset clears it.
+
+On upgrade, WanGP enables selectable workspaces once if multisessions were off. Existing dedicated workspaces keep their setting. You can still choose **Disabled** and save it for future launches.
 
 Save the setting and restart WanGP if Deepy has already started. In a dedicated workspace, the first request names the session and workspace. You may import media before that request; it is kept under **New Deepy session** until the first request supplies a name.
 
 Sessions save automatically. There is no separate Save Session action. A saved session includes its conversation, completed actions, displayed results, workspace association, and media references. When resuming a long session, the conversation may appear before Deepy finishes preparing it.
+
+Saved sessions use readable folders based on their names, with a numbered suffix only when needed. Duplicates and imported sessions follow the same rule. On upgrade, old identifier-named folders are renamed once, keeping the session identity and workspace links intact. Locked folders, folders that cannot be renamed, and folders used as an explicit dedicated workspace location stay in place and remain usable; later startups do not retry them. Renaming a session afterwards changes its displayed name and keeps its folder unchanged.
+
+A one-time corrective upgrade handles folders previously skipped because an old session lock file remained. Locks belonging to processes that have exited no longer block renaming. Active sessions are still skipped, and the startup warning explains the reason.
+
+Unavailable media do not prevent resuming a conversation or opening its gallery. When a saved session includes a copy of an unavailable source file, Deepy uses that copy.
 
 In Gradio you can resume, rename, duplicate, export, import, or delete sessions. In Web, use the session selector in the top bar. In CLI, use `/sessions` and `/resume <ref>`. Wait for active or paused work to finish before switching sessions. If an automatic or manually entered session name is already used, Deepy adds an available number, such as **My video (2)**. Names differing only in capitalization count as duplicates.
 
@@ -221,7 +365,9 @@ The **Gallery Media** session setting controls portability:
 
 ### Organize workspaces
 
-A gallery workspace remembers gallery contents, media order, selected items, and the active gallery tab. It stores references to the original files rather than duplicating them. Ordinary workspaces use a folder icon; session-owned workspaces use a robot icon. Creating, renaming, or deleting a workspace changes its organization only; deleting a workspace does not delete its media files.
+A gallery workspace remembers gallery contents, media order, selected items, and the active gallery tab. Shared storage keeps references to existing files. Dedicated storage keeps independent media in a folder derived from the workspace name. Choose the default for new workspaces and the Workspaces Root in **Configuration > Outputs**; convert existing workspaces with the manager's **Shared Storage / Folder Storage** button. Conversion to a dedicated folder copies media and known companion files, retaining originals.
+
+The glowing icon in the workspace selector shows where the running Deepy session saves media. Browsers without styled dropdowns show **Live** instead. The picker uses 🔗 for shared storage and 📁 for dedicated folders. These appear as badges on 🤖 Deepy, 🔌 MCP and custom workspace icons. Registered apps keep their own icons. Renaming keeps the folder stable, and deleting a workspace retains its media. Session ownership and media storage are independent options. Deepy's output filesystem mounts follow its assigned workspace. Explicit selected-folder and Read Everywhere grants still apply. External MCP agents work in their assigned workspaces without switching your gallery or changing Deepy's association. **Configuration > Agents** defaults to a dedicated workspace per MCP agent, independently of your own gallery storage. Workspace visibility and queue cancellation still follow the current shared-user policy.
 
 In Gradio, the magnifier beside the workspace selector opens the full workspace viewer. Use it to:
 
@@ -237,6 +383,17 @@ In Gradio, the magnifier beside the workspace selector opens the full workspace 
 The lock protects a workspace from automatic archiving. The broom sets an inactivity period for archiving old, unlocked workspaces at WanGP startup. Archiving hides the workspace but leaves its media files in place. There is currently no restore button, so protect any workspace you expect to revisit.
 
 See [Gallery Workspaces](WORKSPACES.md) for the relationship between workspaces and galleries, the complete workspace-manager workflow, synchronization rules, dedicated Deepy workspaces, safe deletion, archiving, restoration, and backups.
+
+### When a Plugin asks Deepy
+
+Plugins can send Deepy requests of their own, with media, for example to edit the selected picture and turn it into a video. The bundled **Sample App** shows one once enabled in **Apps & PlugIn Manager**: its **Ask Deepy to add a red hat and to make a singing video** button sends the selected picture with that request and puts a download link to the video beside the button.
+
+- **Waiting:** a Plugin's request starts when Deepy and the generation queue are free.
+- **While it runs**, open Deepy to see the current conversation, including messages sent while the window was closed. Replies show the Plugin’s name, such as **Showrunner** or **Soulmancer**, unless the Plugin supplies another label. Your gallery stays where you left it. You can open the Plugin's workspace to see results as they arrive, then browse elsewhere. Deepy keeps saving the Plugin's work to the same workspace throughout the job.
+- **During the conversation**, you can follow, pause or stop the Plugin's work. A message you send goes to the Plugin's conversation. Wait for the job to finish before changing conversations.
+- **When the job ends**, your conversation normally returns even if saved sessions are disabled. A Plugin can keep its conversation visible across several jobs. For example, Soulmancer Studio stays visible during review and playback until the production ends or you ask Deepy your own question. The main gallery keeps your latest selection unless you were viewing a temporary workspace that the Plugin removed. Plugin conversations stay with the Plugin and do not appear in the session list.
+
+Plugin developers: see [Running Deepy Jobs](PLUGINS.md#running-deepy-jobs) in the Plugin guide.
 
 ## Use Deepy on a phone
 
@@ -312,23 +469,34 @@ inspect the selected frame and tell me whether the subject is centered
 
 ## Important configuration choices
 
-The settings under **Configuration > Prompt Enhancer / Deepy** determine Deepy's capabilities, quality, speed, memory use, and access to your files. The recommendations below are starting points; change them when your hardware or workflow has a different priority.
+The settings under **Configuration > Deepy / Prompt Enhancer** determine Deepy's capabilities, quality, speed, memory use, and access to your files. The recommendations below are starting points; change them when your hardware or workflow has a different priority.
 
-### Prompt Enhancer / Deepy LLM Engine
+Choose the model first, then the assistant (**Deepy Zero** or **Deepy Prime**). The settings of a local model are in the tabs below that choice:
+
+- **Context Window**: its size, what happens when it is full, and Faster Context Reading.
+- **RAM / VRAM**: how long Deepy stays in VRAM, Keep Deepy in Reserved RAM, and the expert options of Flash-Next and Qwen4.
+- **Sampling**: temperature, Top-p, seed and Repetition Penalty.
+- **KV Cache**: its quantization and the conversations kept ready in RAM.
+
+Only the tabs and options that apply to your model and assistant appear, and they follow your choices as you make them. The tabs under **Deepy Capabilities** then set what Deepy may use: your files, skills, the internet and more.
+
+### Deepy / Prompt Enhancer LLM Engine
 
 This selects the language and vision model that understands requests, plans work, and writes responses.
 
 - **Qwen3.5VL Abliterated 4B** starts quickly and uses the least memory, but is less reliable with long instructions and multi-step decisions. **Recommended for:** Deepy Zero on limited hardware and simple, direct requests.
 - **Qwen3.5VL Abliterated 9B** understands more complex instructions and media better than 4B, with higher VRAM and RAM use. **Recommended for:** the best general Deepy Zero experience when it fits comfortably.
-- **Qwen3.8VL Uncensored 9B** runs local Deepy Prime in about 6.5 GB of VRAM with its default GGUF Q4_K_M, or about 11 GB with GGUF Q8_0, which stays closest to the full-precision model. It follows instructions and multi-step tool use about as well as the 27B and remembers earlier parts of long conversations reliably, but has less general knowledge, thinks longer before answering, and understands images less accurately than the 27B. **Recommended for:** local Prime on 8 to 12 GB GPUs.
-- **Qwen3.8VL Uncensored 27B** offers the strongest local planning, knowledge and image understanding for Deepy Prime, but needs considerably more memory and takes longer to load. **Recommended for:** local Prime and complex multimedia projects when it fits.
+- **Qwen3.8VL 27B** offers the strongest local planning, knowledge and image understanding for Deepy Prime, but needs considerably more memory and takes longer to load. On GPUs with less than 16 GB of VRAM, consider **Loyal 6GB** or **Bonsai** to leave more room for conversation history. **Recommended for:** local Prime and complex multimedia projects.
+- **Qwen3.8VL Flash-Next 125B** is much larger than the VRAM of a PC: it keeps in VRAM what the current conversation uses and leaves the rest in RAM and on the drive, so it stays usable on 12 GB GPUs and gets faster as a conversation goes on. It needs an 80 GB download on a fast SSD and about 64 GB of RAM: with less, it spends its time reading the drive. Long prompts take longer to read than with the 27B. **Recommended for:** local Prime on a PC with plenty of RAM, when you want the largest local model.
+- **Inkling 2 Mini VL Uncensored** is a fast, uncensored local model for text and images, for Deepy Zero and Deepy Prime: it plans multi-step work, calls several tools in one step, reads text in screenshots and pictures, and thinks briefly before each action, so its answers start quickly. The default NVFP4 model uses about 20 GB of VRAM with its context cache. The GSQ-RCO Q2_K_XL option has a 9.98 GB text checkpoint and supports 12 GB GPUs through MMGP expert offloading. Both use the same 20 Unbound attention weights, vision tower and optional DSpark drafter. [WanGP checkpoint](https://huggingface.co/DeepBeepMeep/Inkling_2/blob/main/Inkling_2_Mini/Inkling-2-Mini-Uncensored-GSQ-RCO-Q2_K_XL-exps_split.gguf) · [DASLab quantization](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
+- **Qwen4 35B-A3B VL** has the architecture of Flash-Next at a size that fits in VRAM: 35B parameters of which 3B work for each token, so it writes quickly while matching Flash-Next on agent tasks in Qwen's published benchmarks (above the 27B). Its 20.5 GB text checkpoint fits whole in the VRAM of a 24 GB GPU; on a 16 GB GPU it keeps about two thirds of its experts in VRAM, those the conversation uses, and computes the others on the CPU, as Flash-Next does, still writing quickly. On 8 to 12 GB GPUs most of its experts stay in RAM, which takes 32 GB of RAM with IQ4_XS experts (the IQ2_XS choice needs less), and it still writes about 100 to 250 tokens per second. The download is 25 to 33 GB depending on the quantization, including an 11.5 GB n-gram table read from the drive. Its drafter for Speculative Decoding is part of the checkpoint. It answers uncensored by default (see **Uncensored** below). **Recommended for:** local Prime on GPUs with 8 GB of VRAM or more; it is the engine a first launch selects.
 - **A remote LLM** avoids loading the language model on the WanGP GPU and may provide stronger reasoning, but adds network latency and sends conversation content to the configured provider. Remote engines require Prime. **Recommended for:** Prime when local memory is insufficient or a supported remote engine is preferred. Review [Remote LLMs](REMOTE_LLMS.md) before using one with private media or instructions.
 
 Changing the engine can require new model downloads and a runtime reload.
 
-### Qwen LLM Quantization
+### Local LLM Quantization
 
-Quantization trades model quality for lower VRAM/RAM use. It is shown only for local Qwen engines.
+Quantization is available for local Qwen and Inkling engines. For Inkling 2 Mini, choose NVFP4 for original precision or GSQ-RCO Q2_K_XL for a smaller expert bank.
 
 For Qwen3.5:
 
@@ -339,21 +507,52 @@ For Qwen3.8 27B:
 
 - **GGUF Q4** has the highest quality and memory use. **Recommended for:** quality-first work when it fits without forcing excessive unloading. Usually this will require a 24 GB VRAM GPU.
 - **GGUF IQ3_S** is the middle ground for quality and memory. **Recommended for:** most local Prime installations. You may run this version with a 16 GB VRAM GPU.
-- **GGUF Q2** has the lowest memory use and the largest quality loss. **Recommended for:** this version can be also used with a 16 GB VRAM GPU but the advantage over Q3 is that you will be able to expand the context window.
+- **GGUF Q2** has lower memory use and a larger quality loss. **Recommended for:** this version can be also used with a 16 GB VRAM GPU but the advantage over Q3 is that you will be able to expand the context window.
+- **Loyal 6GB TQ1_0** uses about 6.16 GB for the language weights. Allow extra space for image understanding, the conversation cache and optional speculative decoding. Select it under **Configuration > Deepy / Prompt Enhancer > Qwen LLM Quantization** with GGUF kernels 1.0.36 or newer. The GGUF wheel includes the precompiled TQ1_0 GPU library. You can also place the original `loyal-6gb.gguf` in the `Qwen3_8_27B_Uncensored` checkpoint folder. The WanGP file uses less system RAM while loading. **Auto** can use the Bonsai 2.5 MTP drafter when there is enough VRAM. It helps most on tool calls, lists and code. Use **Disabled** to avoid downloading it.
+- **Bonsai 2.5 PTQ1_0** also fits small GPUs. It was trained further than Bonsai 2.0 for multi-step tasks and tool calls, the kind of work Deepy Prime does in Showrunner, and comes with its own MTP drafter for Speculative Decoding. **Recommended for:** GPUs with less than 16 GB of VRAM. It needs the GGUF kernels 1.0.22 or newer; without them, WanGP suggests Q2 if you choose Qwen3.8 below 16 GB of VRAM.
+- **Bonsai 2.0 PTQ1_0** is the earlier release, as light as Bonsai 2.5 and with the same requirements. Its current version (v2, a new download) finishes its reasoning before answering, where the first one often ran out of tokens while still thinking. **Recommended for:** comparing with Bonsai 2.5, or keeping the version you already use.
 
-If Deepy frequently unloads other models, runs out of memory, or leaves too little VRAM for media generation, select a smaller model or lower quantization before reducing the context window drastically.
+The **Uncensored** checkbox is shared by Loyal and Bonsai 2.5. It reduces refusals during generation and leaves the checkpoint unchanged. Turn it off to use the original behavior. It can affect wording and reasoning. Existing Bonsai users keep their current model with uncensoring enabled. Bonsai 2.0 already includes its edit in the weights. Qwen4 has a separate checkbox.
+
+For Qwen4 35B-A3B:
+
+- **GGUF UD, NVFP4 experts (RTX 50xx with 24 GB of VRAM)** is the fastest when the whole model fits in VRAM on an RTX 50XX GPU, which computes this format natively. **Recommended for:** RTX 50XX GPUs with 24 GB of VRAM or more.
+- **GGUF UD-IQ4_XS experts (every GPU)** has the same size and runs on every supported GPU. When part of the model stays in RAM, it is also the faster of the two, on RTX 50XX GPUs included. **Recommended for:** every other GPU: RTX 50XX with less than 32 GB of VRAM, RTX 40XX and earlier, and AMD.
+- **GGUF UD, IQ2_XS experts (16 GB of VRAM or less)** stores the experts at about 2 bits, so far more of them fit in VRAM: on a 16 GB card almost the whole model does, and it answers about 1.5 to 2 times faster than IQ4_XS there; on 12 and 10 GB cards about 1.3 to 1.7 times faster. It is less precise than the other two choices. **Recommended for:** 10 to 16 GB cards when speed matters more than the last bit of quality.
+
+Next to the quantization, **Uncensored** (enabled by default) lets Qwen4 answer requests the original model refuses. It works with every quantization, needs no extra download beyond a file of less than 1 MB, and costs about 3% of the speed with slightly less precise answers. Disable it to get the original model.
+
+WanGP preselects the choice that suits your GPU; a choice you have already saved is never changed. Both use the faster language-model kernels of WGPKernels 1.6.0 where your GPU supports them (see the [installation guide](INSTALLATION.md#wgpkernels-installation)).
+
+On first launch, WanGP sets up Deepy Prime on the Qwen4 35B-A3B version that suits your NVIDIA GPU, with nothing to configure, so that Showrunner works right away: NVFP4 experts on RTX 50XX GPUs from 24 GB of VRAM, IQ4_XS experts on every other GPU from 8 GB, IQ2_XS experts instead of IQ4_XS below 24 GB of VRAM when the PC has less than 32 GB of RAM, always with a 64K context and Uncensored enabled; **Faster CPU Experts** is enabled on GPUs of 12 GB or less. Below 8 GB of VRAM, it chooses Qwen3.8 27B Bonsai 2.5 with a 32K context. Settings you have already saved are never changed. For Qwen3.8 27B, you can pick another version, but if it is less compressed than the one suited to your GPU, or if a Speculative Decoding you chose pushes the model out of VRAM, WanGP warns you that Deepy may perform poorly: in **Configuration > Deepy / Prompt Enhancer**, at the first request of a Deepy chat, and in Showrunner. The same places tell you when Speculative Decoding is Disabled although your version of Qwen3.8 fits in VRAM with MTP on your GPU, as Deepy could then run about twice as fast.
+
+Deepy keeps as much of its local model in VRAM as fits beside its context cache. When the whole model does not fit, it streams the remaining layers from RAM at each step: it keeps working, but it answers more slowly the more layers are streamed, and it frees VRAM by itself when an image is inspected or another component needs memory. Deepy always uses the fastest kernels that are installed; there is no decoder setting to choose.
+
+**Configuration > Performance > Language Models CPU Compute** speeds up this case: while Deepy writes, the CPU processes the layers that stay in RAM instead of sending them to the GPU at each word.
+- **Auto** (default) chooses for your PC: it measures whether your CPU or the GPU transfers are faster for the model's format, and the CPU processes part of the layers left in RAM while the GPU receives the others. Deepy then answers about twice as fast.
+- **On** makes the CPU help even when it measured slower, to compare both ways on your PC.
+- Deepy's language model always uses Memory Profile 0, whatever the profile of your other models: while it writes, the layers it streams are kept in your Reserved RAM, which goes back to the other models when you switch. This setting only decides whether the CPU helps.
+- Models that are expensive to process on a CPU (2-bit and ternary weights such as IQ2 and Bonsai) keep streaming their layers to the GPU.
+- The setting has no effect when the model fits in VRAM. Reading prompts and images still uses the GPU.
+- While Deepy writes, the CPU is fully busy. Choose **Off** if other work needs the CPU.
+
+If Deepy frequently unloads other models, runs out of memory, answers slowly, or leaves too little VRAM for media generation, select a smaller model or lower quantization before reducing the context window drastically.
 
 ### Speculative Decoding
 
 Speculative decoding can generate Deepy's text faster by predicting several tokens ahead. More draft tokens can improve speed for some requests but use more VRAM, and the fastest setting varies by model and workload.
 
-Choose a method and **Number of Tokens** on the row above **KV Cache Quantization**. Only compatible methods appear; switching to an incompatible model, quantization, or decoder resets the method to **Auto**.
+Choose a method and **Number of Tokens** on the row below **Prompt Enhancer Usage**. Only compatible methods appear; switching to an incompatible model or quantization resets the method to **Auto**.
 
-- **Auto** enables MTP on supported models when WanGP detects enough VRAM: normally at least 12 GB for Qwen3.5 9B and 24 GB for Qwen3.8 27B. The token count is automatic.
+**Number of Tokens** starts on **Auto** when you pick a method: you choose how Deepy predicts and WanGP chooses how far. Pick a number instead to use exactly that many draft tokens on every prediction.
+
+- **Auto** enables MTP on supported models when it speeds Deepy up: when the model fits in VRAM with it, or when part of the model has to stream from RAM anyway (MTP then predicts several tokens for each pass over the streamed weights). It stays off when MTP would push a model that otherwise fits in VRAM partly out of it, and on GPUs with 8 GB or less. From 13 to 16 GB, it enables MTP only when the whole model fits in VRAM with it. On Loyal 6GB it uses 4 draft tokens. Other Qwen3.8 27B versions use 4 draft tokens from 24 GB of VRAM, or from 12 GB with Bonsai, and 2 below. With 4 draft tokens, those other versions predict up to 7 while Deepy writes text that is easy to predict (tool calls, summaries, lists), which makes those parts faster, and keeps 4 on the rest. How readily it does so follows what the longer prediction costs on your GPU, measured while Deepy runs. For GGUF models, WanGP reads the checkpoint, context size and KV Cache Quantization to decide; for other quantizations Auto needs at least 12 GB for Qwen3.5 9B. The token count is automatic, and the console reports the choice Auto made.
 - **Disabled** adds no draft-model VRAM and disables the token control. Use it when memory is tight or prediction is slower for your workload.
-- **MTP** supports 1–8 draft tokens on Qwen3.5 9B and Qwen3.8/Bonsai 27B. Start with 2.
-- **DSpark** supports 1–7 draft tokens on Qwen3.8/Bonsai 27B with the vLLM decoder (including Auto decoder selection).
-- **DFlash2** supports 1–7 draft tokens on Qwen3.8 Q2, Q3 and Q4, and 1–5 on Bonsai PTQ1, with the vLLM decoder (including Auto decoder selection). WanGP selects the Qwen drafter for Q2/Q3/Q4 and the Bonsai-adapted drafter for PTQ1 automatically.
+- **MTP** keeps MTP on whatever the VRAM, on Qwen3.5 9B and Qwen3.8 27B, including Loyal and Bonsai. With **Number of Tokens** on **Auto** it uses the draft count Auto would choose for your model and GPU, including the longer prediction on easy text, and the console reports that count. It also supports a fixed 1–8 draft tokens; more are not always faster.
+- **DSpark** supports 1–7 draft tokens on Qwen3.8/Bonsai 27B when Triton and FlashAttention 2 are installed. **Auto** uses its recommended count, as it does for DFlash2 and DSpine.
+- **DSpark** is also the prediction method of **Inkling 2 Mini**, which comes with its own DSpark drafter (a 0.6 GB file, downloaded with the model when Speculative Decoding is on, and about 1 GB of VRAM with its context cache). **Auto** loads it unless the GPU has 8 GB or less or the drafter would leave too little VRAM for the model. With **Number of Tokens** on **Auto**, each prediction takes 0 to 7 draft tokens, chosen from the speed measured on your GPU while Deepy writes: tool calls, code and lists get several, while long prose, especially deep into a long conversation, gets few or none and then runs at the speed of Disabled. A fixed 1–7 is also possible. The console reports at each unload the share of predictions that used drafts and the tokens per prediction.
+- **DFlash2** supports 1–7 draft tokens on Qwen3.8 Q2, Q3 and Q4, and 1–5 on Bonsai PTQ1, when Triton and FlashAttention 2 are installed. WanGP selects the Qwen drafter for Q2/Q3/Q4 and the Bonsai-adapted drafter for PTQ1 automatically.
+- **DFlash2** is also available on **Qwen4-35B-A3B** (both quantizations), with its own drafter (a 0.5 GB file, downloaded when you select it). It predicts up to 7 tokens per pass; with **Number of Tokens** on **Auto** it uses 3, its fastest count. It is faster than MTP on code and step-by-step reasoning, and slightly faster on conversational prose. Auto keeps MTP for this model.
 
 Each method label includes its estimated additional VRAM: approximately 0.5–1 GiB for MTP and 4–5 GiB for DSpark or DFlash2 at roughly 32K context. Auto adds between zero and the MTP cost. Longer context, draft count, and model choice affect actual usage. Compare representative prompts before choosing a prediction method: Disabled can be fastest, especially with Bonsai.
 
@@ -384,30 +583,45 @@ This controls how long a local Deepy model stays in GPU memory. It is not shown 
 
 - **Unload from VRAM as soon as possible** frees memory after Deepy becomes idle, but the next request must reload the model and starts more slowly. **Recommended for:** GPUs that need nearly all available VRAM for image or video generation; this is the safest default.
 - **Unload if VRAM is requested by another WanGP component** keeps Deepy responsive between requests but gives its memory back when another operation needs it. **Recommended for:** most systems with enough VRAM to hold Deepy during normal browsing and light generation.
-- **Always loaded in VRAM** gives the fastest Deepy response times but permanently reduces the memory available to generation models. **Recommended for:** high-VRAM systems primarily used for Deepy, or remote/heavily offloaded generation workflows.
+- **Always loaded in VRAM** gives the fastest Deepy response times. A generation still gets the memory it needs: it takes the parts of Deepy it requires, and Deepy's conversation memory only when nothing else is left (it is then saved to RAM, not lost). Deepy's next answer brings them back without starting the conversation over. **Recommended for:** systems where you alternate between Deepy and generations, or where Deepy asks for progress while a generation runs.
 
-If generations fail to fit after changing this setting, move one level toward earlier unloading.
+In every mode, quick tools that need little memory (image and video inspection, transcription, masks, vocal removal) keep Deepy loaded while they run and take from it only the memory they need, so Deepy continues right after them. With **Always loaded in VRAM**, a prompt enhancement runs beside Deepy's conversation instead of interrupting it.
+
+These partial releases need the *MMGP Optimized VRAM Allocator* (the default, see [CLI.md](CLI.md#vram-allocator)); with PyTorch's allocator, Deepy is released whole as described above. If generations fail to fit after changing this setting, move one level toward earlier unloading.
 
 ### Context Window Tokens
 
 The context window is how much recent conversation, tool output, and project state the local model can consider at once. A larger value helps Deepy follow long projects and retain more detail before summarization, but its KV cache consumes more VRAM and long context can take longer to prepare.
 
-- **8K-16K** is suitable for short Zero conversations and uses the least memory.
+- **20K** is the minimum, suitable for short Zero conversations, and uses the least memory.
 - **32K** is the practical minimum for Prime with **Summarize**.
 - **48K or more** supports **Summarize with Thinking** and longer projects, with increasing memory cost.
 - **Very large windows** are useful only when the extra history materially improves the workflow and the displayed KV-cache estimate fits comfortably alongside your generation models.
 
-**Recommendation:** start around 16K for Zero, 32K for Prime, or 48K for Prime when using compaction thinking. Increase it only when Deepy summarizes too often or loses relevant recent detail.
+**Recommendation:** start around 20K for Zero, 32K for Prime, or 48K for Prime when using compaction thinking. Increase it only when Deepy summarizes too often or loses relevant recent detail.
 
 ### KV Cache Quantization
 
 The KV cache holds the active conversation context in GPU memory. Quantizing it reduces that memory cost without changing the model checkpoint.
 
-- **Auto** uses fast INT8 caching when compatible GGUF kernels are installed and otherwise uses BF16. **Recommended for:** most users.
+- **Auto** chooses for your installation: Q4 when the GGUF and Triton kernels are installed and the GPU is an RTX 30XX or newer, fast INT8 with the GGUF kernels alone, and BF16 otherwise. **Recommended for:** most users.
 - **Disabled (BF16)** uses more VRAM and avoids cache quantization. **Recommended for:** quality-sensitive troubleshooting, or systems where INT8 cache performance is worse.
 - **INT8** uses about half the KV-cache VRAM and makes larger context windows practical. **Recommended for:** long Prime sessions or tight VRAM, provided the installed kernels support it efficiently.
+- **Below INT8** (INT8 keys with Q4 values, Q6, Q6 keys with Q4 values, Q4.1, Q4) shrinks the cache further, by a quarter to almost a half of the INT8 size. The first page of the conversation and the most recent tokens always stay in INT8; only the older middle of the context uses the smaller format. Q6 and INT8 keys with Q4 values are practically indistinguishable from INT8 on long texts; Q4.1 and Q4 cost a little precision on the oldest part of the context. Decoding speed is unchanged; reading a long prompt is 5 to 12 percent slower. **Recommended for:** very long Prime sessions on cards where the cache, not the model, is what no longer fits.
+
+**Exact Sink and Recent Tokens** appears with a cache below INT8 and chooses which tokens keep the INT8 precision: the first page plus the last 1024 tokens (recommended), the first page plus the last 256 tokens, the last 1024 tokens alone, or none for a uniformly quantized cache.
 
 The context-window label displays an estimated cache size. Treat that estimate as VRAM reserved before image or video model requirements.
+
+### KV Caches Kept in RAM
+
+This limit also counts conversations kept ready on external engines. Deepy keeps a connection or session handle in memory while the provider manages its own cache. See [Resuming saved sessions](REMOTE_LLMS.md#resuming-saved-sessions).
+
+When you go back to a conversation you left (your chat after a Showrunner request, or a production you worked on last), Deepy continues from its saved cache instead of rebuilding its context, so it answers in seconds rather than up to a minute. Each conversation keeps one cache, restored when it next needs Deepy; the oldest makes way once the limit is reached, and that conversation simply rebuilds its context on its next request.
+
+- **2** (default) keeps your chat and your last production ready.
+- **More** keeps more productions ready, at the cost of RAM: 64K tokens of context take about 1.2 GB in Q4, 2.1 GB in INT8 and 4 GB in BF16.
+- **Disabled** frees that RAM, and every conversation you come back to rebuilds its context. **Recommended for:** low RAM.
 
 ### Compaction Type When Context is Full
 
@@ -417,7 +631,30 @@ Compaction decides what happens when the live conversation no longer fits in the
 - **Summarize** condenses older work while preserving important goals, decisions, completed actions, file references, and next steps. It requires at least 32K context. **Recommended for:** most long sessions and all local Prime use.
 - **Summarize with Thinking** lets Deepy reason before creating the summary, improving preservation in complicated projects at the cost of more time and a minimum 48K context. **Recommended for:** long Prime workflows with many dependencies, not routine one-step requests.
 
-Summaries help but cannot guarantee perfect recall. Keep critical specifications in your request or in a workspace document when mistakes would be costly.
+Summaries help but cannot guarantee perfect recall. Keep critical specifications in your request (one longer than about a fifth of the context window is summarized too) or in a workspace document when mistakes would be costly.
+
+### Faster Context Reading
+
+Available with the local Qwen models when **KV Cache Quantization** is INT8 or below. Before it can answer, Deepy reads everything new in the conversation: your message, tool results, documents, or a whole conversation you come back to. When enabled, that reading is up to twice as fast, and the gain grows with the length of the conversation.
+
+- **Disabled** reads with the most reproducible arithmetic and no extra memory. **Recommended for:** cards where graphics memory is tight during long conversations.
+- **Enabled** favors speed. It takes up to about 140 MB of graphics memory while reading, whatever the length of the conversation, released afterwards. The wording of answers can differ from what the disabled setting gives; quality measured the same in our tests. **Recommended for:** long conversations and work with many tool results.
+
+### Skip Low-Ranked Experts
+
+Available with Qwen3.8 Flash-Next. When enabled, the model leaves out the least important part of its work when that part is not already in graphics memory. Answers come faster, about 15-30% on a 32 GB card in our tests, and slightly less precise.
+
+- **Disabled** keeps full quality. **Recommended for:** careful work, where a precise answer matters more than speed.
+- **Enabled** favors speed. **Recommended for:** long answers and exploration, where you would rather have the text sooner.
+
+### Faster CPU Experts
+
+Available with Qwen3.8 Flash-Next and Qwen4. On cards that cannot hold the whole model in graphics memory, the processor computes the part that does not fit. Disabled, it computes it exactly as the graphics card would, so an answer is the same whatever your card's size. When enabled, the processor takes a faster, slightly less precise route: answers come about 1.2 to 1.6 times faster on 8 to 12 GB cards with the IQ4_XS and IQ2_XS quantizations in our tests, and change little on 16 GB cards, where almost everything fits.
+
+- **Disabled** keeps answers reproducible: the same question with the same settings gives the same text. **Recommended for:** 16 GB cards and above, and comparing results.
+- **Enabled** favors speed; the wording of an answer can change from one run to the next. **Recommended for:** 12 GB cards and below.
+
+A first installation of WanGP enables it on cards of 12 GB or less.
 
 ### Repetition Penalty
 
@@ -427,6 +664,8 @@ When enabled, this reduces rambling and repeated phrases across Deepy's response
 - **Disabled** is slightly faster but can become repetitive. **Recommended for:** maximum-speed experiments or troubleshooting only.
 
 ### Filesystem access
+
+Under **Configuration > Deepy / Prompt Enhancer > Deepy Capabilities**, Prime groups its options into **Filesystem**, **Guidance**, **Skills**, **Memory**, **MCP Servers**, **Python**, **Internet Access**, and **Transcription** tabs. Deepy Zero shows only **Filesystem**. The **Internet Access** tab contains Web Search, the Civitai API key, the Hugging Face token, and their OS Credential Manager options. The **Transcription** tab chooses the transcription model (Whisper only, or a Nemotron model for Advanced Transcription) and, for Nemotron, your names and jargon.
 
 Filesystem access determines which local files Deepy can inspect or create. Use the smallest scope that supports the task.
 
@@ -459,14 +698,23 @@ This allows Deepy to read absolute paths anywhere the WanGP process can access. 
 
 **Impact:** convenient references to arbitrary local files become possible, but Deepy can also read unrelated or sensitive files if asked. **Recommendation:** leave it disabled and use selected folders. Enable it temporarily only when read-only work genuinely spans many locations.
 
-### Deepy Zero Prompt and Deepy Prime Guidance
+### Deepy Prime Guidance
 
-These fields provide standing instructions applied to future interactions:
+The **Guidance** tab's **Deepy Prime User Guidance** field provides standing instructions applied to future interactions. Use it for durable project preferences such as quality priorities, approval points, naming conventions, or how to choose models.
 
-- **Deepy Zero Custom System Prompt** is useful for a preferred response style or repeated direct-task rule.
-- **Deepy Prime User Guidance** is useful for durable project preferences such as quality priorities, approval points, naming conventions, or how to choose models.
+**Impact:** broad or conflicting instructions affect every request and can make otherwise simple tasks less predictable. **Recommendation:** keep guidance short, specific, and reusable. Put one-off requirements in the request itself. Do not paste secrets into this field, especially with a remote engine.
 
-**Impact:** broad or conflicting instructions affect every request and can make otherwise simple tasks less predictable. **Recommendation:** keep guidance short, specific, and reusable. Put one-off requirements in the request itself. Do not paste secrets into these fields, especially with a remote engine.
+### Skills
+
+The **Skills** tab creates, lists, edits, imports and archives your skills: see [Your own skills](#your-own-skills-prime).
+
+**Impact:** each skill's description is added to every Prime session (a few dozen tokens each, shown under the list), and Prime follows a skill's instructions whenever a request matches its description. **Recommendation:** keep descriptions short and specific, put standing preferences that apply to every request in Guidance instead, delete skills you no longer use, and read a skill from elsewhere before importing it.
+
+### Memory
+
+The **Memory** tab turns **Enable Shared Memory** on or off (off by default) and lists, edits and deletes the notes Prime keeps across sessions: see [Memory](#memory-prime). Each session's own notes are always on.
+
+**Impact:** with shared memory on, the first line of each shared note is added to every Prime session (shown under the list), and Prime acts on what the notes say. **Recommendation:** turn it on when you want Prime to remember your preferences between sessions, and review the notes from time to time: delete the ones that are no longer true.
 
 ### External MCP Servers
 
@@ -512,9 +760,30 @@ Generate a master image of a robot dancing beside a horse in a nightclub. Create
 Create a portrait for an introduction video, generate a short speech explaining WanGP's capabilities, then combine the portrait and speech into a talking video.
 ```
 
+## Performance diagnostics
+
+In the Deepy web app open **Settings → Performance Diagnostics**. These local Deepy Prime tests also run inside Soulmancer diagnostics with the engine selected for Soulmancer.
+
+- **Quick Diagnosis** uses a temporary session and a fixed prompt. It measures the first and warm passes, separates prefill setup from prompt processing, then pauses for a simulated tool, reacquires the GPU, restores the context and decodes again. It runs no generated tools.
+- **Full Diagnosis** also tests a longer prompt, repeats the short prompt and compares warm decoding with speculation disabled if the selected engine uses it. It compares resuming straight into generation with reading 64 new tokens first, as happens after a tool returns a result. Both tests end with the same prompt. Results depend on the prompt. A high acceptance rate alone does not establish a speedup.
+- **Diagnose Next Reply** traces an actual local turn. Send a message after arming it. The exclusive times count each interval once. The timeline shows nested calls and should not be added up. The storage check can include restoring model weights. A long storage check alone does not establish graph recapture.
+
+Compare **First output ms** with **Remaining tokens/s** to see whether a slow start accounts for a low average. The first output can contain several tokens with speculative decoding. For mixture-of-experts models, **GPU experts %** shows the percentage of experts with a copy in VRAM at each stage. The live test reports this for the first action of the reply.
+
+Check **Deepy model** before comparing machines. The **Deepy** section lists both the selected settings and the values loaded for that run. **Loaded speculation** identifies native MTP, a separate drafter such as DFlash2, or disabled. Draft counts are limits and individual passes can use fewer tokens. **Loaded weights**, **Loaded KV cache**, context, thinking, compaction, CUDA graphs, memory policy and model-specific options are included. A separate **Without speculation** test leaves the main configuration intact.
+
+Bonsai 2.5 is a dense model and has no expert placement phase. Its smaller checkpoint leaves more room for the operating system to keep weights in RAM. On a mixture-of-experts model, weights can return to VRAM during the first prompt processing or decode after the context has been restored.
+
+In the isolated tests, **System disk reads MiB** covers model acquisition. **Suffix system disk reads MiB** and **Decode system disk reads MiB** cover the new prompt tokens and generation separately. A value near zero during a reload suggests the weights were already in memory. These counters include other programs and appear only when available. **Process reads MiB** can include data served from memory.
+
+Run isolated tests when idle. They can load checkpoints and release models, but leave your saved settings and chat intact. Cancel stops an isolated test at a safe boundary. Cancelling a live trace leaves the reply running.
+
+Choose **Download Report (.txt)** for a file you can attach to a support request. **Copy Report** and **Download JSON** are also available. Reports include the configuration and measurements without prompts, replies, media or paths. Save the report before starting the next test. No report is sent automatically.
+
 ## Practical tips
 
 - State the final goal, the source media to reuse, and any details that must not change.
+- Give an exact resolution such as **1920×1080** when size matters. Prime filters models by pixel budget and can suggest an available tiled two-phase mode. Missing or ambiguous limits use a shared 1080p budget (1920×1088 to include aligned presets). Deepy rejects generation requests above the active maximum or below the minimum; the global UI 3K/4K+ option does not bypass this check. Input fitting or block alignment may still affect final dimensions. The Presets / MP switch does not change an agent's requested size.
 - Use Zero for a direct task and Prime for planning, model comparison, validation, or a chain of dependent actions.
 - Ask Deepy which template, defaults, or LoRAs are active when you want to confirm the setup.
 - Put recurring model-specific choices in a linked template instead of repeating them in every prompt.
@@ -526,4 +795,4 @@ Create a portrait for an introduction video, generate a short speech explaining 
 
 ---
 
-> Applies to: Choosing, enabling, launching, configuring, and using Deepy Zero or Deepy Prime in Gradio, CLI, and the standalone Web app, including media, templates, sessions, workspaces, phone access, voice input, and network protection.
+> Applies to: Choosing, enabling, launching, configuring, and using Deepy Zero or Deepy Prime in Gradio, CLI, and the standalone Web app, including media, templates, Plugin workflows, sessions, workspaces, phone access, voice input, and network protection.

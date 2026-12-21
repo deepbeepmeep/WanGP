@@ -1,6 +1,6 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from __future__ import annotations
 
-import fnmatch
 import json
 import logging
 import os
@@ -10,7 +10,7 @@ import shutil
 import threading
 import time
 from concurrent.futures import Future
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable
@@ -20,14 +20,13 @@ from anyio.from_thread import start_blocking_portal
 
 from shared.api import WanGPSession
 from shared.deepy import media_registry
-from shared.deepy.config import DEEPY_CONTEXT_TOKENS_DEFAULT, DEEPY_CONTEXT_TOKENS_KEY, DEEPY_MCP_AUTO_DISCOVER_PATHS_DEFAULT, DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY, DEEPY_PRIME_MCP_SERVERS_KEY, get_deepy_config_value, get_deepy_runtime_config, normalize_deepy_context_tokens, normalize_deepy_mcp_auto_discover_paths, normalize_deepy_prime_mcp_servers
+from shared.deepy.config import DEEPY_AUTO_CANCEL_QUEUE_TASKS_DEFAULT, DEEPY_AUTO_CANCEL_QUEUE_TASKS_KEY, DEEPY_CONTEXT_TOKENS_DEFAULT, DEEPY_CONTEXT_TOKENS_KEY, DEEPY_MCP_AUTO_DISCOVER_PATHS_DEFAULT, DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY, DEEPY_PRIME_MCP_SERVERS_KEY, get_deepy_config_value, get_deepy_runtime_config, normalize_deepy_auto_cancel_queue_tasks, normalize_deepy_context_tokens, normalize_deepy_mcp_auto_discover_paths, normalize_deepy_prime_mcp_servers
 from shared.gradio import assistant_chat
-from shared.mcp_server import build_inprocess_server, resolve_gallery_media_path
-from shared.mcp_v2 import RESOURCE_ALIASES
+from shared.mcp.server import _compact_job_snapshot, build_inprocess_server, resolve_gallery_media_path
+from shared.mcp.resources import RESOURCE_ALIASES, RESOURCE_DESCRIPTION, query_resources, resource_record, _extract_markdown_sections, _select_markdown_sections, _search_markdown_sections, _resource_read_blocks
 
 
-_MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
-PRIME_ASYNC_ENABLED = False
+REMOTE_JOB_WAIT_S = 600  # a remote engine's generation or post-processing call returns by then, its job still running
 
 
 def _resolve_external_stdio_command(value: str, allow_changed_path_search: bool = False) -> str:
@@ -76,138 +75,69 @@ def _mcp_connection_error_message(error: BaseException) -> str:
     return "; ".join(dict.fromkeys(leaves)) or type(error).__name__
 
 
-def _extract_markdown_sections(markdown: str) -> list[dict[str, Any]]:
-    content = str(markdown or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-    content = re.sub(r"\n\n---\n\n> Applies to: [^\n]*\Z", "", content)
-    lines = content.split("\n") if content else []
-    headings = []
-    in_code_block = False
-    for line_no, line in enumerate(lines):
-        if line.strip().startswith("```"):
-            in_code_block = not in_code_block
-            continue
-        if in_code_block:
-            continue
-        match = _MARKDOWN_HEADING_RE.match(line)
-        if match is not None:
-            headings.append((line_no, len(match.group(1)), match.group(2).strip()))
-    include_top_level = not any(level > 1 for _line_no, level, _heading in headings)
-    stack = []
-    sections = []
-    for heading_no, (start_line, level, heading) in enumerate(headings):
-        while stack and stack[-1][0] >= level:
-            stack.pop()
-        stack.append((level, heading))
-        if not include_top_level and level == 1:
-            continue
-        end_line = len(lines)
-        for next_line, next_level, _next_heading in headings[heading_no + 1:]:
-            if next_level <= level:
-                end_line = next_line
-                break
-        section_path = " > ".join(title for heading_level, title in stack if include_top_level or heading_level > 1)
-        sections.append({"section": section_path or heading, "heading": heading, "heading_level": level, "content": "\n".join(lines[start_line:end_line]).strip(), "body": "\n".join(lines[start_line + 1:end_line]).strip()})
-    if not sections and content:
-        sections.append({"section": "Document", "heading": "Document", "heading_level": 1, "content": content, "body": content})
-    return sections
-
-
-def _select_markdown_sections(markdown: str, section_filter: str) -> tuple[str, list[str]]:
-    sections = _extract_markdown_sections(markdown)
-    pattern = str(section_filter or "").strip().casefold()
-    wildcard = "*" in pattern or "?" in pattern
-    if wildcard:
-        matches = [section for section in sections if any(fnmatch.fnmatchcase(str(section[key]).casefold(), pattern) for key in ("section", "heading"))]
-    else:
-        matches = [section for section in sections if any(pattern == str(section[key]).casefold() for key in ("section", "heading"))]
-        if not matches:
-            matches = [section for section in sections if any(pattern in str(section[key]).casefold() for key in ("section", "heading"))]
-    if not matches:
-        raise ValueError(f"Markdown section not found: {section_filter}")
-    return "\n\n".join(str(section["content"]) for section in matches), [str(section["section"]) for section in matches]
-
-
-def _search_markdown_sections(markdown: str, query: str, title: str = "") -> list[dict[str, Any]]:
-    from shared.deepy.engine import _build_doc_excerpt, _score_doc_section, _tokenize_doc_query
-
-    query = str(query or "").strip()
-    if not query:
-        raise ValueError("query is empty.")
-    query_tokens = _tokenize_doc_query(query)
-    matches = []
-    sections = _extract_markdown_sections(markdown)
-    exact_rows = []
-    for section in sections:
-        rows = [line for line in section["body"].splitlines() if line.startswith("|") and line.split("|", 2)[1].strip().strip("`").casefold() == query.casefold()]
-        if rows:
-            excerpt = "\n".join(rows)
-            exact_rows.append({"section": section["section"], "heading": section["heading"], "heading_level": section["heading_level"], "excerpt": excerpt if len(excerpt) <= 1000 else excerpt[:1000] + "…", "score": 100})
-    if exact_rows:
-        return exact_rows
-    for section in sections:
-        score = _score_doc_section(query, query_tokens, str(title or ""), section)
-        if score <= 0:
-            continue
-        matches.append({"section": section["section"], "heading": section["heading"], "heading_level": section["heading_level"], "excerpt": _build_doc_excerpt(section, query, query_tokens), "score": int(score)})
-    matches.sort(key=lambda item: (-int(item["score"]), len(str(item["section"]))))
-    return matches
-
-
-def _resource_read_blocks(contents, max_chars):
-    """Split oversized text records without omitting or duplicating source text."""
-    for item in contents:
-        if "text" not in item or len(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) + 1 <= max_chars:
-            yield item
-            continue
-        text, start = item["text"], 0
-        text_budget = max_chars - len(json.dumps({**item, "text": ""}, ensure_ascii=False, separators=(",", ":"))) - 1
-        if text_budget < 1:
-            raise ValueError("Resource metadata exceeds the read page budget.")
-        while start < len(text):
-            end = min(len(text), start + text_budget)
-            while (encoded_chars := len(json.dumps(text[start:end], ensure_ascii=False)) - 2) > text_budget:
-                end = start + (end - start) * text_budget // encoded_chars
-                if end == start:
-                    raise ValueError("Resource metadata exceeds the read page budget.")
-            if end < len(text) and (newline := text.rfind("\n", start, end)) >= start:
-                end = newline + 1
-            yield {**item, "text": text[start:end]}
-            start = end
-
-
 class DeepyPrimeTools:
     _POLL_INTERVAL_SECONDS = 0.2
     _plugin_tools_by_name = {}
+    allow_async = False  # remote engines start jobs in the background (wait=false) and wait for them in bounded calls
+    _queue_on_server = False  # their jobs join the queue whether or not a turn is still running to forward them
 
-    def __init__(self, state: dict[str, Any], send_cmd: Callable[..., None], assistant_session, zero_tools=None) -> None:
+    def __init__(self, state: dict[str, Any], send_cmd: Callable[..., None], assistant_session, zero_tools=None, allow_async: bool = False) -> None:
+        self.allow_async = allow_async
         self.state = state
         self.send_cmd = send_cmd
         self.assistant_session = assistant_session
         self._zero_tools = zero_tools
         from shared.deepy.filesystem import build_file_access_policy
-        from shared.deepy.prime_filesystem import build_prime_policy
-        from shared.deepy import session_store
+        from shared.deepy.prime_filesystem import build_prime_policy, with_memory
+        from shared.deepy import memory, session_store
 
         base_policy = build_file_access_policy(zero_tools._server_config() if zero_tools is not None else get_deepy_runtime_config())
-        self._api_session = WanGPSession(webui_state=state, console_output=False, console_isatty=False)
-        self._api_session._gradio_webui_context = {"defer_load_queue_trigger": True}
+        self._api_session = WanGPSession(webui_state=state, console_output=False, console_isatty=False, webui_concurrent=allow_async)
+        from shared.utils.workspace_storage import host_for_gen
+        host = host_for_gen(state['gen'])
+        if host is not None:
+            self._api_session._workspace_id = host.deepy_workspace_id()
+            if assistant_session.plugin_agent_id:
+                self._api_session._agent_context = assistant_session.plugin_agent_id
+        from shared.deepy.hybrid import service_for
+        service = service_for(state) if allow_async else None
+        self._queue_on_server = service is not None
+        self._api_session._gradio_webui_context = {"load_queue": service.load_inline_queue} if service is not None else {"defer_load_queue_trigger": True}
 
         workspace = session_store.session_workspace(assistant_session)
         if workspace is None:
             workspace = session_store.ensure_mono_session_workspace(assistant_session.chat_session_id)
-        self.file_access_policy = build_prime_policy(base_policy, workspace)
+        # The session's notes beside its workspace; the notes kept across sessions: the user's when enabled, or a plugin job's own folder (see memory.py)
+        self.file_access_policy = with_memory(build_prime_policy(base_policy, workspace), workspace.parent / memory.SESSION_FOLDER, memory.shared_folder(assistant_session.shared_memory))
+        self._memory_instructions = memory.instructions(self.file_access_policy)
         if zero_tools is not None:
             zero_tools.file_access_policy_override = self.file_access_policy
         self.assistant_session.file_access_policy = self.file_access_policy
-        if getattr(self.assistant_session, "artifact_workspace", None) is None:
-            from shared.deepy.artifacts import ArtifactWorkspace
-            self.assistant_session.artifact_workspace = ArtifactWorkspace()
         self.allow_read_file_system = self.file_access_policy.read_enabled
         from shared.utils.plugins import get_deepy_prime_plugin_tools
 
         self._plugin_tools_by_name = {definition.name: definition for definition in get_deepy_prime_plugin_tools() if not definition.requires_file_system or base_policy.read_enabled}
         self._tool_progress_callback: Callable[..., None] | None = None
-        self._server = build_inprocess_server(self._api_session, toolbox=zero_tools, default_job_event_limit=0, file_access_policy=self.file_access_policy, artifact_workspace=self.assistant_session.artifact_workspace, api_version=2, allow_async=PRIME_ASYNC_ENABLED)
+        self._server = build_inprocess_server(self._api_session, toolbox=zero_tools, default_job_event_limit=0, file_access_policy=self.file_access_policy, api_version="2.1", allow_async=allow_async)
+        self._server._wangp_wait_interrupted = self._is_interrupted  # the chat Stop button ends a wait for jobs
+        if self._server._wangp_python_sandbox is not None:
+            sandbox = self._server._wangp_python_sandbox
+            sandbox.interrupted = self._is_interrupted  # the chat Stop button kills a running script
+            sandbox.call_tool = lambda name, arguments: self.call(name, arguments, inline=True)  # scripts call WanGP's tools with Prime's own bookkeeping
+            sandbox.progress = self._report_script_progress
+        if getattr(self._server, "_wangp_web_search", None) is not None:
+            self._server._wangp_web_search.progress = self._report_script_progress  # downloads and LoRA installs show a progress bar like scripts
+        plugins = getattr(self._server, "_wangp_plugins", None)
+        if plugins is not None:  # plugin actions stop with the chat Stop button, report on their card, call WanGP's tools re-entrantly and start the browser queue
+            plugins.interrupted = self._is_interrupted
+            plugins.progress = self._report_plugin_progress
+            plugins.call_tool = lambda name, arguments: self.call(name, arguments, inline=True, cascade=True)
+            plugins.trigger_queue = lambda job: self.send_cmd("load_queue_trigger", {"job_id": "", "token": job.webui_load_queue_token})
+        self._script_progress_target: Callable[..., None] | None = None  # the transcript entry of the running script, while one of its tool calls reports elsewhere
+        self._plugin_progress: tuple[str, dict[str, Any]] | None = None  # the last progress a running plugin action reported on its card
+        self._inline_calls = 0  # tool calls of a running script or plugin action: their generations report their steps
+        self.pause_runtime: Callable[..., None] | None = None  # set by the engine running this toolbox: releases Deepy's GPU before a script's GPU tool
+        self.run_script_tool: Callable[..., dict[str, Any]] | None = None  # set by the engine too: gives a script's tool call its own transcript card
         self._background_jobs = {}
         self._external_servers = normalize_deepy_prime_mcp_servers(get_deepy_config_value(DEEPY_PRIME_MCP_SERVERS_KEY, {}))
         self._auto_discover_mcp_paths = normalize_deepy_mcp_auto_discover_paths(get_deepy_config_value(DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY, DEEPY_MCP_AUTO_DISCOVER_PATHS_DEFAULT))
@@ -250,7 +180,10 @@ class DeepyPrimeTools:
             self._active_job_id = ""
             self._active_session_job = None
         for job in list(self._background_jobs.values()):
-            job.cancel()
+            with suppress(ValueError):  # a toolbox job that cannot be cancelled runs to completion
+                job.cancel()
+        if self._server._wangp_python_sandbox is not None:
+            self._server._wangp_python_sandbox.close()
         self._server._wangp_pages.close()
         self._request_queue.put(None)
         self._worker_future.result(timeout=30)
@@ -259,8 +192,15 @@ class DeepyPrimeTools:
 
     def cancel_active_job(self) -> str:
         job_id = str(self._active_job_id or "").strip()
+        background_id = ""
+        auto_abort = normalize_deepy_auto_cancel_queue_tasks(get_deepy_config_value(DEEPY_AUTO_CANCEL_QUEUE_TASKS_KEY, DEEPY_AUTO_CANCEL_QUEUE_TASKS_DEFAULT))
+        for running_id, job in list(self._background_jobs.items()) if auto_abort else ():
+            if not job.done and not job.cancel_requested:
+                with suppress(ValueError):  # a toolbox job that cannot be cancelled runs to completion
+                    job.cancel()
+                    background_id = running_id
         if not job_id or self._active_job_cancel_requested:
-            return ""
+            return background_id
         self._active_job_cancel_requested = True
         try:
             if self._active_session_job is not None:
@@ -344,14 +284,7 @@ class DeepyPrimeTools:
                         while True:
                             listed_resources = await client.list_resources(cursor=cursor)
                             for resource in listed_resources.resources:
-                                self._resource_defs.append({
-                                    "server": server_name,
-                                    "uri": str(resource.uri),
-                                    "name": str(getattr(resource, "name", "") or ""),
-                                    "title": str(getattr(resource, "title", "") or ""),
-                                    "description": str(getattr(resource, "description", "") or ""),
-                                    "mime_type": str(getattr(resource, "mimeType", "") or ""),
-                                })
+                                self._resource_defs.append(resource_record(resource, server_name))
                             cursor = getattr(listed_resources, "nextCursor", None)
                             if not cursor:
                                 break
@@ -367,6 +300,8 @@ class DeepyPrimeTools:
                         print(f"[DeepyPrimeTools] Ignoring tools from unavailable external MCP server '{server_name}': {message}")
                         continue
                     for tool in listed_tools.tools:
+                        if server_name == "wangp" and tool.name == "mcp_resource":
+                            continue  # Prime federates the same resource browser across all connected servers.
                         exposed_name = str(tool.name) if server_name == "wangp" else f"mcp_{self._safe_tool_name(server_name)}_{self._safe_tool_name(tool.name)}"
                         if exposed_name in self._tool_routes:
                             raise RuntimeError(f"Duplicate Deepy Prime MCP tool name: {exposed_name}")
@@ -375,7 +310,7 @@ class DeepyPrimeTools:
                         if server_name != "wangp":
                             description = f"External MCP server '{server_name}'. {description}".strip()
                         self._tool_defs.append({"type": "function", "function": {"name": exposed_name, "description": description, "parameters": dict(tool.inputSchema or {"type": "object", "properties": {}})}})
-                self._tool_defs.append({"type": "function", "function": {"name": "mcp_resource", "description": "Find documentation and workflows. Without uri, query filters the resource index. With uri, query searches passages ('*' lists headings), section reads matching headings; omit both for full text. limit caps results/text blocks per page; cursor continues unchanged filters. Follow next_call for more.", "parameters": {"type": "object", "properties": {"server": {"type": "string"}, "uri": {"type": "string"}, "query": {"type": "string"}, "section": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}, "cursor": {"type": "string"}}, "additionalProperties": False}}})
+                self._tool_defs.append({"type": "function", "function": {"name": "mcp_resource", "description": RESOURCE_DESCRIPTION, "parameters": {"type": "object", "properties": {"server": {"type": "string"}, "uri": {"type": "string"}, "query": {"type": "string"}, "section": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}, "cursor": {"type": "string"}}, "additionalProperties": False}}})
                 self._ready_event.set()
 
                 while True:
@@ -385,85 +320,14 @@ class DeepyPrimeTools:
                     tool_name, arguments, future = request
                     try:
                         if tool_name == "mcp_resource":
-                            server_name = str(arguments.get("server", "") or "").strip()
-                            uri = str(arguments.get("uri", "") or "").strip()
-                            if not server_name or server_name == "wangp":
-                                uri = RESOURCE_ALIASES.get(uri, uri)
-                            query = str(arguments.get("query", "") or "").strip()
-                            section_filter = str(arguments.get("section", "") or "").strip()
-                            if not uri:
-                                if section_filter:
-                                    raise ValueError("uri is required when section is provided")
-                                resources = [resource for resource in self._resource_defs if not server_name or resource["server"] == server_name]
-                                if query:
-                                    from shared.deepy.engine import _score_doc_section, _tokenize_doc_query
+                            local_resources = (await clients["wangp"].list_resources()).resources
+                            self._resource_defs = [item for item in self._resource_defs if item["server"] != "wangp"] + [resource_record(item) for item in local_resources]
+                            async def read_resource(server_name, uri):
+                                response = await clients[server_name].read_resource(uri)
+                                return [{"uri": str(item.uri), "mime_type": str(item.mimeType or ""), **({"text": item.text} if hasattr(item, "text") else {"blob": item.blob})} for item in response.contents]
 
-                                    tokens = _tokenize_doc_query(query)
-                                    ranked = [(_score_doc_section(query, tokens, resource["title"] or resource["name"], {"section": resource["uri"], "body": resource["description"]}), resource) for resource in resources]
-                                    resources = [resource for score, resource in sorted(ranked, key=lambda item: -item[0]) if score > 0]
-                                resources = ({key: resource[key] for key in ("server", "uri", "description")} for resource in resources)
-                                future.set_result(self._server._wangp_pages.page(["resources", server_name, query], resources, key="resources", limit=arguments.get("limit", 20), cursor=arguments.get("cursor"), metadata={"unavailable_servers": dict(self._external_server_errors)}))
-                                continue
-                            if query and section_filter:
-                                raise ValueError("query and section are mutually exclusive")
-                            if server_name and server_name not in clients:
-                                raise ValueError(f"Unknown MCP server: {server_name}")
-                            resource_matches = [resource for resource in self._resource_defs if resource["uri"] == uri and (not server_name or resource["server"] == server_name)]
-                            if not resource_matches:
-                                raise ValueError(f"Unknown MCP resource{f' for server {server_name!r}' if server_name else ''}: {uri}")
-                            matching_servers = sorted({resource["server"] for resource in resource_matches})
-                            if not server_name:
-                                if len(matching_servers) != 1:
-                                    raise ValueError(f"Resource URI is exposed by multiple MCP servers; specify one of: {', '.join(matching_servers)}")
-                                server_name = matching_servers[0]
-                            page_query = ["resource", server_name, uri, query, section_filter]
-                            page_key = "sections" if query == "*" else "matches" if query else "contents"
-                            read_page_chars = min(16000, normalize_deepy_context_tokens(get_deepy_config_value(DEEPY_CONTEXT_TOKENS_KEY, DEEPY_CONTEXT_TOKENS_DEFAULT)) // 2)
-                            page_options = {"key": page_key, "limit": arguments.get("limit", 100 if query == "*" else 5 if query else 20), "max_chars": 6000 if query else read_page_chars}
-                            if arguments.get("cursor"):
-                                page = self._server._wangp_pages.page(page_query, cursor=arguments["cursor"], **page_options)
-                                if page["has_more"]:
-                                    page["next_call"] = {**arguments, "cursor": page["next_cursor"]}
-                                future.set_result(page)
-                                continue
-                            resource_result = await clients[server_name].read_resource(uri)
-                            scope = {"applicability": resource_matches[0]["description"]} if server_name == "wangp" and uri.startswith("wangp://docs/") else {}
-                            if query:
-                                matches = []
-                                resource_def = resource_matches[0]
-                                for content in resource_result.contents:
-                                    if not hasattr(content, "text"):
-                                        raise ValueError("Markdown resource search is only available for text resources.")
-                                    if query == "*":
-                                        matches.extend(section["section"] for section in _extract_markdown_sections(str(content.text)))
-                                    else:
-                                        matches.extend(_search_markdown_sections(str(content.text), query, title=resource_def["title"] or resource_def["name"]))
-                                if query != "*":
-                                    matches.sort(key=lambda item: (-int(item["score"]), len(str(item["section"]))))
-                                page = self._server._wangp_pages.page(page_query, matches, metadata={"server": server_name, "uri": uri, "query": query, **scope}, **page_options)
-                                if page["has_more"]:
-                                    page["next_call"] = {**arguments, "cursor": page["next_cursor"]}
-                                future.set_result(page)
-                                continue
-                            contents = []
-                            matched_sections = []
-                            for content in resource_result.contents:
-                                item = {"uri": str(content.uri), "mime_type": str(content.mimeType or "")}
-                                if hasattr(content, "text"):
-                                    text = str(content.text)
-                                    if section_filter:
-                                        text, current_matches = _select_markdown_sections(text, section_filter)
-                                        matched_sections.extend(current_matches)
-                                    item["text"] = text
-                                elif hasattr(content, "blob"):
-                                    if section_filter:
-                                        raise ValueError("Markdown section filtering is only available for text resources.")
-                                    item["blob"] = str(content.blob)
-                                contents.append(item)
-                            page = self._server._wangp_pages.page(page_query, _resource_read_blocks(contents, read_page_chars), metadata={"server": server_name, "uri": uri, "section": section_filter, **scope, "matched_sections": matched_sections}, **page_options)
-                            if page["has_more"]:
-                                page["next_call"] = {**arguments, "cursor": page["next_cursor"]}
-                            future.set_result(page)
+                            budget = min(16000, normalize_deepy_context_tokens(get_deepy_config_value(DEEPY_CONTEXT_TOKENS_KEY, DEEPY_CONTEXT_TOKENS_DEFAULT)) // 2)
+                            future.set_result(await query_resources(self._server._wangp_pages, self._resource_defs, read_resource, arguments, servers=clients, unavailable_servers=self._external_server_errors, read_page_chars=budget))
                             continue
                         server_name, original_name = self._tool_routes[tool_name]
                         future.set_result(await clients[server_name].call_tool(original_name, arguments))
@@ -496,7 +360,7 @@ class DeepyPrimeTools:
                 payload = content_text
         if isinstance(payload, dict):
             normalized = dict(payload)
-            normalized.setdefault("status", "done")
+            normalized.setdefault("status", "running" if normalized.get("done") is False else "done")
         else:
             normalized = {"status": "done", "content": payload}
         normalized = self._enforce_output_budget(tool_name, self.file_access_policy.virtualize_result(normalized))
@@ -597,23 +461,6 @@ class DeepyPrimeTools:
                 page["next_offset"] = None
             if entries and len(json.dumps(page, ensure_ascii=False, separators=(",", ":"), default=str)) <= max_chars:
                 return page
-        if tool_name == "wangp_artifact" and isinstance(result.get("items"), list) and result["items"]:
-            page = dict(result)
-            source_items = page["items"]
-            items = page["items"] = []
-            offset = int(page.get("offset", 0) or 0)
-            for item in source_items:
-                items.append(item)
-                page.update(count=len(items), has_more=True, next_offset=offset + len(items))
-                if len(json.dumps(page, ensure_ascii=False, separators=(",", ":"), default=str)) > max_chars:
-                    items.pop()
-                    page.update(count=len(items), next_offset=offset + len(items))
-                    break
-            page["has_more"] = bool(result.get("has_more")) or len(items) < len(source_items)
-            if not page["has_more"]:
-                page["next_offset"] = None
-            if items and len(json.dumps(page, ensure_ascii=False, separators=(",", ":"), default=str)) <= max_chars:
-                return page
         return {
             "status": "error",
             "tool": tool_name,
@@ -628,6 +475,29 @@ class DeepyPrimeTools:
         if callable(self._tool_progress_callback):
             self._tool_progress_callback(status=status, status_text=status_text, result=self.file_access_policy.virtualize_result(result))
 
+    def _report_script_progress(self, status_text: str, summary: dict[str, Any]) -> None:
+        """Live status of a running Python script on its own transcript entry (its tool calls report to the script, not to that entry)."""
+        target = self._script_progress_target or self._tool_progress_callback
+        if callable(target):
+            target(status="running", status_text=status_text, result=self.file_access_policy.virtualize_result(summary))
+
+    def _report_plugin_progress(self, status_text: str, summary: dict[str, Any]) -> None:
+        self._plugin_progress = (status_text, summary)
+        self._update_tool_progress("running", status_text, summary)
+
+    def _cascade_plugin_progress(self, result: dict[str, Any] | None) -> None:
+        """A generation run by a plugin action moves the action's own bar: done of total items plus the running item's fraction."""
+        inner = (result or {}).get("progress") if isinstance(result, dict) else None
+        if not isinstance(inner, dict) or not inner.get("total"):
+            return
+        status_text, summary = self._plugin_progress or ("Running", {"status": "running", "live": True})
+        outer = dict(summary.get("progress") or {"done": 0, "total": 1, "text": ""})
+        total = float(outer.get("total") or 1)
+        fraction = max(0.0, min(1.0, float(inner.get("done") or 0) / float(inner["total"])))
+        outer["done"] = round(min(total, float(outer.get("done") or 0) + fraction), 3)
+        outer["total"] = total
+        self._report_script_progress(status_text, {**summary, "progress": outer})
+
     @staticmethod
     def _finalize_generation_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         result = snapshot.get("result")
@@ -636,25 +506,41 @@ class DeepyPrimeTools:
             generated_files = list(result.get("generated_files", []) or [])
             if generated_files:
                 snapshot["output_file"] = str(generated_files[-1])
-        return snapshot
+        return _compact_job_snapshot(snapshot, keep_paths=True)  # the chat attaches generated_files / output_file
 
-    def _wait_for_generation(self, initial: dict[str, Any], timeout_s: float | None = None, event_limit: int = 0) -> dict[str, Any]:
+    def _resume_generation(self, job_id, event_limit):
+        from shared.mcp.v2 import public_media_result
+        snapshot = self._server._wangp_jobs.get(job_id).snapshot(event_limit=event_limit)
+        result = self._wait_for_generation(snapshot, event_limit=event_limit, resume=True)
+        self._remember_generated_media(result)
+        return self.file_access_policy.virtualize_result(public_media_result(result))
+
+    def _wait_for_generation(self, initial: dict[str, Any], timeout_s: float | None = None, event_limit: int = 0, *, resume=False) -> dict[str, Any]:
         job_id = str(initial.get("job_id", "") or "").strip()
         if not job_id:
             return initial
         self._active_job_id = job_id
         self._active_job_cancel_requested = False
-        queue_triggered = False
+        queue_triggered = resume or self._queue_on_server
         cancel_requested = False
         snapshot = initial
         deadline = None if timeout_s is None else time.monotonic() + timeout_s
         from shared.deepy.media_pause import MediaToolPause
         job = self._server._wangp_jobs.get(job_id).job
+        reported = 0.0
         try:
-            with MediaToolPause(self.assistant_session, self.state["gen"], job.webui_client_ids, self.send_cmd) as media_pause:
+            with MediaToolPause(self.assistant_session, self.state["gen"], job.webui_client_ids, self.send_cmd, suspendable=not self._inline_calls) as media_pause:
                 while True:
                     media_pause.poll()
-                    if snapshot.get("webui_submission_ready") and not queue_triggered:
+                    if media_pause.yield_to_summon(lambda: self._resume_generation(job_id, event_limit)):
+                        return {"status": "suspended", "job_id": job_id}
+                    live = snapshot.get("progress") if self._inline_calls else None
+                    if isinstance(live, dict) and live.get("progress") is not None and time.monotonic() - reported >= 0.34 and not snapshot.get("done"):
+                        # A script's or plugin action's generation shows its steps (the status bar's second line, and the action's bar).
+                        reported = time.monotonic()
+                        text = str(live.get("status") or live.get("phase") or "Running")[:120]
+                        self._update_tool_progress("running", text, {"status": "running", "job_id": job_id, "progress": {"done": round(float(live["progress"]), 1), "total": 100, "text": text}})
+                    if snapshot.get("webui_submission_ready") and not queue_triggered and not (cancel_requested or job.cancel_requested or self._is_interrupted()):  # a stopped job never reaches the queue
                         self.send_cmd("load_queue_trigger", {"job_id": job_id, "token": snapshot.get("webui_load_queue_token", "")})
                         queue_triggered = True
                         self._update_tool_progress("running", "Running", {"status": "running", "job_id": job_id})
@@ -669,23 +555,47 @@ class DeepyPrimeTools:
                         continue
                     if deadline is not None and not self.assistant_session.pause_requested and time.monotonic() >= deadline:
                         self._watch_background_job(job_id, trigger_queue=not queue_triggered)
-                        return {**snapshot, "status": "timeout", "waiting_timed_out": True}
+                        return _compact_job_snapshot({**snapshot, "status": "timeout", "waiting_timed_out": True})
                     time.sleep(self._POLL_INTERVAL_SECONDS)
                     snapshot = self._server._wangp_jobs.get(job_id).snapshot(event_limit=event_limit)
         finally:
             self._active_job_id = ""
             self._active_job_cancel_requested = False
 
+    @property
+    def text_only(self):
+        return getattr(getattr(self, "assistant_session", None), "plugin_text_only", False)
+
+    @property
+    def deferred_tools(self):
+        return getattr(getattr(self, "assistant_session", None), "plugin_deferred_tools", None)
+
     def get_tool_schemas(self) -> list[dict[str, Any]]:
+        if self.text_only:
+            return []
+        if self.deferred_tools is not None:
+            names = {name.partition(":")[0] for name in self.deferred_tools}
+            return [tool for tool in self._tool_defs if tool["function"]["name"] in names]
         return list(self._tool_defs)
+
+    def _job_allows(self, name, arguments):
+        if self.deferred_tools is None or name in self.deferred_tools:
+            return True
+        # A writing job may hand its work to one plugin action. Never expose the
+        # rest of the toolboxes or their GPU tools to the model on that account.
+        return (name == "wangp_plugins" and arguments.get("wait", True) is True
+                and f"wangp_plugins:{arguments.get('plugin')}:{arguments.get('action')}" in self.deferred_tools)
 
     def get_system_instructions(self) -> str:
         return str(self._server_instructions or "").strip()
 
+    def get_memory_instructions(self) -> str:
+        return self._memory_instructions
+
     def get_remote_execution_instructions(self) -> str:
-        if PRIME_ASYNC_ENABLED:
-            return ""
-        return "WanGP waits for generation and post-processing internally and returns their results; do not poll jobs."
+        return (f"wangp_generate and wangp_postprocess wait for their job for up to {REMOTE_JOB_WAIT_S} seconds, or timeout_s when shorter. A job still running then returns status timeout with its job_id and keeps running: "
+                "follow it with wangp_session wait_jobs or get_job, and never submit it again. With wait=false they return the job_id at once, so you can start several jobs and keep working; wangp_toolbox and wangp_plugins accept wait=false too. "
+                "Before your final answer, wait for the jobs whose results you still need and report the rest as running.")
 
     def get_runtime_context(self) -> str:
         from shared.deepy.ui_settings import normalize_assistant_tool_ui_settings
@@ -706,17 +616,17 @@ class DeepyPrimeTools:
             "Deepy Settings / General Properties determine whether dimensions, frame count or audio duration, and seed come from templates or from standing defaults.",
             f"Use properties defined in template settings files: {bool(settings['use_template_properties'])}.",
         ]
-        if settings["use_template_properties"]:
-            lines.append("When using a Deepy template, retain its width, height, frame count, audio duration, and seed unless the user asks for an override.")
+        if settings["use_template_properties"]:  # named as settings: "width" and "height" are not setting names
+            lines.append("When using a Deepy template, retain its resolution, video_length, duration_seconds and seed unless the user or the task states otherwise (a production brief's format, for instance).")
         else:
             lines.extend([
-                f"Default width: {int(settings['width'])}.",
-                f"Default height: {int(settings['height'])}.",
-                f"Default video frame count: {int(settings['num_frames'])}.",
-                f"Default audio duration: {int(settings['audio_duration'])} seconds.",
+                f"Default resolution: \"{int(settings['width'])}x{int(settings['height'])}\".",
+                f"Default video_length: {int(settings['num_frames'])} frames.",
+                f"Default audio duration_seconds: {int(settings['audio_duration'])}.",
                 f"Default seed: {int(settings['seed'])}.",
             ])
-            lines.append("Override compatible template/model defaults with the width, height, frame count, audio duration, and seed above when the user does not specify them.")
+            lines.append("Override compatible template/model defaults with the resolution, video_length, duration_seconds and seed above when the user does not specify them.")
+        lines.append("A supplied speech or song that must be heard whole sets video_length instead: its duration in seconds, such as \"10.2s\", which WanGP fits to the model's frame steps.")
         lines.append("The generate tool fills omitted dimensions, duration, and seed from Deepy's standing defaults before model factory defaults; pass the template values explicitly to preserve them.")
         return "\n".join(lines)
 
@@ -739,10 +649,10 @@ class DeepyPrimeTools:
             "wangp_model": ("model_type",),
             "wangp_models": ("action",),
             "wangp_deepy_templates": ("tool_id",),
+            "wangp_templates": ("task", "template"),
             "wangp_session": ("action",),
             "wangp_toolbox": ("action",),
             "wangp_io": ("action",),
-            "wangp_artifact": ("action", "arguments"),
         }.get(str(tool_name or "").strip(), ())
 
     @staticmethod
@@ -771,11 +681,22 @@ class DeepyPrimeTools:
         metadata = self._api_session.get_model_metadata(model_type) or {}
         return str(metadata.get("name", "") or model_type.replace("_", " ").replace("-", " ").title()).strip(), metadata
 
+    def _template_label_settings(self, template: Any) -> dict[str, Any]:
+        from shared.mcp.server import _deepy_template_settings
+
+        task, _, name = str(template).partition("/")
+        try:
+            return _deepy_template_settings(self._api_session, task, name.strip() or "default")["settings"]
+        except (KeyError, ValueError):  # an unknown task or template: the call itself reports it, the label stays generic
+            return {}
+
     def _generation_label_context(self, source: Any) -> tuple[str, str]:
         tasks = self._generation_settings(source)
         model_names = []
         media_kinds = []
         for settings in tasks:
+            if settings.get("template") and not settings.get("model_type"):  # a template reference: name the model the template runs
+                settings = {**self._template_label_settings(settings["template"]), **settings}
             model_name, metadata = self._model_label_metadata(settings.get("model_type", ""))
             if model_name and model_name not in model_names:
                 model_names.append(model_name)
@@ -809,7 +730,46 @@ class DeepyPrimeTools:
         finish = assistant_chat._finish_tool_call_label
         short = assistant_chat._short_tool_label_value
         humanize = assistant_chat._humanize_tool_value
-        if tool_name in {"wangp_toolbox", "wangp_io", "wangp_artifact"}:
+        if tool_name == "wangp_python":
+            action = str(arguments.get("action", "") or "").strip()
+            action_arguments = arguments.get("arguments")
+            if not action and isinstance(action_arguments, dict) and isinstance(action_arguments.get("code"), str):
+                action = "run"  # code alone is a run
+            if not action:
+                return "Explore Python Sandbox"
+            action = {"execute": "run", "exec": "run", "run_code": "run", "run_python": "run", "python": "run", "code": "run", "reset": "restart", "reboot": "restart", "list_sandbox": "files"}.get(action, action)
+            label = {"run": "Python", "restart": "Restart Python Sandbox", "files": "List Sandbox Files"}.get(action, f"Python {humanize(action)}")
+            if action_arguments is None:
+                return f"Get {label} Schema"
+            if action == "run" and isinstance(action_arguments, dict):
+                first = next((line.strip() for line in str(action_arguments.get("code", "") or "").splitlines() if line.strip()), "")
+                title = " ".join(first.lstrip("# ").split())  # a title, not a path: keep "videos in @outputs/aaa" whole
+                if first.startswith("#") and title:
+                    return finish(f"Python: {title if len(title) <= 72 else title[:71].rstrip() + '…'}")
+            return label
+        if tool_name == "wangp_plugins":
+            from shared.mcp.plugin_toolbox import transcript_label
+
+            return transcript_label(arguments, humanize)
+        if tool_name == "wangp_validate" and isinstance(arguments.get("settings"), list) and len(arguments["settings"]) > 1:
+            return f"Validate {len(arguments['settings'])} Tasks"
+        if tool_name == "wangp_web_search":
+            action = str(arguments.get("action", "") or "").strip()
+            action_arguments = arguments.get("arguments")
+            if not action:
+                return "Explore Web Search"
+            label = {"search": "Search the Web", "news": "Search the News", "images": "Search Images", "videos": "Search Videos", "open": "Open Web Page", "download": "Download from the Web", "screenshot": "Screenshot Web Page", "cookies": "Manage Web Cookies", "lora_search": "Search LoRAs", "lora_install": "Install LoRA"}.get(action, f"Web {humanize(action)}")
+            if action_arguments is None:
+                return f"Get {label} Schema"
+            if isinstance(action_arguments, dict):
+                if action in ("open", "download") and isinstance(action_arguments.get("url"), str):
+                    return finish(f"{label}: {short(action_arguments['url'].split('//', 1)[-1].split('/', 1)[0], 72)}")
+                if action == "lora_install" and isinstance(action_arguments.get("id"), str):
+                    return finish(f"{label}: {short(action_arguments['id'], 72)}")
+                if isinstance(action_arguments.get("query"), str):
+                    return finish(f"{label}: {short(action_arguments['query'], 72)}")
+            return label
+        if tool_name in {"wangp_toolbox", "wangp_io"}:
             action = str(arguments.get("action", "") or "").strip()
             action_arguments = arguments.get("arguments")
             if tool_name == "wangp_io":
@@ -827,19 +787,6 @@ class DeepyPrimeTools:
                         return finish(f"{label}: {action_arguments.get('command', action_arguments.get('arguments', ''))}")
                     return finish(f"{label} in {short(action_arguments.get('path', action_arguments.get('file_path')))}")
                 return assistant_chat.build_io_tool_call_label(action, action_arguments if "arguments" in arguments else None)
-            if tool_name == "wangp_artifact":
-                if not action and isinstance(action_arguments, dict):
-                    nested_action = str(action_arguments.get("action", "") or "").strip()
-                    if nested_action and isinstance(action_arguments.get("arguments"), dict):
-                        action, action_arguments = nested_action, action_arguments["arguments"]
-                    elif not action_arguments:
-                        action = "list"
-                if action == "list" and isinstance(action_arguments, dict):
-                    return "List Artifacts"
-                if not action and "arguments" in arguments:
-                    return "Artifact Request"
-                action_label = {"prepare": "Load Next Workflow Item", "commit_item": "Commit Workflow Item", "query": "Query Exact Artifact Data", "update_ledger": "Update Ledger Artifact"}.get(action, action.replace("_", " ").title())
-                return "List Artifact Actions" if not action else f"Get {action_label} Schema" if "arguments" not in arguments else action_label
             if not action:
                 return "List Toolbox Content"
             if action == "media_settings":
@@ -855,11 +802,17 @@ class DeepyPrimeTools:
             settings = arguments.get("settings")
             if settings is None and isinstance(arguments.get("arguments"), dict):
                 settings = arguments["arguments"].get("source")
-            if settings is None and arguments.get("model_type"):
+            if settings is None and (arguments.get("model_type") or arguments.get("template")):
                 settings = arguments  # members already streamed from an incomplete settings object
             if settings is None:
                 return self.get_tool_display_name(tool_name)
             media_label, model_label = self._generation_label_context(settings)
+        elif tool_name == "wangp_templates":
+            task = arguments.get("task")
+            template = arguments.get("template")
+            if template is not None:
+                return finish(f"Read {short(template)} Template for {humanize(task or '')}")
+            return finish(f"Browse Templates for {humanize(task)}" if task else "Browse Template Tasks")
         elif tool_name in {"wangp_deepy_templates", "wangp_list_gallery"} and "action" not in arguments:
             if tool_name == "wangp_deepy_templates":
                 tool_name = "wangp_list_deepy_templates" if arguments.get("cursor") else "wangp_get_deepy_template_settings"
@@ -912,9 +865,19 @@ class DeepyPrimeTools:
         call_arguments = dict(arguments or {})
         plugin_tool = self._plugin_tools_by_name.get(tool_name)
         if plugin_tool is not None:
+            if self.deferred_tools and tool_name in self.deferred_tools:
+                return {"pause_runtime": False}
             return {"pause_runtime": plugin_tool.pause_runtime, "pause_reason": plugin_tool.pause_reason}
+        if tool_name == "wangp_plugins":
+            from shared.mcp.plugin_toolbox import call_policy
+
+            return call_policy(call_arguments)
         if tool_name == "wangp_generate":
             return {"pause_runtime": isinstance(call_arguments.get("settings"), (dict, list, str)), "pause_reason": "tool"}
+        if tool_name == "wangp_python":
+            inner = call_arguments.get("arguments")
+            cutout = call_arguments.get("action") == "import_asset" and isinstance(inner, dict) and bool(inner.get("transparent"))
+            return {"pause_runtime": cutout, "pause_reason": "light"}
         if tool_name == "wangp_postprocess":
             return {"pause_runtime": bool(call_arguments.get("action")) and isinstance(call_arguments.get("arguments"), dict), "pause_reason": "tool"}
         if tool_name == "wangp_toolbox":
@@ -922,20 +885,40 @@ class DeepyPrimeTools:
             if not action or call_arguments.get("arguments") is None:
                 return {"pause_runtime": False, "pause_reason": "tool"}
             return {"pause_runtime": False, "pause_reason": "tool"} if action == "media_settings" else self._zero_tools.get_tool_policy(action, call_arguments["arguments"])
-        if tool_name in {"wangp_io", "wangp_artifact"}:
-            return {"pause_runtime": False, "pause_reason": "tool"}
         return {"pause_runtime": False, "pause_reason": "tool"}
 
-    def validate_tool_call(self, tool_name: str, arguments: dict[str, Any]) -> str:
+    def validate_tool_call(self, tool_name: str, arguments: dict[str, Any], *, cascade=False) -> str:
+        if not cascade and not self._job_allows(tool_name, arguments):
+            return f"Tool unavailable in this session: {tool_name}"
         schema = self._tool_defs_by_name.get(str(tool_name or "").strip())
         if schema is None:
             return f"Unknown MCP tool: {tool_name}"
         parameters = schema["function"].get("parameters", {})
         properties = parameters.get("properties", {})
         toolbox = "action" in properties and "arguments" in properties
+        inner = arguments.get("arguments")
+        if toolbox and isinstance(inner, dict) and inner.get("action") == arguments.get("action") is not None and set(inner) == {"action", "arguments"} and isinstance(inner["arguments"], dict):
+            arguments["arguments"] = inner = inner["arguments"]  # the whole call repeated inside arguments under the same action
+        if toolbox and arguments.get("action") is not None and isinstance(inner, dict) and "arguments" in inner and inner["arguments"] is None:
+            arguments["arguments"] = inner = None  # the action's contract, asked for with its null written one level too deep
+        if toolbox and arguments.get("action") is None and isinstance(inner, dict):
+            if set(arguments) == {"arguments"} and set(inner) & set(properties) - {"action", "arguments"} and set(inner) <= set(properties):
+                arguments.pop("arguments")  # the whole call nested in arguments with its other top-level parameters (wangp_plugins' plugin)
+                arguments.update(inner)
+                inner = arguments.get("arguments")
+            if isinstance(inner, dict) and set(inner) == {"arguments"} and isinstance(inner["arguments"], dict):
+                arguments["arguments"] = inner = inner["arguments"]  # arguments nested twice
+            if isinstance(inner, dict) and isinstance(inner.get("action"), str) and set(inner) <= {"action", "arguments"}:
+                arguments.update(action=inner["action"], arguments=inner.get("arguments", {}))  # the whole call nested in arguments: unwrap it
+            elif isinstance(inner, dict) and isinstance(inner.get("action"), str):
+                arguments["action"] = inner.pop("action")  # the action written among its own arguments
         unknown = set(arguments) - set(properties)
-        if not PRIME_ASYNC_ENABLED and tool_name in {"wangp_generate", "wangp_postprocess"}:
-            unknown -= {"wait", "timeout_s"}
+        if set(properties) == {"action", "arguments"} and isinstance(arguments.get("arguments"), dict) and unknown and not unknown & set(arguments["arguments"]):
+            for name in unknown:  # action parameters written beside action and arguments, checked there by the action's schema (a flat call stays refused)
+                arguments["arguments"][name] = arguments.pop(name)
+            unknown = set()
+        if not self.allow_async and tool_name in {"wangp_generate", "wangp_postprocess"}:
+            unknown -= {"wait", "timeout_s", "event_limit"}
         unknown = sorted(unknown)
         if unknown and (toolbox or parameters.get("additionalProperties") is False):
             hint = ' Put action at the top level and action parameters inside arguments: {"action":"<action>","arguments":{...}}.' if toolbox else " Pass the declared parameters directly, without action or arguments." if {"action", "arguments"} & set(unknown) else " Use only the declared parameters."
@@ -943,6 +926,9 @@ class DeepyPrimeTools:
                 hint = ' Put every generation setting inside settings: {"settings": {"model_type": "...", "prompt": "...", ...}}.'
             if tool_name == "wangp_toolbox" and arguments.get("action") == "inspect_media" and "media" in unknown:
                 hint = ' Put media_id (one visual) or media_ids (a list) inside arguments alongside question. Read the contract with {"action":"inspect_media","arguments":null}.'
+            named = arguments.get("tool")
+            if "tool" in unknown and isinstance(named, str) and named != tool_name and named in self._tool_defs_by_name:  # the tool it meant, written as a parameter of this one
+                hint = f' {named} is a tool of its own: call {named} with {{"action": "{arguments.get("action") or "<action>"}", "arguments": {{...}}}}, not {tool_name}.'
             return f"Unexpected top-level parameters: {', '.join(unknown)}. Nothing was executed." + hint
         for name, parameter in parameters.get("properties", {}).items():
             value = arguments.get(name)
@@ -952,35 +938,53 @@ class DeepyPrimeTools:
             try:
                 decoded = json.loads(value)
             except json.JSONDecodeError as error:
-                if value.lstrip()[:1] in ("{", "["):  # malformed JSON object/array: point at the fault instead of a generic type error
+                # A scoped plugin action can end its nested arguments with the outer
+                # call's closing brace. Accept only a complete object and that one brace.
+                if (self.deferred_tools and tool_name == "wangp_plugins" and name == "arguments"
+                        and error.msg == "Extra data" and value[error.pos:].strip() == "}" and value.lstrip().startswith("{")):
+                    decoded = json.loads(value[:error.pos])
+                elif value.lstrip()[:1] in ("{", "["):  # malformed JSON object/array: point at the fault instead of a generic type error
                     return f"{name} is not valid JSON: {error.msg} at character {error.pos}, near {value[max(0, error.pos - 40):error.pos + 20]!r}. Nothing was executed; fix that spot and repeat the call with {name} as an object."
-                continue
+                else:
+                    continue
             if isinstance(decoded, dict) and "object" in kinds or isinstance(decoded, list) and "array" in kinds:
                 arguments[name] = decoded
-        if toolbox and tool_name != "wangp_artifact" and arguments.get("arguments") is not None:
+        if tool_name == "wangp_python" and not arguments.get("action") and isinstance(arguments.get("arguments"), dict) and isinstance(arguments["arguments"].get("code"), str):
+            arguments["action"] = "run"  # code alone can only mean a run
+        if tool_name == "wangp_web_search" and not arguments.get("action") and isinstance(arguments.get("arguments"), dict):
+            if isinstance(arguments["arguments"].get("url"), str):
+                arguments["action"] = "open"
+            elif isinstance(arguments["arguments"].get("query"), str):
+                arguments["action"] = "search"
+        if toolbox and arguments.get("arguments") is not None:
             nested = arguments["arguments"]
             if not isinstance(nested, dict):
-                hint = ' For rg, use {"action":"rg","arguments":{"command":"-n pattern -- @workspace/file.txt"}}.' if tool_name == "wangp_io" and arguments.get("action") == "rg" else ""
+                hint = ' For rg, use {"action":"rg","arguments":{"command":"-n pattern -- @documents/file.txt"}}.' if tool_name == "wangp_io" and arguments.get("action") == "rg" else ""
                 return 'arguments must be an object: {"action":"<action>","arguments":{...}}.' + hint
             if not arguments.get("action") and nested:
-                return 'action belongs at the top level, beside arguments: {"action":"<action>","arguments":{...}}. Nothing was executed.'
-        if tool_name == "wangp_artifact" and "arguments" in arguments and not isinstance(arguments["arguments"], dict):
-            raw_arguments = arguments["arguments"]
-            if isinstance(raw_arguments, str) and "\\'" in raw_arguments:
-                return "Artifact arguments are malformed JSON: \\' is not a valid JSON escape. Write apostrophes directly inside double-quoted JSON strings, then repeat the call with arguments as an object. This is not a payload-size limit."
-            return "Artifact arguments must be a JSON object, not a JSON string. This is malformed call syntax, not a payload-size limit; repeat action and arguments as separate top-level tool parameters."
+                if tool_name == "wangp_plugins":  # name the plugin's call as it should be written, with the caller's own plugin
+                    plugin = json.dumps(arguments.get("plugin") or "<plugin>")
+                    return (f'No action was named. Write the call flat, the action beside plugin and arguments: {{"plugin": {plugin}, "action": "<action>", "arguments": {{...}}}}; '
+                            f'{{"plugin": {plugin}}} alone lists its actions. Nothing was executed.')
+                likely = next((hint for key, hint in (("old_string", "edit"), ("text", "write_text (mode 'overwrite' replaces a file) or append_text"), ("command", "rg")) if key in nested), "")
+                return ('No action was named: write it at the top level, beside arguments: {"action":"<action>","arguments":{...}}' + (f"; with these arguments: {likely}" if likely and tool_name == "wangp_io" else "")
+                        + ". Nothing was executed.")
         for parameter_name in parameters.get("required", []) or []:
             if parameter_name not in arguments or arguments[parameter_name] is None:
                 return f"{parameter_name} is required."
         return ""
 
     def extract_tool_calls(self, raw_text: str) -> list[dict[str, Any]]:
+        if self.text_only:
+            return []
         from shared.prompt_enhancer.qwen35_assistant_runtime import extract_tool_calls
 
         parameters = {name: set(schema["function"]["parameters"].get("properties", {})) for name, schema in self._tool_defs_by_name.items()}
         return extract_tool_calls(raw_text, tool_parameters=parameters, preserve_unknown_parameters=True)
 
     def infer_tool_calls(self, raw_text: str) -> list[dict[str, Any]]:
+        if self.text_only:
+            return []
         from shared.deepy.engine import DeepyZeroTools
 
         return DeepyZeroTools.infer_tool_calls(self, raw_text)
@@ -993,42 +997,153 @@ class DeepyPrimeTools:
 
         def finish():
             try:
-                if record.job.wait_for_webui_submission_or_completion() and trigger_queue and not record.job.done and not record.job.cancel_requested:
+                if record.job.wait_for_webui_submission_or_completion() and trigger_queue and not self._queue_on_server and not record.job.done and not record.job.cancel_requested:
                     self.send_cmd("load_queue_trigger", {"job_id": job_id, "token": record.job.webui_load_queue_token})
-                record.job.result()
+                record.wait()
                 self._remember_generated_media(record.snapshot(event_limit=0))
             finally:
                 self._background_jobs.pop(job_id, None)
 
         threading.Thread(target=finish, name=f"deepy-job-{job_id}", daemon=True).start()
 
-    def call(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def call(self, tool_name: str, arguments: dict[str, Any], *, inline: bool = False, cascade: bool = False) -> dict[str, Any]:
+        """Execute a tool as the model would. inline=True serves a sandbox script: the call is validated here and the WanGP tool runs on this thread,
+        because the MCP request loop is busy running the script that asks; it gets its own transcript card below the script's (run_script_tool,
+        set by the engine), its progress also feeds the script's live summary, and everything after execution (generation waits, media bookkeeping) is shared."""
+        if self.text_only:
+            return {"status": "error", "error": "Tools are disabled for this writing job."}
+        if not (inline and cascade) and not self._job_allows(tool_name, arguments):
+            return {"status": "error", "tool": tool_name, "error": "Tool unavailable in this session."}
+        if tool_name == "wangp_session" and arguments.get("action") == "cancel_queue_task" and self.assistant_session.active_summon:
+            return self.assistant_session.active_summon.cancel(arguments)
+        if not inline:
+            if tool_name == "wangp_plugins":
+                self._plugin_progress = None  # a new action starts its card's progress afresh
+            result = self._call(tool_name, arguments)
+            self._hint_script_loop(tool_name, arguments, result)
+            self._hint_repeated_failure(tool_name, arguments, result)
+            return result
+        arguments = dict(arguments)
+        if tool_name == "wangp_web_search" and tool_name not in self._tool_defs_by_name:  # say why, or the model searches the docs for another way online
+            return {"status": "error", "tool": tool_name, "error": "Web search is turned off, so scripts cannot reach the web: tell the user it can be enabled in Configuration > Deepy (Enable Web Search). There is no other way online."}
+        problem = self.validate_tool_call(tool_name, arguments, cascade=cascade)
+        route = self._tool_routes.get(tool_name)
+        if problem or route is None or route[0] != "wangp":
+            return {"status": "error", "tool": tool_name, "error": problem or f"{tool_name} is not one of WanGP's own tools."}
+        policy = self.get_tool_policy(tool_name, arguments)
+        if policy["pause_runtime"] and self.pause_runtime is not None:  # Deepy still holds the GPU while its script runs: a generation would wait for it forever
+            self.pause_runtime(pause_reason=policy["pause_reason"])  # saves Deepy's state and unloads it; "vision" keeps the text model when it fits
+        sandbox = self._server._wangp_python_sandbox
+
+        def run(progress: Callable[..., None]) -> dict[str, Any]:
+            def inner(status=None, status_text=None, result=None):
+                sandbox.inner_status(str(status_text or ""))
+                progress(status, status_text, result)
+                if cascade:  # cascade=True: a plugin action's tool call, whose generation steps also move the action's bar
+                    self._cascade_plugin_progress(result)
+
+            saved = self._tool_progress_callback, getattr(self._zero_tools, "_tool_progress_callback", None)
+            self._script_progress_target, self._tool_progress_callback = saved[0], inner
+            self._inline_calls += 1
+            web = getattr(self._server, "_wangp_web_search", None)
+            if web is not None:  # a download's progress goes to its own card, not to the script's
+                web.progress = lambda status_text, summary: inner("running", status_text, self.file_access_policy.virtualize_result(summary))
+            if self._zero_tools is not None:
+                self._zero_tools._tool_progress_callback = inner
+                self._zero_tools._set_status = lambda text=None, kind="working": progress(None, text, None)  # the status bar keeps the script on its first line, the tool on its second
+            try:
+                return self._call(tool_name, arguments, route=route)
+            finally:
+                self._inline_calls -= 1
+                self._tool_progress_callback, self._script_progress_target = saved[0], None
+                if web is not None:
+                    web.progress = self._report_script_progress
+                if self._zero_tools is not None:
+                    self._zero_tools._tool_progress_callback = saved[1]
+                    self._zero_tools.__dict__.pop("_set_status", None)
+
+        return run(lambda *_args: None) if self.run_script_tool is None else self.run_script_tool(tool_name, arguments, run)
+
+    def _call(self, tool_name: str, arguments: dict[str, Any], route: tuple[str, str] | None = None) -> dict[str, Any]:
         ignored = []
-        if not PRIME_ASYNC_ENABLED and tool_name in {"wangp_generate", "wangp_postprocess"}:
+        if not self.allow_async and tool_name in {"wangp_generate", "wangp_postprocess"}:
             arguments = dict(arguments)
             if isinstance(arguments.get("arguments"), dict):
                 arguments["arguments"] = dict(arguments["arguments"])
             for values in (arguments, arguments.get("arguments")):
                 if isinstance(values, dict):
-                    for name in ("wait", "timeout_s"):
+                    for name in ("wait", "timeout_s", "event_limit"):
                         if name in values:
                             values.pop(name)
                             if name not in ignored:
                                 ignored.append(name)
-        result = self._call_mcp_tool(tool_name, arguments)
-        if tool_name in {"wangp_generate", "wangp_postprocess"} and result.get("job_id"):
-            action_arguments = arguments if tool_name == "wangp_generate" else arguments["arguments"]
+        if route is not None:  # inline: run the WanGP tool on this thread
+            from shared.mcp.server import call_tool_inline
+
+            self._remember_gallery_input_references(tool_name, arguments)
+            result = self.file_access_policy.virtualize_result(call_tool_inline(self._server, route[1], arguments))
+            self._remember_gallery_download_references(tool_name, result)
+        else:
+            result = self._call_mcp_tool(tool_name, arguments)
+        if tool_name in {"wangp_generate", "wangp_postprocess"} and result.get("job_id") and not result.get("recovered"):
+            from shared.mcp.v2 import JOB_CONTROLS
+
+            # job controls sit at the top level; post-processing calls may still carry them inside arguments
+            action_arguments = arguments if tool_name == "wangp_generate" else {**{key: value for key, value in arguments["arguments"].items() if key in JOB_CONTROLS}, **{key: arguments[key] for key in JOB_CONTROLS if key in arguments}}
             if action_arguments.get("wait", True):
-                result = self._wait_for_generation(result, action_arguments.get("timeout_s"), action_arguments.get("event_limit", 0))
+                timeout_s = action_arguments.get("timeout_s")
+                if self.allow_async and route is None:  # scripts and plugin actions wait for their own calls to end
+                    timeout_s = REMOTE_JOB_WAIT_S if timeout_s is None else min(timeout_s, REMOTE_JOB_WAIT_S)
+                result = self._wait_for_generation(result, timeout_s, action_arguments.get("event_limit", 0))
+                if result.get("waiting_timed_out"):
+                    result["info"] = "The job keeps running: follow it with wangp_session wait_jobs. Do not submit it again."
             else:
                 self._watch_background_job(result["job_id"])
+                # wait=False still needs an admission decision before this turn
+                # can return the checkpoint to the old generation.
+                summon = self.assistant_session.active_summon
+                if summon:
+                    job = self._server._wangp_jobs.get(result["job_id"]).job
+                    while summon.gen.get("deepy_summon") is summon and not job.done and not self._is_interrupted():
+                        time.sleep(self._POLL_INTERVAL_SECONDS)
+        elif tool_name in {"wangp_toolbox", "wangp_plugins"} and isinstance(result, dict) and result.get("job_id") and not result.get("done"):  # stops with the chat Stop button
+            self._background_jobs = {job_id: job for job_id, job in self._background_jobs.items() if not job.done}
+            self._background_jobs[result["job_id"]] = self._server._wangp_jobs.get(result["job_id"]).job
         if ignored:
             result["info"] = f"Ignored {', '.join(ignored)}: WanGP manages waiting for generation and post-processing."
         self._remember_generated_media(result)
+        if self.allow_async and tool_name in {"wangp_generate", "wangp_postprocess", "wangp_session"}:  # the browser-queue handshake of running jobs is not for the model
+            for job in (result, *result.get("jobs", [])):
+                job.pop("webui_submission_ready", None)
+                job.pop("webui_load_queue_token", None)
         if tool_name in {"wangp_generate", "wangp_postprocess"}:
-            from shared.mcp_v2 import public_media_result
+            from shared.mcp.v2 import public_media_result
             result = public_media_result(result)
         return self.file_access_policy.virtualize_result(result)
+
+    def _hint_script_loop(self, tool_name: str, arguments: dict[str, Any], result: dict[str, Any]) -> None:
+        """The model's fourth successful call in a row of one toolbox or file action says once that a Python script loops over the remaining items in
+        one call. Failed calls do not count: retries of one call are not items of a batch."""
+        if isinstance(result, dict) and result.get("status") == "error":
+            return
+        action = arguments.get("action") if isinstance(arguments.get("arguments"), dict) else None
+        key = (tool_name, action)
+        count = self._action_streak[1] + 1 if getattr(self, "_action_streak", (None, 0))[0] == key else 1
+        self._action_streak = (key, count)
+        if count == 4 and action and tool_name in {"wangp_toolbox", "wangp_io"} and "wangp_python" in self._tool_defs_by_name and isinstance(result, dict):
+            helper = "wangp.io" if tool_name == "wangp_io" else "wangp.toolbox"
+            result["hint"] = (str(result.get("hint") or "") + f" Fourth {action} call in a row: for the remaining items, one wangp_python script can loop over them ({helper}({action!r}, ...) per item, wangp.progress) and return only the summary, instead of one call each.").strip()
+
+    def _hint_repeated_failure(self, tool_name: str, arguments: dict[str, Any], result: dict[str, Any]) -> None:
+        """A failed call identical to the previous failed one: smaller models copy their last call instead of changing it, so the result says so
+        and names what the call holds (a missing argument is then visible)."""
+        failed = isinstance(result, dict) and result.get("status") == "error"
+        signature = (tool_name, json.dumps(arguments, sort_keys=True, default=str)) if failed else None
+        repeated = failed and signature == getattr(self, "_last_failed_call", None)
+        self._last_failed_call = signature
+        if repeated:
+            sent = arguments["arguments"] if isinstance(arguments.get("arguments"), dict) else arguments
+            result["hint"] = (str(result.get("hint") or "") + f" This call is identical to your previous one, which failed the same way: change the call itself before retrying. It holds only {', '.join(sorted(sent)) or 'nothing'}.").strip()
 
     def _get_selected_media_record_from_source(self, source: str, requested_media_type: str = "all"):
         return None, None

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Layer/tile progress scoped to one generation, with throttled UI and abort polling."""
 from shared.utils.media_control import current_control, inference_checkpoint, checkpoint_modules, MediaProcessingAborted
 
@@ -76,6 +77,30 @@ def set_phase_status(title):
             state.set_status(title)
 
 
+@contextmanager
+def progress_context(prefix):
+    """Prefix all phase events/statuses in a scope; yield its direct callback."""
+    state = _generation.get()
+    if state is None:
+        yield None
+        return
+    callback, set_status = state.callback, state.set_status
+    if callback is not None:
+        @wraps(callback)
+        def contextual_callback(*args, **kwargs):
+            title = kwargs.get("progress_title")
+            if title is not None:
+                kwargs["progress_title"] = f"{prefix} | {title}"
+            return callback(*args, **kwargs)
+        state.callback = contextual_callback
+    if set_status is not None:
+        state.set_status = lambda title: set_status(f"{prefix} | {title}")
+    try:
+        yield state.callback
+    finally:
+        state.callback, state.set_status = callback, set_status
+
+
 class PhaseProgress:
     def __init__(self, total, title="VAE Decoding", unit="tiles", next_status=None,
                  completion_hold=0.0):
@@ -120,8 +145,9 @@ class PhaseProgress:
                 # Fast final blocks can finish before the next throttled update.
                 # Report completion before replacing this phase's status.
                 remaining = self.state.next_update - monotonic()
-                if remaining > 0:
+                while remaining > 0:
                     sleep(remaining + 0.001)
+                    remaining = self.state.next_update - monotonic()
             self._report()
             # A final-layer/tile abort must not start the next (possibly expensive) phase.
             if self.state is not None and self.state.pipeline._interrupt:
@@ -133,11 +159,12 @@ class PhaseProgress:
 
     @contextmanager
     def track(self, module, count=1):
-        """Count completed module calls without changing its forward/offload contract."""
+        """Count completed module calls without changing its forward/offload contract. count: the units of one call, or a function of
+        the call's inputs (a batch of tiles)."""
         if self.state is None:
             yield
             return
-        handle = module.register_forward_hook(lambda *_: self.advance(count))
+        handle = module.register_forward_hook(lambda _module, inputs, _output: self.advance(count(inputs) if callable(count) else count))
         try:
             yield
         finally:
@@ -161,7 +188,8 @@ def text_encoding_prompts(total, inherit=False):
 
 @contextmanager
 def text_encoding_progress(layers, next_status="Preparing Conditioning", prompt_count=1,
-                           complete_on_success=False, completion_hold=0.0, title=None):
+                           complete_on_success=False, completion_hold=0.0, title=None, calls=1):
+    """Count completed layers. calls: how often each layer runs, for prompts encoded in one pass over the layers."""
     state = _generation.get()
     if state is None:
         with checkpoint_modules(entry[0] if isinstance(entry, tuple) else entry for entry in layers):
@@ -172,22 +200,27 @@ def text_encoding_progress(layers, next_status="Preparing Conditioning", prompt_
         return
     state.prompt_no += prompt_count
     total = max(state.prompt_total, prompt_count)
-    title = title or "Encoding Text Prompt"
-    if total > 1 and prompt_count:
+    title = title or ("Encoding Text Prompts" if calls > 1 else "Encoding Text Prompt")
+    if total > 1 and prompt_count and calls == 1:
         title += f" {state.prompt_no}/{total}"
     weighted_layers = [entry if isinstance(entry, tuple) else (entry, 1) for entry in layers]
     layer_count = sum(count for _, count in weighted_layers)
-    handles = []
+    handles, done = [], {}
     with PhaseProgress(layer_count, title, "layers", next_status,
                        completion_hold=completion_hold) as progress, tqdm(total=layer_count, desc=title, mininterval=1 / 3, leave=False) as bar:
-        def completed(count):
+        def completed(count, layer=None):
+            if calls > 1 and layer is not None:
+                done[layer] = done.get(layer, 0) + 1
+                if done[layer] % calls:
+                    state.check_abort()
+                    return
             bar.update(count)
             progress.advance(count)
 
         try:
             state.text_phase_active = True
             for layer, count in weighted_layers:
-                handles.append(layer.register_forward_hook(lambda *_, count=count: completed(count)))
+                handles.append(layer.register_forward_hook(lambda layer, *_, count=count: completed(count, layer)))
             yield
             if complete_on_success and progress.completed < layer_count:
                 # Some MMGP whole-model paths execute a wrapped stage without

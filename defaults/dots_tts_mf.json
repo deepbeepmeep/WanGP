@@ -1,0 +1,18 @@
+{
+    "model": {
+        "name": "Speech dots.tts MeanFlow",
+        "architecture": "dots_tts_mf",
+        "accelerated": "native",
+        "description": "Clone a speaker from a short recording with four-step MeanFlow synthesis.",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/TTS/resolve/main/dots_tts_mf_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/TTS/resolve/main/dots_tts_mf_int8_convrot.safetensors"
+        ]
+    },
+    "prompt": "The train to London leaves at nine.",
+    "audio_prompt_type": "A",
+    "duration_seconds": 20,
+    "num_inference_steps": 4,
+    "guidance_scale": 0,
+    "prompt_enhancer": ""
+}

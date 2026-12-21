@@ -1,9 +1,11 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Window inputs and command preservation for prompt enhancement."""
 
 from dataclasses import dataclass
 
 from shared.remote_llm import is_remote_engine, resolve_role_engine
-from shared.utils.frame_scheduler import SLASH_BLOCK_RE, build_default_window_plan, build_frame_scheduler, floor_frame_count
+from shared.remote_llm.config import LM_ENGINE_ENHANCER_IDS
+from shared.utils.frame_scheduler import SLASH_BLOCK_RE, build_default_window_plan, build_frame_scheduler, fit_video_length, normalize_window_settings
 
 
 MULTI_IMAGE_PROMPT_ENHANCEMENT = True
@@ -18,15 +20,60 @@ class ImageContext:
 
 
 def enabled(server_config, mode):
-    return MULTI_IMAGE_PROMPT_ENHANCEMENT and "I" in mode and server_config.get("enhancer_enabled", 0) in (3, 4, 5, 6) and not is_remote_engine(resolve_role_engine(server_config, "prompt_enhancer"))
+    """Whether the enhancer receives every image of a prompt with its label: the local vision-language enhancers caption them, remote engines receive them."""
+    enhancer = server_config.get("enhancer_enabled", 0)
+    return MULTI_IMAGE_PROMPT_ENHANCEMENT and "I" in mode and (enhancer in LM_ENGINE_ENHANCER_IDS or enhancer > 0 and is_remote_engine(resolve_role_engine(server_config, "prompt_enhancer")))
+
+
+VISION_MAX_PIXELS = 1024 * 1024  # the reading resolution of a model's vision stage, as Deepy's vision reads images
+VISION_HIGHRES_MAX_PIXELS = 2048 * 2048  # highres: small text stays readable (e.g. the lettering of a 4K poster)
+
+
+def vision_settings(model_def, mode):
+    """A model's own vision stage for an enhancer mode with images, None if it has none: model def image_prompt_enhancer_vision_instructions{N}
+    (N: the mode's profile digit, none for profile 0) replaces the image captions of the local vision-language enhancers. It reads the
+    images with these instructions as system prompt ({{request}} in them: the user's request, otherwise the vision stage does not see it),
+    and its answer takes the caption's place for the rewrite
+    (image_prompt_enhancer_instructions{N}). Optional: image_prompt_enhancer_vision_max_tokens{N} (default 1024), and
+    image_prompt_enhancer_vision_highres{N}, which reads the images at up to VISION_HIGHRES_MAX_PIXELS. Remote engines see the images
+    themselves: they use the rewrite instructions only."""
+    if "I" not in mode:
+        return None
+    digit = next((letter for letter in mode if letter.isdigit()), "0")
+    suffix = "" if digit == "0" else digit
+    instructions = model_def.get(f"image_prompt_enhancer_vision_instructions{suffix}")
+    if instructions is None:
+        return None
+    highres = model_def.get(f"image_prompt_enhancer_vision_highres{suffix}", False)
+    return {"instructions": instructions, "max_tokens": model_def.get(f"image_prompt_enhancer_vision_max_tokens{suffix}", 1024), "max_pixels": VISION_HIGHRES_MAX_PIXELS if highres else VISION_MAX_PIXELS}
 
 
 def image_list(images):
     return [] if images is None else images if isinstance(images, list) else [images]
 
 
-def control_image_input(inputs):
+def control_image_input(inputs, model_def=None):
+    if inputs["image_mode"] == 0 and model_def is not None:
+        return control_video_frame(inputs.get("video_guide"), inputs["video_prompt_type"], model_def)
     return inputs.get("image_guide") if inputs["image_mode"] > 0 and "V" in inputs["video_prompt_type"] else None
+
+
+def control_video_frame(video_guide, video_prompt_type, model_def):
+    """The Control Image of a video model's enhancer: what its Control Video shows (first frame, or a camera's picture), for the models whose
+    captions name what that video shows (model def prompt_enhancer_control_video_frame); None otherwise."""
+    if not model_def.get("prompt_enhancer_control_video_frame", False) or "V" not in video_prompt_type or not video_guide:
+        return None
+    from shared.utils.live_stream import first_frame
+    return first_frame(video_guide)
+
+
+def missing_control_video(model_def, prompt_enhancer, video_prompt_type, video_guide):
+    """Why an enhancer that writes its captions from the Control Video (model def prompt_enhancer_requires_control_video) cannot run: no
+    Control Video given; "" when it can (or no enhancer is chosen)."""
+    if not prompt_enhancer or not model_def.get("prompt_enhancer_requires_control_video", False) or "V" in video_prompt_type and video_guide:
+        return ""
+    source = " (a video file, or a camera with Start a Realtime Session)" if model_def.get("camera_guide", False) else ""
+    return f"The Prompt Enhancer writes its caption from what the {model_def.get('video_guide_label', 'Control Video')} shows: provide it first{source}."
 
 
 def reference_name(number, main_reference=False):
@@ -45,19 +92,18 @@ def resolve_continue_video(video_source, image_prompt_type, file_list, output_di
     return max(files, key=os.path.getmtime) if files else None
 
 
-def continuation_start_image(video_source, keep_frames, fps, max_frames):
+def continuation_start_image(video_source, keep_frames, fps):
     """Read only the last frame selected by generation's source resampler."""
     from PIL import Image
-    from shared.utils.video_decode import _resample_frame_indices, decode_video_frames_ffmpeg, probe_video_stream_metadata
+    from shared.utils.video_decode import _read_rate, _resample_frame_indices, decode_video_frames_ffmpeg, probe_video_stream_metadata
 
     metadata = probe_video_stream_metadata(video_source)
     if metadata is None:
         raise ValueError(f"Unable to read continuation video: {video_source}")
-    limit = int(keep_frames) if str(keep_frames or "") else max_frames
+    limit = int(keep_frames) if str(keep_frames or "") else int(metadata["frame_count"] * float(fps) / _read_rate(metadata, fps)) + 2  # no kept frames given: all of them, as the generation reads them
     if limit < 0:
         limit = int(max(metadata["frame_count"] / metadata["fps_float"] * fps + limit, 0)) if metadata["fps_float"] > 0 else 0
-    source_fps = metadata["fps"] if metadata["fps"] > 0 else max(1, round(metadata["fps_float"] or 0))
-    indices = _resample_frame_indices(source_fps, metadata["frame_count"], limit, fps, 0)
+    indices = _resample_frame_indices(_read_rate(metadata, fps), metadata["frame_count"], limit, fps, 0)  # the rate the generation's decoder counts the source at
     if not indices:
         raise ValueError("No frames remain in the continuation video after source trimming.")
     frames = decode_video_frames_ffmpeg(video_source, indices[-1], 1, bridge="numpy")
@@ -188,6 +234,28 @@ def prepare_auto(prompts, image_start, image_end, image_refs, *, windows, fps, w
     return prompts, contexts
 
 
+def window_plan(prompts, inputs, model_def, *, fps, source_frames, has_start):
+    """Sliding-window plan of a video generation: its windows (frames, overlap, trims), each window's prompt, the window size, default overlap and discarded frames."""
+    minimum, step = model_def.get("frames_minimum", 5), model_def.get("frames_steps", 4)
+    latent_size, offset = model_def.get("latent_size", step), model_def.get("frames_offset", 1)
+    total_frames = fit_video_length(inputs["video_length"], minimum, latent_size, offset)
+    window_size, overlap, discard, default_overlap = normalize_window_settings(
+        model_def, inputs["sliding_window_size"], inputs["sliding_window_overlap"], inputs["sliding_window_discard_last_frames"])
+    defaults = model_def.get("sliding_window_defaults", {})
+    geometry = dict(minimum=minimum, step=step, frame_offset=offset, overlap_offset=defaults.get("overlap_offset", 1), max_overlap=defaults.get("overlap_max"), preserve_exact_output_frames=model_def.get("image_end_frame_position", False), output_frame_policy=model_def.get("frame_scheduler_output_policy"))
+    scheduler, error = build_frame_scheduler(prompts, total_frames=total_frames, fps=fps, window_size=window_size, default_overlap=overlap, supported_model_commands=model_def.get("prompt_slash_commands", []), allow_new_shot="T" in model_def.get("image_prompt_types_allowed", ""), first_window_overlap_frames=source_frames, initial_shared_frames=int(source_frames > 0), discard_last_frames=discard, **geometry)
+    if error is not None:
+        raise ValueError(error)
+    if scheduler["active"]:
+        windows = scheduler["windows"]
+        expanded = [prompts[index] if index < len(prompts) else window["prompt"] for index, window in enumerate(windows)]
+    else:
+        first_overlap = min(1 if has_start else max(1, default_overlap), source_frames)
+        windows = build_default_window_plan(total_frames=total_frames, window_size=window_size, default_overlap=default_overlap, discard_last_frames=discard, first_window_overlap=first_overlap, first_window_available_overlap=source_frames, initial_shared_frames=int(first_overlap > 0), **geometry)
+        expanded = [prompts[min(index, len(prompts) - 1)] for index in range(len(windows))]
+    return windows, expanded, window_size, default_overlap, discard
+
+
 def prepare_manual(prompts, inputs, model_def, *, fps, source_frames, open_image, multi_prompt_output, continuation_image=None):
     window_mode = "W" in inputs["multi_prompts_gen_type"]
     if not window_mode and len(prompts) > 1:
@@ -213,34 +281,18 @@ def prepare_manual(prompts, inputs, model_def, *, fps, source_frames, open_image
     if window_mode and len(starts) > 1:
         raise ValueError("Only one Start Image is supported in Sliding Window prompt modes.")
     sliding = model_def.get("sliding_window", False) and inputs["image_mode"] == 0 and not model_def.get("audio_only", False)
-    minimum, step = model_def.get("frames_minimum", 5), model_def.get("frames_steps", 4)
-    latent_size, offset = model_def.get("latent_size", step), model_def.get("frames_offset", 1)
-    total_frames = floor_frame_count(inputs["video_length"], minimum, latent_size, offset)
-    window_size = floor_frame_count(inputs["sliding_window_size"], minimum, latent_size, offset) if sliding else total_frames
-    default_overlap = min(window_size - latent_size, inputs["sliding_window_overlap"]) if sliding else 0
-    defaults = model_def.get("sliding_window_defaults", {})
-    discard = inputs["sliding_window_discard_last_frames"] if sliding else 0
     start = starts[0] if starts else None
     if model_def.get("fake_start_image", False):
         start, source_frames = None, 0
-    geometry = dict(minimum=minimum, step=step, frame_offset=offset, overlap_offset=defaults.get("overlap_offset", 1), max_overlap=defaults.get("overlap_max"), preserve_exact_output_frames=model_def.get("image_end_frame_position", False), output_frame_policy=model_def.get("frame_scheduler_output_policy"))
-    scheduler = None
     if sliding:
-        scheduler, error = build_frame_scheduler(prompts, total_frames=total_frames, fps=fps, window_size=window_size, default_overlap=inputs["sliding_window_overlap"], supported_model_commands=model_def.get("prompt_slash_commands", []), allow_new_shot="T" in model_def.get("image_prompt_types_allowed", ""), first_window_overlap_frames=source_frames, initial_shared_frames=int(source_frames > 0), discard_last_frames=discard, **geometry)
-        if error is not None:
-            raise ValueError(error)
-    if scheduler is not None and scheduler["active"]:
-        windows = scheduler["windows"]
-        expanded = [prompts[index] if index < len(prompts) else window["prompt"] for index, window in enumerate(windows)]
-    elif sliding:
-        first_overlap = min(1 if start is not None else max(1, default_overlap), source_frames)
-        windows = build_default_window_plan(total_frames=total_frames, window_size=window_size, default_overlap=default_overlap, discard_last_frames=discard, first_window_overlap=first_overlap, first_window_available_overlap=source_frames, initial_shared_frames=int(first_overlap > 0), **geometry)
-        expanded = [prompts[min(index, len(prompts) - 1)] for index in range(len(windows))]
+        windows, expanded, window_size, default_overlap, discard = window_plan(prompts, inputs, model_def, fps=fps, source_frames=source_frames, has_start=start is not None)
     else:
-        windows = [dict(frame_num=total_frames, output_frames=total_frames, overlap_frames=0, discard_last_frames=0, trim_last_frames=0)]
+        window_size = fit_video_length(inputs["video_length"], model_def.get("frames_minimum", 5), model_def.get("latent_size", model_def.get("frames_steps", 4)), model_def.get("frames_offset", 1))
+        default_overlap = discard = 0
+        windows = [dict(frame_num=window_size, output_frames=window_size, overlap_frames=0, discard_last_frames=0, trim_last_frames=0)]
         expanded = prompts
     positions = inputs["frames_positions"] if "F" in inputs["video_prompt_type"] else ""
-    control_image = control_image_input(inputs)
+    control_image = control_image_input(inputs, model_def)
     common = dict(fps=fps, window_size=window_size, positions=positions, source_frames=source_frames, reset_alignment="T" in inputs["video_prompt_type"], extract_from_window_start=model_def.get("extract_guide_from_window_start", False), discard_frames=discard, reuse_frames=default_overlap, main_reference="K" in inputs["video_prompt_type"], control_image=open_image(control_image) if control_image is not None else None, continuation_image=continuation_image, picture_labels=model_def.get("prompt_enhancer_picture_labels", False))
     if sliding:
         contexts = window_contexts(windows, start, ends, references, **common)

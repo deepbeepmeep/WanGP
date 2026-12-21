@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 import torchaudio
 import librosa
+from shared.utils.cancellation import weak_callback
 from mmgp import offload
 from accelerate import init_empty_weights
 from tqdm import tqdm
@@ -57,12 +58,13 @@ class AuKPipeline:
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_folder, local_files_only=True)
         self.feature_extractor = WhisperFeatureExtractor.from_pretrained(tokenizer_folder, local_files_only=True)
         self.tokenizer.chat_template = json.loads((Path(tokenizer_folder) / 'chat_template.json').read_text(encoding='utf-8'))['chat_template']
-        self.transformer.transformer._interrupt_check = self._should_abort
-        self.text_encoder._interrupt_check = self._should_abort
+        interrupted = weak_callback(self._should_abort)
+        self.transformer.transformer._interrupt_check = interrupted
+        self.text_encoder._interrupt_check = interrupted
         self.model = self.transformer
 
         def check_abort(_module, _args, _output):
-            if self._should_abort():
+            if interrupted():
                 raise InterruptedError('AuK generation interrupted')
 
         self._abort_handles = [module.register_forward_hook(check_abort) for module in self.vae.modules() if isinstance(module, (torch.nn.Conv1d, torch.nn.ConvTranspose1d))]

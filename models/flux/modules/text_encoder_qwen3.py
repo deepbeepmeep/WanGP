@@ -1,4 +1,5 @@
-from shared.utils.phase_progress import text_encoding_progress
+from functools import partial
+from shared.utils.layerwise_encoding import encode_together
 import os
 from functools import lru_cache
 from typing import List
@@ -9,7 +10,7 @@ from accelerate import init_empty_weights
 from einops import rearrange
 from transformers import AutoConfig, AutoTokenizer, Qwen3ForCausalLM
 
-from mmgp import offload
+from mmgp import offload, runtime
 from shared.utils.gguf_mapping import has_standard_gguf_tensor_names, remap_state_dict_triplet
 
 OUTPUT_LAYERS = [9, 18, 27]
@@ -70,6 +71,10 @@ class Qwen3Embedder(nn.Module):
             defaultConfigPath=default_config,
             preprocess_sd=_build_qwen3_state_dict_preprocessor(default_config),
         )
+        # the token table stays in RAM (mmgp looks up the prompt's rows on the CPU) with the output head, which never runs: the hidden
+        # states come from the base model
+        runtime.lookup_on_cpu(self.model.model.embed_tokens)
+        runtime.unused(self.model.lm_head)
 
         tokenizer_root = side_files_root
         tokenizer_subdir = os.path.join(tokenizer_root, "tokenizer")
@@ -94,24 +99,20 @@ class Qwen3Embedder(nn.Module):
 
             model_inputs = self.tokenizer(
                 text,
-                return_tensors="pt",
                 padding="max_length",
                 truncation=True,
                 max_length=self.max_length,
             )
-            all_input_ids.append(model_inputs["input_ids"])
-            all_attention_masks.append(model_inputs["attention_mask"])
+            all_input_ids.append(torch.tensor(model_inputs["input_ids"], dtype=torch.long, device="cpu").unsqueeze(0))
+            all_attention_masks.append(torch.tensor(model_inputs["attention_mask"], dtype=torch.long, device="cpu").unsqueeze(0))
 
-        input_ids = torch.cat(all_input_ids, dim=0).to(self.model.device)
-        attention_mask = torch.cat(all_attention_masks, dim=0).to(self.model.device)
+        device = runtime.execution_device(self.model)
+        input_ids = torch.cat(all_input_ids, dim=0).to(device)
+        attention_mask = torch.cat(all_attention_masks, dim=0).to(device)
 
-        with text_encoding_progress(self.model.model.layers, prompt_count=len(txt)):
-            output = self.model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                output_hidden_states=True,
-                use_cache=False,
-            )
+        def encode(row):
+            output = self.model.model(input_ids=input_ids[row:row + 1], attention_mask=attention_mask[row:row + 1], output_hidden_states=True, use_cache=False)
+            return torch.stack([output.hidden_states[k] for k in OUTPUT_LAYERS], dim=1)
 
-        out = torch.stack([output.hidden_states[k] for k in OUTPUT_LAYERS], dim=1)
+        out = torch.cat(encode_together([partial(encode, row) for row in range(len(txt))], self.model.model.layers, hidden_states=OUTPUT_LAYERS))
         return rearrange(out, "b c l d -> b l (c d)")

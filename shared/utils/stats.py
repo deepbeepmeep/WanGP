@@ -15,9 +15,11 @@ class GpuBackend:
 class NvmlBackend(GpuBackend):
     def __init__(self):
         import pynvml
+        import torch
         pynvml.nvmlInit()
         self._nvml = pynvml
-        self._handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        # NVML numbers every card of the machine, whatever CUDA_VISIBLE_DEVICES selects: the card WanGP runs on is found by its UUID
+        self._handle = pynvml.nvmlDeviceGetHandleByUUID(f"GPU-{torch.cuda.get_device_properties(torch.cuda.current_device()).uuid}")
 
     def query(self):
         util = self._nvml.nvmlDeviceGetUtilizationRates(self._handle)
@@ -86,6 +88,17 @@ def init_gpu_backend():
 
 
 gpu_backend = init_gpu_backend()
+
+
+def live_stats():
+    """The whole GPU's VRAM use and load (when a GPU backend is available), the system's and WanGP's RAM, in GB."""
+    ram = psutil.virtual_memory()
+    stats = {"ram_used_gb": round((ram.total - ram.available) / 2**30, 1), "ram_total_gb": round(ram.total / 2**30, 1),
+             "process_ram_gb": round(psutil.Process().memory_info().rss / 2**30, 1)}
+    if gpu_backend is not None:
+        load, used, total = gpu_backend.query()
+        stats.update(gpu_load=load, vram_used_gb=round(used / 2**30, 1), vram_total_gb=round(total / 2**30, 1))
+    return stats
 
 class SystemStatsApp:
     def __init__(self):

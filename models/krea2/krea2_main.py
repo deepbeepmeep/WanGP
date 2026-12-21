@@ -13,7 +13,8 @@ from tqdm import tqdm
 from transformers import AutoTokenizer, Qwen2VLImageProcessorFast, Qwen2VLProcessor
 from transformers.processing_utils import ProcessorMixin
 
-from mmgp import offload
+from mmgp import offload, runtime
+from shared.attention_kit import compact_prompt_padding
 from shared.utils import files_locator as fl
 from shared.utils.gguf_mapping import has_standard_gguf_tensor_names, remap_state_dict_triplet
 from shared.utils.text_encoder_cache import TextEncoderCache
@@ -59,10 +60,9 @@ def _prepare(img, txtlen, patch, txtmask):
     imgids[..., 1] = torch.arange(h_, device=img.device)[:, None]
     imgids[..., 2] = torch.arange(w_, device=img.device)[None, :]
     imgpos = repeat(imgids, "h w three -> b (h w) three", b=b, three=3)
-    imgmask = torch.ones(b, h_ * w_, device=img.device, dtype=torch.bool)
     img = rearrange(img, "b c (h ph) (w pw) -> b (h w) (c ph pw)", ph=patch, pw=patch)
     txtpos = torch.zeros(b, txtlen, 3, device=img.device)
-    mask = torch.cat((txtmask, imgmask), dim=1)
+    mask = None if txtmask is None else torch.cat((txtmask, txtmask.new_ones(b, h_ * w_)), dim=1)
     pos = torch.cat((txtpos, imgpos), dim=1)
     return img, pos, mask
 
@@ -129,31 +129,42 @@ class Qwen3VLConditioner(torch.nn.Module):
         return input_ids, mask, position_ids, prefix_idx, inputs
 
     @torch.inference_mode()
-    def forward(self, text: list[str], device, images=None):
+    def forward(self, texts: list[list[str]], device, images=None):
+        """(hidden states, mask) of each batch of prompts, or None when interrupted: the images once, then the text layers for every batch."""
         self.qwen.language_model._interrupt = getattr(self, "_interrupt", False)
         if getattr(self, "_interrupt", False):
-            return None, None
-        input_ids, mask, position_ids, prefix_idx, inputs = self._tokenize(text, device=device, images=images)
-        inputs_embeds = visual_pos_masks = deepstack_visual_embeds = None
-        if images is not None:
-            image_grid_thw = inputs["image_grid_thw"]
-            image_embeds, deepstack_visual_embeds = self.qwen.visual(inputs["pixel_values"].to(self.qwen.visual.dtype), grid_thw=image_grid_thw)
-            inputs_embeds = self.qwen.language_model.embed_tokens(input_ids)
-            visual_pos_masks = input_ids == self.qwen.config.image_token_id
-            inputs_embeds = inputs_embeds.masked_scatter(visual_pos_masks.unsqueeze(-1).expand_as(inputs_embeds), image_embeds.to(inputs_embeds.dtype))
-            position_ids, _ = self.qwen.get_rope_index(input_ids, image_grid_thw=image_grid_thw, attention_mask=mask)
+            return None
+        tokenized = [self._tokenize(text, device=device, images=images) for text in texts]
         selected_layers = [layer_idx - 1 for layer_idx in self.select_layers]
-        with text_encoding_progress(self.qwen.language_model.layers, prompt_count=len(text)):
-            states = self.qwen.language_model(input_ids=None if inputs_embeds is not None else input_ids, inputs_embeds=inputs_embeds, attention_mask=mask, position_ids=position_ids, use_cache=False, visual_pos_masks=visual_pos_masks, deepstack_visual_embeds=deepstack_visual_embeds, return_mid_results_layers=selected_layers)
-        if states.last_hidden_state is None:
-            return None, None
-        mid_results = states.mid_results
-        hiddens = torch.stack(mid_results, dim=2)
-        states.mid_results = None
-        del mid_results, states
-        hiddens = hiddens[:, prefix_idx:]
-        mask = mask[:, prefix_idx:]
-        return hiddens, mask
+        image_embeds = deepstack = None
+        if images is not None:
+            inputs = tokenized[0][-1]
+            image_grid_thw = inputs["image_grid_thw"][:len(images)]
+            pixel_values = inputs["pixel_values"][:int(image_grid_thw.prod(-1).sum())]
+            image_embeds, deepstack = self.qwen.visual(pixel_values.to(self.qwen.visual.dtype), grid_thw=image_grid_thw)
+            del inputs, pixel_values
+        prompts = []
+        for text, (input_ids, mask, position_ids, _, inputs) in zip(texts, tokenized):
+            prompt = {"input_ids": input_ids, "attention_mask": mask, "position_ids": position_ids, "use_cache": False, "return_mid_results_layers": selected_layers}
+            if images is not None:  # every prompt of the batch has the same images
+                inputs_embeds = self.qwen.language_model.embed_tokens(input_ids)
+                visual_pos_masks = input_ids == self.qwen.config.image_token_id
+                inputs_embeds = inputs_embeds.masked_scatter(visual_pos_masks.unsqueeze(-1).expand_as(inputs_embeds), image_embeds.to(inputs_embeds.dtype).repeat(len(text), 1))
+                position_ids, _ = self.qwen.get_rope_index(input_ids, image_grid_thw=inputs["image_grid_thw"], attention_mask=mask)
+                prompt.update(input_ids=None, inputs_embeds=[inputs_embeds], position_ids=position_ids, visual_pos_masks=visual_pos_masks, deepstack_visual_embeds=[value.repeat(len(text), 1) for value in deepstack])
+                del inputs_embeds
+            prompts.append(prompt)
+        masks, prefix_idx = [values[1] for values in tokenized], tokenized[0][3]
+        del tokenized, image_embeds, deepstack
+        with text_encoding_progress(self.qwen.language_model.layers, prompt_count=sum(map(len, texts)), calls=len(texts)):
+            outputs = self.qwen.language_model(prompts=prompts)
+        if any(states.last_hidden_state is None for states in outputs):
+            return None
+        results = []
+        for states, mask in zip(outputs, masks):
+            results.append((torch.stack(states.mid_results, dim=2)[:, prefix_idx:], mask[:, prefix_idx:]))
+            states.mid_results = None
+        return results
 
 
 class _TextEncodingInterrupted(Exception):
@@ -181,7 +192,9 @@ class Krea2Pipeline:
         self.transformer = transformer
         self.vae = vae
         self.encoder = encoder
-        self.text_encoder_cache = TextEncoderCache()
+        # an entry keeps 12 encoder layers over the 512 padded tokens (~31 MB): the padding rows stay, as they still shape SageAttention's
+        # key quantization; the default 100 MB would hold 3 prompts
+        self.text_encoder_cache = TextEncoderCache(max_size_mb=512)
         self.dtype = dtype
         self.compression = 8
         self.channels = 16
@@ -247,27 +260,29 @@ class Krea2Pipeline:
         image = image.convert("RGB").resize((width, height), resample=Image.Resampling.LANCZOS)
         return convert_image_to_tensor(image).add(1).mul(127.5).round().clamp(0, 255).to(torch.uint8).unsqueeze(0)
 
-    def _encode_prompts(self, prompts, device, dtype, images=None):
+    def _encode_prompts(self, batches, device, dtype, images=None):
+        """(hidden states, mask) of each batch of prompts, in one pass over the encoder, or None when interrupted."""
         self.encoder._interrupt = self._interrupt
         self.encoder.qwen.language_model._interrupt = self._interrupt
 
-        def encode_fn(prompt_batch):
-            hiddens, masks = self.encoder(prompt_batch, device=device, images=images)
-            if hiddens is None:
+        def encode(batches):
+            encoded = self.encoder(batches, device=device, images=images)
+            if encoded is None:
                 raise _TextEncodingInterrupted
-            return [(hiddens[i], masks[i]) for i in range(len(prompt_batch))]
+            return encoded
 
         try:
             if images is None:
+                prompts = [prompt for batch in batches for prompt in batch]
                 cache_keys = [(self.encoder.max_length, tuple(self.encoder.select_layers), prompt) for prompt in prompts]
-                encoded = self.text_encoder_cache.encode(encode_fn, prompts, device=device, cache_keys=cache_keys)
+                encode_fn = lambda prompts: [(hiddens[0], masks[0]) for hiddens, masks in encode([[prompt] for prompt in prompts])]
+                encoded = iter(self.text_encoder_cache.encode(encode_fn, prompts, device=device, cache_keys=cache_keys, parallel=True))
+                encoded = [[torch.stack(values) for values in zip(*(next(encoded) for _ in batch))] for batch in batches]
             else:
-                encoded = encode_fn(prompts)
+                encoded = encode(batches)
         except _TextEncodingInterrupted:
-            return None, None
-        hiddens = torch.stack([item[0] for item in encoded], dim=0).to(device=device, dtype=dtype, non_blocking=True)
-        masks = torch.stack([item[1] for item in encoded], dim=0).to(device=device, non_blocking=True)
-        return hiddens, masks
+            return None
+        return [(hiddens.to(device=device, dtype=dtype, non_blocking=True), masks.to(device=device, non_blocking=True)) for hiddens, masks in encoded]
 
     @torch.inference_mode()
     def __call__(
@@ -329,27 +344,27 @@ class Krea2Pipeline:
         cache_keys = [(self.encoder.max_length, tuple(self.encoder.select_layers), p) for p in pending_prompts]
         prompt_count = len(pending_prompts) if grounding_images is not None else sum(k not in self.text_encoder_cache._entries for k in dict.fromkeys(cache_keys))
         with text_encoding_prompts(prompt_count):
-            txt, txtmask = self._encode_prompts(prompts, device, dtype, images=grounding_images)
-            if txt is None:
-                return None
             cfg = guidance > 0
+            encoded = self._encode_prompts([prompts, negative_prompts] if cfg or float(NAG_scale) > 1.0 else [prompts], device, dtype, images=grounding_images)
+            if encoded is None:
+                return None
+            txt, txtmask = encoded[0]
             true_cfg_scale = guidance + 1.0 if cfg else 1.0
             NAG = None
             nagtxt = nagtxtmask = None
-            context_len = txt.shape[1]
             if float(NAG_scale) > 1.0 and not cfg:
-                nagtxt, nagtxtmask = self._encode_prompts(negative_prompts, device, dtype, images=grounding_images)
-                if nagtxt is None:
-                    return None
+                nagtxt, nagtxtmask = encoded[1]
                 context_len = max(txt.shape[1], nagtxt.shape[1])
                 txtmask = torch.cat((txtmask, txtmask.new_zeros(txtmask.shape[0], context_len - txtmask.shape[1])), dim=1)
                 nagtxtmask = torch.cat((nagtxtmask, nagtxtmask.new_zeros(nagtxtmask.shape[0], context_len - nagtxtmask.shape[1])), dim=1)
                 NAG = {"scale": float(NAG_scale), "tau": float(NAG_tau), "alpha": float(NAG_alpha), "cap_embed_len": context_len, "prefix_len": 0}
+            else:
+                txt, txtmask = compact_prompt_padding(txt, txtmask)
+                context_len = txt.shape[1]
             x, pos, mask = _prepare(noise, context_len, patch, txtmask)
             if cfg:
-                untxt, untxtmask = self._encode_prompts(negative_prompts, device, dtype, images=grounding_images)
-                if untxt is None:
-                    return None
+                untxt, untxtmask = encoded[1]
+                untxt, untxtmask = compact_prompt_padding(untxt, untxtmask)
                 _, unpos, unmask = _prepare(noise, untxt.shape[1], patch, untxtmask)
         x1 = (256 // align) ** 2
         x2 = (1280 // align) ** 2
@@ -371,12 +386,15 @@ class Krea2Pipeline:
                 ref_pos[..., 1] = (torch.arange(grid_h, device=device) + offset_h).view(-1, 1).expand(grid_h, grid_w).reshape(-1)
                 ref_pos[..., 2] = (torch.arange(grid_w, device=device) + offset_w).view(1, -1).expand(grid_h, grid_w).reshape(-1)
                 reference_positions.append(ref_pos)
-                reference_masks.append(torch.ones(batch_size, grid_h * grid_w, device=device, dtype=torch.bool))
+                if mask is not None or (cfg and unmask is not None):
+                    reference_masks.append(torch.ones(batch_size, grid_h * grid_w, device=device, dtype=torch.bool))
             pos = torch.cat([pos[:, :context_len]] + reference_positions + [pos[:, context_len:]], dim=1)
-            mask = torch.cat([mask[:, :context_len]] + reference_masks + [mask[:, context_len:]], dim=1)
+            if mask is not None:
+                mask = torch.cat([mask[:, :context_len]] + reference_masks + [mask[:, context_len:]], dim=1)
             if cfg:
                 unpos = torch.cat([unpos[:, :untxt.shape[1]]] + reference_positions + [unpos[:, untxt.shape[1]:]], dim=1)
-                unmask = torch.cat([unmask[:, :untxt.shape[1]]] + reference_masks + [unmask[:, untxt.shape[1]:]], dim=1)
+                if unmask is not None:
+                    unmask = torch.cat([unmask[:, :untxt.shape[1]]] + reference_masks + [unmask[:, untxt.shape[1]:]], dim=1)
         if NAG is not None:
             NAG["query_start"] = context_len + sum(tokens.shape[1] for tokens in reference_tokens)
             NAG["query_end"] = NAG["query_start"] + img.shape[1]
@@ -410,7 +428,7 @@ class Krea2Pipeline:
                 image_mask_rebuilt = torch.maximum(image_mask_rebuilt, outpainting_mask_rebuilt)
             randn = x.clone()
             if model_mode_int in (2, 3, 4, 5):
-                from shared.inpainting.lanpaint import LanPaint
+                from shared.lanpaint import LanPaint
 
                 lanpaint_steps = {2: 2, 3: 5, 4: 10, 5: 15}.get(model_mode_int, 5)
                 lanpaint_proc = LanPaint(NSteps=lanpaint_steps, Lambda=16.0, StepSize=0.2, Beta=1.0, Friction=15.0, IS_FLUX=False, IS_FLOW=True, overdamped_fallback=True)
@@ -539,7 +557,7 @@ class Krea2Pipeline:
             source_pixels = self._image_to_cpu_uint8(source_image, width, height).to(decoded.device, torch.float32)
             mask_pixels = image_mask_rebuilt.to(decoded.device, torch.float32)
             if lanpaint_proc is not None:
-                from shared.inpainting.lanpaint import blend_images_with_mask
+                from shared.lanpaint import blend_images_with_mask
 
                 if outpainting_mask is not None:
                     blend_pad = 4
@@ -668,7 +686,7 @@ def _build_krea2_text_encoder_preprocessor(text_config):
     return preprocess_state_dict
 
 
-def _load_text_encoder(text_encoder_filename, config_path, dtype, with_vision=False, vision_encoder_filename=None):
+def _load_text_encoder(text_encoder_filename, config_path, dtype, with_vision=False):
     register_qwen3_vl_config()
     config = Qwen3VLConfig.from_json_file(config_path)
     with init_empty_weights(include_buffers=True):
@@ -683,12 +701,11 @@ def _load_text_encoder(text_encoder_filename, config_path, dtype, with_vision=Fa
         default_dtype=dtype,
         preprocess_sd=_build_krea2_text_encoder_preprocessor(config.text_config),
     )
-    if with_vision:
-        if vision_encoder_filename is None:
-            raise ValueError("Krea2 edit requires a standalone Qwen3-VL vision encoder checkpoint.")
+    runtime.lookup_on_cpu(text_encoder.language_model.embed_tokens)  # the 0.7 GB token table stays in RAM: mmgp looks up the prompt's rows on the CPU
+    if with_vision:  # the shared checkpoint holds the vision tower beside the language model
         offload.load_model_data(
             text_encoder.visual,
-            vision_encoder_filename,
+            text_encoder_filename,
             modelPrefix="visual",
             writable_tensors=False,
             default_dtype=dtype,
@@ -724,22 +741,13 @@ class model_factory:
         text_encoder_folder = model_def["text_encoder_folder"]
         text_encoder_config_path = fl.locate_file(os.path.join(text_encoder_folder, "config.json"))
         edit = base_model_type in ("krea2_raw_edit", "krea2_turbo_edit")
-        vision_encoder_filename = None
-        if edit:
-            vision_encoder_filename = fl.locate_file(model_def["vision_encoder_filename"])
-        text_encoder = _load_text_encoder(
-            text_encoder_filename,
-            text_encoder_config_path,
-            dtype,
-            with_vision=edit,
-            vision_encoder_filename=vision_encoder_filename,
-        )
+        text_encoder = _load_text_encoder(text_encoder_filename, text_encoder_config_path, dtype, with_vision=edit)
         tokenizer_config = fl.locate_file(os.path.join(text_encoder_folder, "tokenizer_config.json"))
         fl.locate_file(os.path.join(text_encoder_folder, "tokenizer.json"))
         fl.locate_file(os.path.join(text_encoder_folder, "chat_template.jinja"))
         tokenizer_path = os.path.dirname(tokenizer_config)
         tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, max_length=512, trust_remote_code=True, extra_special_tokens={})
-        image_processor = Qwen2VLImageProcessorFast.from_pretrained(tokenizer_path)
+        image_processor = Qwen2VLImageProcessorFast.from_pretrained(fl.locate_file(os.path.join(text_encoder_folder, "preprocessor_config.json")))  # located per file: a same-named folder in another checkpoint root must not shadow it
         processor = Krea2Qwen3VLProcessor(image_processor, tokenizer)
         vae = load_vae(model_def, VAE_upsampling)
         self.pipeline = Krea2Pipeline(transformer, vae, Qwen3VLConditioner(text_encoder, tokenizer, processor), dtype=dtype)

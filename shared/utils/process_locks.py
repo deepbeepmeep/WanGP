@@ -1,6 +1,8 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 import time
 import threading
 import torch
+from shared.utils.generation_state import set_generation_state
 
 gen_lock = threading.Lock()
 _MAIN_PROCESS_RUNNING_KEY = "main_process_running"
@@ -25,6 +27,11 @@ def set_main_generation_running(state, running):
             gen[_MAIN_PROCESS_RUNNING_KEY] = True
         else:
             gen.pop(_MAIN_PROCESS_RUNNING_KEY, None)
+
+def main_generation_running(state):
+    gen = get_gen_info(state)
+    with gen_lock:
+        return _main_generation_active_locked(gen)
 
 def any_GPU_process_running(state, process_id, ignore_main = False, *, wait_for_lock = False):
     gen = get_gen_info(state)
@@ -108,6 +115,7 @@ def force_release_GPU_resident(state, process_id):
 
 
 def acquire_main_GPU_ressources(state):
+    """Claim the GPU for the main generation. False when the user aborts while another process holds it."""
     gen = get_gen_info(state)
     release_actions = []
     waiting_on = None
@@ -116,18 +124,21 @@ def acquire_main_GPU_ressources(state):
             process_status = gen.get("process_status", None)
             if process_status is None or process_status == "process:main":
                 release_actions = _collect_resident_release_actions_locked(gen, requester_id="main")
-                gen["process_status"] = "process:main"
+                set_generation_state(gen, process_status="process:main")
                 break
+            if gen.get("abort", False):
+                return False
             if process_status != waiting_on:
                 process_id = process_status.split(":", 1)[1]
-                process_name = gen[_PROCESS_NAMES_KEY][process_id]
-                gen["status"] = f"Media generation is waiting for {process_name} to release GPU resources..."
+                wait_msg = f"Media generation is waiting for {gen[_PROCESS_NAMES_KEY][process_id]} to release GPU resources..."
                 waiting_on = process_status
+            set_generation_state(gen, status=wait_msg)  # restores it when a queued status message has replaced it
         time.sleep(0.1)
     _run_release_actions(release_actions)
     if torch.cuda.is_available():
         torch.cuda.synchronize()
-    
+    return True
+
 def try_acquire_GPU_ressources(state, process_id, process_name):
     """Atomically claim an idle GPU, without suspending an active generation."""
     gen = get_gen_info(state)
@@ -138,14 +149,16 @@ def try_acquire_GPU_ressources(state, process_id, process_name):
         release_actions = _collect_resident_release_actions_locked(gen, requester_id=process_id)
         gen.setdefault("process_hierarchy", {})[process_id] = None
         gen.setdefault(_PROCESS_NAMES_KEY, {})[process_id] = process_name
-        gen["process_status"] = "process:" + process_id
+        set_generation_state(gen, process_status="process:" + process_id)
     _run_release_actions(release_actions)
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     return True
 
 
-def acquire_GPU_ressources(state, process_id, process_name, gr = None, custom_pause_msg = None, custom_wait_msg = None):
+def acquire_GPU_ressources(state, process_id, process_name, gr = None, custom_pause_msg = None, custom_wait_msg = None, parks = False):
+    """parks: a generation running suspends at its next step with its models parked (their VRAM is reclaimed only as this process
+    allocates it, see mmgp offload.park) rather than unloaded; for processes whose VRAM goes through PyTorch's allocator."""
     gen = get_gen_info(state)
     original_process_status = None
     release_actions = []
@@ -162,27 +175,29 @@ def acquire_GPU_ressources(state, process_id, process_name, gr = None, custom_pa
             process_names[process_id] = process_name
 
             process_status = gen.get("process_status", None)
-            if process_status is None:
+            if process_status in (None, "process:deepy_summon"):
+                # The media checkpoint stays suspended across the turn's GPU tools.
                 _drop_gpu_resident_locked(gen, process_id)
-                original_process_status = None
+                process_hierarchy[process_id] = process_status
                 release_actions = _collect_resident_release_actions_locked(gen, requester_id=process_id)
-                gen["process_status"] = "process:" + process_id
+                set_generation_state(gen, process_status="process:" + process_id)
                 break
             elif process_status == "request:" + process_id and not _main_generation_active_locked(gen):
                 _drop_gpu_resident_locked(gen, process_id)
                 original_process_status = None
                 release_actions = _collect_resident_release_actions_locked(gen, requester_id=process_id)
-                gen["process_status"] = "process:" + process_id
+                set_generation_state(gen, process_status="process:" + process_id)
                 break
             elif process_status == "process:main":
                 if not _main_generation_active_locked(gen):
                     _drop_gpu_resident_locked(gen, process_id)
                     original_process_status = None
                     release_actions = _collect_resident_release_actions_locked(gen, requester_id=process_id)
-                    gen["process_status"] = "process:" + process_id
+                    set_generation_state(gen, process_status="process:" + process_id)
                     break
                 original_process_status = process_status
-                gen["process_status"] = "request:" + process_id
+                gen["park_request"] = parks
+                set_generation_state(gen, process_status="request:" + process_id)
 
                 gen["pause_msg"] = custom_pause_msg if custom_pause_msg is not None else f"Generation Suspended while using {process_name}" 
                 break
@@ -204,7 +219,7 @@ def acquire_GPU_ressources(state, process_id, process_name, gr = None, custom_pa
                     break
                 if process_status is None or (process_status == "request:" + process_id and not _main_generation_active_locked(gen)):
                     # handle case when main process has finished at some point in between the last check and now
-                    gen["process_status"] = "process:" + process_id
+                    set_generation_state(gen, process_status="process:" + process_id)
                     break
 
             total_wait += wait_time
@@ -218,7 +233,7 @@ def acquire_GPU_ressources(state, process_id, process_name, gr = None, custom_pa
             time.sleep(wait_time)
 
     with gen_lock:
-        process_hierarchy[process_id] = original_process_status
+        process_hierarchy.setdefault(process_id, original_process_status)
     if torch.cuda.is_available():
         torch.cuda.synchronize()
 
@@ -239,5 +254,5 @@ def release_GPU_ressources(state, process_id, keep_resident = False, process_nam
         restore_status = process_hierarchy.pop(process_id, None)
         if restore_status == "process:main" and not _main_generation_active_locked(gen):
             restore_status = None
-        gen["process_status"] = restore_status
+        set_generation_state(gen, process_status=restore_status)
         gen.get(_PROCESS_NAMES_KEY, {}).pop(process_id, None)

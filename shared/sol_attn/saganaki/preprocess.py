@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Bundled from ComfyUI-sol-attn v0.6.2 (commit 930a4d6).
+# Modifications Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Block summaries and routing thresholds shared by all forward kernels.
 
 Loads use plain pointers with explicit strides: TensorDescriptor emulation on
@@ -21,14 +22,14 @@ HEAD_DIM = 128
 THRESHOLD_GROUP_SIZE = 64
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['T', 's_b', 's_t', 's_h', 'N', 'H'], do_not_specialize_on_alignment=['T', 's_b', 's_t', 's_h', 'N', 'H'])
 def _reduce_kc_kernel(
     k_ptr,
     kc,
     T,
     s_b, s_t, s_h,
-    H: tl.constexpr,
-    N: tl.constexpr,
+    H,
+    N,
     D: tl.constexpr,
     BLOCK: tl.constexpr,
     TILE_D: tl.constexpr,
@@ -57,15 +58,15 @@ def _reduce_kc_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['T', 's_b', 's_t', 's_h', 'N', 'H'], do_not_specialize_on_alignment=['T', 's_b', 's_t', 's_h', 'N', 'H'])
 def _reduce_vc_kernel(
     v_ptr,
     vc,
     vamax,
     T,
     s_b, s_t, s_h,
-    H: tl.constexpr,
-    N: tl.constexpr,
+    H,
+    N,
     D: tl.constexpr,
     BLOCK: tl.constexpr,
     TILE_D: tl.constexpr,
@@ -100,13 +101,13 @@ def _reduce_vc_kernel(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['N', 'H'], do_not_specialize_on_alignment=['N', 'H'])
 def _reduce_kc_stats_kernel(
     kc_ptr,
     kc_mean,
     kc_var_diag,
-    H: tl.constexpr,
-    N: tl.constexpr,
+    H,
+    N,
     D: tl.constexpr,
     TILE_D: tl.constexpr,
     GROUP: tl.constexpr,
@@ -143,7 +144,7 @@ def _reduce_kc_stats_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['T', 's_b', 's_t', 's_h', 'N', 'H'], do_not_specialize_on_alignment=['T', 's_b', 's_t', 's_h', 'N', 'H'])
 def _diag_threshold_kernel(
     q_ptr,
     kc_mean,
@@ -152,8 +153,8 @@ def _diag_threshold_kernel(
     softmax_scale,
     T,
     s_b, s_t, s_h,
-    H: tl.constexpr,
-    N: tl.constexpr,
+    H,
+    N,
     D: tl.constexpr,
     BLOCK: tl.constexpr,
     TILE_D: tl.constexpr,
@@ -194,14 +195,14 @@ def _diag_threshold_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['T', 's_b', 's_t', 's_h', 'N', 'H'], do_not_specialize_on_alignment=['T', 's_b', 's_t', 's_h', 'N', 'H'])
 def _pool_query_kernel(
     q_ptr,
     q_bar,
     T,
     s_b, s_t, s_h,
-    H: tl.constexpr,
-    N: tl.constexpr,
+    H,
+    N,
     D: tl.constexpr,
     BLOCK: tl.constexpr,
     TILE_D: tl.constexpr,
@@ -225,15 +226,15 @@ def _pool_query_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['N', 'H'], do_not_specialize_on_alignment=['N', 'H'])
 def _exact_fused_threshold_kernel(
     q_bar,
     kc_mean,
     kc_second_moment,
     global_threshold,
     softmax_scale,
-    H: tl.constexpr,
-    N: tl.constexpr,
+    H,
+    N,
     D: tl.constexpr,
     BLOCK_M: tl.constexpr,
     TILE_D: tl.constexpr,
@@ -565,3 +566,7 @@ def prepare(
 
 
 __all__ = ["prepare", "prepare_int8_kv"]
+
+
+from shared.kernels.triton_compilation_log import install_triton_compilation_logger
+install_triton_compilation_logger()

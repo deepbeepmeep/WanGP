@@ -1,0 +1,12 @@
+{
+    "image_mode": 0,
+    "video_length": 330,
+    "num_inference_steps": 2,
+    "guidance_scale": 1,
+    "resolution": "480x832",
+    "prompt_enhancer": "",
+    "model_type": "wearact",
+    "prompt": "Dress the person in the garment shown in [image1]. Preserve their movements and the background.",
+    "video_prompt_type": "UVI",
+    "type": "WearAct 480p 5B"
+}

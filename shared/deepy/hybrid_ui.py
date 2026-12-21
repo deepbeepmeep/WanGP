@@ -1,3 +1,4 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Gradio view adapters for the shared Deepy service."""
 from __future__ import annotations
 
@@ -10,8 +11,19 @@ from shared.deepy import ui_settings
 from shared.deepy.errors import DeepyBusy
 from shared.gradio.form_sync import GradioForm
 from shared.gradio.gallery_frames import bind_gallery_frames
+from shared.gradio.gallery_snapshots import bind_gallery_snapshots
+from shared.gradio.gradio_media_response_patch import allow_listed_media
 from shared.utils.form_sync import Saved
+from shared.utils.gallery_sources import GALLERY_SOURCES, STRIP_SOURCES
 from shared.utils.gallery_view import gallery_offset, gallery_window
+
+
+def bind_generation_state(tab_id, status, pause, resume):
+    """Apply the ordered shared stream locally, with no status HTTP requests."""
+    elem_id = f'wangp-generation-state-{tab_id}'
+    trigger = gr.Textbox(visible=False, elem_id=elem_id)
+    trigger.input(fn=None, inputs=[trigger], outputs=[status, pause, resume], js='() => window.WanGPGenerationState.updates()', queue=False, show_progress='hidden', trigger_mode='always_last', api_name=False)
+    gr.context.Context.root_block.load(fn=None, js=f'() => window.WanGPGenerationState.register({json.dumps(elem_id)})')
 
 
 def bind_workspace_extract(service, state, validate_prompt, prompt_inputs, save_inputs, save_values, use_settings, outputs):
@@ -31,8 +43,8 @@ def bind_workspace_extract(service, state, validate_prompt, prompt_inputs, save_
                     if selection.revision != viewer._catalog(selection.source)['revision']:
                         raise ValueError('The gallery changed. Reopen the workspace manager and select the media again.')
                 # use_settings acquires the same non-reentrant gallery lock itself.
-                # The original action reads the full lists from state; audio still needs a packed input.
-                return use_settings(state_value, '[]' if selection.source == 'audio' else [], entry['index'], selection.source)
+                # The original action reads the full lists from state; strip galleries still need a packed input.
+                return use_settings(state_value, [] if selection.source == 'video' else '[]', entry['index'], selection.source)
         except ValueError as exc:
             raise gr.Error(str(exc)) from exc
 
@@ -41,8 +53,10 @@ def bind_workspace_extract(service, state, validate_prompt, prompt_inputs, save_
     ).then(extract, inputs=[trigger, state], outputs=outputs, show_progress='hidden')
 
 
-def bind_gallery_sync(service, state, render_gallery, outputs, *, gallery, main):
+def bind_gallery_sync(service, state, render_gallery, outputs, *, gallery, strip_states, main):
+    """`strip_states`: the 3 state components (paths, selected, refresh) of each strip gallery, in STRIP_SOURCES order."""
     bind_gallery_frames(service)
+    bind_gallery_snapshots(service)
     gr.HTML('<span data-deepy-hybrid="/deepy/"></span>', visible=False)
     error = gr.Textbox(visible=False, elem_id='deepy_hybrid_error')
 
@@ -61,7 +75,12 @@ def bind_gallery_sync(service, state, render_gallery, outputs, *, gallery, main)
     revision = gr.Number(-1, visible=False, precision=0)
     restored = gr.Textbox(visible=False)
     view = gr.Textbox(visible=False, elem_id='wangp-gallery-view')
+    # Set by the page when its gallery shows other files than its view lists.
+    stale = gr.Textbox(visible=False, elem_id='wangp-gallery-stale')
     interaction = gr.Textbox(visible=False, elem_id='wangp-gallery-interaction')
+    # The media the shared selection shows: changes once that selection is applied, so the media information is
+    # written by its change (returned to the caller) rather than by page events racing the gesture's message.
+    selection = gr.Textbox(visible=False)
 
     def select(payload, state_value):
         payload = json.loads(payload)
@@ -75,44 +94,56 @@ def bind_gallery_sync(service, state, render_gallery, outputs, *, gallery, main)
 
     interaction.input(select, inputs=[interaction, state], outputs=None, queue=False, show_progress='hidden', trigger_mode='always_last')
 
-    def refresh(state_value, seen, previous_restoration, previous_view):
+    def refresh(state_value, seen, previous_restoration, previous_view, stale_view=''):
         with service._mutation_lock:
             # A page can outlive its Gradio state after a server restart. Its
             # previous revision and gesture counter then belong to another session.
             session = state_value.setdefault('gallery_interaction_id', uuid.uuid4().hex)
-            previous = json.loads(previous_view) if previous_view else {}
+            # A gallery value written by another response leaves the view stale: render everything again.
+            previous = json.loads(previous_view) if previous_view and not stale_view else {}
             same_session = previous.get('session') == session
             current = service.gallery_revision
             restoration = json.dumps(service._restoration)
             if same_session and seen == current and previous_restoration == restoration:
-                return *((gr.update(),) * len(outputs)), current, restoration, gr.update()
+                return *((gr.update(),) * len(outputs)), current, restoration, gr.update(), gr.update()
             updates = list(render_gallery(state_value))
             gen = state_value['gen']
             limit = service._deps.get_server_config()['clear_file_list']
             video, selected, video_offset = gallery_window(gen['file_list'], gen['selected'], limit, keep_selected=True)
             if video_offset != gallery_offset(len(gen['file_list']), limit):
+                allow_listed_media(video)
                 updates[outputs.index(gallery)] = gr.update(value=video, selected_index=selected)
-            audio, _, audio_offset = gallery_window(gen['audio_file_list'], gen['audio_selected'], limit)
-            gallery_view = {'session': session, 'workspace': service.workspace_id, 'video': video, 'audio': audio, 'video_offset': video_offset, 'audio_offset': audio_offset, 'selected': selected, 'audio_selected': gen['audio_selected']}
+            gallery_view = {'session': session, 'revision': current, 'workspace': service.workspace_id, 'sources': [{'id': source.id, 'label': source.tab_label} for source in GALLERY_SOURCES], 'video': video, 'video_offset': video_offset, 'selected': selected}
+            for source in STRIP_SOURCES:
+                gallery_view[source.id], _, gallery_view[source.id + '_offset'] = gallery_window(gen[source.files_key], gen[source.selected_key], limit)
+                gallery_view[source.id + '_selected'] = gen[source.selected_key]
             gallery_view['gallery_sequence'] = state_value.get('gallery_interaction_sequence', 0)
             if same_session and previous.get('workspace') == gallery_view['workspace']:
                 # Selection does not change the files. Avoid Gallery.postprocess
-                # and an audio render on every visual thumbnail click.
+                # and a strip gallery render on every visual thumbnail click.
                 if previous.get('video') == video:
                     updates[outputs.index(gallery)] = gr.update(selected_index=selected)
-                if all(previous.get(key) == gallery_view[key] for key in ('audio', 'audio_offset', 'audio_selected')):
-                    updates[4:7] = [gr.skip()] * 3
-            return *updates, current, restoration, json.dumps(gallery_view)
+                for number, source in enumerate(STRIP_SOURCES):
+                    if all(previous.get(key) == gallery_view[key] for key in (source.id, source.id + '_offset', source.id + '_selected')):
+                        start = outputs.index(strip_states[3 * number])
+                        updates[start:start + 3] = [gr.skip()] * 3
+            shown = {key: value for key, value in gallery_view.items() if key not in ('revision', 'gallery_sequence')}
+            return *updates, current, restoration, json.dumps(gallery_view), json.dumps({**shown, 'source': gen['current_gallery_source']})
 
     # The patched Gallery applies explicit indices with the value, including its
     # first population. A second response can restore an already obsolete index.
-    gr.on([main.load, trigger.click], refresh, inputs=[state, revision, restored, view], outputs=[*outputs, revision, restored, view], queue=False, show_progress='hidden', trigger_mode='always_last').success(fn=None, inputs=[restored, revision], outputs=None, js='(payload, revision) => window.__wangpAssistantChatNS.galleryRestored?.(JSON.parse(payload), revision)')
+    # The transport's initial snapshot also requests the first view. A separate
+    # load request could race it before Gradio marks either request as pending.
+    refreshed = trigger.click(refresh, inputs=[state, revision, restored, view, stale], outputs=[*outputs, revision, restored, view, selection], queue=False, show_progress='hidden', trigger_mode='always_last')
+    refreshed.success(fn=None, inputs=[restored, revision], outputs=None, js='(payload, revision) => window.__wangpAssistantChatNS.galleryRestored?.(JSON.parse(payload), revision)')
+    refreshed.then(fn=None, inputs=None, outputs=None, js='() => window.__wangpAssistantChatNS.galleryRefreshFinished?.()')
 
     # Reuse the existing preview renderer without requiring a generation request
     # in this page. New/reconnected pages also read the current shared preview.
     [preview] = [fn for fn in main.fns.values() if fn.name == 'refresh_preview' and fn.inputs == [state]]
     preview_trigger = gr.Button(visible=False, elem_id='deepy_hybrid_preview_sync')
     gr.on([main.load, preview_trigger.click], preview.fn, inputs=preview.inputs, outputs=preview.outputs, queue=False, show_progress='hidden', trigger_mode='always_last')
+    return selection
 
 
 def bind_settings_sync(service, state, ui, dropdown_updates, catalog_event, preference_view):
@@ -120,8 +151,8 @@ def bind_settings_sync(service, state, ui, dropdown_updates, catalog_event, pref
     revision = gr.State(-1)
     props = [ui.compact_actions, ui.auto_cancel_queue_tasks, ui.separate_requests_with_empty_line, ui.use_template_properties, ui.model_speed, ui.model_size, ui.override_height, ui.override_width, ui.override_num_frames, ui.override_audio_duration, ui.override_seed]
     keys = ['compact_actions', 'auto_cancel_queue_tasks', 'separate_requests_with_empty_line', 'use_template_properties', 'model_speed', 'model_size', 'height', 'width', 'num_frames', 'audio_duration', 'seed']
-    tools = [ui.default_video_generator, ui.default_video_with_speech, ui.default_image_generator, ui.default_image_editor, ui.default_song, ui.default_with_refs, ui.default_speech_from_description, ui.default_speech_from_sample]
-    tool_keys = ['video_generator_variant', 'video_with_speech_variant', 'image_generator_variant', 'image_editor_variant', 'song_variant', 'with_refs_variant', 'speech_from_description_variant', 'speech_from_sample_variant']
+    tools = [control.dropdown for control in ui.template_controls]
+    tool_keys = [ui_settings.TEMPLATE_TOOL_UI_KEY[control.tool_name] for control in ui.template_controls]
     preference_keys = ['multi_session', 'gallery_media_mode']
     all_keys = keys + tool_keys + preference_keys
     components = [*props, *tools, ui.multi_session, ui.session_gallery_media_mode]
@@ -144,7 +175,7 @@ def bind_settings_sync(service, state, ui, dropdown_updates, catalog_event, pref
         current = service.settings_revision
         if seen == current:
             return *((gr.update(),) * len(outputs)), current
-        _, sessions = catalog_event(service._session.storage_session_id, service._deps.controller.multi_session_enabled())
+        _, sessions = catalog_event(service._session.storage_session_id, service._deps.controller.multi_session_enabled(), service._session)
         service.forms.refresh('deepy-gradio')
         return sessions, gr.update(value='New' if service._deps.controller.multi_session_enabled() else 'Reset'), current
 

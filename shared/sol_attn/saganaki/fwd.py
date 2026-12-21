@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Bundled from ComfyUI-sol-attn v0.6.2 (commit 930a4d6).
+# Modifications Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Triton Sol-Attn reference."""
 
 import torch
 import triton
+from shared.kernels.triton_autotune import model_autotune
 import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
@@ -30,15 +32,16 @@ def _lean_do_bench(fn, quantiles=None, **kwargs):
         driver.get_empty_cache_for_benchmark = original
 
 
-def _tuned(configs):
-    # cache_results / do_bench are not available on older Triton; probe once.
+def _tuned(configs, restore_value=None):
+    # cache_results / do_bench are not available on older Triton; probe once. restore_value: arguments a launch may overwrite and
+    # also read (an output written into its own input): saved and restored around each benchmark launch while tuning.
     extras = {}
     try:
-        triton.autotune(configs=[], key=["_probe"], cache_results=True, do_bench=None)
+        model_autotune(configs=[], key=["_probe"], cache_results=True, do_bench=None)
         extras = {"cache_results": True, "do_bench": _lean_do_bench}
     except TypeError:
         pass
-    return triton.autotune(configs=configs, key=["T"], **extras)
+    return model_autotune(configs=configs, key=["T"], restore_value=restore_value, **extras)
 
 
 _TMA_CONFIGS = [
@@ -107,11 +110,11 @@ _POINTER_INLINE_Q = True
 
 def _use_pointer_arch(arch):
     """Architectures where the pointer forward wins or TMA is unavailable."""
-    return arch in ((8, 6), (8, 9), (12, 0))
+    return arch in ((8, 6), (8, 9), (12, 0), (12, 1))
 
 
 @_tuned(_TMA_CONFIGS)
-@triton.jit
+@triton.jit(do_not_specialize=['T', 'NT', 'sink_start', 'sink_end', 'sink_q_start', 'sink_q_end', 'H'], do_not_specialize_on_alignment=['T', 'NT', 'sink_start', 'sink_end', 'sink_q_start', 'sink_q_end', 'H'])
 def _forward(
     q_desc,
     k_desc,
@@ -126,9 +129,9 @@ def _forward(
     sink_q_start,
     sink_q_end,
     T,
-    H: tl.constexpr,
+    H,
     D: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
     BV: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
@@ -233,7 +236,7 @@ def _forward(
 
 
 @_tuned(_TMA_CONFIGS)
-@triton.jit
+@triton.jit(do_not_specialize=['T', 'NT', 'sink_start', 'sink_end', 'sink_q_start', 'sink_q_end', 'sv_b', 'sv_t', 'sv_h', 'H'], do_not_specialize_on_alignment=['T', 'NT', 'sink_start', 'sink_end', 'sink_q_start', 'sink_q_end', 'sv_b', 'sv_t', 'sv_h', 'H'])
 def _forward_int8(
     q_desc,
     kc_desc,
@@ -254,9 +257,9 @@ def _forward_int8(
     sink_q_end,
     T,
     sv_b, sv_t, sv_h,
-    H: tl.constexpr,
+    H,
     D: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
     BV: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
@@ -417,7 +420,7 @@ def _forward_int8(
 
 
 @_tuned(_PTR_CONFIGS)
-@triton.jit
+@triton.jit(do_not_specialize=['T', 'NT', 'sink_start', 'sink_end', 'sink_q_start', 'sink_q_end', 'sq_b', 'sq_t', 'sq_h', 'sk_b', 'sk_t', 'sk_h', 'sv_b', 'sv_t', 'sv_h', 'H'], do_not_specialize_on_alignment=['T', 'NT', 'sink_start', 'sink_end', 'sink_q_start', 'sink_q_end', 'sq_b', 'sq_t', 'sq_h', 'sk_b', 'sk_t', 'sk_h', 'sv_b', 'sv_t', 'sv_h', 'H'])
 def _forward_ptr(
     q_ptr, k_ptr, v_ptr, kc_ptr, vc_ptr, threshold, o_ptr,
     scale,
@@ -429,9 +432,9 @@ def _forward_ptr(
     sq_b, sq_t, sq_h,
     sk_b, sk_t, sk_h,
     sv_b, sv_t, sv_h,
-    H: tl.constexpr,
+    H,
     D: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
     BV: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
@@ -553,8 +556,8 @@ def _forward_ptr(
     )
 
 
-@_tuned(_PTR_CONFIGS)
-@triton.jit
+@_tuned(_PTR_CONFIGS, restore_value=["q_ptr"])  # sol_attn_prepared writes its output into q
+@triton.jit(do_not_specialize=['T', 'NT', 'sink_start', 'sink_end', 'sink_q_start', 'sink_q_end', 'sq_b', 'sq_t', 'sq_h', 'sv_b', 'sv_t', 'sv_h', 'H'], do_not_specialize_on_alignment=['T', 'NT', 'sink_start', 'sink_end', 'sink_q_start', 'sink_q_end', 'sq_b', 'sq_t', 'sq_h', 'sv_b', 'sv_t', 'sv_h', 'H'])
 def _forward_int8_ptr(
     q_ptr, v_ptr, kc_ptr, vc_ptr, qi_ptr, ki_ptr, q_scale, k_scale,
     vi_ptr, vsc_ptr, threshold, kc_mean_ptr, kc_var_ptr, o_ptr,
@@ -567,9 +570,9 @@ def _forward_int8_ptr(
     T,
     sq_b, sq_t, sq_h,
     sv_b, sv_t, sv_h,
-    H: tl.constexpr,
+    H,
     D: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
     BV: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
@@ -947,3 +950,7 @@ def sol_attn_prepared(q, v, prepared, *, scale=None, tau=1.0, sink_blocks=(0, 0)
 
 
 __all__ = ["inline_q_path", "sol_attn", "sol_attn_prepared"]
+
+
+from shared.kernels.triton_compilation_log import install_triton_compilation_logger
+install_triton_compilation_logger()

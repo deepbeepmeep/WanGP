@@ -1,0 +1,23 @@
+{
+    "model": {
+        "name": "Direct3D-V3 Mesh Refiner 3x1.5B",
+        "architecture": "direct3d_v3",
+        "description": "Direct3D-V3 turns a coarse 3D mesh and a picture of the same object into a detailed, closed mesh (GLB, geometry only), at 512, 1024 or 1536 surface detail; a normal map of the picture gives the finest relief. Use it after TRELLIS.2, Pixal3D, Hunyuan3D 2.1 Shape or TripoSG: it keeps their overall shape and adds engravings, ornaments and sharp edges.",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/direct3d_v3_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/direct3d_v3_int8_convrot.safetensors"
+        ]
+    },
+    "prompt": "Refined guardian statue",
+    "image_mode": 1,
+    "video_prompt_type": "I",
+    "num_inference_steps": 15,
+    "guidance_scale": 4.0,
+    "batch_size": 1,
+    "seed": 0,
+    "custom_settings": {
+        "level": 1024,
+        "max_faces": 0,
+        "max_tokens": 180000
+    }
+}

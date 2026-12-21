@@ -1,6 +1,8 @@
 <!doctype html>
+<!-- Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) -->
 <html lang="en">
 <head>
+  <script defer src="diagnostics/panel.js"></script>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="theme-color" content="#0c4b69">
@@ -11,11 +13,17 @@
   <link rel="apple-touch-icon" href="assets/icon.png">
   <link rel="stylesheet" href="assets/chat.css">
   <link rel="stylesheet" href="assets/app.css">
+  <link rel="stylesheet" href="assets/image_zoom.css">
   <link rel="stylesheet" href="assets/workspaces.css">
+  <link rel="stylesheet" href="assets/app_player.css">
+  <!-- PAGE GPU -->
   <script defer src="assets/transport.js"></script>
   <script defer src="assets/form_sync.js"></script>
   <script defer src="assets/workspaces.js"></script>
   <script defer src="assets/media_view.js"></script>
+  <script defer src="assets/app_player.js"></script>
+  <script defer src="assets/image_zoom.js"></script>
+  <script defer src="assets/mesh_viewer.js"></script>
   <script defer src="assets/app.js"></script>
   <script defer src="assets/chat.js"></script>
   <script defer src="assets/compact_actions.js"></script>
@@ -51,21 +59,34 @@
     </section>
     <section id="audio-view" class="view gallery-view" aria-label="Audio" hidden>
       <div class="gallery-browser">
-      <div class="gallery-header"><div><h1>Audio</h1><p>Voices, music and sound references.</p></div><label class="upload-button">＋ Import<input id="audio-upload" type="file" accept="audio/*" multiple hidden></label></div>
+      <div class="gallery-header"><div><h1>Audio</h1><p>Voices, music and sound references.</p></div><label class="upload-button">＋ Import<input id="audio-upload" type="file" accept=".wav,.mp3,.aac,.flac,.m4a,.ogg,.opus,.wma" multiple hidden></label></div>
       <div id="audio-gallery" class="media-grid audio-grid"></div>
       </div>
       <div class="gallery-divider" role="separator" tabindex="0" aria-label="Resize audio gallery and information panes" aria-orientation="horizontal" aria-valuemin="20" aria-valuemax="80" aria-valuenow="50"><button class="gallery-details-toggle" type="button" aria-label="Hide media information" title="Hide media information" aria-expanded="true" aria-controls="audio-details"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button></div>
       <section id="audio-details" class="gallery-details" aria-label="Selected audio information"><h2>Media information</h2><iframe id="audio-info" title="Selected audio details" sandbox></iframe></section>
     </section>
+    <section id="mesh-view" class="view gallery-view" aria-label="3D gallery" hidden>
+      <div class="gallery-browser">
+      <div class="gallery-header"><div><h1>3D</h1><p>Explore your 3D assets.</p></div><label class="upload-button">＋ Import<input id="mesh-upload" type="file" accept=".glb,.obj,.ply,.stl" multiple hidden></label></div>
+      <div id="mesh-gallery" class="media-grid"></div>
+      </div>
+      <div class="gallery-divider" role="separator" tabindex="0" aria-label="Resize 3D gallery and information panes" aria-orientation="horizontal" aria-valuemin="20" aria-valuemax="80" aria-valuenow="50"><button class="gallery-details-toggle" type="button" aria-label="Hide media information" title="Hide media information" aria-expanded="true" aria-controls="mesh-details"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button></div>
+      <section id="mesh-details" class="gallery-details" aria-label="Selected 3D asset information"><h2>Media information</h2><iframe id="mesh-info" title="Selected 3D asset details" sandbox></iframe></section>
+    </section>
     <section id="settings-view" class="view settings-view" aria-label="Deepy settings" hidden>
-      <header class="settings-header"><h1>Settings</h1><p>Choose defaults and existing settings templates for Deepy.</p></header>
+      <header class="settings-header"><h1>Settings</h1><p>Choose defaults and existing settings templates for Deepy.</p><button type="button" data-performance-diagnostics="Deepy">Performance Diagnostics</button></header>
       <div class="settings-tabs" role="tablist" aria-label="Settings categories">
         <button id="properties-tab" type="button" role="tab" data-settings-tab="properties" aria-controls="properties-settings" aria-selected="true">Default properties</button>
         <button id="templates-tab" type="button" role="tab" data-settings-tab="templates" aria-controls="templates-settings" aria-selected="false" tabindex="-1">Settings templates</button>
       </div>
       <form id="deepy-settings-form">
         <div class="settings-panels">
-          <section id="properties-settings" role="tabpanel" aria-labelledby="properties-tab"><div id="property-mode"></div><div id="property-fields" class="settings-fields"></div></section>
+          <section id="properties-settings" role="tabpanel" aria-labelledby="properties-tab">
+            <label class="chat__compact-preference" title="Collapse each turn by default, keeping generated media and the latest statement visible. Shared between Gradio and the Web app.">
+              <input type="checkbox" data-deepy-compact-actions checked><span>Compacted View of Thoughts and Actions</span><span role="alert"></span>
+            </label>
+            <div id="property-mode"></div><div id="property-fields" class="settings-fields"></div>
+          </section>
           <section id="templates-settings" role="tabpanel" aria-labelledby="templates-tab" hidden><p>Select the existing settings template used by each tool.</p><div id="template-fields" class="settings-fields"></div></section>
         </div>
         <footer class="settings-footer"><span id="settings-status" role="status"></span><button id="save-settings" type="submit" disabled>Save settings</button></footer>
@@ -80,6 +101,7 @@
     <button data-tab="chat" aria-selected="true" aria-label="Chat" title="Chat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9H13a8.5 8.5 0 0 1 8 8v.5Z"/></svg></button>
     <button data-tab="visual" aria-selected="false" aria-label="Images and videos" title="Images and videos"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1.5"/><path d="m21 15-5-5L6 21"/></svg></button>
     <button data-tab="audio" aria-selected="false" aria-label="Audio" title="Audio"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13M9 9l12-2"/><ellipse cx="6" cy="18" rx="3" ry="3"/><ellipse cx="18" cy="16" rx="3" ry="3"/></svg></button>
+    <button data-tab="mesh" aria-selected="false" aria-label="3D gallery" title="3D gallery"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm-8 4.5 8 4.5 8-4.5M12 12v9"/></svg></button>
     <button data-tab="settings" aria-selected="false" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 3-1 3-3 1-2 3 2 2-1 3 3 3 3-1 2 2 3-1 1-3 3-1 1-3-2-2 1-3-3-2-3 1-2-2Z"/><circle cx="12" cy="11" r="3"/></svg></button>
   </nav>
   <dialog id="media-viewer" aria-label="Media viewer">

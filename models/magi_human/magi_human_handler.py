@@ -1,3 +1,6 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+from models.help_shared import merge_help
+from .infos import MAGI_HELP
 from typing import Any, Dict, Tuple
 
 import torch
@@ -36,11 +39,11 @@ class family_handler:
 
     @staticmethod
     def query_model_family():
-        return "magi_human"
+        return "magi"
 
     @staticmethod
     def query_family_infos():
-        return {"magi_human": (62, "Magi Human")}
+        return {"magi": (62, "MAGI")}  # Magi Human and MAGI-2 (models/magi2) in one family
 
     @staticmethod
     def get_lora_dir(base_model_type):
@@ -70,7 +73,7 @@ class family_handler:
             "lock_inference_steps": is_distill,
             "no_negative_prompt": is_distill,
             "profiles_dir": [base_model_type],
-            "group": "magi_human",
+            "group": "magi",
             "fps": 25,
             "frames_minimum": 26,
             "latent_size": 4,
@@ -110,7 +113,7 @@ class family_handler:
                 "guidance_max_phases": 2,
                 "lock_guidance_phases": True,
             })
-        return extra_model_def
+        return merge_help(extra_model_def, MAGI_HELP)
 
     @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):

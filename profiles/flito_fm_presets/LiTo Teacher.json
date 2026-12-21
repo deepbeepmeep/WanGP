@@ -1,0 +1,7 @@
+{
+    "config": "checkpoint=teacher",
+    "num_inference_steps": 25,
+    "guidance_scale": 3,
+    "settings_version": 2.82,
+    "help": "LiTo Teacher checkpoint. Keeps the selected output and post-processing settings."
+}

@@ -7,9 +7,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from mmgp import cuda_graphs
 from shared.attention import pay_attention
+from shared.utils.lora_mapping import convert_lora_keys
 
-from .constants import LLM_TOKEN_INDICATOR, OUTPUT_IMAGE_INDICATOR, QWEN3_VL_ACTIVATION_LAYERS
+from .constants import INPUT_IMAGE_LATENT_INDICATOR, LLM_TOKEN_INDICATOR, OUTPUT_IMAGE_INDICATOR, QWEN3_VL_ACTIVATION_LAYERS
 
 
 @dataclass
@@ -24,6 +26,7 @@ class Ideogram4Config:
     rope_theta: int = 5_000_000
     mrope_section: tuple[int, ...] = (24, 20, 20)
     norm_eps: float = 1e-5
+    ref_in_channels: int | None = None  # Ideogram 4.6: reference image latents, 32 channels x 4x4 patches
 
 
 def get_linear_split_map(hidden_size: int = Ideogram4Config.emb_dim) -> dict[str, dict[str, list[int] | list[str]]]:
@@ -116,7 +119,7 @@ class Ideogram4Attention(nn.Module):
         self.norm_k = Ideogram4RMSNorm(self.head_dim, eps=eps)
         self.o = nn.Linear(hidden_size, hidden_size, bias=False)
 
-    def forward(self, x: torch.Tensor | list[torch.Tensor], segment_ids: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor | list[torch.Tensor], segment_ids: torch.Tensor | None, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         x = _take_tensor(x)
         batch_size, seq_len, _ = x.shape
         shape = (batch_size, seq_len, self.num_heads, self.head_dim)
@@ -127,7 +130,7 @@ class Ideogram4Attention(nn.Module):
         q = self.norm_q([q])
         k = self.norm_k([k])
         _apply_rotary_pos_emb_(q, k, cos, sin)
-        attn_mask = (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(2)
+        attn_mask = None if segment_ids is None else (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(2)
         qkv_list = [q, k, v]
         q = k = v = None
         out = pay_attention(qkv_list, attention_mask=attn_mask, recycle_q=True)
@@ -184,7 +187,7 @@ class Ideogram4TransformerBlock(nn.Module):
         self.ffn_norm2 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
         self.adaln_modulation = nn.Linear(adanln_dim, 4 * hidden_size, bias=True)
 
-    def forward(self, x: torch.Tensor, segment_ids: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, adaln_input: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, segment_ids: torch.Tensor | None, cos: torch.Tensor, sin: torch.Tensor, adaln_input: torch.Tensor) -> torch.Tensor:
         mod = self.adaln_modulation(adaln_input)
         scale_msa, gate_msa, scale_mlp, gate_mlp = mod.chunk(4, dim=-1)
         mod = None
@@ -275,6 +278,9 @@ class Ideogram4Transformer(nn.Module):
         self.t_embedding = Ideogram4EmbedScalar(config.emb_dim, input_range=(0.0, 1.0))
         self.adaln_proj = nn.Linear(config.emb_dim, config.adanln_dim, bias=True)
         self.embed_image_indicator = nn.Embedding(2, config.emb_dim)
+        if config.ref_in_channels is not None:
+            self.ref_latent_proj = nn.Linear(config.ref_in_channels, config.emb_dim, bias=True)
+            self.reference_latent_indicator = nn.Embedding(2, config.emb_dim)
         self.rotary_emb = Ideogram4MRoPE(head_dim=head_dim, base=config.rope_theta, mrope_section=config.mrope_section)
         self.layers = nn.ModuleList([
             Ideogram4TransformerBlock(config.emb_dim, config.intermediate_size, config.num_heads, config.norm_eps, config.adanln_dim)
@@ -286,6 +292,11 @@ class Ideogram4Transformer(nn.Module):
     def device(self) -> torch.device:
         return next(self.parameters()).device
 
+    def preprocess_loras(self, model_type, state_dict):
+        # diffusers / PEFT LoRAs name the attention projections to_q, to_k, to_v and to_out.0; fused qkv LoRAs are split by MMGP
+        aliases = {f"layers.{i}.attention.{source}": f"layers.{i}.attention.{target}" for i in range(len(self.layers)) for source, target in (("to_q", "q"), ("to_k", "k"), ("to_v", "v"), ("to_out.0", "o"))}
+        return convert_lora_keys(state_dict, dict(self.named_modules()), split_linear_modules_map=self.split_linear_modules_map, module_aliases=aliases)
+
     def forward(
         self,
         *,
@@ -293,9 +304,11 @@ class Ideogram4Transformer(nn.Module):
         x: torch.Tensor,
         t: torch.Tensor,
         position_ids: torch.Tensor,
-        segment_ids: torch.Tensor,
+        segment_ids: torch.Tensor | None,
         indicator: torch.Tensor,
+        ref_latents: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
+        """ref_latents (Ideogram 4.6): the reference tokens, which follow the text tokens in the sequence."""
         batch_size, seq_len, in_channels = x.shape
         if in_channels != self.config.in_channels:
             raise ValueError(f"Expected {self.config.in_channels} input channels, got {in_channels}")
@@ -330,17 +343,24 @@ class Ideogram4Transformer(nn.Module):
             llm_embed.mul_(llm_token_mask_text)
             x[:, :text_len].add_(llm_embed)
             del llm_embed
+        if ref_latents is not None:
+            ref_embed = self.ref_latent_proj(ref_latents.to(param_dtype))
+            x[:, text_len:text_len + ref_embed.shape[1]].add_(ref_embed)
+            del ref_embed
         image_indicator = self.embed_image_indicator(img_indicator_ids)
         x.add_(image_indicator)
         del image_indicator
+        if self.config.ref_in_channels is not None:  # every token gets its row: 1 for reference tokens, 0 for the others
+            x.add_(self.reference_latent_indicator((indicator == INPUT_IMAGE_LATENT_INDICATOR).long()))
         cos, sin = self.rotary_emb(position_ids)
         cos = cos.to(x.dtype)
         sin = sin.to(x.dtype)
 
-        for layer in self.layers:
-            x = layer(x, segment_ids=segment_ids, cos=cos, sin=sin, adaln_input=adaln_input)
-            if getattr(self, "_interrupt", False):
-                return None
+        with cuda_graphs.scope():
+            for layer in self.layers:
+                x = layer(x, segment_ids=segment_ids, cos=cos, sin=sin, adaln_input=adaln_input)
+                if getattr(self, "_interrupt", False):
+                    return None
 
         out = self.final_layer(x, adaln_input)
         out = out.float()

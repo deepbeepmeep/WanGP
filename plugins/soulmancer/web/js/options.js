@@ -1,0 +1,54 @@
+// Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+// Only browser preferences. Character choices live in the avatar definition.
+// Run before either options or the initial activity is read. A newer choice always wins.
+for (const name of ['optional', 'theme', 'activity', 'advice']) {
+  try {
+    const old = 'av.' + name, current = 'soulmancer.' + name;
+    const value = localStorage.getItem(old);
+    if (value === null) continue;
+    if (localStorage.getItem(current) === null) {
+      localStorage.setItem(current, name === 'activity' && value === 'chat' ? 'avatar' : value);
+    }
+    localStorage.removeItem(old);
+  } catch { /* Storage may be disabled or full. Leave the old preference for a retry. */ }
+}
+
+const key = 'soulmancer.optional';
+const switches = ['soften', 'meter', 'cancel', 'timing', 'adaptiveLength', 'wav', 'subtitles', 'clean'];
+export const endpoints = { '': 'Standard (660 ms)', adaptive: 'Adaptive', quick: 'Quick (440 ms)', patient: 'Patient (1 s)' };
+
+function preferences(values) {
+  const result = {};
+  for (const id of switches) if (values[id] === true) result[id] = true;
+  if (values.endpoint && Object.hasOwn(endpoints, values.endpoint)) result.endpoint = values.endpoint;
+  if (values.interruption === 'sustained' || values.interruption === 'gaps') result.interruption = values.interruption;
+  else if (values.interruption == null && values.briefSounds === true) result.interruption = 'sustained';
+  return result;
+}
+
+function read() {
+  try { return preferences(JSON.parse(localStorage.getItem(key) || '{}')); }
+  catch { return {}; }
+}
+
+export const options = read();
+export const delivery = () => options.adaptiveLength ? 'adaptive' : '';
+
+export function saveOptions(draft) {
+  const values = preferences(draft);
+  if (JSON.stringify(options) === JSON.stringify(values)) return;
+  if (Object.keys(values).length) localStorage.setItem(key, JSON.stringify(values));
+  else localStorage.removeItem(key);
+  // The microphone holds a reference to this object.
+  for (const id of Object.keys(options)) delete options[id];
+  Object.assign(options, values);
+}
+
+export function bindOptions(root, draft) {
+  for (const input of root.querySelectorAll('[data-option]')) {
+    const id = input.dataset.option;
+    if (input.type === 'checkbox') input.checked = !!draft[id];
+    else input.value = draft[id] || '';
+    input.onchange = () => { draft[id] = input.type === 'checkbox' ? input.checked : input.value; };
+  }
+}

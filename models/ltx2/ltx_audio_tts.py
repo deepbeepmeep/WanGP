@@ -40,7 +40,6 @@ from .ltx_core.text_encoders.gemma.feature_extractor import GemmaFeaturesExtract
 from .ltx_core.tools import AudioLatentTools
 from .ltx_core.types import AudioLatentShape, VideoPixelShape
 from .ltx_pipelines.utils.helpers import (
-    _clear_phase_timestep_embedders,
     _prepare_conditioning_context,
     modality_from_latent_state,
     post_process_latent,
@@ -200,16 +199,6 @@ class LTXAudioTTSPipelineBase:
 
     def request_early_stop(self) -> None:
         self._early_stop = True
-
-    @staticmethod
-    def _unload_managed_model(model: torch.nn.Module | None) -> None:
-        if model is None:
-            return
-        for module in model.modules():
-            manager = getattr(module, "_mm_manager", None)
-            if manager is not None:
-                manager.unload_all()
-                return
 
     def _encode_prompt(self, prompt: str) -> torch.Tensor:
         feature_extractor, video_connector, audio_connector = resolve_text_connectors(self.text_encoder, self._text_connectors)
@@ -442,7 +431,6 @@ class LTXAudioTTSPipelineBase:
                 self._callback_step(callback, step_idx, status_extra)
         finally:
             velocity_model.interrupt_check = None
-            _clear_phase_timestep_embedders(self.model)
 
         if self._interrupt or self._early_stop_requested():
             return None

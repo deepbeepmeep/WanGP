@@ -1,13 +1,19 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
+# Modifications Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 import logging
 
 import torch
 from shared.utils.phase_progress import vae_encoding_progress, PhaseProgress, check_abort, set_phase_status
+from shared.cuda_memory import mmgp_vram_allocator
+from shared.kernels import kernel_policy, vae_ops
+from shared.image_vae import tiling
 import torch.cuda.amp as amp
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
-from .vae import _blend_h_edge_, _blend_v_edge_, _vae_float_to_cpu_uint8
+from mmgp import transfer
+from shared.image_vae.output import blend_h_edge_ as _blend_h_edge_, blend_v_edge_ as _blend_v_edge_, float_to_cpu_uint8 as _vae_float_to_cpu_uint8, float_to_uint8 as _vae_float_to_uint8
+from .vae import _kernels, _use_fast, _causal_input, _residual_fast, _resample_fast, _run_part, _exact_segments, _exact_calls, _exact_decode, _exact_encode, _attention_fast, ExactStream
 
 __all__ = [
     "Wan2_2_VAE",
@@ -33,7 +39,14 @@ class CausalConv3d(nn.Conv3d):
         )
         self.padding = (0, 0, 0)
 
-    def forward(self, x, cache_x=None):
+    def forward(self, x, cache_x=None, padded=False, residual=None):
+        if padded:  # fast path: x is already the padded channels-last input; residual is added to the output
+            # an input shorter than the kernel in time had zero frames before it (a first frame without history): their taps add nothing
+            weight = self.weight if x.shape[2] >= self.kernel_size[0] else self.weight[:, :, self.kernel_size[0] - x.shape[2]:]
+            if _kernels.conv_eligible(x, self, weight=weight):
+                return _kernels.conv(x, weight, self.bias, residual)
+            x = F.conv3d(x, _kernels.channels_last_weight(weight), self.bias, self.stride)  # cuDNN, without PyTorch's slower weight layout copy
+            return x if residual is None else x.add_(residual)
         padding = list(self._padding)
         if cache_x is not None and self._padding[4] > 0:
             cache_x = cache_x.to(x.device)
@@ -74,7 +87,9 @@ class RMS_norm(nn.Module):
         self.gamma = nn.Parameter(torch.ones(shape))
         self.bias = nn.Parameter(torch.zeros(shape)) if bias else 0.0
 
-    def forward(self, x):
+    def forward(self, x, pad=None, cache=None, keep=0):
+        if pad is not None:  # fast path: silu(norm(x)) as the padded input of the next causal convolution
+            return _kernels.causal_pad(x, pad, cache, self, keep)
         return (F.normalize(x, dim=(1 if self.channel_first else -1)) *
                 self.scale * self.gamma + self.bias)
 
@@ -129,7 +144,9 @@ class Resample(nn.Module):
         else:
             self.resample = nn.Identity()
 
-    def forward(self, x, feat_cache=None, feat_idx=[0]):
+    def forward(self, x, feat_cache=None, feat_idx=[0], fast=False):
+        if fast:
+            return _resample_fast(self, x, feat_cache, feat_idx)
         b, c, t, h, w = x.size()
         if self.mode == "upsample3d":
             if feat_cache is not None:
@@ -231,7 +248,9 @@ class ResidualBlock(nn.Module):
             CausalConv3d(in_dim, out_dim, 1)
             if in_dim != out_dim else nn.Identity())
 
-    def forward(self, x, feat_cache=None, feat_idx=[0]):
+    def forward(self, x, feat_cache=None, feat_idx=[0], fast=False):
+        if fast:
+            return _residual_fast(self, x, feat_cache, feat_idx)
         h = self.shortcut(x)
         for layer in self.residual:
             if isinstance(layer, CausalConv3d) and feat_cache is not None:
@@ -272,7 +291,9 @@ class AttentionBlock(nn.Module):
         # zero out the last layer params
         nn.init.zeros_(self.proj.weight)
 
-    def forward(self, x):
+    def forward(self, x, fast=False):
+        if fast:
+            return _attention_fast(self, x)
         identity = x
         b, c, t, h, w = x.size()
         x = rearrange(x, "b c t h w -> (b t) c h w")
@@ -283,12 +304,8 @@ class AttentionBlock(nn.Module):
                                    -1).permute(0, 1, 3,
                                                2).contiguous().chunk(3, dim=-1))
 
-        # apply attention
-        x = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-        )
+        # apply attention (by chunks of queries where SDPA has no memory-efficient kernel for the VAE's dtype)
+        x = vae_ops.attention(q, k, v)
         x = x.squeeze(1).permute(0, 2, 1).reshape(b * t, c, h, w)
 
         # output
@@ -464,7 +481,12 @@ class Down_ResidualBlock(nn.Module):
 
         self.downsamples = nn.Sequential(*downsamples)
 
-    def forward(self, x, feat_cache=None, feat_idx=[0]):
+    def forward(self, x, feat_cache=None, feat_idx=[0], fast=False):
+        if fast:  # the modules leave their input unchanged: no copy, the shortcut added in place
+            shortcut = x
+            for module in self.downsamples:
+                x = module(x, feat_cache, feat_idx, fast=True)
+            return _kernels.avg_down_add_(x, shortcut, self.avg_shortcut)
         x_copy = x.clone()
         for module in self.downsamples:
             x = module(x, feat_cache, feat_idx)
@@ -506,7 +528,12 @@ class Up_ResidualBlock(nn.Module):
 
         self.upsamples = nn.Sequential(*upsamples)
 
-    def forward(self, x, feat_cache=None, feat_idx=[0], first_chunk=False):
+    def forward(self, x, feat_cache=None, feat_idx=[0], first_chunk=False, fast=False):
+        if fast:  # the modules leave their input unchanged: no copy, the shortcut added in place
+            x_main = x
+            for module in self.upsamples:
+                x_main = module(x_main, feat_cache, feat_idx, fast=True)
+            return x_main if self.avg_shortcut is None else _kernels.dup_up_add_(x_main, x, self.avg_shortcut, first_chunk)
         x_main = x.clone()
         for module in self.upsamples:
             x_main = module(x_main, feat_cache, feat_idx)
@@ -576,7 +603,23 @@ class Encoder3d(nn.Module):
             CausalConv3d(out_dim, z_dim, 3, padding=1),
         )
 
-    def forward(self, x, feat_cache=None, feat_idx=[0]):
+    def _stages(self):
+        return [self.conv1, *self.downsamples, *self.middle, self.head]
+
+    def _forward_fast(self, x, feat_cache, feat_idx):
+        x = self.conv1(_causal_input(x, self.conv1, feat_cache, feat_idx), padded=True)
+        for layer in self.downsamples:
+            x = layer(x, feat_cache, feat_idx, fast=True)
+        for layer in self.middle:
+            x = layer(x, feat_cache, feat_idx, fast=True) if isinstance(layer, ResidualBlock) else layer(x, fast=True)
+        x = self.head[2](_causal_input(x, self.head[2], feat_cache, feat_idx, self.head[0]), padded=True)
+        return x.contiguous()
+
+    def forward(self, x, feat_cache=None, feat_idx=[0], part=None):
+        if part is not None:  # exact tiled encoding: some stages, on the whole frame or a region
+            return _run_part(self, x, part, feat_cache, feat_idx)
+        if _use_fast(x):
+            return self._forward_fast(x, feat_cache, feat_idx)
 
         if feat_cache is not None:
             idx = feat_idx[0]
@@ -689,7 +732,26 @@ class Decoder3d(nn.Module):
             CausalConv3d(out_dim, 12, 3, padding=1),
         )
 
-    def forward(self, x, feat_cache=None, feat_idx=[0], first_chunk=False):
+    def _stages(self):
+        return [self.conv1, *self.middle, *self.upsamples, self.head]
+
+    def _forward_fast(self, x, feat_cache, feat_idx, first_chunk):
+        x = self.conv1(_causal_input(x, self.conv1, feat_cache, feat_idx), padded=True)
+        for layer in self.middle:
+            check_abort()
+            x = layer(x, feat_cache, feat_idx, fast=True) if isinstance(layer, ResidualBlock) else layer(x, fast=True)
+        for layer in self.upsamples:
+            check_abort()
+            x = layer(x, feat_cache, feat_idx, first_chunk, fast=True)
+        check_abort()
+        x = self.head[2](_causal_input(x, self.head[2], feat_cache, feat_idx, self.head[0]), padded=True)
+        return x.contiguous()
+
+    def forward(self, x, feat_cache=None, feat_idx=[0], first_chunk=False, part=None):
+        if part is not None:  # exact tiled decoding: some stages, on the whole frame or a region
+            return _run_part(self, x, part, feat_cache, feat_idx)
+        if _use_fast(x):
+            return self._forward_fast(x, feat_cache, feat_idx, first_chunk)
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -754,8 +816,26 @@ def count_conv3d(model):
     return count
 
 
+class VAEStream:
+    """A video encoded or decoded chunk after chunk over several calls (windows of a long video): the causal state between the calls, with
+    tiles equal to the untiled result where the fast path can tile them. encode/decode chunks are those of WanVAE_.encode/decode."""
+
+    def __init__(self, net, exact=None):
+        self.cache = [None] * count_conv3d(net)
+        self.exact = exact
+        self.first = isinstance(net, Decoder3d)
+
+    def run(self, net, x):
+        first, self.first = self.first, False
+        if self.exact is not None:
+            out = []
+            self.exact.run(x, first, lambda region, y: out.append((region, y)))
+            return out
+        return net(x, feat_cache=self.cache, feat_idx=[0], first_chunk=first) if isinstance(net, Decoder3d) else net(x, feat_cache=self.cache, feat_idx=[0])
+
+
 class WanVAE_(nn.Module):
-    _offload_hooks = ['encode', 'decode']
+    _offload_hooks = ['encode', 'decode', 'stream_encode', 'stream_decode']
     def __init__(
         self,
         dim=160,
@@ -817,9 +897,11 @@ class WanVAE_(nn.Module):
         for i in range(iter_):
             self._enc_conv_idx = [0]
             if i == 0:
+                # The fast encoder reads no history on the first frame. A still has no next call
+                # to consume its per-layer history (e.g. Avatar's feedback image at every chunk).
                 out_list.append(self.encoder(
                     x[:, :, :1, :, :],
-                    feat_cache=self._enc_feat_map,
+                    feat_cache=None if t == 1 and _use_fast(x) else self._enc_feat_map,
                     feat_idx=self._enc_conv_idx))
             elif any_end_frame and i== iter_ -1:
                 out_list.append(self.encoder(
@@ -879,10 +961,35 @@ class WanVAE_(nn.Module):
                     feat_idx=self._conv_idx))
         self.clear_cache()
         out = torch.cat(out_list, 2)
-        out = unpatchify(out, patch_size=2)        
+        out = unpatchify(out, patch_size=2)
         return out
 
-   
+    def stream_encode(self, x, stream, scale):
+        """The latent of the next chunk of a stream (the first frame, then 4 frames at a time, with the first call's frames counted as WanVAE_.encode)."""
+        x = patchify(x, patch_size=2)
+        out = stream.run(self.encoder, x)
+        if stream.exact is not None:
+            parts, out = out, None
+            for region, y in parts:
+                if out is None:
+                    out = y.new_empty((*y.shape[:3], x.shape[-2] // 8, x.shape[-1] // 8))
+                out[..., region[0][0]:region[0][1], region[1][0]:region[1][1]] = y
+        mu = self.conv1(out).chunk(2, dim=1)[0]
+        return (mu - scale[0].view(1, self.z_dim, 1, 1, 1)) * scale[1].view(1, self.z_dim, 1, 1, 1)
+
+    def stream_decode(self, z, stream, scale):
+        """The frames of the next latent frame z (batch, channels, 1, height, width) of a stream, as WanVAE_.decode gives them for the whole video."""
+        out = stream.run(self.decoder, self.conv2(z / scale[1].view(1, self.z_dim, 1, 1, 1) + scale[0].view(1, self.z_dim, 1, 1, 1)))
+        if stream.exact is None:
+            return unpatchify(out, patch_size=2)
+        frames = None
+        for region, y in out:
+            y = unpatchify(y.contiguous(), patch_size=2)
+            if frames is None:
+                frames = y.new_empty((*y.shape[:3], z.shape[-2] * 16, z.shape[-1] * 16))
+            frames[..., region[0][0] * 2:region[0][1] * 2, region[1][0] * 2:region[1][1] * 2] = y
+        return frames
+
     def blend_v(self, a: torch.Tensor, b: torch.Tensor, blend_extent: int) -> torch.Tensor:
         blend_extent = min(a.shape[-2], b.shape[-2], blend_extent)
         for y in range(blend_extent):
@@ -895,6 +1002,10 @@ class WanVAE_(nn.Module):
             b[:, :, :, :, x] = a[:, :, :, :, -blend_extent + x] * (1 - x / blend_extent) + b[:, :, :, :, x] * (x / blend_extent)
         return b
     
+    def spatial_tiled_encode(self, x, scale, tile_size, any_end_frame=False):
+        """Tiled encoding equal to the untiled one, fast path only (tiles in patches, half the pixels)."""
+        return _exact_encode(self, patchify(x, patch_size=2), scale, tile_size // 2, any_end_frame)
+
     def spatial_tiled_decode(self, z, scale, tile_size, any_end_frame= False):
         tile_sample_min_size = tile_size
         tile_latent_min_size = int(tile_sample_min_size / 16)
@@ -907,7 +1018,13 @@ class WanVAE_(nn.Module):
                 1, self.z_dim, 1, 1, 1)
         else:
             z = z / scale[1] + scale[0]
+        if _use_fast(z):  # tiles with halos: the untiled result (decoder tiles in patches, half the pixels)
+            out = torch.empty((z.shape[0], 3, (z.shape[2] - 2) * 4 + 2 if any_end_frame else (z.shape[2] - 1) * 4 + 1, z.shape[-2] * 16, z.shape[-1] * 16), dtype=z.dtype, device=z.device)
 
+            def sink(i, offset, region, y):
+                out[:, :, offset:offset + y.shape[2], region[0][0] * 2:region[0][1] * 2, region[1][0] * 2:region[1][1] * 2] = unpatchify(y.contiguous(), patch_size=2)
+            _exact_decode(self, z, _exact_segments(self.decoder, tuple(z.shape[-2:]), tile_size // 2, True), any_end_frame, sink)
+            return out
 
         overlap_size = int(tile_latent_min_size * (1 - tile_overlap_factor)) #8 0.75
         blend_extent = int(tile_sample_min_size * tile_overlap_factor) #256 0.25
@@ -977,7 +1094,10 @@ class WanVAE_(nn.Module):
         if target_frames <= 0:
             return torch.empty((latent_source.shape[0], 3, 0, target_height, target_width), dtype=torch.uint8, device="cpu")
         spatial_tiles = 1
-        if tile_size > 0:
+        segments = _exact_segments(self.decoder, tuple(latent_source.shape[-2:]), tile_size // 2, True) if tile_size > 0 and _use_fast(torch.empty(0, dtype=dtype, device=device)) else None
+        if segments is not None:  # tiles with halos (the untiled result): whole-frame calls, then the tiles
+            spatial_tiles = _exact_calls(segments, 1)
+        elif tile_size > 0:
             stride = max(1, int(max(1, tile_size // 16) * 0.75))
             row_limit = max(1, tile_size - int(tile_size * 0.25))
             rows = min(len(range(0, latent_source.shape[-2], stride)), (target_height + row_limit - 1) // row_limit)
@@ -987,11 +1107,31 @@ class WanVAE_(nn.Module):
             try:
                 if scale is not None and isinstance(scale[0], torch.Tensor):
                     scale = [u.to(device=device) for u in scale]
-                if tile_size <= 0:
+                if segments is not None:
                     z = latent_source.to(device=device, dtype=dtype)
-                    frames = self.decode(z, scale, any_end_frame=any_end_frame)[:, :, :target_frames, :target_height, :target_width]
-                    decoded = _vae_float_to_cpu_uint8(frames)
-                    del z, frames
+                    if scale is not None:
+                        z = z / scale[1].view(1, self.z_dim, 1, 1, 1) + scale[0].view(1, self.z_dim, 1, 1, 1) if isinstance(scale[0], torch.Tensor) else z / scale[1] + scale[0]
+                    decoded = torch.empty((latent_source.shape[0], 3, target_frames, target_height, target_width), dtype=torch.uint8, device="cpu")
+
+                    def sink(i, offset, region, y):
+                        (r0, r1), (c0, c1) = ((lo * 2, min(hi * 2, limit)) for (lo, hi), limit in zip(region, (target_height, target_width)))
+                        b = min(offset + y.shape[2], target_frames)
+                        if offset < b and r0 < r1 and c0 < c1:
+                            writer.write(decoded[:, :, offset:b, r0:r1, c0:c1], _vae_float_to_uint8(unpatchify(y[:, :, :b - offset].contiguous(), patch_size=2)[..., :r1 - r0, :c1 - c0]))
+                    with transfer.RamWriter() as writer:  # each tile's bytes reach RAM while the next one is decoded
+                        _exact_decode(self, z, segments, any_end_frame, sink)
+                    return decoded
+                if tile_size <= 0:  # each chunk of frames goes to RAM as it is decoded: no clip-long output in VRAM
+                    z = latent_source.to(device=device, dtype=dtype)
+                    if scale is not None:
+                        z = z / scale[1].view(1, self.z_dim, 1, 1, 1) + scale[0].view(1, self.z_dim, 1, 1, 1) if isinstance(scale[0], torch.Tensor) else z / scale[1] + scale[0]
+                    decoded = torch.empty((latent_source.shape[0], 3, target_frames, target_height, target_width), dtype=torch.uint8, device="cpu")
+                    with transfer.RamWriter() as writer:  # (without waiting for the GPU: the next chunk is decoded meanwhile)
+                        for start, frames in self.decode_tile_chunks(z, any_end_frame=any_end_frame):
+                            b = min(start + frames.shape[2], target_frames)
+                            if start < b:
+                                writer.write(decoded[:, :, start:b], _vae_float_to_uint8(frames[:, :, :b - start, :target_height, :target_width]))
+                    del z
                     return decoded
 
                 tile_sample_min_size = tile_size
@@ -1063,47 +1203,6 @@ class WanVAE_(nn.Module):
             finally:
                 self.clear_cache()
 
-    def spatial_tiled_encode(self, x, scale, tile_size, any_end_frame = False) :
-        tile_sample_min_size = tile_size
-        tile_latent_min_size = int(tile_sample_min_size / 16)
-        tile_overlap_factor = 0.25
-
-        overlap_size = int(tile_sample_min_size * (1 - tile_overlap_factor))
-        blend_extent = int(tile_latent_min_size * tile_overlap_factor)
-        row_limit = tile_latent_min_size - blend_extent
-
-        # Split video into tiles and encode them separately.
-        rows = []
-        for i in range(0, x.shape[-2], overlap_size):
-            row = []
-            for j in range(0, x.shape[-1], overlap_size):
-                tile = x[:, :, :, i: i + tile_sample_min_size, j: j + tile_sample_min_size]
-                tile = self.encode(tile, any_end_frame= any_end_frame)
-                row.append(tile)
-            rows.append(row)
-        result_rows = []
-        for i, row in enumerate(rows):
-            result_row = []
-            for j, tile in enumerate(row):
-                # blend the above tile and the left tile
-                # to the current tile and add the current tile to the result row
-                if i > 0:
-                    tile = self.blend_v(rows[i - 1][j], tile, blend_extent)
-                if j > 0:
-                    tile = self.blend_h(row[j - 1], tile, blend_extent)
-                result_row.append(tile[:, :, :, :row_limit, :row_limit])
-            result_rows.append(torch.cat(result_row, dim=-1))
-
-        mu = torch.cat(result_rows, dim=-2)
-
-        if isinstance(scale[0], torch.Tensor):
-            mu = (mu - scale[0].view(1, self.z_dim, 1, 1, 1)) * scale[1].view(
-                1, self.z_dim, 1, 1, 1)
-        else:
-            mu = (mu - scale[0]) * scale[1]
-
-        return mu
-
     def reparameterize(self, mu, log_var):
         std = torch.exp(0.5 * log_var)
         eps = torch.randn_like(std)
@@ -1126,7 +1225,7 @@ class WanVAE_(nn.Module):
         self._enc_feat_map = [None] * self._enc_conv_num
 
 
-def _video_vae(pretrained_path=None, z_dim=16, dim=160, device="cpu", *, dtype, **kwargs):
+def _video_vae(pretrained_path=None, z_dim=16, dim=160, device="cpu", *, dtype, decoder_path=None, encoder_only=False, **kwargs):
     # params
     cfg = dict(
         dim=dim,
@@ -1151,7 +1250,18 @@ def _video_vae(pretrained_path=None, z_dim=16, dim=160, device="cpu", *, dtype, 
     # offload.save_model(model, "Wan_vae_2_2.safetensors")
     # model.to(torch.bfloat16)
     # offload.save_model(model, "Wan_vae_2_2_bf16.safetensors")
-    offload.load_model_data(model, pretrained_path.replace(".pth", ".safetensors"), writable_tensors=False, default_dtype=dtype)
+    preprocess_sd = None
+    if encoder_only:
+        # A separate streaming decoder consumes normalized latents directly.
+        model.decoder = nn.Identity()
+        model.conv2 = None
+        def preprocess_sd(state_dict):
+            return {k: v for k, v in state_dict.items() if not k.startswith(("decoder.", "conv2."))}
+    elif decoder_path is not None:  # this VAE's encoder with another decoder (a distilled one: its own decoder and conv2 weights)
+        def preprocess_sd(state_dict):
+            from safetensors.torch import load_file
+            return {**{k: v for k, v in state_dict.items() if not k.startswith(("decoder.", "conv2."))}, **load_file(decoder_path)}
+    offload.load_model_data(model, pretrained_path.replace(".pth", ".safetensors"), writable_tensors=False, default_dtype=dtype, preprocess_sd=preprocess_sd)
 
     return model
 
@@ -1168,6 +1278,9 @@ class Wan2_2_VAE:
         dtype=torch.float,
         upsampler_factor=1,
         device="cuda",
+        decoder_path=None,
+        dec_dim=256,
+        encoder_only=False,
     ):
 
         self.dtype = dtype
@@ -1292,51 +1405,51 @@ class Wan2_2_VAE:
                 dim=c_dim,
                 dim_mult=dim_mult,
                 temperal_downsample=temperal_downsample,
+                decoder_path=decoder_path,
+                dec_dim=dec_dim,
+                encoder_only=encoder_only,
             ).eval().requires_grad_(False).to(device))
         
         self.model._model_dtype = dtype
 
 
+    # measured VRAM (shared.image_vae.tiling), FP16, + 10 %. With the Triton kernels ("fast" kernel precision: regions with halos, the
+    # untiled result): per megapixel of the largest region, halos included, for regions that fill their tile (7.1 to 7.7 GiB per
+    # megapixel to decode, 3.9 to 8.1 to encode; whole frames need a little less). On the PyTorch path: tiles of 256 and 512 pixels,
+    # then whole frames of 832x480, 1280x704 and 1024x1024; it encodes frames whole whatever the tile: its encode points are those of
+    # whole frames
+    COSTS = {True: {"weights": 1.31, "decode": [(0.065, 0.55), (0.262, 2.1), (0.59, 4.6), (0.9, 7.0), (1.05, 8.2)], "encode": [(0.065, 0.57), (0.147, 0.87), (0.262, 1.33), (0.59, 2.5), (0.9, 3.9)]},
+             False: {"weights": 1.31, "decode": [(0.065, 0.8), (0.26, 3.2), (0.4, 4.9), (0.9, 10.9), (1.05, 12.8)], "encode": [(0.065, 1.8), (0.4, 1.8), (0.9, 4.4), (1.05, 4.7)]}}
+
     @staticmethod
-    def get_VAE_tile_size(vae_config, device_mem_capacity, mixed_precision):
-        # VAE Tiling
-        if vae_config == 0:
-            if mixed_precision:
-                device_mem_capacity = device_mem_capacity / 2
-            if device_mem_capacity >= 24000:
-                use_vae_config = 1            
-            elif device_mem_capacity >= 8000:
-                use_vae_config = 2
-            else:          
-                use_vae_config = 3
-        else:
-            use_vae_config = vae_config
-
-        if use_vae_config == 1:
-            VAE_tile_size = 0  
-        elif use_vae_config == 2:
-            VAE_tile_size = 256  
-        else: 
-            VAE_tile_size = 128  
-
-        return  VAE_tile_size
+    def get_VAE_tile_size(vae_config, device_mem_capacity, mixed_precision, output_height=None, output_width=None):
+        """The tile size in pixels (0: no tiling, whenever the whole frames fit the VAE Tiling setting's VRAM budget), from this VAE's
+        measured costs with the kernels in use. With the Triton kernels a tile is a budget of tile x tile pixels per region, of any
+        size (tiling.largest_tile: what the budget allows, in the fewest regions); else the largest preset that fits."""
+        fast = _kernels is not None and kernel_policy.allow_approximate() and torch.cuda.is_available() and _kernels.supported(torch.device("cuda", torch.cuda.current_device()))
+        if fast:
+            return tiling.largest_tile(vae_config, device_mem_capacity, Wan2_2_VAE.COSTS[True], output_height, output_width, minimum=256)  # (below: many regions, 2 to 3 times the time)
+        return tiling.choose_tile(vae_config, device_mem_capacity, Wan2_2_VAE.COSTS[False], output_height, output_width, (1024, 512, 256, 128))
 
     def encode(self, videos, tile_size = 256, any_end_frame = False):
         """
         videos: A list of videos each with shape [C, T, H, W].
         """
         set_phase_status("VAE Encoding")
+        # tiles with halos (the untiled result) with the MMGP allocator and the Triton kernels; else untiled, as before. The tile size
+        # comes from the VAE Tiling budget for the output (get_VAE_tile_size): a frame no larger than a tile is encoded whole.
+        fast = tile_size > 0 and mmgp_vram_allocator() and _use_fast(torch.empty(0, dtype=self.dtype, device=self.device))
+        tiling = [tile_size if fast and u.shape[-2] * u.shape[-1] > tile_size * tile_size else 0 for u in videos]
         tiles = 0
-        for video in videos:
+        for video, tile in zip(videos, tiling):
             temporal_tiles = 2 + (video.shape[1] - 2) // 4 if any_end_frame else 1 + (video.shape[1] - 1) // 4
+            if tile:
+                temporal_tiles = _exact_calls(_exact_segments(self.model.encoder, tuple(s // 2 for s in video.shape[-2:]), tile // 2, False), temporal_tiles)
             tiles += temporal_tiles
         with vae_encoding_progress(tiles, self.model.encoder, cleanup=self.model.clear_cache, enabled=any(video.shape[1] > 1 for video in videos)):
             scale = [u.to(device = self.device) for u in self.scale]
-
-            if tile_size > 0 and False :
-                return [ self.model.spatial_tiled_encode(u.to(self.dtype).unsqueeze(0), scale, tile_size, any_end_frame=any_end_frame).float().squeeze(0) for u in videos ]
-            else:
-                return [ self.model.encode(u.to(self.dtype).unsqueeze(0), scale, any_end_frame=any_end_frame).float().squeeze(0) for u in videos ]
+            return [(self.model.spatial_tiled_encode(u.to(self.dtype).unsqueeze(0), scale, tile, any_end_frame=any_end_frame) if tile else
+                     self.model.encode(u.to(self.dtype).unsqueeze(0), scale, any_end_frame=any_end_frame)).float().squeeze(0) for u, tile in zip(videos, tiling)]
 
 
     def decode(self, zs, tile_size = 256, any_end_frame = False):
@@ -1345,6 +1458,35 @@ class Wan2_2_VAE:
             return [ self.model.spatial_tiled_decode(u.to(self.dtype).unsqueeze(0), scale, tile_size, any_end_frame=any_end_frame).clamp_(-1, 1).float().squeeze(0) for u in zs ]
         else:
             return [ self.model.decode(u.to(self.dtype).unsqueeze(0), scale, any_end_frame=any_end_frame).clamp_(-1, 1).float().squeeze(0) for u in zs ]
+
+    def _exact_stream(self, net, decoder, frame_size, tile_size):
+        """Exact tiles for a stream of frames of frame_size in pixels, where encode and decode would tile them (a tile size from the VAE Tiling budget, frames larger than a tile)."""
+        size = tuple(s // 16 for s in frame_size) if decoder else tuple(s // 2 for s in frame_size)
+        if not (tile_size > 0 and mmgp_vram_allocator() and _use_fast(torch.empty(0, dtype=self.dtype, device=self.device))):
+            return None
+        if not decoder and frame_size[0] * frame_size[1] <= tile_size * tile_size:
+            return None
+        return ExactStream(net, _exact_segments(net, size, tile_size // 2, decoder), size)
+
+    def encode_stream(self, frame_size, tile_size=0):
+        """A stream of frames of frame_size (height, width): pass stream_encode the first frame, then 4 frames at a time."""
+        stream = VAEStream(self.model.encoder, exact=self._exact_stream(self.model.encoder, False, frame_size, tile_size))
+        stream.scale = [u.to(device=self.device) for u in self.scale]  # once: a copy at each call would wait for the GPU
+        return stream
+
+    def decode_stream(self, frame_size, tile_size=0):
+        """A stream of latent frames of frames of frame_size (height, width), for stream_decode."""
+        stream = VAEStream(self.model.decoder, exact=self._exact_stream(self.model.decoder, True, frame_size, tile_size))
+        stream.scale = [u.to(device=self.device) for u in self.scale]
+        return stream
+
+    def stream_encode(self, frames, stream):
+        """frames (3, T, H, W) in [-1, 1] on the GPU: the next chunk's latent (channels, 1, height, width), float32."""
+        return self.model.stream_encode(frames.to(device=self.device, dtype=self.dtype).unsqueeze(0), stream, stream.scale).float().squeeze(0)
+
+    def stream_decode(self, latent, stream):
+        """latent (channels, 1, height, width): the next frames (3, T, H, W) in [-1, 1] on the GPU, in the VAE's dtype."""
+        return self.model.stream_decode(latent.to(device=self.device, dtype=self.dtype).unsqueeze(0), stream, stream.scale).clamp_(-1, 1).squeeze(0)
 
     def decode_to_cpu_uint8(self, zs, tile_size=256, target_frames=None, target_height=None, target_width=None, any_end_frame=False):
         scale = [u.to(device=self.device) for u in self.scale]

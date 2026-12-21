@@ -15,6 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from shared.utils.files_locator import is_safe_filename
 from shared.utils.video_decode import resolve_media_binary
 
 DEFAULT_RESERVED_VIDEO_METADATA_BYTES = 50 * 1024
@@ -99,7 +100,7 @@ def write_reserved_video_ffmetadata(file_path, reserved_bytes=DEFAULT_RESERVED_V
 
 def _read_container_tags(file_path):
     ffprobe_path = _resolve_media_tool("ffprobe")
-    result = subprocess.run([ffprobe_path, "-v", "error", "-show_entries", "format_tags", "-of", "json", file_path], capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
+    result = subprocess.run([ffprobe_path, "-v", "error", "-show_entries", "format_tags", "-of", "json", file_path], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
     if result.returncode != 0:
         return {}
     try:
@@ -107,11 +108,6 @@ def _read_container_tags(file_path):
     except (TypeError, ValueError, json.JSONDecodeError):
         return {}
     return {str(key): str(value) for key, value in tags.items() if value is not None}
-
-
-def _make_temp_output_path(file_path, suffix):
-    path = Path(file_path)
-    return str(path.with_name(f"{path.stem}_{suffix}{path.suffix}"))
 
 
 def _read_mp4_box(mm, offset, end):
@@ -266,26 +262,23 @@ def _maybe_update_metadata_in_place(file_path, payload_bytes, *, container_name,
 
 def _copy_video_with_comment(file_path, metadata_text, source_images=None):
     ffmpeg_path = _resolve_media_tool("ffmpeg")
-    temp_output_path = _make_temp_output_path(file_path, "metadata")
-    meta_dir = tempfile.mkdtemp(prefix="wangp_metadata_")
-    metadata_path = os.path.join(meta_dir, "comment.ffmeta")
     tags = {key: value for key, value in _read_container_tags(file_path).items() if str(key).lower() not in {"comment", "description"}}
     tags["comment"] = metadata_text
-    try:
+    # Keep the rewrite on the video's filesystem so only the final replacement touches the original.
+    with tempfile.TemporaryDirectory(prefix=".wangp_metadata_", dir=Path(file_path).parent) as meta_dir:
+        metadata_path = os.path.join(meta_dir, "comment.ffmeta")
+        temp_output_path = os.path.join(meta_dir, "output.mkv")
         _write_ffmetadata_file(metadata_path, tags)
-        command = [ffmpeg_path, "-y", "-v", "error", "-i", file_path, "-f", "ffmetadata", "-i", metadata_path, "-map", "0", "-map_metadata", "1", "-c", "copy"]
+        command = [ffmpeg_path, "-n", "-v", "error", "-i", file_path, "-f", "ffmetadata", "-i", metadata_path, "-map", "0", "-map_metadata", "1", "-c", "copy"]
         for attachment_no, (attachment_path, attachment_filename, mimetype) in enumerate(_materialize_mkv_attachments(source_images, meta_dir)):
             command += ["-attach", attachment_path, f"-metadata:s:t:{attachment_no}", f"mimetype={mimetype}", f"-metadata:s:t:{attachment_no}", f"filename={attachment_filename}"]
         command += [temp_output_path]
-        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
-        if result.returncode != 0 or not os.path.isfile(temp_output_path):
-            if os.path.exists(temp_output_path):
-                os.remove(temp_output_path)
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
+        if result.returncode != 0 or not os.path.isfile(temp_output_path) or not os.path.getsize(temp_output_path):
             return False, (result.stderr or result.stdout or "").strip()
+        shutil.copymode(file_path, temp_output_path)
         os.replace(temp_output_path, file_path)
         return True, ""
-    finally:
-        shutil.rmtree(meta_dir, ignore_errors=True)
 
 def _convert_image_to_bytes(img):
     """
@@ -534,46 +527,7 @@ def _legacy_save_metadata_to_mp4(file_path, metadata_dict, source_images = None)
 
 
 def _legacy_save_metadata_to_mkv(file_path, metadata_dict):
-    """
-    Legacy MKV metadata writer kept for reference.
-    
-    Args:
-        file_path (str): Path to MKV file
-        metadata_dict (dict): Metadata dictionary to save
-    
-    Returns:
-        bool: True if successful, False otherwise
-    """
-    try:
-        # Create temporary file with metadata
-        temp_path = file_path.replace('.mkv', '_temp_with_metadata.mkv')
-        
-        # Use FFmpeg to add metadata while preserving ALL streams (including attachments)
-        ffmpeg_cmd = [
-            'ffmpeg', '-y', '-i', file_path,
-            '-metadata', f'comment={json.dumps(metadata_dict)}',
-            '-map', '0',  # Map all streams from input (including attachments)
-            '-c', 'copy',  # Copy streams without re-encoding
-            temp_path
-        ]
-        
-        result = subprocess.run(ffmpeg_cmd, capture_output=True, text=True)
-        
-        if result.returncode == 0:
-            # Replace original with metadata version
-            shutil.move(temp_path, file_path)
-            return True
-        else:
-            print(f"Warning: Failed to add metadata to MKV file: {result.stderr}")
-            # Clean up temp file if it exists
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
-            return False
-                
-    except Exception as e:
-        print(f"Error saving metadata to MKV {file_path}: {e}")
-        return False
-
+    return save_metadata_to_mkv(file_path, metadata_dict)
 
 
 def _legacy_save_video_metadata(file_path, metadata_dict, source_images=  None):
@@ -630,7 +584,7 @@ def _legacy_read_metadata_from_mkv(file_path):
         result = subprocess.run([
             'ffprobe', '-v', 'quiet', '-print_format', 'json', 
             '-show_format', file_path
-        ], capture_output=True, text=True)
+        ], stdin=subprocess.DEVNULL, capture_output=True, text=True)
         
         if result.returncode == 0:
             probe_data = json.loads(result.stdout)
@@ -740,7 +694,7 @@ def read_metadata_from_mp4(file_path):
 def read_metadata_from_mkv(file_path):
     try:
         ffprobe_path = _resolve_media_tool("ffprobe")
-        result = subprocess.run([ffprobe_path, "-v", "quiet", "-print_format", "json", "-show_format", file_path], capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
+        result = subprocess.run([ffprobe_path, "-v", "quiet", "-print_format", "json", "-show_format", file_path], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
         if result.returncode == 0:
             probe_data = json.loads(result.stdout)
             format_tags = probe_data.get("format", {}).get("tags", {})
@@ -789,63 +743,36 @@ def _extract_mp4_cover_art(video_path, output_dir = None):
         if metadata_data:
             # Deserialize metadata and extract with original filenames
             image_metadata = json.loads(metadata_data[0].decode('utf-8'))
-            extracted_files = {}
-            
-            for tag, tag_images in image_metadata.items():
-                extracted_files[tag] = []
-                
-                for img_info in tag_images:
-                    cover_idx = img_info['index']
-                    
-                    if cover_idx >= len(cover_art):
-                        continue
-                    if output_dir is None: output_dir = _create_temp_dir()
-                    os.makedirs(output_dir, exist_ok=True)
-
-                    cover = cover_art[cover_idx]
-                    
-                    # Use original filename
-                    filename = img_info['filename']
-                    output_file = os.path.join(output_dir, filename)
-                    
-                    # Handle duplicate filenames by adding suffix
-                    if os.path.exists(output_file):
-                        base, ext = os.path.splitext(filename)
-                        counter = 1
-                        while os.path.exists(output_file):
-                            filename = f"{base}_{counter}{ext}"
-                            output_file = os.path.join(output_dir, filename)
-                            counter += 1
-
-
-                    # Write cover art to file
-                    with open(output_file, 'wb') as f:
-                        f.write(cover)
-                    
-                    if os.path.exists(output_file):
-                        extracted_files[tag].append(output_file)
-            
-            return extracted_files
-        
         else:
-            # Fallback: Extract all images with generic naming
             print(f"Warning: No IMAGE_METADATA found in {video_path}, using generic extraction")
-            extracted_files = {'unknown': []}
-            
-            for i, cover in enumerate(cover_art):
-                if output_dir is None: output_dir = _create_temp_dir()
+            image_metadata = {'unknown': [{'index': i, 'filename': f"cover_art_{i}.jpg"} for i in range(len(cover_art))]}
+
+        extracted_files = {}
+        for tag, tag_images in image_metadata.items():
+            extracted_files[tag] = []
+            for img_info in tag_images:
+                filename = img_info.get('filename')
+                cover_idx = img_info.get('index')
+                if not is_safe_filename(filename) or not isinstance(cover_idx, int) or not 0 <= cover_idx < len(cover_art):
+                    continue
+                if output_dir is None:
+                    output_dir = _create_temp_dir()
                 os.makedirs(output_dir, exist_ok=True)
 
-                filename = f"cover_art_{i}.jpg"
+                # Claim a new file without following an existing link or overwriting another cover.
+                base, ext = os.path.splitext(filename)
                 output_file = os.path.join(output_dir, filename)
-                
-                with open(output_file, 'wb') as f:
-                    f.write(cover)
-                
-                if os.path.exists(output_file):
-                    extracted_files['unknown'].append(output_file)
-            
-            return extracted_files
+                counter = 0
+                while True:
+                    try:
+                        with open(output_file, 'xb') as f:
+                            f.write(cover_art[cover_idx])
+                        break
+                    except FileExistsError:
+                        counter += 1
+                        output_file = os.path.join(output_dir, f"{base}_{counter}{ext}")
+                extracted_files[tag].append(output_file)
+        return extracted_files
         
     except Exception as e:
         print(f"Error extracting cover art from MP4: {e}")
@@ -875,7 +802,7 @@ def extract_source_images(video_path, output_dir = None):
             '-show_streams', video_path
         ]
         
-        result = subprocess.run(probe_cmd, capture_output=True, text=True, check=True)
+        result = subprocess.run(probe_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True)
         import json as json_module
         probe_data = json_module.loads(result.stdout)
         
@@ -947,7 +874,7 @@ def extract_source_images(video_path, output_dir = None):
             ]
             
             try:
-                subprocess.run(extract_cmd, capture_output=True, text=True, check=True)
+                subprocess.run(extract_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True)
                 if os.path.exists(output_file):
                     extracted_files.setdefault(img_tag, []).append(output_file)
             except subprocess.CalledProcessError as e:
