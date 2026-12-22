@@ -215,6 +215,49 @@ def _xet_get(*, incomplete_path, xet_file_data, headers, expected_size=None, dis
             waiter.shutdown(wait=True)
 
 
+_parallel_attempted = ContextVar("wangp_parallel_download_attempted", default=False)
+_HF_DOWNLOAD_ARGS = ("url_to_download", "proxies", "headers", "expected_size", "filename", "force_download", "etag", "xet_file_data")
+
+
+def _try_parallel_download(hf, incomplete_path, destination_path, args, kwargs):
+    """Fetch a Hugging Face file over several connections, then publish it like HF does.
+
+    Returns False to let the original downloader run (also for Xet repos, whose
+    resolve URL serves the same bytes over plain HTTPS ranges)."""
+    from shared.utils.parallel_download import parallel_download
+
+    options = dict(zip(_HF_DOWNLOAD_ARGS, args), **kwargs)
+    url = options.get("url_to_download")
+    if url is None or options.get("proxies") or (destination_path.exists() and not options.get("force_download")):
+        return False
+    progress = _current_download.get()
+    try:
+        done = parallel_download(url, incomplete_path, headers=options.get("headers"), expected_size=options.get("expected_size"), progress=progress, description=options.get("filename"))
+    except BaseException:
+        incomplete_path.unlink(missing_ok=True)
+        raise
+    if not done:
+        incomplete_path.unlink(missing_ok=True)  # never resume single-stream from a sparse parallel file
+        return False
+    hf._chmod_and_move(incomplete_path, destination_path)
+    return True
+
+
+def _try_parallel_http_get(url, temp_file, *, proxies=None, resume_size=0, headers=None, expected_size=None, displayed_filename=None, **_):
+    """Direct URL downloads (non Hugging Face links) through the parallel path."""
+    from shared.utils.parallel_download import parallel_download
+
+    if _parallel_attempted.get() or proxies or resume_size or not getattr(temp_file, "name", None) or temp_file.tell() != 0:
+        return False
+    temp_file.flush()
+    if not parallel_download(url, temp_file.name, headers=headers, expected_size=expected_size, progress=_current_download.get(), description=displayed_filename):
+        temp_file.seek(0)
+        temp_file.truncate()
+        return False
+    temp_file.seek(0, os.SEEK_END)  # callers may keep writing or check the position
+    return True
+
+
 def install_hf_download_patch():
     from huggingface_hub import file_download as hf
 
@@ -229,6 +272,8 @@ def install_hf_download_patch():
     def http_get(*args, **kwargs):
         if _current_download.get() is None:
             return original_http_get(*args, **kwargs)
+        if _try_parallel_http_get(*args, **kwargs):
+            return
         return _http_get(*args, **kwargs)
 
     @wraps(original_xet_get)
@@ -245,7 +290,13 @@ def install_hf_download_patch():
         with context:
             check_download_cancelled(_current_download.get().gen)
             try:
-                return original_download(incomplete_path, destination_path, *args, **kwargs)
+                if _try_parallel_download(hf, incomplete_path, destination_path, args, kwargs):
+                    return None
+                token = _parallel_attempted.set(True)  # the single-stream fallback must not retry in parallel
+                try:
+                    return original_download(incomplete_path, destination_path, *args, **kwargs)
+                finally:
+                    _parallel_attempted.reset(token)
             except (DownloadCancelled, KeyboardInterrupt):
                 # The original function has closed the file; its caller still owns the HF lock.
                 incomplete_path.unlink(missing_ok=True)
