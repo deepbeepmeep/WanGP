@@ -1,7 +1,6 @@
 import os
 import random
 import re
-import gc
 from dataclasses import dataclass, replace
 from typing import Optional
 
@@ -291,24 +290,6 @@ def _concatenate_dramabox_segments(chunks: list[torch.Tensor], sample_rate: int,
     return _numpy_to_audio_tensor(audio_np).clamp_(-1.0, 1.0)
 
 
-def _load_dramabox_alignment_whisper():
-    from shared.deepy.assets import whisper_model_name
-    from shared.deepy.transcription import load_whisper
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    alignment_whisper = load_whisper(whisper_model_name(), device)
-    alignment_heads = alignment_whisper.alignment_heads
-    del alignment_whisper._buffers["alignment_heads"]
-    object.__setattr__(alignment_whisper, "alignment_heads", alignment_heads)
-    for module in alignment_whisper.modules():
-        if isinstance(module, torch.nn.LayerNorm):
-            module._lock_dtype = torch.float32
-    alignment_whisper._offload_hooks = ["transcribe"]
-    alignment_whisper._model_dtype = torch.float16 if device.type == "cuda" else torch.float32
-    alignment_whisper.eval().requires_grad_(False)
-    return alignment_whisper
-
-
 class DramaBoxAudioPipeline(LTXAudioTTSPipelineBase):
     def __init__(
         self,
@@ -444,13 +425,14 @@ class DramaBoxAudioPipeline(LTXAudioTTSPipelineBase):
     ) -> list[tuple[_DramaBoxSegment, torch.Tensor]]:
         if not any(segment.expected_text for segment, _ in generated_segments):
             return generated_segments
+        from shared.deepy.assets import whisper_model_name
+        from shared.deepy.transcribers import transcriber
         if set_progress_status is not None:
             set_progress_status("Loading Whisper Alignment")
         if offloadobj is not None:
-            offloadobj.unload_all()  # the VRAM of the DramaBox models goes to Whisper, loaded outside MMGP
-        alignment_whisper = _load_dramabox_alignment_whisper()
+            offloadobj.unload_all()  # the VRAM of the DramaBox models goes to Whisper
         processed: list[tuple[_DramaBoxSegment, torch.Tensor]] = []
-        try:
+        with transcriber(whisper_model_name()) as alignment_whisper:
             for index, (segment, audio) in enumerate(generated_segments):
                 if self._interrupt:
                     processed.extend(generated_segments[index:])
@@ -462,15 +444,6 @@ class DramaBoxAudioPipeline(LTXAudioTTSPipelineBase):
                     set_progress_status(f"Removing Unexpected Words | Segment {index + 1}/{len(generated_segments)}")
                 trimmed = _trim_leading_extra_words_tensor(alignment_whisper, audio, sample_rate, segment.expected_text, "en", debug_prompt=debug_prompt, label="DramaBox Audio")
                 processed.append((segment, _clean_segment_audio(trimmed, sample_rate, debug=debug_prompt)))
-        finally:
-            try:
-                alignment_whisper.to("cpu")
-            except Exception:
-                pass
-            del alignment_whisper
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
         return processed
 
     def generate(

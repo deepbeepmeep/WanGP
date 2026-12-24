@@ -22,6 +22,8 @@
 #wangp-app-bar .app-bar-utility { justify-content: center; width: 38px; height: 37px; padding: 8px; }
 #wangp-app-bar .app-bar-utility .app-bar-label { display: none; }
 #wangp-app-bar .app-bar-utility { position: relative; }
+#wangp-app-bar .app-bar-count { position: absolute; top: 1px; right: 0; min-width: 16px; padding: 1px 4px; border-radius: 9px; background: var(--studio-accent, var(--color-accent)); color: #fff; font: 700 10px/14px var(--font); text-align: center; }
+#wangp-app-bar .app-bar-count[hidden] { display: none; }
 #wangp-app-bar .app-bar-utility::after { content: attr(data-tooltip); position: absolute; top: calc(100% + 8px); right: 0; z-index: 1; padding: 4px 7px; border-radius: 4px; background: var(--body-text-color); color: var(--body-background-fill); font: 400 12px/1.2 var(--font); white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity 120ms ease; }
 #wangp-app-bar .app-bar-utility:hover::after { opacity: 1; transition-delay: 1000ms; }
 #wangp-app-bar .app-bar-overflow { flex: 0 0 auto; }

@@ -13,6 +13,7 @@ ICONS = {
     "models_manager": '<path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/>',
     "video_mask_creator": '<path d="M3 4h18v8a9 9 0 0 1-18 0Z"/><path d="M7 9h2m6 0h2m-9 6c2 2 6 2 8 0"/>',
     "motion_designer": '<path d="M3 19c6 0 4-14 11-14h6m-5-4 5 4-5 4"/><circle cx="4" cy="19" r="2"/>',
+    "publications": '<path d="M20 9V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h5M3 9h17M8 2v4m7-4v4"/><circle cx="17" cy="17" r="5"/><path d="M17 14.6V17l1.7 1"/>',
     "configuration": '<path d="m10 2-1 3-3 1-3-1-2 4 2 2v3l-2 2 2 4 3-1 3 1 1 3h4l1-3 3-1 3 1 2-4-2-2v-3l2-2-2-4-3 1-3-1-1-3Z"/><circle cx="12" cy="12" r="3"/>',
     "guides": '<path d="M12 6C9 3 5 3 2 4v15c3-1 7-1 10 2 3-3 7-3 10-2V4c-3-1-7-1-10 2Zm0 0v15"/>',
     "app": '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9h18M9 9v12M6 6h.01m3 0h.01"/>',

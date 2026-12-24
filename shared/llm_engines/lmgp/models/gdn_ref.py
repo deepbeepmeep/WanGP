@@ -21,6 +21,7 @@ from ..utils.context import get_context
 
 NAMES = ("ref_qkvz_codes", "ref_qkvz_scales", "ref_ab", "ref_conv", "ref_a_log", "ref_dt_bias", "ref_norm", "ref_columns", "ref_heads", "ref_order")
 CHANNELS, VALUES, HEADS = 8192, 4096, 32
+PREFILL_ROWS = 24 * 64  # whole 64-row recurrence chunks, so only the end of the prompt pass can take the direct tail kernel
 
 
 def attach(block, index, weights, prefix):
@@ -99,6 +100,10 @@ def mixer(block, x):
     wide = verify and tokens > parts.MAX_ROWS  # a wide copy window: more rows than the kernels' records take
     gate, beta = torch.empty(tokens, HEADS, dtype=torch.float32, device=device), torch.empty(tokens, HEADS, dtype=torch.float32, device=device)
     short = tokens <= lm_parts.MAX_ROWS
+    real = context.real_rows if context.is_prefill and not verify else None
+    # Below 2,048 rows a second launch saves little scratch and can be slower, especially for a short tail.
+    tile = PREFILL_ROWS if tokens >= 2048 and not verify and real is None else tokens
+    workspace = None
     if (short or lm_parts.serves_rows(rows)) and rows.dtype == torch.bfloat16 and rows.is_contiguous():
         def gates():
             if tokens <= parts.MAX_ROWS:
@@ -111,23 +116,56 @@ def mixer(block, x):
         if branch is not None:
             with branch:
                 gates()
-        qkvz = parts.linear_fp8(rows, codes, scales, parts.STORE_BF16, torch.empty(tokens, codes.shape[0], dtype=torch.bfloat16, device=device))
+        # For long prompts release the FP32 gate input before allocating QKVZ. Up to 8K rows it fits under the recurrence peak.
+        early_gates = tile < tokens and tokens > 8192
+        if early_gates:
+            gates()
+        if tile < tokens:
+            # One tile of scratch before the projection. Each tile consumes its QKVZ rows before the next tile uses them as scratch.
+            workspace = torch.empty(tokens + tile, codes.shape[0], dtype=torch.bfloat16, device=device)
+            projected = workspace[tile:]
+        else:
+            projected = torch.empty(tokens, codes.shape[0], dtype=torch.bfloat16, device=device)
+        qkvz = parts.linear_fp8(rows, codes, scales, parts.STORE_BF16, projected)
         if branch is not None:
             branch.join(gate, beta)
-        else:
+        elif not early_gates:
             gates()
     else:  # a pass of many rows without the parts' forms for them: WanGP's projections, their columns in the kernels' order
         qkvz = torch.cat((block.attn_qkv(x)[0], block.attn_gate(x)[0]), -1).to(torch.bfloat16).index_select(1, columns)
         ab = torch.cat((block.ssm_alpha(x)[0].float().index_select(1, heads), block.ssm_beta(x)[0].float().index_select(1, heads)), -1).contiguous()
         parts.gdn_gating(ab, a_log, dt_bias, gate, beta)
-    real = context.real_rows if context.is_prefill and not verify else None  # a padded prompt pass: its rows after the real ones leave the states as they are
     if real is not None:  # no decay and no update (gate 0, beta 0): the recurrence leaves the state untouched past the real rows
         padded = (torch.arange(tokens, device=device) >= real)[:, None]
         gate.masked_fill_(padded, 0.0)
         beta.masked_fill_(padded, 0.0)
-    conv_out = torch.empty(tokens, CHANNELS, dtype=torch.bfloat16, device=device)
-    core, out = torch.empty(tokens, VALUES, dtype=torch.bfloat16, device=device), torch.empty(tokens, VALUES, dtype=torch.bfloat16, device=device)
-    if wide:  # the layer's states and the window's inputs kept (commit_wide), its rows in place as a prompt's
+    if workspace is None:
+        conv_out = torch.empty(tile, CHANNELS, dtype=torch.bfloat16, device=device)
+        core, out = torch.empty(tile, VALUES, dtype=torch.bfloat16, device=device), torch.empty(tokens, VALUES, dtype=torch.bfloat16, device=device)
+    else:
+        out = workspace.view(-1, VALUES)[:tokens]
+    if not previous:
+        held.conv[0, layer].zero_()
+        held.recurrent[0, layer].zero_()
+    if tile < tokens:
+        # Keep both projections whole. Only the history and FP32 state cross tiles, in the same order as in one launch.
+        history, state = held.conv[0, layer], held.recurrent[0, layer]
+        for start in range(0, tokens, tile):
+            count = min(tokens - start, tile)
+            span = slice(start, start + count)
+            if workspace is None:
+                conv, values = conv_out[:count], core[:count]
+            else:
+                # The output advances at a third of the scratch stride. Its first tile reuses the spent convolution, never the core or the gate.
+                scratch = workspace[span].view(-1)
+                conv = scratch[:count * CHANNELS].view(count, CHANNELS)
+                values = scratch[count * CHANNELS:].view(count, VALUES)
+            parts.gdn_conv_prefill(qkvz[span], conv_weight, history, conv)
+            parts.gdn_prefill(conv, gate[span], beta[span], state, values)
+            parts.gdn_out_norm(values, qkvz[span, CHANNELS:], norm, out[span])
+        if workspace is not None:
+            torch.autograd.graph.increment_version(workspace)
+    elif wide:  # the layer's states and the window's inputs kept (commit_wide), its rows in place as a prompt's
         kept_conv, kept_recurrent, kept_qkvz, kept_gates, kept_betas = block._owner()._gdn_wide
         history, state = held.conv[0, layer], held.recurrent[0, layer]
         kept_conv[layer].copy_(history)
@@ -142,15 +180,13 @@ def mixer(block, x):
         parts.gdn_recurrent(held, layer, conv_out, gate, beta, core, verify)
     else:
         history, state = held.conv[0, layer], held.recurrent[0, layer]
-        if not previous:
-            history.zero_()
-            state.zero_()
         old = None if real is None else history.clone()
         parts.gdn_conv_prefill(qkvz, conv_weight, history, conv_out)
         if old is not None:  # the history of the last 3 real rows, as the kernel leaves it after a pass of them alone (older history where they are fewer)
             history.copy_(torch.cat((old, qkvz[:, :CHANNELS])).index_select(0, real.long() + torch.arange(3, device=device)))
         parts.gdn_prefill(conv_out, gate, beta, state, core)
-    parts.gdn_out_norm(core, qkvz[:, CHANNELS:], norm, out)
+    if tile == tokens:
+        parts.gdn_out_norm(core, qkvz[:, CHANNELS:], norm, out)
     write = block._stream_write
     if write is not None:
         from .qwen4_exp import write_streams

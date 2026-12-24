@@ -53,6 +53,8 @@ def backbone_preset(width, height):
 
 
 class ViduS3TextEncoder:
+    stream_directions = False
+
     def __init__(self, checkpoint_path, tokenizer_path, dtype):
         self.dtype = dtype
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, local_files_only=True)
@@ -65,8 +67,12 @@ class ViduS3TextEncoder:
     @torch.inference_mode()
     def encode(self, prompts):
         inputs = [self.tokenizer([prompt], truncation=True, max_length=4096, return_tensors="pt") for prompt in prompts]
-        outputs = encode_together([partial(self.model, **values) for values in inputs], self.model.encoder.layers)
-        return [output.last_hidden_state[0].to(self.dtype) for output in outputs]
+        try:
+            outputs = encode_together([partial(self.model, **values) for values in inputs], self.model.encoder.layers)
+            return [output.last_hidden_state[0].to(self.dtype) for output in outputs]
+        finally:
+            if self.stream_directions:
+                runtime.unload(self.model.encoder, collect=False)
 
 
 class ViduS3EditingModel:

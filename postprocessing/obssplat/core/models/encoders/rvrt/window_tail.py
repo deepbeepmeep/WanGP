@@ -96,11 +96,12 @@ def _tail_kernel(
     SMALL: tl.constexpr,
     SLABS=None,
     HIDDEN=None,
+    BLOCK: tl.constexpr = 64,
 ):
     tile = tl.program_id(0)
     if not SMALL:
         tile = tile.to(tl.int64)
-    row = tile * 64 + tl.arange(0, 64)
+    row = tile * BLOCK + tl.arange(0, BLOCK)
     ch = tl.arange(0, 128)
     off = row[:, None] * 128 + ch[None, :]
     mask = (row < rows)[:, None]
@@ -114,8 +115,8 @@ def _tail_kernel(
     z = _normalize(r, NW, NB, EPS).to(tl.bfloat16)
     # Keep the expansion local. On sm_120, stream 64 hidden channels at a time
     # to reduce spills while the residual and FP32 FC2 accumulator are live.
-    K: tl.constexpr = 64 if HIDDEN is not None else 128
-    acc = tl.full((64, 128), 0.0, tl.float32)
+    K: tl.constexpr = 64 if HIDDEN is not None or BLOCK == 32 else 128
+    acc = tl.full((BLOCK, 128), 0.0, tl.float32)
     for i in tl.static_range(256 // K):
         c = i * K + tl.arange(0, K)
         if HIDDEN is not None:

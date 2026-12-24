@@ -40,7 +40,7 @@ class family_handler:
             "device_explicit": True, "dtype": "bf16", "auto_quantize": False,
             "no_negative_prompt": True, "inference_steps": False, "guidance_max_phases": 0,
             "temperature": True, "temperature_slider": {"end": 2.0}, "top_k_slider": True, "top_p_slider": True,
-            "compile": False, "cuda_graphs": True, "supports_early_stop": True,
+            "cuda_graphs": True, "supports_early_stop": True,
             "profiles_dir": [base_model_type], "lm_decoder": True,
             "image_prompt_types_allowed": "", "any_audio_prompt": True, "audio_prompt_choices": True,
             "audio_prompt_type_sources": {"selection": ["", "A", "AB", "ABD"], "default": "", "letters_filter": "ABD", "labels": {"": "New Voice", "A": "Voice Reference", "AB": "Voice References for Speakers 1 and 2", "ABD": "Voice References for Speakers 1, 2 and 3"}},

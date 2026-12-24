@@ -92,15 +92,25 @@ def _browser_cookies(cookies: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def capture(url: str, target: Path, check_public: Callable[[str], None], *, width: int, height: int, full_page: bool, wait_s: float, cookies: list[dict[str, Any]], hide_overlays: bool = True) -> dict[str, Any]:
-    """Screenshot url into target (PNG), on a thread with an event loop of its own: WanGP sets the selector event loop policy on Windows,
-    whose loops cannot start the browser driver's process, so this loop is a Proactor loop there (the process-wide policy is left as it is)."""
+    """Screenshot url into target (PNG)."""
+    try:
+        return run_on_own_loop(lambda: _capture(url, target, check_public, width=width, height=height, full_page=full_page, wait_s=wait_s, cookies=cookies, hide_overlays=hide_overlays), "deepy-web-screenshot")
+    except ValueError:
+        raise
+    except BaseException as error:  # some errors carry no message: the type says what failed
+        raise RuntimeError(f"The browser could not take the screenshot: {type(error).__name__}: {error}".rstrip(": ")) from error
+
+
+def run_on_own_loop(make: Callable[[], Any], name: str) -> Any:
+    """Run the coroutine make() returns on a thread with an event loop of its own: WanGP sets the selector event loop policy on Windows, whose
+    loops cannot start the browser driver's process, so this loop is a Proactor loop there (the process-wide policy is left as it is)."""
     outcome: dict[str, Any] = {}
 
     def work() -> None:
         loop = asyncio.ProactorEventLoop() if sys.platform == "win32" else asyncio.new_event_loop()
         asyncio.set_event_loop(loop)  # this thread's own
         try:
-            outcome["result"] = loop.run_until_complete(_capture(url, target, check_public, width=width, height=height, full_page=full_page, wait_s=wait_s, cookies=cookies, hide_overlays=hide_overlays))
+            outcome["result"] = loop.run_until_complete(make())
         except BaseException as error:  # handed back to the caller's thread
             outcome["error"] = error
         finally:
@@ -110,14 +120,11 @@ def capture(url: str, target: Path, check_public: Callable[[str], None], *, widt
             loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
             loop.close()
 
-    worker = threading.Thread(target=work, name="deepy-web-screenshot", daemon=True)
+    worker = threading.Thread(target=work, name=name, daemon=True)
     worker.start()
     worker.join()
-    error = outcome.get("error")
-    if isinstance(error, ValueError):
-        raise error
-    if error is not None:  # some errors carry no message: the type says what failed
-        raise RuntimeError(f"The browser could not take the screenshot: {type(error).__name__}: {error}".rstrip(": ")) from error
+    if "error" in outcome:
+        raise outcome["error"]
     return outcome["result"]
 
 

@@ -75,8 +75,16 @@
 		}
 	}
 
+	// Pixi draws its own cursor even through the picker's overlay. A model
+	// switch can enable or disable painting while keeping this same canvas.
+	$: paint_enabled = !!(brush_options || eraser_options);
+	$: if (ready && (current_tool === "draw" || current_tool === "erase")) {
+		const active = paint_enabled ? current_tool : "image";
+		if (editor.current_tool !== active) editor.set_tool(active);
+	}
+
 	function refresh_tools(): void {
-		editor.set_tool(current_tool);
+		if (paint_enabled) editor.set_tool(current_tool);
 		editor.set_subtool(current_subtool);
 	}
 
@@ -349,7 +357,7 @@
 			const current_dimensions = pixi_target.getBoundingClientRect();
 			editor.wangp_resize_to_element();
 			crop?.wangp_resize_to_element();
-			if (current_tool === "draw" || current_tool === "erase") {
+			if (paint_enabled && (current_tool === "draw" || current_tool === "erase")) {
 				editor.set_tool(current_tool);
 			}
 
@@ -630,7 +638,7 @@
 	 * @param {{ tool: ToolbarTool }} param0 - Object containing the selected tool
 	 */
 	function handle_tool_change({ tool }: { tool: ToolbarTool }): void {
-		editor.set_tool(tool);
+		editor.set_tool(!paint_enabled && (tool === "draw" || tool === "erase") ? "image" : tool);
 		current_tool = tool;
 
 		if (tool === "image") {

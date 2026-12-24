@@ -573,7 +573,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
 
                     with gr.Accordion("Install from URL", open=True):
                         with gr.Group():
-                            self.plugin_url_textbox = gr.Textbox(label="GitHub URL", placeholder="https://github.com/user/wan2gp-plugin-repo")
+                            self.plugin_url_textbox = gr.Textbox(label="GitHub or GitLab URL", placeholder="https://github.com/user/wan2gp-plugin-repo")
                             self.install_plugin_button = gr.Button("Download and Install from URL")
 
             self.operation_progress = WangpProgress.component()

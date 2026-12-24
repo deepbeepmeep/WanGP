@@ -8,8 +8,8 @@ import math
 from dataclasses import replace
 
 import torch
-from tqdm import tqdm
 
+from shared.utils.phase_progress import media_tqdm
 from shared.utils.tiled_fusion import TiledFusionPlan
 from ...ltx_core.types import LatentStateRuntimeCache
 
@@ -66,7 +66,7 @@ def spatially_tiled_denoising_func(denoise_fn, output_shape, components, interru
         audio_sum = None
         if step_index == 0 and callback is not None:
             callback(-1, None, True, override_num_inference_steps=len(sigmas) - 1, pass_no=2)
-        for tile in tqdm(tiles, desc=f"Phase 2 - Step {step_index + 1}/{len(sigmas) - 1}", unit="tiles", leave=False):
+        for tile in media_tqdm(tiles, desc=f"Phase 2 - Step {step_index + 1}/{len(sigmas) - 1}", unit="tiles", leave=False):
             if interrupt_check is not None and interrupt_check():
                 return None, None
             video, audio = denoise_fn(crop(video_state, tile), audio_state, sigmas, step_index)

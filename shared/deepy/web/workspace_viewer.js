@@ -158,7 +158,7 @@
       }
       filter.value = group;
       const matching = items.filter(item => this.group(item) === group), choices = JSON.stringify(matching);
-      if (this.choices !== choices) {WanGPWorkspacePicker.setOptions(select, matching); this.choices = choices;}
+      if (this.choices !== choices) {WanGPWorkspacePicker.setOptions(select, matching, this.picker.state.picker_icons); this.choices = choices;}
       select.value = selected;
       select.title = select.selectedOptions[0].title;
       this.dialog.querySelector('[data-delete]').disabled = !!(this.busy || current.live_deepy || current.live_mcp);
@@ -441,7 +441,7 @@
         target.options.length = 0;
         target.append(...retention.choices.map(([label, days]) => new Option(label, days)));
         target.value = retention.days;
-      } else WanGPWorkspacePicker.setOptions(target, this.picker.state.items.filter(item => item.id !== this.workspace));
+      } else WanGPWorkspacePicker.setOptions(target, this.picker.state.items.filter(item => item.id !== this.workspace), this.picker.state.picker_icons);
       this.modal.querySelector('[role=alert]').hidden = true;
       this.modal.querySelector('[type=submit]').textContent = action === 'retention' ? 'Save' : action === 'delete' ? 'Delete permanently' : action === 'copy' ? 'Copy' : action === 'move' ? 'Move' : 'Download';
       this.modal.querySelector('[type=submit]').disabled = ['copy', 'move'].includes(action) && !target.options.length;

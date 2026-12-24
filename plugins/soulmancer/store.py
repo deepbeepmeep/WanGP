@@ -13,16 +13,19 @@ import zipfile
 from pathlib import Path
 from typing import NamedTuple
 
-from .presets import DEFAULT_VOICE, EXPRESSIVENESS, PRESETS, PRESET_IDS, REPLY_LENGTHS, SPEAKING_STYLES, USER_VOICES, VOICES
+from shared.utils.file_moves import write_synced
+
+from .presets import DEFAULT_VOICE, EXPRESSIVENESS, PERSONALITY_CHARS, PRESETS, PRESET_IDS, REPLY_LENGTHS, SPEAKING_STYLES, UNHEARD, USER_VOICES, VOICES
 
 WEB = Path(__file__).with_name("web")
 CHARACTER_CHOICES = {"speaking_style": SPEAKING_STYLES, "expression": EXPRESSIVENESS, "reply_length": REPLY_LENGTHS}
-AVATAR_FIELDS = ("name", "personality", "look", "voice", *CHARACTER_CHOICES)
+AVATAR_FIELDS = ("name", "personality", "look", "voice", "color", *CHARACTER_CHOICES)
 RESOLUTIONS = {"480p": "480x832", "540p": "544x960", "720p": "720x1280"}
 SAMPLE_SECONDS, SAMPLE_MIN_SECONDS = 60, 3  # a custom voice sample: kept up to the speaker encoder's 60 s; shorter than 3 s, refused
 # kv_cache: Auto or a precision from the model definition; memory_profile: the avatar's MMGP memory profile
 # (WanGP's choices). Auto selects the video preload from GPU capacity and the text encoder placement from Reserved RAM.
 # Rendering chooses refinement and scale. Upscaler chooses the spatial processor when that mode enlarges the video.
+# video: off (the page's Audio Only), an Avatar conversation is heard only: a ring per voice, and Vidu S3 is not loaded.
 # user_name / user_about / user_voice: About You (the user's name and few words about them for the characters, and the voice of the requests
 # they typed in an exported conversation: a stock voice of USER_VOICES or "sample", their own voice sample)
 IDLE_KV = {"auto": "Auto", "keep": "Keep in VRAM", "bf16": "RAM (16-bit, Exact)", "int8": "RAM (INT8, Lossy)", "q4": "RAM (Q4, Lossy)"}
@@ -31,10 +34,11 @@ IDLE_SETTINGS = {"idle_audio": ("Audio History", IDLE_KV), "idle_caption": ("Cap
 DEEPY_ENGINES = {"auto": "Auto", "current": "Use Current Deepy Engine",
                  "bonsai_mtp": "Qwen3.8 Bonsai 2.5 with MTP (64 / 10 GB)",
                  "bonsai_no_mtp": "Qwen3.8 Bonsai 2.5 without MTP (64 / 8 GB)"}
-DEFAULTS = {"mode": "solo", "solo": "zoe", "group": ["zoe", "jack", "gizmo"], "resolution": "480p", "custom": [], "user_name": "", "user_about": "", "user_voice": "you_male", "idle_animation": True, "show_deepy_tab": False,
+BONSAI_RESERVED_RAM = {"follow": "Follow Deepy Settings", "enabled": "Enabled", "disabled": "Disabled"}
+DEFAULTS = {"mode": "solo", "solo": "zoe", "group": ["zoe", "jack", "gizmo"], "video": True, "resolution": "480p", "custom": [], "user_name": "", "user_about": "", "user_voice": "you_male", "idle_animation": True, "show_deepy_tab": False,
             "kv_cache": "auto", "memory_profile": "auto", "memory": "off", "while_working": "finish", "voice_delivery": True, "weights": "auto", "text_encoder": "auto",
             "upscaling": "auto", "upscaler": "auto", "dlss_stabilize": True,
-            "deepy_engine": "auto", "voice_weights": "auto", **dict.fromkeys(IDLE_SETTINGS, "auto")}
+            "deepy_engine": "auto", "bonsai_reserved_ram": "follow", "voice_weights": "auto", **dict.fromkeys(IDLE_SETTINGS, "auto")}
 VOICE_WEIGHTS = {"bf16": "Original (BF16)", "nvfp4": "NVFP4 + Q4 Residual", "w4a8": "W4A8 + Q4 Residual"}
 
 
@@ -180,6 +184,7 @@ class SoulmancerStore:
         config["group"] = [avatar for avatar in config["group"] if avatar in known][:MAX_GROUP] or list(DEFAULTS["group"])
         config["mode"] = config["mode"] if config["mode"] in ("solo", "group") else "solo"
         config["resolution"] = config["resolution"] if config["resolution"] in RESOLUTIONS else "480p"
+        config["video"] = bool(config["video"])
         config["idle_animation"] = bool(config["idle_animation"])
         config["show_deepy_tab"] = bool(config["show_deepy_tab"])
         config["voice_delivery"] = bool(config["voice_delivery"])
@@ -199,6 +204,8 @@ class SoulmancerStore:
             config["voice_weights"] = DEFAULTS["voice_weights"]
         if config["deepy_engine"] not in DEEPY_ENGINES and config["deepy_engine"] != "bonsai":  # legacy GPU-dependent choice
             config["deepy_engine"] = DEFAULTS["deepy_engine"]
+        if str(config["bonsai_reserved_ram"]) not in BONSAI_RESERVED_RAM:
+            config["bonsai_reserved_ram"] = DEFAULTS["bonsai_reserved_ram"]
         config["user_name"], config["user_about"] = str(config["user_name"])[:40], str(config["user_about"])[:600]
         config["user_voice"] = config["user_voice"] if config["user_voice"] in USER_VOICES or config["user_voice"] == "sample" and self.you_sample.is_file() else DEFAULTS["user_voice"]
         try:
@@ -218,7 +225,7 @@ class SoulmancerStore:
     def _write(self, config):
         path = self.root / "config.json"
         temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(config, indent=1), encoding="utf-8")
+        write_synced(temporary, json.dumps(config, indent=1).encode("utf-8"))
         temporary.replace(path)
 
     # ---------------------------------------------------------------------------------------------------------------- avatars
@@ -255,11 +262,14 @@ class SoulmancerStore:
         return self.portraits / f"{avatar['id']}.jpg"
 
     def save_avatar(self, data, portrait_bytes=None, sample=None):
-        """Creates or updates a custom avatar (data: id or none, name, personality, look, expression, voice: a preset or "sample", portrait_source: a built-in
-        id or "upload", voice_sample: "remove" to drop its sample). sample: (the bytes of an audio file, its name), the voice it speaks with."""
+        """Creates or updates a custom avatar (data: id or none, name, personality, look, expression, voice: a preset or "sample", color: its ring's in
+        Audio Only, a set of web/js/spectrum.js, "#rrggbb" or "" (automatic), portrait_source: a built-in id or "upload", voice_sample: "remove" to drop its sample). sample: (the bytes of an audio file, its name), the voice it speaks with."""
         name = " ".join(str(data.get("name", "")).split())[:40]
         if not name:
             raise ValueError("An avatar needs a name.")
+        personality = str(data.get("personality", "")).strip()
+        if len(personality) > PERSONALITY_CHARS:
+            raise ValueError(f"This personality has {len(personality):,} characters. Shorten it to {PERSONALITY_CHARS:,} or fewer.")
         voice = data.get("voice") if data.get("voice") in VOICES or data.get("voice") == "sample" else DEFAULT_VOICE
         with self._lock:
             config = self._read()
@@ -283,10 +293,12 @@ class SoulmancerStore:
             if voice == "sample" and not sample_path.is_file():
                 voice = (existing or {}).get("voice") if (existing or {}).get("voice") in VOICES else DEFAULT_VOICE
             avatar = {"id": avatar_id, "name": name, "voice": voice, "portrait_source": source, "updated": time.time(),
-                      "personality": str(data.get("personality", "")).strip()[:1500], "look": str(data.get("look", "")).strip()[:300]}
+                      "personality": personality, "look": str(data.get("look", "")).strip()[:300]}
             for key, choices in CHARACTER_CHOICES.items():
                 value = str(data.get(key, (existing or {}).get(key, "")))
                 avatar[key] = value if value in choices else ""
+            color = str(data.get("color", (existing or {}).get("color", "")))
+            avatar["color"] = color if re.fullmatch(r"[a-z]{1,20}|#[0-9a-fA-F]{6}", color) else ""
             config["custom"] = [avatar if item["id"] == avatar_id else item for item in config["custom"]] if existing else config["custom"] + [avatar]
             self._write(config)
         return self.avatar(avatar_id)
@@ -477,7 +489,7 @@ class SoulmancerStore:
 
     @staticmethod
     def conversation_title(info, lines):
-        first = next((line for line in lines if line.get("role") == "user"), lines[0] if lines else None)
+        first = next((line for line in lines if line.get("role") == "user" and line.get("text") != UNHEARD), lines[0] if lines else None)
         return info.get("title") or " ".join(str((first or {}).get("text", "")).split())
 
     def _conversations(self, wanted, theater=False, studio=False):
@@ -679,7 +691,7 @@ class SoulmancerStore:
                 rows["clips"].sort(key=lambda row: row["time"])
             files = [folder / f"{name}.jsonl" for name in ("before", "clips" if clip else "deliveries", "transcript")]
             for path in files:
-                path.with_suffix(".jsonl.tmp").write_text("".join(json.dumps(row) + "\n" for row in rows[path.stem]), encoding="utf-8")
+                write_synced(path.with_suffix(".jsonl.tmp"), "".join(json.dumps(row) + "\n" for row in rows[path.stem]).encode("utf-8"))
             for path in files:
                 path.with_suffix(".jsonl.tmp").replace(path)
 
@@ -694,7 +706,7 @@ class SoulmancerStore:
                 raise ValueError("Wait for this dialogue to finish recording.")
             for name, entries in rows.items():
                 path = folder / f"{name}.jsonl.tmp"
-                path.write_text("".join(json.dumps(e) + "\n" for e in entries if e["id"] != line_id), encoding="utf-8")
+                write_synced(path, "".join(json.dumps(e) + "\n" for e in entries if e["id"] != line_id).encode("utf-8"))
             for name in rows:
                 (folder / f"{name}.jsonl.tmp").replace(folder / f"{name}.jsonl")
 
@@ -718,7 +730,7 @@ class SoulmancerStore:
             clips[clips.index(old)] = dict(clip, id=line_id, time=entry["time"], text=text)
             files = [folder / "clips.jsonl", folder / "transcript.jsonl"]
             for path, rows in zip(files, (clips, lines)):
-                path.with_suffix(".jsonl.tmp").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+                write_synced(path.with_suffix(".jsonl.tmp"), "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8"))
             for path in files:
                 path.with_suffix(".jsonl.tmp").replace(path)
 
@@ -772,7 +784,7 @@ class SoulmancerStore:
         with self._lock:
             for name, entries in saved.items():
                 tmp = folder / f"{name}.jsonl.tmp"
-                tmp.write_text("".join(json.dumps(row) + "\n" for row in entries), encoding="utf-8")
+                write_synced(tmp, "".join(json.dumps(row) + "\n" for row in entries).encode("utf-8"))
                 tmp.replace(folder / f"{name}.jsonl")
             self._write_json(folder / "conversation.json", info)
             self._write_json(folder / "table.json", table)
@@ -832,7 +844,7 @@ class SoulmancerStore:
         path = self.conversation_dir(conversation_id) / name
         with self._lock:
             entries = [entry if entry.get("id") != entry_id else None if fields is None else {**entry, **fields} for entry in self._read_lines(path)]
-            path.write_text("".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in entries if entry is not None), encoding="utf-8")
+            self._replace_text(path, "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in entries if entry is not None))
 
     @staticmethod
     def _read_lines(path):
@@ -854,5 +866,12 @@ class SoulmancerStore:
             return None
 
     @staticmethod
+    def _replace_text(path, text):
+        """The file's new contents, on disk before they replace the old ones: a crash or a power loss leaves either version, never a cut or empty file."""
+        temporary = path.with_name(path.name + ".tmp")
+        write_synced(temporary, text.encode("utf-8"))
+        temporary.replace(path)
+
+    @staticmethod
     def _write_json(path, data):
-        path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        SoulmancerStore._replace_text(path, json.dumps(data, indent=1))

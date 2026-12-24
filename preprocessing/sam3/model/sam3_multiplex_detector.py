@@ -1,3 +1,4 @@
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 import os
 
 import torch
@@ -137,15 +138,8 @@ class Sam3MultiplexImageBase(Sam3Image):
         # The modulo for circular buffer access is handled in _get_img_feats
         device = chunk_find_inputs[0].img_ids.device
         dtype = chunk_find_inputs[0].img_ids.dtype
-        img_ids_list = [
-            torch.tensor([i], device=device, dtype=dtype)
-            for i in range(chunk_start, chunk_end)
-        ]
-        batched_img_ids = torch.cat(img_ids_list, dim=0)
-
-        # Generate img_ids_np to match
-        img_ids_np_list = [np.array([i]) for i in range(chunk_start, chunk_end)]
-        batched_img_ids_np = np.concatenate(img_ids_np_list, axis=0)
+        batched_img_ids = torch.arange(chunk_start, chunk_end, device=device, dtype=dtype)
+        batched_img_ids_np = np.arange(chunk_start, chunk_end)
 
         # Concatenate text_ids
         text_ids_list = [fi.text_ids for fi in chunk_find_inputs]
@@ -460,7 +454,7 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
             )
         else:
             frame_idx_next_b = frame_idx_next_e = None
-        if frame_idx_next_b is not None and frame_idx_next_b not in multigpu_buffer:
+        if self.world_size > 1 and frame_idx_next_b is not None and frame_idx_next_b not in multigpu_buffer:
             with torch.profiler.record_function("build_multigpu_buffer_next_chunk2"):
                 self._build_multigpu_buffer_next_chunk(
                     backbone_out=backbone_out,
@@ -834,6 +828,14 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
             if "sam2_backbone_out" in backbone_data:
                 out["_sam2_backbone"] = backbone_data["sam2_backbone_out"]
 
+        # These intermediates are never sliced into frame results. Release
+        # graph buffers before the next video chunk is decoded.
+        out.pop("prev_encoder_out", None)
+        out.pop("encoder_hidden_states", None)
+        for key in ("queries", "presence_feats", "presence_logit_dec", "presence_logit",
+                    "pred_logits", "pred_boxes", "pred_boxes_xyxy"):
+            if torch.is_tensor(out.get(key)):
+                out[key] = out[key].clone()
         out["_chunk_size"] = chunk_size
         return out
 

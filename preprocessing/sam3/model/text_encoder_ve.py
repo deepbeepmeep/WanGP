@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
@@ -53,6 +54,12 @@ class ResidualAttentionBlock(nn.Module):
             )
         )
 
+    def cuda_graph_replay_key(self, q_x, *, attn_mask=None, inplace=False):
+        if type(self) is not ResidualAttentionBlock or self.training or not inplace:
+            return None
+        return (self.attn.num_heads, self.ln_1.eps, self.ln_2.eps, type(self.mlp.gelu),
+                getattr(self.mlp.gelu, "approximate", None), type(self.ls_1), type(self.ls_2))
+
     def attention(
         self,
         q_x: torch.Tensor,
@@ -75,6 +82,7 @@ class ResidualAttentionBlock(nn.Module):
         k_x: Optional[torch.Tensor] = None,
         v_x: Optional[torch.Tensor] = None,
         attn_mask: Optional[torch.Tensor] = None,
+        inplace: bool = False,
     ) -> torch.Tensor:
         k_x = (
             self.ln_1_kv(k_x) if hasattr(self, "ln_1_kv") and k_x is not None else None
@@ -86,7 +94,9 @@ class ResidualAttentionBlock(nn.Module):
             self.attention(q_x=self.ln_1(q_x), k_x=k_x, v_x=v_x, attn_mask=attn_mask)
         )
         x = x + self.ls_2(self.mlp(self.ln_2(x)))
-        return x
+        # SAM3 discards the previous hidden state. An input alias lets
+        # MMGP replay the same recording with each layer's weights.
+        return q_x.copy_(x) if inplace else x
 
 
 class Transformer(nn.Module):
@@ -140,10 +150,7 @@ class Transformer(nn.Module):
             ):
                 x = checkpoint(r, x, None, None, attn_mask, use_reentrant=False)
             else:
-                x = r(
-                    x,
-                    attn_mask=attn_mask,
-                )
+                x = r(x, attn_mask=attn_mask, inplace=not self.training and x.is_cuda)
         return x
 
 
@@ -157,7 +164,7 @@ def text_global_pool(
     elif pool_type == "argmax":
         # take features from the eot embedding (eot_token is the highest number in each sequence)
         assert text is not None
-        pooled, tokens = x[torch.arange(x.shape[0]), text.argmax(dim=-1)], x
+        pooled, tokens = x[torch.arange(x.shape[0], device=x.device), text.argmax(dim=-1)], x
     else:
         pooled = tokens = x
     return pooled, tokens
@@ -305,7 +312,9 @@ class VETextEncoder(nn.Module):
             inputs_embeds = self.encoder.token_embedding(
                 tokenized
             )  # [b, seq_len, d=1024]
-            _, text_memory = self.encoder(tokenized)  # [b, seq_len, d=1024]
+            from mmgp import cuda_graphs
+            with cuda_graphs.scope(enabled=not self.training and len(text) == 1, gated=False):
+                _, text_memory = self.encoder(tokenized)
 
             assert text_memory.shape[1] == inputs_embeds.shape[1]
             # Invert attention mask because its the opposite in pytorch transformer

@@ -1,4 +1,5 @@
 import ast
+import base64
 import copy
 import functools
 import glob
@@ -63,6 +64,7 @@ class PluginDeepyTool:
     pause_reason: str
     requires_file_system: bool
     plugin_id: str = ""
+    private: bool = False
 
     def assistant_metadata(self) -> Dict[str, Any]:
         return {
@@ -91,6 +93,7 @@ class PluginDeepyAction:
     instead_of: str  # a WanGP tool this action competes with: its discovery mentions the action
     scripts: bool  # callable from Deepy Python scripts
     listed: bool = True  # False: not in the toolbox's list of actions, for a workflow whose own skill names it
+    private: bool = False
 
 
 @dataclass
@@ -101,6 +104,7 @@ class PluginDeepyToolbox:
     guide: str
     actions: Dict[str, PluginDeepyAction]
     plugin_id: str = ""
+    private: bool = False
 
 
 @dataclass
@@ -161,10 +165,12 @@ class WorkspaceProvider:
     legacy_title: Optional[Callable] = None
     icon: Optional[str] = None
     plugin_icon: Optional[str] = None
+    picker_image: Optional[str] = None
+    legacy_icon: Optional[Callable] = None
 
 
 _ACTIVE_WORKSPACE_PROVIDERS: Dict[str, WorkspaceProvider] = {}
-_ACTIVE_DEEPY_PRIME_TOOLS: Dict[str, PluginDeepyTool] = {}
+_ACTIVE_DEEPY_PRIME_TOOLS: Dict[tuple[str, str], PluginDeepyTool] = {}
 _ACTIVE_DEEPY_ZERO_TOOLS: Dict[str, PluginDeepyTool] = {}
 _ACTIVE_DEEPY_TOOLBOXES: Dict[str, PluginDeepyToolbox] = {}
 _ACTIVE_WEB_APPS: Dict[str, PluginWebApp] = {}
@@ -179,16 +185,25 @@ def get_workspace_providers() -> Dict[str, WorkspaceProvider]:
     return dict(_ACTIVE_WORKSPACE_PROVIDERS)
 
 
-def get_deepy_prime_plugin_tools() -> tuple[PluginDeepyTool, ...]:
-    return tuple(_ACTIVE_DEEPY_PRIME_TOOLS.values())
+def get_deepy_prime_plugin_tools(plugin_id: str = "") -> tuple[PluginDeepyTool, ...]:
+    return tuple(tool for tool in _ACTIVE_DEEPY_PRIME_TOOLS.values() if not tool.private or (plugin_id and tool.plugin_id == plugin_id))
 
 
 def get_deepy_zero_plugin_tools() -> tuple[PluginDeepyTool, ...]:
     return tuple(_ACTIVE_DEEPY_ZERO_TOOLS.values())
 
 
-def get_deepy_plugin_toolboxes() -> Dict[str, PluginDeepyToolbox]:
-    return dict(_ACTIVE_DEEPY_TOOLBOXES)
+def get_deepy_plugin_toolboxes(plugin_id: str = "") -> Dict[str, PluginDeepyToolbox]:
+    """One view for routing, discovery, contracts and calls. An empty toolbox has no public listing."""
+    visible = {}
+    for key, box in _ACTIVE_DEEPY_TOOLBOXES.items():
+        if plugin_id and box.plugin_id == plugin_id:
+            visible[key] = box
+        elif not box.private:
+            actions = {name: action for name, action in box.actions.items() if not action.private}
+            if actions:
+                visible[key] = replace(box, actions=actions)
+    return visible
 
 
 def _reset_deepy_plugin_tools() -> None:
@@ -250,6 +265,23 @@ def _split_github_repo(url: str) -> Optional[tuple]:
         return None
     return owner, repo
 
+def _split_gitlab_repo(url: str) -> Optional[str]:
+    """The project path of a GitLab URL (namespace, subgroups and repository), without a page such as /-/tree/main."""
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip().split("?", 1)[0].split("#", 1)[0]
+    if cleaned.startswith("git@gitlab.com:"):
+        cleaned = "https://gitlab.com/" + cleaned[len("git@gitlab.com:"):]
+    marker = "gitlab.com/"
+    idx = cleaned.lower().find(marker)
+    if idx < 0:
+        return None
+    parts = [part for part in cleaned[idx + len(marker):].split("/-/", 1)[0].split("/") if part]
+    if len(parts) < 2:
+        return None
+    parts[-1] = parts[-1][:-4] if parts[-1].endswith(".git") else parts[-1]
+    return "/".join(parts) if parts[-1] else None
+
 def normalize_plugin_url(url: str) -> str:
     if not isinstance(url, str):
         return ""
@@ -264,6 +296,9 @@ def normalize_plugin_url(url: str) -> str:
     if repo_info:
         owner, repo = repo_info
         return f"https://github.com/{owner}/{repo}"
+    gitlab_path = _split_gitlab_repo(cleaned)
+    if gitlab_path:
+        return f"https://gitlab.com/{gitlab_path}"
     if cleaned.endswith(".git"):
         cleaned = cleaned[:-4]
     return cleaned.rstrip("/")
@@ -422,14 +457,16 @@ def auto_install_and_enable_default_plugins(manager: 'PluginManager', wgp_global
 
 
 SYSTEM_PLUGINS = [
-    "video_mask_creator",
     "models_manager",
     "configuration",
     "plugin_manager",
     "guides",
     "about",
+    "publications",
 ]
 BUNDLED_PLUGINS = {
+    "video_mask_creator",
+    "wandini",
     "soulmancer",
     "downloads",
     "media_flow",
@@ -481,6 +518,8 @@ class WAN2GPPlugin:
         self._set_wgp_global_func = None
         self._custom_js_snippets: List[str] = []
         self._workspace_providers: Dict[str, WorkspaceProvider] = {}
+        self._deepy_plugin_id = ""
+        self._deepy_prime_instructions = ""
         self._deepy_prime_tools: List[PluginDeepyTool] = []
         self._deepy_zero_tools: List[PluginDeepyTool] = []
         self._deepy_toolbox: PluginDeepyToolbox | None = None
@@ -528,7 +567,8 @@ class WAN2GPPlugin:
     def deepy(self):
         """Deepy jobs for this plugin: list gallery media and run requests in their own session (WanGP web UI only)."""
         from shared.deepy.plugin_jobs import DeepyClient
-        return DeepyClient(self.name, workspace_icon=self.deepy_workspace_icon, chat_name=self.deepy_chat_name)
+        return DeepyClient(self.name, workspace_icon=self.deepy_workspace_icon, chat_name=self.deepy_chat_name,
+                           plugin_id=self._deepy_plugin_id, instructions=self._deepy_prime_instructions)
 
     def sync_form(self, name, components, **kwargs):
         """Register a plugin form; request the shared 'state' component in setup_ui."""
@@ -605,7 +645,8 @@ class WAN2GPPlugin:
         definitions.append(definition)
         return definition.function
 
-    def register_workspace_provider(self, owns_folder, prepare_delete, *, group="default", label=None, legacy_title=None, icon=None):
+    def register_workspace_provider(self, owns_folder, prepare_delete, *, group="default", label=None, legacy_title=None,
+                                    icon=None, picker_svg=None, legacy_icon=None):
         """Register a manager filter. prepare_delete(Path) returns (warning, stable target ids, delete callback)."""
         if not re.fullmatch(r"[a-z0-9_-]+", group) or group in self._workspace_providers:
             raise ValueError("Choose a unique workspace group for this plugin.")
@@ -613,19 +654,31 @@ class WAN2GPPlugin:
             raise ValueError("A workspace provider needs folder ownership and deletion callbacks.")
         if legacy_title is not None and not callable(legacy_title):
             raise ValueError("The legacy workspace title callback must be callable.")
+        if legacy_icon is not None and not callable(legacy_icon):
+            raise ValueError("The legacy workspace icon callback must be callable.")
+        if (picker_svg or legacy_icon) and not icon:
+            raise ValueError("Provide a workspace emoji for native dropdowns.")
         if icon is not None:
             from shared.utils.workspaces import validate_workspace_icon
             validate_workspace_icon(icon)
+        image = "data:image/svg+xml;base64," + base64.b64encode(picker_svg.encode("utf-8")).decode("ascii") if picker_svg else None
         self._workspace_providers[group] = WorkspaceProvider(label or self.name, owns_folder, prepare_delete, legacy_title,
-                                                            icon=icon, plugin_icon=self.deepy_workspace_icon)
+                                                            icon=icon, plugin_icon=self.deepy_workspace_icon,
+                                                            picker_image=image, legacy_icon=legacy_icon)
 
-    def register_deepy_prime_tool(self, function: callable, *, name: str | None = None, display_name: str | None = None, description: str | None = None, pause_runtime: bool = True, pause_reason: str = "tool", requires_file_system: bool = False) -> callable:
-        """Expose a typed Python callable to Deepy Prime as an in-process MCP tool."""
+    def register_deepy_prime_instructions(self, instructions: str) -> None:
+        """Append standing rules for this plugin's Prime jobs, before each run's own instructions."""
+        if not isinstance(instructions, str) or not instructions.strip():
+            raise ValueError("Deepy Prime instructions must be nonempty text.")
+        self._deepy_prime_instructions = "\n\n".join(filter(None, (self._deepy_prime_instructions, instructions.strip())))
+
+    def register_deepy_prime_tool(self, function: callable, *, name: str | None = None, display_name: str | None = None, description: str | None = None, pause_runtime: bool = True, pause_reason: str = "tool", requires_file_system: bool = False, private: bool = False) -> callable:
+        """Expose a typed callable to Prime. A private tool is registered only for this plugin's own jobs."""
         self._deepy_tool_signature(function)
         tool_name, tool_display_name, tool_description = self._deepy_tool_identity(function, name, display_name, description)
         if tool_name in _DEEPY_PRIME_RESERVED_TOOL_NAMES:
             raise ValueError(f"Deepy Prime tool name '{tool_name}' is reserved.")
-        definition = PluginDeepyTool(tool_name, function, tool_display_name, tool_description, {}, bool(pause_runtime), str(pause_reason or "tool").strip() or "tool", bool(requires_file_system))
+        definition = PluginDeepyTool(tool_name, function, tool_display_name, tool_description, {}, bool(pause_runtime), str(pause_reason or "tool").strip() or "tool", bool(requires_file_system), private=bool(private))
         return self._add_deepy_tool(self._deepy_prime_tools, definition)
 
     def register_deepy_zero_tool(self, function: callable, *, name: str | None = None, display_name: str | None = None, description: str | None = None, parameters: Dict[str, Dict[str, Any]] | None = None, pause_runtime: bool = True, pause_reason: str = "tool", requires_file_system: bool = False) -> callable:
@@ -646,7 +699,7 @@ class WAN2GPPlugin:
         definition = PluginDeepyTool(tool_name, function, tool_display_name, tool_description, tool_parameters, bool(pause_runtime), str(pause_reason or "tool").strip() or "tool", bool(requires_file_system))
         return self._add_deepy_tool(self._deepy_zero_tools, definition)
 
-    def register_deepy_toolbox(self, summary: str, *, guide: str = "", toolbox_id: str | None = None, display_name: str | None = None) -> None:
+    def register_deepy_toolbox(self, summary: str, *, guide: str = "", toolbox_id: str | None = None, display_name: str | None = None, private: bool = False) -> None:
         """Expose this plugin to agents (MCP, Deepy Prime, Deepy Python) as one toolbox of wangp_plugins: summary is its one line in their instructions,
         guide the usage rules returned with its actions. Actions are added with register_deepy_action."""
         if self._deepy_toolbox is not None:
@@ -655,10 +708,10 @@ class WAN2GPPlugin:
             raise ValueError(f"Invalid Deepy toolbox id '{toolbox_id}'. Use letters, digits, and underscores, starting with a letter or underscore.")
         if not str(summary or "").strip():
             raise ValueError("A Deepy toolbox needs a one-line summary.")
-        self._deepy_toolbox = PluginDeepyToolbox(str(toolbox_id or ""), str(display_name or ""), " ".join(str(summary).split()), str(guide or "").strip(), {})
+        self._deepy_toolbox = PluginDeepyToolbox(str(toolbox_id or ""), str(display_name or ""), " ".join(str(summary).split()), str(guide or "").strip(), {}, private=bool(private))
 
     def register_deepy_action(self, function: callable, *, name: str | None = None, summary: str | None = None, description: str | None = None, parameters: Dict[str, Dict[str, Any]] | None = None, example: Dict[str, Any] | None = None,
-                              uses_gpu: bool = True, paths: Dict[str, str] | None = None, routing: str = "", instead_of: str = "", scripts: bool = True, listed: bool = True) -> callable:
+                              uses_gpu: bool = True, paths: Dict[str, str] | None = None, routing: str = "", instead_of: str = "", scripts: bool = True, listed: bool = True, private: bool = False) -> callable:
         """Add an action to this plugin's Deepy toolbox. function(ctx, **arguments) is synchronous; its arguments' schema comes from the type hints,
         parameters overrides per-argument schema entries (description, enum, ...). uses_gpu=False only for actions that never run GPU work:
         Deepy unloads before every other call so that the generations the action submits can run."""
@@ -684,7 +737,7 @@ class WAN2GPPlugin:
             raise ValueError(f"Deepy toolbox action '{action_name}' needs a summary or a docstring.")
         action_description = re.sub(r"(?<!\n)\n(?!\n)", " ", action_description)  # a docstring's wrapped lines form one paragraph
         self._deepy_toolbox.actions[action_name] = PluginDeepyAction(action_name, function, action_summary, action_description or action_summary, {key: dict(value) for key, value in dict(parameters or {}).items()},
-                                                                     dict(example) if example else None, bool(uses_gpu), roles, " ".join(str(routing or "").split()), str(instead_of or "").strip(), bool(scripts), bool(listed))
+                                                                     dict(example) if example else None, bool(uses_gpu), roles, " ".join(str(routing or "").split()), str(instead_of or "").strip(), bool(scripts), bool(listed), bool(private))
         return function
 
     @property
@@ -1199,6 +1252,7 @@ class PluginManager:
             entry["wan2gp_version"] = str(legacy_version).strip()
         entry.pop("wangp_version", None)
         self._normalize_discovery_metadata(entry)
+        entry.pop("important", None)  # Featured is for the apps that ship with WanGP; catalog entries are community plugins
         entry["type"] = normalize_plugin_types(entry.get("type"))
         return entry
 
@@ -1286,10 +1340,11 @@ class PluginManager:
 
     def _build_plugin_json_url(self, url: str) -> str:
         repo_info = _split_github_repo(url)
-        if not repo_info:
-            return ""
-        owner, repo = repo_info
-        return f"https://github.com/{owner}/{repo}/raw/HEAD/{PLUGIN_METADATA_FILENAME}"
+        if repo_info:
+            owner, repo = repo_info
+            return f"https://github.com/{owner}/{repo}/raw/HEAD/{PLUGIN_METADATA_FILENAME}"
+        gitlab_path = _split_gitlab_repo(url)
+        return f"https://gitlab.com/{gitlab_path}/-/raw/HEAD/{PLUGIN_METADATA_FILENAME}" if gitlab_path else ""
 
     def _fetch_plugin_json(self, url: str, quiet: bool = False) -> Optional[Dict[str, Any]]:
         plugin_json_url = self._build_plugin_json_url(url)
@@ -1550,6 +1605,8 @@ class PluginManager:
                 info['wan2gp_version'] = metadata.get('wan2gp_version', info['wan2gp_version'])
                 info['uninstallable'] = bool(metadata.get('uninstallable', info['uninstallable']))
                 info.update({key: metadata[key] for key in ('important', 'info_card', 'app_url', 'app_tab', 'fullscreen') if key in metadata})
+            if not is_system and info['id'] not in BUNDLED_PLUGINS:
+                info.pop('important', None)
             if is_system:
                 info['uninstallable'] = False
             if info['id'] in BUNDLED_PLUGINS:
@@ -1730,7 +1787,7 @@ class PluginManager:
 
     def install_plugin_from_url(self, git_url: str, progress=None):
         cleaned_url = normalize_plugin_url(git_url)
-        if not cleaned_url or not cleaned_url.startswith("https://github.com/"):
+        if not cleaned_url or not cleaned_url.startswith(("https://github.com/", "https://gitlab.com/")):
             return "[Error] Invalid URL."
 
         try:
@@ -1804,6 +1861,7 @@ class PluginManager:
         _ACTIVE_DEEPY_SKILLS.update({skill.uri: skill for skill in skills})
 
     def _activate_plugin_deepy_tools(self, plugin_id: str, plugin: WAN2GPPlugin) -> None:
+        plugin._deepy_plugin_id = plugin_id  # the installed folder id, independent of display names and conversation ids
         navigation = plugin_navigation(plugin_id, plugin, self.server_config)
         for path in [*(web_app.path for web_app in plugin._web_apps), *([navigation.path] if navigation and navigation.path else [])]:
             owner = next((entry.plugin_id for entry in (*_ACTIVE_APP_NAVIGATION.values(), *_ACTIVE_WEB_APPS.values()) if entry.path == path and entry.plugin_id != plugin_id), None)
@@ -1811,13 +1869,15 @@ class PluginManager:
                 raise ValueError(f"Plugin URL '{path}' is already registered by '{owner}'.")
         prime_tools = [replace(definition, plugin_id=plugin_id) for definition in plugin._deepy_prime_tools]
         zero_tools = [replace(definition, plugin_id=plugin_id) for definition in plugin._deepy_zero_tools]
-        registrations = [(definition, _ACTIVE_DEEPY_PRIME_TOOLS, "Deepy Prime") for definition in prime_tools]
-        registrations += [(definition, _ACTIVE_DEEPY_ZERO_TOOLS, "Deepy Zero") for definition in zero_tools]
-        for definition, registry, runtime_name in registrations:
-            existing = registry.get(definition.name)
+        for definition in prime_tools:
+            for existing in _ACTIVE_DEEPY_PRIME_TOOLS.values():
+                if definition.name == existing.name and not (definition.private and existing.private and plugin_id != existing.plugin_id):
+                    raise ValueError(f"Deepy Prime tool '{definition.name}' is already registered by plugin '{existing.plugin_id}'.")
+        for definition in zero_tools:
+            existing = _ACTIVE_DEEPY_ZERO_TOOLS.get(definition.name)
             if existing is not None:
-                raise ValueError(f"{runtime_name} tool '{definition.name}' is already registered by plugin '{existing.plugin_id}'.")
-        _ACTIVE_DEEPY_PRIME_TOOLS.update({definition.name: definition for definition in prime_tools})
+                raise ValueError(f"Deepy Zero tool '{definition.name}' is already registered by plugin '{existing.plugin_id}'.")
+        _ACTIVE_DEEPY_PRIME_TOOLS.update({(plugin_id, definition.name): definition for definition in prime_tools})
         _ACTIVE_DEEPY_ZERO_TOOLS.update({definition.name: definition for definition in zero_tools})
         for web_app in plugin._web_apps:
             existing = _ACTIVE_WEB_APPS.get(web_app.path)

@@ -6,7 +6,7 @@ import warnings
 import torch
 
 from postprocessing.seedvc_processor import assets as seedvc_assets, component as seedvc_component
-from shared.deepy.assets import whisper_download_def, whisper_model_name
+from shared.deepy.assets import whisper_download_def
 from shared.utils import files_locator as fl
 from shared.utils.hf import build_hf_url
 
@@ -258,7 +258,6 @@ def _get_scenema_model_def():
             "default": "T",
         },
         "prompt_enhancer_button_label": "Write",
-        "compile": False,
         "text_encoder_folder": _GEMMA_FOLDER,
         "text_encoder_URLs": [
             build_hf_url("DeepBeepMeep/LTX-2", _GEMMA_FOLDER, _GEMMA_FILENAME),
@@ -327,7 +326,6 @@ def _get_dramabox_model_def():
             "default": "T",
         },
         "prompt_enhancer_button_label": "Write",
-        "compile": False,
         "text_encoder_folder": _GEMMA_FOLDER,
         "text_encoder_URLs": [
             build_hf_url("DeepBeepMeep/LTX-2", _GEMMA_FOLDER, _GEMMA_FILENAME),
@@ -372,23 +370,6 @@ def _get_dramabox_download_def():
         },
         whisper_download_def(),
     ]
-
-
-def _load_alignment_whisper():
-    from shared.deepy.transcription import load_whisper
-
-    alignment_whisper = load_whisper(whisper_model_name(), torch.device("cpu"))
-    alignment_heads = alignment_whisper.alignment_heads
-    del alignment_whisper._buffers["alignment_heads"]
-    object.__setattr__(alignment_whisper, "alignment_heads", alignment_heads)
-    for module in alignment_whisper.modules():
-        if isinstance(module, torch.nn.LayerNorm):
-            module._lock_dtype = torch.float32
-    alignment_whisper._offload_hooks = ["transcribe"]
-    alignment_whisper._model_dtype = torch.float16
-    alignment_whisper._budget = 0
-    alignment_whisper.eval().requires_grad_(False)
-    return alignment_whisper
 
 
 def _load_kokoro_pipeline():
@@ -621,7 +602,6 @@ class family_handler:
         text_projection_path = fl.locate_file(LTX23_TEXT_EMBEDDING_PROJECTION_FILENAME)
         text_connector_path = fl.locate_file(LTX23_EMBEDDINGS_CONNECTOR_FILENAME)
         config_path = os.path.join(os.path.dirname(__file__), "configs", "ltx2_22b_config.json")
-        alignment_whisper = _load_alignment_whisper()
         kokoro_pipeline = _load_kokoro_pipeline()
         kokoro_model = kokoro_pipeline.model
         seedvc_model = seedvc.get_model(dtype=torch.float16, mode=seedvc_assets.SEEDVC_MODE_SPEECH)
@@ -635,7 +615,6 @@ class family_handler:
             text_connector_path=text_connector_path,
             gemma_path=text_encoder_filename,
             config_path=config_path,
-            alignment_whisper=alignment_whisper,
             kokoro_pipeline=kokoro_pipeline,
             seedvc=seedvc_model,
             device=torch.device("cuda" if torch.cuda.is_available() else "cpu"),
@@ -649,7 +628,6 @@ class family_handler:
             "audio_encoder": pipeline.audio_encoder,
             "audio_decoder": pipeline.audio_decoder,
             "vocoder": pipeline.vocoder,
-            "alignment_whisper": alignment_whisper,
             "kokoro": kokoro_model,
         }
         pipe.update(seedvc_pipe)

@@ -814,7 +814,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
             if not model_def.get(key):
                 continue
             group = self.get_model_recursive_prop(model_type, key, return_list=False, model_def=model_def)
-            for choice, overrides in config_groups.get_config_items(group):
+            for choice, overrides in config_groups.get_config_items(group, include_derived=True):
                 if "URLs" not in overrides and "URLs2" not in overrides:
                     continue
                 definition = {**model_def, **overrides}

@@ -1,0 +1,13 @@
+{
+  "name": "Mask Generator",
+  "author": "DeepBeepMeep",
+  "version": "1.2.0",
+  "description": "Select objects with clicks or keywords, track them through a video and refine the edges with MatAnyone.",
+  "type": "app",
+  "uninstallable": false,
+  "info_card": {
+    "tagline": "Create and Refine Video Masks",
+    "description": "Choose a reference frame, mark the objects you want to keep or exclude, and preview the mask over time. Export the result or send it to Media Generator.",
+    "details": "SAM 3.1 · Point Selection · Video Matting"
+  }
+}

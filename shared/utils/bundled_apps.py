@@ -10,7 +10,7 @@ SOULMANCER_MIN_VRAM_GB = 10  # Below this, Soulmancer remains available to enabl
 @functools.cache
 def _featured_apps():
     from shared.deepy.onboarding import reported_vram
-    return ("media_flow", "showrunner") + (("soulmancer",) if reported_vram() >= SOULMANCER_MIN_VRAM_GB else ())
+    return ("media_flow", "showrunner", "wandini") + (("soulmancer",) if reported_vram() >= SOULMANCER_MIN_VRAM_GB else ())
 
 
 class _FeaturedApps:

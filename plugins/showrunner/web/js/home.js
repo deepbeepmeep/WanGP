@@ -42,6 +42,21 @@ export function renderHome(container, state, { open }) {
   const archive = async (id, archived) => {
     try { await api.archive(id, archived); toast(archived ? 'Archived: it waits in the Archived list at the bottom.' : 'Back in your productions.', 'ok'); } catch (error) { toast(error.message, 'error'); }
   };
+  const cleanUp = async id => {  // the takes no shot uses and the files nothing uses, to the productions' trash
+    let plan;
+    try { plan = await api.cleanupPreview(id); } catch (error) { toast(error.message, 'error'); return; }
+    if (plan.busy) { toast(plan.busy, 'error', 6000); return; }
+    if (!plan.takes && !plan.files) { toast('Nothing to clean up: every take and file is in use.', 'ok'); return; }
+    const size = plan.bytes >= 2 ** 30 ? `${(plan.bytes / 2 ** 30).toFixed(1)} GB` : `${Math.max(1, Math.round(plan.bytes / 2 ** 20))} MB`;
+    const what = [plan.takes && `${plan.takes} unused ${plan.takes === 1 ? 'take' : 'takes'}`, plan.files && `${plan.files} ${plan.files === 1 ? 'file' : 'files'} nothing uses (${size})`].filter(Boolean).join(' and ');
+    if (!(await confirmDialog({ title: 'Clean up this production?', ok: 'Clean up',
+      text: `This removes ${what}: takes the shots do not use, tests, replaced pictures and sounds, takes of removed shots. What the shots, the cast, the bin and each version use stays. The files move to the trash folder of your productions: empty it to free the space. Undo cannot go back before the clean-up.` }))) return;
+    try {
+      const done = await api.cleanup(id);
+      const takes = done.takes ? `Removed ${done.takes} unused ${done.takes === 1 ? 'take' : 'takes'}${done.files ? ' and moved' : '.'}` : 'Moved';
+      toast(done.files ? `${takes} ${done.files} ${done.files === 1 ? 'file' : 'files'} to the trash${done.in_use ? ` (${done.in_use} in use stayed: clean up again later)` : ''}.` : takes, 'ok', 7000);
+    } catch (error) { toast(error.message, 'error', 7000); }
+  };
   const trash = async id => {
     if (await confirmDialog({ title: 'Delete this production?', text: 'Its workspace entry will be removed and its folder will move to the productions trash. You can restore the folder by hand. To hide the production, use Archive.', ok: 'Delete', danger: true })) {
       await api.trash(id);
@@ -90,6 +105,7 @@ export function renderHome(container, state, { open }) {
           Object.assign(document.createElement('a'), { href: api.exportUrl(element.dataset.id), download: '' }).click();
         } },
         { label: item.archived ? 'Bring back from the archive' : 'Archive', icon: item.archived ? 'undo' : 'archive', action: () => archive(item.id, !item.archived) },
+        { label: 'Clean up…', icon: 'trash', action: () => cleanUp(item.id) },
         '-',
         { label: 'Delete…', icon: 'trash', danger: true, action: () => trash(item.id) },
       ]);
@@ -106,7 +122,7 @@ function card(item) {
   return `<article class="prod-card" data-id="${esc(item.id)}">
     <div class="prod-cover ${posters.length >= 4 ? '' : 'single'}">${cover}<span class="tag stage-${item.changed_since_delivery ? 'editing' : item.stage} stage-tag">${item.changed_since_delivery ? 'Changed since delivery' : STAGE_LABELS[item.stage] || item.stage}</span>
       <div class="card-actions"><button class="btn small icon" data-archive title="${item.archived ? 'Bring back from the archive' : 'Archive: hide it from this page, keep everything'}">${icon(item.archived ? 'undo' : 'archive')}</button>
-        <button class="btn small icon" data-trash title="Delete">${icon('trash')}</button><button class="btn small icon menu-btn" title="More">${icon('more')}</button></div></div>
+        <button class="btn small icon" data-trash title="Delete">${icon('trash')}</button><button class="btn small icon menu-btn" title="Rename, duplicate, export, clean up, delete…">${icon('more')}</button></div></div>
     <div class="prod-body"><b>${esc(item.title)}</b>
       <div class="prod-meta">${icon(kind.icon)}<span>${kind.label}</span><span>·</span>${icon('clock')}<span>${formatDuration(item.duration_s)}</span><span>·</span><span>${item.shots} shots</span>${item.director === 'paused' ? `<span class="tag" style="margin-left:auto">${icon('pause')}Paused</span>` : item.director !== 'idle' ? `<span class="tag rendering" style="margin-left:auto">${icon('director')}Working</span>` : ''}</div>
       <div class="progress" title="${item.approved || 0} of ${item.shots} shots approved"><i style="width:${progress}%"></i></div>

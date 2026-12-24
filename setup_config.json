@@ -108,10 +108,10 @@
         },
         "kernels": {
             "wgpkernels": {
-                "label": "WGPKernels 1.8.0 (CUDA 13, RTX 20XX+)",
+                "label": "WGPKernels 1.8.1 (CUDA 13, RTX 20XX+)",
                 "cmd": {
-                    "win": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Bcu130-py3-none-win_amd64.whl",
-                    "linux": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Bcu130-py3-none-linux_x86_64.whl"
+                    "win": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.1/wgpkernels-1.8.1%2Bcu130-py3-none-win_amd64.whl",
+                    "linux": "--no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.1/wgpkernels-1.8.1%2Bcu130-py3-none-linux_x86_64.whl"
                 }
             },
             "wgpkernels_cu128": {

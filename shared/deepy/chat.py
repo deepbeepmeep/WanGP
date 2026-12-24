@@ -412,7 +412,7 @@ def add_user_message(session, text: str, queued: bool = False, client_submission
         "created_at": _time_label(),
         "blocks": [],
         "attachments": [],
-        "badge": "Queued" if queued else "" if author == "You" else author,
+        "badge": "Queued" if queued else "" if author in ("You", "Event") else author,
         "queued": bool(queued),
     }
     if submission_id:
@@ -1338,6 +1338,7 @@ def _markdown_to_html(text: str) -> str:
         return ""
     rendered = markdown.markdown(_autolink_bare_urls(text), extensions=_MARKDOWN_EXTENSIONS, output_format="html5")
     rendered = re.sub(r'<a href="(https?://[^"]+)"', r'<a href="\1" target="_blank" rel="noopener noreferrer"', rendered)
+    rendered = re.sub(r'<a href="(?:\./|/)?(publications/\?id=([0-9a-f]{12}))"', r'<a href="\1" data-publication="\2" target="_blank" rel="noopener"', rendered)
     rendered = media_link_attributes(rendered)
     # Add wrap opportunities to visible prose, never HTML attributes or code.
     return re.sub(r"(<pre\b[^>]*>.*?</pre>|<code\b[^>]*>.*?</code>|<[^>]*>)|_", lambda match: match[1] or "_<wbr>", rendered, flags=re.DOTALL)
@@ -1867,7 +1868,9 @@ def _render_collapse_button(label: str) -> str:
 
 def _compose_message_payload(record: dict[str, Any], body_html: str, copy_text: str) -> dict[str, Any]:
     role = str(record.get("role", "assistant"))
-    author = "You" if role == "user" else str(record.get("author") or "Deepy")
+    author = str(record.get("author") or "Deepy")
+    if role == "user" and author != "Event":
+        author = "You"
     named = " chat__avatar--named" if author not in ("You", "Deepy", "System") else ""
     badge_text = str(record.get("badge", "")).strip()
     end_badge_text = str(record.get("end_badge", "")).strip()

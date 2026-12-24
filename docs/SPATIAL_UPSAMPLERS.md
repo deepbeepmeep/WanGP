@@ -10,7 +10,8 @@ parsing, validation helpers, config nesting, downloads and dispatch.
 
 Vidu S3 Avatar, Vidu S3 Edit and WearAct use `"model_upsamplers": {"spatial": "realtime", "temporal": "realtime"}`.
 The live menus and generation validation resolve these slots from the registered handlers. Late Post Processing keeps the full list.
-A slot can still specify an explicit list of method IDs.
+A slot can still specify an explicit list of method IDs. A 3D model that runs the 3D Refiner and the Texturer on its mesh itself, such as
+ActionMesh V2 before it animates the mesh, uses `{"spatial": "3d", "temporal": "3d"}`: WanGP then does not run them after the generation.
 
 For a real-time video processor, declare `"realtime": true` in `query_upsampler_def()` or `query_temporal_upsampler_def()`
 and implement `open_stream(value, width, height, fps, parameter_values)`. The stream exposes `output_width`, `output_height`,
@@ -82,6 +83,14 @@ uses the shared FLUX.1 VAE and its own transformer, with postprocessor memory
 profile 0 and the shared transformer precision setting. INT8 selects ConvRot.
 Both ImageSR transformer variants download directly to the checkpoint root.
 [ImageSR checkpoint files](https://huggingface.co/DeepBeepMeep/Kandinsky5/tree/main)
+
+**Kandinsky ImageSR 2.0 Flash** is the lighter choice, with about half the
+weights to download and load. Besides ×2 and ×4 it offers **×1**, which sharpens
+and enhances a picture without changing its size. It has the same Creativity
+setting. Flash refines the whole picture at once instead of tile by tile, so its
+VRAM use grows with the output's size: for very large outputs on a small GPU,
+choose Kandinsky ImageSR 2.0. Both can invent fine textures and small lettering:
+lower Creativity when these must stay as they are.
 
 Kandinsky Video SR 2.0 is disabled in the upsampler registry.
 

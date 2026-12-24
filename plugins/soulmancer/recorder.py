@@ -83,14 +83,23 @@ class Recorder:
         callback(stamp)
 
     def _record(self, stream):
+        still = offset = last = None
         with open(self.folder / "frames.bin", "ab") as frames, open(self.folder / "frames.idx", "a", encoding="utf-8") as index:
             for t, jpeg, _, _ in stream.frames(start=0):
-                if self._wanted(t):
-                    offset = frames.tell()
-                    frames.write(jpeg)
-                    frames.flush()
-                    index.write(f"{t:.4f} {offset} {len(jpeg)}\n")
+                # A voice-only stream sends one picture for many times: it is written once and the times between two of them are indexed,
+                # the clips and the exports read a picture per frame.
+                if jpeg is not still:
+                    still, offset, last = jpeg, None, t - 1 / self.fps
+                times = [n / self.fps for n in range(round(last * self.fps) + 1, round(t * self.fps))] + [t]
+                last = t
+                if times := [time for time in times if self._wanted(time)]:
+                    if offset is None:
+                        offset = frames.tell()
+                        frames.write(jpeg)
+                        frames.flush()
+                    index.writelines(f"{time:.4f} {offset} {len(jpeg)}\n" for time in times)
                     index.flush()
+                    t = times[-1]
                     with self.lock:
                         self._written = t
                         if not self._pending or self._pending[0][0] > t + .0001:

@@ -26,6 +26,7 @@ select:has(> .wangp-workspace-value) option:is(:hover,:focus-visible,:checked) {
 select:has(> .wangp-workspace-value) option::checkmark {order:1; margin-inline-start:auto;}
 .wangp-workspace-icon + span {white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
 .wangp-workspace-icon {position:relative; isolation:isolate; display:grid; place-items:center; flex:none; width:1.55em; height:1.55em; line-height:1;}
+.wangp-workspace-icon img {display:block; width:1.35em; height:1.35em; object-fit:contain;}
 .wangp-workspace-icon[data-storage-icon]::after {
   content:attr(data-storage-icon); position:absolute; right:-.27em; bottom:-.06em;
   font-size:.78em; line-height:1; text-shadow:0 0 2px var(--input-background-fill,#fff);

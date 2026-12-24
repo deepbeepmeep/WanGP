@@ -7,12 +7,13 @@ from .secure_store import SecureStorageError
 from .settings import configured_urls
 
 
-_send_queue: queue.Queue[tuple[dict[str, Any], str, str] | None] = queue.Queue()
+_send_queue: queue.Queue[tuple[dict[str, Any], str, str, str | None] | None] = queue.Queue()
 _worker_lock = threading.Lock()
 _worker: threading.Thread | None = None
 
 
-def send_notification(config: dict[str, Any], title: str, message: str) -> dict[str, Any]:
+def send_notification(config: dict[str, Any], title: str, message: str, attach: str | None = None) -> dict[str, Any]:
+    """attach: a file sent along, by the destinations that take files."""
     try:
         urls = configured_urls(config)
     except SecureStorageError as error:
@@ -33,7 +34,7 @@ def send_notification(config: dict[str, Any], title: str, message: str) -> dict[
     if not valid:
         return {"status": "error", "sent": False, "error": "No valid Apprise notification destination is configured."}
     try:
-        sent = bool(app.notify(title=str(title or "WanGP"), body=str(message or "")))
+        sent = bool(app.notify(title=str(title or "WanGP"), body=str(message or ""), **({"attach": attach} if attach else {})))
     except Exception as error:
         return {"status": "error", "sent": False, "error": f"Notification delivery failed ({type(error).__name__})."}
     if not sent:
@@ -51,8 +52,7 @@ def _notification_worker() -> None:
             _send_queue.task_done()
             return
         try:
-            config, title, message = item
-            result = send_notification(config, title, message)
+            result = send_notification(*item)
             if not result["sent"]:
                 print(f"Apprise notification failed: {result['error']}")
         except Exception as error:
@@ -61,7 +61,7 @@ def _notification_worker() -> None:
             _send_queue.task_done()
 
 
-def send_notification_async(config: dict[str, Any], title: str, message: str) -> bool:
+def send_notification_async(config: dict[str, Any], title: str, message: str, attach: str | None = None) -> bool:
     try:
         urls = configured_urls(config)
     except SecureStorageError as error:
@@ -74,5 +74,5 @@ def send_notification_async(config: dict[str, Any], title: str, message: str) ->
         if _worker is None or not _worker.is_alive():
             _worker = threading.Thread(target=_notification_worker, name="wangp-notifications", daemon=True)
             _worker.start()
-    _send_queue.put((dict(config), str(title), str(message)))
+    _send_queue.put((dict(config), str(title), str(message), attach))
     return True

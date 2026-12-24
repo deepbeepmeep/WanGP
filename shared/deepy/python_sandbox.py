@@ -320,6 +320,7 @@ class PythonSandbox:
         self._resolve_path, self._publish_media, self._publish_frames, self._virtualize = resolve_path, publish_media, publish_frames, virtualize
         self._resolve_part = resolve_part or (lambda reference: {"path": resolve_path(reference), "start_frame": 0, "end_frame": None})  # what wangp.video_frames reads, a view being a part of its source
         self.call_tool, self._list_dir = call_tool, list_dir  # call_tool(name, arguments) runs a WanGP tool for a script (Prime installs its own); list_dir(ref) resolves an authorized folder
+        self.plugin_owner_id = ""
         self.apps = apps  # shared.apps.dev.AppWorkshop when App Development is on: the app_* actions and wangp.app helpers
         self.progress: Callable[[str, dict], None] = lambda status_text, summary: None  # live status of a running script: a short status line and a summary dict for the transcript entry
         self._tool_calls: dict[str, int] = {}
@@ -607,7 +608,7 @@ class PythonSandbox:
         if tool == "wangp_plugins":
             from shared.mcp.plugin_toolbox import script_problem
 
-            if problem := script_problem(arguments):
+            if problem := script_problem(arguments, self.plugin_owner_id):
                 raise PermissionError(problem)
         if sum(self._tool_calls.values()) >= MAX_TOOL_CALLS:
             raise RuntimeError(f"This run already made {MAX_TOOL_CALLS} tool calls, the limit per run: continue in another run.")

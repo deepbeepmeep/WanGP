@@ -7,7 +7,7 @@ from PIL import Image, ImageOps
 import torch
 from tqdm import tqdm
 
-from mmgp import offload, runtime
+from mmgp import cuda_graphs, offload, runtime
 from shared.utils import offload_registry
 from shared.utils.download_progress import check_download_cancelled, resolve_download_gen
 from shared.utils.media_control import inference_checkpoint, controlled_model_loading, MediaProcessingAborted
@@ -17,6 +17,7 @@ from .assets import selected_model, ensure_assets
 _lock = threading.RLock()
 _loaded = None
 _owner = 'background_removal'
+GRAPHED_PICTURES = 8  # from this many pictures in a call, the network replays CUDA graphs where it can: their capture costs about two pictures
 
 
 def release():
@@ -53,7 +54,8 @@ def _load(name, path, loading_callback=None):
     modules, budgets = {'background_remover': model}, {'background_remover': 0}
     previous_device = torch.get_default_device()
     try:
-        manager = offload.profile(modules, 0, budgets=budgets, quantizeTransformer=False, loading_callback=loading_callback)
+        manager = offload.profile(modules, 0, budgets=budgets, quantizeTransformer=False, loading_callback=loading_callback,
+                                  cudaGraphs=True)
     finally:
         torch.set_default_device(None if previous_device.type == 'cpu' else previous_device)
     _loaded = {'name': name, 'model': model, 'manager': manager}
@@ -68,13 +70,16 @@ def _checkpoint(gen, interrupted):
         raise MediaProcessingAborted()
 
 
-def _input(image, name):
+def _input(image, name, device='cpu', dtype=torch.float32):
     side = 320 if name == 'u2net' else 1024
-    pixels = np.asarray(image.convert('RGB').resize((side, side), Image.Resampling.LANCZOS))
-    # Match the former rembg input normalization, including pictures below full white.
-    pixels = pixels / max(1, int(pixels.max()))
-    pixels = (pixels - np.array([.485, .456, .406])) / np.array([.229, .224, .225])
-    return torch.from_numpy(pixels.transpose(2, 0, 1).astype(np.float32)).unsqueeze(0)
+    pixels = np.array(image.convert('RGB').resize((side, side), Image.Resampling.LANCZOS))
+    # Match the former rembg input normalization, including pictures below full white: the value of each of the 256 levels, per channel,
+    # read on the device (the picture itself normalized on the CPU took longer than its bytes' upload by far).
+    levels = np.arange(256)[:, None] / max(1, int(pixels.max()))
+    levels = ((levels - np.array([.485, .456, .406])) / np.array([.229, .224, .225])).astype(np.float32)
+    levels = torch.from_numpy(levels.T.copy()).to(dtype).to(device)
+    pixels = torch.from_numpy(pixels).to(device).view(-1, 3).T
+    return levels.gather(1, pixels.long()).view(1, 3, side, side)
 
 
 class NativeSession:
@@ -82,7 +87,8 @@ class NativeSession:
         self.model_name = selected_model(model_name)
 
     @torch.inference_mode()
-    def predict(self, image, *, gen=None, interrupted=None):
+    def predict(self, *images, gen=None, interrupted=None, on_mask=None):
+        """The mask of each image; the model stays in VRAM from one to the next. on_mask() follows each."""
         from shared.attention import attention_shared_state
         gen = resolve_download_gen(gen)
         checkpoint = lambda: _checkpoint(gen, interrupted)
@@ -94,16 +100,20 @@ class NativeSession:
             try:
                 checkpoint()
                 dtype = next(model.parameters()).dtype
-                inputs = _input(image, self.model_name).to(device=runtime.execution_device(model), dtype=dtype)
-                with torch.autocast('cuda', dtype=torch.bfloat16):
-                    logits = model(inputs).float()
-                probabilities = logits.sigmoid()[0, 0]
-                minimum, maximum = probabilities.amin(), probabilities.amax()
-                mask = ((probabilities - minimum) / (maximum - minimum).clamp_min(1e-8) * 255).clamp(0, 255).byte().cpu().numpy()
-                mask = Image.fromarray(mask, 'L')
-                del inputs, logits, probabilities
-                checkpoint()
-                return [mask.resize(image.size, Image.Resampling.LANCZOS)]
+                masks = []
+                for image in images:
+                    inputs = _input(image, self.model_name, runtime.execution_device(model), dtype)
+                    with torch.autocast('cuda', dtype=torch.bfloat16), cuda_graphs.scope(len(images) >= GRAPHED_PICTURES):
+                        logits = model(inputs).float()
+                    probabilities = logits.sigmoid()[0, 0]
+                    minimum, maximum = probabilities.amin(), probabilities.amax()
+                    mask = ((probabilities - minimum) / (maximum - minimum).clamp_min(1e-8) * 255).clamp(0, 255).byte().cpu().numpy()
+                    masks.append(Image.fromarray(mask, 'L').resize(image.size, Image.Resampling.LANCZOS))
+                    del inputs, logits, probabilities
+                    checkpoint()
+                    if on_mask is not None:
+                        on_mask()
+                return masks
             finally:
                 # CPU checkpoint pages remain reusable; GPU weights/caches yield to Deepy's next segment.
                 manager.unload_all()

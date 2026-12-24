@@ -36,7 +36,7 @@ WanGP needs:
 - **Control Video Process:** the process to apply, such as **Transfer Human Motion**, **Depth**, **Inpainting**, or **Keep Unchanged**.
 - **Area Processed:** whether the process applies to the whole video, the masked area, or the non-masked area.
 
-If you target an area, provide a Video Mask. You can create masks with the embedded Mask Generator / Matanyone workflow.
+If you target an area, provide a Video Mask. Use Magic Mask on the control video or enable the bundled [Mask Generator app](PROCESSING.md#mask-generator) for MatAnyone.
 
 WanGP previews the processed Control Video and Video Mask in the Generation Preview area. Launch with `--save-masks` when you need to inspect the complete generated control media.
 

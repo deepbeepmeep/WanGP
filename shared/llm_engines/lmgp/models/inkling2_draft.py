@@ -131,7 +131,8 @@ class Inkling2Draft(nn.Module):
             self.register_buffer("slot_states", torch.empty(self.block_size - 1, self.hidden, dtype=torch.bfloat16), persistent=False)
 
     # the context cache -------------------------------------------------------------------------------------------------------------
-    def prepare_cache(self, max_length, device, dtype):
+    def prepare_cache(self, max_length, device, dtype, *, graph_owner=None):
+        # graph_owner: for the drafters that record their own graphs (BlockDraft). These passes are MMGP's graphs (cuda_graphs.run), suspended with the target's.
         dtype, block = self.mask_embed.dtype, self.block_size
         self._ring = min(max_length, self.window + REWIND_ROWS) + block
         sizes = [self._ring if index in self.local else max_length + block for index in range(len(self.layers))]

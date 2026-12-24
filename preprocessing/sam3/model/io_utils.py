@@ -5,6 +5,8 @@
 
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from threading import Thread
 
 import numpy as np
@@ -13,6 +15,8 @@ import torch.nn.functional as F
 import torchvision.transforms.functional as TF
 from PIL import Image
 from ..logger import get_logger
+from .data_misc import NestedTensor
+from .graph import MAX_GRAPH_BATCH
 from tqdm import tqdm
 
 logger = get_logger(__name__)
@@ -22,6 +26,119 @@ RANK = int(os.getenv("RANK", "0"))
 
 IMAGE_EXTS = [".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".webp"]
 VIDEO_EXTS = [".mp4", ".mov", ".avi", ".mkv", ".webm"]
+
+
+class VideoFrames(NestedTensor):
+    """Resized RGB bytes in RAM, with one bounded upload window per session."""
+
+    def __init__(self, tensors, mask=None, original_size=None):
+        super().__init__(tensors, mask)
+        self.original_size = original_size or tensors.shape[-2:]
+        self._window = None
+        self._start = 0
+        self.preview_features = None
+        self.shared_point_features = None
+        self.embeddings = {}
+        self.cache_room = 0
+        self.cache_types = ()
+
+    @staticmethod
+    def supports(mean, std):
+        return tuple(mean) == tuple(std) == (0.5, 0.5, 0.5)
+
+    @classmethod
+    def from_images(cls, images, size, check=None):
+        pixels = torch.empty((len(images), 3, size, size), dtype=torch.uint8, device="cpu")
+        target = pixels.numpy()
+
+        def resize(i):
+            image = images[i]
+            if isinstance(image, np.ndarray):
+                image = Image.fromarray(image)
+            if image.mode != "RGB":
+                image = image.convert("RGB")
+            target[i] = np.asarray(image.resize((size, size))).transpose(2, 0, 1)
+
+        first = images[0]
+        if len(images) < 4 or not isinstance(first, np.ndarray):
+            for i in range(len(images)):
+                resize(i)
+        else:
+            # Pillow releases the GIL during resampling. Workers write directly
+            # to separate rows of the final byte buffer.
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for start in range(0, len(images), 16):
+                    if check is not None:
+                        check()
+                    list(pool.map(resize, range(start, min(start + 16, len(images)))))
+        return cls(pixels, original_size=first.shape[:2] if isinstance(first, np.ndarray) else first.size[::-1])
+
+    def read(self, start, end, device):
+        from mmgp import transfer
+
+        if self._window is None or start < self._start or end > self._start + len(self._window):
+            # 16 x 1008p RGB is 46.5 MiB. MMGP stages this through its two
+            # slots and uses a direct copy for small clips and tails.
+            self._window = None
+            first = start // 16 * 16
+            if end > first + 16:
+                first = start
+            source = self.tensors[first:max(first + 16, end)]
+            window = torch.empty_like(source, device=device)
+            transfer.pause_copy([(window.view(-1), source.view(-1))], to_ram=False)
+            self._window = window
+            self._start = first
+        batch = self._window[start - self._start:end - self._start]
+        # Match the FP16 rounding of the normalized CPU frames exactly.
+        return batch.half().div_(255).sub_(0.5).div_(0.5).float()
+
+
+@dataclass(frozen=True)
+class FrameBatch:
+    """A range in one immutable set of frames, resolved when the ViT is called."""
+
+    frames: VideoFrames
+    start: int
+    end: int
+    device: torch.device
+    prompt_type: str
+
+    def encode(self, trunk):
+        # A different batch shape can change GEMM rounding. Reuse only the
+        # exact range, before any text, points or tracking state are applied.
+        key = (self.start, self.end)
+        saved = self.frames.embeddings.get(key)
+        if saved is not None:
+            return self._transfer(saved, self.device)
+        image = self.frames.read(self.start, self.end, self.device)
+        from mmgp import cuda_graphs
+        with cuda_graphs.scope(enabled=image.is_cuda and image.size(0) <= MAX_GRAPH_BATCH, gated=False):
+            features = trunk(image)[-1]
+        # All three heads begin with autocast convolutions. Cast once at
+        # their shared input, so a saved 1008p frame takes 10.125 MiB.
+        if features.is_cuda and torch.is_autocast_enabled():
+            features = features.to(torch.get_autocast_dtype("cuda"))
+        if self.prompt_type in self.frames.cache_types and features.nbytes <= self.frames.cache_room:
+            self.frames.embeddings[key] = self._transfer(features, "cpu")
+            self.frames.cache_room -= features.nbytes
+        return features
+
+    @staticmethod
+    def _transfer(source, device):
+        from mmgp import transfer
+
+        # Preserve the trunk's channels-last strides. Both views span the
+        # same dense storage, so MMGP can copy bytes without a transpose.
+        if not (source.is_contiguous() or source.is_contiguous(memory_format=torch.channels_last)):
+            return transfer.move(source, device)
+        target = torch.empty_like(source, device=device)
+        gpu, ram = (source, target) if source.is_cuda else (target, source)
+
+        def byte_view(t):
+            return t.as_strided((t.numel(),), (1,)).view(torch.uint8)
+
+        transfer.pause_copy([(byte_view(gpu), byte_view(ram))], to_ram=source.is_cuda)
+        return target
 
 
 def load_resource_as_video_frames(

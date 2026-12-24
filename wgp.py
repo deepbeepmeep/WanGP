@@ -9,7 +9,7 @@ _restart_launch = supervise() if __name__ == "__main__" else False
 for _stream in (sys.stdout, sys.stderr): _stream.reconfigure(encoding="utf-8", errors="replace")
 from tqdm import tqdm
 
-WanGP_version = "22.02"
+WanGP_version = "24.00"
 _welcome_message = f" WanGP v{WanGP_version} - Copyright (c) 2024-2026 DeepBeepMeep "
 tqdm.write(f"\033[1m\033[93m{_welcome_message:*^100}\033[0m")
 
@@ -89,6 +89,7 @@ import importlib
 from models import model_metadata
 from shared import notifications
 from shared.utils import notification_sound
+from shared.utils import queue_tasks
 from shared.utils.setting_names import settings_error
 from shared.utils import generation_overrides
 from shared.utils.loras_mutipliers import preparse_loras_multipliers, parse_loras_multipliers
@@ -119,6 +120,7 @@ from shared.utils.process_locks import (
     register_GPU_resident,
     release_GPU_ressources,
     set_main_generation_running,
+    try_acquire_GPU_ressources,
     unregister_GPU_resident,
 )
 from shared.utils.model_unload import model_unload_guard, wait_for_model_unload
@@ -134,8 +136,10 @@ from shared.gradio.strip_gallery import StripGallery, STRIP_GALLERY_CLASSES
 from shared.utils.gallery_sources import GALLERY_SOURCES, STRIP_SOURCES, VIDEO, MESH, WORLD, APP, gallery_source, source_index, source_for_path, gallery_state_defaults
 from shared.utils.self_refiner import normalize_self_refiner_plan, ensure_refiner_list, add_refiner_rule, remove_refiner_rule
 from shared.deepy import controller as deepy_controller
+from shared.deepy import scheduler as deepy_scheduler
 from shared.deepy.hybrid import HybridService, SharedState, service_for
-from shared.utils.generation_state import set_generation_state
+from shared.utils.generation_state import generation_clock, set_generation_state
+from shared.utils.generation_estimate import mark_progress
 from shared.utils.gallery_view import gallery_window, retain_entries
 from shared.gradio.gradio_media_response_patch import allow_listed_media
 from shared.gradio.import_files import ImportFiles
@@ -189,6 +193,7 @@ from shared.utils.plugins import PluginManager, WAN2GPApplication, SYSTEM_PLUGIN
 from shared.llm_engines.lmgp.vllm_support import resolve_lm_features, resolve_prompt_enhancer_lm_features
 resolve_prompt_enhancer_lm_features()
 from shared.gradio import assistant_chat, camera_picker, microphone_picker, field_help, finetune_editor, gallery_files, local_file_picker, model_infos, model_output_filter, model_selector_toolbar, ui_studio
+from shared.gradio import object_picker
 from shared.gradio.magic_mask import MagicMaskUI, video_mask_area_visible, video_mask_controls_visible, video_mask_dropdown_visible
 from shared import model_dropdowns
 from shared import settings_metadata
@@ -223,7 +228,7 @@ CONFIG_FILENAME = "wgp_config.json"
 PROMPT_VARS_MAX = 10
 VIDEO_LENGTH_ROUNDING = "ceil"  # how a requested video length is fitted to the model's frame steps: "floor", "ceil" (never shorter than requested) or "nearest"
 set_video_length_rounding(VIDEO_LENGTH_ROUNDING)
-settings_version = 2.87
+settings_version = 2.88
 max_frames_in_memory = 3000  # the most video frames held in memory at once: a window, a Source Video that has to be loaded whole with the first window after it, a chunk of a video being post-processed
 max_audio_guide_frames = 3000  # the most frames of an audio guide handed whole to a model at each window
 prompt_enhancer_image_caption_model, prompt_enhancer_image_caption_processor, prompt_enhancer_llm_model, prompt_enhancer_llm_tokenizer = None, None, None, None
@@ -1680,8 +1685,8 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
             return err("You must provide a third Control Video")
         if "A" in video_prompt_type and not "U" in video_prompt_type:             
             if not video_guides:
-                if image_mask is None:
-                    return err("You must provide a Image Mask")
+                if image_mask is None and not (model_def.get("mask_preprocessing") or {}).get("optional", False):
+                    return err("You must provide an Image Mask")
             else:
                 if video_mask is None:
                     return err("You must provide a Video Mask")
@@ -1985,20 +1990,21 @@ def move_task(queue, old_index_str, new_index_str):
         return update_queue_data(queue)
 
     with lock:
-        old_idx += 1
-        new_idx += 1
+        first = 0 if queue_paused_at_start else 1  # the rows of generate_queue_html
+        old_idx += first
+        new_idx += first
 
-        if 0 < old_idx < len(queue):
+        if first <= old_idx < len(queue):
             item_to_move = queue.pop(old_idx)
             if old_idx < new_idx:
                 new_idx -= 1
-            clamped_new_idx = max(1, min(new_idx, len(queue)))
+            clamped_new_idx = max(first, min(new_idx, len(queue)))
             queue.insert(clamped_new_idx, item_to_move)
 
     # Refresh also takes the queue lock, even when the dragged row disappeared.
     return update_queue_data(queue)
 
-def remove_task(queue, task_id_to_remove):
+def remove_task(queue, task_id_to_remove, gen=None):
     if not task_id_to_remove:
         return update_queue_data(queue)
 
@@ -2006,9 +2012,11 @@ def remove_task(queue, task_id_to_remove):
         idx_to_del = next((i for i, task in enumerate(queue) if task['id'] == task_id_to_remove), -1)
         
         if idx_to_del != -1:
-            if idx_to_del == 0:
+            if idx_to_del == 0 and not queue_paused_at_start:
                 wan_model._interrupt = True
-            del queue[idx_to_del]
+            removed = queue.pop(idx_to_del)
+            if gen and (listener := gen.get("prime_task_listener")):
+                listener.removed([removed])
             
     return update_queue_data(queue)
 
@@ -2016,6 +2024,7 @@ def update_global_queue_ref(queue):
     global global_queue_ref
     with lock:
         global_queue_ref = queue[:]
+    queue_task_files.sync(global_queue_ref)
 
 def _unwrap_attachment_item(item):
     if isinstance(item, (tuple, list)) and len(item) > 0:
@@ -2528,15 +2537,26 @@ def load_queue_action(filepath, state, evt:gr.EventData):
         if original_queue:
             return
         autoload_path = None
-        if Path(AUTOSAVE_PATH).is_file():
+        restored, errors = queue_task_files.load(lambda path: _parse_queue_zip(path, state)) if queue_task_files.enabled() else ([], [])
+        for error in errors:
+            print(f"[load_queue_action] Saved queue task not reloaded: {error}")
+        if restored:  # the tasks still pending when WanGP stopped, saved task by task: numbered again (files of several sessions)
+            for number, task in enumerate(restored, 1):
+                task["id"] = number
+            task_id = max(task_id, len(restored))
+            newly_loaded_queue = restored
+            print(f"Autoloading {len(restored)} queued task(s) from {queue_task_files.folder}...")
+        elif Path(AUTOSAVE_PATH).is_file():
             autoload_path = AUTOSAVE_PATH
             delete_autoqueue_file = True
         elif AUTOSAVE_TEMPLATE_PATH != AUTOSAVE_PATH and Path(AUTOSAVE_TEMPLATE_PATH).is_file():
             autoload_path = AUTOSAVE_TEMPLATE_PATH
         else:
             return
-        print(f"Autoloading queue from {autoload_path}...")
-        filename = autoload_path
+        if autoload_path is not None:
+            print(f"Autoloading queue from {autoload_path}...")
+            filename = autoload_path
+        gen["queue_start_paused"] = args.paused  # --paused: the reloaded queue waits for Resume (queue_worker_func), to be arranged first
     else:
         if not filepath or not hasattr(filepath, 'name') or not Path(filepath.name).is_file():
             print("[load_queue_action] Warning: No valid file selected or file not found.")
@@ -2646,6 +2666,8 @@ def clear_queue_action(state):
             print(f"Clear Queue: Clearing {len(pending)} pending tasks.")
             record_queue_error(state, pending, "Queue cleared by the user", abort=True)
             queue[:] = [task for task in queue if task is active_task]
+            if listener := gen.get("prime_task_listener"):
+                listener.removed(pending)
             gen["prompts_max"] = gen["prompt_no"] if active_task is not None else 0
             cleared_pending = True
         elif active_task is not None:
@@ -2706,12 +2728,16 @@ def show_countdown_info_from_state(current_value: int):
         return current_value - 1
     return current_value
 quitting_app = False
+queue_paused_at_start = False  # --paused: the reloaded queue waits for Resume before its first task, which is listed and can be moved
 def autosave_queue():
     global quitting_app
     quitting_app = True
     global global_queue_ref
     if not global_queue_ref:
         print("Autosave: Queue is empty, nothing to save.")
+        return
+    if queue_task_files.enabled():  # each pending task is already in its own file, reloaded at the next start
+        print(f"Autosave: the queue is saved task by task in {queue_task_files.folder}.")
         return
 
     print(f"Autosaving queue ({len(global_queue_ref)} items) to {AUTOSAVE_PATH}...")
@@ -2751,7 +2777,8 @@ def finalize_generation_with_state(current_state):
      return (*finalize_generation(current_state), accordion_update, current_state)
 
 def generate_queue_html(queue):
-    if len(queue) <= 1:
+    first = 0 if queue_paused_at_start else 1  # the running task is not listed (paused at start, none runs yet)
+    if len(queue) <= first:
         message = "Generation in progress. No additional items queued." if len(queue) == 1 and is_generation_in_progress() else "Queue is empty."
         return f"<div style='text-align: center; color: grey; padding: 20px;'>{message}</div>"
 
@@ -2808,10 +2835,10 @@ def generate_queue_html(queue):
     scheme = server_config.get("queue_color_scheme", "pastel")
 
     for i, item in enumerate(queue):
-        if i == 0:
+        if i < first:
             continue
         
-        row_index = i - 1
+        row_index = i - first
         task_id = item['id']
         full_prompt = html.escape(item['prompt'])
         truncated_prompt = (html.escape(item['prompt'][:97]) + '...') if len(item['prompt']) > 100 else full_prompt
@@ -2908,6 +2935,7 @@ family_handlers.append("models.evoke.evoke_handler")
 family_handlers.append("models.abot_world.iris_handler")
 family_handlers.append("models.hi3d.hi3d_handler")
 family_handlers.append("models.direct3d_v3.direct3d_v3_handler")
+family_handlers.append("models.actionmesh_v2.actionmesh_v2_handler")
 family_handlers.append("models.supratex.supratex_handler")
 family_handlers.append("models.TTS.nemotron_transcribe.nemotron_transcribe_handler")
 family_handlers.append("models.TTS.ace_music.ace_music_handler")
@@ -2994,6 +3022,9 @@ if config_dir:
 else:
     AUTOSAVE_PATH = AUTOSAVE_FILENAME
     AUTOSAVE_TEMPLATE_PATH = AUTOSAVE_FILENAME
+# the queue saved task by task, beside queue.zip (option queue_tasks.CONFIG_KEY)
+queue_task_files = queue_tasks.QueueTasks(os.path.join(os.path.dirname(os.path.abspath(AUTOSAVE_PATH)), queue_tasks.FOLDER),
+                                          lambda task, path: _save_queue_to_zip([task], path), lambda: bool(server_config.get(queue_tasks.CONFIG_KEY, False)))
 
 if not os.path.isdir("settings"):
     os.mkdir("settings")
@@ -3066,6 +3097,7 @@ if not Path(config_load_filename).is_file():
         "checkpoints_paths": fl.default_checkpoints_paths,
         "loras_root": DEFAULT_LORA_ROOT,
         "save_queue_if_crash": 1,
+        queue_tasks.CONFIG_KEY: 0,
         "queue_color_scheme": "pastel",
         "process_queues_when_browser_unfocused": 1,
         "multi_prompts_gen_type": prompt_parser.DEFAULT_MULTI_PROMPTS_MODE,
@@ -3550,7 +3582,7 @@ def fix_settings(model_type, ui_defaults, min_settings_version = 0):
             if legacy_name in ui_defaults:
                 override_values[name] = ui_defaults.pop(legacy_name) or generation_overrides.OVERRIDE_DEFAULTS[name]
         ui_defaults["overrides"] = generation_overrides.format_overrides(override_values)
-    if settings_version < 2.84 and ui_defaults.get("overrides"):  # removed attention modes (sol, xformers, radial) become their aliases
+    if settings_version < 2.88 and ui_defaults.get("overrides"):  # removed attention modes (sol, xformers, radial) and PyTorch compilation become their aliases
         try:
             ui_defaults["overrides"] = generation_overrides.format_overrides(generation_overrides.parse_overrides(ui_defaults["overrides"]))
         except ValueError:
@@ -3890,18 +3922,12 @@ default_profile_image = force_profile_no if force_profile_no >= 0 else server_co
 default_profile_audio = force_profile_no if force_profile_no >= 0 else server_config["audio_profile"]
 default_profile = default_profile_video
 loaded_profile = force_profile_no = -1
-def _graph_compile(value):
-    """"auto" (CUDA graphs where they save time, a choice that existed before graphs were always captured) saved in a config or an
-    override is "cudagraph" now."""
-    return "cudagraph" if value == "auto" else value
-
-
-compile = server_config["compile"] = _graph_compile(server_config.get("compile", "cudagraph"))
+compile = server_config.setdefault("compile", "cudagraph")
 transformer_quantization_choices = [("Scaled Int8 (recommended)", "int8"), ("Scaled Fp8", "fp8"), ("16-bit (no quantization)", "bf16")]
 text_encoder_quantization_choices = [("16-bit (more RAM, better quality)", "bf16"), ("8-bit (less RAM, slightly lower quality)", "int8")]
-compile_choices = [("Disabled", "disabled"), ("CUDA Graph (faster short steps, the first steps of a new resolution are slightly slower)", "cudagraph"), ("PyTorch Compilation (up to 10% faster, very slow compilation, requires Triton, to be deprecated)", "transformer")]
+compile_choices = [("Disabled", "disabled"), ("CUDA Graph (faster short steps, the first steps of a new resolution are slightly slower)", "cudagraph")]
 if args.compile:
-    compile="transformer"
+    compile = "cudagraph"
     lock_ui_compile = True
 if is_mps: compile = "disabled"
 boost = server_config.get("boost", 1)
@@ -4446,7 +4472,7 @@ def compute_profile(override_profile, output_type="video", main=False):
 
 
 def compute_compile(override_compile, default_compile):
-    return "disabled" if is_mps else _graph_compile(override_compile) or default_compile
+    return "disabled" if is_mps else override_compile or default_compile
 
 def compute_quantization(overrides):
     return overrides.get("transformer_quantization") or transformer_quantization, overrides.get("text_encoder_quantization") or text_encoder_quantization
@@ -4831,22 +4857,15 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
         for name in ("transformer", "transformer2"):
             if pipe.get(name) is not None:
                 kernel_policy.install_first_block_policy(pipe[name])
-        compile_modules = model_def.get("compile", compilation) if compilation == "transformer" else False
-        custom_compile = compilation == "transformer" and hasattr(wan_model, "custom_compile")
-        int8_backend.prepare_compile_cache(compile_modules or custom_compile)
-        if custom_compile:
-            wan_model.custom_compile(backend= "inductor", mode ="default")
         if compilation == "cudagraph":
             model_graphs, handler_graphs = model_def.get("cuda_graphs", False), kwargs.get("cudaGraphs", False)  # the handler's: an LM's decoding steps
             if not model_graphs:
                 _load_models_info("CUDA Graphs are not supported for this Model")
             kwargs["cudaGraphs"] = True if True in (model_graphs, handler_graphs) else list(dict.fromkeys([*(model_graphs or []), *(handler_graphs or [])])) or False
-        if compile_modules == False and compilation == "transformer":
-            _load_models_info("Pytorch compilation is not supported for this Model")
         # kwargs["pinnedMemory"] = "text_encoder"
         if "prefetch_window" in server_config: kwargs["prefetchWindow"] = server_config["prefetch_window"]
         # residencyClass 2: under VRAM pressure the generation model gives way last (Deepy / prompt enhancer 1, postprocessors 0)
-        offloadobj = offload.profile(pipe, profile_no= mmgp_profile, compile = compile_modules, quantizeTransformer = False, loras = loras_transformer, vram_safety_coefficient = vram_safety_coefficient , convertWeightsFloatTo = transformer_dtype, loading_callback=loading_callback, residencyClass=2, **kwargs)
+        offloadobj = offload.profile(pipe, profile_no= mmgp_profile, quantizeTransformer = False, loras = loras_transformer, vram_safety_coefficient = vram_safety_coefficient , convertWeightsFloatTo = transformer_dtype, loading_callback=loading_callback, residencyClass=2, **kwargs)
         if kwargs.get("cudaGraphs"):
             check_cuda_graph_weights(offloadobj, model_def)
     offloadobj.tiny_vae = preview_decoder
@@ -4927,9 +4946,7 @@ def generate_attention_header(model_type, compile, attention_mode, overrides="",
         header += " -MODEL SPECIFIC-"
     header += "</B>"
 
-    if compile == "transformer":
-        header += ", Pytorch compilation <B>ON</B>"
-    elif compile == "cudagraph":
+    if compile == "cudagraph":
         header += ", CUDA Graphs <B>ON</B>"
     if "fp16" in model_filename:
         header += ", Data Type <B>FP16</B>"
@@ -4980,9 +4997,11 @@ def queued_model_type_after(gen, task):
     return None if next_task is None else next_task["params"].get("model_type")
 
 def build_callback(state, pipe, send_cmd, status, num_inference_steps, preview_meta=None, tiny_preview=None):
+    from shared.utils.generation_state import generation_clock
+    from shared.utils.media_control import pause_denoising
     gen = get_gen_info(state)
     gen["num_inference_steps"] = num_inference_steps
-    generation_start_time = last_refresh_time = time.time()
+    generation_start_time = last_refresh_time = generation_clock(gen)
     denoising_start_time = None
     estimated_total_time = None
     preview_writer = None
@@ -5014,34 +5033,8 @@ def build_callback(state, pipe, send_cmd, status, num_inference_steps, preview_m
         step_completed = step_idx >= 0
         if progress_title is None and not read_state and (step_completed or force_refresh):  # the denoising step computed next
             kernel_policy.set_denoising_step(step_idx + 1 if step_completed else 0, override_num_inference_steps if override_num_inference_steps > 0 else gen.get("num_inference_steps", 0))
-        in_pause = False
-        with gen_lock:
-            process_status = gen.get("process_status", None)
-            pause_msg = None
-            if isinstance(process_status, str) and process_status.startswith("request:"):
-                set_generation_state(gen, process_status="process:" + process_status[len("request:"):])
-                # a requester that parks the generation (Deepy) gets the VRAM it needs from the models, which stay loaded otherwise
-                parked = gen.pop("park_request", False) and offloadobj.park()
-                if not parked:
-                    offloadobj.unload_all()
-                pause_msg = gen.get("pause_msg", "Unknown Pause")
-                in_pause = True
-
-        if in_pause:
-            send_cmd("progress", [0, pause_msg])
-            while True:
-                time.sleep(0.1)            
-                with gen_lock:
-                    process_status = gen.get("process_status", None)
-                    if isinstance(process_status, str) and process_status.startswith("request:"):
-                        set_generation_state(gen, process_status="process:" + process_status[len("request:"):])
-                        if not gen.pop("park_request", False) and parked:  # e.g. a pause: the VRAM is freed for good
-                            offloadobj.unload_all()
-                            parked = False
-                        continue
-                    if process_status == "process:main": break
-            if parked:
-                offloadobj.unpark()
+        new_phase = force_refresh and not read_state and (step_idx < 0 or progress_title is not None)
+        if (gen.get("process_status") or "").startswith("request:") and pause_denoising(gen, send_cmd, offloadobj):
             force_refresh = True
         if gen.get("early_stop", False) and not gen.get("early_stop_forwarded", False):
             gen["early_stop_forwarded"] = True
@@ -5054,10 +5047,10 @@ def build_callback(state, pipe, send_cmd, status, num_inference_steps, preview_m
             elif wan_model is not None and hasattr(wan_model, "_early_stop"):
                 wan_model._early_stop = True
         refresh_id =  gen.get("refresh", -1)
-        current_time = time.time()
-        if force_refresh and (step_idx < 0 or progress_title is not None):
+        current_time = generation_clock(gen)
+        if new_phase:
             denoising_start_time = current_time
-            estimated_total_time = None
+            estimated_total_time = gen["phase_end"] = None
         if force_refresh or step_idx >= 0:
             pass
         elif read_state:
@@ -5120,6 +5113,7 @@ def build_callback(state, pipe, send_cmd, status, num_inference_steps, preview_m
         if step_completed and step_idx > 0 and num_inference_steps > 0 and denoising_start_time is not None:
             denoising_elapsed_time = current_time - denoising_start_time
             estimated_total_time = denoising_start_time - generation_start_time + max(denoising_elapsed_time, denoising_elapsed_time * num_inference_steps / step_idx)
+            gen["phase_end"] = generation_start_time + estimated_total_time  # read by generation_estimate
         if estimated_total_time is not None:
             progress_time += f" / {format_time(max(elapsed_time, estimated_total_time))}"
         status_msg = merge_status_context(status, f"{phase} | {progress_time}")
@@ -5213,6 +5207,12 @@ def abort_generation(state, client_id="", notify = True):
     service = service_for(state)
     in_progress = "in_progress" in gen or (service is not None and service.generation_running)
     with lock:
+        if stopped_for := gen.get("queue_stopped"):  # between two tasks, for a scheduled Deepy run: nothing to abort, waiting tasks can still leave
+            in_progress = False
+            if not client_id:
+                if notify:
+                    gr.Info(f"The queue is paused for {stopped_for}: no generation is running.")
+                return gr.Button(interactive=True), gr.update()
         if len(queue):
             if len(client_id):
                 for i, task in enumerate(queue):
@@ -5221,15 +5221,24 @@ def abort_generation(state, client_id="", notify = True):
                         if i == 0:
                             if not in_progress:
                                 del queue[0]
+                                if listener := gen.get("prime_task_listener"):
+                                    listener.removed([task])
                                 if "prompt_no" in gen: gen["prompt_no"] += 1
+                                queue_task_files.sync(queue)  # the task left the queue: its saved file too
                                 return gr.update(), gr.HTML(value=generate_queue_html(queue))
                             break
                         del queue[i]
+                        if listener := gen.get("prime_task_listener"):
+                            listener.removed([task])
                         if "prompt_no" in gen: gen["prompt_no"] += 1
+                        queue_task_files.sync(queue)  # the task left the queue: its saved file too
                         return gr.update(), gr.HTML(value=generate_queue_html(queue))
             elif not in_progress:
-                del queue[0]
+                removed = queue.pop(0)
+                if listener := gen.get("prime_task_listener"):
+                    listener.removed([removed])
                 gen["prompt_no"] += 1
+                queue_task_files.sync(queue)  # the task left the queue: its saved file too
                 return gr.update(), gr.HTML(value=generate_queue_html(queue))
 
     gen["resume"] = True
@@ -5419,8 +5428,8 @@ def refresh_gallery(state): #, msg
             thumbnails = f'<td><div class="generation-references" role="group" aria-label="Generation References">{thumbnails}</div></td>'
         table = f'<div class="generation-table-wrap"><table id="PINFO"><tbody><tr><td class="generation-prompt-cell">{details}</td>{thumbnails}</tr></tbody></table></div>' if details or thumbnails else ""
         html_content = f'<div class="wangp-generation-info">{table}</div>'
-        html_output = gr.HTML(html_content, visible= True)
-        return *output_tabs, gallery_update(file_list, choice), choice if last_source == VIDEO.id else gr.update(), *pack_strip_galleries(gen), html_output, gr.Button(visible=False), gr.Button(visible=True), gr.Row(visible=True), gr.update(), update_queue_data(queue), gr.Button(interactive=  abort_interactive), gr.Button(interactive=  early_stop_interactive, visible= early_stop_visible), gr.Button(visible= onemorewindow_visible), gr.update(label=summary, visible=True)
+        html_output = gr.HTML(html_content, visible= not queue_paused_at_start)  # paused at start (--paused): no task runs yet, and the first one may still move
+        return *output_tabs, gallery_update(file_list, choice), choice if last_source == VIDEO.id else gr.update(), *pack_strip_galleries(gen), html_output, gr.Button(visible=False), gr.Button(visible=True), gr.Row(visible=True), gr.update(), update_queue_data(queue), gr.Button(interactive=  abort_interactive), gr.Button(interactive=  early_stop_interactive, visible= early_stop_visible), gr.Button(visible= onemorewindow_visible), gr.update(label=summary, visible=not queue_paused_at_start)
 
 
 
@@ -5595,7 +5604,7 @@ def format_media_info(file_name, configs):
             width, height = 0, 0
             frames_count = fps = 1
         elif has_mesh_file_extension(file_name):
-            from shared.utils.mesh_outputs import asset_stats
+            from shared.utils.mesh_outputs import asset_stats, texture_summary
             is_mesh = True
             width, height = 0, 0
             frames_count = fps = 1
@@ -5604,9 +5613,23 @@ def format_media_info(file_name, configs):
                 values += [html.escape(f"{stats['gaussians']:,} Gaussians, SH degree {stats['sh_degree']}")]
                 labels += ["3D Splats"]
             else:
-                textures = ", ".join(f"{w}x{h}" for w, h in stats["textures"])
-                values += [html.escape(f"{stats['faces']:,} faces, {stats['vertices']:,} vertices" + (f", textures {textures}" if textures else ", untextured"))]
+                geometry = f"{stats['faces']:,} faces, {stats['vertices']:,} vertices"
+                if stats["materials"] > 1:
+                    geometry += f", {stats['materials']:,} materials"
+                if not stats["textures"]:
+                    geometry += ", vertex colors" if stats["has_colors"] else ", untextured"
+                values += [geometry]
                 labels += ["3D Asset"]
+                refiner, mesh_texturer = mesh_postprocessing.processor_labels(file_name, configs)
+                if refiner:
+                    values += [html.escape(refiner)]
+                    labels += [upsampler_api.slot_label(upsampler_api.UPSAMPLER_PROFILE_3D)]
+                if mesh_texturer:
+                    values += [html.escape(mesh_texturer)]
+                    labels += [temporal_upsampler_api.slot_label(temporal_upsampler_api.MEDIA_3D)]
+                if stats["textures"]:
+                    values += [texture_summary(stats["textures"])]
+                    labels += ["Textures"]
         elif has_world_file_extension(file_name):
             from shared.utils.world_outputs import read_manifest, video_path as world_video_path
             is_world = True
@@ -5662,8 +5685,6 @@ def format_media_info(file_name, configs):
             if model_modes_def is not None and "model_mode" in configs and configs.get("image_mode", 0) in model_modes_def.get("image_modes", [0, 1, 2]):
                 misc_values += [next((label for label, value in model_modes_def["choices"] if value == configs["model_mode"]), configs["model_mode"])]
                 misc_labels += [model_modes_def["label"]]
-            video_temporal_upsampling = temporal_upsampler_api.format_temporal_upsampling_label(temporal_upsampler_api.normalize_temporal_upsampling_value(configs.get("temporal_upsampling", "")))
-            video_spatial_upsampling = upsampler_api.format_upsampling_label(upsampler_api.normalize_upsampling_value(configs.get("spatial_upsampling", "")))
             video_film_grain_intensity = configs.get("film_grain_intensity", 0)
             video_film_grain_saturation = configs.get("film_grain_saturation", 0.5)
             video_postprocess_audio = audio_processor_api.normalize_method(configs.get("postprocess_audio", "") or "")
@@ -5673,12 +5694,9 @@ def format_media_info(file_name, configs):
             video_seed = configs.get("seed", -1)
             video_postprocess_audio_seed = configs.get("postprocess_audio_seed", video_seed)
             video_replace_voice_method = audio_processor_api.normalize_method(configs.get("replace_voice_method", "") or "")
-            if is_mesh:  # 3D assets: the 3D Refiner (spatial slot), then the Texturer (temporal slot)
-                for value, label in ((video_spatial_upsampling, upsampler_api.slot_label(upsampler_api.UPSAMPLER_PROFILE_3D)), (video_temporal_upsampling, temporal_upsampler_api.slot_label(temporal_upsampler_api.MEDIA_3D))):
-                    if value:
-                        pp_values += [value]
-                        pp_labels += [label]
-            else:
+            if not is_mesh:
+                video_temporal_upsampling = temporal_upsampler_api.format_temporal_upsampling_label(temporal_upsampler_api.normalize_temporal_upsampling_value(configs.get("temporal_upsampling", "")))
+                video_spatial_upsampling = upsampler_api.format_upsampling_label(upsampler_api.normalize_upsampling_value(configs.get("spatial_upsampling", "")))
                 if len(video_spatial_upsampling) > 0:
                     video_temporal_upsampling += " " + video_spatial_upsampling
                 if len(video_temporal_upsampling) > 0:
@@ -5760,7 +5778,6 @@ def format_media_info(file_name, configs):
                 if not all_letters(src, pos): return False
                 if neg is not None and any_letters(src, neg): return False
                 return True
-            image_outputs = configs.get("image_mode",0) > 0
             video_model_type =  configs.get("model_type", "t2v")
             model_family = get_model_family(video_model_type)
             model_def = get_model_def(video_model_type)
@@ -5772,7 +5789,8 @@ def format_media_info(file_name, configs):
                 enhanced_video_prompt_text = prompt_parser.serialize_prompt_units("", enhanced_prompts, multi_prompts_gen_type)
             video_prompt = html.escape(video_prompt_text[:16384]).replace("\n", "<BR>")
             enhanced_video_prompt = html.escape(enhanced_video_prompt_text[:16384]).replace("\n", "<BR>")
-            map_video_prompt  = {"V" : "Control Image" if image_outputs else "Control Video", ("VA", "U") : "Mask Image" if image_outputs else "Mask Video", "I" : "Reference Images", "&": "HDR Output"}
+            guide_media = "Video" if video_guides_shown(model_def, configs.get("image_mode", 0)) else "Image"
+            map_video_prompt  = {"V" : f"Control {guide_media}", ("VA", "U") : f"Mask {guide_media}", "I" : "Reference Images", "&": "HDR Output"}
             map_image_prompt  = {"V" : "Source Video", "L" : "Last Video", "S" : "Start Image", "E" : "End Image"}
             map_audio_prompt  = {"A" : "Audio Source", "O": "Force Output Audio", "B" : "Audio Source #2", "D" : "Audio Source #3", "K": "Control Video Audio Track", "N": "Normalized Audio Volumes"}
             custom_audio_option_label, custom_audio_option_flag = get_audio_prompt_type_custom_option_def(model_def)
@@ -6851,7 +6869,7 @@ def edit_mesh(send_cmd, state, mesh_source, seed, temporal_upsampling, spatial_u
         writer.write(glb)
     save_preview(preview, mesh_path)
     configs.update(temporal_upsampling=temporal_upsampling, spatial_upsampling=spatial_upsampling, **parameter_settings,
-                   generation_time=round(time.time() - operation_start_time))
+                   generation_time=round(generation_clock(gen) - operation_start_time))
     print(f"Postprocessed 3D asset saved to Path: {mesh_path}")
     record_file_metadata(mesh_path, configs, True, False, gen)
     send_cmd("output")
@@ -6887,12 +6905,12 @@ def edit_media(
                 **kwargs
                 ):
 
-    operation_start_time = time.time()
+    gen = get_gen_info(state)
+    operation_start_time = generation_clock(gen)
     if mesh_postprocessing.is_mesh_file(video_source):
         parameter_settings = {parameter_ui.SETTINGS[parameter_ui.SPATIAL]: dict(spatial_postprocessing_parameters or {}), parameter_ui.SETTINGS[parameter_ui.TEMPORAL]: dict(temporal_postprocessing_parameters or {}),
                               parameter_ui.IMAGES_SETTING: list(postprocessing_reference_images or [])}
         return edit_mesh(send_cmd, state, video_source, seed, temporal_upsampling, spatial_upsampling, parameter_settings, operation_start_time)
-    gen = get_gen_info(state)
     output_paths = workspace_storage.output_config(server_config, state=state)
     save_path, image_save_path, audio_save_path = (output_paths[key] for key in workspace_storage.OUTPUT_KEYS[:3])
     api_return_video_uint8, api_return_audio = get_api_output_options(plugin_data)
@@ -7079,7 +7097,7 @@ def edit_media(
             print(f"Postprocessed image saved to Path: {video_path}")
             if postprocess_side_files:
                 process_side_files(image_paths[0], postprocess_side_files)
-            configs["generation_time"] = round(time.time() - operation_start_time)
+            configs["generation_time"] = round(generation_clock(gen) - operation_start_time)
             record_file_metadata(video_path, configs, True, False, gen)
             if api_return_video_uint8 or api_return_audio or return_flashvsr_continue_cache:
                 store_api_output_artifact(gen, client_id, video_path, "image", sample if api_return_video_uint8 else None, None, None, None)
@@ -7118,7 +7136,7 @@ def edit_media(
         gen["total_generation"] = total_generation         
         if repeat_no >= total_generation: break
         repeat_no +=1
-        repeat_start_time = operation_start_time if repeat_no == 1 else time.time()
+        repeat_start_time = operation_start_time if repeat_no == 1 else generation_clock(gen)
         gen["repeat_no"] = repeat_no
         suffix =  "" if "_post" in video_source else "_post"
 
@@ -7207,7 +7225,7 @@ def edit_media(
             new_video_path = video_path
 
         if any_change:
-            configs["generation_time"] = round(time.time() - repeat_start_time)
+            configs["generation_time"] = round(generation_clock(gen) - repeat_start_time)
             if mode == "edit_remux":
                 print(f"Remuxed Video saved to Path: "+ new_video_path)
             else:
@@ -7249,9 +7267,9 @@ def edit_media(
 
 
 def edit_audio(send_cmd, state, audio_source, postprocess_audio, replace_voice_sample, replace_voice_sample2, client_id="", plugin_data=None):
-    operation_start_time = time.time()
-    audio_save_path = workspace_storage.output_config(server_config, state=state)['audio_save_path']
     gen = get_gen_info(state)
+    operation_start_time = generation_clock(gen)
+    audio_save_path = workspace_storage.output_config(server_config, state=state)['audio_save_path']
     api_return_video_uint8, api_return_audio = get_api_output_options(plugin_data)
     if gen.get("abort", False):
         return
@@ -7289,7 +7307,7 @@ def edit_audio(send_cmd, state, audio_source, postprocess_audio, replace_voice_s
     )
     configs["postprocess_audio"] = postprocess_audio
     configs["audio_postprocess"] = audio_processor_api.format_method_label(postprocess_audio)
-    configs["generation_time"] = round(time.time() - operation_start_time)
+    configs["generation_time"] = round(generation_clock(gen) - operation_start_time)
 
     print("Postprocessed audio saved to Path: " + new_audio_path)
     record_file_metadata(new_audio_path, configs, False, True, gen)
@@ -7758,6 +7776,21 @@ def parse_guide_inpaint_color(value):
     if isinstance(value, (list, tuple)) and len(value) == 3:
         return tuple(max(0, min(255, int(round(float(p))))) for p in value)
     return value
+
+def reference_picker_color(model_def, prompt_type, outpainting, *values):
+    keys = [key(i) for key in (get_custom_setting_key, get_custom_setting_slider_key, get_custom_setting_dropdown_key)
+            for i in range(CUSTOM_SETTINGS_MAX)]
+    custom, _ = collect_custom_settings_from_inputs(model_def, dict(zip(keys, values)))
+    color = model_def.get("inpaint_color", model_def.get("guide_inpaint_color"))
+    if color is None:
+        color = model_def.get("background_removal_color", (255, 255, 255))
+        if callable(color):
+            color = color(prompt_type, custom or {})
+    elif callable(color):
+        color = color(prompt_type, bool(outpainting), custom or {})
+    color = parse_guide_inpaint_color(color)
+    return color if isinstance(color, tuple) else max(0, min(255, round(color)))
+
 
 def resolve_model_preprocess_all(model_def, **kwargs):
     preprocess_all = model_def.get("preprocess_all", False)
@@ -8617,6 +8650,7 @@ def generate_media(
         if repeat_no >= total_generation: break
         repeat_no +=1
         gen["repeat_no"] = repeat_no
+        mark_progress(gen, "output")
         gen_state = {}
         if scheduler_active:
             scheduled_windows = [dict(window) for window in scheduled_windows_template]
@@ -8658,7 +8692,7 @@ def generate_media(
         requested_frames_to_generate = default_requested_frames_to_generate # num  of num frames to create (if any source window this num includes also the overlapped source window frames)
         cached_video_guide_processed = cached_video_mask_processed = cached_video_guide_processed2 = cached_video_mask_processed2 = cached_video_guide_processed3 = None
         cached_video_video_start_frame = cached_video_video_end_frame = -1
-        start_time = time.time()
+        start_time = generation_clock(gen)
         prompt_was_enhanced = prompt_has_history
         alt_prompt_was_enhanced = alt_prompt_has_history
         if auto_prompt_enhancer_requested:
@@ -8790,6 +8824,7 @@ def generate_media(
                 break
             window_no += 1
             gen["window_no"] = window_no
+            mark_progress(gen, "window")
             enable_RIFLEx = model_def.get("riflex", False) and image_mode == 0 and (RIFLEx_setting == 0 and current_video_length > (6 * fps + 1) or RIFLEx_setting == 1)
             return_latent_slice = None 
             frames_relative_positions_list = []
@@ -9696,6 +9731,10 @@ def generate_media(
                     extension = container
                     output_dir = save_path
                 inputs = get_function_arguments(generate_media, locals())
+                if model_upsampling is not None:
+                    # take() cleared the execution slots to prevent a second pass. Keep the methods in the saved settings.
+                    inputs["spatial_upsampling"] = model_upsampling["spatial"]
+                    inputs["temporal_upsampling"] = model_upsampling["temporal"]
                 if overridden_inputs is not None: inputs.update(overridden_inputs)
                 if scheduler_active and output_frame_count is not None:
                     inputs["video_length"] = output_frame_count
@@ -9855,6 +9894,7 @@ def generate_media(
                         write_output = None
 
                 end_time = time.time()
+                elapsed_generation = generation_clock(gen) - start_time
 
                 inputs.pop("send_cmd")
                 inputs.pop("task")
@@ -9887,7 +9927,7 @@ def generate_media(
                 configs.pop("enhanced_alt_prompt", None)
                 configs["prompt"] = prompt_parser.serialize_prompt_blocks_with_prefix(prompts, prompt_enhancer_chaining.originals_for_outputs(original_prompts, len(prompts))) if prompt_was_enhanced else prompt_parser.serialize_prompt_units("", original_prompts, multi_prompts_gen_type)
                 configs["alt_prompt"] = prompt_parser.serialize_prompt_blocks_with_prefix(alt_prompts, prompt_enhancer_chaining.originals_for_outputs(original_alt_prompts, len(alt_prompts))) if alt_prompt_was_enhanced else prompt_parser.serialize_prompt_units("", original_alt_prompts, alt_prompt_mode)
-                configs["generation_time"] = round(end_time-start_time)
+                configs["generation_time"] = round(elapsed_generation)
                 configs["creation_date"] = datetime.fromtimestamp(end_time).isoformat(timespec="seconds")
                 configs["creation_timestamp"] = int(end_time)
                 # if sample_is_image: configs["is_image"] = True
@@ -10051,7 +10091,7 @@ def _process_tasks(state):
             else:
                 set_generation_state(gen, process_status=None)
 
-    start_time = time.time()
+    start_time = generation_clock(gen)
     notification_run = notifications.start_queue(gen, len(queue))
 
     global gen_in_progress
@@ -10066,23 +10106,49 @@ def _process_tasks(state):
     com_stream = AsyncStream()
     send_cmd = com_stream.output_queue.push
 
+    def wait_start_resume():
+        """--paused: the reloaded queue waits for Resume before its first task, every task listed so that it can be moved or removed."""
+        global queue_paused_at_start
+        if not try_acquire_GPU_ressources(state, "pause", "Pause"):  # another process holds the GPU: the queue waits for it anyway
+            return
+        gen["resume"], queue_paused_at_start = False, True
+        try:
+            send_cmd("info", "Queue paused at start: arrange it, then click Resume")
+            send_cmd("status", "Queue paused at start: arrange it, then click Resume")
+            send_cmd("output", None)
+            while not gen.get("resume", False) and queue and not gen.get("abort", False) and not quitting_app:
+                time.sleep(0.5)
+        finally:
+            queue_paused_at_start = False
+            release_GPU_ressources(state, "pause")
+        send_cmd("output", None)
+
     def queue_worker_func():
         nonlocal gpu_acquired
+        from shared.deepy.prime_events import signal_task
+        from shared.utils.generation_state import paused_generation_clock
         gen["prompt_no"] = 0
         try:
+            if gen.pop("queue_start_paused", False):
+                with paused_generation_clock(gen):
+                    wait_start_resume()
             while len(queue) > 0 and not quitting_app:
-                paused_for_edit = False
-                while gen.get("queue_paused_for_edit", False):
-                    if not paused_for_edit:
+                if gen.get("queue_paused_for_edit", False):
+                    with paused_generation_clock(gen):
                         send_cmd("info", "Queue Paused until Current Task Edition is Done")
                         send_cmd("status", "Queue paused for editing...")
-                        send_cmd("output", None) 
-                        paused_for_edit = True
-                    time.sleep(0.5)
-                
-                if paused_for_edit:
+                        send_cmd("output", None)
+                        while gen.get("queue_paused_for_edit", False):
+                            time.sleep(0.5)
                     send_cmd("status", "Resuming queue processing...")
                     send_cmd("output", None)
+
+                if gen["prompt_no"] and (run := deepy_scheduler.between_tasks()) is not None:  # a scheduled Deepy run takes the GPU here; its own tasks come first
+                    with paused_generation_clock(gen):
+                        release_gen()
+                        gpu_acquired = False
+                        run.hold_queue(gen, lock, send_cmd)
+                    set_main_generation_running(state, True)
 
                 gen["prompt_no"] += 1
 
@@ -10091,6 +10157,7 @@ def _process_tasks(state):
                     if len(queue) > 0:
                         task = queue[0]
                         gen["api_active_queue_task"] = task
+                        signal_task(gen, task, "started")
 
                 if task is None:
                     break
@@ -10140,6 +10207,7 @@ def _process_tasks(state):
                     gen.pop("api_active_queue_task", None)
                     if success:
                         queue[:] = [item for item in queue if item['id'] != task_id]
+                    signal_task(gen, task, "cancelled" if abort else "completed" if success else "failed")
                 if abort:
                     notification_run.interrupt("Generation aborted by the user.", aborted=True)
                     send_cmd("status", "Video Generation Aborted")
@@ -10158,7 +10226,9 @@ def _process_tasks(state):
             send_cmd("error", f"Queue worker crashed: {e}")
         finally:
             with lock:
-                gen.pop("api_active_queue_task", None)
+                unfinished = gen.pop("api_active_queue_task", None)
+                if unfinished is not None:
+                    signal_task(gen, unfinished, "cancelled" if gen.get("abort") else "failed")
             send_cmd("worker_exit", None)
 
     async_run_in("generation", queue_worker_func)
@@ -10180,13 +10250,19 @@ def _process_tasks(state):
             queue.clear()
             try:
                 save_queue_if_crash = server_config.get("save_queue_if_crash", 1)
+                by_task = queue_task_files.enabled()  # the pending tasks keep their files for the next start; the error queue holds the failed task alone
+                if by_task:
+                    queue_task_files.keep_pending(global_queue_ref[1:])
+                    if len(global_queue_ref) > 1:
+                        print(f"The {len(global_queue_ref) - 1} pending task(s) are kept in {queue_task_files.folder}: they reload at the next start (--paused to arrange them first).")
                 if save_queue_if_crash and not quitting_app:  # the quit autosave already holds the queue
                     error_filename = AUTOSAVE_ERROR_FILENAME if save_queue_if_crash == 1 else get_available_filename("", AUTOSAVE_ERROR_FILENAME, f"_{datetime.now():%Y%m%d_%H%M%S}")
-                    if _save_queue_to_zip(global_queue_ref, error_filename):
-                        print(f"Error Queue autosaved successfully to {error_filename}")
+                    if _save_queue_to_zip(global_queue_ref[:1] if by_task else global_queue_ref, error_filename):
+                        saved_text = f"Error Queue autosaved successfully to {error_filename}" + (" (the failed task)" if by_task else "")
+                        print(saved_text)
                         from gradio.context import LocalContext
                         if LocalContext.blocks.get() is not None and LocalContext.event_id.get() is not None:
-                            gr.Info(f"Error Queue autosaved successfully to {error_filename}")
+                            gr.Info(saved_text)
                     else:
                         print("Autosave Error Queue failed.")
             except Exception as e:
@@ -10196,7 +10272,7 @@ def _process_tasks(state):
             gen["prompts_max"] = 0
             gen["prompt"] = ""
             set_generation_state(gen, status_display=False)
-            notifications.finish_queue(server_config, gen, notification_run, time.time() - start_time)
+            notifications.finish_queue(server_config, gen, notification_run, generation_clock(gen) - start_time)
             release_gen()
             raise gr.Error(data, print_exception= False, duration = 0)
         elif cmd == "status":
@@ -10234,7 +10310,7 @@ def _process_tasks(state):
 
     gen["prompts_max"] = 0
     gen["prompt"] = ""
-    end_time = time.time()
+    end_time = generation_clock(gen)
     if gen.get("abort", False):
         notification_run.interrupt("Generation aborted by the user.", aborted=True)
     if notification_run.interrupted:
@@ -10377,7 +10453,7 @@ def process_tasks_cli(queue, state):
     completed = 0
     skipped = 0
     failed = 0
-    start_time = time.time()
+    start_time = generation_clock(gen)
     notification_run = notifications.start_queue(gen, total_tasks)
 
     for task_idx, task in enumerate(queue):
@@ -10482,7 +10558,7 @@ def process_tasks_cli(queue, state):
 
     gen["queue"] = []
     release_ram_cache()  # the queue is done: the RAM a next generation of the same model would have reused goes back to the system
-    elapsed = time.time() - start_time
+    elapsed = generation_clock(gen) - start_time
     print(f"\n{'='*50}")
     summary = f"Queue completed: {completed}/{total_tasks} tasks in {format_time(elapsed)}"
     if skipped > 0:
@@ -11694,6 +11770,7 @@ def use_video_settings(state, input_file_list, choice, source):
             if PRESERVE_MEDIA_ON_SETTINGS_IMPORT and (current_settings := get_model_settings(state, model_type)) is not None:
                 defaults.update({key: current_settings[key] for key in ATTACHMENT_KEYS if key not in configs and key in current_settings})
             defaults.update(configs)
+            fix_settings(model_type, defaults)  # as a settings file: another model's inputs (a Start Image letter) cleaned for this one, older versions migrated
             defaults["model_type"] = model_type
             prompt = configs.get("prompt", "")
                         
@@ -11795,6 +11872,8 @@ def get_settings_from_file(state, file_path, allow_json, merge_with_defaults, sw
             merge_loras = profile_merge_loras
 
     current_model_type = get_state_model_type(state)
+    if current_model_type not in model_types:  # a system task (Media Flow, API post-processing): no model stands in for a file that names none
+        current_model_type = None
     convert_retired_model_type(configs)
     model_type = configs.get("model_type", None)
     if get_base_model_type(model_type) == None:
@@ -12158,6 +12237,8 @@ def save_inputs(
     inputs.pop("target")
     inputs.pop("image_mask_guide")
     cleaned_inputs = prepare_inputs_dict(target, inputs)
+    if target in ("state", "edit_state") and state.get("reference_edits"):
+        object_picker.retain_references(state, model_type, cleaned_inputs.get("image_refs"))
     if target == "settings":
         defaults_filename = get_settings_file_name(model_type)
 
@@ -12202,7 +12283,7 @@ def handle_queue_action(state, action_string):
 
             state["editing_task_id"] = task_id
 
-            if task_index == 1:
+            if task_index == (0 if queue_paused_at_start else 1):
                 gen["queue_paused_for_edit"] = True
                 gr.Info("Queue processing will pause after the current generation, as you are editing the next item to generate.")
 
@@ -12219,7 +12300,7 @@ def handle_queue_action(state, action_string):
         
     elif action == "remove":
         task_id_to_remove = int(params[0])
-        new_queue_data = remove_task(queue, task_id_to_remove)
+        new_queue_data = remove_task(queue, task_id_to_remove, gen)
         gen["prompts_max"] = gen.get("prompts_max", 0) - 1
         update_status(state)
         return new_queue_data, gr.Tabs(), gr.update(), gr.update()
@@ -13171,7 +13252,7 @@ release_deepy_vram = _deepy.release_vram
 
 
 def _deepy_runtime_deps():
-    return deepy_cli.DeepyCliDeps(controller=_deepy, get_server_config=lambda: server_config, get_gen_info=get_gen_info, get_settings_from_file=get_settings_from_file, load_queue_action=load_queue_action, validate_task=validate_task, generate_media=generate_media, default_model_type=transformer_type, callbacks=deepy_cli.DeepyCliCallbacks(handlers={"abort_generation": (lambda state, client_id: abort_generation(state, client_id, notify=False),), "format_media_info": (lambda path, settings: format_media_info(path, settings)[0],), "save_workspace_choice": (lambda workspace_id: update_config(server_config, server_config_filename, {"last_workspace_id": workspace_id}),)}))
+    return deepy_cli.DeepyCliDeps(controller=_deepy, queue_lock=lock, get_server_config=lambda: server_config, get_gen_info=get_gen_info, get_settings_from_file=get_settings_from_file, load_queue_action=load_queue_action, validate_task=validate_task, generate_media=generate_media, default_model_type=transformer_type, callbacks=deepy_cli.DeepyCliCallbacks(handlers={"abort_generation": (lambda state, client_id: abort_generation(state, client_id, notify=False),), "format_media_info": (lambda path, settings: format_media_info(path, settings)[0],), "save_workspace_choice": (lambda workspace_id: update_config(server_config, server_config_filename, {"last_workspace_id": workspace_id}),)}))
 
 
 
@@ -13337,12 +13418,15 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             v2i_switch_supported = model_def.get("v2i_switch_supported", False) and not image_outputs
             ti2v_2_2 = base_model_type in ["ti2v_2_2"]
             gallery_height = 350
-            def get_image_gallery(label ="", value = None, single_image_mode = False, visible = False, remove_selected_from_preview = False):
+            def get_image_gallery(label ="", value = None, single_image_mode = False, visible = False, reference_images = False):
                 with gr.Row(visible = visible) as gallery_row:
-                    gallery_classes = ("adv-media-gallery", "amg-remove-selected") if remove_selected_from_preview else ("adv-media-gallery",)
+                    gallery_classes = ("adv-media-gallery", "amg-reference-images") if reference_images else ("adv-media-gallery",)
                     gallery_amg = AdvancedMediaGallery(media_mode="image", height=gallery_height, columns=4, label=label, initial=value,
                                                        single_image_mode=single_image_mode, elem_classes=gallery_classes)
                     gallery_amg.mount(update_form=update_form)
+                    if reference_images and not update_form:
+                        with gallery_amg.container:
+                            magic_mask_uis.append(MagicMaskUI().render(reference_gallery=gallery_amg))
                 return gallery_row, gallery_amg.gallery, [gallery_row] + gallery_amg.get_toggable_elements()
 
             image_mode_value = ui_get("image_mode", 1 if image_outputs else 0 )
@@ -13591,7 +13675,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
 
                 video_prompt_type = gr.Text(value= video_prompt_type_value, visible= False)
 
-                image_guide = gr.Image(label= "Control Image", height = 800, type ="pil", visible= image_mode_value==1 and not video_guides_shown(model_def, image_mode_value) and "V" in video_prompt_type_value and ("U" in video_prompt_type_value or "A" not in video_prompt_type_value ) , value= ui_defaults.get("image_guide", None))
+                image_guide = gr.Image(label= "Control Image", height = 800, type ="pil", elem_classes=["wangp-control-image"], visible= image_mode_value==1 and not video_guides_shown(model_def, image_mode_value) and "V" in video_prompt_type_value and ("U" in video_prompt_type_value or "A" not in video_prompt_type_value ) , value= ui_defaults.get("image_guide", None))
                 video_guide_label = model_def.get("video_guide_label", "Control Video")
                 video_guide_value = ui_defaults.get("video_guide", None)
                 with gr.Column(elem_classes=["wangp-camera-anchor"]):
@@ -13615,14 +13699,17 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                         image_mask_guide_value["layers"] = [] if image_mask_value is None else [rgb_bw_to_rgba_mask(image_mask_value)]
 
                     with gr.Column(elem_classes=["wangp-magic-mask-anchor", "wangp-magic-mask-anchor--image-editor"]):
+                        object_picker_only = model_def.get("control_image_object_picker", False)
                         image_mask_guide = gr.ImageEditor(
-                            label="Control Image to be Inpainted" if image_mode_value == 2 else "Control Image and Mask",
+                            label="Control Image (click to select objects)" if object_picker_only else "Control Image to be Inpainted" if image_mode_value == 2 else "Control Image and Mask",
+                            elem_classes=["wangp-object-picker-only"] if object_picker_only else [],
                             value = image_mask_guide_value,
                             type='pil',
                             sources=["upload", "webcam"],
                             image_mode='RGB',
                             layers=False,
-                            brush=gr.Brush(colors=["#FFFFFF"], color_mode="fixed"),
+                            brush=False if object_picker_only else gr.Brush(colors=["#FFFFFF"], color_mode="fixed"),
+                            eraser=False if object_picker_only else None,
                             # fixed_canvas= True,
                             # width=800,
                             height=800,
@@ -13683,7 +13770,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
 
                 image_refs_single_image_mode = model_def.get("one_image_ref_needed", False) or ("I" in video_prompt_type_value and (model_def.get("one_image_ref_only_with_background", False) or not any_letters(video_prompt_type_value, "KF")) and model_def.get("one_image_ref_only", False))
                 image_refs_label = "Start Image" if hunyuan_video_avatar else ("Reference Image" if image_refs_single_image_mode else "Reference Images")  + (" (each Image will be associated to a Sliding Window)" if infinitetalk else "")
-                image_refs_row, image_refs, image_refs_extra = get_image_gallery(label= image_refs_label, value = ui_defaults.get("image_refs", None), visible= "I" in video_prompt_type_value, single_image_mode=image_refs_single_image_mode, remove_selected_from_preview=True)
+                image_refs_row, image_refs, image_refs_extra = get_image_gallery(label= image_refs_label, value = ui_defaults.get("image_refs", None), visible= "I" in video_prompt_type_value, single_image_mode=image_refs_single_image_mode, reference_images=True)
 
                 frames_positions = gr.Text(value=ui_get("frames_positions") , visible= "F" in video_prompt_type_value, scale = 2, label= "Positions of Injected Frames (1=first, L=window end, X=skip window; no position for other Image Refs)" )
                 image_refs_relative_size = setting_slider("image_refs_relative_size", visible="I" in video_prompt_type_value)
@@ -13697,6 +13784,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                         (background_removal_label, 1),
                     ],
                     value=0 if no_background_removal else ui_get("remove_background_images_ref"),
+                    interactive=True,
                     label="Automatic Removal of Background behind People or Objects in Reference Images", scale = 3, visible= "I" in video_prompt_type_value and not no_background_removal
                 )
 
@@ -14468,7 +14556,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     gr.Markdown("<B>You can override Transformer Compilation for this generation. Default uses the current Config choice.</B>")
                     compilation_override = gr.Dropdown(
                         choices=[("Default", "")] + compile_choices,
-                        value=_graph_compile(override_values.get("compilation", "")),
+                        value=override_values.get("compilation", ""),
                         label="Override Compilation"
                     )
 
@@ -14870,6 +14958,8 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 outputs=[modal_html_display, modal_container],
                 show_progress="hidden"
             )
+            from shared.gradio.gallery_snapshots import bind_input_images
+            bind_input_images(_deepy_hybrid, tab_id, image_guide, image_mask_guide, image_refs, _open_image_input)
             for magic_mask_ui in magic_mask_uis:
                 magic_mask_ui.mount(
                     state=state,
@@ -14883,6 +14973,9 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     acquire_gpu=lambda state_value, process_id, process_name: acquire_GPU_ressources(state_value, process_id, process_name, gr=gr),
                     release_gpu=release_GPU_ressources,
                     get_model_settings=get_current_model_settings,
+                    get_model_type=get_state_model_type, load_image=_open_image_input,
+                    color_inputs=[video_prompt_type, video_guide_outpainting_checkbox, *custom_setting_extra_inputs],
+                    resolve_color=reference_picker_color, background_removal=remove_background_images_ref,
                     get_model_def=lambda state_value: get_model_def(get_state_model_type(state_value)),
                     model_def=model_def,
                 )

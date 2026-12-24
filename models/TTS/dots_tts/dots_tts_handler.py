@@ -64,7 +64,7 @@ class family_handler:
             "group": "tts", "audio_only": True, "image_outputs": False, "sliding_window": False,
             "specialities": capabilities,
             "enabled_audio_lora": True, "device_explicit": True, "dtype": "bf16", "auto_quantize": False, "lm_decoder": True,
-            "profiles_dir": [base_model_type], "compile": False, "cuda_graphs": ["transformer", "text_encoder"],
+            "profiles_dir": [base_model_type], "cuda_graphs": ["transformer", "text_encoder"],
             "supports_early_stop": True, "temperature": False, "no_negative_prompt": True,
             "inference_steps": edit, "guidance_max_phases": int(edit), "embedded_guidance": False,
             "text_encoder_folder": ENCODER,

@@ -154,6 +154,9 @@ def install(mode="vmm", large_mb=256, chunk_mb=32, spill=False):
     lib.vmm_pool_live.restype = ctypes.c_int64
     lib.vmm_in_pool.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_ulonglong, ctypes.c_ulonglong)
     lib.vmm_in_pool.restype = ctypes.c_int
+    if hasattr(lib, "vmm_adopt_input"):
+        lib.vmm_adopt_input.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_ulonglong, ctypes.c_ulonglong, ctypes.c_void_p)
+        lib.vmm_adopt_input.restype = ctypes.c_int
     lib.vmm_storage_shared.argtypes = (ctypes.c_void_p, ctypes.c_int)
     lib.vmm_storage_shared.restype = ctypes.c_int
     lib.vmm_long_lived.argtypes = (ctypes.c_int,)
@@ -375,14 +378,21 @@ def save_pool(pool, device=None):
     count = _lib.vmm_pool_blocks(device, *pool, None, None, 0)
     addresses, sizes = (ctypes.c_ulonglong * count)(), (ctypes.c_int64 * count)()
     count = _lib.vmm_pool_blocks(device, *pool, addresses, sizes, count)
-    return [(address, torch.as_tensor(_DeviceMemory(address, size), device=torch.device("cuda", device)).cpu()) for address, size in zip(addresses[:count], sizes[:count]) if size > 0]
+    saved = [(address, torch.empty(size, device="cpu", dtype=torch.uint8)) for address, size in zip(addresses[:count], sizes[:count]) if size > 0]
+    _copy_pool(saved, device, to_ram=True)
+    return saved
 
 
 def restore_pool(saved, device=None):
     """Copies the contents save_pool took back to their allocations, on the current stream."""
+    _copy_pool(saved, device, to_ram=False)
+
+
+def _copy_pool(saved, device, to_ram):
+    from .. import transfer
     device = torch.device("cuda", _device_index(device))
-    for address, contents in saved:
-        torch.as_tensor(_DeviceMemory(address, contents.numel()), device=device).copy_(contents)
+    pairs = [(torch.as_tensor(_DeviceMemory(address, contents.numel()), device=device), contents) for address, contents in saved]
+    transfer.pause_copy(pairs, to_ram=to_ram)
 
 
 def _held_pointer(tensor):
@@ -415,7 +425,8 @@ def suspend_pool(pool, device=None):
 
 def resume_pool(pool, device=None):
     """A suspended graph pool gets VRAM again at the addresses of its graphs (after the recoveries of an allocation), on the current stream; an
-    allocation to the pool resumes it as well. False when VRAM has no room for it."""
+    allocation to the pool resumes it as well. False when VRAM has no room for it, or when the pool was released while suspended (its last
+    allocation freed and no graph using it: its addresses are gone, so contents saved before cannot be restored)."""
     device = _device_index(device)
     return active != "vmm" or bool(_lib.vmm_pool_resume(device, *pool, torch.cuda.current_stream(device).cuda_stream))
 
@@ -438,6 +449,15 @@ def trim_pool(pool, device=None):
 def in_pool(tensor, pool):
     """Whether the storage of tensor is an allocation of this graph pool."""
     return bool(_lib.vmm_in_pool(tensor.untyped_storage().data_ptr(), tensor.device.index, *pool))
+
+
+def _adopt_input(tensor, pool):
+    """Move an exclusive, whole VMM allocation to a new graph input at its original address."""
+    adopt = getattr(_lib, "vmm_adopt_input", None)
+    if adopt is None:
+        return False
+    return bool(adopt(tensor.data_ptr(), tensor.numel() * tensor.element_size(), tensor.device.index,
+                      *pool, torch.cuda.current_stream(tensor.device).cuda_stream))
 
 
 def in_graph_warmup():

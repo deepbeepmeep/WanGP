@@ -198,7 +198,7 @@ def _apply_cuda_settings(argv, config_filename, torch):
     from mmgp import diagnostics
     if debug_mb > 0 or diagnostics.enabled or "--offload-diagnostics" in argv:
         diagnostics.enable()
-        print("[MMGP] Offload diagnostics include CUDA graphs, VRAM and reference cycles at model release in <outputs>/offload_diagnostics")
+        print("[MMGP] Offload diagnostics include CUDA graphs, idle graph memory with VMM, VRAM and reference cycles at model release in <outputs>/offload_diagnostics")
     stack_bytes = int(os.environ.get("WANGP_CUDA_STACK_BYTES", CUDA_STACK_BYTES))
     if stack_bytes > 0:
         torch.zeros(1, device="cuda")  # creates the context, made current in this thread
@@ -215,14 +215,15 @@ def write_vram_debug_report(output_dir, label):
     from mmgp import diagnostics
     label = label or "generation"  # Postprocessing jobs can run without a model type.
     stamp = time.strftime('%Y-%m-%d-%Hh%Mm%Ss')
+    vram_report = None
     if _vram_debug:
         from mmgp.allocator import debug
         path = os.path.join(output_dir, "vram_debug", f"{stamp}_{label}.json")
-        debug.report(path)
+        vram_report = debug.report(path)
         debug.reset()
         print(f"[VRAM debug] Report: {path} (summary: {os.path.splitext(path)[0]}.md)")
     if diagnostics.enabled:
-        lines, flags = diagnostics.report(label)
+        lines, flags = diagnostics.report(label, vram_report=vram_report)
         path = os.path.join(output_dir, "offload_diagnostics", f"{stamp}_{label}.md")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as file:

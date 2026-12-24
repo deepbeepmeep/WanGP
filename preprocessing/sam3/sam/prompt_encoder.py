@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
@@ -210,7 +211,7 @@ class PositionEmbeddingRandom(nn.Module):
             scale = 1.0
         self.register_buffer(
             "positional_encoding_gaussian_matrix",
-            scale * torch.randn((2, num_pos_feats)),
+            torch.empty(2, num_pos_feats).normal_().mul_(scale),
         )
 
     def _pe_encoding(self, coords: torch.Tensor) -> torch.Tensor:

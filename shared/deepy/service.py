@@ -53,10 +53,13 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
         self._plugin_job = None
         self._plugin_gallery = None
         self._followed_plugin_sessions = {}
+        self.user_message_at = self.user_generation_at = time.monotonic()  # scheduled runs leave the user a quiet time after these
         self._last_plugin_chat = None
         self._plugin_waiters = deque()
+        self._pending = {}
         self._request_states = {}
         deps.controller.request_listener = self._plugin_request_event
+        deps.controller.event_service = self
         self.forms = FormRegistry(self.publish)
         self.forms.register('deepy-web', self._settings_form()['values'], read=lambda: self._settings_form()['values'], scope=lambda: self._session.chat_session_id, lock=self._mutation_lock)
 
@@ -76,6 +79,19 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
             self._events.append({"id": self._revision, "type": kind, "data": data})
             self._condition.notify_all()
 
+    def show_pending(self, source, rows):
+        """What will wake Deepy, listed in its chat window. source: who keeps this list. rows: [{title, due_at, waits}]."""
+        with self._condition:
+            known = self._pending.pop(source, [])
+            if rows:
+                self._pending[source] = rows
+            if rows != known:
+                self.publish("pending", self.pending_view())
+
+    def pending_view(self):
+        with self._condition:
+            return sorted((row for rows in self._pending.values() for row in rows), key=lambda row: row["due_at"] or float("inf"))
+
     def publish_error(self, error):
         self.publish('error', error_payload(error))
 
@@ -86,7 +102,7 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
         # A plugin conversation is live, but never a saved session the user can resume or delete.
         return {"sessions": sessions, "active_session_id": preview.session_id if preview else session.storage_session_id,
                 "active_session_title": preview.title if preview else session.storage_title,
-                "plugin_session": bool(preview or session.plugin_agent_id), "multi_session": self._deps.controller.multi_session_enabled()}
+                "plugin_session": bool(preview or session.plugin_agent_id), "scheduled_run": not preview and session.plugin_publisher is not None, "multi_session": self._deps.controller.multi_session_enabled()}
 
     def chat_snapshot(self):
         # A window can open while Deepy is changing hands. Read the transcript and its title together.
@@ -103,7 +119,7 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
         with self._mutation_lock:
             gallery, workspaces = self.gallery_snapshot(), self.workspace_snapshot()
             conversation = self.chat_snapshot()
-        return {"cursor": cursor, "instance": self._instance_id, "display_settings": self.display_settings(), **conversation, "gallery": gallery, "workspaces": workspaces, "progress": progress, "busy": busy, "restoration": self._restoration, "deepy_type": self._deps.controller.get_deepy_type()}
+        return {"cursor": cursor, "instance": self._instance_id, "display_settings": self.display_settings(), **conversation, "gallery": gallery, "workspaces": workspaces, "progress": progress, "busy": busy, "pending": self.pending_view(), "restoration": self._restoration, "deepy_type": self._deps.controller.get_deepy_type()}
 
     def events_after(self, cursor, timeout=15, instance=None):
         # Counter values can overlap after a restart. A cursor only belongs to
@@ -163,6 +179,8 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
     @contextmanager
     def _submission_slot(self, plugin_job):
         """A UI request to a yielding job belongs in the user's restored session. Let the job restore it outside the lock."""
+        if plugin_job is None:
+            self.user_message_at = time.monotonic()
         while True:
             with self._mutation_lock:
                 active = self._plugin_job
@@ -276,9 +294,27 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
         if self._restoration is not None and self._restoration["pending"]:
             raise DeepyBusy(f"{self._restoration['text']}. Wait for restoration to finish.")
 
+    def offer_event_report(self, events):
+        from shared.deepy.config import DEEPY_TYPE_PRIME
+        with self._mutation_lock:
+            session = self._session
+            controller = self._deps.controller
+            if (self._closing or session.chat_epoch != events.epoch or session is not events.queue.session
+                    or getattr(session.prime_toolbox, "_prime_queue", None) is not events.queue
+                    or controller.get_deepy_type() != DEEPY_TYPE_PRIME):
+                events.close()
+                return True
+            if (self._plugin_job or session.plugin_agent_id or self._restoration_submissions
+                    or self._restoration and self._restoration["pending"] or not controller.is_available()):
+                return False
+            if controller.workspace_host is not None and controller.workspace_host.deepy_workspace_id() != getattr(events.queue.api, "_workspace_id", None):
+                events.close()
+                return True
+            return controller.offer_event_report(self._state, session, events)
+
     def _run_generation_command(self, data):
         # The running worker owns the lock through finalization. Only admit
-        # its replacement here. Never start or join another generation worker.
+        # submissions here. Never start or join another generation worker.
         gen = self._state["gen"]
         summon = gen.get("deepy_summon")
         if summon and summon.submission is not None and summon.submission is gen.get("inline_queue"):
@@ -331,6 +367,11 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
         if action in {"delete", "rename"} and self._plugin_job is not None:
             raise DeepyBusy(f"{self._plugin_job.owner} is using Deepy. Change conversation once it finishes.")
         controller = self._deps.controller
+        if action == "stop_run":
+            from shared.deepy import scheduler
+            if (current := scheduler.current()) is not None:
+                current.stop_run()
+            return self.snapshot()
         if action == "abort":
             with self._mutation_lock:
                 if self.generation_running and not self._generation_aborting:
@@ -511,6 +552,9 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
         with self._condition:
             self._closing = True
             self._condition.notify_all()
+        queue = getattr(self._session.prime_toolbox, "_prime_queue", None)
+        if queue and queue.events:
+            queue.events.close()
         session_store.flush_session(self._session)
         if close_contexts := getattr(self._deps.controller, "close_contexts", None):
             close_contexts(self._session)

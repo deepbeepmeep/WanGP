@@ -1,6 +1,5 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
-"""Add a snapshot of the 3D viewer or of a world being explored to the image gallery, so that the view can feed image and video models,
-and the video of a world exploration to the video gallery."""
+"""Save input images, snapshots and world explorations in the active gallery workspace."""
 import base64
 import binascii
 import io
@@ -8,10 +7,12 @@ import json
 from pathlib import Path
 
 import gradio as gr
-from PIL import Image
+from PIL import Image, ImageOps
 
+from shared.gradio.gallery import get_list
 from shared.utils.audio_video import save_image_metadata
-from shared.utils.gallery_sources import MESH, WORLD
+from shared.utils.gallery_sources import MESH, VIDEO, WORLD
+from shared.utils.utils import rgb_bw_to_rgba_mask
 
 _PNG_PREFIX = "data:image/png;base64,"
 _MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
@@ -40,32 +41,84 @@ def add_snapshot(service, payload):
         # A rendered view, not a generation: the settings of the source do not apply to it, only a comment names its source
         # (the WanGP type keeps this metadata when the gallery reads it back from the file)
         metadata = {'type': f'WanGP DeepBeepMeep - {label}', 'comments': f'Snapshot of "{Path(source).name}"'}
-        deps = service._deps.controller._deps
-        name = f'{Path(source).stem}_snapshot.png'
-        # Exclusive creation keeps WanGP's naming policy safe against another writer.
-        while True:
-            output = Path(deps.get_output_filepath(name, True, False))
-            output.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                writer = output.open('xb')
-                break
-            except FileExistsError:
-                continue
+        with image:
+            return _save_gallery_image(service, image, f'{Path(source).stem}_snapshot.png', metadata)
+
+
+def _save_gallery_image(service, image, name, metadata, *, select=False):
+    """Called under the workspace lock. Viewer snapshots keep their source selected."""
+    gen = service._state['gen']
+    deps = service._deps.controller._deps
+    # Exclusive creation keeps WanGP's naming policy safe against another writer.
+    while True:
+        output = Path(deps.get_output_filepath(name, True, False))
+        output.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with writer:
-                image.save(writer, format='PNG')
-            if not save_image_metadata(str(output), metadata):
-                raise OSError('Could not save snapshot metadata.')
-        except Exception:
-            output.unlink(missing_ok=True)
-            raise
-        finally:
-            image.close()
-        deps.record_file_metadata(str(output), metadata, True, False, gen, notify_generation=False, write_metadata=False, record_notification=False)
-        gen['last_selected'] = False
-        service.save_workspace()
-        service.host_changed()
-        return output
+            writer = output.open('xb')
+            break
+        except FileExistsError:
+            continue
+    try:
+        with writer:
+            image.save(writer, format='PNG')
+        if not save_image_metadata(str(output), metadata):
+            raise OSError('Could not save image metadata.')
+    except Exception:
+        output.unlink(missing_ok=True)
+        raise
+    deps.record_file_metadata(str(output), metadata, True, False, gen, notify_generation=False, write_metadata=False, record_notification=False)
+    if select:
+        # Keep the new image in the visible window even when the gallery is full.
+        gen.update(current_gallery_source=VIDEO.id, selected=len(gen[VIDEO.files_key]) - 1, selected_video_time=None)
+    gen['last_selected'] = select
+    service.save_workspace()
+    service.host_changed()
+    return output
+
+
+def _input_image(kind, value, index, load_image):
+    if kind == "reference":
+        items = get_list(value or [])
+        if not isinstance(index, int) or not 0 <= index < len(items):
+            raise ValueError("Select a reference image first.")
+        # Read the actual gallery file. The thumbnail and the preview can both be downscaled.
+        return ImageOps.exif_transpose(load_image(items[index]))
+    if kind == "editor":
+        background = (value or {}).get("background")
+        if background is None:
+            raise ValueError("Choose a control image first.")
+        # Cached Magic Mask layers are RGBA. A brush edit can return an RGB
+        # mask, with black standing for the transparent part of the layer.
+        image = background.convert("RGBA")
+        for layer in value.get("layers") or ():
+            image.alpha_composite(rgb_bw_to_rgba_mask(layer))
+        return image
+    if value is None:
+        raise ValueError("Choose a control image first.")
+    return value.copy()
+
+
+def bind_input_images(service, tab_id, control, editor, references, load_image):
+    def bind(kind, component, label):
+        request = gr.Textbox(visible=False, elem_id=f"wangp-gallery-add-{tab_id}-{kind}")
+
+        def add(payload, value):
+            try:
+                data = json.loads(payload)
+                with _input_image(kind, value, data.get("index"), load_image) as image, service._mutation_lock:
+                    if data.get("workspace") != service.workspace_id:
+                        raise ValueError("The workspace changed. Please try again.")
+                    metadata = {"type": f"WanGP DeepBeepMeep - {label}", "comments": label}
+                    output = _save_gallery_image(service, image, label.replace(" ", "_") + ".png", metadata, select=True)
+            except (ValueError, OSError) as error:
+                raise gr.Error(str(error), print_exception=False) from error
+            gr.Info(f"Added {output.name} to the Image Gallery.")
+
+        request.input(add, inputs=[request, component], outputs=None, show_progress="hidden", api_name=False, trigger_mode="multiple")
+
+    bind("control", control, "Control Image")
+    bind("editor", editor, "Control Image")
+    bind("reference", references, "Reference Image")
 
 
 def add_exploration_video(service, world_path, frames, fps, moves):

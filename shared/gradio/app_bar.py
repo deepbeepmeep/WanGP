@@ -6,6 +6,8 @@ from pathlib import Path
 from threading import Lock
 
 import gradio as gr
+from shared.deepy import publications
+from shared.deepy.config import DEEPY_ENABLED_KEY, DEEPY_TYPE_DEFAULT, DEEPY_TYPE_KEY, DEEPY_TYPE_PRIME, deepy_mode_from_config
 from shared.gradio.app_icons import icon
 from shared.utils.bundled_apps import FEATURED_APPS, VISITED_KEY, review_featured_app, visit_featured_app
 from shared.utils.plugins import plugin_navigation
@@ -56,6 +58,8 @@ class AppBar:
                 tab.select(fn=self._visit, inputs=[gr.State(pid)], outputs=[self.visited], queue=False, show_progress="hidden")
         self.root = gr.context.get_blocks_context().root_block
         self.component.value = self.render()
+        self.root.head += ASSETS.joinpath("app_bar_christmas.html").read_text(encoding="utf-8")
+        self.root.head += f'<script>{ASSETS.joinpath("app_bar_christmas.js").read_text(encoding="utf-8")}</script>'
         self.root.head += f'<script>{ASSETS.joinpath("app_bar.js").read_text(encoding="utf-8")}</script>'
         self.root.load(fn=None, js="() => {" + ASSETS.joinpath("app_navigation.js").read_text(encoding="utf-8") + "window.WanGPAppBar.refresh(); }")
         self.route.change(fn=None, inputs=[self.route], js="(value) => window.WanGPAppBar.commitRoute(value)")
@@ -99,10 +103,10 @@ class AppBar:
             pid, target, label = entry["plugin"], entry["id"], entry["label"]
             if pid in ("models_manager", "about") or (pid in FEATURED_APPS and pid not in enabled):
                 continue
-            utility = pid in ("configuration", "plugin_manager", "guides")
+            utility = pid in ("configuration", "plugin_manager", "guides", "publications")
             label = {"plugin_manager": "Apps & PlugIn Manager", "guides": "Infos"}.get(pid, label)
-            tooltip = {"configuration": "Configuration — application settings", "plugin_manager": "Apps & PlugIn Manager", "guides": "Infos — guides and About"}.get(pid, label)
-            shortcut = {"configuration": "C", "plugin_manager": "P", "guides": "I"}.get(pid)
+            tooltip = {"publications": "Deepy Jobs — schedule jobs and read what Deepy published", "configuration": "Configuration — application settings", "plugin_manager": "Apps & PlugIn Manager", "guides": "Infos — guides and About"}.get(pid, label)
+            shortcut = {"publications": "J", "configuration": "C", "plugin_manager": "P", "guides": "I"}.get(pid)
             hint = f' data-tooltip="{escape(tooltip, quote=True)} [Alt+{shortcut}]" aria-keyshortcuts="Alt+{shortcut}"' if shortcut else f' title="{escape(tooltip, quote=True)}"'
             svg = entry["icon"] or icon("apps" if pid == "plugin_manager" else pid)
             new = pid in FEATURED_APPS and pid not in visited
@@ -111,6 +115,11 @@ class AppBar:
             navigation = entry['navigation']
             navigation_data = f' data-app-url="{escape(navigation.path, quote=True)}" data-app-fullscreen="{str(navigation.fullscreen).lower()}" data-app-panel="{escape(entry["panel"], quote=True)}"' if navigation else ''
             initial_state = "" if entry["visible"] else " hidden"
+            if pid == "publications":
+                prime = deepy_mode_from_config(self.config.get(DEEPY_ENABLED_KEY, 0), self.config.get(DEEPY_TYPE_KEY, DEEPY_TYPE_DEFAULT)) == DEEPY_TYPE_PRIME
+                unread = publications.library().unread() if prime else 0
+                badge = f'<span class="app-bar-count"{"" if unread else " hidden"}>{unread}</span>'
+                initial_state = "" if prime else ' hidden data-app-off="true"'
             if target == self.tabs.selected:
                 initial_state += ' aria-current="page"'
             button = f'<button type="button" class="app-bar-link{" app-bar-utility" if utility else ""}" data-app-route="{escape(target, quote=True)}" data-app-plugin="{escape(pid, quote=True)}" data-app-intro-pending="{str(intro_pending).lower()}"{navigation_data}{initial_state} aria-label="{escape(label, quote=True)}"{hint}>{svg}<span class="app-bar-label" data-label="{escape(label, quote=True)}"><span>{escape(label)}</span></span>{badge}</button>'

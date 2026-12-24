@@ -1,3 +1,4 @@
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from collections import defaultdict
 from functools import reduce
 from typing import Dict
@@ -23,7 +24,6 @@ from ..perflib.compile import (
 )
 from ..perflib.masks_ops import mask_iou, masks_to_boxes as perf_masks_to_boxes
 from torch import Tensor
-from torchvision.ops import masks_to_boxes
 from tqdm.auto import tqdm
 
 logger = get_logger(__name__)
@@ -40,7 +40,7 @@ from ..model.data_misc import (
     NestedTensor,
 )
 from ..model.geometry_encoders import Prompt
-from ..model.io_utils import load_resource_as_video_frames
+from ..model.io_utils import FrameBatch, VideoFrames, load_resource_as_video_frames
 
 
 def recursive_to(data, *args, **kwargs):
@@ -109,7 +109,7 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
         # 1) img_batch
         num_frames = len(images)
         device = inference_state["device"]
-        img_batch = NestedTensor(tensors=images, mask=None)
+        img_batch = images if isinstance(images, VideoFrames) else NestedTensor(tensors=images, mask=None)
 
         # 2) find_text_batch
         # "<text placeholder>" will be replaced by the actual text prompt when adding prompts
@@ -215,15 +215,26 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
     ):
         # Initialize inference state (inlined from Sam3DemoMixin.init_state)
         video_loader_type = "cv2" if use_cv2 else "ffmpeg"
-        images, orig_height, orig_width = load_resource_as_video_frames(
-            resource_path=resource_path,
-            image_size=self.image_size,
-            offload_video_to_cpu=offload_video_to_cpu,
-            img_mean=self.image_mean,
-            img_std=self.image_std,
-            async_loading_frames=async_loading_frames,
-            video_loader_type=video_loader_type,
-        )
+        if isinstance(resource_path, VideoFrames):
+            images = resource_path
+            orig_height, orig_width = images.original_size
+        elif (
+            isinstance(resource_path, list) and offload_video_to_cpu
+            and get_accelerator_device().type == "cuda"
+            and VideoFrames.supports(self.image_mean, self.image_std)
+        ):
+            orig_width, orig_height = resource_path[0].size
+            images = VideoFrames.from_images(resource_path, self.image_size)
+        else:
+            images, orig_height, orig_width = load_resource_as_video_frames(
+                resource_path=resource_path,
+                image_size=self.image_size,
+                offload_video_to_cpu=offload_video_to_cpu,
+                img_mean=self.image_mean,
+                img_std=self.image_std,
+                async_loading_frames=async_loading_frames,
+                video_loader_type=video_loader_type,
+            )
         inference_state = {}
         inference_state["image_size"] = self.image_size
         inference_state["num_frames"] = len(images)
@@ -240,7 +251,7 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
         inference_state["tracker_metadata"] = {}
         inference_state["feature_cache"] = {}
         inference_state["cached_frame_outputs"] = {}
-        inference_state["is_image_only"] = is_image_type(resource_path)
+        inference_state["is_image_only"] = len(images) == 1 if isinstance(resource_path, VideoFrames) else is_image_type(resource_path)
         return inference_state
 
     def reset_state(self, inference_state):
@@ -630,6 +641,7 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
             orig_vid_height=inference_state["orig_height"],
             orig_vid_width=inference_state["orig_width"],
             is_image_only=inference_state["is_image_only"],
+            mask_preview=inference_state.get("mask_preview", False),
         )
         # update inference state
         inference_state["sam2_inference_states"] = tracker_states_local_new
@@ -716,29 +728,31 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
                 keep &= ~torch.isin(out_obj_ids, obj_ids_to_hide_t)
 
             # slice those valid entries from the original outputs
-            keep_idx = torch.nonzero(keep, as_tuple=True)[0]
-            keep_idx_gpu = keep_idx.pin_memory().to(
-                device=out_binary_masks.device, non_blocking=True
-            )
+            if not keep.all():
+                keep_idx = torch.nonzero(keep, as_tuple=True)[0]
+                out_obj_ids = out_obj_ids[keep_idx]
+                out_probs = out_probs[keep_idx]
+                out_sam2_probs = out_sam2_probs[keep_idx]
+                out_binary_masks = out_binary_masks[keep_idx.to(out_binary_masks.device)]
 
-            out_obj_ids = torch.index_select(out_obj_ids, 0, keep_idx)
-            out_probs = torch.index_select(out_probs, 0, keep_idx)
-            out_sam2_probs = torch.index_select(out_sam2_probs, 0, keep_idx)
-            out_binary_masks = torch.index_select(out_binary_masks, 0, keep_idx_gpu)
-
-            if perflib.is_enabled:
+            if inference_state.get("mask_preview"):
+                out_boxes_xyxy = None
+            elif perflib.is_enabled:
                 out_boxes_xyxy = perf_masks_to_boxes(
                     out_binary_masks, out_obj_ids.tolist()
                 )
             else:
+                from torchvision.ops import masks_to_boxes
+
                 out_boxes_xyxy = masks_to_boxes(out_binary_masks)
 
-            out_boxes_xywh = box_xyxy_to_xywh(out_boxes_xyxy)  # convert to xywh format
-            # normalize boxes
-            out_boxes_xywh[..., 0] /= W_video
-            out_boxes_xywh[..., 1] /= H_video
-            out_boxes_xywh[..., 2] /= W_video
-            out_boxes_xywh[..., 3] /= H_video
+            if out_boxes_xyxy is not None:
+                out_boxes_xywh = box_xyxy_to_xywh(out_boxes_xyxy)  # convert to xywh format
+                # normalize boxes
+                out_boxes_xywh[..., 0] /= W_video
+                out_boxes_xywh[..., 1] /= H_video
+                out_boxes_xywh[..., 2] /= W_video
+                out_boxes_xywh[..., 3] /= H_video
 
         # apply non-overlapping constraints on the existing masklets
         if out_binary_masks.shape[0] > 1:
@@ -750,6 +764,9 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
                     background_value=0,
                 ).squeeze(1)
             ) > 0
+
+        if inference_state.get("mask_preview"):
+            return {"out_obj_ids": out_obj_ids.numpy(), "out_binary_masks": out_binary_masks.cpu().numpy()}
 
         prod_outputs = {}
         if self.running_in_prod:
@@ -967,6 +984,8 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
                 kept_masks, kept_obj_ids_for_perf.tolist()
             )
         else:
+            from torchvision.ops import masks_to_boxes
+
             kept_boxes_xyxy = masks_to_boxes(kept_masks)
 
         kept_boxes_xywh = box_xyxy_to_xywh(kept_boxes_xyxy)
@@ -1244,6 +1263,10 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
     def _build_sam2_output(
         self, inference_state, frame_idx, refined_obj_id_to_mask=None
     ):
+        if not inference_state.get("cache_frame_outputs", True):
+            # No previous masks to merge. Filter on the GPU and transfer
+            # only the final masks in _postprocess_output.
+            return refined_obj_id_to_mask or {}
         if frame_idx not in inference_state["cached_frame_outputs"]:
             if refined_obj_id_to_mask is None:
                 return {}
@@ -2394,7 +2417,7 @@ class Sam3MultiplexTrackingWithInteractivity(Sam3MultiplexTracking):
         for frame_idx in tqdm(processing_order):
             # run SAM2 propagation
             if propagation_type == "propagation_partial":
-                self._prepare_backbone_feats(inference_state, frame_idx, reverse)
+                self._prepare_backbone_feats(inference_state, frame_idx, reverse, interactive=False)
                 obj_ids_local, low_res_masks_local, sam2_scores_local = (
                     self._propogate_tracker_one_frame_local_gpu(
                         tracker_states_local,
@@ -2697,9 +2720,45 @@ class Sam3MultiplexTrackingWithInteractivity(Sam3MultiplexTracking):
         ]
         return states
 
-    def _prepare_backbone_feats(self, inference_state, frame_idx, reverse):
+    def _prepare_backbone_feats(self, inference_state, frame_idx, reverse, *, interactive=True):
         input_batch = inference_state["input_batch"]
         feature_cache = inference_state["feature_cache"]
+        if self.is_multiplex:
+            # SAM2 points and partial propagation consume only tracker features.
+            # Do not run text grounding or object detection on a dummy prompt.
+            feature_cache.pop(frame_idx + (1 if reverse else -1), None)
+            # Propagation receives no new points. A later click on a tracked
+            # frame must rebuild its missing interactive features.
+            if frame_idx not in feature_cache or (interactive and "interactive" not in feature_cache[frame_idx][1]):
+                frames = input_batch.img_batch
+                shared = frames.shared_point_features if isinstance(frames, VideoFrames) else None
+                if shared is not None:
+                    # Independent point tracks advance in step. Only share the
+                    # current frame's read-only features, never tracker memory.
+                    if frame_idx in shared and (not interactive or "interactive" in shared[frame_idx][1]):
+                        feature_cache[frame_idx] = shared[frame_idx]
+                        return
+                    shared.clear()
+                if isinstance(frames, VideoFrames):
+                    image = FrameBatch(frames, frame_idx, frame_idx + 1, self.device, "points")
+                else:
+                    image = frames[frame_idx].unsqueeze(0).to(device=self.device, dtype=torch.float32)
+                features = self.detector.backbone.forward_image(
+                    image, need_sam3_out=False, need_interactive_out=interactive,
+                    need_propagation_out=not inference_state.get("mask_preview", False),
+                )
+                backbone_cache = {}
+                for _, key, decoder in self._tracker_heads():
+                    if key not in features:
+                        continue
+                    head = features[key]
+                    levels = [x.tensors.to(torch.bfloat16) for x in head["backbone_fpn"]]
+                    backbone_cache[key] = self._tracker_features(decoder, levels, head["vision_pos_enc"])
+                feature_cache[frame_idx] = (frames[frame_idx], backbone_cache)
+                if shared is not None:
+                    shared[frame_idx] = feature_cache[frame_idx]
+            return
+
         num_frames = inference_state["num_frames"]
         geometric_prompt = (
             inference_state["constants"]["empty_geometric_prompt"]
@@ -2974,6 +3033,15 @@ class Sam3MultiplexTrackingWithInteractivity(Sam3MultiplexTracking):
                     fill_holes=True,
                     remove_sprinkles=True,
                 )
+
+            if inference_state.get("mask_preview"):
+                # Every preview click supplies its complete point history and
+                # starts a new object. No temporal memory or boxes are needed.
+                mask = (video_res_masks[obj_ids.index(obj_id)] > 0).cpu().numpy()
+                ids = np.asarray([obj_id], dtype=np.int64)
+                if not mask.any():
+                    mask, ids = mask[:0], ids[:0]
+                return frame_idx, {"out_binary_masks": mask, "out_obj_ids": ids}
 
             # TODO: will this cause issue when user switching to refine another object?
             # Since the mem encoder has already run for the current input points?

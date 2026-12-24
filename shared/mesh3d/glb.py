@@ -48,11 +48,11 @@ def _pack_glb(gltf: dict, chunks: bytes) -> bytes:
 
 class _GltfWriter:
     """Accumulates the binary buffer and the glTF objects of one GLB file: one node, mesh, primitive and material per
-    added Mesh, all nodes in the default scene."""
+    added Mesh, all nodes in the default scene (those without parent as its roots)."""
 
     def __init__(self, image_format: str):
         self.image_format, self.parts, self.size = image_format, [], 0
-        self.gltf = {"nodes": [], "meshes": [], "materials": [], "images": [], "textures": [], "animations": [], "bufferViews": [], "accessors": []}
+        self.gltf = {"nodes": [], "meshes": [], "materials": [], "images": [], "textures": [], "skins": [], "animations": [], "bufferViews": [], "accessors": []}
 
     def view(self, data: bytes, target: int | None = None) -> int:
         if pad := -self.size % 4:
@@ -66,7 +66,7 @@ class _GltfWriter:
     def accessor(self, array: np.ndarray, target: int | None, bounds: bool = False) -> int:
         array = np.ascontiguousarray(array, dtype=array.dtype.newbyteorder("<"))
         accessor = {"bufferView": self.view(array.tobytes(), target), "componentType": COMPONENT_TYPES[np.dtype(array.dtype.type)],
-                    "count": len(array), "type": "SCALAR" if array.ndim == 1 else f"VEC{array.shape[1]}"}
+                    "count": len(array), "type": "SCALAR" if array.ndim == 1 else "MAT4" if array.shape[1] == 16 else f"VEC{array.shape[1]}"}
         if bounds:
             accessor |= {"min": np.atleast_1d(array.min(0)).tolist(), "max": np.atleast_1d(array.max(0)).tolist()}
         self.gltf["accessors"].append(accessor)
@@ -117,8 +117,9 @@ class _GltfWriter:
         return primitive
 
     def glb(self, extras: dict | None) -> bytes:
+        children = {child for node in self.gltf["nodes"] for child in node.get("children", ())}
         gltf = {"asset": {"version": "2.0", "generator": "WanGP mesh3d"} | ({"extras": extras} if extras else {}),
-                "scene": 0, "scenes": [{"nodes": list(range(len(self.gltf["nodes"])))}]}
+                "scene": 0, "scenes": [{"nodes": [index for index in range(len(self.gltf["nodes"])) if index not in children]}]}
         for key, value in self.gltf.items():
             if key == "images" and value:
                 gltf["samplers"] = [{"magFilter": 9729, "minFilter": 9987}]
@@ -140,13 +141,21 @@ def mesh_to_glb(mesh: Mesh, *, image_format: str = "png", extras: dict | None = 
     return writer.glb(extras)
 
 
-def meshes_to_glb(parts: list[Mesh], names: list[str] | None = None, *, image_format: str = "png", extras: dict | None = None) -> bytes:
+def meshes_to_glb(parts: list[Mesh], names: list[str] | None = None, *, image_format: str = "png", extras: dict | None = None,
+                  node_extras: list[dict] | None = None, files: dict[str, dict[str, bytes]] | None = None) -> bytes:
     """Multi-part GLB: one node, mesh and material per part (each part keeps its own textures and colours), named
     names[i] or part_0, part_1, ... All parts share the scene's coordinate frame (no node transforms). glb_to_mesh
     merges them back into one Mesh."""
     writer = _GltfWriter(image_format)
     for i, part in enumerate(parts):
         writer.add_mesh(part, names[i] if names else f"part_{i}")
+        if node_extras is not None:
+            writer.gltf["nodes"][-1]["extras"] = node_extras[i]
+    if files:
+        # Same buffer-view convention as glb_add_files, without copying the complete mesh a second time.
+        extras = dict(extras or {})
+        for key, items in files.items():
+            extras[key] = {role: [writer.view(content)] for role, content in items.items()}
     return writer.glb(extras)
 
 
@@ -175,6 +184,52 @@ def animated_mesh_to_glb(mesh: Mesh, vertex_frames: torch.Tensor, fps: float, *,
     weights = writer.accessor(np.eye(count, dtype=np.float32).reshape(-1), None)
     writer.gltf["animations"].append({"name": "animation", "samplers": [{"input": times, "output": weights, "interpolation": "LINEAR"}],
                                       "channels": [{"sampler": 0, "target": {"node": 0, "path": "weights"}}]})
+    return writer.glb(extras)
+
+
+def _rotation_quaternions(rotations: np.ndarray) -> np.ndarray:
+    """Quaternions (x, y, z, w) [F, J, 4] of rotation matrices [F, J, 3, 3], their sign continuous from frame to frame."""
+    m = rotations.astype(np.float64)
+    x, y, z = m[..., 0, 0], m[..., 1, 1], m[..., 2, 2]
+    xy, xz, yz = m[..., 0, 1] + m[..., 1, 0], m[..., 0, 2] + m[..., 2, 0], m[..., 1, 2] + m[..., 2, 1]
+    xw, yw, zw = m[..., 2, 1] - m[..., 1, 2], m[..., 0, 2] - m[..., 2, 0], m[..., 1, 0] - m[..., 0, 1]
+    # Each row of 4 q q^T is a multiple of q: the one with the largest diagonal element is the most precise
+    rows = np.stack([1 + x - y - z, xy, xz, xw, xy, 1 - x + y - z, yz, yw, xz, yz, 1 - x - y + z, zw, xw, yw, zw, 1 + x + y + z], -1).reshape(*x.shape, 4, 4)
+    largest = np.diagonal(rows, axis1=-2, axis2=-1).argmax(-1)
+    q = np.take_along_axis(rows, largest[..., None, None], -2)[..., 0, :]
+    q /= np.linalg.norm(q, axis=-1, keepdims=True)
+    flips = np.where((q[1:] * q[:-1]).sum(-1, keepdims=True) < 0, -1.0, 1.0)
+    q[1:] *= np.cumprod(flips, axis=0)
+    return q
+
+
+def skinned_mesh_to_glb(mesh: Mesh, joints: torch.Tensor, weights: torch.Tensor, rest: torch.Tensor, positions: torch.Tensor, rotations: torch.Tensor, fps: float,
+                        *, image_format: str = "png", extras: dict | None = None) -> bytes:
+    """Animated GLB of a mesh moved by joints (linear blend skinning): each vertex follows the 4 joints [V, 4] with weights [V, 4] (rows
+    of sum 1); rest [J, 3] are the joint positions in the rest pose, mesh.vertices; positions [F, J, 3] and rotations [F, J, 3, 3] (from the
+    rest pose) those of each frame, in the mesh's space. The joints are free, all children of one node, and keyed at every frame (frame i at
+    i / fps, linear in between), so the file grows with joints x frames, not with vertices x frames as animated_mesh_to_glb."""
+    writer = _GltfWriter(image_format)
+    primitive = writer.add_mesh(mesh)
+    primitive["attributes"] |= {"JOINTS_0": writer.accessor(_numpy(joints, np.uint16), ARRAY_BUFFER), "WEIGHTS_0": writer.accessor(_numpy(weights, np.float32), ARRAY_BUFFER)}
+    rest, count, frames = _numpy(rest, np.float32), len(rest), len(positions)
+    root = len(writer.gltf["nodes"])
+    nodes = range(root + 1, root + 1 + count)
+    writer.gltf["nodes"] += [{"name": "joints", "children": list(nodes)}] + [{"name": f"joint_{i}", "translation": position.tolist()} for i, position in enumerate(rest)]
+    binds = np.tile(np.eye(4, dtype=np.float32), (count, 1, 1))
+    binds[:, 3, :3] = -rest  # column-major: the translation is the last row
+    writer.gltf["skins"].append({"joints": list(nodes), "skeleton": root, "inverseBindMatrices": writer.accessor(binds.reshape(-1, 16), None)})
+    writer.gltf["nodes"][0]["skin"] = 0
+    times = writer.accessor(np.arange(frames, dtype=np.float32) / np.float32(fps), None, bounds=True)
+    samplers, channels = [], []
+    for path, kind, track in (("translation", "VEC3", _numpy(positions, np.float32)), ("rotation", "VEC4", _rotation_quaternions(_numpy(rotations, np.float32)))):
+        track = np.ascontiguousarray(track.transpose(1, 0, 2), dtype="<f4")
+        view = writer.view(track.tobytes())
+        for i, node in enumerate(nodes):
+            writer.gltf["accessors"].append({"bufferView": view, "byteOffset": i * track[0].nbytes, "componentType": 5126, "count": frames, "type": kind})
+            channels.append({"sampler": len(samplers), "target": {"node": node, "path": path}})
+            samplers.append({"input": times, "output": len(writer.gltf["accessors"]) - 1, "interpolation": "LINEAR"})
+    writer.gltf["animations"].append({"name": "animation", "samplers": samplers, "channels": channels})
     return writer.glb(extras)
 
 

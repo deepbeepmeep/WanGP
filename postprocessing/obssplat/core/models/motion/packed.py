@@ -73,7 +73,7 @@ def _direction(
     idx_bt = tl.program_id(1)
     clip = idx_bt // T
     t = idx_bt % T
-    n = idx_bt + B * T if BACK else idx_bt
+    n = idx_bt
     area: tl.constexpr = H * W
     step: tl.constexpr = -1 if BACK else 1
     edge = t - 1 if BACK else t
@@ -190,6 +190,11 @@ def pack_motion(
     consistency: bool,
     aligned: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _pack_motion(feat, fwd, bwd, alpha, beta, scale, consistency, aligned)
+
+
+def _pack_motion(feat, fwd, bwd, alpha, beta, scale, consistency, aligned, project=None):
+    """Optionally consume one direction at a time with the first motion convolution."""
     b, t, c, h, w = feat.shape
     if (
         c != 64
@@ -204,59 +209,29 @@ def pack_motion(
     # Keep 136 logical channels. Align pixel starts to 64 bytes when the
     # downstream convolution reads 32-channel TMA strips.
     pitch = 160 if aligned else 136
-    x = feat.new_empty((2 * b * t, h, w, pitch))
+    x = feat.new_empty((2 if project is None else 1, b * t, h, w, pitch))
     f = fwd.new_empty((2, b * t, 2, h, w))
     e = fwd.new_empty((2, b * t, h, w))
     c = torch.empty_like(e)
     fwd_c, bwd_c = fwd.contiguous(), bwd.contiguous()
     fs = feat.stride()
     grid = (triton.cdiv(h * w, 32), b * t)
+    projected = []
     with torch.cuda.device(feat.device):
-        _direction[grid](
-            feat,
-            fwd_c,
-            bwd_c,
-            alpha,
-            beta,
-            x,
-            f,
-            e,
-            c,
-            b,
-            t,
-            h,
-            w,
-            *fs,
-            scale,
-            consistency,
-            False,
-            32,
-            pitch,
-            enable_fp_fusion=False,
-        )
-        _direction[grid](
-            feat,
-            bwd_c,
-            fwd_c,
-            alpha,
-            beta,
-            x,
-            f,
-            e,
-            c,
-            b,
-            t,
-            h,
-            w,
-            *fs,
-            scale,
-            consistency,
-            True,
-            32,
-            pitch,
-            enable_fp_fusion=False,
-        )
-    return x[..., :136].permute(0, 3, 1, 2), f, e, c
+        for i, (src, dst) in enumerate(((fwd_c, bwd_c), (bwd_c, fwd_c))):
+            slot = i if project is None else 0
+            _direction[grid](
+                feat, src, dst, alpha, beta, x[slot], f[i], e[i], c[i],
+                b, t, h, w, *fs, scale, consistency, bool(i), 32, pitch, enable_fp_fusion=False,
+            )
+            if project is not None:
+                # The second launch reuses private storage on the same stream.
+                torch.autograd.graph.increment_version(x)
+                projected.append(project(x[slot, ..., :136].permute(0, 3, 1, 2), 0))
+    if project is None:
+        return x.flatten(0, 1)[..., :136].permute(0, 3, 1, 2), f, e, c
+    del x
+    return torch.cat(projected), f, e, c
 
 
 @pack_motion.register_fake

@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
@@ -35,27 +36,24 @@ class PositionEmbeddingSine(nn.Module):
         self.scale = scale
 
         self.cache = {}
-        # Precompute positional encodings under `precompute_resolution` to fill the cache
-        # and avoid symbolic shape tracing errors in torch.compile in PyTorch 2.4 nightly.
+        # Each coordinate depends on one axis only. Precompute the same
+        # strides using two small tables instead of full H x W x C grids.
         if precompute_resolution is not None:
-            # We precompute pos enc for all strides used by both DualViTDetNeck and
-            # TriViTDetNeck (scale_factors 4.0, 2.0, 1.0, 0.5 applied to backbone
-            # output at stride 14 from 1008px input → 72x72).
-            precompute_sizes = [
-                (int(precompute_resolution // 3.5), int(precompute_resolution // 3.5)),
-                (precompute_resolution // 4, precompute_resolution // 4),
-                (int(precompute_resolution // 7), int(precompute_resolution // 7)),
-                (precompute_resolution // 8, precompute_resolution // 8),
-                (int(precompute_resolution // 14), int(precompute_resolution // 14)),
-                (precompute_resolution // 16, precompute_resolution // 16),
-                (int(precompute_resolution // 28), int(precompute_resolution // 28)),
-                (precompute_resolution // 32, precompute_resolution // 32),
-            ]
-            for size in precompute_sizes:
-                tensors = torch.zeros((1, 1) + size, device="cpu")
-                self.forward(tensors)
-                # further clone and detach it in the cache (just to be safe)
-                self.cache[size] = self.cache[size].clone().detach()
+            for stride in (3.5, 4, 7, 8, 14, 16, 28, 32):
+                self._axis(int(precompute_resolution // stride), torch.device("cpu"))
+
+    def _axis(self, length, device):
+        if length not in self.cache:
+            positions = torch.arange(1, length + 1, dtype=torch.float32, device=device)
+            if self.normalize:
+                positions = positions / (positions[-1:] + 1e-6) * self.scale
+            dim_t = torch.arange(self.num_pos_feats, dtype=torch.float32, device=device)
+            dim_t = self.temperature ** (2 * (dim_t // 2) / self.num_pos_feats)
+            angles = positions[:, None] / dim_t
+            self.cache[length] = torch.stack(
+                (angles[:, 0::2].sin(), angles[:, 1::2].cos()), dim=2
+            ).flatten(1)
+        return self.cache[length].to(device=device)
 
     def _encode_xy(self, x, y):
         # The positions are expected to be normalized
@@ -95,38 +93,8 @@ class PositionEmbeddingSine(nn.Module):
 
     @torch.no_grad()
     def forward(self, x):
-        cache_key = None
-        cache_key = (x.shape[-2], x.shape[-1])
-        if cache_key in self.cache:
-            return self.cache[cache_key].to(device=x.device)[None].repeat(x.shape[0], 1, 1, 1)
-        y_embed = (
-            torch.arange(1, x.shape[-2] + 1, dtype=torch.float32, device=x.device)
-            .view(1, -1, 1)
-            .repeat(x.shape[0], 1, x.shape[-1])
-        )
-        x_embed = (
-            torch.arange(1, x.shape[-1] + 1, dtype=torch.float32, device=x.device)
-            .view(1, 1, -1)
-            .repeat(x.shape[0], x.shape[-2], 1)
-        )
-
-        if self.normalize:
-            eps = 1e-6
-            y_embed = y_embed / (y_embed[:, -1:, :] + eps) * self.scale
-            x_embed = x_embed / (x_embed[:, :, -1:] + eps) * self.scale
-
-        dim_t = torch.arange(self.num_pos_feats, dtype=torch.float32, device=x.device)
-        dim_t = self.temperature ** (2 * (dim_t // 2) / self.num_pos_feats)
-
-        pos_x = x_embed[:, :, :, None] / dim_t
-        pos_y = y_embed[:, :, :, None] / dim_t
-        pos_x = torch.stack(
-            (pos_x[:, :, :, 0::2].sin(), pos_x[:, :, :, 1::2].cos()), dim=4
-        ).flatten(3)
-        pos_y = torch.stack(
-            (pos_y[:, :, :, 0::2].sin(), pos_y[:, :, :, 1::2].cos()), dim=4
-        ).flatten(3)
-        pos = torch.cat((pos_y, pos_x), dim=3).permute(0, 3, 1, 2)
-        if cache_key is not None:
-            self.cache[cache_key] = pos[0]
-        return pos
+        batch, _, height, width = x.shape
+        y = self._axis(height, x.device)
+        x_axis = y if height == width else self._axis(width, x.device)
+        grid = torch.cat((y[:, None].expand(-1, width, -1), x_axis[None].expand(height, -1, -1)), dim=-1)
+        return grid.permute(2, 0, 1).expand(batch, -1, -1, -1)

@@ -14,14 +14,13 @@ def settings(run, config):
     from shared.prompt_enhancer.assets import TERNARY_MODELS
     from shared.remote_llm.config import (DEEPY_ENGINE_CHOICES, ENGINE_INKLING2_MINI, ENGINE_QWEN38_27B,
                                           ENGINE_QWEN38_FLASH_NEXT, ENGINE_QWEN4_35B_A3B, is_remote_engine)
-    engine, _, weights, context, kv, (method, tokens), edit = cfg.engine_key(config)
+    engine, _, weights, context, kv, (method, tokens), edit, keep = cfg.engine_key(config)
     if is_remote_engine(engine):
         run.record("Deepy", Engine="Remote", Provider=engine)
         return engine
     model = next((label.partition(" (")[0] for label, key in DEEPY_ENGINE_CHOICES if key == engine), engine)
     if engine == ENGINE_QWEN38_27B:
         model = TERNARY_MODELS.get(weights, model)
-    keep = cfg.deepy_reserved_ram(config)
     options = {
         "KV caches kept": cfg.normalize_deepy_kept_kv_caches(config.get(cfg.DEEPY_KEPT_KV_CACHES_KEY)),
         "Fast context reading": bool(config.get(cfg.DEEPY_FAST_CONTEXT_READING_KEY, False)),
@@ -387,13 +386,13 @@ def benchmark(run, service, override=None, label="Deepy", hardware=True):
         if not service._deps.controller.is_available():
             run.finding("Deepy skipped", "Local Deepy Prime is unavailable. Check the engine settings.")
             return
-        engine, _, quantization, context, kv, (method, _), _ = engine_key(config)
+        engine, _, quantization, context, kv, (method, _), _, keep = engine_key(config)
         rate = _workload(run, service, label, run.full and hardware, hardware)
     if run.full and hardware and method != "disabled" and run.details[label]["Speculation loaded"]:
         from .config import PRIME_ENHANCER_IDS
         from shared.remote_llm.config import local_enhancer_id
         if local_enhancer_id(engine, fallback=0) in PRIME_ENHANCER_IDS:
-            with engine_scope(LocalEngine(engine, quantization, context, "disabled")):
+            with engine_scope(LocalEngine(engine, quantization, context, "disabled", reserved_ram=keep)):
                 plain = _workload(run, service, "Without speculation", False, False)
             if plain and rate:
                 run.finding("Speculative decoding comparison", f"Same short prompt, warm decode. Configured {rate} tokens/s, "

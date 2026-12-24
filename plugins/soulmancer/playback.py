@@ -216,7 +216,7 @@ class Playback:
                     else:
                         self._revert(aid, line)
                     run = session.runs.get(aid)
-                    if run is not None and run.stream_id == line["stream"]:
+                    if run is not None:  # also one started since this line: the page has left the stream it was showing
                         run.feed.clear()
                         run.feed.rest()
                         folder = session.session_dir / "recordings" / line["run"]

@@ -19,6 +19,11 @@ class _ObsSplatChunks(SystemUpsamplerProcessHandler):
     max_chunk_frames = 20
     minimum_requested_frames = 1
 
+    def open_chunk_session(self):
+        from .core.history import FeatureHistory
+
+        return FeatureHistory()
+
 
 SPATIAL_CHUNKS = _ObsSplatChunks(SPATIAL, SPATIAL, False, "ObsSplat Spatial Upsampling")
 TEMPORAL_CHUNKS = _ObsSplatChunks(TEMPORAL, TEMPORAL, True, "ObsSplat Temporal Upsampling")

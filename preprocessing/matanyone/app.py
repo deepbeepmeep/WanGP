@@ -2,10 +2,8 @@ import sys
 
 import os
 import json
-import re
 import gc
 import time
-from contextlib import nullcontext
 # import ffmpeg
 import imageio
 from PIL import Image
@@ -25,7 +23,8 @@ from mmgp import offload
 from shared.utils import files_locator as fl 
 from shared.utils.utils import truncate_for_filesystem, sanitize_file_name, process_images_multithread, calculate_new_dimensions, get_default_workers
 from shared.utils.process_locks import acquire_GPU_ressources, release_GPU_ressources, any_GPU_process_running
-from preprocessing.sam3.logger import get_logger
+from preprocessing.sam3 import masks as sam3_masks
+from shared.magic_mask import parse_keywords
 
 from functools import wraps
 import inspect
@@ -37,7 +36,6 @@ def set_image_encoder_patch():  # segment_anything (with matplotlib) loads when 
     from .tools.base_segmenter import set_image_encoder_patch as patch
     patch()
 
-logger = get_logger(__name__)
 
 
 def mask_action(fn):
@@ -71,9 +69,6 @@ bfloat16_supported = False
 PlugIn = None
 server_config_ref = None
 loaded_matanyone_version = None
-sam3_predictor = None
-sam3_click_session = None
-SAM3_MATANYONE_FILL_HOLE_AREA = 2
 MATANYONE_MASK_TYPE_CHOICES = [
     ("Grey with Alpha (used by WanGP)", "wangp"),
     ("Matted Video", "greenscreen"),
@@ -94,6 +89,7 @@ import copy
 GPU_process_was_running = False
 def acquire_GPU(state):
     global GPU_process_was_running
+    sam3_masks.interrupt_warmup()
     GPU_process_was_running = any_GPU_process_running(state, "matanyone")
     acquire_GPU_ressources(state, "matanyone", "MatAnyone", gr= gr)
 def release_GPU(state):
@@ -200,129 +196,6 @@ def _matanyone_mask_output_button_update():
     return gr.update(value=_matanyone_mask_output_button_label())
 
 
-def _ensure_sam3_predictor():
-    global sam3_predictor, loaded_matanyone_version, model_loaded
-    if sam3_predictor is None:
-        ensure_selected_matanyone_assets(server_config_ref)
-        from preprocessing.sam3.preprocessor import load_sam3_mask_predictor
-
-        sam3_predictor = load_sam3_mask_predictor(include_text_encoder=False, postprocess_batch_size=1, use_batched_grounding=True, manual_model_loading=True)
-        sam3_predictor.load_model_to_gpu()
-        loaded_matanyone_version = MATANYONE_SAM3
-        model_loaded = True
-    return sam3_predictor
-
-
-def _sam3_load_model_to_gpu():
-    if sam3_predictor is not None and hasattr(sam3_predictor, "load_model_to_gpu"):
-        sam3_predictor.load_model_to_gpu()
-
-
-def _sam3_start_session(video_state, start_frame=0, end_frame=None, cache_frame_outputs=True):
-    predictor = _ensure_sam3_predictor()
-    _sam3_load_model_to_gpu()
-    frames = [Image.fromarray(frame) for frame in video_state["origin_images"][start_frame:end_frame]]
-    response = predictor.handle_request({"type": "start_session", "resource_path": frames, "offload_video_to_cpu": False, "cache_frame_outputs": cache_frame_outputs})
-    return response["session_id"]
-
-
-def _sam3_start_frame_session(frame):
-    predictor = _ensure_sam3_predictor()
-    _sam3_load_model_to_gpu()
-    response = predictor.handle_request({"type": "start_session", "resource_path": [Image.fromarray(frame)], "offload_video_to_cpu": False})
-    return response["session_id"]
-
-
-def _sam3_close_session(session_id):
-    if sam3_predictor is not None and session_id is not None:
-        sam3_predictor.handle_request({"type": "close_session", "session_id": session_id})
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-
-def _sam3_close_click_session():
-    global sam3_click_session
-    if sam3_click_session is not None:
-        _sam3_close_session(sam3_click_session["session_id"])
-        sam3_click_session = None
-
-
-def _sam3_get_click_session(video_state, frame_idx):
-    global sam3_click_session
-    frame = video_state["origin_images"][frame_idx]
-    frame_identity = id(frame)
-    if sam3_click_session is None or sam3_click_session["frame_idx"] != frame_idx or sam3_click_session["frame_identity"] != frame_identity:
-        _sam3_close_click_session()
-        sam3_click_session = {
-            "frame_idx": frame_idx,
-            "frame_identity": frame_identity,
-            "session_id": _sam3_start_frame_session(frame),
-        }
-    return sam3_click_session["session_id"]
-
-
-def _to_numpy(value):
-    if torch.is_tensor(value):
-        return value.detach().cpu().numpy()
-    return np.asarray(value)
-
-
-def _sam3_autocast_context():
-    if torch.cuda.is_available():
-        return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-    return nullcontext()
-
-
-def _sam3_bf16_prompt_payload(value):
-    if torch.is_tensor(value):
-        return value.to(dtype=torch.bfloat16) if value.is_floating_point() else value
-    if isinstance(value, dict):
-        return {key: _sam3_bf16_prompt_payload(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_sam3_bf16_prompt_payload(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_sam3_bf16_prompt_payload(item) for item in value)
-    return value
-
-
-def _sam3_points_payload(points):
-    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
-    return torch.as_tensor(points, dtype=dtype)
-
-
-def _sam3_labels_payload(labels):
-    return torch.as_tensor(labels, dtype=torch.int32)
-
-
-def _sam3_outputs_to_mask(outputs, height, width, obj_ids=None, fill_hole_area=0):
-    if outputs is None or "out_binary_masks" not in outputs:
-        return np.zeros((height, width), dtype=np.uint8)
-    masks = _to_numpy(outputs["out_binary_masks"])
-    if masks.size == 0:
-        return np.zeros((height, width), dtype=np.uint8)
-    if masks.ndim == 2:
-        masks = masks[None, :, :]
-    elif masks.ndim == 4 and masks.shape[1] == 1:
-        masks = masks[:, 0]
-    elif masks.ndim > 3:
-        masks = masks.reshape((-1, *masks.shape[-2:]))
-    if obj_ids is not None:
-        out_obj_ids = _to_numpy(outputs.get("out_obj_ids", np.arange(masks.shape[0])))
-        keep = np.isin(out_obj_ids, np.asarray(list(obj_ids)))
-        masks = masks[keep]
-        if masks.size == 0:
-            return np.zeros((height, width), dtype=np.uint8)
-    if masks.shape[-2:] != (height, width):
-        masks = np.stack([cv2.resize(mask.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST) for mask in masks], axis=0)
-    mask = masks.astype(bool).any(axis=0)
-    if fill_hole_area > 0:
-        from preprocessing.sam3.preprocessor import fill_sam3_binary_mask_holes
-
-        mask = fill_sam3_binary_mask_holes(mask, fill_hole_area)
-    return mask.astype(np.uint8)
-
-
 def _paint_sam3_mask(image, mask, points=None, labels=None, mask_color=3):
     painted = mask_painter(image, mask.astype("uint8"), mask_color=mask_color) if np.any(mask) else image.copy()
     if points is not None and labels is not None:
@@ -337,58 +210,6 @@ def _paint_sam3_mask(image, mask, points=None, labels=None, mask_color=3):
         if np.any(labels < 1):
             painted = point_painter(painted, points[labels < 1], 50, 0.9, 15, 2, 5)
     return Image.fromarray(painted)
-
-
-def _parse_sam3_keywords(keyword_text):
-    return [keyword.strip() for keyword in re.split(r"[\n,;]+", keyword_text or "") if keyword.strip()]
-
-
-def _sam3_relative_points(points, width, height):
-    points = np.asarray(points, dtype=np.float32).copy()
-    if points.size == 0:
-        return points.reshape(0, 2).tolist()
-    points[:, 0] = np.clip(points[:, 0], 0, width - 1) / max(width - 1, 1)
-    points[:, 1] = np.clip(points[:, 1], 0, height - 1) / max(height - 1, 1)
-    return points.tolist()
-
-
-def _sam3_preview_point_mask(video_state, frame_idx, points, labels):
-    frame = video_state["origin_images"][frame_idx]
-    height, width = frame.shape[:2]
-    session_id = _sam3_get_click_session(video_state, frame_idx)
-    from preprocessing.sam3.preprocessor import encode_sam3_keyword_prompts
-
-    preencoded = _sam3_bf16_prompt_payload(encode_sam3_keyword_prompts(["<text placeholder>"], keep_text_encoder_loaded=True)["<text placeholder>"])
-    with _sam3_autocast_context():
-        result = sam3_predictor.handle_request({
-            "type": "add_prompt",
-            "session_id": session_id,
-            # This preview session contains only the selected source frame, so its local index is 0.
-            "frame_index": 0,
-            "points": _sam3_points_payload(_sam3_relative_points(points, width, height)),
-            "point_labels": _sam3_labels_payload(labels),
-            "obj_id": 1,
-            "rel_coordinates": True,
-            "clear_old_points": True,
-            "preencoded_text_outputs": preencoded,
-        })
-    return _sam3_outputs_to_mask(result["outputs"], height, width, fill_hole_area=SAM3_MATANYONE_FILL_HOLE_AREA)
-
-
-def _sam3_preview_keyword_mask(video_state, frame_idx, keyword):
-    frame = video_state["origin_images"][frame_idx]
-    height, width = frame.shape[:2]
-    session_id = _sam3_start_frame_session(frame)
-    try:
-        from preprocessing.sam3.preprocessor import encode_sam3_keyword_prompts
-
-        preencoded = _sam3_bf16_prompt_payload(encode_sam3_keyword_prompts([keyword], keep_text_encoder_loaded=True)[keyword])
-        # This preview session contains only the selected source frame, so its local index is 0.
-        with _sam3_autocast_context():
-            result = sam3_predictor.handle_request({"type": "add_prompt", "session_id": session_id, "frame_index": 0, "text": keyword, "preencoded_text_outputs": preencoded})
-        return _sam3_outputs_to_mask(result["outputs"], height, width, fill_hole_area=SAM3_MATANYONE_FILL_HOLE_AREA)
-    finally:
-        _sam3_close_session(session_id)
 
 
 def _selected_sam3_prompts(interactive_state, mask_dropdown):
@@ -410,99 +231,11 @@ def _selected_sam3_prompts(interactive_state, mask_dropdown):
     return selected
 
 
-def _sam3_propagate_keywords(video_state, keyword_prompts, start_frame, end_frame):
-    frames = video_state["origin_images"][start_frame:end_frame]
-    if len(keyword_prompts) == 0 or len(frames) == 0:
-        return []
-
-    _sam3_close_click_session()
-    from preprocessing.sam3.preprocessor import encode_sam3_keyword_prompts
-
-    alpha = [np.zeros((*frames[0].shape[:2], 1), dtype=np.uint8) for _ in frames]
-    video_pil = [Image.fromarray(frame) for frame in frames]
-    keywords = sorted({prompt["keyword"] for prompt in keyword_prompts})
-    logger.info("SAM3 encoding keywords before propagation: %s", ", ".join(f"'{keyword}'" for keyword in keywords))
-    preencoded_prompts = encode_sam3_keyword_prompts(keywords, keep_text_encoder_loaded=True)
-    for prompt in keyword_prompts:
-        local_frame_idx = prompt["frame_idx"] - start_frame
-        if local_frame_idx < 0 or local_frame_idx >= len(frames):
-            continue
-        session_id = None
-        try:
-            logger.info("SAM3 keyword currently being processed: '%s'", prompt["keyword"])
-            preencoded = _sam3_bf16_prompt_payload(preencoded_prompts[prompt["keyword"]])
-            _sam3_load_model_to_gpu()
-            response = _ensure_sam3_predictor().handle_request({"type": "start_session", "resource_path": video_pil, "offload_video_to_cpu": False, "cache_frame_outputs": False})
-            session_id = response["session_id"]
-            with _sam3_autocast_context():
-                sam3_predictor.handle_request({"type": "add_prompt", "session_id": session_id, "frame_index": local_frame_idx, "text": prompt["keyword"], "preencoded_text_outputs": preencoded})
-                for result in sam3_predictor.handle_stream_request({
-                    "type": "propagate_in_video",
-                    "session_id": session_id,
-                    "propagation_direction": "forward",
-                    "start_frame_index": local_frame_idx,
-                    "max_frame_num_to_track": len(frames) - local_frame_idx,
-                }):
-                    frame_idx = result["frame_index"]
-                    if local_frame_idx <= frame_idx < len(frames):
-                        alpha[frame_idx][:, :, 0] |= _sam3_outputs_to_mask(result["outputs"], *frames[frame_idx].shape[:2], fill_hole_area=SAM3_MATANYONE_FILL_HOLE_AREA) * 255
-        finally:
-            _sam3_close_session(session_id)
-    return alpha
-
-
 def _sam3_propagate_prompts(video_state, prompts, start_frame, end_frame):
     frames = video_state["origin_images"][start_frame:end_frame]
-    height, width = frames[0].shape[:2]
-    alpha = [np.zeros((height, width, 1), dtype=np.uint8) for _ in range(end_frame - start_frame)]
-    point_prompts = [prompt for prompt in prompts if prompt.get("type") == "points"]
-    keyword_prompts = [prompt for prompt in prompts if prompt.get("type") == "keyword"]
-
-    _sam3_close_click_session()
-    if point_prompts:
-        session_id = _sam3_start_session(video_state, start_frame, end_frame, cache_frame_outputs=False)
-        try:
-            from preprocessing.sam3.preprocessor import encode_sam3_keyword_prompts
-
-            point_preencoded = _sam3_bf16_prompt_payload(encode_sam3_keyword_prompts(["<text placeholder>"], keep_text_encoder_loaded=True)["<text placeholder>"])
-            has_point_prompt = False
-            for obj_id, prompt in enumerate(point_prompts, start=1):
-                prompt_frame = video_state["origin_images"][prompt["frame_idx"]]
-                prompt_height, prompt_width = prompt_frame.shape[:2]
-                local_frame_idx = prompt["frame_idx"] - start_frame
-                if local_frame_idx < 0 or local_frame_idx >= len(frames):
-                    continue
-                has_point_prompt = True
-                with _sam3_autocast_context():
-                    sam3_predictor.handle_request({
-                        "type": "add_prompt",
-                        "session_id": session_id,
-                        "frame_index": local_frame_idx,
-                        "points": _sam3_points_payload(prompt.get("relative_points", _sam3_relative_points(prompt["points"], prompt_width, prompt_height))),
-                        "point_labels": _sam3_labels_payload(prompt["labels"]),
-                        "obj_id": obj_id,
-                        "rel_coordinates": True,
-                        "clear_old_points": True,
-                        "preencoded_text_outputs": point_preencoded,
-                    })
-            if has_point_prompt:
-                with _sam3_autocast_context():
-                    for result in sam3_predictor.handle_stream_request({
-                        "type": "propagate_in_video",
-                        "session_id": session_id,
-                        "propagation_direction": "forward",
-                        "start_frame_index": 0,
-                        "max_frame_num_to_track": end_frame - start_frame,
-                    }):
-                        frame_idx = result["frame_index"]
-                        if 0 <= frame_idx < len(frames):
-                            alpha[frame_idx][:, :, 0] |= _sam3_outputs_to_mask(result["outputs"], height, width, fill_hole_area=SAM3_MATANYONE_FILL_HOLE_AREA) * 255
-        finally:
-            _sam3_close_session(session_id)
-
-    for index, mask in enumerate(_sam3_propagate_keywords(video_state, keyword_prompts, start_frame, end_frame)):
-        alpha[index] |= mask
-    return alpha
+    prompts = [p for p in prompts if start_frame <= p["frame_idx"] < start_frame + len(frames)]
+    masks = sam3_masks.track(frames, prompts, start_frame=start_frame, both_directions=False, group_points=True)
+    return list(masks[..., None].astype(np.uint8) * 255)
 
 
 @mask_action
@@ -541,17 +274,16 @@ def get_frames_from_image(state, image_input, image_state, new_dim):
         }
         
     image_info = "Image Name: N/A,\nFPS: N/A,\nTotal Frames: {},\nImage Size:{}".format(len(frames), image_size)
-    acquire_GPU(state)
-    if is_sam3_selected():
-        _sam3_close_click_session()
-        _ensure_sam3_predictor()
-    else:
-        set_image_encoder_patch()
-        select_SAM(state)
-        model.samcontroler.sam_controler.reset_image()
-        model.samcontroler.sam_controler.set_image(image_state["origin_images"][0])
-    torch.cuda.empty_cache()
-    release_GPU(state)
+    if not is_sam3_selected():
+        acquire_GPU(state)
+        try:
+            set_image_encoder_patch()
+            select_SAM(state)
+            model.samcontroler.sam_controler.reset_image()
+            model.samcontroler.sam_controler.set_image(image_state["origin_images"][0])
+            torch.cuda.empty_cache()
+        finally:
+            release_GPU(state)
 
     return image_state, gr.update(interactive=False), image_info, image_state["origin_images"][0], \
                         gr.update(visible=True, maximum=10, value=10), gr.update(visible=False, maximum=len(frames), value=len(frames)), \
@@ -643,17 +375,17 @@ def get_frames_from_video(state, video_input, video_state, new_dim):
         "new_dim": new_dim,
         }
     video_info = "Video Name: {},\nFPS: {},\nTotal Frames: {},\nImage Size:{}".format(video_state["video_name"], round(video_state["fps"], 0), len(frames), image_size)
-    acquire_GPU(state)
-    if is_sam3_selected():
-        _sam3_close_click_session()
-        _ensure_sam3_predictor()
-    else:
-        set_image_encoder_patch()
-        select_SAM(state)
-        model.samcontroler.sam_controler.reset_image()
-        model.samcontroler.sam_controler.set_image(video_state["origin_images"][0])
-    torch.cuda.empty_cache()    
-    release_GPU(state)
+    if not is_sam3_selected():
+        acquire_GPU(state)
+        try:
+            set_image_encoder_patch()
+            select_SAM(state)
+            model.samcontroler.sam_controler.reset_image()
+            model.samcontroler.sam_controler.set_image(video_state["origin_images"][0])
+            torch.cuda.empty_cache()
+        finally:
+            release_GPU(state)
+
     return video_state, gr.update(interactive=False), video_info, video_state["origin_images"][0], \
                         gr.update(visible=True, maximum=len(frames), value=1), gr.update(visible=True, maximum=len(frames), value=len(frames)), gr.update(visible=False, maximum=len(frames), value=len(frames)), \
                         gr.update(visible=True), gr.update(visible=True), gr.update(visible=True), \
@@ -673,8 +405,6 @@ def select_video_template(image_selection_slider,  video_state, interactive_stat
     if not is_sam3_selected():
         model.samcontroler.sam_controler.reset_image()
         model.samcontroler.sam_controler.set_image(video_state["origin_images"][image_selection_slider])
-    else:
-        _sam3_close_click_session()
 
     return video_state["painted_images"][image_selection_slider], video_state, interactive_state
 
@@ -687,8 +417,6 @@ def select_image_template(image_selection_slider, video_state, interactive_state
     if not is_sam3_selected():
         model.samcontroler.sam_controler.reset_image()
         model.samcontroler.sam_controler.set_image(video_state["origin_images"][image_selection_slider])
-    else:
-        _sam3_close_click_session()
 
     return video_state["painted_images"][image_selection_slider], video_state, interactive_state
 
@@ -721,20 +449,15 @@ def sam_refine(state, video_state, point_prompt, click_state, interactive_state,
         image = video_state["origin_images"][frame_idx]
         acquire_GPU(state)
         try:
-            mask = _sam3_preview_point_mask(video_state, frame_idx, prompt["input_point"], prompt["input_label"])
+            selection = sam3_masks.point_prompt(frame_idx, prompt["input_point"], prompt["input_label"], image.shape[1], image.shape[0])
+            mask = sam3_masks.preview_masks(image, [selection])[0]
         finally:
             release_GPU(state)
         painted_image = _paint_sam3_mask(image, mask, prompt["input_point"], prompt["input_label"])
         video_state["masks"][frame_idx] = mask
         video_state["logits"][frame_idx] = None
         video_state["painted_images"][frame_idx] = painted_image
-        interactive_state["sam3_current_prompt"] = {
-            "type": "points",
-            "frame_idx": frame_idx,
-            "points": copy.deepcopy(prompt["input_point"]),
-            "relative_points": _sam3_relative_points(prompt["input_point"], image.shape[1], image.shape[0]),
-            "labels": copy.deepcopy(prompt["input_label"]),
-        }
+        interactive_state["sam3_current_prompt"] = selection
         return painted_image, video_state, interactive_state
 
     acquire_GPU(state)
@@ -758,6 +481,11 @@ def sam_refine(state, video_state, point_prompt, click_state, interactive_state,
     release_GPU(state)
     return painted_image, video_state, interactive_state
 
+def _mask_choices(interactive_state, selected):
+    # Gradio compares updates with the previous choices. Keep them independent of later edits.
+    return gr.update(choices=interactive_state["multi_mask"]["mask_names"].copy(), value=selected.copy())
+
+
 def add_multi_mask(video_state, interactive_state, mask_dropdown):
     masks = video_state["masks"]
     if video_state["masks"] is None:
@@ -765,18 +493,17 @@ def add_multi_mask(video_state, interactive_state, mask_dropdown):
         return [gr.update()]*4
     if is_sam3_selected() and interactive_state.get("sam3_current_prompt") is None:
         gr.Info("Please click the reference frame or add keywords before adding a SAM3 mask.")
-        return interactive_state, gr.update(choices=interactive_state["multi_mask"]["mask_names"], value=mask_dropdown), video_state["origin_images"][video_state["select_frame_number"]], [[],[]]
+        return interactive_state, _mask_choices(interactive_state, mask_dropdown), video_state["origin_images"][video_state["select_frame_number"]], [[],[]]
     mask = masks[video_state["select_frame_number"]]
     interactive_state["multi_mask"]["masks"].append(mask)
     interactive_state["multi_mask"]["mask_names"].append("mask_{:03d}".format(len(interactive_state["multi_mask"]["masks"])))
     if is_sam3_selected():
         interactive_state["multi_mask"].setdefault("sam3_prompts", []).append(copy.deepcopy(interactive_state["sam3_current_prompt"]))
         interactive_state["sam3_current_prompt"] = None
-        _sam3_close_click_session()
     mask_dropdown.append("mask_{:03d}".format(len(interactive_state["multi_mask"]["masks"])))
     select_frame = show_mask(video_state, interactive_state, mask_dropdown)
 
-    return interactive_state, gr.update(choices=interactive_state["multi_mask"]["mask_names"], value=mask_dropdown), select_frame, [[],[]]
+    return interactive_state, _mask_choices(interactive_state, mask_dropdown), select_frame, [[],[]]
 
 def clear_click(video_state, click_state):
     masks = video_state["masks"]
@@ -784,21 +511,17 @@ def clear_click(video_state, click_state):
         gr.Info("Matanyone Session Lost. Please reload a Video")
         return [gr.update()]*2
 
-    if is_sam3_selected():
-        _sam3_close_click_session()
     click_state = [[],[]]
     template_frame = video_state["origin_images"][video_state["select_frame_number"]]
     return template_frame, click_state
 
-def remove_multi_mask(interactive_state, mask_dropdown):
-    if is_sam3_selected():
-        _sam3_close_click_session()
+def remove_multi_mask(interactive_state, video_state):
     interactive_state["multi_mask"]["mask_names"]= []
     interactive_state["multi_mask"]["masks"] = []
     interactive_state["multi_mask"]["sam3_prompts"] = []
     interactive_state["sam3_current_prompt"] = None
 
-    return interactive_state, gr.update(choices=[],value=[])
+    return interactive_state, gr.update(choices=[], value=[]), show_mask(video_state, interactive_state, []), [[], []]
 
 
 @mask_action
@@ -807,27 +530,28 @@ def add_sam3_keyword_masks(state, video_state, interactive_state, keyword_text, 
         gr.Info("SAM3 session lost. Please reload the media")
         return [gr.update()] * 3
     if not is_sam3_selected():
-        return interactive_state, gr.update(choices=interactive_state["multi_mask"]["mask_names"], value=mask_dropdown), show_mask(video_state, interactive_state, mask_dropdown)
+        return interactive_state, _mask_choices(interactive_state, mask_dropdown), show_mask(video_state, interactive_state, mask_dropdown)
 
-    keywords = _parse_sam3_keywords(keyword_text)
+    keywords = parse_keywords(keyword_text or "")
     if len(keywords) == 0:
         gr.Info("Please enter at least one keyword.")
-        return interactive_state, gr.update(choices=interactive_state["multi_mask"]["mask_names"], value=mask_dropdown), show_mask(video_state, interactive_state, mask_dropdown)
+        return interactive_state, _mask_choices(interactive_state, mask_dropdown), show_mask(video_state, interactive_state, mask_dropdown)
 
     frame_idx = video_state["select_frame_number"]
     acquire_GPU(state)
     try:
-        for keyword in keywords:
-            mask = _sam3_preview_keyword_mask(video_state, frame_idx, keyword)
+        prompts = [sam3_masks.keyword_prompt(frame_idx, keyword) for keyword in keywords]
+        masks = sam3_masks.preview_masks(video_state["origin_images"][frame_idx], prompts)
+        for prompt, mask in zip(prompts, masks):
             interactive_state["multi_mask"]["masks"].append(mask)
             interactive_state["multi_mask"]["mask_names"].append("mask_{:03d}".format(len(interactive_state["multi_mask"]["masks"])))
-            interactive_state["multi_mask"].setdefault("sam3_prompts", []).append({"type": "keyword", "frame_idx": frame_idx, "keyword": keyword})
+            interactive_state["multi_mask"].setdefault("sam3_prompts", []).append(prompt)
             mask_dropdown.append("mask_{:03d}".format(len(interactive_state["multi_mask"]["masks"])))
     finally:
         release_GPU(state)
 
     select_frame = show_mask(video_state, interactive_state, mask_dropdown)
-    return interactive_state, gr.update(choices=interactive_state["multi_mask"]["mask_names"], value=mask_dropdown), select_frame
+    return interactive_state, _mask_choices(interactive_state, mask_dropdown), select_frame
 
 
 def show_mask(video_state, interactive_state, mask_dropdown):
@@ -1181,7 +905,6 @@ def restart():
 def select_matanyone(state):
     global matanyone_in_GPU, model_in_GPU 
     if is_sam3_selected():
-        _ensure_sam3_predictor()
         return
     if matanyone_model is None or loaded_matanyone_version != get_selected_matanyone_version(server_config_ref):
         load_unload_models(state, True, True)
@@ -1195,7 +918,6 @@ def select_matanyone(state):
 def select_SAM(state):
     global matanyone_in_GPU, model_in_GPU 
     if is_sam3_selected():
-        _ensure_sam3_predictor()
         return
     if matanyone_model is None or loaded_matanyone_version != get_selected_matanyone_version(server_config_ref):
         load_unload_models(state, True, True)
@@ -1211,7 +933,7 @@ load_in_progress = False
 def load_unload_models(state = None, selected = True, force = False):
     global model_loaded, load_in_progress
     global model
-    global matanyone_model, matanyone_processor, matanyone_in_GPU , model_in_GPU, bfloat16_supported, loaded_matanyone_version, sam3_predictor, sam3_click_session
+    global matanyone_model, matanyone_processor, matanyone_in_GPU , model_in_GPU, bfloat16_supported, loaded_matanyone_version
 
     if selected:
         selected_version = get_selected_matanyone_version(server_config_ref)
@@ -1233,10 +955,7 @@ def load_unload_models(state = None, selected = True, force = False):
             try:
                 if selected_version == MATANYONE_SAM3:
                     ensure_selected_matanyone_assets(server_config_ref)
-                    _ensure_sam3_predictor()
-                    model_loaded = True
-                    loaded_matanyone_version = selected_version
-                    matanyone_in_GPU = model_in_GPU = False
+                    sam3_masks.load(state=state)
                     return
                 sam_checkpoint = None
                 ensure_selected_matanyone_assets(server_config_ref)
@@ -1269,17 +988,11 @@ def load_unload_models(state = None, selected = True, force = False):
     else:
         # print("Matanyone Tab UnSelected")
         import gc
-        # model.samcontroler.sam_controler.model.to("cpu")
-        # matanyone_model.to("cpu")
+        # Magic Mask and WanDini share SAM3. MMGP can reclaim its parked
+        # weights between edits, and Unload Models owns its release.
+        if not (force or model_loaded):
+            return  # nothing to unload: a generation running keeps the VRAM it has cached
         model = matanyone_model = matanyone_processor = None
-        _sam3_close_click_session()
-        if sam3_predictor is not None:
-            sam3_predictor.shutdown()
-            sam3_predictor = None
-        from preprocessing.sam3.preprocessor import clear_sam3_text_encoder_cache
-
-        clear_sam3_text_encoder_cache()
-        sam3_click_session = None
         loaded_matanyone_version = None
         matanyone_in_GPU = model_in_GPU = False
         gc.collect()
@@ -1569,8 +1282,8 @@ def display(tabs, tab_state, state, refresh_form_trigger, server_config, get_cur
 
                 remove_mask_button.click(
                     fn=remove_multi_mask,
-                    inputs=[interactive_state, mask_dropdown],
-                    outputs=[interactive_state, mask_dropdown]
+                    inputs=[interactive_state, video_state],
+                    outputs=[interactive_state, mask_dropdown, template_frame, click_state]
                 )
 
                 # video matting
@@ -1585,7 +1298,7 @@ def display(tabs, tab_state, state, refresh_form_trigger, server_config, get_cur
                 )
 
                 # click to get mask
-                mask_dropdown.change(
+                mask_dropdown.input(
                     fn=show_mask,
                     inputs=[video_state, interactive_state, mask_dropdown],
                     outputs=[template_frame]
@@ -1802,8 +1515,14 @@ def display(tabs, tab_state, state, refresh_form_trigger, server_config, get_cur
 
                 remove_mask_button.click(
                     fn=remove_multi_mask,
-                    inputs=[interactive_state, mask_dropdown],
-                    outputs=[interactive_state, mask_dropdown]
+                    inputs=[interactive_state, image_state],
+                    outputs=[interactive_state, mask_dropdown, template_frame, click_state]
+                )
+
+                mask_dropdown.input(
+                    fn=show_mask,
+                    inputs=[image_state, interactive_state, mask_dropdown],
+                    outputs=[template_frame]
                 )
 
                 WangpProgress.bind(image_sam3_keyword_button.click,

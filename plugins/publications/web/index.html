@@ -1,0 +1,122 @@
+<!doctype html>
+<!-- Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>Deepy Jobs</title>
+  <script src="assets/page_gpu.js"></script>
+  <link rel="stylesheet" href="assets/progress.css">
+  <link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+  <nav class="tabs" role="tablist" aria-label="Publications and Scheduler">
+    <button type="button" role="tab" id="tab-library" aria-controls="app">Publications</button>
+    <button type="button" role="tab" id="tab-scheduler" aria-controls="scheduler">Scheduler</button>
+  </nav>
+  <main class="view" id="app" role="tabpanel" aria-labelledby="tab-library">
+    <section class="library" aria-label="Publications">
+      <header>
+        <input id="q" type="search" placeholder="Search titles and text" aria-label="Search titles and text">
+        <div class="filters">
+          <select id="job" aria-label="Source"></select>
+          <select id="sort" aria-label="Order">
+            <option value="date desc">Newest First</option><option value="date asc">Oldest First</option>
+            <option value="title asc">Title</option><option value="job asc">Source</option>
+          </select>
+          <label class="date">From <input id="from" type="date"></label>
+          <label class="date">To <input id="to" type="date"></label>
+          <button type="button" class="chip" id="unread" aria-pressed="false">Unread</button>
+          <button type="button" class="chip" id="pinned" aria-pressed="false">Pinned</button>
+          <button type="button" class="link" id="clear" hidden>Clear Filters</button>
+        </div>
+      </header>
+      <div class="bulk" id="bulk" hidden></div>
+      <ol class="rows" id="list"></ol>
+      <footer id="pages"></footer>
+    </section>
+    <section class="reader" id="reader" aria-label="Publication"></section>
+  </main>
+  <main class="view" id="scheduler" role="tabpanel" aria-labelledby="tab-scheduler" hidden>
+    <section class="library" aria-label="Jobs">
+      <header>
+        <button type="button" class="primary" id="new-job">New Job</button>
+        <p class="note" id="jobs-notice" hidden></p>
+      </header>
+      <ol class="rows" id="jobs"></ol>
+    </section>
+    <section class="reader" id="job-view" aria-label="Job"></section>
+    <form class="reader" id="job-form" aria-labelledby="form-title" novalidate hidden>
+      <div class="bar"><strong id="form-title"></strong><span class="space"></span><button type="submit" class="primary">Save Job</button><button type="button" id="save-run">Save and Run Now</button><button type="button" id="cancel">Cancel</button></div>
+      <div class="body">
+        <label class="field"><span>Name</span><input name="name" maxlength="80" autocomplete="off"></label>
+        <label class="field"><span>What Deepy Must Do</span><textarea name="prompt" rows="8" maxlength="50000" placeholder="Search the news of the last 24 hours about open video models. Write a one-page digest with a source for each item."></textarea></label>
+        <p class="note">Describe the work and the document you expect. Nobody answers questions during a run: say what matters to you, such as length, sources or language.</p>
+        <fieldset>
+          <legend>Documents Deepy Can Read</legend>
+          <ul id="documents"></ul>
+          <input type="file" name="files" multiple aria-label="Add Documents">
+        </fieldset>
+        <fieldset id="when">
+          <legend>When</legend>
+          <div class="grid">
+            <label class="field"><span>Frequency</span><select name="unit"><option value="never">Never (Run Now Only)</option><option value="once">Once</option><option value="minutes">Minutes</option><option value="hours">Hours</option><option value="days">Days</option><option value="weeks">Weeks</option><option value="months">Months</option></select></label>
+            <label class="field" data-only="every"><span id="every-unit"></span><input type="number" name="every" min="1" max="1000" step="1"></label>
+            <label class="field" data-only="day"><span>Day of the Month (31: the Last)</span><input type="number" name="day" min="1" max="31" step="1"></label>
+          </div>
+          <div class="ticks" id="weekdays" data-only="weekdays" role="group" aria-label="Days of the Week"></div>
+          <div class="grid">
+            <label class="field" data-only="begin"><span>First Run</span><input type="datetime-local" name="begin"></label>
+            <label class="field" data-only="until"><span>Last Date (Optional)</span><input type="date" name="until"></label>
+            <label class="field"><span>Time Zone</span><input name="zone" list="zones" autocomplete="off"></label>
+            <label class="field" data-only="hours"><span>Only From (Optional)</span><input type="time" name="low"></label>
+            <label class="field" data-only="hours"><span>Until</span><input type="time" name="high"></label>
+          </div>
+          <datalist id="zones"></datalist>
+          <p class="note" id="dates" role="status"></p>
+          <div class="grid">
+            <label class="field"><span>When WanGP Is Busy</span><select name="busy"><option value="idle">Wait Until Idle</option><option value="between">Start Between Two Queued Tasks</option><option value="interrupt">Interrupt a Running Generation</option></select></label>
+            <label class="field" data-only="begin"><span>If WanGP Was Not Running</span><select name="missed"><option value="skip">Skip That Run</option><option value="run">Run Once When It Is Back</option></select></label>
+          </div>
+          <p class="note" id="busy-info"></p>
+        </fieldset>
+        <fieldset>
+          <legend>Deepy May Use</legend>
+          <div class="ticks">
+            <label class="tick"><input type="checkbox" name="allow" value="web">Web search and pages</label>
+            <label class="tick"><input type="checkbox" name="allow" value="python">Python</label>
+            <label class="tick"><input type="checkbox" name="allow" value="generation">Generate media (uses the GPU without asking you)</label>
+            <label class="tick"><input type="checkbox" name="allow" value="folders">Your configured folders</label>
+            <label class="tick"><input type="checkbox" name="allow" value="mcp">External MCP servers</label>
+          </div>
+          <p class="note">Never more than Deepy's own settings allow. Nobody confirms anything during a run: allow only what the job needs.</p>
+          <p class="note danger" id="advice" hidden>The web and your folders together: a page Deepy reads could try to make it publish private files. Allow both only when the job needs them.</p>
+        </fieldset>
+        <fieldset>
+          <legend>Each Run</legend>
+          <div class="grid">
+            <label class="field"><span>Conversation</span><select name="conversation"><option value="fresh">Start Fresh at Each Run</option><option value="continue">Continue the Same Conversation</option></select></label>
+            <label class="field"><span>Maximum Duration (Minutes)</span><input type="number" name="minutes" min="5" max="720" step="1"></label>
+            <label class="field"><span>Publications to Keep (0: All)</span><input type="number" name="keep" min="0" step="1"></label>
+          </div>
+          <p class="note">Start Fresh deletes the job's previous conversation. A continued one makes each run start slower as it grows. In both cases, Deepy keeps the job's notes and knows its last publications. Pinned publications always stay.</p>
+        </fieldset>
+        <fieldset id="notify">
+          <legend>Notifications</legend>
+          <div class="ticks">
+            <label class="tick"><input type="checkbox" name="notify" value="published">When a document is published</label>
+            <label class="tick"><input type="checkbox" name="notify" value="failed">When a run fails</label>
+            <label class="tick"><input type="checkbox" name="notify" value="pdf">Attach the PDF to the notification</label>
+          </div>
+          <p class="note">Sent to the destinations of Configuration, Notifications, with a link to the document when this PC can be reached from other devices. An attached PDF is sent to those services.</p>
+          <p class="note danger" id="notify-missing">Add a destination in Configuration, Notifications first.</p>
+        </fieldset>
+      </div>
+    </form>
+  </main>
+  <dialog id="confirm"><form method="dialog"><h2></h2><p></p><div class="actions"></div></form></dialog>
+  <div id="notice" role="status" hidden></div>
+  <script type="module" src="assets/app.js"></script>
+</body>
+</html>

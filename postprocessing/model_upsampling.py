@@ -1,5 +1,6 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
-"""Upsamplers a model applies itself to the frames it makes. Each model_upsamplers slot accepts "realtime" or explicit method IDs.
+"""Upsamplers a model applies itself to the frames it makes. Each model_upsamplers slot accepts "realtime", explicit method IDs, or "3d" (all the
+3D Refiners / Texturers, for a model that runs them on its mesh with shared.utils.mesh_postprocessing.process_mesh).
 WanGP offers only these methods in the model's Post Processing tab (Late Post Processing keeps all of them), passes the chosen values to
 generate() as model_upsampling and does not run them afterwards. The model opens a ModelUpsampling, which asks each chosen upsampler's
 handler for a stream of frames (open_stream), and hands it its frames a chunk at a time: a model that streams its output (a live view)
@@ -22,7 +23,7 @@ def allowed_methods(model_def, slot: str) -> set[str] | None:
     """Resolve at menu or validation time so extensions registered after model discovery participate."""
     methods = model_def.get("model_upsamplers", {}).get(slot)
     if methods != "realtime":
-        return None if methods is None else set(methods)
+        return None if methods in (None, "3d") else set(methods)
     if slot == "spatial":
         from . import spatial_upsamplers as spatial
         handlers = spatial.upsampler_handlers(spatial.UPSAMPLER_TYPE_POSTPROCESSING)
@@ -207,6 +208,9 @@ class ModelUpsampling:
         # cross this boundary, never the timestamps, CUDA stream, queue or sink.
         if (not abort and self.error is None and self.handoff is not None and self.handoff.successor is not None
                 and self.handoff.successor.pending is None and callable(getattr(self.streams[0], "restart", None))):
+            finish = getattr(self.streams[0], "finish_video", None)
+            if callable(finish):
+                finish()
             self.handoff.successor.pending = self.stream_key, self.streams.pop()
         self._release()
         if not abort and self.error is not None:

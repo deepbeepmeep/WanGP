@@ -156,7 +156,7 @@ export function mountStoryboard(container, doc) {
       ${selected.length ? `<button class="btn small" id="reshoot" ${availability(actions.directorBlocked())}>${icon('refresh')} Fix ${count(selected.length, 'shot')}…</button>` : ''}
       <button class="btn small" id="add" ${doc.brief.kind === 'remake' ? 'style="display:none"' : ''}>${icon('plus')} Shot</button>
       ${doc.brief.kind === 'remake' ? `<button class="chip clickable ${doc.brief.group_renders ? 'on' : ''}" id="group-renders" title="${doc.brief.group_renders ? 'On: short shots render with their neighbours in one render, which may improve lip sync; each keeps its own take. Click to render every shot alone.' : 'Off: every shot renders alone. Click to render short shots with their neighbours in one render, which may improve lip sync (Shots rendered together, in the Brief).'}">${icon('layers')} Group rendering</button>` : ''}
-      ${estimate ? `<span class="stat" style="white-space:nowrap" title="Roughly how long generating the ${count(todo, 'shot')} to shoot takes, measured on earlier takes of the same models (this production's first, then your other productions' at the same picture size). Checks and retakes add to it.">${icon('clock')} ${esc(estimate)}</span>` : ''}
+      ${estimate ? `<span class="stat" style="white-space:nowrap" title="Roughly how long rendering the ${count(todo, 'shot')} to shoot takes, measured on earlier takes of the same models (this production's first, then your other productions' at the same picture size). The showrunner's own work comes on top: writing, voices and music, checking each take, retakes.">${icon('clock')} ${esc(estimate)}</span>` : ''}
       ${waiting ? `<button class="chip clickable" id="review-wait" title="The showrunner waits for your review before the edit: approve each take, or mark it for a redo. Assemble still makes a cut now.">${icon('clock')}Waiting for your review: ${count(waiting, 'shot')}</button>` : ''}
       ${doc.shots.length ? tierToggle(doc) : ''}
       ${targets.length ? `<button class="btn small ${todo || final || selected.length ? 'primary' : ''}" id="shoot" ${availability(final || alone ? actions.renderBlocked() : actions.directorBlocked(), final ? `Renders them at ${doc.brief.resolution} now, with the prompt, seed and pictures of their takes: no language model, and nobody looks at the takes` : alone ? 'Renders them now, one after the other, from what they say: nobody checks the takes' : !selected.length && todo ? `The showrunner shoots the shots without a take and the ones marked for a redo, then ${review ? 'waits for your review before the edit' : 'assembles the edit'}` : `The showrunner renders them${doc.brief.draft_resolution ? ` at ${doc.brief.draft_resolution}` : ''} and looks at the takes`)}>${icon(final ? 'bolt' : 'clapper')} ${alone && !final ? 'Render' : 'Shoot'} ${count(targets.length, 'shot')}</button>` : ''}
@@ -448,7 +448,7 @@ export function shotMenu(anchor, ids) {
     { label: `Ask the showrunner to fix ${shots.length > 1 ? `${shots.length} shots` : 'it'}…`, icon: 'director', unavailable: actions.directorBlocked(), action: () => askForFix(shots.map(shot => shot.id)) },
     { label: 'Tell the showrunner about it…', icon: 'chat', action: async () => { const text = await promptDialog({ title: 'Note for the showrunner', placeholder: 'Make it a slow push-in, keep her red coat…', multiline: true, ok: 'Send' }); if (text?.trim()) actions.steer(`${shots.map(shot => shot.id).join(', ')}: ${text.trim()}`); } },
     '-',
-    ...(one ? [{ label: 'Duplicate', icon: 'copy', action: () => duplicate(one) }] : []),
+    ...(one ? [{ label: 'Duplicate', icon: 'copy', action: () => duplicate(one) }, { label: 'Duplicate without its prompt', icon: 'copy', action: () => duplicate(one, false) }] : []),
     { label: shots.length > 1 ? `Delete ${shots.length} shots` : 'Delete shot', icon: 'trash', danger: true, action: () => remove(shots) },
   ]);
 }
@@ -463,9 +463,12 @@ async function verdictWithNote(shots) {
   await verdict(shots, false, note);
 }
 
-async function duplicate(shot) {
+// withWords false: a new shot set up as this one (model, cast, camera, pictures, length), with no prompt and nothing written in What happens
+async function duplicate(shot, withWords = true) {
   const index = state.doc.shots.findIndex(item => item.id === shot.id);
-  const fields = { title: `${shot.title} (copy)`, section: shot.section, intent: shot.intent, camera: shot.camera, cast: shot.cast, duration_s: shot.duration_s, generation: shot.generation, transition: shot.transition, notes: shot.notes };
+  const { prompt, ...settings } = shot.generation?.settings || {};
+  const fields = { title: withWords ? `${shot.title} (copy)` : 'New shot', section: shot.section, intent: withWords ? shot.intent : '', camera: shot.camera, cast: shot.cast, duration_s: shot.duration_s,
+    generation: withWords ? shot.generation : { ...shot.generation, settings }, transition: shot.transition, notes: withWords ? shot.notes : '' };
   await actions.ops([{ op: 'add_shots', position: index + 1, shots: [fields] }]);
 }
 

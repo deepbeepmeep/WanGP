@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import random
+import re
 import shutil
 import threading
 import time
@@ -16,11 +17,13 @@ from shared.utils.loras_mutipliers import preparse_loras_multipliers
 
 from . import assemble, media, production as model, templates, titles
 from .director import Director
-from .store import ProductionStore
+from .store import ProductionStore, document_strings
 from .toolbox import ShowrunnerToolbox
 
 
 # What a take's settings say about the shot itself, kept when the shot moves to another template (the rest belongs to the old model).
+LIBRARY = "library"  # the cast library's id, where the page names a production
+LIBRARY_FOLDER = ".library"  # beside the productions, hidden from the home grid as .trash and .exports are
 CONTENT_SETTINGS = ("prompt", "negative_prompt", "alt_prompt", "image_refs", "image_start", "image_end", "audio_guide", "video_length", "duration_seconds", "resolution", "seed")
 
 
@@ -67,6 +70,16 @@ class _DirectContext:
         return {"errors": errors, "result": {"errors": errors}}
 
 
+_DERIVED = re.compile(r"(_post(\(\d+\))?|_audio(\(\d+\))?|_frame\d+\S*)$")  # the ends of a working file's name made from another file (a vocal stem, a take's audio, a frame)
+
+
+def _move_into(folder: Path, relative: str, trash: Path) -> None:
+    """A file of the production into the trash, at the same place under it."""
+    target = trash / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    (folder / relative).rename(target)
+
+
 class Showrunner:
     def __init__(self, store: ProductionStore, host):
         self.store, self.host = store, host
@@ -76,6 +89,7 @@ class Showrunner:
         self._upscales: set[str] = set()  # productions with a version being upscaled
         self._render_lock = threading.Lock()
         self._analysis_lock = threading.Lock()
+        self._library_store: ProductionStore | None = None
 
     def trash_workspace(self, production_id):
         from shared.deepy.session_store import session_folder_in_use
@@ -94,7 +108,257 @@ class Showrunner:
         finally:
             self.director._lock.release()
 
+    # Cast from other productions and from the cast library ---------------------------------------------------------------------------
+    def library(self, create: bool = False):
+        """The user's cast library, which every production draws on: a production of its own beside them (.library) that holds only a cast. None
+        until something is saved to it (create: make it then)."""
+        root = self.store.root / LIBRARY_FOLDER
+        if not create and not root.is_dir():
+            return None
+        if self._library_store is None:
+            self._library_store = ProductionStore(root)
+        ids = self._library_store.ids()
+        return self._library_store.get(ids[0]) if ids else self._library_store.create("Cast library") if create else None
+
+    def cast_owner(self, production_id: str):
+        """A production, or the cast library (id `library`)."""
+        return self.library(create=True) if production_id == LIBRARY else self.store.get(production_id)
+
+    @staticmethod
+    def _cast_source(doc: dict[str, Any], source_id: str) -> dict[str, Any]:
+        return {"id": source_id, "title": doc["title"], "updated": doc["updated"], "library": source_id == LIBRARY, "cast": [
+            {"id": member["id"], "name": member["name"], "role": member["role"], "picture": member.get("master") or next(iter(member["images"]), None), "voice": bool(member.get("voice"))}
+            for member in doc["cast"]]}
+
+    def cast_sources(self, production_id: str) -> list[dict[str, Any]]:
+        """Where cast members can come from: the cast library first, then the user's other productions that have a cast, the latest changed first."""
+        sources = []
+        for item in self.store.catalog():
+            if item["id"] == production_id or "error" in item:
+                continue
+            doc = self.store.get(item["id"]).snapshot()
+            if doc["cast"]:
+                sources.append(self._cast_source(doc, doc["id"]))
+        library = self.library()
+        shelf = [self._cast_source(doc, LIBRARY)] if library is not None and (doc := library.snapshot())["cast"] else []
+        return shelf + sorted(sources, key=lambda source: -source["updated"])
+
+    def library_names(self) -> list[str]:
+        """The names of the cast library's members: the Cast page marks the members it holds."""
+        library = self.library()
+        return [member["name"] for member in library.snapshot()["cast"]] if library is not None else []
+
+    def save_to_library(self, production_id: str, cast_ids: list[str]) -> list[str]:
+        """Members of a production copied into the cast library, for every production to use: one of the same name there is updated."""
+        return self.import_cast(LIBRARY, production_id, cast_ids)
+
+    def remove_from_library(self, cast_id: str) -> None:
+        library = self.library()
+        if library is None:
+            raise ValueError("The cast library is empty.")
+        library.apply([{"op": "remove_cast", "cast": cast_id}])
+
+    def export_cast(self, production_id: str, target: Path) -> Path:
+        """The cast of a production (or the cast library) as a .zip: a production that holds only that cast, with its pictures, looks, voices and
+        LoRA choices, which Import cast… reads back here or in another WanGP (Import production also opens it)."""
+        source = self.cast_owner(production_id)
+        ids = [member["id"] for member in source.snapshot()["cast"]]
+        if not ids:
+            raise ValueError("There is no cast to export yet.")
+        folder = target.parent / f"{target.stem}-cast"
+        try:
+            scratch = ProductionStore(folder)
+            holder = scratch.create(f"{source.snapshot()['title']} cast")
+            self._copy_cast(holder, source, ids)
+            return scratch.export(holder.id, target)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def import_cast_file(self, production_id: str, path: Path) -> list[str]:
+        """Every member of a cast .zip (Export cast, or a whole production's .zip), copied into the production or the cast library."""
+        folder = path.parent / f"{path.stem}-cast"
+        try:
+            holder = ProductionStore(folder).import_zip(path)
+            ids = [member["id"] for member in holder.snapshot()["cast"]]
+            if not ids:
+                raise ValueError("This .zip holds no cast.")
+            return self._copy_cast(self.cast_owner(production_id), holder, ids)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def import_cast(self, production_id: str, source_id: str, cast_ids: list[str]) -> list[str]:
+        """Members of another production's cast (or of the cast library), copied here: see _copy_cast. Returns the members' ids here."""
+        return self._copy_cast(self.cast_owner(production_id), self.cast_owner(source_id), cast_ids)
+
+    def _copy_cast(self, target, source, cast_ids: list[str]) -> list[str]:
+        """Members of one cast copied into another with their pictures, looks, voice and LoRA (their files into media/imports; the source does not
+        change). A member of the same name there is updated rather than added twice. Its looks keep their pictures, without the sequences and shots
+        of the source. Returns the members' ids in the target."""
+        if source.folder == target.folder:
+            raise ValueError("Choose another production: these members are already here.")
+        members = [model.find(source.snapshot()["cast"], cast_id, "cast member") for cast_id in cast_ids]
+        files = {path for member in members for path in [member.get("master"), *member["images"], member.get("voice"), *(look.get("master") for look in member.get("looks") or [])] if path}
+        missing = sorted(path for path in files if not source.resolve(path).is_file())
+        if missing:
+            raise ValueError(f"These files of {source.snapshot()['title']} are missing: {', '.join(missing)}.")
+        copies = {path: target.adopt(source.resolve(path)) for path in sorted(files)}
+        here = {member["name"].casefold(): member["id"] for member in target.snapshot()["cast"] if member["name"]}
+        ops = []
+        for member in members:
+            fields = {key: copy.deepcopy(member[key]) for key in model.CAST_FIELDS - {"locked"} if key in member}
+            fields.update(master=copies.get(member.get("master")), images=[copies[path] for path in member["images"]], voice=copies.get(member.get("voice")),
+                          looks=[{**look, "master": copies.get(look.get("master")), "sections": [], "shots": []} for look in member.get("looks") or []])
+            existing = here.get(member["name"].casefold())
+            ops.append({"op": "update_cast", "cast": existing, "fields": fields} if existing else {"op": "add_cast", "fields": fields})
+        results = target.apply(ops + [{"op": "log", "text": f"Copied from {source.snapshot()['title']}: {', '.join(member['name'] or member['id'] for member in members)}."}])
+        return [op["cast"] if op["op"] == "update_cast" else result["cast"] for op, result in zip(ops, results)]
+
+    # Ideas --------------------------------------------------------------------------------------------------------------------------
+    def use_idea(self, production_id: str, idea_id: str) -> dict[str, Any]:
+        """The user takes one of the showrunner's ideas. A shot's 'what happens' becomes its text (its prompt is written again before the next render)
+        and its picture the shot's start picture where its model starts on one and nothing else sets that frame, else one more reference. A cast
+        member's description becomes its text and the picture their master. The picture it replaces stays at hand: among the member's views (a master
+        the showrunner made is often in no list), or in the media bin for a shot."""
+        production = self.store.get(production_id)
+        doc = production.snapshot()
+        idea = model.find(doc["ideas"], idea_id, "idea")
+        picture = idea.get("picture")
+        if idea.get("shot"):
+            shot = model.find(doc["shots"], idea["shot"], "shot")
+            fields: dict[str, Any] = {"intent": idea["text"]}
+            if picture:
+                entry, settings = templates.shot_entry(doc, shot, self.catalog(doc)), shot["generation"].get("settings") or {}
+                starts = entry is not None and "S" in entry.get("frames", "") and not shot.get("continues") and not shot.get("start_from")
+                fields["generation"] = {"settings": {"image_start": picture} if starts else {"image_refs": [*(settings.get("image_refs") or []), picture]}}
+                before = settings.get("image_start") if starts else None
+                before = before[0] if isinstance(before, list) and before else before
+            ops = [{"op": "update_shot", "shot": shot["id"], "fields": fields}]
+            if picture and before and before != picture:
+                ops.append({"op": "bin_add", "item": {"path": before, "kind": "image", "name": f"{shot['title'] or shot['id']} - former start picture"}})
+        else:
+            member = model.find(doc["cast"], idea["cast"], "cast member")
+            former = [member["master"]] if member.get("master") and member["master"] not in member["images"] else []
+            fields = {"description": idea["text"], **({"images": [*member["images"], picture, *former], "master": picture} if picture else {})}
+            ops = [{"op": "update_cast", "cast": member["id"], "fields": fields}]
+        production.apply(ops + [{"op": "drop_idea", "idea": idea_id}])
+        return {"used": idea_id}
+
+    # Clean up -------------------------------------------------------------------------------------------------------------------------
+    def _busy(self, production_id: str) -> str:
+        """Why the production's files cannot change now ('': they can)."""
+        job = self.director._jobs.get(production_id)
+        if job is not None and not job.done() or any(key == production_id for key, _ in self._renders) or production_id in self._upscales or production_id in self._voice_changes:
+            return "The showrunner or a render is working on this production: clean up once it has finished."
+        return ""
+
+    def _cleanup_plan(self, production) -> dict[str, Any]:
+        """The takes no shot uses (a take a version was cut with stays) and the files nothing uses any more: Deepy's tests, replaced uploads, the takes
+        of removed shots, their posters. What the document names, and what each version's cut named (its chosen takes, sound, text, export), stays,
+        with the working files made from them (a song's vocal stem, a take's audio)."""
+        doc = production.snapshot()
+        def named(state, versions=False):
+            state = copy.deepcopy(state)
+            for shot in state["shots"]:
+                shot["takes"] = [take for take in shot["takes"] if take["id"] == shot["chosen_take"]] if versions else shot["takes"]
+            if versions:
+                state["bin"] = []
+            return {production.rel(value) if Path(value).is_absolute() else value.replace("\\", "/") for value in document_strings(state)}
+        cut = set().union(*(named(production.version(item["id"]), versions=True) for item in doc["deliverables"] if item.get("snapshot") or (production.folder / "history" / f"{int(item.get('revision') or -1):06d}.json").is_file()))
+        takes = [(shot["id"], take) for shot in doc["shots"] for take in shot["takes"] if take["id"] != shot["chosen_take"] and take["path"] not in cut]
+        removed = {(shot_id, take["id"]) for shot_id, take in takes}  # a take's id is its shot's: t1 of s1 is not t1 of s2
+        kept = {**doc, "shots": [{**shot, "takes": [take for take in shot["takes"] if (shot["id"], take["id"]) not in removed]} for shot in doc["shots"]]}
+        used = named(kept) | cut
+        stems = {(str(Path(path).parent), Path(path).stem) for path in used}
+        files = []
+        for folder in ("media", "cache", "exports"):
+            for path in sorted((production.folder / folder).rglob("*")):
+                relative = path.relative_to(production.folder).as_posix()
+                if not path.is_file() or relative in used or media.kind_of(path) is None and path.suffix.lower() not in (".srt", ".vtt"):
+                    continue
+                base = path.stem
+                while (shorter := _DERIVED.sub("", base)) != base:
+                    base = shorter
+                if base != path.stem and (str(Path(relative).parent), base) in stems:  # made from a file in use: it goes with it
+                    continue
+                files.append((relative, path.stat().st_size))
+        return {"takes": takes, "files": files}
+
+    def cleanup_preview(self, production_id: str) -> dict[str, Any]:
+        """What Clean up would remove: how many takes and files, and the space they take."""
+        plan = self._cleanup_plan(self.store.get(production_id))
+        return {"takes": len(plan["takes"]), "files": len(plan["files"]), "bytes": sum(size for _, size in plan["files"]), "busy": self._busy(production_id)}
+
+    def cleanup(self, production_id: str) -> dict[str, Any]:
+        """Remove the takes no shot uses and move the files nothing uses to the productions' trash (.trash/<id>-cleanup-<time>, the production's own
+        folders inside: restorable by hand). The undo history goes with them, as its states name those takes; a version made before versions kept their
+        state keeps it in versions/ first. A file held open (a video playing) stays and is counted."""
+        production = self.store.get(production_id)
+        with self._render_lock:
+            if reason := self._busy(production_id):
+                raise RuntimeError(reason)
+            plan = self._cleanup_plan(production)
+            trash = self.store.root / ".trash" / f"{production_id}-cleanup-{int(time.time())}"
+            with production.lock:
+                for item in production.doc["deliverables"]:  # their state outlives the undo history
+                    saved = production.folder / "history" / f"{int(item.get('revision') or -1):06d}.json"
+                    if not item.get("snapshot") and saved.is_file():
+                        shutil.copy2(saved, production.folder / "versions" / saved.name)
+                        item["snapshot"] = f"versions/{saved.name}"
+                production.save()
+            if plan["takes"]:
+                production.apply([{"op": "remove_take", "shot": shot_id, "take": take["id"]} for shot_id, take in plan["takes"]], by="user", record=False)
+            with production.lock:
+                production._redo.clear()
+                for path in sorted((production.folder / "history").glob("*.json")):
+                    _move_into(production.folder, path.relative_to(production.folder).as_posix(), trash)
+            moved, in_use = [], 0
+            for relative, size in plan["files"]:
+                try:
+                    _move_into(production.folder, relative, trash)
+                    moved.append(size)
+                except PermissionError:  # open elsewhere (a video playing, an antivirus): it stays, and the next clean up takes it
+                    in_use += 1
+        takes, files, freed = len(plan["takes"]), len(moved), sum(moved)
+        size = f"{freed / 2 ** 30:.1f} GB" if freed >= 2 ** 30 else f"{max(1, round(freed / 2 ** 20))} MB"
+        production.apply([{"op": "log", "text": f"Cleaned up: {takes} unused take{'s' * (takes != 1)} removed and {files} file{'s' * (files != 1)} ({size}) moved to the trash. Undo starts again from here."}],
+                         by="system", record=False)
+        return {"takes": takes, "files": files, "bytes": freed, "in_use": in_use, "trash": str(trash)}
+
+    # WanGP's generations ------------------------------------------------------------------------------------------------------------------
+    def wangp_generations(self) -> list[dict[str, Any]]:
+        """WanGP's latest generations (the gallery it shows), for a shot's take: id, name, kind and when it was made."""
+        return [{"id": item["id"], "name": item["name"], "kind": item["kind"], "time": Path(item["path"]).stat().st_mtime} for item in self.host.recent_generations()]
+
+    def wangp_generation_path(self, media_id: str) -> Path:
+        """The file of one of WanGP's latest generations: only those are served."""
+        path = next((item["path"] for item in self.host.recent_generations() if item["id"] == media_id), None)
+        if path is None:
+            raise ValueError("This video is no longer among WanGP's latest generations.")
+        return Path(path)
+
+    def take_from_wangp(self, production_id: str, shot_id: str, media_id: str) -> dict[str, Any]:
+        """A video (or picture) made in WanGP's video generator, copied in as the shot's take: the way back of Open in the Video Generator."""
+        return self.add_take(production_id, shot_id, self.wangp_generation_path(media_id), by="user", note="Made in WanGP's video generator")
+
     # Media ----------------------------------------------------------------------------------------------------------------------------
+    def snapshot(self, production_id: str, shot_id: str, take_id: str, at_s: float) -> dict[str, Any]:
+        """The frame of a take the timeline shows (at_s: seconds into the take) as a picture in the media bin: for a reference, a start or end
+        picture, a cast member. A picture take is its own frame."""
+        production = self.store.get(production_id)
+        doc = production.snapshot()
+        shot = model.find(doc["shots"], shot_id, "shot")
+        take = model.find(shot["takes"], take_id, "take")
+        path = production.resolve(take["path"])
+        if take.get("kind") == "image":
+            picture, at_s = path, 0.0
+        else:
+            fps = float(take["fps"])
+            picture = media.video_frame(path, min(max(0, round(float(at_s) * fps)), max(1, round(float(take["duration_s"]) * fps)) - 1), production.folder / "media" / "frames")
+        number = next(index for index, item in enumerate(doc["shots"], 1) if item["id"] == shot_id)
+        item = {"path": production.rel(picture), "kind": "image", "name": f"Shot {number}{' ' + shot['title'] if shot['title'] else ''} at {float(at_s):.1f} s",
+                "poster": production.rel(media.poster(picture, production.folder / "cache" / f"{media.cache_key(picture)}.jpg"))}
+        return {"bin": production.apply([{"op": "bin_add", "item": item}], by="user", record=False)[0]["bin"], "path": item["path"]}
+
     def take_facts(self, production, path: str | Path) -> dict[str, Any]:
         """A take's (or bin item's) facts: probe, poster and filmstrip, with paths relative to the production."""
         path = Path(path)
@@ -765,14 +1029,7 @@ class Showrunner:
         catalog, ops, statuses = self.catalog(doc), [], {}
         for shot_id in shot_ids:
             shot = model.find(doc["shots"], shot_id, "shot")
-            statuses[shot_id], generation = shot["status"], {}
-            if shot["generation"].get("template") == "gen_video" and (template := templates.template_for(doc, shot, catalog)):  # every shot's default: nobody chose its model
-                generation["template"] = template
-            if not model.shot_prompt(shot).strip():
-                entry = templates.resolve(catalog, generation.get("template") or shot["generation"].get("template"))
-                if not (prompt := model.compiled_prompt(doc, shot, lip_sync=not templates.model_speaks(doc, shot, entry))):
-                    raise ValueError(f"{shot['title'] or shot_id} has nothing to render yet: write what happens in it, or its prompt.")
-                generation["settings"] = {"prompt": prompt}
+            statuses[shot_id], generation = shot["status"], self._direct_generation(doc, shot, catalog)
             ops.append({"op": "update_shot", "shot": shot_id, "fields": {"status": "rendering", **({"generation": generation} if generation else {})}})
         context = _DirectContext(self, production)
         with self._render_lock:
@@ -782,6 +1039,41 @@ class Showrunner:
         production.apply(ops, by="user", record=False)
         threading.Thread(target=self._render_directly, args=(production, shot_ids, statuses, context, final, not final if new_seed is None else new_seed), daemon=True).start()
         return {"shots": shot_ids, "status": "rendering"}
+
+    @staticmethod
+    def _direct_generation(doc: dict[str, Any], shot: dict[str, Any], catalog: list[dict[str, Any]]) -> dict[str, Any]:
+        """What a shot rendered without the showrunner needs beside its own generation: the brief's model for what it shows when nobody chose one (a bare gen_video),
+        and a prompt made from what it says when it has none."""
+        generation = {}
+        if shot["generation"].get("template") == "gen_video" and (template := templates.template_for(doc, shot, catalog)):  # every shot's default: nobody chose its model
+            generation["template"] = template
+        if not model.shot_prompt(shot).strip():
+            entry = templates.resolve(catalog, generation.get("template") or shot["generation"].get("template"))
+            if not (prompt := model.compiled_prompt(doc, shot, lip_sync=not templates.model_speaks(doc, shot, entry))):
+                raise ValueError(f"{shot['title'] or shot['id']} has nothing to render yet: write what happens in it, or its prompt.")
+            generation["settings"] = {"prompt": prompt}
+        return generation
+
+    def generator_settings(self, production_id: str, shot_id: str) -> dict[str, Any]:
+        """A shot as WanGP's video generator takes it, to change it there by hand: the settings Render now sends (its model, prompt, cast pictures, start and end,
+        song or recorded lines, LoRAs) in a settings file the generator's form loads. Lines not recorded yet are not in it: Render now records them first."""
+        production = self.store.get(production_id)
+        doc = production.snapshot()
+        shot = model.find(doc["shots"], shot_id, "shot")
+        if shot["generation"].get("template") == templates.DRAWN:
+            raise ValueError("A drawn card is made by the showrunner, not by a video model: there is nothing to open in the video generator.")
+        generation = self._direct_generation(doc, shot, self.catalog(doc))
+        shot = {**shot, "generation": {**shot["generation"], **generation, "settings": {**(shot["generation"].get("settings") or {}), **generation.get("settings", {})}}}
+        toolbox, context = ShowrunnerToolbox(self), _DirectContext(self, production)
+        settings, _ = toolbox._generation_with_loras(context, production, shot)
+        toolbox._slice_song(context, production, doc, shot, settings)
+        out = production.folder / "media" / "generator" / f"{shot_id}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(self.host.expand_template(settings), indent=1, ensure_ascii=False), encoding="utf-8")
+        catalog = self.catalog(doc)
+        entry = templates.resolve(catalog, shot["generation"].get("template", "gen_video"))
+        unrecorded = [line for line in shot.get("dialogue") or [] if line in toolbox._driving_lines(doc, shot, entry, spoken=False) and line not in model.spoken_lines(doc, shot)]
+        return {"path": str(out), "unrecorded_lines": len(unrecorded)}
 
     def _render_directly(self, production, shot_ids, statuses, context, final=False, new_seed=True):
         with self.host.gpu_turn(context.cancelled):  # after the showrunners at work in other productions, never beside a language model
@@ -856,6 +1148,19 @@ class Showrunner:
                           {"op": "stage", "stage": "delivered" if finished else "editing"}], by=by)  # delivered only when no shot is left to shoot or redo
         self.store.publish({"type": "assemble", "production": production_id, "state": "done", "path": facts["path"]})
         return {**facts, "method": result["method"], "seconds": result["seconds"]}
+
+    def assemble_part(self, production_id: str, start_s: float, end_s: float) -> dict[str, Any]:
+        """The part of the edit between start_s and end_s, encoded as the whole edit would be, to watch or share: no version (Clean up takes it later)."""
+        production = self.store.get(production_id)
+        doc = production.snapshot()
+        total = model.cut_length(doc)
+        start_s, end_s = max(0.0, float(start_s)), min(float(end_s), total)
+        if end_s - start_s < 0.1:
+            raise ValueError(f"Mark a part of the edit: In before Out, inside its {total:.1f} s.")
+        video_args, audio_args, extension = self.host.encode_settings()
+        out = production.folder / "media" / "exports" / f"{_safe_name(doc['title'], '')[:40] or 'production'}-r{doc['revision']}-{start_s:.1f}-{end_s:.1f}s{extension}"
+        assemble.render(doc, production.resolve, out, video_args=video_args, audio_args=audio_args, span=(start_s, end_s))
+        return self.take_facts(production, out)
 
 
 def _safe_name(filename: str, tag: str) -> str:

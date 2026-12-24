@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import gc
 import hashlib
 import json
 import os
@@ -146,8 +145,6 @@ class OmniVoicePipeline:
         self.ckpt_root = Path(ckpt_root) if ckpt_root is not None else Path(fl.get_download_location())
         self._interrupt = False
         self._early_stop = False
-        self._whisper_model = None  # the configured Whisper, loaded on first need (_get_whisper_model) and released after each stage
-        self._whisper_device = None
         self._verbose_level = 0
 
         assets = self._resolve_assets(model_weights_path)
@@ -181,24 +178,14 @@ class OmniVoicePipeline:
         self.model._abort_callback = None
         self.model._progress_callback = None
         self.model._transcribe_reference_callback = None
-        self._release_whisper_model()
 
-    def _get_whisper_model(self):
-        # Outside MMGP, beside the loaded OmniVoice models (FP16 on the GPU), so that they are not unloaded for it.
-        if self._whisper_model is None:
-            from shared.deepy.assets import whisper_model_name
-            from shared.deepy.transcription import _whisper_on, load_whisper
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-            self._whisper_model, self._whisper_device = _whisper_on(load_whisper(whisper_model_name(), device), device), device
-        return self._whisper_model, self._whisper_device
-
-    def _release_whisper_model(self) -> None:
-        if self._whisper_model is None:
-            return
-        self._whisper_model = self._whisper_device = None
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+    @staticmethod
+    def _whisper(samples: np.ndarray, **options) -> dict:
+        """What the configured Whisper hears in mono 16 kHz samples, beside the loaded OmniVoice models (it has its own offload object)."""
+        from shared.deepy.assets import whisper_model_name
+        from shared.deepy.transcribers import transcriber
+        with transcriber(whisper_model_name()) as model:
+            return model.transcribe(samples.astype(np.float32), verbose=None, fp16=model.device.type == "cuda", **options)
 
     def _auto_transcribe_reference_audio(self, ref_audio, ref_wav: np.ndarray, sample_rate: int) -> str:
         signature = _transcription_cache_key(ref_audio)
@@ -208,14 +195,13 @@ class OmniVoicePipeline:
             return cached_text
 
         print("OmniVoice auto-transcribing reference audio with Whisper...")
-        whisper_model, whisper_device = self._get_whisper_model()
         waveform = np.asarray(ref_wav, dtype=np.float32)
         if waveform.ndim == 2:
             waveform = waveform.mean(axis=0)
         waveform_tensor = torch.from_numpy(waveform)
         if int(sample_rate) != 16000:
             waveform_tensor = torchaudio.functional.resample(waveform_tensor, int(sample_rate), 16000)
-        result = whisper_model.transcribe(waveform_tensor.numpy().astype(np.float32), verbose=None, fp16=whisper_device.type == "cuda")
+        result = self._whisper(waveform_tensor.numpy())
         transcript = str(result.get("text", "") or "").strip()
         if not transcript:
             raise ValueError("Whisper could not transcribe the OmniVoice reference audio. Provide the transcript manually in the Voice instruction/reference transcript field.")
@@ -320,11 +306,10 @@ class OmniVoicePipeline:
         return units, unit_word_indices
 
     def _transcribe_generated_segment_words(self, segment_audio: torch.Tensor) -> list[dict]:
-        whisper_model, whisper_device = self._get_whisper_model()
         waveform = segment_audio.detach().to(device="cpu", dtype=torch.float32).flatten()
         if self.sample_rate != 16000:
             waveform = torchaudio.functional.resample(waveform, self.sample_rate, 16000)
-        result = whisper_model.transcribe(waveform.numpy().astype(np.float32), verbose=None, fp16=whisper_device.type == "cuda", word_timestamps=True)
+        result = self._whisper(waveform.numpy(), word_timestamps=True)
         words = []
         for item in list(result.get("segments", []) or []):
             for word in list(item.get("words", []) or []):
@@ -840,6 +825,8 @@ class OmniVoicePipeline:
         verbose_level: int = 0,
         **kwargs,
     ) -> Optional[dict]:
+        from shared.deepy.assets import whisper_model_name
+        from shared.deepy.transcribers import staying
         self._interrupt = False
         self._early_stop = False
         try:
@@ -883,12 +870,9 @@ class OmniVoicePipeline:
                 raise ValueError("Speaker 2 reference audio is required for OmniVoice two-speaker mode.")
             reference_audios = [audio_guide, audio_guide2] + ([audio_guide3] if "D" in str(audio_prompt_type).upper() else [])
             speaker_ref_texts = [None] * len(reference_audios) if voice_clone_instruct else [text.strip() or None for text in self._resolve_two_speaker_ref_texts(instruction_or_ref, len(reference_audios))]
-            try:
-                speaker_prompts = {index: self._create_voice_clone_prompt(audio, speaker_ref_texts[index], generation_config) for index, audio in enumerate(reference_audios)}
-            finally:
-                self._release_whisper_model()
+            speaker_prompts = {index: self._create_voice_clone_prompt(audio, speaker_ref_texts[index], generation_config) for index, audio in enumerate(reference_audios)}
             segments = self._parse_two_speaker_dialogue(text, auto_split_seconds, speaker_prompts)
-            try:
+            with staying(whisper_model_name()):  # (it may check each segment)
                 return self._generate_segments(
                     segments=segments,
                     speaker_prompts=speaker_prompts,
@@ -903,24 +887,19 @@ class OmniVoicePipeline:
                     verbose_level=self._verbose_level,
                     preserve_voice_design=False,
                 )
-            finally:
-                self._release_whisper_model()
 
         if mode == "A":
             if not audio_guide:
                 raise ValueError("Reference audio is required for OmniVoice voice cloning mode.")
             ref_text = None if voice_clone_instruct else instruction_or_ref.strip() or None
-            try:
-                speaker_prompts = {0: self._create_voice_clone_prompt(audio_guide, ref_text, generation_config)}
-            finally:
-                self._release_whisper_model()
+            speaker_prompts = {0: self._create_voice_clone_prompt(audio_guide, ref_text, generation_config)}
             instruct = voice_clone_instruct
         else:
             speaker_prompts = {0: None}
             instruct = instruction_or_ref.strip() or None
 
         segments = [(0, segment) for segment in self._split_text_sequence(text, auto_split_seconds, speaker_prompts.get(0))]
-        try:
+        with staying(whisper_model_name()):
             return self._generate_segments(
                 segments=segments,
                 speaker_prompts=speaker_prompts,
@@ -935,5 +914,3 @@ class OmniVoicePipeline:
                 verbose_level=self._verbose_level,
                 preserve_voice_design=mode == "",
             )
-        finally:
-            self._release_whisper_model()

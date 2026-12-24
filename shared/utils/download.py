@@ -22,8 +22,9 @@ def generation_downloads(get_gen_info, get_offloadobj=lambda: None):
             bound = signature.bind(*args, **kwargs)
             arguments = bound.arguments
             gen = get_gen_info(arguments["state"])
-            from shared.utils.media_control import MediaControl, MediaProcessingAborted
-            with download_operation(gen), MediaControl(gen, arguments["send_cmd"], get_offloadobj) as control:
+            from mmgp import runtime
+            from shared.utils.media_control import MediaControl, MediaProcessingAborted, inference_checkpoint
+            with download_operation(gen), MediaControl(gen, arguments["send_cmd"], get_offloadobj) as control, runtime.pace_blocks(inference_checkpoint):
                 arguments["send_cmd"] = control.send_cmd
                 try:
                     return fn(*bound.args, **bound.kwargs)

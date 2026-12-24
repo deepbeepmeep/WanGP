@@ -66,6 +66,8 @@ class Sequence:
         self.position_offset = int(position_offset or 0)
         self.overlay_slot = -1  # mixed-precision KV cache: the sequence's exact-overlay slot (layers.kv_formats), -1 without one
         self.ring_high = 0  # highest position written to the cache + 1: the exact ring holds [ring_high - recent, ring_high)
+        self.sink_kept = 0  # with ring_high reset by a rewind: the first positions whose sink rows are still exact (only their own positions write them)
+        self.ring_kept = (0, 0)  # with ring_high reset by a rewind: the positions [low, high) whose ring rows still hold them (no later position overwrote them)
 
     def __len__(self):
         return self.num_tokens

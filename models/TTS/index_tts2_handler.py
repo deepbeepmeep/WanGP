@@ -152,7 +152,6 @@ def _get_index_tts2_model_def(base_model_type):
         },
         "prompt_enhancer_button_label": "Write",
         "lm_decoder": True,
-        "compile": False,
     }
     if not is_v25:
         model_def.update({

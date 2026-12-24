@@ -56,6 +56,8 @@ export function mountDeliver(container) {
             ${check(shot === included.length && included.length, `${shot}/${included.length} shots shot`)}${doc.brief.review_before_edit ? check(approved === included.length && included.length, `${approved}/${included.length} approved by you`, review ? `${review} waiting for your review` : '') : ''}
             ${doc.brief.draft_resolution ? check(!drafts, drafts ? `${drafts}/${included.length} shots are still draft` : 'No shot is a draft', drafts ? 'The edit is made at the largest size among its takes: Shoot Final on the Board renders them at the target' : '') : ''}
             ${check(doc.brief.song || doc.edit.audio_mode === 'clips', doc.edit.audio_mode === 'song' ? 'Soundtrack: the song' : doc.edit.audio_mode === 'mix' ? 'Soundtrack: song and shot sound' : 'Soundtrack: shot sound')}</div>
+            <div class="row" style="margin-top:12px" title="The shape of the export, cropped from the middle of the picture: nothing is shot again"><span class="muted grow" style="font-size:12.5px">${icon('ratio')} Frame</span>
+              <select class="select" id="frame" style="width:auto">${[['', 'As shot'], ['2.39:1', '2.39:1 cinema'], ['2:1', '2:1'], ['1.85:1', '1.85:1'], ['16:9', '16:9'], ['4:3', '4:3'], ['1:1', '1:1 square'], ['4:5', '4:5 portrait'], ['9:16', '9:16 vertical']].map(([value, label]) => `<option value="${value}" ${(doc.edit.frame || '') === value ? 'selected' : ''}>${label}</option>`).join('')}</select></div>
             <div class="row" style="margin-top:12px"><button class="btn ${latest && !stale ? '' : 'primary'} grow" id="assemble" ${availability(actions.assembleBlocked(doc))}>${icon('film')} ${latest ? 'Assemble again' : 'Assemble'}</button>
               <button class="btn" id="ask" ${availability(actions.directorBlocked() || actions.assembleBlocked(doc), 'The showrunner assembles the edit, watches it and reports')}>${icon('director')} Showrunner review</button></div></div>
           ${current ? `<div class="panel" style="padding:16px"><div class="label">${icon('info')} Version ${number(current.id)} · ${esc(clock(current.time))}</div><div class="col" style="gap:6px;font-size:13px">
@@ -85,6 +87,7 @@ export function mountDeliver(container) {
       render();
     };
     container.querySelector('#ask').onclick = () => actions.direct('assemble');
+    container.querySelector('#frame').onchange = event => actions.ops([{ op: 'edit', fields: { frame: event.target.value } }]);
     container.querySelector('#deep-review')?.addEventListener('click', () => actions.direct('review', '', [], { show: true }));
     container.querySelector('#review-fix-all')?.addEventListener('click', () => {
       const found = latest.review.findings.filter(item => item.shots.length);

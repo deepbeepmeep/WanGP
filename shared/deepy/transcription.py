@@ -1,6 +1,7 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from __future__ import annotations
 
+import contextlib
 import gc
 import json
 import os
@@ -15,20 +16,18 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from mmgp import offload
 
 from shared.deepy import video_tools as deepy_video_tools
-from shared.deepy.audio_inspection import speech_intervals
+from shared.deepy.audio_inspection import has_voice, speech_intervals
 from shared.utils.audio_video import extract_audio_track_to_wav
 from shared.utils.virtual_media import media_source_exists, parse_virtual_media_path
 from shared.deepy.assets import (
-    WHISPER_MEDIUM_CONFIG_FILENAME,
-    WHISPER_MEDIUM_DOWNLOAD_DEF,
-    WHISPER_MEDIUM_FOLDER,
-    WHISPER_MEDIUM_REQUIRED_FILES,
-    WHISPER_MEDIUM_WEIGHTS_FILENAME,
-    WHISPER_LARGE_V3_DOWNLOAD_DEF,
-    WHISPER_LARGE_V3_FOLDER,
+    NEMOTRON_ASR,
+    NEMOTRON_ASR_DOWNLOAD_DEF,
+    whisper_download_def,
     whisper_model_name,
 )
+from shared.deepy.whisper_model import Whisper
 from shared.ffmpeg_setup import download_ffmpeg
+from shared.qtypes.int8_convrot import float_linears
 from shared.utils import files_locator as fl
 
 
@@ -42,7 +41,6 @@ _TIMESTAMP_TYPE_ALIASES = {
     "word": "word",
     "words": "word",
 }
-_WHISPER_MEDIUM_REQUIRED_FILES = WHISPER_MEDIUM_REQUIRED_FILES
 
 
 def normalize_timestamp_type(value: Any) -> str | None:
@@ -54,31 +52,20 @@ def normalize_timestamp_type(value: Any) -> str | None:
     return _TIMESTAMP_TYPE_ALIASES[normalized]
 
 
-def _whisper_medium_files_present(model_dir: Path | None) -> bool:
-    if model_dir is None or not model_dir.is_dir():
-        return False
-    return all((model_dir / filename).is_file() for filename in _WHISPER_MEDIUM_REQUIRED_FILES)
+def _model_files(definition: dict[str, Any]) -> list[str]:
+    return [f"{definition['sourceFolderList'][0]}/{name}" for name in definition["fileList"][0]]
 
 
-def _ensure_whisper_medium_assets(model_dir: Path | None = None, gen=None) -> None:
-    if _whisper_medium_files_present(model_dir):
-        return
-    from shared.utils.download import process_files_def
-    process_files_def(**WHISPER_MEDIUM_DOWNLOAD_DEF, gen=gen)
+def model_files_present(definition: dict[str, Any]) -> bool:
+    return all(fl.locate_file(name, error_if_none=False) for name in _model_files(definition))
 
 
-def _whisper_medium_dir(gen=None) -> Path:
-    located = fl.locate_folder(WHISPER_MEDIUM_FOLDER, error_if_none=False)
-    located_path = None if located is None else Path(located).resolve()
-    _ensure_whisper_medium_assets(located_path, gen)
-    located = fl.locate_folder(WHISPER_MEDIUM_FOLDER, error_if_none=False)
-    if located is not None:
-        resolved = Path(located).resolve()
-        if _whisper_medium_files_present(resolved):
-            return resolved
-    raise FileNotFoundError(
-        f"Unable to locate the Whisper medium folder '{WHISPER_MEDIUM_FOLDER}' in the configured checkpoints paths."
-    )
+def locate_model_files(definition: dict[str, Any], gen=None) -> list[str]:
+    """The files of a transcriber's download declaration, downloaded when one is missing."""
+    if not model_files_present(definition):
+        from shared.utils.download import process_files_def
+        process_files_def(**definition, gen=gen)
+    return [fl.locate_file(name) for name in _model_files(definition)]
 
 
 def load_whisper(model_name: str, device: torch.device, **kwargs) -> whisper.Whisper:
@@ -86,17 +73,19 @@ def load_whisper(model_name: str, device: torch.device, **kwargs) -> whisper.Whi
     return (_load_whisper_medium if model_name == "medium" else _load_whisper_large_v3)(device, **kwargs)
 
 
+def load_transcriber(model_name: str, device: torch.device, check_cancelled=lambda: None, gen=None):
+    """A model of live voice by name (live_voice_model_name() gives the configured one): NVIDIA's, or one of Whisper's."""
+    if model_name != NEMOTRON_ASR:
+        return load_whisper(model_name, device, check_cancelled=check_cancelled, gen=gen)
+    from shared.deepy.nemotron_asr import load_nemotron_asr
+    check_cancelled()
+    return load_nemotron_asr(locate_model_files(NEMOTRON_ASR_DOWNLOAD_DEF, gen), device, check_cancelled)
+
+
 def _load_whisper_medium(device: torch.device, *, check_cancelled=lambda: None, gen=None) -> whisper.Whisper:
     check_cancelled()
-    model_dir = _whisper_medium_dir(gen)
-    config_path = model_dir / WHISPER_MEDIUM_CONFIG_FILENAME
-    weights_path = model_dir / WHISPER_MEDIUM_WEIGHTS_FILENAME
-    if not config_path.is_file():
-        raise FileNotFoundError(f"Whisper config file not found: {config_path}")
-    if not weights_path.is_file():
-        raise FileNotFoundError(f"Whisper weights file not found: {weights_path}")
-    with config_path.open("r", encoding="utf-8") as reader:
-        config = json.load(reader)
+    config_path, weights_path = locate_model_files(whisper_download_def("medium"), gen)
+    config = json.loads(Path(config_path).read_text(encoding="utf-8"))
     alignment_heads = str(config.get("alignment_heads", "") or "").strip()
     return _load_whisper(config["dims"], weights_path, device, alignment_heads.encode("ascii") if alignment_heads else None, check_cancelled=check_cancelled)
 
@@ -109,60 +98,38 @@ class _SkipRandomInitialization(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-def _load_whisper(dims, weights_path, device, alignment_heads, preprocess_sd=None, check_cancelled=lambda: None):
+def _load_whisper(dims, weights_path, device, alignment_heads, check_cancelled=lambda: None):
     check_cancelled()
     with _SkipRandomInitialization():
-        model = whisper.model.Whisper(whisper.model.ModelDimensions(**dims))
-    check_cancelled()
-    # The FP16 checkpoints keep their projections in FP16: Whisper casts them to the input dtype at each call, as it would FP32 copies
-    # of the same values. LayerNorm computes in FP32 with FP32 weights.
-    offload.load_model_data(model, str(weights_path), writable_tensors=False, default_dtype=None, preprocess_sd=preprocess_sd)
+        model = Whisper(whisper.model.ModelDimensions(**dims))
     check_cancelled()
     for module in model.modules():
-        if isinstance(module, torch.nn.LayerNorm):
-            module.float()
+        if isinstance(module, whisper.model.Linear):
+            module.to(device="meta", dtype=torch.float16)  # what the INT8 weights compute in: the checkpoint brings the tensors
+    # INT8 projections; the rest is stored in the precision it computes in, FP16 and the layer norms in FP32.
+    offload.load_model_data(model, str(weights_path), writable_tensors=False, default_dtype=None)
+    check_cancelled()
     if alignment_heads:
         model.set_alignment_heads(alignment_heads)
     model.eval()
     return model.to(device=device)
 
 
-def _whisper_on(model, device):
-    """Whisper ready to run on `device`: its FP16 weights on CUDA; FP32 on the CPU, converted once instead of at every call."""
-    return model.to(device=device) if device.type == "cuda" else model.to(device=device, dtype=torch.float32)
-
-
-def _large_v3_state_dict(state_dict):
-    replacements = (
-        ("model.", ""), (".layers.", ".blocks."), (".self_attn_layer_norm.", ".attn_ln."), (".encoder_attn_layer_norm.", ".cross_attn_ln."),
-        (".self_attn.", ".attn."), (".encoder_attn.", ".cross_attn."), (".q_proj.", ".query."), (".k_proj.", ".key."), (".v_proj.", ".value."), (".out_proj.", ".out."),
-        (".fc1.", ".mlp.0."), (".fc2.", ".mlp.2."), (".final_layer_norm.", ".mlp_ln."), ("encoder.layer_norm.", "encoder.ln_post."), ("decoder.layer_norm.", "decoder.ln."),
-        (".embed_positions.weight", ".positional_embedding"), (".embed_tokens.", ".token_embedding."),
-    )
-    converted = {}
-    for name, tensor in state_dict.items():
-        for old, new in replacements:
-            name = name.replace(old, new)
-        converted[name] = tensor
-    return converted
+def cpu_ready(model):
+    """A transcriber ready to run on the CPU: FP32 weights, made once instead of at every call."""
+    return float_linears(model).float()
 
 
 def _load_whisper_large_v3(device, *, check_cancelled=lambda: None, gen=None):
-    from shared.utils.download import process_files_def
-
     check_cancelled()
-    folder = fl.locate_folder(WHISPER_LARGE_V3_FOLDER, error_if_none=False)
-    if not _whisper_medium_files_present(Path(folder) if folder else None):
-        process_files_def(**WHISPER_LARGE_V3_DOWNLOAD_DEF, gen=gen)
+    config_path, weights_path = locate_model_files(whisper_download_def("large-v3"), gen)
     check_cancelled()
-    config_path = fl.locate_file(f"{WHISPER_LARGE_V3_FOLDER}/config.json")
-    weights_path = fl.locate_file(f"{WHISPER_LARGE_V3_FOLDER}/model.safetensors")
     config = json.loads(Path(config_path).read_text(encoding="utf-8"))
     dims = dict(
         n_mels=config["num_mel_bins"], n_audio_ctx=config["max_source_positions"], n_audio_state=config["d_model"], n_audio_head=config["encoder_attention_heads"], n_audio_layer=config["encoder_layers"],
         n_vocab=config["vocab_size"], n_text_ctx=config["max_target_positions"], n_text_state=config["d_model"], n_text_head=config["decoder_attention_heads"], n_text_layer=config["decoder_layers"],
     )
-    return _load_whisper(dims, weights_path, device, whisper._ALIGNMENT_HEADS["large-v3"], _large_v3_state_dict, check_cancelled)
+    return _load_whisper(dims, weights_path, device, whisper._ALIGNMENT_HEADS["large-v3"], check_cancelled)
 
 
 def _make_temp_audio_path() -> Path:
@@ -234,61 +201,58 @@ def _serialize_segments(segments: list[dict[str, Any]], timestamp_type: str | No
     return serialized
 
 
-def transcribe_media(source_path: str, *, timestamp_type: str | None = None, audio_track_no: int | None = None, device: str | None = None, model_name: str | None = None, language: str | None = None, prepared_model: list | None = None, check_cancelled=lambda: None, duration_seconds: float | None = None, condition_on_previous_text: bool = True, include_audio: bool = False) -> dict[str, Any]:
+def transcribe_media(source_path: str, *, timestamp_type: str | None = None, audio_track_no: int | None = None, device: str | None = None, model_name: str | None = None, language: str | None = None, prepared_model: list | None = None, check_cancelled=lambda: None, duration_seconds: float | None = None, condition_on_previous_text: bool = True, include_audio: bool = False, skip_silence: bool = False, gen=None) -> dict[str, Any]:
+    """`prepared_model`: [a model of load_transcriber() for a run on the CPU], which takes it. On CUDA the shared one reads (shared.deepy.transcribers)."""
+    from shared.deepy.transcribers import transcriber
     normalized_timestamp_type = normalize_timestamp_type(timestamp_type)
     source_path = str(source_path or "").strip()
     if len(source_path) == 0 or not media_source_exists(source_path):
         raise FileNotFoundError(f"Media file not found: {source_path}")
     device = torch.device(device if device is not None else "cuda" if torch.cuda.is_available() else "cpu")
     model_name = model_name or whisper_model_name()
+    streaming = model_name == NEMOTRON_ASR
+    if streaming and normalized_timestamp_type is not None:
+        raise ValueError("NVIDIA Unified ASR gives no timestamps: use a Whisper model.")
+    label = "NVIDIA Unified ASR" if streaming else f"Whisper {model_name}"
     started = time.perf_counter()
     audio_path, temporary_paths = _prepare_audio_input(source_path, audio_track_no=audio_track_no, duration_seconds=duration_seconds)
     prepared = time.perf_counter()
-    model = None
     cancellation_hooks = []
     try:
         check_cancelled()
-        if prepared_model is None:
-            model = load_whisper(model_name, device)
-        else:
-            model = prepared_model.pop()
+        # Whisper writes words for a recording without a voice (large-v3: "Thank you."): skip_silence gives an empty text instead.
+        # A caller measuring delivery can reuse the same mono 16 kHz samples Whisper would load.
+        audio = whisper.load_audio(audio_path) if include_audio or skip_silence or streaming else audio_path
+        if skip_silence and not has_voice(audio):
+            print(f"[{label}] No voice in the recording.", flush=True)
+            return {"text": "", "language": "", "segment_count": 0, **({"audio_16k": audio} if include_audio else {})}
+        on_cpu = prepared_model and device.type != "cuda"
+        with contextlib.nullcontext(cpu_ready(prepared_model.pop())) if on_cpu else transcriber(model_name, device, check_cancelled, gen) as model:
             check_cancelled()
-        model = _whisper_on(model, device)
-        check_cancelled()
-        if prepared_model is not None:
             # Check at encoder/decoder boundaries, including each decoded token.
-            # Hooks belong only to this recording's model, never to TTS models.
             for module in (model.encoder, model.decoder):
                 cancellation_hooks.append(module.register_forward_pre_hook(lambda module, inputs: check_cancelled()))
-        loaded = time.perf_counter()
-        print(f"[Whisper {model_name}] Loaded on {model.device}; transcribing...", flush=True)
-        # A caller measuring delivery can reuse the same mono 16 kHz samples Whisper would load.
-        audio = whisper.load_audio(audio_path) if include_audio else audio_path
-        raw_result = model.transcribe(
-            audio,
-            verbose=None,
-            fp16=device.type == "cuda",
-            word_timestamps=normalized_timestamp_type == "word",
-            language=language,
-            condition_on_previous_text=condition_on_previous_text,
-        )
+            loaded = time.perf_counter()
+            print(f"[{label}] Loaded on {model.device}; transcribing...", flush=True)
+            whisper_options = {} if streaming else dict(verbose=None, fp16=device.type == "cuda", word_timestamps=normalized_timestamp_type == "word", condition_on_previous_text=condition_on_previous_text)
+            try:
+                raw_result = model.transcribe(audio, language=language, **whisper_options)
+            finally:
+                for hook in cancellation_hooks:  # (the shared model serves other callers next)
+                    hook.remove()
         check_cancelled()
         speech = speech_intervals(audio_path) if normalized_timestamp_type is not None else []
         transcribed = time.perf_counter()
-        print(f"[Whisper {model_name}] Audio preparation {prepared - started:.2f}s; model loading {loaded - prepared:.2f}s; transcription {transcribed - loaded:.2f}s.", flush=True)
+        print(f"[{label}] Audio preparation {prepared - started:.2f}s; model loading {loaded - prepared:.2f}s; transcription {transcribed - loaded:.2f}s.", flush=True)
     finally:
-        for hook in cancellation_hooks:
-            hook.remove()
         for temporary_path in temporary_paths:
             try:
                 temporary_path.unlink(missing_ok=True)
             except Exception:
                 pass
-        if model is not None:
-            del model
-        gc.collect()
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+        if device.type != "cuda":
+            model = None
+            gc.collect()
 
     segments = list(raw_result.get("segments", []) or [])
     payload = {

@@ -139,10 +139,12 @@ def acquire_main_GPU_ressources(state):
         torch.cuda.synchronize()
     return True
 
-def try_acquire_GPU_ressources(state, process_id, process_name):
+def try_acquire_GPU_ressources(state, process_id, process_name, *, skip_residents=False):
     """Atomically claim an idle GPU, without suspending an active generation."""
     gen = get_gen_info(state)
     with gen_lock:
+        if skip_residents and gen.get("gpu_residents"):
+            return False
         status = gen.get("process_status")
         if status is not None and not (status == "process:main" and not _main_generation_active_locked(gen)):
             return False

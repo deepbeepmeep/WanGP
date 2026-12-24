@@ -1,0 +1,24 @@
+{
+    "model": {
+        "name": "ActionMesh V2 Video to Mesh Animation",
+        "architecture": "actionmesh_v2",
+        "description": "ActionMesh V2 (Meta) copies the motion of a video onto a 3D mesh of its subject and returns a rigged, animated mesh (GLB). Give it your own mesh, whose textures are kept, or let it make one from the first frame, which a 3D Refiner and a Texturer can detail and paint before the animation. The motion comes from a real video instead of a text description as with AnimateAnyMesh, and can last hundreds of frames. Non-commercial use only.",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/actionmesh_v2_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/actionmesh_v2_int8_convrot.safetensors"
+        ]
+    },
+    "prompt": "Animated character",
+    "image_mode": 1,
+    "video_prompt_type": "V",
+    "num_inference_steps": 15,
+    "guidance_scale": 1.4,
+    "batch_size": 1,
+    "seed": 42,
+    "custom_settings": {
+        "max_frames": 46,
+        "frame_step": 1,
+        "smoothing": 0.5,
+        "max_faces": 100000
+    }
+}

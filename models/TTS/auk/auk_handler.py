@@ -45,7 +45,7 @@ class family_handler:
             'group': 'tts', 'audio_only': True, 'image_outputs': False, 'sliding_window': False, 'device_explicit': True,
             'image_prompt_types_allowed': '', 'no_negative_prompt': True, 'guidance_max_phases': 0 if flash else 1, 'embedded_guidance': False,
             'inference_steps': not flash, 'temperature': False, 'supports_early_stop': True,
-            'profiles_dir': ['auk'], 'compile': False,
+            'profiles_dir': ['auk'],
             'text_prompt_enhancer_instructions': SYSTEM_PROMPT, 'text_prompt_enhancer_max_tokens': 1024,
             'prompt_enhancer_button_label': 'Refine',
             'prompt_enhancer_transcription_use_duration': True,

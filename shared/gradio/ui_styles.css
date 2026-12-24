@@ -141,12 +141,19 @@ gradio-app {
     border-radius: 4px;
 }
 
+.wangp-control-image:not(:has(.image-frame img)) .wangp-add-image {
+    display: none !important;
+}
+
 /* Image inputs use a landscape icon, sized and colored by the native label. */
 .amg-image-gallery > [data-testid="block-label"] {
     z-index: 30;
 }
 .amg-image-gallery:has(.preview) > [data-testid="block-label"] {
     max-width: calc(100% - 100px);
+}
+.amg-reference-images .amg-image-gallery:has(.preview) > [data-testid="block-label"] {
+    max-width: calc(100% - 155px);
 }
 .amg-image-gallery > [data-testid="block-label"] > span {
     background: currentColor;

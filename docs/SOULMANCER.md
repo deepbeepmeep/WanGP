@@ -10,7 +10,8 @@ If you used the Avatar app, your conversations, productions, cast and settings c
 ## Starting a Conversation
 
 1. Use the tabs above the portraits on the start screen. Choose **Solo** for one character or **Group** for up to three. In Group, pick the characters in seating order.
-2. Click **Start Conversation**. Soulmancer remembers the last Solo or Group session you launched and keeps a separate cast for each tab. For scripted lines, see **Studio** below.
+2. Turn on **Audio Only** to talk by voice alone, or leave it off to see the characters move (see **Audio Only** below).
+   Click **Start Conversation**. Soulmancer remembers the last Solo or Group session you launched and keeps a separate cast for each tab. For scripted lines, see **Studio** below.
    The first start of a WanGP session loads the voice, the transcriber, Deepy and the avatar model, which
    takes a minute or two; the character then greets you and introduces itself.
 3. Press and hold **Hold to Talk** or the **Space** key while you speak and release it when you are done, or type a message and
@@ -21,7 +22,7 @@ If you used the Avatar app, your conversations, productions, cast and settings c
 5. **End Session** returns to the start screen. It stops playback and releases the session's video history.
    The models stay loaded for reuse. Starting another conversation still warms up the new character's video.
 6. **Unload** beside **End Session** ends the conversation and releases the Vidu transformer, refiner and text encoder.
-   You can also use **Unload** on the start screen after ending a session. The voice, speech recognition and Deepy stay available.
+   You can also use **Unload** on the start screen after ending a session. The voice, speech recognition and Deepy stay available. Unload also frees cached local Deepy checkpoints for all apps and ordinary chat. Saved conversations remain available. Use **End Session** to keep the current prompt checkpoint warm for another session.
 
 Click **Avatar** in the toolbar to return to the Solo and Group picker. During a live conversation, **Switch Cast** opens the selected cast's latest conversation. **Cancel** or **Escape** keeps the current session running. Use **Manage Avatars** below the portraits to create, import or edit avatars.
 
@@ -31,6 +32,10 @@ Reopening Studio leaves the stage idle until you choose a production.
 The toolbar shows the current activity alongside the mode buttons. A thin bar shows progress when a task
 reports it. A moving bar means the task is still running without an estimate. Switching modes during a live
 session asks you to confirm before ending it.
+
+In live Avatar conversations, Deepy reads the media generation guide when it needs to create or edit media.
+Speech and stage controls are always available. Avatar conversations skip the shared Plugin toolbox.
+Studio keeps its own tools for preparing a production.
 
 To follow model requests, tool calls, replies and any thoughts the model shares, enable **Settings → General → Show Deepy chat tab**.
 Select **Deepy** in the right pane to read the conversation. Return to **Conversation** or **Timeline** to
@@ -54,23 +59,78 @@ The toolbar shows live model speed and response time. Hover over the response ti
 the keyboard to inspect the breakdown and copy it. An automatic exchange reports time to the first
 video chunk. A reply to a direction also includes the wait until you see it.
 
+### Audio Only
+
+Turn on **Audio Only** to talk with Deepy by voice alone, with one character or a group. A glowing ring takes the place
+of each character's picture: its bars show the frequencies of the voice as you hear it. You can choose each character's
+color in the avatar editor. Everything else works as usual: the microphone modes, typing, interruptions, replays and exports.
+
+Choose it when you want the quickest answers, when your GPU has little VRAM to spare, or when you simply want to talk while you do something else.
+
+- The switch is on the start screen, and in the top corner of the stage while you talk. Changing it during a conversation cuts the current answer
+  and continues the same conversation the other way. Going back to video loads the avatar model again, which takes longer.
+  Your choice is remembered for the next conversations.
+- The avatar model is not loaded, and not downloaded if you never had it. If it was still in memory from an earlier conversation, it is released.
+- Deepy, the voice and the speech recognition stay in VRAM together. When one of them needs more room, the others give back
+  only what is missing and take it again later. With enough VRAM nothing moves between your words and the answer.
+  This needs WanGP's own VRAM allocator, the default on NVIDIA GPUs. With another allocator the models take turns, as they do with video.
+- The characters no longer act: outfits, backgrounds, gestures and pictures they hold up are not shown. You can still ask Deepy to make
+  separate images, videos or recordings. Clothes and backgrounds chosen earlier with video come back when you turn Audio Only off.
+- An exported conversation shows the character's portrait while an audio-only line plays.
+
+**Studio** always uses video.
+
 ### Choosing When the Microphone Listens
 
-Use the menu beside **Hold to Talk**. The choice applies to this page for the current session.
-Choose **Mic settings…** in the same menu to adjust the pause before sending, the activity meter and interruptions.
+Use the menu beside **Hold to Talk** to switch modes for the current session.
+Choose **Mic settings…** in that menu to set the **Default Recording Mode** for conversations you start in this
+browser. You can also adjust the pause before sending and how much speech it takes to interrupt.
+
+The background of **Hold to Talk** fills as the microphone picks up sound, including room noise. In automatic modes,
+**Hearing you…** means the browser has detected speech and started a message. If the background stays empty while
+you speak, check that your browser is using the right microphone and that it is unmuted.
 
 - **Manual** is the default. Starting a conversation leaves the microphone off. Hold the button until the page says
-  **Release to send**. A tap shorter than 350 ms of recording leaves the reply playing. If the browser asks for
+  **Release to send**. A headset may need a second to wake up. Speak once the background responds. A tap shorter than 350 ms of recording leaves the reply playing. If the browser asks for
   permission after you let go, allow it and press again when you are ready.
 - **Auto Listen** waits for the characters to finish playing on this page and for Deepy to be listening.
   Speak when you see **Listening…**. A pause of about two thirds of a second sends the message.
-- **Auto + Interrupt** also listens during replies. Sustained speech cuts in automatically. Use headphones if
-  sound from the speakers triggers an interruption. Echo cancellation depends on your browser and equipment.
+  If you hear other people in the room, try **Settings > Microphone > Background Voice Filter > Strong**.
+- **Auto + Interrupt** keeps listening once the session is ready, including while Deepy reloads or prepares a reply.
+  When your message is transcribed, Deepy can stop thinking and answer your updated request.
+  If you speak over a character or a reply arrives while you speak,
+  playback pauses immediately when speech is detected. Your final words replace the rest of the reply.
+  If the microphone picked up a noise and no words are recognized, playback continues where it paused
+  without a warning.
+  Use headphones if sound from the speakers triggers an interruption. Echo cancellation depends on your
+  browser and equipment. With a quiet microphone, send one message before you try to interrupt.
+
+If you say more before hearing a reply, Soulmancer gives Deepy all the parts together, in order.
+The recordings stay separate in the conversation. While you wait for that reply, automatic listening
+ignores a standalone “mmm” or “mm-hmm” so a background sound cannot replace your question.
+A standalone “yeah” detected automatically while that answer is pending appears under **Insert unsent words**.
+You can still answer a character with “yeah” or “mm-hmm” once the reply starts, or use **Hold to Talk** to send it deliberately.
+
+The button background follows the microphone level. **Hearing you…** means the browser has detected speech.
+Your words appear in the conversation while you speak. In video mode, they can briefly lag behind while the GPU
+finishes a video step. The last words look paler because they can still change as you go on.
+In either automatic mode, you can press **Send** with an empty message box to finish a visible voice message immediately.
+Live transcription helps replies start sooner because the message is already read when you stop talking. It needs
+an NVIDIA or AMD GPU and the **NVIDIA Unified ASR** voice model, which WanGP uses by default for the 25 languages it covers (see
+[Microphone](#microphone)). With Whisper, the text appears once the message is sent.
 
 Automatic modes keep the microphone open while the session is active and the page is visible. The browser checks
-for speech locally and includes a short lead-in so the first syllable is easier to hear. Each automatic message lasts
+for speech locally and sends nothing until it finds a voice. If you start quietly, it keeps up to three seconds
+of the opening on this page while it checks for speech (one second with **Strong** after it learns your volume).
+**Auto + Interrupt** keeps that opening even if the
+character finishes speaking mid-word. If you cancel a recording, WanGP discards what it received. Each automatic message lasts
 up to 30 seconds. Other voices in the room can trigger a message. **Manual** lets you decide exactly what to send.
-Pausing the session or hiding the page releases the microphone. Ending the session resets the choice to **Manual**.
+**Pause** releases the microphone and saves unsent speech. If you already typed something, the draft stays untouched.
+Choose **Insert unsent words** to add the transcript. A single word from automatic listening also waits there for review.
+Otherwise the transcript goes in the empty message box. If the recording is uploading, the words arrive when it finishes.
+**Resume** leaves the draft in place. Review it and press **Send** when ready.
+Hiding the page releases the microphone and discards any unfinished recording.
+Ending the session closes the microphone. Opening a page on an already running session leaves it in **Manual**.
 
 ### Following the Reply
 
@@ -84,6 +144,7 @@ starts when the last voice finishes.
 
 Soulmancer numbers lines internally across all speakers, even when Deepy queues several replies. When you interrupt,
 Deepy gets the last completed line, the words you likely heard from the current speaker and the range to discard.
+If your words are still being transcribed, Deepy waits for them before answering again.
 It uses voice alignment when available, then estimates from playback time and line duration or speaking rate.
 The next video for an interrupted character starts with the last displayed frame available in the recording.
 This discards the video cache for unseen motion. If that frame is unavailable the character restarts from its portrait.
@@ -178,7 +239,7 @@ in both Free Stage and a planned production.
   Choose the character under **Speaker** and the delivery under **Voice**.
     - **Keep Original Voice** is the default. The soundtrack keeps the recorded voice and its expression. You can
       supply a transcript for captions. Soulmancer skips transcription and voice generation.
-    - **Use Avatar Voice** lets the character perform the line. Choose **Prepare Script** to run Whisper and see
+    - **Use Avatar Voice** lets the character perform the line. Choose **Prepare Script** to run Whisper, which knows when each word is said, and see
       the words with suggested ZONOS cues. Correct any transcription errors and adjust or delete the cues before
       choosing **Perform**. For example, try `[calm] I can't believe it. [pause 0.8s] [excited] We won!`
       ZONOS uses the character's own voice. The face follows the newly generated speech.
@@ -403,6 +464,9 @@ Five characters come built in, each with a portrait, a personality and a voice:
 Edit any of them, or click **New Avatar** to create your own:
 
 - **Name** and **Personality**: who the character is and how it talks. Deepy plays this character for the whole session.
+  The description can have up to 8,000 characters, counted under the field. Say how the character speaks as well as who they are:
+  dialect, slang, bluntness and favourite expressions are followed as written, and a few example lines help. Long descriptions
+  use part of Deepy's context, so for a group of detailed characters choose a larger **Context Window Tokens** in Deepy's settings.
 - **Speaking style** sets this character's conversational tone. Leave it on **Character default** to follow the personality.
 - **Reply length** guides casual replies. **Standard** is the original target of one to three short sentences
   under 50 words. **Brief** asks for one short sentence. **Natural** asks for one to three sentences without
@@ -412,6 +476,8 @@ Edit any of them, or click **New Avatar** to create your own:
   **Expressive** or **Theatrical**, or leave **Character default** to follow the personality. Each member of a group
   can have a different setting. Changes apply when you start or resume a conversation. **Say Exactly** still follows
   your own directions.
+- **Color in Audio Only**: the color of the ring shown for this character's voice in Audio Only conversations. Pick one of the
+  ready-made sets or any color of your own; the ring adapts it to the light and dark themes. With **Auto**, the characters of a group get different colors.
 - **Look** (optional): a short description of the portrait, used in group conversations so the characters know what the others look like.
 - **Voice**: one of the built-in voices (click a voice to hear it, click it again to stop it), or a voice of your own: **Use a Voice Sample** takes an audio file
   of one person speaking clearly, without music, 10 to 30 seconds being best (the first 60 seconds are used). The character then speaks
@@ -466,22 +532,53 @@ The gear icon opens **Settings**. Switch tabs to review your choices, then selec
 
 ### Microphone
 
+- **Default Recording Mode** starts out as **Manual**. Choose **Auto Listen** or **Auto + Interrupt** to open
+  the microphone when a conversation you start in this browser is ready. Changing this preference leaves the
+  current session alone. Switch its mode beside **Hold to Talk**.
+- **Background Voice Filter** applies to both automatic modes. **Automatic** learns your speaking volume from
+  the first message it understands in each new conversation and adjusts with each new message. Pausing or
+  changing microphone modes keeps the current calibration. It ignores quieter voices when deciding
+  whether to start a message or interrupt playback. In a room with other people talking, try **Strong**.
+  It also limits the opening to one second and lets a message end while quieter voices continue.
+  It can miss soft speech. Choose **Off** to pick up more distant speech. The filter uses volume, so two people
+  speaking equally loudly into the microphone can both trigger it. Send a message with **Hold to Talk** to
+  recalibrate after moving closer or farther away. Your filter choice stays in this browser.
+- The model that turns your voice into text is WanGP's **Live Voice Model**, in **Configuration > Extensions > Speech Recognition**.
+  **Auto**, the default, uses **NVIDIA Unified ASR** for the 25 European languages it covers: it gives the quickest answers
+  and shows your words while you speak. Speakers of other languages get Whisper. If your browser is set to another language
+  than the one you speak, choose the model yourself (see
+  [Voice input and transcription](DEEPY.md#voice-input-and-transcription)). The change applies to the next session.
 - **Voice Delivery Cues** is on by default. After three usable voice messages, Soulmancer can tell Deepy if you sound
   noticeably faster, slower, louder, quieter, higher or lower in pitch than usual. The comparison uses recent messages
   in this session. Deepy gets a short description, including when you use a remote agent. Turn it off to skip the analysis.
-- **Pause before sending** controls automatic listening. **Quick** waits 440 ms and **Patient** waits one second.
+- With **NVIDIA Unified ASR**, transcription starts as you speak. It normally updates after 400 ms of new audio,
+  including the lead-in, and can take longer on a busy GPU. After 160 ms of quiet in automatic mode
+  (400 ms with **Strong** once calibrated), Soulmancer
+  requests an early reading so your message can be ready when the pause ends.
+  If a reading comes back empty, the last words stay visible. Soulmancer can send them if it confirms that
+  only a short pause followed. If the final words are uncertain, check the text box for an editable draft.
+  For a single uncertain word in automatic mode, or if you already typed something, look below the box.
+  Choose **Insert unsent words** to add the preview to your draft or **×** to dismiss it. Neither sends a message.
+- **Pause Before Sending** controls when an automatic message goes to Deepy. **Quick** waits 440 ms and **Patient** waits one second.
   **Adaptive** starts at 480 ms for short messages and allows more time when you pause mid-sentence.
   Return to **Standard** for the usual 660 ms. If you resume before the pause expires, Soulmancer keeps the whole
-  message and starts the quiet timer again. Once sent, the message is final. Wait for the microphone to listen
+  message and starts the quiet timer again. Brief, faint sounds can extend the pause by up to 240 ms while
+  the microphone checks whether you have more to say. Once sent, the message is final. Wait for the microphone to listen
   again or use **Auto + Interrupt** to cut in during a reply. For longer pauses, use **Hold to Talk**.
+- **Interrupt Deepy’s Thinking** applies to **Auto + Interrupt**. **Immediately** asks Deepy to stop as soon
+  as your final transcript is ready. You can give the current thought up to 250 ms, 500 ms, 1, 2 or 5 seconds
+  to finish. Deepy uses the new message sooner if the thought ends early. Partial words, silence and cancelled
+  recordings leave the thought alone. This setting stays in your browser. **When You Speak While Deepy Works**
+  separately controls whether to cancel an image or video generation.
 - With **Auto + Interrupt**, you can temporarily lower playback when a sound might be speech. It returns to full
-  volume if the sound stops. **Speech Needed to Interrupt** defaults to **Standard**. Choose **Allow short gaps**
-  if pauses between syllables keep you from cutting in. It also checks for 320 ms of voiced sound in the last
+  volume if the sound stops. **Speech Needed to Interrupt** defaults to **Standard**, which takes at least
+  220 ms of voiced sound during playback. It can also recognize separate syllables with 360 ms of speech in
+  the last 700 ms, a change in volume and a strong ending. Choose **Allow short gaps** for an additional
+  check that can respond sooner. It looks for 320 ms of voiced sound in the last
   400 ms, with a sustained ending and a change in volume. This can pick up background sounds sooner.
   **Ignore brief sounds** requires more sustained speech. This can let a quick “mm-hm” pass and can also miss
   a short command like “stop.” This setting only applies while a character is speaking.
-- **Show microphone activity on the talk button** adds a level bar. **Escape** can discard a recording
-  before it is sent. An interruption that has already stopped a reply stays in effect.
+- **Escape** can discard a recording before it is sent. In **Auto + Interrupt**, the paused reply continues.
 
 ### Performance
 
@@ -525,12 +622,22 @@ The gear icon opens **Settings**. Switch tabs to review your choices, then selec
   - The numbers suggest a system RAM range (up to 64 GiB) and a GPU size (10 or 8 GiB). Both choices also work on machines with more RAM.
     Both run the local 27B PTQ1_0 model with 32,000 context tokens. Context summaries run without thinking because thinking during
     compaction requires at least 48,000 tokens. The first use may download model files.
-  - Both Bonsai choices inherit Deepy's KV cache quantization. **Video KV Cache** only affects the video model.
+  - When Soulmancer selects Bonsai, including through **Auto**, both keys and values use Q4.
+    Deepy's Q4 or Q4.1 choice and any configured exact-token window are preserved. Other formats switch to Q4 for the conversation.
+    **Use Current Deepy Engine** keeps your usual Deepy settings. **Video KV Cache** only affects the video model.
     For example, Deepy's Q4_1 with one INT8 prefix page and 1,024 recent INT8 tokens takes about 668 MiB at 32,000 tokens.
     The full context is allocated by default. Below 10 GiB of VRAM with VMM and CUDA graphs, Bonsai without speculation
     reads long prompts in smaller batches to reduce temporary memory. The desktop and other applications also need VRAM.
   - A request from the main Deepy chat or another app such as Showrunner returns Deepy to its usual engine.
     Soulmancer keeps its own conversation and resumes it on your next message. Changing engines takes time to reload the weights.
+- **Keep Bonsai in Reserved RAM** appears in **Settings > Performance** when you select Bonsai with or without MTP.
+  **Follow Deepy Settings** is the default. **Enabled** pins about 5.5 GiB of Bonsai weights in system RAM so Deepy can
+  return to VRAM faster after the avatar speaks. **Disabled** leaves those weights unpinned. The choice applies when
+  you start or reopen a conversation. **Auto** and **Use Current Deepy Engine** always follow Deepy's own setting.
+  - Soulmancer recommends enabling this when the video avatar and Bonsai are unlikely to stay in VRAM together
+    and the Reserved RAM budget has room. Pinning offers little benefit when both stay in VRAM.
+  - The automatic memory profile and text encoder choices account for the extra RAM. If the combined models
+    exceed the budget, Soulmancer suggests disabling pinning here. Your other Deepy sessions keep their own settings.
 - **ZONOS Voice Weights** defaults to **Auto** for new settings. It follows the automatic choice for **Avatar Weights**
   even when you select a different avatar format manually. Auto selects **NVFP4 + Q4 Residual** on RTX 50 series GPUs
   and newer, and **W4A8 + Q4 Residual** on earlier GPUs. The dropdown shows the resolved format.
@@ -584,13 +691,15 @@ The gear icon opens **Settings**. Switch tabs to review your choices, then selec
 - **Text Encoder**: the model that reads the avatar's directions. **Auto** (the default) picks **8-bit** (about 10 GB) when your
   Reserved RAM holds it beside the avatar and Deepy, and **4-bit** (about 6.5 GB, a faster load) otherwise; 4-bit reads directions
   slightly less exactly, with no visible difference in tests. Changing it loads the avatar again at its next line.
+- During a live session, Deepy's media generation tools and any jobs you start in the main queue use **Profile 0**. The queue returns to its usual profile when the session ends. The avatar uses its own setting below.
 - **Avatar Memory Profile** shows the profile **Auto** would choose, how it loads video layers and the estimated Reserved RAM needed to include the text encoder.
   - With WanGP’s default video preload setting, Auto streams video layers at **7 GiB of VRAM or less** in every rendering mode. Up to **8 GiB**, it also streams when the refiner is on (**Quality** and **Ultra**). This leaves more space for the voice and video cache. An 8 GiB card running **Very Fast** still uses dynamic preload.
   - When the full plan fits in Reserved RAM, Auto includes the text encoder and chooses **Profile 2** for streaming or **Profile 1** for dynamic preload. Otherwise it leaves the text encoder in ordinary RAM and chooses **Profile 4** for streaming or **Profile 3** for dynamic preload.
   - With PDD, a 4-bit text encoder, a 4-bit voice and no Deepy reservation, the estimated threshold is **19.4 GiB** with the refiner or **16.9 GiB** without it. The estimate includes the audio models and cache space. The 8-bit text encoder adds about 3.6 GiB. Reserving RAM for local Deepy also increases the threshold.
   - With the MMGP VRAM allocator, **Profiles 1 and 3** preload as many blocks as fit. As the workload changes, MMGP accounts for other resident models, caches and working memory. Soulmancer normally keeps ZONOS on the GPU during a batch of lines. After the last line, it parks the voice so the next reply can reuse it if space permits. Vidu can reclaim that memory for video, then give back preloaded blocks when speech resumes. Without the MMGP allocator, Soulmancer suspends the voice instead.
   - At **6 GiB of VRAM or less** with **Quality** or **Ultra**, ZONOS finishes each line and makes its VRAM available before Vidu decodes the video. This can delay the first frame of longer lines. For faster playback on these cards, use **Very Fast**.
-  - When Deepy takes the GPU, Soulmancer normally suspends the avatar. With at least 12 GiB of VRAM, a mode without refinement and local Bonsai, MMGP can park the avatar instead. Its VRAM stays available for other models to reclaim.
+  - For local video conversations with the MMGP VRAM allocator and **Profile 0, 1, 3 or 3+** (including a matching Auto selection), Soulmancer measures how much VRAM Deepy releases for the greeting. If the warmed avatar leaves enough room for Deepy and working memory, both stay on the GPU between replies, even with full refinement. MMGP can reclaim parked blocks as needed. When space runs short, the models take turns using VRAM and Soulmancer checks again after conditions improve.
+  - Vidu streams the text encoder when a new direction needs it. On **Profile 1**, the layers stream directly from Reserved RAM when the encoder fits in the reservation. Encoding releases its own buffers and leaves the video stages in place. A repeated direction can use the cached result.
   - Manual profile choices stay in effect. An explicit video preload setting in WanGP keeps the previous Auto selection of **Profile 1** or **3**. With default preload, **Profiles 2 and 4** stream the backbone and any refiner layers from RAM at each rendering size. Small base weights stay in VRAM. Lowering the resolution saves computation but the same weights still have to move.
 
 ## Group Conversations
@@ -703,9 +812,11 @@ Soulmancer’s settings start on **Auto**: they read your GPU, VRAM and RAM and 
 3. **With 64 GiB of RAM or less, leave Deepy Engine on Auto.** Soulmancer selects Bonsai 2.5 for its conversations. You can also select it explicitly to free memory on a larger PC.
 4. **To use a cloud agent**, choose **Codex**, **Claude Code** or **OpenCode** under **Configuration > Deepy / Prompt Enhancer**, then **Use Current Deepy Engine** in Soulmancer. Answers count against your subscription.
 5. **Auto selects the avatar weights and text encoder separately.** It can pair 4-bit avatar weights with the 8-bit text encoder when Reserved RAM allows.
-6. **Keep Deepy in Reserved RAM only if the start screen suggests it.** Deepy's model then waits in locked RAM while the avatar speaks, so it answers sooner. It needs about 30 GB of **Reserved RAM** for **Base Model** and about 55 GB for **Base Model and All Experts** (Qwen4): 96 GB of RAM or more, never 64 GB. Without that room it slows the avatar badly, so leave it **Disabled**. It does nothing with a cloud agent.
+6. **Check the Reserved RAM recommendation on the start screen.** When Deepy has to leave VRAM, it can reload faster from locked RAM.
+   - If you selected Bonsai, use **Settings > Performance > Keep Bonsai in Reserved RAM**. You can leave pinning disabled for Qwen4 in WanGP.
+   - If you use Qwen4, **Keep Deepy in Reserved RAM** in WanGP needs about 30 GB of Reserved RAM for **Base Model** and about 55 GB for **Base Model and All Experts** alongside the avatar. Use this on PCs with 96 GB of RAM or more. Without that room it slows the avatar badly, so leave it **Disabled**. It does nothing with a cloud agent.
 7. **480p answers fastest.** Higher video qualities can fall behind the voice even on fast GPUs.
-8. **Keep your kernels up to date.** **WGPKernels 1.8.0** runs the 4-bit avatar several times faster: without it, it runs on a slower path, and the start screen tells you to update (choose **Upgrade** in WanGP's update script). Current **GGUF kernels** speed up Deepy.
+8. **Keep your kernels up to date.** Choose **Upgrade** in WanGP's update script. WGPKernels 1.8.0 and later speed up the 4-bit avatar. On supported CUDA 13 GPUs, [WGPKernels 1.8.1](INSTALLATION.md) also reduces the VRAM Deepy needs to process long prompts with NVFP4 or MXFP8 routed experts. Current **GGUF kernels** speed up Deepy.
 9. **Give Soulmancer the GPU.** A generation running in the background, a game or a browser playing video slows every reply. Leave the **Avatar Memory Profile** on Auto. Auto considers both VRAM capacity and whether the render uses a refiner.
 
 If **Directions and avatar setup** takes seconds on every change of action, check **Configuration > RAM/VRAM Management > Direct Checkpoint Reads**.
@@ -736,7 +847,7 @@ computer running WanGP itself): over plain http, type your messages.
 ## Requirements and Limits
 
 - Deepy Prime must be enabled (Configuration > Deepy). A local language model works, as does a remote one.
-- The Vidu S3 Avatar Mini and ZONOS3 Mini models are downloaded the first time they are used.
+- The Vidu S3 Avatar Mini and ZONOS3 Mini models are downloaded the first time they are used. Audio-only conversations need ZONOS3 Mini only.
 - One live session at a time. When you use Deepy elsewhere, Soulmancer gives it back while listening or after the current turn. Speak again in Soulmancer to continue the conversation.
 - The wait depends on GPU speed, memory bandwidth and how many weights fit in VRAM. When generation falls behind
   real time, longer replies need a larger buffer.

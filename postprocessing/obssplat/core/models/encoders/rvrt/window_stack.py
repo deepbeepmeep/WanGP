@@ -77,6 +77,26 @@ def window_stack(
     bf16_output: bool = False,
 ) -> torch.Tensor:
     """Window stack, including entry norm and the final norm/post. Does not modify inputs."""
+    return _run_stack(x, delta, post, gelu, params, config, eps, bf16_output, False)
+
+
+@torch.library.custom_op("wangp_obssplat::rvrt_window_stack_", mutates_args=("x", "delta"), device_types="cuda")
+def window_stack_(
+    x: torch.Tensor,
+    delta: torch.Tensor | None,
+    post: torch.Tensor | None,
+    gelu: torch.Tensor,
+    params: list[torch.Tensor],
+    config: list[int],
+    eps: list[float],
+) -> None:
+    """Consume private BF16 convolution outputs, returning the final result in x."""
+    if x.dtype != torch.bfloat16 or (delta is not None and delta.dtype != x.dtype):
+        raise ValueError("in-place window scratch requires BF16 inputs")
+    _run_stack(x, delta, post, gelu, params, config, eps, True, True)
+
+
+def _run_stack(x, delta, post, gelu, params, config, eps, bf16_output, consume):
     b, t, h, w, c = x.shape
     if (
         c != 128
@@ -105,8 +125,11 @@ def window_stack(
     if any(z.shape != (128,) or z.dtype != torch.float32 for z in params[:4]):
         raise ValueError("invalid entry norm parameters")
     rows = b * t * h * w
-    q = x.new_empty(x.shape, dtype=torch.bfloat16)
-    a = torch.empty_like(q)
+    # Entry normalization reads complete, disjoint rows before replacing x.
+    # The first attention starts after the last read of delta. The FP32 skip
+    # paths and the borrowed outer residual (post) stay independent.
+    q = x if consume else x.new_empty(x.shape, dtype=torch.bfloat16)
+    a = delta if consume and delta is not None else torch.empty_like(q)
     group = x.new_empty(x.shape, dtype=torch.float32)
     inner = torch.empty_like(group)
     capability = torch.cuda.get_device_capability(x.device)
@@ -215,8 +238,11 @@ def window_stack(
                     if sm120:
                         hidden = TensorDescriptor.from_tensor(tail, [64, 128])
                 # Eight warps reduce spilling of the residual and hidden expansion on Ada.
-                _tail_kernel[(triton.cdiv(rows, 64),)](
-                    *args, rows <= (1 << 24), slabs, hidden, num_warps=8 if ada else 4
+                # With linear weights on SM120 the 64-row tile spills the
+                # residual and accumulator. Keep the four-warp reduction order.
+                block = 32 if sm120 and slabs is None else 64
+                _tail_kernel[(triton.cdiv(rows, block),)](
+                    *args, rows <= (1 << 24), slabs, hidden, block, num_warps=8 if ada else 4
                 )
             base = group if end else inner
     return q if bf16_output else inner

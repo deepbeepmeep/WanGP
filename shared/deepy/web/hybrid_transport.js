@@ -73,15 +73,19 @@
       if (view.preview !== previewRevision) {previewRevision = view.preview; click('deepy_hybrid_preview_sync');}
       if (view.models !== modelsRevision) {modelsDirty = modelsRevision !== null; modelsRevision = view.models; flushModels();}
     }
+    const stopRun = () => control('stop_run');
+    window.WanGPStopScheduledRun = stopRun;  // the button beside the Generator's status line
     function catalog(state) {
       WAC.consumePayload({type: 'session_catalog', sessions: state.sessions, active_session_id: state.active_session_id, multi_session_enabled: state.multi_session});
       const title = document.querySelector('#assistant_chat_html .chat__plugin-session');
       if (state.plugin_session) {
         const label = title || document.createElement('div');
         label.className = 'chat__plugin-session';
-        label.textContent = label.title = state.active_session_title;
+        const name = Object.assign(document.createElement('span'), {textContent: state.active_session_title, title: state.active_session_title});
+        label.replaceChildren(name, ...(state.scheduled_run ? [Object.assign(document.createElement('button'), {type: 'button', textContent: 'Stop This Run', onclick: stopRun}), Object.assign(document.createElement('small'), {textContent: 'A message from you comes first: this run gives way and goes on later.'})] : []));
         if (!title) WAC.shell()?.prepend(label);
       } else title?.remove();
+      WAC.showPending();
     }
     function restoring(value) {
       restoration = value;
@@ -107,6 +111,8 @@
     };
     function generationSnapshot(state) {
       window.WanGPGenerationState.receive(state.generation_state, true);
+      window.WanGPAppBar?.publications(state.publications);
+      WAC.showPending(state.pending);
     }
     const transport = new DeepyConnection(base, {
       snapshot: state => {generationSnapshot(state); WAC.applyDisplaySettings(state.display_settings); renderWorkspaces(state.workspaces, true); restoring(state.restoration); WAC.consumePayload(state.chat); catalog(state); galleryRevision = settingsRevision = previewRevision = -1; refresh(state.host_view); window.WanGPFormSync.refresh(state.forms);},
@@ -120,6 +126,9 @@
         else if (event.type === 'chat') WAC.consumePayload(event.data);
         else if (event.type === 'host_view') refresh(event.data);
         else if (event.type === 'sessions') catalog(event.data);
+        else if (event.type === 'publications') window.WanGPAppBar?.publications(event.data);
+        else if (event.type === 'pending') WAC.showPending(event.data);
+        else if (event.type === 'scheduler') window.WanGPAppBar?.scheduler(event.data);
         else if (event.type === 'generation_state') window.WanGPGenerationState.receive(event.data);
         else if (event.type === 'error') showError(event.data);
       },

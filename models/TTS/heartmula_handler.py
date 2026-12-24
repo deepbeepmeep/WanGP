@@ -48,7 +48,6 @@ def _get_heartmula_model_def():
         "heartmula_codec_guidance_scale": 1.25,
         "heartmula_codec_steps": 10,
         "heartmula_codec_version": "",
-        "compile": False,  # ["transformer", "transformer2"]
     }
 
 

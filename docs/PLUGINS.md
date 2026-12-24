@@ -6,13 +6,15 @@ For configuration forms shared across browser windows, use the [shared form sync
 
 ## Discover Apps Included with WanGP
 
-The app bar is the main way to move between **Media Generator**, **Mask Generator** and your installed apps. Each app has an icon and a name. **More Apps** lists only the apps that do not fit when the window is narrow. Selecting an app keeps the other labels and icons in place. The icon buttons on the right open **Configuration** (**Alt+C**), **Apps & PlugIn Manager** (**Alt+P**) and **Infos** (**Alt+I**). Infos brings the guides together with **About** as its final page.
+The app bar is the main way to move between **Media Generator** and your enabled apps. Each app has an icon and a name. **More Apps** lists only the apps that do not fit when the window is narrow. Selecting an app keeps the other labels and icons in place. The icon buttons on the right open **Configuration** (**Alt+C**), **Apps & PlugIn Manager** (**Alt+P**), **Infos** (**Alt+I**) and, with Deepy Prime, **Deepy Jobs** (**Alt+J**). Infos brings the guides together with **About** as its final page.
 
 **Media Flow** and **Showrunner** come enabled with WanGP, and so does **Soulmancer** on GPUs with 10 GB of VRAM or more. Media Flow restores, upscales and processes long videos or folders; Showrunner plans and assembles complete productions with Deepy Prime; Soulmancer lets you talk face to face with live characters animated in real time. Each app keeps its yellow **New!** badge until its own tab has been opened, even if it was already enabled. Viewing or dismissing an introduction from the app bar does not clear the badge; visits are remembered across restarts. Select one to see an illustrated introduction, then choose **Keep It** to open it or **Remove It** to hide it from your app bar. Removal hides the app immediately and stops it loading at the next startup. Your choice is saved across restarts. The introduction also appears when you first open the app through its folder URL. After a visit, it remains available from the app's **info icon** beside its ID in **Apps & PlugIn Manager**.
 
 These apps appear in the normal **Enabled Apps & Plugins** list, where you can reorder or disable them. Disabled apps appear under **Available Locally** on the right; these apps are listed first with a subtle highlight. On a GPU with less VRAM, Soulmancer is not enabled for you, but you can enable it from **Available Locally** (see [Soulmancer](SOULMANCER.md)). Their info icons open the illustrated information cards; **Featured** appears at the top right of these apps. Restoring an app already loaded in the current session works immediately; otherwise restart WanGP after enabling it. Showrunner and Soulmancer require Deepy Prime, configured in **Configuration → Deepy / Prompt Enhancer**.
 
-Both apps have a **Full Screen** control. `/media-flow/` and `/showrunner/` on your WanGP address open the corresponding app directly in full screen. The address keeps that folder URL, which you can bookmark or share. **WanGP** returns to the same tab, preserving its form or editor. Expanding and returning reuse the existing page.
+Media Flow and Showrunner have a **Full Screen** control. `/media-flow/` and `/showrunner/` on your WanGP address open the corresponding app directly in full screen. The address keeps that folder URL, which you can bookmark or share. **WanGP** returns to the same tab, preserving its form or editor. Expanding and returning reuse the existing page.
+
+**Mask Generator** stays enabled when you upgrade WanGP. On a new installation, select **Enable** under **Available Locally** to use the [standalone video masking app](PROCESSING.md#mask-generator). Magic Mask remains available in Media Generator without the app.
 
 **Models Manager** is always installed. Open **Configuration → General → Manage Models & Disk Space**, beside **Selectable Generative Models**, or press **Alt+M**. Once disk usage is ready, **Models** lists generative models and finetunes, and **System** lists local Deepy and prompt enhancer variants, preprocessors, postprocessors, preview decoders and checkpoints reported by loaded plugins. Expand a family and select an entry to see its files. A file used by multiple models or variants stays **Shared** at every level and counts once per total. **Total Used** and the drive totals cover both tabs. **Delete Exclusive** removes only files that no entry outside the selected branch uses. The compact **Back to ...** link (or **Alt+M** again) returns to the screen you came from.
 
@@ -71,7 +73,6 @@ Any Plugin type can provide an `info_card` in `plugin_info.json`. This adds an i
 {
   "name": "My App",
   "type": "app",
-  "important": false,
   "info_card": {
     "tagline": "A Short Benefit",
     "description": "Explain what users can do with this Plugin.",
@@ -82,7 +83,7 @@ Any Plugin type can provide an `info_card` in `plugin_info.json`. This adds an i
 }
 ```
 
-All card fields are optional plain text. `description` defaults to the Plugin description. Images can use HTTPS, a file inside the Plugin folder, or a shared `icons/` path. Without an image, the card uses the app icon. Downloadable catalog cards can use HTTPS images; packaged local images become available after installation. The optional Boolean `important` flag adds a **Featured** badge at the top right of its card, places it first and highlights it in the right-hand available lists. It does not change the user's enabled-app order. Media Flow and Showrunner set it to `true`; Sample App and Motion Designer provide cards without that priority.
+All card fields are optional plain text. `description` defaults to the Plugin description. Images can use HTTPS, a file inside the Plugin folder, or a shared `icons/` path. Without an image, the card uses the app icon. Downloadable catalog cards can use HTTPS images; packaged local images become available after installation. The **Featured** badge, which places a card first and highlights it in the right-hand available lists, is reserved for the apps that come with WanGP, such as Media Flow and Showrunner. WanGP ignores an `important` flag in any other Plugin's `plugin_info.json` or catalog entry: community Plugins are listed alphabetically.
 
 Model Plugins declare their model integration in `plugin_info.json`. They may omit `plugin.py` when they only provide handlers and metadata. Use:
 *   `model_handlers`: a string or list of model handler module paths. Paths beginning with `.` or `./` are relative to the Plugin package root; absolute import paths are also supported. Each module must expose a `family_handler` object, matching WanGP's built-in model handlers.
@@ -169,12 +170,12 @@ plugins/
 ## Plugin Distribution and Installation
 
 #### Packaging for Distribution
-To share your Plugin, simply upload your entire Plugin folder (e.g., `my-awesome-plugin/`) to a public GitHub repository.
+To share your Plugin, simply upload your entire Plugin folder (e.g., `my-awesome-plugin/`) to a public GitHub or GitLab repository.
 
 #### Installing from the UI
 Users can install your Plugin directly from the Wan2GP interface:
 1.  Go to the **Apps & PlugIn Manager** screen.
-2.  Under **Install from URL**, paste the full URL of your Plugin's GitHub repository.
+2.  Under **Install from URL**, paste the full URL of your Plugin's GitHub or GitLab repository (for example `https://gitlab.com/user/my-plugin`; a link to one of its pages also works).
 3.  Click **Download and Install from URL**.
 4.  The system will clone the repository and install any dependencies from `requirements.txt`.
 5.  After a successful installation, it appears under **Enabled Apps & Plugins**. Restart WanGP to activate it.
@@ -287,6 +288,7 @@ self.register_deepy_prime_tool(
     pause_runtime=True,
     pause_reason="tool",
     requires_file_system=False,
+    private=False,
 )
 ```
 
@@ -299,10 +301,23 @@ Arguments:
 *   `display_name`: Optional short label shown in the Deepy chat UI. It defaults to the title-cased tool name.
 *   `description`: Optional model-facing description. It defaults to the function docstring.
 *   `pause_runtime`: When `True`, WanGP pauses/releases Deepy's local model runtime before calling the tool so the Plugin can use its resources. Set it to `False` for lightweight CPU-only work.
-*   `pause_reason`: Internal pause category reported to Deepy's runtime. Plugins normally leave this as `"tool"`.
+*   `pause_reason`: Internal pause category reported to Deepy's runtime. Plugins normally leave this as `"tool"`. `"light_job"` suits a tool that needs little VRAM: Deepy's model stays loaded and gives up only the VRAM the tool misses.
 *   `requires_file_system`: When `True`, the tool is omitted unless Deepy's filesystem-reading option is enabled. This controls discovery only; the Plugin remains responsible for validating paths and access inside the callable.
 
-The helper returns the original callable. A Prime tool name cannot replace a built-in MCP tool or one registered by another enabled Plugin.
+*   `private=True` limits registration to Prime jobs started by this Plugin through `self.deepy.run()`. Ordinary chat, other Plugins and external MCP clients cannot discover or call it. Tools intended for any agent remain public by default.
+
+The helper returns the original callable. A Prime tool name cannot replace a built-in MCP tool or a public Plugin tool. Two Plugins may use the same private tool name.
+
+#### Instructions for a Plugin's own Prime jobs
+
+In `setup_ui`, use `register_deepy_prime_instructions` for rules shared by this Plugin's jobs. Calls append paragraphs in order. Each job's `instructions` follow them. Both stay in the system prompt across compaction and leave when the job ends. Deepy Zero ignores them.
+
+```python
+self.register_deepy_prime_instructions("Ask for review before finalizing a draft.")
+self.register_deepy_prime_tool(self.submit_draft, private=True)
+```
+
+Keep changing data in the request. Local Prime can reuse the system prompt and tools checkpoint when the model, settings, rendered instructions and tools still match. Each Plugin keeps its latest checkpoint in host RAM for ten minutes after the job ends, separate from ordinary chat and saved conversation caches. Unload clears these caches. A Plugin with an explicit Unload button can call `self.deepy.clear_cached_checkpoints()` after stopping its jobs. This affects **all** Plugins and ordinary chat. Saved messages remain available.
 
 #### Deepy Zero native tools
 
@@ -358,9 +373,12 @@ def process(self, ctx, source: str | list[str], output: str | None = None, stren
     ...
 ```
 
-`register_deepy_toolbox(summary, *, guide="", toolbox_id=None, display_name=None)` declares the toolbox once. Its identifier defaults to the Plugin folder name and its display name to the Plugin name.
+`register_deepy_toolbox(summary, *, guide="", toolbox_id=None, display_name=None, private=False)` declares the toolbox once. Its identifier defaults to the Plugin folder name and its display name to the Plugin name. Set `private=True` to reserve the entire toolbox for this Plugin's own Prime jobs.
 
-`register_deepy_action(function, *, name=None, summary=None, description=None, parameters=None, example=None, uses_gpu=True, paths=None, routing="", instead_of="", scripts=True)` adds an action:
+`register_deepy_action(function, *, name=None, summary=None, description=None, parameters=None, example=None, uses_gpu=True, paths=None, routing="", instead_of="", scripts=True, listed=True, private=False)` adds an action.
+
+*   `private=True` restricts an individual action in a public toolbox to this Plugin's own Prime jobs. Only those jobs receive its routing hints, contract and callable. A toolbox without any visible actions is omitted.
+*   `listed=False` hides the action in discovery. Any agent with access can still call it by name.
 
 *   `function(ctx, **arguments)` is synchronous and takes the call context as its first parameter. The argument schema comes from the type hints, the description from the docstring.
 *   `parameters`: optional per-argument JSON-schema entries (`description`, `enum`, `minimum`, ...) merged into the derived schema. An entry with its own `type`, `anyOf` or `enum` replaces the derived one.
@@ -430,7 +448,7 @@ The job keeps its assigned workspace for all references, tool outputs and genera
 
 **Listing media.** `self.deepy.gallery(workspace=None, kind=None)` lists the media of a workspace, the one shown by default: dictionaries with `id`, `path`, `kind` (`image`, `video`, `audio` or `3d`), `name`, `selected` and `workspace`. `self.deepy.selected()` is the media selected in the shown gallery (or `None`) and `self.deepy.workspaces()` lists the workspaces with their `id`, `name`, optional `icon`, `storage_mode` and `shown` flag. The `id` is a Gallery media id, the form Deepy tools and MCP agents use (for example `visual:3f2a91c04b7e`). `run()` accepts these ids from any workspace, and also the ids Deepy reports for media of the shown gallery.
 
-**`run(prompt, media=(), *, media_mode="copy", session_dir=None, workspace=None, title=None, instructions=None, shared_memory=False, text_only=False, chat_events=False, on_activity=None, chat_name=None, hold=False, checkpoint=False, checkpoint_interval=2048, rewind=None)`** returns a running `DeepyJob` at once. Check `self.deepy.unavailable_reason` before starting a request to tell the user why Deepy is unavailable. An empty string means Deepy is ready.
+**`run(prompt, media=(), *, media_mode="copy", session_dir=None, workspace=None, title=None, instructions=None, shared_memory=False, local_time=False, text_only=False, chat_events=False, on_activity=None, chat_name=None, hold=False, checkpoint=False, checkpoint_interval=2048, rewind=None)`** returns a running `DeepyJob` at once. Check `self.deepy.unavailable_reason` before starting a request to tell the user why Deepy is unavailable. An empty string means Deepy is ready.
 
 *   `prompt`: the request, sent as one message.
 *   `media`: Gallery media ids (from any workspace), items returned by `gallery()`, or paths to image, video, audio or 3D files. They are attached to this request only, never to a message the user is writing. A path does not need to be readable by Deepy's own file access: the Plugin imports the file into the job's gallery, as a browser upload does, and Deepy then uses it by its media id.
@@ -451,8 +469,38 @@ The job keeps its assigned workspace for all references, tool outputs and genera
     *   `False` (the default): none. The job's session still keeps its own notes, which last through context compaction and are saved with a `session_dir`.
     *   `True`: the user's shared memory, when the user has enabled Shared Memory in Deepy's settings (none otherwise). Use it when the user's own preferences matter to the job.
     *   A folder path: your Plugin's own memory, used whatever that setting, so that its sessions share what Deepy learns without mixing it with the user's notes, for example one folder per production or per character. The folder is created if missing; your Plugin keeps it and decides when to delete it. Notes are Markdown files in it, one topic each with a one-line summary on its first line, so your Plugin can also write notes there for Deepy to find.
-*   `engine` optionally selects a local Deepy Prime runtime for this job. Pass a `LocalEngine` from `shared.deepy.config`, for example `LocalEngine("qwen38_27b", "gguf_ptq1_25", 32000, "mtp")`. The plugin session uses that model, quantization, context length and speculative method. It summarizes without thinking. The default `None` follows WanGP Configuration. Jobs do not save overrides in server settings. The next caller loads its own runtime if needed.
+*   `local_time`: whether Deepy Prime is told the date and time, as in the user's own chat: at the start, when the conversation resumes, and again when the last time given is an hour old.
+    *   `False` (the default): never. Keep it when your Plugin already writes the time in its own prompts, as Soulmancer does, or when the time does not matter.
+    *   `True`: this PC's time.
+    *   A time zone name such as `"Europe/Paris"`: the time there.
+*   `generation_skill=True` moves Prime's media generation guidance and defaults into a skill read with `mcp_resource(uri="wangp://skills/media-generation")`. The skill includes the permitted definitions for `wangp_models`, `wangp_model`, `wangp_templates`, `wangp_validate`, `wangp_generate` and `wangp_postprocess`. Local Prime omits those definitions from its initial prompt. Reading the skill leaves the system checkpoint unchanged. Remote engines keep the tool declarations required for native calls. The default is `False`.
+*   `plugin_toolboxes=False` removes the shared `wangp_plugins` tool and its directory for this job. Your Plugin's private Prime tools remain available. The default is `True`.
+*   `engine` optionally selects a local Deepy Prime runtime for this job. Pass a `LocalEngine` from `shared.deepy.config`, for example `LocalEngine("qwen38_27b", "gguf_ptq1_25", 32000, "mtp")`. The plugin session uses that model, quantization, context length and speculative method. It summarizes without thinking. Pass `q4_kv_cache=True` to `LocalEngine` to request four-bit keys and values while preserving the user's Q4 variant and exact-token window. The default `engine=None` follows WanGP Configuration. Jobs do not save overrides in server settings. The next caller loads its own runtime if needed.
 *   `yield_on_request=True` allows a held job to give Deepy back between turns when a chat request or another plugin needs it. A plugin tool that waits for user input within a turn should check `job.yield_requested.is_set()` periodically, cancel its own job and exit the wait when requested. A later `run()` on the same `session_dir` can continue the conversation.
+
+**Asking about a picture.** Deepy looks at pictures through its visual inspector, and writes the question for the inspector itself. When you need a precise answer, such as the positions of objects, that question can lose a detail of your request: asked only for a description, the inspector gives no coordinates, and Deepy may then estimate positions it never saw. To avoid this, write the inspector's question yourself and ask Deepy Prime to pass it on word for word:
+
+```python
+ASK_INSPECTOR = (
+    "The request holds a question between <question> and </question>, meant for the visual inspector, not for you. "
+    "Call inspect_media once, with all the attached pictures in their order (media_ids), and that text as its question, "
+    "word for word: do not shorten, reword, translate or add to it. Then reply with the inspector's answer, unchanged "
+    "and complete, and nothing else. Do not call any other tool."
+)
+question = (
+    "List every piece of furniture in this picture as JSON alone, like this: "
+    '{"items": [{"what": "chair", "box": [120, 400, 180, 470]}]}. '
+    "box is [left, top, right, bottom] in thousandths of the picture's width and height."
+)
+with self.deepy.run(f"<question>\n{question}\n</question>", media=["D:/shots/room.png"], instructions=ASK_INSPECTOR, thinking=False) as job:
+    result = job.result()
+print(result.status, result.reply)
+```
+
+*   Say exactly which format you want, and ask for positions in thousandths of the picture (0 to 1000): they do not depend on its size. The reply may put the JSON in a Markdown code block, so remove the fences before you read it.
+*   Check the reply before you use it. The inspector can still miss or misname things, above all small or unlabelled ones. For a large, detailed picture, send enlarged parts of it, one job for each part. One question can cover up to 8 pictures.
+*   `thinking=False` makes such a job a little faster, as Deepy only passes the question on.
+*   Keep the usual kind of request when Deepy has to reason about what it sees, for example to compare several pictures and plan a scene from them.
 
 **Rewinding a Deepy conversation.** With `hold=True`, wait for the job's `turn` event before calling `mark = job.checkpoint()` or `job.rewind(mark)`. Rewind restores the conversation and chat immediately. The next `job.steer(text)` resumes from that point. To keep a mark across jobs, use the same plugin, `session_dir` and engine configuration.
 
@@ -496,6 +544,11 @@ Pass changing state as a JSON-compatible dictionary in `turn_state`. The current
 in WanGP's runtime update. The window shows the original request and the standing system prompt
 can stay stable for context reuse.
 
+**Tools adapted to a job.** `tool_overrides` changes how a Prime job sees your plugin's own tools, for that job only.
+`tool_overrides={"my_say": {"description": "Say a line.", "parameters": ("text",), "pause_reason": "light_job"}, "my_show": None}`
+gives `my_say` a shorter description and only its `text` argument, and hides `my_show`. Each key is optional. Use it when a mode
+of your plugin needs fewer instructions: Deepy reads less before it answers. The arguments you leave out keep their defaults.
+
 **Activity callbacks.** Pass `on_activity=callback` to receive each lifecycle, status, stats, tool and progress
 `SessionEvent` as it happens. These events also remain in the job's event queue. A `wangp_generate` tool
 event includes `task`, the template family when known. A status may include `progress`. For a live chat
@@ -524,11 +577,17 @@ Both callbacks run on the producing thread. Keep them brief and avoid waiting fo
 
 **Steering a running job.** `job.steer(text)` sends Deepy a message while it works on the job; Deepy applies it at its next step, as a message typed in the Deepy chat while it works. The reply and media that follow belong to the job's result. It raises an error once the job has ended: send the message with a new `run()` on the same `session_dir`.
 
+For a held job that takes input through a listening tool, try `job.steer_thinking(text, grace_seconds=0)` before putting a new message in the tool's inbox. A `True` result means Deepy accepted the whole prompt and will stop the current response. A positive grace period gives the current thought up to that many seconds to finish. A `False` result leaves delivery to the caller, for instance when a tool is already listening or another message is pending. The method leaves running tools alone.
+
 **Pausing and resuming.** A job kept in a `session_dir` can be stopped with `job.cancel()` and continued later, even after WanGP restarts: a new `run()` on the same `session_dir` finds the conversation again, so the request only needs to say what to finish. To leave the GPU free meanwhile, `self.deepy.release_vram(timeout=120)` takes Deepy's model out of VRAM once Deepy is idle (it returns `False` if Deepy is still busy after `timeout` seconds); the model comes back at Deepy's next request.
 
-**Workspaces of your own.** `self.deepy.ensure_workspace(name, folder, icon=None)` returns the id of the workspace that keeps its media in `folder`, created with `name` the first time and never archived for inactivity. A Plugin can keep a project's media in its own folder and pass the id as `workspace` to `run()`. `self.deepy.deepy_type` is the Deepy version jobs run with (`"zero"` or `"prime"`).
+**Starting a conversation again.** `self.deepy.forget_session(session_dir, keep_in=None)` forgets the conversation kept in `session_dir`, with its notes and the context Deepy keeps ready for it: the next `run()` there starts a new one. The folder moves to `keep_in`, a folder on the same drive that does not exist yet, or is deleted without it; the call returns where it moved. It raises an error while a job runs or waits in that session, or while another WanGP uses it. It also refuses a session whose isolated workspace keeps its media in `session_dir/gallery`: run conversations you want to start again in a workspace of your own (`ensure_workspace`), whose media stay where they are.
+
+**Workspaces of your own.** `self.deepy.ensure_workspace(name, folder, icon=None)` returns the id of the workspace that keeps its media in `folder`, created with `name` the first time and never archived for inactivity. Pass `create=False` to update an existing workspace at startup without creating a gallery. The method returns `None` if the folder has no workspace. A Plugin can keep a project's media in its own folder and pass the id as `workspace` to `run()`. `self.deepy.deepy_type` is the Deepy version jobs run with (`"zero"` or `"prime"`).
 
 Set `deepy_workspace_icon = "🎬"` on your `WAN2GPPlugin` subclass to identify its folder, isolated and temporary workspaces. `ensure_workspace` accepts a single emoji in `icon` to override that default for a folder, including an existing one. An empty string restores the standard workspace icon. Running a job in `current` or by workspace id leaves that workspace’s icon unchanged. The picker highlights the active icon automatically. Browsers without styled dropdowns show **Live** instead.
+
+For custom artwork, pass `picker_svg` (SVG text) alongside `icon` in `register_workspace_provider`. Styled dropdowns show the artwork for that default emoji. Native dropdowns keep the emoji. A plugin that changed names can pass `legacy_icon(folder, icon)`, a fast predicate that recognizes its old dedicated folders and their previous default icon. This only changes how the picker displays those folders. It leaves ownership, files and saved icons untouched.
 
 **Workspace manager integration.** In `setup_ui()`, call `self.register_workspace_provider(owns_folder, prepare_delete, group="default", label=self.name)` for each category of project galleries. Use a distinct stable group key per category. Pass an optional `icon="👤"` to distinguish a category in both pickers. This replaces the shared plugin icon on existing galleries and keeps other custom icons. The manager lists all workspaces in the category, while the main gallery shows its current or latest session. The plugin supplies both callbacks.
 
@@ -547,6 +606,31 @@ with deleting_workspace(project_media_folder):
 ```
 
 **Generating without Deepy.** `self.deepy.web_session(workspace=None)` returns a `WanGPSession` whose `submit_task(settings, callbacks=None)` adds tasks to the web UI's queue from any thread, for example from a Plugin web app. With a workspace id, its generations record in that workspace without changing the gallery the user is viewing.
+
+### Sharing SAM 3.1 masks
+
+Use `preprocessing.sam3.masks` for the same SAM 3.1 predictor as Magic Mask, Mask Generator and WanDini. Request the assets before taking the GPU, then run inference inside the plugin's GPU turn. For example, given an RGB NumPy frame and a job with cancellation support, a plugin can request separate keyword instances and a click mask.
+
+```python
+from preprocessing.sam3 import masks
+from preprocessing.sam3.assets import query_download_def
+from shared.utils.download import process_files_def_if_needed
+
+process_files_def_if_needed(query_download_def(), gen={"abort_callback": job.stop.is_set})
+
+# Inside the plugin's GPU turn
+prompts = [
+    masks.keyword_prompt(0, "person"),
+    masks.relative_point_prompt(0, [(0.4, 0.6)], [1]),
+]
+people, click = masks.preview(frame, prompts, progress=lambda *_: job.check())
+instances = people["out_binary_masks"]
+selected = masks.preview_mask(frame, click)
+```
+
+Coordinates in `relative_point_prompt` range from 0 to 1. Labels 1 and 0 include and exclude points. For video, pass the RGB frames and prompts with zero-based reference frame indices to `masks.track(frames, prompts)`. These calls serialize access, close their sessions and return CPU results. Let WanGP manage the shared `SAM3` entry in the offload registry. Closing a tab should leave it available to other callers.
+
+On CUDA, SAM 3.1 keeps the resized pixels and image features of the last successful preview in RAM (about 13 MiB). Repeated clicks and keywords can reuse them when the frame contents match. Each video job can also keep features for repeated selections, up to 512 MiB or one sixteenth of available RAM, whichever is smaller. A job reuses features only for identical frame ranges and batch sizes. The video cache expires when the job ends. **Unload Models** clears the preview cache.
 
 ### Plugin Web Apps
 

@@ -628,8 +628,9 @@ def _create_map_from_control_video(input_frames, frame_num, height, width, fps, 
     elif "_all_" in keywords:
         dynamic_mask = np.ones((frame_num, height, width), dtype=np.bool_)
     else:
-        from preprocessing.sam3.preprocessor import run_sam3_video
-        dynamic_mask = run_sam3_video(video, keywords)
+        from preprocessing.sam3 import masks as sam3
+        prompts = [sam3.keyword_prompt(0, keyword) for keyword in keywords]
+        dynamic_mask = sam3.track(video, prompts, fill_hole_area=0)
 
     source_alpha_mask = np.ones((frame_num, height, width), dtype=np.bool_)
     point_cloud_video, point_cloud_alpha_mask, point_cloud_dynamic_mask = _render_point_cloud_video(video, depths, sky_mask, dynamic_mask, cam_c2w, intrinsics, target_cam_c2w, target_intrinsics)

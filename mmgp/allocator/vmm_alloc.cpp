@@ -317,6 +317,7 @@ struct PoolUse {
 };
 struct Pool {  // graph-private heaps share physical chunks; all virtual mappings stay fixed while graphs can replay
     bool ordinary = false;
+    Event idle;  // last use of a fully freed eager arena, before subsequent transfers on its stream
     int use_count = 0;
     size_t live = 0;
     PoolArena arenas[2];  // small allocations stay separate, so they do not leave holes between large scratch buffers
@@ -376,7 +377,9 @@ struct OriginTotals {  // exported as origin, count, bytes, max size, freed, lif
 // driver's granularity), released while it is suspended (vmm_held_suspend) and mapped again at the same addresses (vmm_held_resume), so
 // that the CUDA graphs that read it replay. Its contents do not survive a suspension.
 struct Held {
-    size_t size = 0;                          // reserved and mapped bytes, a multiple of the granularity
+    CUdeviceptr reservation = 0;             // full virtual range, including any unmapped padding
+    size_t capacity = 0;
+    size_t size = 0;                          // mapped bytes, a multiple of the granularity
     int64_t requested = 0;                    // what the application asked for, counted as allocated while mapped
     CUmemGenericAllocationHandle handle = 0;  // 0 while suspended
     bool weight = false;                      // counted in the weights too
@@ -394,6 +397,7 @@ struct Device {
     std::unordered_map<CUstream, std::unordered_map<size_t, std::vector<CUdeviceptr>>> small_cache;
     std::unordered_map<CUdeviceptr, std::vector<CUstream>> stream_uses;  // other streams that used a live allocation (record_stream)
     std::map<MempoolId, Pool> pools;
+    std::set<MempoolId> destroyed_suspended;  // pools released while suspended: their addresses are gone, so resuming one fails
     std::unordered_map<CUdeviceptr, MempoolId> pool_of;  // live pool allocations
     std::vector<Capture> captures;
     std::vector<CUdeviceptr> deferred;  // frees postponed to the end of the captures
@@ -1540,7 +1544,7 @@ void* alloc_pool_large(Device& d, const MempoolId& id, size_t size, CUstream str
     }
     const auto& chunks = pool.large_ranges.at(dptr).chunks;
     for (size_t i = 0; i < chunks.size(); ++i) use_pool_chunk(pool, chunks[i], dptr + i * chunk_size, true);
-    pool.blocks[dptr] = {bytes, dptr, false, false, stream};
+    pool.blocks[dptr] = {bytes, dptr, false, false, stream, 0, static_cast<int64_t>(size)};
     ++pool.live;
     d.pool_of[dptr] = id;
     return reinterpret_cast<void*>(dptr);
@@ -1647,6 +1651,7 @@ void release_pool_memory(Device& d, std::map<MempoolId, Pool>::iterator pool) { 
         for (auto& arena : pool->second.arenas) if (arena.va) cu.MemAddressFree(arena.va, arena.capacity);
         for (auto& range : pool->second.large_ranges) cu.MemAddressFree(range.first, range.second.size);
         log_chunk(0, "pool destroyed (suspended)", &pool->second, 0, pool->first.first, pool->first.second);
+        d.destroyed_suspended.insert(pool->first);
         d.pools.erase(pool);
         return;
     }
@@ -1756,6 +1761,17 @@ void release_graph(Device& d, CUdeviceptr dptr, MempoolId id) {
     } else {
         if (uses != d.stream_uses.end()) d.stream_uses.erase(uses);
         d.pool_of.erase(dptr);
+        // A transfer stream can immediately start prefetching into a different buffer. Keep the
+        // completion point of the old working set so graph growth need not wait for that prefetch.
+        Pool& p = pool->second;
+        if (p.ordinary && stream && p.live == 1 && p.pending.empty() && p.chunks.size() * chunk_size >= large_threshold &&
+            d.captures.empty() && !capturing(stream)) {
+            CUevent done = nullptr;
+            if (cu.EventCreate(&done, CU_EVENT_DISABLE_TIMING) == CUDA_SUCCESS) {
+                if (cu.EventRecord(done, stream) == CUDA_SUCCESS) p.idle = Event(done, [](CUevent e) { cu.EventDestroy(e); });
+                else cu.EventDestroy(done);
+            }
+        }
         free_pool(d, dptr, id);
     }
 }
@@ -2099,7 +2115,11 @@ void borrow_eager_chunks(Device& d, const Pool* exclude, size_t need, bool known
         CUstream owner = reinterpret_cast<CUstream>(static_cast<uintptr_t>(entry.first.second));
         int status = CU_STREAM_CAPTURE_STATUS_NONE;
         if (cu.StreamIsCapturing(owner, &status) != CUDA_SUCCESS || status != CU_STREAM_CAPTURE_STATUS_NONE) continue;
-        if (cu.StreamQuery(owner) == CUDA_SUCCESS) evict_eager_free(d, pool, false);
+        CUresult status_now = cu.StreamQuery(owner);
+        if (status_now == CUDA_SUCCESS) evict_eager_free(d, pool, false);
+        else if (status_now == CUDA_ERROR_NOT_READY && pool.idle && !exclude->ordinary && !exclude->weights &&
+                 cu.EventQuery(pool.idle.get()) == CUDA_SUCCESS)
+            evict_eager_free(d, pool, false, owner, std::move(pool.idle));  // retire old mappings off the caller's thread
         else if ((known && owner == ordered) || others) evict_eager_free(d, pool, false, owner, record_event(owner));
         else continue;
         if (d.spare.size() >= need) return;
@@ -2112,6 +2132,7 @@ void* alloc_ordinary_shared(Device& d, size_t size, CUstream stream) {
     auto prepare = [&] {
         auto& pool = d.pools[id];
         pool.ordinary = true;
+        pool.idle.reset();
         pool.use_count = 1;
     };
     prepare();
@@ -2674,6 +2695,18 @@ EXPORT unsigned long long vmm_begin_warmup(int device, unsigned long long first,
     return warmups;
 }
 
+// An invalidated capture never reaches PyTorch's end_allocate_to_pool or its matching release_pool. Drop both the routing
+// entry and the reference taken by vmm_begin_allocate_to_pool. A completed graph has already removed its entry and owns its reference.
+void drop_failed_captures(Device& d, size_t warmup) {
+    const void* thread = d.captures[warmup].thread;
+    for (size_t i = d.captures.size(); i-- > warmup + 1;) {
+        const auto& capture = d.captures[i];
+        if (capture.warmup || capture.thread != thread) continue;
+        --d.pools.at(capture.id).use_count;
+        d.captures.erase(d.captures.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+}
+
 EXPORT void vmm_end_warmup(int device, unsigned long long first, unsigned long long second, unsigned long long token) {
     std::lock_guard<std::mutex> guard(lock);
     Device& d = device_state(device);
@@ -2682,10 +2715,8 @@ EXPORT void vmm_end_warmup(int device, unsigned long long first, unsigned long l
     // place, it would keep the device in capture mode: no memory pressure callback, recovery nor pool release until the process exits.
     log_chunk(0, "warmup end", nullptr, -1, first, second);
     auto warmup = std::find_if(d.captures.begin(), d.captures.end(), [token](const Capture& capture) { return capture.warmup == token; });
-    const void* thread = warmup->thread;
-    for (size_t i = d.captures.size(), start = warmup - d.captures.begin(); i-- > start;)
-        if (i == start || d.captures[i].thread == thread) d.captures.erase(d.captures.begin() + static_cast<std::ptrdiff_t>(i));
-    captures_ended(d);
+    drop_failed_captures(d, warmup - d.captures.begin());
+    end_capture(d, warmup);
     auto pool = d.pools.find({first, second});
     if (--pool->second.use_count <= 0 && pool->second.live == 0) {
         RelaxedCapture relaxed(any_capture());
@@ -2706,9 +2737,7 @@ EXPORT void vmm_drop_captures(int device, unsigned long long token) {
     Device& d = device_state(device);
     auto warmup = std::find_if(d.captures.begin(), d.captures.end(), [token](const Capture& capture) { return capture.warmup == token; });
     if (warmup == d.captures.end()) return;
-    size_t start = static_cast<size_t>(warmup - d.captures.begin());
-    for (size_t i = d.captures.size(); i-- > start + 1;)
-        if (!d.captures[i].warmup && d.captures[i].thread == &thread_tag) d.captures.erase(d.captures.begin() + static_cast<std::ptrdiff_t>(i));
+    drop_failed_captures(d, warmup - d.captures.begin());
     captures_ended(d);
 }
 
@@ -2783,7 +2812,9 @@ EXPORT int vmm_pool_resume(int device, unsigned long long first, unsigned long l
     Device& d = device_state(device);
     MempoolId id{first, second};
     auto pool = d.pools.find(id);
-    if (pool == d.pools.end() || !pool->second.suspended) return 1;
+    // a pool that never held memory has nothing to map again; one released while suspended lost its addresses (restoring its contents would write to freed ones)
+    if (pool == d.pools.end()) return d.destroyed_suspended.erase(id) ? 0 : 1;
+    if (!pool->second.suspended) return 1;
     RelaxedCapture relaxed(any_capture());
     if (!in_pressure_callback) d.refusal = 0, d.spill_tried = false, d.spill_mapping = 0;
     // as vmm_alloc: what the device has finished with goes back to the driver, then what the application frees (model blocks it keeps)
@@ -2886,14 +2917,35 @@ EXPORT void* vmm_held_alloc(size_t size, int device, int weight) {  // a held bu
         refuse(d, REFUSED_ADDRESS_RANGE, bytes, 0, result);
         return nullptr;
     }
+    // A weight address in a packed kernel argument can look like two small
+    // integers (graph_relocate.cpp). For a held weight crossing into the first
+    // 16 MiB of a 4 GiB window, try a wider virtual reservation. Map exactly
+    // the original pages, starting past the ambiguous interval. On VA pressure
+    // keep the original range and the graph walker's conservative fallback.
+    constexpr size_t window = 1ull << 32;
+    const size_t low = std::max<size_t>(1ull << 24, d.held_granularity);
+    const size_t offset = static_cast<uint32_t>(va);
     Held held;
+    held.reservation = va;
+    held.capacity = bytes;
+    if (weight && low < window && bytes <= window - low && (offset < low || bytes > window - offset)) {
+        const size_t capacity = 2 * bytes + low;
+        CUdeviceptr other = 0;
+        if (cu.MemAddressReserve(&other, capacity, d.held_granularity, 0, 0) == CUDA_SUCCESS) {
+            cu.MemAddressFree(va, bytes);
+            held.reservation = other;
+            held.capacity = capacity;
+            const size_t at = static_cast<uint32_t>(other);
+            va = at < low ? other + low - at : bytes > window - at ? other + window - at + low : other;
+        }
+    }
     held.size = bytes;
     held.requested = static_cast<int64_t>(size);
     held.weight = weight != 0;
     d.held.emplace(va, held);
     if (map_held_recovering(guard, d, va, device)) return reinterpret_cast<void*>(va);
     d.held.erase(va);
-    cu.MemAddressFree(va, bytes);
+    cu.MemAddressFree(held.reservation, held.capacity);
     d.last_oom = static_cast<int64_t>(size);
     return nullptr;
 }
@@ -2934,7 +2986,7 @@ EXPORT void vmm_held_free(void* ptr, int device) {  // freed once the device has
         cu.CtxSynchronize();
         unmap_held(d, va);
     }
-    cu.MemAddressFree(va, found->second.size);
+    cu.MemAddressFree(found->second.reservation, found->second.capacity);
     d.held.erase(found);
 }
 
@@ -2972,6 +3024,59 @@ EXPORT int64_t vmm_pool_live(int device, unsigned long long first, unsigned long
     if (found == devices.end()) return 0;
     auto pool = found->second.pools.find({first, second});
     return pool == found->second.pools.end() ? 0 : static_cast<int64_t>(pool->second.live);
+}
+
+// Promote one exclusive large input before the first graph warmup. Keep the mapping, its stream
+// order and the original deleter. Reclassify the pages without changing the total reservation.
+EXPORT int vmm_adopt_input(void* ptr, size_t bytes, int device, unsigned long long first, unsigned long long second, CUstream stream) {
+    std::lock_guard<std::mutex> guard(lock);
+    auto found = devices.find(device);
+    if (found == devices.end() || bytes < large_threshold || first == ~0ull || !(first || second)) return 0;
+    Device& d = found->second;
+    const auto address = reinterpret_cast<CUdeviceptr>(ptr);
+    const MempoolId id{first, second};
+    auto owner = d.pool_of.find(address);
+    if (owner == d.pool_of.end() || !d.captures.empty() || d.stream_uses.count(address) || d.destroyed_suspended.count(id)) return 0;
+    Pool& src = d.pools.at(owner->second);
+    if (!src.ordinary || src.suspended || src.weights) return 0;
+    auto range = src.large_ranges.find(address);
+    auto block = src.blocks.find(address);
+    if (range == src.large_ranges.end() || block == src.blocks.end() || block->second.free || block->second.weight ||
+        block->second.stream != stream || block->second.requested != static_cast<int64_t>(bytes)) return 0;
+    // Even an unused alias in an arena or cached range would outlive the transfer. Requiring
+    // exclusive mappings also keeps the source pool valid when the graph suspends its pages.
+    const auto& pages = range->second.chunks;
+    for (size_t i = 0; i < pages.size(); ++i) {
+        auto handle = pages[i];
+        const auto& use = src.uses.at(handle);
+        if (use.refs != 1 || use.mapping != address + i * chunk_size || use.reserved ||
+            src.host_chunks.count(handle) || src.arenas[0].mapped.count(handle) || src.arenas[1].mapped.count(handle)) return 0;
+    }
+    std::unordered_set<CUmemGenericAllocationHandle> moving(pages.begin(), pages.end());
+    for (const auto& other : src.large_ranges) {
+        if (other.first == address) continue;
+        for (auto handle : other.second.chunks) if (moving.count(handle)) return 0;
+    }
+    Pool& dst = d.pools[id];
+    if (dst.ordinary || dst.suspended || dst.weights) return 0;
+    dst.chunks.reserve(dst.chunks.size() + pages.size());
+    dst.uses.reserve(dst.uses.size() + pages.size());
+    for (auto handle : pages) {
+        dst.chunks.push_back(handle);
+        dst.uses.insert(src.uses.extract(handle));
+    }
+    src.chunks.erase(std::remove_if(src.chunks.begin(), src.chunks.end(),
+        [&](auto handle) { return moving.count(handle) != 0; }), src.chunks.end());
+    dst.large_ranges.insert(src.large_ranges.extract(range));
+    dst.blocks.insert(src.blocks.extract(block));
+    --src.live;
+    ++dst.live;
+    owner->second = id;
+    d.chunks_total -= static_cast<int64_t>(moving.size());
+    d.pools_bytes += static_cast<int64_t>(moving.size() * chunk_size);
+    auto tracked = d.debug_live.find(address);
+    if (tracked != d.debug_live.end()) tracked->second.kind = 4;  // graph pool, same allocation and origin
+    return 1;
 }
 
 EXPORT int vmm_in_pool(void* ptr, int device, unsigned long long first, unsigned long long second) {  // ptr starts a live allocation of that pool

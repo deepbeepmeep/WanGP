@@ -41,7 +41,7 @@ class family_handler:
             "group": "tts", "audio_only": True, "image_outputs": False, "sliding_window": False,
             "device_explicit": True, "dtype": "bf16", "auto_quantize": False,
             "no_negative_prompt": True, "inference_steps": False, "guidance_max_phases": 0,
-            "temperature": True, "top_k_slider": True, "compile": False, "cuda_graphs": True, "supports_early_stop": True,
+            "temperature": True, "top_k_slider": True, "cuda_graphs": True, "supports_early_stop": True,
             "profiles_dir": [ARCHITECTURE], "lm_decoder": True,
             "image_prompt_types_allowed": "", "any_audio_prompt": True, "audio_prompt_choices": True,
             "audio_prompt_type_sources": {"selection": ["", "A", "AB", "ABD"], "default": "", "letters_filter": "ABD",

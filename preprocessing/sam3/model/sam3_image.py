@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
@@ -9,6 +10,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 from ..model.model_misc import SAM3Output
+from .graph import MAX_GRAPH_BATCH, run_stage
 from ..model.sam1_task_predictor import SAM3InteractiveImagePredictor
 from ..model.vl_combiner import SAM3VLBackbone
 from ..perflib.nms import nms_masks
@@ -18,6 +20,7 @@ from .act_ckpt_utils import activation_ckpt_wrapper
 from .box_ops import box_cxcywh_to_xyxy
 from .data_misc import FindStage
 from .geometry_encoders import Prompt
+from .io_utils import FrameBatch, VideoFrames
 from .model_misc import inverse_sigmoid
 
 
@@ -112,7 +115,7 @@ class Sam3Image(torch.nn.Module):
         self._device = None
         return super().to(*args, **kwargs)
 
-    def _get_img_feats(self, backbone_out, img_ids):
+    def _get_img_feats(self, backbone_out, img_ids, img_ids_np=None):
         """Retrieve correct image features from backbone output."""
         if "backbone_fpn" in backbone_out:
             if "id_mapping" in backbone_out and backbone_out["id_mapping"] is not None:
@@ -125,6 +128,10 @@ class Sam3Image(torch.nn.Module):
             vis_feats = backbone_out["backbone_fpn"][-self.num_feature_levels :]
             vis_pos_enc = backbone_out["vision_pos_enc"][-self.num_feature_levels :]
             vis_feat_sizes = [x.shape[-2:] for x in vis_pos_enc]  # (H, W) shapes
+            if backbone_out.get("single_frame") and img_ids.numel() == 1:
+                # The only frame is already in slot zero. Avoid advanced
+                # indexing and materializing copies of every pyramid level.
+                img_ids = slice(None)
             # index and flatten visual features NxCxHxW => HWxNxC (batch-first => seq-first)
             img_feats = [x[img_ids].flatten(2).permute(2, 0, 1) for x in vis_feats]
             img_pos_embeds = [
@@ -135,32 +142,41 @@ class Sam3Image(torch.nn.Module):
         # Image features not available in backbone output, so we compute them on the fly
         # This case likely occurs for video. In that case, we want to forward only the current frame
         img_batch = backbone_out["img_batch_all_stages"]
-        if img_ids.numel() > 1:
-            # Only forward backbone on unique image ids to avoid repetitive computation
-            unique_ids, _ = torch.unique(img_ids, return_inverse=True)
+        if isinstance(img_batch, VideoFrames):
+            # A single preview can have several keywords. Only the image
+            # features are common to them. Never retain a video pyramid.
+            if img_batch.preview_features is not None:
+                return self._get_img_feats({**backbone_out, **img_batch.preview_features}, img_ids)
+            # The normal video stages already have consecutive CPU indices.
+            # Avoid synchronizing the GPU to recover them or stacking RAM views.
+            if img_ids_np is not None and np.all(np.diff(img_ids_np) == 1):
+                unique_ids = img_ids
+                start = int(img_ids_np[0])
+                image = FrameBatch(img_batch, start, start + len(img_ids_np), self.device, "keyword")
+            else:
+                unique_ids = torch.unique(img_ids)
+                image = torch.cat([img_batch.read(i, i + 1, self.device) for i in unique_ids.tolist()])
         else:
-            unique_ids, _ = img_ids, slice(None)
-        # Compute the image features on those unique image ids
-        # note: we allow using a list (or other indexable types) of tensors as img_batch
-        # (e.g. for async frame loading in demo). In this case we index img_batch.tensors directly
-        if isinstance(img_batch, torch.Tensor):
-            image = img_batch[unique_ids]
-        elif unique_ids.numel() == 1:
-            image = img_batch[unique_ids.item()].unsqueeze(0)
-        else:
-            image = torch.stack([img_batch[i] for i in unique_ids.tolist()])
-        # `img_batch` might be fp16 and offloaded to CPU
-        image = image.to(dtype=torch.float32, device=self.device)
+            unique_ids = torch.unique(img_ids) if img_ids.numel() > 1 else img_ids
+            if isinstance(img_batch, torch.Tensor):
+                image = img_batch[unique_ids]
+            elif unique_ids.numel() == 1:
+                image = img_batch[unique_ids.item()].unsqueeze(0)
+            else:
+                image = torch.stack([img_batch[i] for i in unique_ids.tolist()])
+            image = image.to(dtype=torch.float32, device=self.device)
         # Next time we call this function, we want to remember which indices we computed
-        id_mapping = torch.full(
-            (len(img_batch),), -1, dtype=torch.long, device=self.device
-        )
-        id_mapping[unique_ids] = torch.arange(len(unique_ids), device=self.device)
-        backbone_out = {
-            **backbone_out,
-            **self.backbone.forward_image(image),
-            "id_mapping": id_mapping,
-        }
+        features = self.backbone.forward_image(image)
+        if isinstance(img_batch, VideoFrames) and len(img_batch) == 1 and not self.training:
+            features["single_frame"] = True
+            img_batch.preview_features = features
+            id_mapping = None
+        else:
+            id_mapping = torch.full(
+                (len(img_batch),), -1, dtype=torch.long, device=self.device
+            )
+            id_mapping[unique_ids] = torch.arange(len(unique_ids), device=self.device)
+        backbone_out = {**backbone_out, **features, "id_mapping": id_mapping}
         assert "backbone_fpn" in backbone_out
         return self._get_img_feats(backbone_out, img_ids=img_ids)
 
@@ -177,10 +193,17 @@ class Sam3Image(torch.nn.Module):
         # index text features (note that regardless of early or late fusion, the batch size of
         # `txt_feats` is always the number of *prompts* in the encoder)
         txt_ids = find_input.text_ids
-        txt_feats = backbone_out["language_features"][:, txt_ids]
-        txt_masks = backbone_out["language_mask"][txt_ids]
+        txt_feats = backbone_out["language_features"]
+        txt_masks = backbone_out["language_mask"]
+        if txt_feats.size(1) == 1 and not self.training:
+            # One pre-encoded keyword shared by every frame of this batch.
+            txt_feats = txt_feats.expand(-1, txt_ids.numel(), -1)
+            txt_masks = txt_masks.expand(txt_ids.numel(), -1)
+        else:
+            txt_feats = txt_feats[:, txt_ids]
+            txt_masks = txt_masks[txt_ids]
 
-        feat_tuple = self._get_img_feats(backbone_out, find_input.img_ids)
+        feat_tuple = self._get_img_feats(backbone_out, find_input.img_ids, find_input.img_ids_np)
         backbone_out, img_feats, img_pos_embeds, vis_feat_sizes = feat_tuple
 
         if prev_mask_pred is not None:
@@ -220,22 +243,24 @@ class Sam3Image(torch.nn.Module):
         prompt_mask,
         encoder_extra_kwargs: Optional[Dict] = None,
     ):
-        feat_tuple = self._get_img_feats(backbone_out, find_input.img_ids)
+        feat_tuple = self._get_img_feats(backbone_out, find_input.img_ids, find_input.img_ids_np)
         backbone_out, img_feats, img_pos_embeds, vis_feat_sizes = feat_tuple
 
         # Run the encoder
         prompt_pos_embed = torch.zeros_like(prompt)
         # make a copy of the image feature lists since the encoder may modify these lists in-place
-        memory = self.transformer.encoder(
-            src=img_feats.copy(),
-            src_key_padding_mask=None,
-            src_pos=img_pos_embeds.copy(),
-            prompt=prompt,
-            prompt_pos=prompt_pos_embed,
-            prompt_key_padding_mask=prompt_mask,
-            feat_sizes=vis_feat_sizes,
-            encoder_extra_kwargs=encoder_extra_kwargs,
-        )
+        from mmgp import cuda_graphs
+        with cuda_graphs.scope(enabled=not self.training and prompt.size(1) <= MAX_GRAPH_BATCH, gated=False):
+            memory = self.transformer.encoder(
+                src=img_feats.copy(),
+                src_key_padding_mask=None,
+                src_pos=img_pos_embeds.copy(),
+                prompt=prompt,
+                prompt_pos=prompt_pos_embed,
+                prompt_key_padding_mask=prompt_mask,
+                feat_sizes=vis_feat_sizes,
+                encoder_extra_kwargs=encoder_extra_kwargs,
+            )
         encoder_out = {
             # encoded image features
             "encoder_hidden_states": memory["memory"],
@@ -262,6 +287,20 @@ class Sam3Image(torch.nn.Module):
         prompt_mask,
         encoder_out,
     ):
+        # Record all six decoder layers and their score/box heads together.
+        # The surrounding output dictionary also holds the video cache, so
+        # only tensor inputs and the fixed feature size enter this stage.
+        predictions, hs = run_stage(
+            self, pos_embed, memory, src_mask, prompt, prompt_mask,
+            encoder_out["level_start_index"], encoder_out["spatial_shapes"],
+            encoder_out["vis_feat_sizes"][0], encoder_out["valid_ratios"],
+            method="_decode_queries", enabled=memory.size(1) <= MAX_GRAPH_BATCH,
+        )
+        out.update(predictions)
+        return out, hs
+
+    def _decode_queries(self, pos_embed, memory, src_mask, prompt, prompt_mask,
+                        level_start_index, spatial_shapes, feature_size, valid_ratios):
         bs = memory.shape[1]
         query_embed = self.transformer.decoder.query_embed.weight
         tgt = query_embed.unsqueeze(1).repeat(1, bs, 1)
@@ -274,9 +313,10 @@ class Sam3Image(torch.nn.Module):
                 memory_key_padding_mask=src_mask,
                 pos=pos_embed,
                 reference_boxes=None,
-                level_start_index=encoder_out["level_start_index"],
-                spatial_shapes=encoder_out["spatial_shapes"],
-                valid_ratios=encoder_out["valid_ratios"],
+                level_start_index=level_start_index,
+                spatial_shapes=spatial_shapes,
+                feature_size=feature_size,
+                valid_ratios=valid_ratios,
                 tgt_mask=None,
                 memory_text=prompt,
                 text_attention_mask=prompt_mask,
@@ -289,7 +329,7 @@ class Sam3Image(torch.nn.Module):
             # seq-first to batch-first
             dec_presence_out = dec_presence_out.transpose(1, 2)
 
-        out["presence_feats"] = dec_presence_feats
+        out = {"presence_feats": dec_presence_feats}
         self._update_scores_and_boxes(
             out,
             hs,

@@ -25,11 +25,12 @@ export function mountTimeline(container, doc) {
       <div class="track-labels" id="labels"></div>
       <div class="ruler" id="ruler"></div><div class="sections-lane" id="sections"></div><div class="video-lane" id="video"></div><div class="text-lane" id="text"></div><div class="words-lane" id="words"></div>
       <div class="audio-lane" id="audio"><canvas id="wave"></canvas><div class="beats-lane" id="beats"></div><div class="sound-lane" id="sound-tracks"></div></div>
-      <div class="playhead" id="playhead"></div><div class="snap-guide hidden" id="guide"></div></div></div>
+      <div class="part-range hidden" id="part-range"></div><div class="playhead" id="playhead"></div><div class="snap-guide hidden" id="guide"></div></div></div>
   </div>`;
   const $ = selector => container.querySelector(selector);
   const tracks = $('#tracks'), inner = $('#inner'), stage = $('#stage');
   let pxPerSecond = 0, snap = localStorage.getItem('sr.snap') !== '0', segs = [], sequencer = null, songKey = '', drag = null, fitted = false;
+  const marks = ((state.marks ??= {})[state.pid] ??= { in: null, out: null });  // the part to export, kept while the page is open
   let selectedText = null, selectedTrack = null, lastClick = { id: null, time: 0 };
   const doubleClick = id => { const now = performance.now(), double = lastClick.id === id && now - lastClick.time < 400; lastClick = { id: double ? null : id, time: now }; return double; };
 
@@ -78,6 +79,7 @@ export function mountTimeline(container, doc) {
     renderAudio(song, total);
     renderEditCard();
     positionPlayhead(sequencer.time);
+    positionPart();
   }
 
   function renderTransport() {
@@ -90,6 +92,11 @@ export function mountTimeline(container, doc) {
       <div class="seg" id="mode" title="Soundtrack of the preview and of the assembled edit">${[['song', 'Song'], ['clips', 'Shot sound'], ['mix', 'Mix']].map(([key, label]) => `<button class="${doc.edit.audio_mode === key ? 'on' : ''}" data-mode="${key}">${label}</button>`).join('')}</div>
       ${doc.brief.voices_from_model && !['music_video', 'story'].includes(doc.brief.kind) && doc.edit.audio_mode !== 'song' ? `<button class="btn small ${doc.edit.level_voices ? 'active' : ''}" id="level-voices" title="In the export, brings every shot with lines to one level: the video model makes some voices much quieter than others. The preview plays them as made.">${icon('gauge')} Even voices</button>` : ''}
       <button class="btn small ${snap ? 'active' : ''}" id="snap" title="Snap trims to beats and bars">${icon('magnet')} Snap</button>
+      <span class="sep"></span>
+      <button class="btn ghost small ${marks.in != null ? 'active' : ''}" id="mark-in" title="${marks.in != null ? `In at ${formatTime(marks.in, true)}: click to move it to the playhead (I), double-click to clear` : 'The part to export starts at the playhead (I)'}">In</button>
+      <button class="btn ghost small ${marks.out != null ? 'active' : ''}" id="mark-out" title="${marks.out != null ? `Out at ${formatTime(marks.out, true)}: click to move it to the playhead (O), double-click to clear` : 'The part to export ends at the playhead (O)'}">Out</button>
+      <button class="btn ghost small icon" id="snapshot" ${availability(segs.some(seg => seg.take) ? '' : 'No take in the edit yet.', 'Snapshot: the frame under the playhead into the media bin, as a picture for a reference, a start or end image or a cast member')}>${icon('image')}</button>
+      <button class="btn small" id="export-part" ${availability(partBlocked(), 'Export the part between In and Out, made as the whole edit is assembled (sound, text, subtitles): to watch or share it. It is no new version.')}>${icon('download')} Part</button>
       <div class="grow"></div>
       <button class="btn ghost small icon" id="zoom-out" title="Zoom out">${icon('zoomOut')}</button>
       <button class="btn ghost small" id="zoom-fit">Fit</button>
@@ -101,6 +108,12 @@ export function mountTimeline(container, doc) {
     $('#play').onclick = togglePlay;
     $('#back').onclick = () => sequencer.seek(0);
     $('#snap').onclick = () => { snap = !snap; localStorage.setItem('sr.snap', snap ? '1' : '0'); renderTransport(); };
+    $('#mark-in').onclick = () => mark('in');
+    $('#mark-out').onclick = () => mark('out');
+    $('#mark-in').ondblclick = () => mark('in', null);
+    $('#mark-out').ondblclick = () => mark('out', null);
+    $('#export-part').onclick = exportPart;
+    $('#snapshot').onclick = snapshot;
     $('#zoom-in').onclick = () => zoom(1.4);
     $('#zoom-out').onclick = () => zoom(1 / 1.4);
     $('#zoom-fit').onclick = () => { fit(); render(); };
@@ -110,6 +123,43 @@ export function mountTimeline(container, doc) {
     $('#add-text').onclick = () => editText(null);
     $('#add-track').onclick = async () => { const files = await pickFiles(AUDIO_ACCEPT, false); if (files.length) actions.upload(files, 'track'); };
     renderTime(sequencer?.time || 0);
+  }
+
+  // In and Out: the part of the edit to export, drawn over the tracks.
+  function partBlocked() {
+    if (marks.in == null || marks.out == null) return 'Mark the part first: In (I) and Out (O), at the playhead.';
+    return marks.out - marks.in < 0.1 ? 'Out must come after In.' : actions.assembleBlocked(state.doc);
+  }
+  function mark(which, time = sequencer?.time || 0) {
+    marks[which] = time == null ? null : +time.toFixed(3);
+    renderTransport();
+    positionPart();
+  }
+  function positionPart() {
+    const band = $('#part-range'), shown = marks.in != null && marks.out != null && marks.out > marks.in;
+    band.classList.toggle('hidden', !shown);
+    if (shown) Object.assign(band.style, { left: `${x(marks.in)}px`, width: `${x(marks.out) - x(marks.in)}px` });
+  }
+  // The frame the monitor shows, as a picture in the media bin: its take and its time in the take, as the sequencer plays it.
+  async function snapshot() {
+    const time = sequencer?.time || 0, seg = segs.find(item => item.take && time >= item.start - 1e-3 && time < item.start + item.duration) || segs.findLast(item => item.take && item.start <= time);
+    if (!seg) { toast('No take under the playhead: this shot is not shot yet.', 'error'); return; }
+    try {
+      await api.snapshot(state.pid, seg.shot.id, seg.take.id, seg.take.kind === 'image' ? 0 : seg.srcIn + Math.max(0, time - seg.start) * seg.speed);
+      toast('The frame is in the media bin: drag it onto a shot or a cast member.', 'ok');
+    } catch (error) { toast(error.message, 'error', 7000); }
+  }
+
+  async function exportPart() {
+    const button = $('#export-part');
+    button.disabled = true;
+    button.innerHTML = '<span class="spinner"></span> Exporting…';
+    try {
+      const part = await api.assemblePart(state.pid, marks.in, marks.out);
+      Object.assign(document.createElement('a'), { href: actions.file(part.path, true), download: part.path.split('/').pop() }).click();
+      toast(`The part is exported (${formatTime(part.duration_s, true)}): it downloads now.`, 'ok', 6000);
+    } catch (error) { toast(error.message, 'error', 8000); }
+    renderTransport();
   }
 
   async function assemble() {
@@ -635,6 +685,8 @@ export function mountTimeline(container, doc) {
       else if (event.key === 'End') sequencer.seek(sequencer.total);
       else if (event.key === 'ArrowRight') sequencer.seek(sequencer.time + (event.shiftKey ? 1 : 1 / 24));
       else if (event.key === 'ArrowLeft') sequencer.seek(sequencer.time - (event.shiftKey ? 1 : 1 / 24));
+      else if (event.key === 'i' || event.key === 'I') mark('in');
+      else if (event.key === 'o' || event.key === 'O') mark('out');
       else if (event.key === '+' || event.key === '=') zoom(1.4);
       else if (event.key === '-') zoom(1 / 1.4);
     },

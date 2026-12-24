@@ -215,8 +215,13 @@ class family_handler:
         pipe["vae"] = model.vae.model
         if base_model_type == AVATAR_MINI:  # the audio encoders run once per video, before the chunks
             pipe.update({"audio_encoder": model.wav2vec, "dac_encoder": model.dac})
-            # A live audio source is encoded between chunks. Its encoders stay beside the avatar stages.
-            chunk_models = [name for name in pipe if name != "text_encoder"]
+            # Keep live audio beside the video stages. A new direction may stream through the text encoder
+            # between two chunks, leaving those stages alone. MMGP manages T5GemmaEncoder inside its wrapper.
+            directions = (options.get("avatar_options") or {}).get("stream_directions")
+            if directions:
+                model.text_encoder.stream_directions = True
+                pipe["text_encoder"].encoder._auto_preload_max = 100 * 2**20  # normal encoder budget even on later passes
+            chunk_models = [name for name in pipe if directions or name != "text_encoder"]
             co_tenants = {name: [other for other in chunk_models if other != name] for name in chunk_models}
         else:
             co_tenants = edit_co_tenants(pipe, not model.full_decoder, kwargs.get("profile"), kwargs.get("vram_preload"))

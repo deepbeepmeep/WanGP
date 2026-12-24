@@ -203,7 +203,6 @@ class family_handler:
             },
             "duration_slider": _duration_slider(base_model_type),
             "custom_settings": _custom_settings(base_model_type),
-            "compile": False,
         }
 
     @staticmethod

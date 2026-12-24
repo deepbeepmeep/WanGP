@@ -1,5 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
-# Modified for WanGP.
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
@@ -54,6 +54,7 @@ class Sam3BasePredictor:
                 offload_video_to_cpu=request.get("offload_video_to_cpu", False),
                 offload_state_to_cpu=request.get("offload_state_to_cpu", False),
                 cache_frame_outputs=request.get("cache_frame_outputs", True),
+                mask_preview=request.get("mask_preview", False),
             )
         elif request_type == "add_prompt":
             return self.add_prompt(
@@ -120,6 +121,7 @@ class Sam3BasePredictor:
         offload_video_to_cpu=False,
         offload_state_to_cpu=False,
         cache_frame_outputs=True,
+        mask_preview=False,
     ):
         """Start a new inference session on a video directory or path."""
         init_kwargs = dict(
@@ -137,6 +139,7 @@ class Sam3BasePredictor:
         filtered_kwargs = {k: v for k, v in init_kwargs.items() if k in sig.parameters}
         inference_state = self.model.init_state(**filtered_kwargs)
         inference_state["cache_frame_outputs"] = bool(cache_frame_outputs)
+        inference_state["mask_preview"] = bool(mask_preview and inference_state.get("is_image_only"))
 
         if not session_id:
             session_id = str(uuid.uuid4())
@@ -371,18 +374,15 @@ class Sam3BasePredictor:
 
     @staticmethod
     def _clear_cuda_runtime_caches(model):
+        names = {"cache", "freqs_cis", "freqs_cis_real", "freqs_cis_imag"}
         for module in model.modules():
+            # Only ordinary attributes can own these caches. MMGP owns buffers.
+            if names.isdisjoint(vars(module)):
+                continue
             cache = getattr(module, "cache", None)
             if isinstance(cache, dict):
                 cache.clear()
-            coord_cache = getattr(module, "coord_cache", None)
-            if isinstance(coord_cache, dict):
-                coord_cache.clear()
-            if hasattr(module, "compilable_cord_cache"):
-                module.compilable_cord_cache = None
-            if hasattr(module, "compilable_stored_size"):
-                module.compilable_stored_size = None
             for name in ("freqs_cis", "freqs_cis_real", "freqs_cis_imag"):
                 tensor = getattr(module, name, None)
-                if torch.is_tensor(tensor) and tensor.is_cuda:
+                if torch.is_tensor(tensor) and tensor.is_cuda and name not in module._buffers:
                     setattr(module, name, tensor.cpu())

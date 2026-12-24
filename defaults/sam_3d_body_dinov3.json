@@ -1,0 +1,27 @@
+{
+    "model": {
+        "name": "SAM 3D Body",
+        "architecture": "sam_3d_body_dinov3",
+        "description": "Estimate 3D body and hand poses for one or more people in a photo. Export untextured meshes, landmarks and MHR parameters. Use SAM 3D Objects to locate people alongside objects or include clothing.",
+        "group": "recon3d",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/sam_3d_body_dinov3_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/sam_3d_body_dinov3_int8_convrot.safetensors"
+        ],
+        "system_configs": {
+            "_id": "backbone",
+            "_derived": true,
+            "vith": {
+                "name": "ViT-H",
+                "body_architecture": "sam_3d_body_vith",
+                "URLs": [
+                    "https://huggingface.co/DeepBeepMeep/3D/resolve/main/sam_3d_body_vith_bf16.safetensors",
+                    "https://huggingface.co/DeepBeepMeep/3D/resolve/main/sam_3d_body_vith_int8_convrot.safetensors"
+                ]
+            }
+        }
+    },
+    "prompt": "Body pose",
+    "model_mode": "full",
+    "batch_size": 1
+}

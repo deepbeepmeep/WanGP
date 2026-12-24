@@ -1,0 +1,215 @@
+<!-- Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) -->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>WanDini · WanGP</title>
+  <link rel="icon" type="image/svg+xml" href="web/v2/wand.svg">
+  <link rel="stylesheet" href="web/v2/style.css">
+  <script type="importmap">{"imports":{"three":"./three/three.module.js","three/addons/":"./three/addons/"}}</script>
+</head>
+<body>
+  <header id="top">
+    <button id="home" title="WanDini projects" aria-label="WanDini projects"><img src="web/v2/wand.svg" alt="" width="26" height="26"><strong>WanDini</strong></button>
+    <div id="project" class="row" hidden>
+      <button id="files" title="Projects" data-icon="folder"></button>
+      <input id="title" maxlength="100" aria-label="Project title">
+      <button id="saved" title="Save now"></button>
+    </div>
+    <div class="grow"></div>
+    <button id="spellbook" title="Saved Deepy instructions">
+      <span data-icon="book"></span><span class="magicOnly">Spellbook</span><span class="classicOnly">Saved instructions</span>
+    </button>
+    <div id="actions" class="row" hidden>
+      <button id="undo" data-icon="undo" title="Undo (Ctrl Z)"></button>
+      <button id="redo" data-icon="redo" title="Redo (Ctrl Shift Z)"></button>
+      <button id="versions" data-icon="history" title="Versions and task history"></button>
+      <button id="review" title="Project images"><span data-icon="grid"></span><span class="wide">Images</span><i hidden></i></button>
+      <button id="export" class="primary"><span data-icon="download"></span>Export</button>
+    </div>
+    <button id="preferences" data-icon="settings" title="WanDini settings" aria-label="WanDini settings"></button>
+    <button id="help" data-icon="help" title="Keyboard shortcuts"></button>
+  </header>
+  <nav id="documents" aria-label="Open images" hidden>
+    <div id="tabs"></div>
+    <button id="openMore" title="Open another image or project" data-icon="add" aria-label="Open another image"></button>
+    <div class="grow"></div>
+    <button id="cloneProject" title="Duplicate the entire image with all layers"><span data-icon="copy"></span><span class="wide">Duplicate image</span></button>
+    <button id="deleteProject" title="Delete this project" aria-label="Delete image" data-icon="trash"></button>
+  </nav>
+  <main id="welcome">
+    <section class="start">
+      <div>
+        <div class="eyebrow">WanGP &nbsp; / &nbsp; Image studio</div>
+        <h1>Start with <br>a picture.</h1>
+        <div id="queuedInstruction" class="row" hidden>
+          <span data-icon="book"></span><span class="grow"></span>
+          <button title="Clear selected instruction" aria-label="Clear selected instruction" data-icon="close"></button>
+        </div>
+        <p>Drop an image here or paste from your clipboard.<br>Separate objects, edit a detail or build a poster.</p>
+        <div class="row wrap">
+          <button class="primary" id="open" title="Open one or more images in separate tabs"><span data-icon="image"></span>Open images</button>
+          <button class="box" id="gallery"><span data-icon="grid"></span>Gallery</button>
+          <button class="box" id="blank"><span data-icon="add"></span>Blank canvas</button>
+        </div>
+        <button id="restore">Open project ZIP</button>
+      </div>
+      <button id="sample" title="Open the editable sample">
+        <canvas id="poster" width="800" height="520"></canvas>
+        <span><span data-icon="layers"></span>Try the layered sample <b>↗</b></span>
+      </button>
+    </section>
+    <section id="recent"></section>
+  </main>
+  <main id="editor" hidden>
+    <nav id="rail" aria-label="Tools"></nav>
+    <aside id="tools" hidden></aside>
+    <section id="work">
+      <canvas id="view" aria-label="Editing canvas"></canvas>
+      <button id="rotateHandle" hidden title="Drag to rotate · Click for 90° · Shift snaps to 15°" aria-label="Rotate selection" data-icon="rotate"></button>
+      <div id="previewBar" class="dock" hidden>
+        <div id="alternatives" role="group" aria-label="Generated choices" hidden>
+          <button id="prevChoice" title="Previous choice (←)" aria-label="Previous choice">‹</button>
+          <span id="choicePosition" aria-live="polite"></span>
+          <div id="choiceThumbs"></div>
+          <button id="nextChoice" title="Next choice (→)" aria-label="Next choice">›</button>
+        </div>
+        <strong id="previewTitle"></strong>
+        <div id="objectPreview" hidden></div>
+        <label id="placementEdges" class="row edgeOption" title="Reduce halos and close tiny gaps along the cutout. Hover here to see the edge without the outline." hidden>
+          <input type="checkbox" id="smartPlacement">Smart edges
+        </label>
+        <button id="keepPreview" class="primary"></button>
+        <button id="extractPreview" class="box">Copy object to original</button>
+        <button id="dismissPreview">Dismiss</button>
+      </div>
+      <div id="pointer" hidden></div>
+      <div id="pickMode" class="dock" hidden>
+        <button id="objects" class="active" aria-pressed="true" title="Click a person or object inside a photo. Drag to separate it onto a new layer (O)"><span><span class="magicOnly">Wand · </span>Pick subject</span></button>
+        <button id="whole" aria-pressed="false" title="Move everything in this photo together (V)">Move photo</button>
+        <form id="finder" class="row" hidden>
+          <input id="findName" aria-label="Find a subject with SAM 3.1" placeholder="person, bag, dog…" maxlength="160" type="search">
+          <button type="submit" class="active" title="Find individual matches with SAM 3.1">Find</button>
+          <button type="button" id="people" title="Find every person with SAM 3.1">People</button>
+          <button type="button" id="separate" title="Separate the main subject with Ming and restore missing texture with Qwen if needed">Split scene</button>
+        </form>
+        <span id="guide"></span>
+        <button id="chooseMatches" hidden class="active"></button>
+      </div>
+      <div id="matchBar" class="dock" hidden>
+        <strong id="matchCount" role="status"></strong>
+        <button id="allMatches" title="Include all objects">All</button>
+        <button id="noMatches" title="Exclude all objects">None</button>
+        <button id="liftMatches" class="primary" title="Separate selected objects into layers and repair the background once"></button>
+        <button id="cancelMatches" title="Cancel selection (Esc)" aria-label="Cancel selection" data-icon="close"></button>
+      </div>
+      <div id="objectBar" class="dock" hidden>
+        <button id="centerObject" class="active" title="Move this object to the center of the canvas" hidden>Bring back</button>
+        <button id="liftObject" title="Separate the subject and fill behind it">Make layer</button>
+        <button id="toOriginal" class="primary" hidden>Copy to original</button>
+        <button id="editObject"><span data-icon="edit"></span>Edit</button>
+        <button id="turnObject"><span data-icon="cube"></span><span id="turnLabel">Quick 3D</span></button>
+        <button id="nativeObject" class="primary" title="Reconstruct with a textured 3D template">Textured 3D</button>
+        <button id="objectGallery" title="Send the selected object to WanGP"><span data-icon="grid"></span>Gallery</button>
+        <button id="copyTo" title="Copy this object into another image">Copy to…</button>
+        <button id="cloneObject" title="Duplicate object (Ctrl D)" data-icon="copy"></button>
+        <button id="dropObject" title="Remove object (Delete)" data-icon="trash"></button>
+        <button id="nextMatch" title="Select the next matching subject" hidden></button>
+        <button id="dismissObject" title="Deselect (Esc)" data-icon="close"></button>
+      </div>
+      <div id="poseBar" class="dock" hidden>
+        <button id="orbit" class="active" title="Drag to turn in space">Rotate</button>
+        <button id="translate" title="Drag to move, or hold Shift">Move</button>
+        <label>Size<input aria-label="Object size" id="objectSize" type="range" min="10" max="300" value="100"></label>
+        <button id="front" title="Face forward">Front</button>
+        <a id="glb" title="Download the textured model in this pose" href="#" download>GLB<span data-icon="download"></span></a>
+        <button id="rebuild" title="Generate a textured mesh">Textured 3D</button>
+        <button id="poseGallery" title="Send this view or the textured model to WanGP"><span data-icon="grid"></span>Gallery</button>
+        <button id="placeObject" class="primary">Place</button>
+        <button id="cancelPose" title="Cancel (Esc)" data-icon="close"></button>
+      </div>
+      <div id="hint"></div>
+      <div id="resizing" role="status" hidden></div>
+      <div id="zoom" class="row">
+        <div id="offscreen" class="row" aria-label="Offscreen objects" hidden></div>
+        <button id="pan" aria-label="Pan" aria-pressed="false" title="Drag to pan the view (H). Hold Space for temporary panning."><span data-icon="pan"></span><span class="wide">Pan</span></button>
+        <button id="minus" data-icon="minus" title="Zoom out"></button>
+        <button id="fit" title="Fit to window (0)"></button>
+        <button id="plus" data-icon="add" title="Zoom in"></button>
+        <button id="size" title="Canvas size"></button>
+        <button id="compare" title="Hold to compare with the previous edit" data-icon="compare"></button>
+      </div>
+    </section>
+    <aside id="side">
+      <div id="stack">
+        <div class="row heading"><h2 title="Each row is a photo, cutout, text or color. The top row is in front.">Layers</h2><small id="count"></small><span class="grow"></span>
+          <button id="lower" data-icon="down" title="Move down"></button>
+          <button id="raise" data-icon="up" title="Move up"></button>
+          <button id="copy" data-icon="copy" title="Duplicate (Ctrl D)"></button>
+          <button id="remove" data-icon="trash" title="Remove layer (Delete)"></button>
+          <button id="closeSide" data-icon="close" title="Close layers"></button>
+        </div>
+        <div id="layers"></div>
+      </div>
+      <div id="layerDivider" role="separator" aria-orientation="horizontal" aria-controls="stack"
+           aria-label="Layer list height" aria-valuenow="43" tabindex="0"
+           title="Drag to resize the layer list · Double-click to reset"></div>
+      <div id="props"></div>
+      <section id="matchesPanel" class="context" hidden>
+        <h2>Choose objects</h2>
+        <p>Click a <strong>green outline</strong> or anywhere inside it to exclude that object. Click a gray object to add it back.</p>
+        <label for="matchLimit">Max objects <output id="matchTotal"></output></label>
+        <input type="range" class="full" min="0" max="32" id="matchLimit">
+        <label>Layer name<input id="matchName" maxlength="120" placeholder="Object"></label>
+        <p>Separate creates one layer per selected object and repairs the background once. Excluded objects stay in the photo.</p>
+        <button id="copyMatches" class="box full" title="Leave the original photo intact"></button>
+        <button id="useMatches" class="box full">Use as selection</button>
+      </section>
+      <section id="subjectPane" class="context" hidden>
+        <h2 id="pickedTitle">Selected object</h2>
+        <div id="cutoutThumb"></div>
+        <label>Object name<input id="subjectName" maxlength="128" placeholder="Object"></label>
+        <div class="row">
+          <button id="include" class="box grow" aria-pressed="false">+ Include</button>
+          <button id="exclude" class="box grow" aria-pressed="false">− Exclude</button>
+        </div>
+        <p id="pointTip">Choose a correction, then click the picture. Shift adds and Alt subtracts.</p>
+        <button id="copyToOriginal" class="primary full" hidden>Copy to original</button>
+        <label>Brightness<input id="lightObject" type="range" min="0" max="200"></label>
+        <label>Saturation<input id="colorObject" type="range" min="0" max="200"></label>
+        <div id="repairChoice">
+          <label>Repair<select id="fillMode">
+            <option value="auto">Automatic</option>
+            <option value="ming">Ming · Main subject</option>
+            <option value="turbo">Qwen · Selected area</option>
+          </select></label>
+          <p id="fillTip"></p>
+        </div>
+        <button id="splitObject" class="primary full">Make a separate layer</button>
+      </section>
+      <section id="posePane" class="context" hidden>
+        <h2 id="poseTitle"></h2>
+        <p id="poseTip"></p>
+        <label>Turn<input id="yaw" type="range" min="-180" max="180"></label>
+        <label>Tilt<input id="pitch" type="range" min="-180" max="180"></label>
+        <p>Drag on the picture to rotate. Choose Move or hold Shift to position it. Place keeps the mesh editable.</p>
+        <div id="repairPanel" hidden>
+          <h3>Background</h3>
+          <p id="repairTip">Place will rebuild the background. You can also prepare it now while you turn the object.</p>
+          <button id="repairScene" class="box full">Prepare background</button>
+        </div>
+      </section>
+    </aside>
+    <button id="toggle" title="Layers and properties" data-icon="layers"></button>
+    <div id="status" hidden></div>
+  </main>
+  <dialog id="modal"></dialog>
+  <div id="toolTip" role="tooltip" hidden></div>
+  <div id="notice" role="status" hidden></div>
+  <input id="upload" type="file" accept="image/*" multiple hidden>
+  <input id="archive" type="file" accept=".zip" hidden>
+  <input id="reference" type="file" accept="image/*" hidden>
+  <script type="module" src="web/v2/app.js"></script>
+</body>
+</html>

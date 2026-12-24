@@ -34,6 +34,7 @@ import types
 import inspect
 
 from mmgp import safetensors2, runtime, row_views, pinned, memory_pressure, import_hooks
+from .auto_preload import single_pass_encoder
 from .read_ahead import MAX_RANGES, COLD_PIECE, cold_ranges, prefetch_ranges
 from . import read_ahead
 from . import diagnostics, lora_schedule
@@ -1362,6 +1363,12 @@ def _pcie_rate():
 def _cuda_graphs():
     from . import cuda_graphs
     return cuda_graphs
+
+
+def _pace_block(model_id, args, kwargs):
+    queue = runtime._block_queue.get()
+    if queue is not None and not _cuda_graphs().recording() and not torch.cuda.is_current_stream_capturing():
+        queue.before(model_id, _call_rows(args, kwargs))
 
 
 def _call_rows(args, kwargs):
@@ -5208,6 +5215,25 @@ def _block_group(source, modules, rows):
     return next(iter(groups)) if len(groups) == 1 and None not in groups else None
 
 
+def loop_row_projections(source, modules, rows):
+    """Factories for reading a moving range of each projection's output channels in a CUDA graph loop.
+    A factory(counter, width) stages width rows of weights once per turn, starting at counter * width.
+    Its result projects (prepared, start, stop) for each token range, with start and stop relative to those rows.
+    Unhandled providers and adapters retain ordinary linear_rows, including the adapter contributions."""
+    probe = _row_probe(source, rows)
+    factories = []
+    for module in modules:
+        provider = _row_projection(module, probe)
+        factory = getattr(provider, "loop_projection", None)
+        if factory is None or _row_lora_adapters(module) != [] or (getattr(module, "_mm_lora_data", None) or {}).get("joined_GPU") is not None:
+            return None
+        stage = factory(module)
+        if stage is None:
+            return None
+        factories.append(stage)
+    return factories
+
+
 def rows_loop_group(source, modules, rows):
     """While a block is captured: the 'block' form with which prepare_rows_at can make ranges of `rows` rows of this source inside a
     CUDA graph loop (cuda_graphs.loop: its fill_prepared_at, the formats' block form, the loop's body allocations), else None."""
@@ -6000,7 +6026,14 @@ class offload:
         ref = maps[0].get(entry)
         hint = None if ref is None else ref().__dict__.get("_mm_next_block", False)
         if hint is False:
-            return self.next_blocks_names.get(entry, None), entry in self.learned_links
+            learned = entry in self.learned_links
+            # Two prompts can follow each other without unloading. Their observed transition must not
+            # restart a single-pass tower. Keep the history for models switching back to token decoding.
+            if learned and single_pass_encoder(self, model_id):
+                towers = self.towers_per_model[model_id]
+                if towers and len(towers) == 1 and entry.startswith(model_id + "/" + towers[0]):
+                    return None, False
+            return self.next_blocks_names.get(entry, None), learned
         target = None if hint is None or hint() is None else maps[1].get(id(hint()))
         if target is not None and target[len(model_id) + 1:] in self.preloaded_blocks_per_model.get(model_id, ()):
             target = None
@@ -6192,7 +6225,7 @@ class offload:
                     break # nor those after it: the staging ring gives its blocks in their order, one taken ahead of the others drops their copies
                 if verbose and self.verboseLevel >= 2:
                     tqdm.write(f"Prefetching model {next_entry} ({self.models[model_id]._get_name()}) in GPU")
-                self.inflight[next_entry] = self._transfer(self.transfer_stream, next_entry, cpu_to_gpu)
+                self.inflight[next_entry] = self._transfer(self.transfer_stream, next_entry, cpu_to_gpu, prefetch=True)
         if preload and self.ring is None: # blocks loaded to stay in VRAM; a staging ring reads its blocks ahead itself, and the blocks streamed
             self._read_ahead_after(model_id, entry_name, wanted) # at each pass are read from the drive only where RAM is short (no read-ahead)
 
@@ -6229,30 +6262,48 @@ class offload:
             if budget <= 0:
                 return
 
-    def _transfer(self, stream, entry_name, cpu_to_gpu):
+    def _transfer(self, stream, entry_name, cpu_to_gpu, *, prefetch=False):
         # Queues the transfer of a block on stream and returns the event of its completion, or the future of this event for a block that is
         # neither pinned nor in a staging ring: the prefetch thread stages it while the GPU computes, as for the one block shuttle
         self._pin_kept(entry_name.split("/", 1)[0], entry_name)
         staged = None if self.ring is None else self.ring.take(entry_name)
         if staged is not None and staged[0] is None: # it entered the pinned pool: moved from there
             staged = None
-        moved = self._move_block(stream, entry_name, staged if staged is not None and staged[1] else None) # no items: its state alone was staged
+        if staged is not None:
+            staging, region, event = self.ring, staged[0], torch.cuda.Event(blocking=True) # the copier thread sleeps while it waits for the region to be free
+            try:
+                cpu_to_gpu(stream, entry_name, moved=self._move_block(stream, entry_name, staged if staged[1] else None)) # no items: its state alone was staged
+                for ring, block, generation, offset, size in region[3] if len(region) > 3 else (): # the block's staged state into its slots
+                    ring.transfer_staged(block, generation, staging.buffer[region[0] + offset:region[0] + offset + size], stream)
+            finally: # (out of VRAM too: never given back, the region would stop the copier, and the next pass with it, for good)
+                event.record(stream)
+                staging.release(region, event)
+            return event
+        moved = self._move_block(stream, entry_name, None)
         if moved is None and self.ring is None and stream is self.transfer_stream and self.needs_staging(entry_name):
+            # Read the gate on the generation thread, after loading the current block.
+            # An eager stage should not pay for a tower-sized slot. Only one outstanding
+            # transfer may claim a slot from the prefetch worker.
+            from . import cuda_graphs
+            model_id = entry_name.split("/", 1)[0]
+            retry_slot = (prefetch and self.prefetch_windows.get(model_id) == 1 and self._held_blocks(model_id)
+                          and (entry_name in self.pins_ahead or entry_name in self.pin_jobs)
+                          and cuda_graphs.is_enabled(self.models[model_id]))
+
             def staged_transfer():
-                cpu_to_gpu(stream, entry_name, self.is_main_waiting)
+                placed = None
+                if retry_slot:
+                    # Pinning can finish after the first placement attempt. Use the
+                    # same relocatable slot as on later passes, including small biases.
+                    self._queue_pins(entry_name)
+                    self._pin_ahead(entry_name)
+                    placed = self._move_block(stream, entry_name, None)
+                cpu_to_gpu(stream, entry_name, self.is_main_waiting, moved=placed)
                 return stream.record_event()
             self.submit_prefetch(entry_name, staged_transfer)
             return self.prefetch_futures[entry_name]
         cpu_to_gpu(stream, entry_name, moved=moved)
-        if staged is None:
-            return stream.record_event()
-        region = staged[0]
-        for ring, block, generation, offset, size in region[3] if len(region) > 3 else (): # the block's staged state into its slots
-            ring.transfer_staged(block, generation, self.ring.buffer[region[0] + offset:region[0] + offset + size], stream)
-        event = torch.cuda.Event(blocking=True) # the copier thread sleeps while it waits for the region to be free
-        event.record(stream)
-        self.ring.release(staged[0], event)
-        return event
+        return stream.record_event()
 
     def _move_block(self, stream, entry_name, staged):
         # One VRAM buffer for the parameters of a block, filled by a single copy from the region of the block in the staging ring or by one
@@ -7470,10 +7521,18 @@ class offload:
 
     def _graph_resumable(self, model_id, module):
         """From the load that brought a model back for a workload it measured until its first pass: whether the graphs kept for module may
-        replay, none being recorded: a stage of its base, whose weights that load put where they stay. The weights of a block, or of a stage
-        over blocks, follow the plan of that pass."""
+        replay, none being recorded: a stage of its base, or a single loaded block continuing an interrupted forward.
+        Stages spanning blocks still wait for the plan of that pass."""
         if self.auto_preload is None or not self.auto_preload.resumed(model_id):
             return False
+        # A pause can resume halfway through a pass, before the next first block
+        # starts a preload cycle. A single block already loaded by its hook can
+        # replay with its current weights (including relocation). Spans still wait.
+        if self.cuda_graphs[model_id].resuming_forward and self.cpu_blocks.get(model_id) is None:
+            loaded = self.loaded_blocks[model_id]
+            for name in (*self.preloaded_blocks_per_model[model_id], loaded):
+                if name is not None and self.models[model_id].get_submodule(name) is module:
+                    return True
         model, prefix, inside = self.models[model_id], model_id + "/", {id(submodule) for submodule in module.modules()}
         blocks = [model.get_submodule(entry[len(prefix):]) for entry in self.blocks_of_modules if entry.startswith(prefix)]
         if builtins.any(id(block) in inside or builtins.any(submodule is module for submodule in block.modules()) for block in blocks):
@@ -8589,7 +8648,12 @@ class offload:
         towers = getattr(self.models[model_id], "_mm_restore_towers", ())
         if not (PROGRESSIVE_RESTORE and towers and self.async_transfers and self.shared_weight_stream and self.suspendable
                 and not self.in_place and model_id not in self.cpu_compute and self.auto_preload is not None
-                and self.auto_preload.resumed(model_id) and self.model_prefetch_window(model_id)):
+                and self.auto_preload.resumed(model_id)):
+            return blocks
+        # A model that fits in VRAM never streamed a block: it has no staging ring yet, without which nothing is transferred ahead
+        if self.ring is None and self.ring_on_demand is not None and not self.model_prefetch_window(model_id):
+            self._ring_for_streaming(model_id)
+        if not self.model_prefetch_window(model_id):
             return blocks
         plan = self.auto_preload.plans[model_id]
         kept, prefix = self.preloaded_blocks_per_model[model_id], model_id + "/"
@@ -8672,14 +8736,14 @@ class offload:
             elif held:
                 allocator.suspend_held(slot[0])
 
-    def unload_all(self, *, keep=(), _next_model=None):
+    def unload_all(self, *, keep=(), collect=True, _next_model=None):
         with self.park_lock:
             # shared-memory GPU: the models stay, parked: what needs their VRAM takes it (reclaim_parked: their blocks to reserved RAM first,
             # whole models last); a model switch unloads them (release)
             if self.in_place and self.active_models_ids and self.park(release="models"):
                 return
             self._unpark()
-            self._unload(keep, next_model=_next_model)
+            self._unload(keep, collect=collect, next_model=_next_model)
 
     def make_suspendable(self):
         """Its models keep their CUDA graphs when they unload (suspend, unload_all), with what the graphs read at the same addresses, until
@@ -9617,7 +9681,7 @@ class offload:
 
         # @torch.compiler.disable()
         def preload_blocks_for_compile(module,  *args, **kwargs):
-            # some_context = context #for debugging
+            _pace_block(model_id, args, kwargs)
             if blocks_name != None and blocks_name != self.loaded_blocks[model_id] and blocks_name not in self.preloaded_blocks_per_model[model_id]:
                 self.gpu_load_blocks(model_id, blocks_name)
 
@@ -9683,7 +9747,7 @@ def {fname}(module, *args, **kwargs):
         # target_module.forward = types.MethodType(wrapper_fn, target_module)
         self._set_hook_attr(target_module, "forward", functools.update_wrapper(functools.partial(wrapper_fn, target_module), previous_method))
 
-    def hook_check_load_into_GPU_if_needed_default(self, target_module, model, model_id, blocks_name, previous_method,  context, cpu_root=False):
+    def hook_check_load_into_GPU_if_needed_default(self, target_module, model, model_id, blocks_name, previous_method,  context, cpu_root=False, tower=False):
         dtype = model._dtype
         if hasattr(target_module, "_mm_id"):
             # no hook for a shared module with no weights (otherwise this will cause models loading / unloading for nothing)
@@ -9768,6 +9832,12 @@ def {fname}(module, *args, **kwargs):
                     if self.auto_preload is not None: # after the last block of its towers, a model is between its passes
                         self.auto_preload.after_block(model_id, blocks_name)
             check_load_into_GPU_needed_module = check_load_into_GPU_needed_auto
+
+        if tower:
+            run_block = check_load_into_GPU_needed_module
+            def check_load_into_GPU_needed_module(module, *args, **kwargs):
+                _pace_block(model_id, args, kwargs)
+                return run_block(module, *args, **kwargs)
 
         self._set_hook_attr(target_module, "_mm_id", model_id)
         self._set_hook_attr(target_module, "_mm_manager", self)
@@ -9905,6 +9975,7 @@ def {fname}(module, *args, **kwargs):
             preload_total += size
         others_total = preload_total
 
+        circular = len(towers) == 1 and counts[0] < len(towers[0][0]) and not single_pass_encoder(self, model_id)
         for (floors, max_floor_size, tower_size), preload_blocks_count in zip(towers, counts):
             max_blocks_fetch = max(max_floor_size, max_blocks_fetch)
             self.shuttle_sizes[model_id] = max_blocks_fetch
@@ -9925,6 +9996,7 @@ def {fname}(module, *args, **kwargs):
                 if i < cursor:
                     if prev_non_preloaded == None:
                         first_non_preloaded = name
+                        self.prev_blocks_names[name] = None
                     else:
                         self.next_blocks_names[prev_non_preloaded] = name
                         self.prev_blocks_names[name] = prev_non_preloaded
@@ -9936,7 +10008,9 @@ def {fname}(module, *args, **kwargs):
                     preload_total += size
                     cursor += 1 + space_between
 
-            if prev_non_preloaded != None and len(towers) == 1 : 
+            if prev_non_preloaded is None:
+                continue
+            if circular:
                 self.next_blocks_names[prev_non_preloaded] = first_non_preloaded
                 self.prev_blocks_names[first_non_preloaded] = prev_non_preloaded
                 self.learned_links.add(prev_non_preloaded) # a guess, until the block that comes next is known
@@ -9953,9 +10027,9 @@ def {fname}(module, *args, **kwargs):
 
         if self.verboseLevel >=1:
             if preload_total == 0:
-                tqdm.write(f"Async loading plan for model '{model_id}' : base size of {(preload_total+base_size)/ONE_MB:0.2f} MB will be preloaded with a {max_blocks_fetch/ONE_MB:0.2f} MB async" + (" circular" if len(towers) == 1 else "") + f" shuttle, prefetch window {window}")
+                tqdm.write(f"Async loading plan for model '{model_id}' : base size of {(preload_total+base_size)/ONE_MB:0.2f} MB will be preloaded with a {max_blocks_fetch/ONE_MB:0.2f} MB async" + (" circular" if circular else "") + f" shuttle, prefetch window {window}")
             else:
-                tqdm.write(f"Async loading plan for model '{model_id}' : {(preload_total+base_size)/ONE_MB:0.2f} MB will be preloaded (base size of {base_size/ONE_MB:0.2f} MB + {towers_total/total_size*100 if total_size else 0:0.1f}% of recurrent layers data" + (f" + {others_total/ONE_MB:0.2f} MB of other blocks" if others_total else "") + f") with a {max_blocks_fetch/ONE_MB:0.2f} MB async" + (" circular" if len(towers) == 1 else "") + f" shuttle, prefetch window {window}")
+                tqdm.write(f"Async loading plan for model '{model_id}' : {(preload_total+base_size)/ONE_MB:0.2f} MB will be preloaded (base size of {base_size/ONE_MB:0.2f} MB + {towers_total/total_size*100 if total_size else 0:0.1f}% of recurrent layers data" + (f" + {others_total/ONE_MB:0.2f} MB of other blocks" if others_total else "") + f") with a {max_blocks_fetch/ONE_MB:0.2f} MB async" + (" circular" if circular else "") + f" shuttle, prefetch window {window}")
 
     def release(self):
         global last_offload_obj
@@ -10514,10 +10588,10 @@ def _configure(self, pipe_or_dict_of_modules, pinnedMemory = False, pinnedPEFTLo
             graphs = self.cuda_graphs[model_id] = BlockGraphs(model_id, functools.partial(self._graph_weights_key, current_model, model_id=model_id), functools.partial(self._graph_weight_tensors, current_model),
                                                               functools.partial(self._graph_lora_inputs, current_model), functools.partial(self._graph_ready, model_id),
                                                               functools.partial(self._graph_forget, current_model),
-                                                              verbose=self.verboseLevel, alive=_graph_weights_alive)
+                                                              verbose=self.verboseLevel, alive=_graph_weights_alive, tower=towers_modules)
             graphs.resumable = functools.partial(self._graph_resumable, model_id)
             graphs.manager = weakref.ref(self)  # its own state in its keys (cuda_graphs.register_key(scoped=True))
-            towers_set = set(towers_modules)
+        towers_set = set(towers_modules)
 
         loading_phase("Hooks and LoRA Slots", model_id)
         current_budget = model_budgets[model_id] # with the preload (its _budget attribute included)
@@ -10527,7 +10601,7 @@ def _configure(self, pipe_or_dict_of_modules, pinnedMemory = False, pinnedPEFTLo
         cur_blocks_prefix, prev_blocks_name, cur_blocks_name,cur_blocks_seq, is_mod_seq = None, None, None, -1, False
         # BASE_BLOCKS_OUTSIDE_TOWERS: the blocks outside the main towers of a model that has some (a Sequential, a list of fewer layers than a
         # tower: embeddings, heads, refiners) join its base, loaded with the model rather than streamed at each pass
-        floors, in_tower = set(towers_modules) if BASE_BLOCKS_OUTSIDE_TOWERS else (), False
+        floors, in_tower = towers_set if BASE_BLOCKS_OUTSIDE_TOWERS else (), False
         self.loaded_blocks[model_id] = None
         any_lora =  loras !=None and model_id in loras
         if any_lora: 
@@ -10543,7 +10617,7 @@ def _configure(self, pipe_or_dict_of_modules, pinnedMemory = False, pinnedPEFTLo
         for name in cpu_modules: # the modules that hold one report the execution device, as the model does, not their table's
             for depth in range(1, name.count(".") + 1):
                 current_model.get_submodule(name.rsplit(".", depth)[0])._force_device = "cuda"
-        cpu_roots = set(towers_modules) if model_id in cpu_models and current_budget > 0 else set()
+        cpu_roots = towers_set if model_id in cpu_models and current_budget > 0 else set()
         for submodule_name, submodule in current_model.named_modules():
             if submodule_name in expert_exclusions.get(model_id, ()):
                 continue
@@ -10609,7 +10683,7 @@ def _configure(self, pipe_or_dict_of_modules, pinnedMemory = False, pinnedPEFTLo
                         if compilationInThisOne: #and False
                             self.hook_check_load_into_GPU_if_needed(submodule, current_model, model_id, blocks_name, submodule_method, context = submodule_name )
                         else:
-                            self.hook_check_load_into_GPU_if_needed_default(submodule, current_model, model_id, blocks_name, submodule_method, context = submodule_name, cpu_root = submodule in cpu_roots)
+                            self.hook_check_load_into_GPU_if_needed_default(submodule, current_model, model_id, blocks_name, submodule_method, context = submodule_name, cpu_root = submodule in cpu_roots, tower = submodule in towers_set and submodule_method_name == "forward")
 
                     self.add_module_to_blocks(model_id, blocks_name, submodule, previous_name, submodule_name)
 
@@ -10727,16 +10801,23 @@ def _configure(self, pipe_or_dict_of_modules, pinnedMemory = False, pinnedPEFTLo
 all.__doc__ = _configure.__doc__
 
 
+CAPTURE_TRIM_RETRY = 5.0  # seconds before trim_idle tries again when a CUDA graph was recording
+
+
 def trim_idle(quiet=0):
     """The program has been idle for a while (any thread): the offload objects none of whose models is in VRAM give back what only serves a
     generation in progress: their staging ring (made again, as large, when a block needs one), their staging slots and the pages that copies of their models',
     experts' and LoRAs' checkpoints left in the working set, which go to the standby list: still in RAM for the next generation, no longer counted
     as used by the process. Reserved RAM that holds weights (pinned models, the pinned pool) stays: it is what makes their next load
-    fast. An object whose models load or unload meanwhile is left alone (its park_lock). quiet: seconds without a load or an unload of a
-    model or of LoRAs before anything is given back; returns those still to wait (nothing done), 0 once done."""
+    fast. An object whose models load or unload meanwhile is left alone (its park_lock), and nothing is given back while a CUDA graph records
+    (a language model's step graph on another thread). quiet: seconds without a load or an unload of a model or of LoRAs before anything is
+    given back; returns those still to wait (nothing done), 0 once done."""
     wait = quiet - (time.monotonic() - _activity)
     if wait > 0:
         return wait
+    from . import allocator
+    if allocator.capture_running() or _cuda_graphs().capturing():  # a CUDA graph records on some thread: unlocking RAM then fails and ends that capture, whatever its mode
+        return CAPTURE_TRIM_RETRY
     for manager in builtins.list(_managers):
         if not manager.park_lock.acquire(blocking=False):
             continue

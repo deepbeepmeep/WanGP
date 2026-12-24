@@ -456,6 +456,7 @@ class RSTBWithInputConv(nn.Module):
         post: torch.Tensor | None = None,
         prepared: PreparedWindows | None = None,
         bf16_output: bool = False,
+        consume_inputs: bool = False,
     ) -> torch.Tensor:
         """Everything after the input conv (``+ residual`` / ``post``, optional)."""
         if post is None:
@@ -478,7 +479,7 @@ class RSTBWithInputConv(nn.Module):
             and torch.is_autocast_enabled("cuda")
             and torch.get_autocast_dtype("cuda") == torch.bfloat16
         ):
-            out = _fused_body(self, x, input_delta, post, prepared, bf16_output)
+            out = _fused_body(self, x, input_delta, post, prepared, bf16_output, consume_inputs)
             if out is not None:
                 return out.bfloat16() if bf16_output else out
         if input_delta is not None:

@@ -16,6 +16,7 @@ from tqdm import tqdm
 
 from postprocessing import chunking
 from . import core
+from .core.history import FeatureHistory, video_history
 from .core.runtime.tiled import tiled_video
 from .engine import Engine
 from .handlers import SPATIAL_CHUNKS, TEMPORAL_CHUNKS
@@ -82,7 +83,8 @@ def _render_shot(engine, frames, space, multiplier, skip_first):
         alpha = alpha.div(255) if frames.dtype == torch.uint8 else alpha.add(1).mul(.5)
 
     offset = 0
-    for piece in tiled_video(engine.model, rgb, space, multiplier, targets=targets):
+    pack_tiles = frames.dtype == torch.uint8 and frames.shape[1] == 3
+    for piece in tiled_video(engine.model, rgb, space, multiplier, targets=targets, pack_tiles=pack_tiles):
         core.check_abort()
         count = len(piece)
         if frames.shape[1] == 4:
@@ -90,8 +92,9 @@ def _render_shot(engine, frames, space, multiplier, skip_first):
             idx = intervals[offset:offset + count]
             a = torch.lerp(alpha[idx], alpha[idx + 1], tau[offset:offset + count, None, None, None])
             piece = torch.cat((piece, F.interpolate(a, scale_factor=space, mode="bilinear").to(piece.device)), dim=1)
-        piece.clamp_(0, 1)
-        piece = piece.mul_(255).add_(.5) if frames.dtype == torch.uint8 else piece.mul_(2).sub_(1)
+        if piece.dtype != torch.uint8:
+            piece.clamp_(0, 1)
+            piece = piece.mul_(255).add_(.5) if frames.dtype == torch.uint8 else piece.mul_(2).sub_(1)
         piece = piece.to(frames)
         if space == 1:
             # Preserve the originals exactly, including floating point samples.
@@ -202,11 +205,23 @@ class _ChunkProgress:
 
 
 @torch.inference_mode()
+@video_history()
 def offline(handler, sample, space, multiplier, *, previous=None, processing_device=None, init_pipe=None,
             abort_callback=None, progress_callback=None, **kwargs):
     global _offline
     if abort_callback is not None and abort_callback():
         return None
+    title = "Upsampling Video With ObsSplat"
+    if space == 1 and previous is None and sample.shape[1] == 1:
+        # With no interval there is nothing to predict or load.
+        if progress_callback is not None:
+            progress_callback(title, 0, 1)
+        with tqdm(total=1, desc=title, unit="frames") as bar:
+            output = sample.clone(memory_format=torch.contiguous_format)
+            bar.update()
+        if progress_callback is not None:
+            progress_callback(title, 1, 1)
+        return output
     if _offline is None or _offline.model is None or _offline.path != handler.checkpoint():
         release_offline()
         if progress_callback is not None:
@@ -215,7 +230,6 @@ def offline(handler, sample, space, multiplier, *, previous=None, processing_dev
     engine = _offline
     engine.prepare()
     count = (sample.shape[1] - 1) * multiplier + (multiplier if previous is not None else 1)
-    title = "Upsampling Video With ObsSplat"
     output = sample.new_empty((sample.shape[0], count, sample.shape[2] * space, sample.shape[3] * space))
     last_poll = 0.
 
@@ -258,6 +272,9 @@ class Stream:
         self.space, self.frame_multiplier = space, multiplier
         self.engine = self.previous = self.last_output = None
         self.stopped = threading.Event()
+        self.history = FeatureHistory()
+        self._lock = threading.Lock()
+        self._processing = False
         self.closed = False
 
     def warmup(self):
@@ -269,6 +286,21 @@ class Stream:
 
     @torch.inference_mode()
     def process_frames(self, frames, emit=None):
+        with self._lock:
+            self._processing = True
+        try:
+            with self.history.activate():
+                return self._process_frames(frames, emit)
+        except BaseException:
+            self.history.close()
+            raise
+        finally:
+            with self._lock:
+                self._processing = False
+                if self.stopped.is_set():
+                    self.history.close()
+
+    def _process_frames(self, frames, emit):
         if self.closed or self.engine is None:
             raise RuntimeError("ObsSplat stream is not open")
         if not len(frames):
@@ -295,16 +327,24 @@ class Stream:
         finally:
             core.abort.reset(token)
 
-    def restart(self):
+    def finish_video(self):
+        self.history.close()
         self.previous = self.last_output = None
+
+    def restart(self):
+        self.finish_video()
         self.stopped.clear()
 
     def cancel(self):
         self.stopped.set()
+        # A running worker owns its transfers until it unwinds.
+        with self._lock:
+            if not self._processing:
+                self.history.close()
 
     def release(self):
         self.closed = True
-        self.previous = self.last_output = None
+        self.finish_video()
         if self.engine is not None:
             self.engine.release()
             self.engine = None

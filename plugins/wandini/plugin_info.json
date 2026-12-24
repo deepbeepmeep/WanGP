@@ -1,0 +1,18 @@
+{
+  "name": "WanDini",
+  "author": "DeepBeepMeep",
+  "version": "1.0.0",
+  "description": "Lift and move subjects, pose them in 3D or ask Deepy to suggest edits and prepare a draft.",
+  "type": "app",
+  "uninstallable": false,
+  "important": true,
+  "info_card": {
+    "tagline": "Pick a Subject and Transform It",
+    "description": "Pick a subject with SAM 3.1, split a scene or rotate a textured 3D model. Deepy can suggest changes or run tools and visually check a draft.",
+    "details": "Image Editor · 3D and Video Export · Optional Deepy Prime",
+    "image": "icons/apps/wandini.webp",
+    "image_alt": "WanDini editing the Alpine poster with its title selected and six layers in the stack"
+  },
+  "app_url": "/wandini",
+  "fullscreen": true
+}

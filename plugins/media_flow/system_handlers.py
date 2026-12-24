@@ -39,12 +39,13 @@ def get_system_handler(name: str | None) -> Any:
     if name in ("obssplat", "obssplat_t"):
         from postprocessing.obssplat.handlers import SPATIAL_CHUNKS, TEMPORAL_CHUNKS
         return SPATIAL_CHUNKS if name == "obssplat" else TEMPORAL_CHUNKS
-    if name in ("rife", "dlssg", "dlss5", "kandinsky_imagesr"):
-        from postprocessing.system_upsampler_handler import DLSS5_HANDLER, DLSSG_HANDLER, KANDINSKY_IMAGESR_HANDLER, RIFE_HANDLER
+    if name in ("rife", "dlssg", "dlss5", "kandinsky_imagesr", "kandinsky_imagesr_flash"):
+        from postprocessing.system_upsampler_handler import DLSS5_HANDLER, DLSSG_HANDLER, KANDINSKY_IMAGESR_FLASH_HANDLER, KANDINSKY_IMAGESR_HANDLER, RIFE_HANDLER
         return {
             "rife": RIFE_HANDLER,
             "dlssg": DLSSG_HANDLER,
             "dlss5": DLSS5_HANDLER,
             "kandinsky_imagesr": KANDINSKY_IMAGESR_HANDLER,
+            "kandinsky_imagesr_flash": KANDINSKY_IMAGESR_FLASH_HANDLER,
         }[name]
     return None

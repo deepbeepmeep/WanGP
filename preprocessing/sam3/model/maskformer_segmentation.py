@@ -1,5 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
 
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+
 # pyre-unsafe
 
 import math
@@ -11,6 +13,7 @@ import torch.nn.functional as F
 import torch.utils.checkpoint as checkpoint
 
 from .model_misc import MLP
+from .graph import MAX_GRAPH_BATCH, run_stage
 
 
 class LinearPresenceHead(nn.Sequential):
@@ -128,7 +131,7 @@ class SegmentationHead(nn.Module):
             else:
                 # Bs=1, we rely on broadcasting for query-based processing
                 backbone_visual_feats = [
-                    _unwrap(bb_feat).clone() for bb_feat in backbone_feats
+                    _unwrap(bb_feat) for bb_feat in backbone_feats
                 ]
             # Extract visual embeddings
             encoder_hidden_states = encoder_hidden_states.permute(1, 2, 0)
@@ -279,17 +282,7 @@ class UniversalSegmentationHead(SegmentationHead):
             self.pixel_decoder.out_dim, self.d_model, kernel_size=1
         )
 
-    def forward(
-        self,
-        backbone_feats: List[torch.Tensor],
-        obj_queries: torch.Tensor,
-        image_ids,
-        encoder_hidden_states: Optional[torch.Tensor] = None,
-        prompt: Optional[torch.Tensor] = None,
-        prompt_mask: Optional[torch.Tensor] = None,
-        **kwargs,
-    ) -> Dict[str, Optional[torch.Tensor]]:
-        assert encoder_hidden_states is not None
+    def _condition(self, encoder_hidden_states, prompt, prompt_mask):
         bs = encoder_hidden_states.shape[1]
 
         if self.cross_attend_prompt is not None:
@@ -315,6 +308,25 @@ class UniversalSegmentationHead(SegmentationHead):
                 .squeeze(1)
             )
 
+        return encoder_hidden_states, presence_logit
+
+    def forward(
+        self,
+        backbone_feats: List[torch.Tensor],
+        obj_queries: torch.Tensor,
+        image_ids,
+        encoder_hidden_states: Optional[torch.Tensor] = None,
+        prompt: Optional[torch.Tensor] = None,
+        prompt_mask: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> Dict[str, Optional[torch.Tensor]]:
+        assert encoder_hidden_states is not None
+        # Only the prompt attention and presence head use compact features.
+        # Keep full-resolution pixel buffers out of the replay pool.
+        encoder_hidden_states, presence_logit = run_stage(
+            self, encoder_hidden_states, prompt, prompt_mask, method="_condition",
+            enabled=encoder_hidden_states.size(1) <= MAX_GRAPH_BATCH,
+        )
         pixel_embed = self._embed_pixels(
             backbone_feats=backbone_feats,
             image_ids=image_ids,

@@ -5,6 +5,7 @@
     const nativeTabs = () => root().querySelector('.wangp-native-app-tabs');
     const catalogKey = 'wangp.appDiscovery.catalog:' + (window.WanGPAppLaunch?.base || new URL(window.gradio_config?.root || '/', location.href).pathname.replace(/\/?$/, '/'));
     let current = 'media_gen', opener;
+    let christmasMode;
     function send(id, data) {
         const input = root().querySelector('#' + id + ' textarea, #' + id + ' input');
         if (!input) return; // A window focus can arrive before Gradio mounts the controls.
@@ -44,13 +45,16 @@
         if (viewport.scrollWidth > viewport.clientWidth + 1) overflow.hidden = false;
         viewport.scrollLeft = 0;
         const bounds = viewport.getBoundingClientRect();
+        let lastRight = bounds.left;
         const hiddenTargets = new Set();
         viewport.querySelectorAll('.app-bar-link').forEach(button => {
             const rect = button.getBoundingClientRect();
             const fits = rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1;
             button.style.visibility = fits ? '' : 'hidden';
+            if (fits && !button.hidden) lastRight = rect.right;
             if (!button.hidden && !fits) hiddenTargets.add(button.dataset.appRoute);
         });
+        window.WanGPChristmas.layout(christmasMode, viewport, bounds.right - lastRight);
         shell.querySelectorAll('.app-bar-menu .app-bar-link').forEach(button => button.hidden = !hiddenTargets.has(button.dataset.appRoute));
         const more = shell.querySelector('.app-bar-more');
         if (hiddenTargets.has(current)) more.setAttribute('aria-current', 'page');
@@ -71,7 +75,7 @@
         const highlighted = current === 'plugin_model_manager' ? 'plugin_configuration' : current;
         shell.querySelectorAll('[data-app-route]').forEach(button => {
             const target = button.dataset.appRoute;
-            button.hidden = !native.querySelector(`:scope > .tab-wrapper button[data-tab-id="${CSS.escape(target)}"]`);
+            button.hidden = button.dataset.appOff === 'true' || !native.querySelector(`:scope > .tab-wrapper button[data-tab-id="${CSS.escape(target)}"]`);
             if (target === highlighted) button.setAttribute('aria-current', 'page');
             else button.removeAttribute('aria-current');
         });
@@ -83,7 +87,15 @@
         if (button?.getAttribute('aria-selected') === 'true') window.WanGPAddonNavigation?.selected(target);
         else button?.click();
     }
+    function tellPublications(message) {
+        root().querySelectorAll('.wangp-addon-web-view iframe[src*="/publications/"]').forEach(frame => frame.contentWindow?.postMessage(message, location.origin));
+    }
     window.WanGPAppBar = {
+        christmas(mode) {
+            if (christmasMode === mode) return;
+            christmasMode = mode;
+            layout();
+        },
         introduce(target) {
             const link = host().querySelector(`[data-app-route="${CSS.escape(target)}"]`);
             if (link) intro(link.dataset.appPlugin, link);
@@ -103,6 +115,26 @@
             if (link?.dataset.appIntroPending === 'true') intro(link.dataset.appPlugin, link);
             window.WanGPAddonNavigation?.selected(target);
             requestAnimationFrame(sync);
+        },
+        update() { send('wangp_app_refresh', {}); },
+        publications(unread) {
+            const link = host()?.querySelector('[data-app-plugin="publications"]');
+            if (link) {
+                const badge = link.querySelector('.app-bar-count'), off = String(unread === null);  // null: Deepy Prime is not in use
+                badge.textContent = unread;
+                badge.hidden = !unread;
+                if ((link.dataset.appOff || 'false') !== off) { link.dataset.appOff = off; sync(); }
+            }
+            if (unread !== null) tellPublications({wangpPublications: unread});
+        },
+        scheduler(status) { tellPublications({wangpScheduler: status}); },
+        publication(id) {
+            const frame = root().querySelector('.wangp-addon-web-view iframe[data-src*="/publications/"]');
+            if (!frame) return false;
+            if (frame.getAttribute('src')) frame.contentWindow.postMessage({wangpPublication: id}, location.origin);
+            else frame.dataset.src += '&id=' + encodeURIComponent(id);  // read when the tab first loads its page
+            activate('plugin_publications');
+            return true;
         },
         refresh() { requestAnimationFrame(() => { sync(); window.WanGPAddonNavigation?.refresh(); }); },
         order(plugins) {
@@ -146,6 +178,8 @@
         }
     };
     document.addEventListener('click', event => {
+        const publication = event.target.closest('a[data-publication]');  // Deepy's link in the chat: in WanGP's tab, or a new page with Ctrl
+        if (publication && !event.ctrlKey && !event.metaKey && !event.shiftKey && window.WanGPAppBar.publication(publication.dataset.publication)) { event.preventDefault(); return; }
         const button = event.target.closest('button');
         if (button?.dataset.appInfo) { intro(button.dataset.appInfo, button, false); return; }
         const route = button?.dataset.appRoute;

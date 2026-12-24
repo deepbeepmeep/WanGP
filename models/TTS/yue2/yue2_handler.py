@@ -262,7 +262,7 @@ class family_handler:
             "enabled_audio_lora": True,
             "guidance_max_phases": 1, "no_negative_prompt": True, "inference_steps": True,
             "temperature": True, "top_k_slider": True, "top_p_slider": True, "embedded_guidance": False,
-            "image_prompt_types_allowed": "", "profiles_dir": [ARCHITECTURE], "compile": False,
+            "image_prompt_types_allowed": "", "profiles_dir": [ARCHITECTURE],
             "lm_decoder": True, "prompt_class": "Lyrics", "prompt_enhancer_button_label": "Enhance",
             "text_encoder_URLs": [f"https://huggingface.co/{REPO_ID}/resolve/main/{TEXT_ENCODER_FOLDER}/YuE2_AR_{precision}.safetensors" for precision in ("bf16", "int8_convrot")],
             "text_encoder_folder": TEXT_ENCODER_FOLDER,

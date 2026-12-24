@@ -325,7 +325,3 @@ class FusionModel(nn.Module):
             if "fusion" in name and isinstance(mod, nn.Linear):
                 with torch.no_grad():
                     mod.weight.div_(10.0)
-
-    
-    def custom_compile(self, compile_kwargs):
-        torch.compile(self.single_fusion_block_forward, **compile_kwargs)        

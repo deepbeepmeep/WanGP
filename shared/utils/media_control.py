@@ -7,7 +7,7 @@ from functools import wraps
 import inspect
 import time
 
-from shared.utils.generation_state import set_generation_state
+from shared.utils.generation_state import paused_generation_clock, set_generation_state
 from shared.utils.process_locks import gen_lock
 
 
@@ -22,12 +22,61 @@ def current_control():
     return _control.get()
 
 
+def pause_denoising(gen, send_cmd, manager):
+    """The denoising callback can park weights instead of unloading at its step boundary."""
+    from mmgp import cuda_graphs
+    with paused_generation_clock(gen), cuda_graphs.pause():
+        with gen_lock:
+            status = gen.get("process_status") or ""
+            if not status.startswith("request:"):
+                return False
+            set_generation_state(gen, process_status=status.replace("request:", "process:", 1))
+            parked = gen.pop("park_request", False) and manager.park()
+            if not parked:
+                manager.unload_all()
+            message = gen.get("pause_msg", "Unknown Pause")
+        send_cmd("progress", [0, message])
+        while True:
+            time.sleep(.1)
+            with gen_lock:
+                status = gen.get("process_status") or ""
+                if status.startswith("request:"):
+                    set_generation_state(gen, process_status=status.replace("request:", "process:", 1))
+                    if not gen.pop("park_request", False) and parked:
+                        manager.unload_all()
+                        parked = False
+                elif status == "process:main":
+                    break
+        if parked:
+            manager.unpark()
+        return True
+
+
 def pause_checkpoint(gen, send_cmd=None, managers=()):
     """Acknowledge pause only after unloading; restore in-flight MMGP state on resume."""
     status = gen.get("process_status") or ""
     if gen.get("abort") or not status.startswith("request:"):
         return False
+    with paused_generation_clock(gen):
+        return _pause_and_restore(gen, send_cmd, managers)
+
+
+def _pause_and_restore(gen, send_cmd, managers):
+    from mmgp import cuda_graphs
     suspended = []
+    with cuda_graphs.pause():
+        if not _pause_and_wait(gen, send_cmd, managers, suspended):
+            return False
+    if not gen.get("abort"):
+        for manager, active in suspended:
+            for model_id, block in active:
+                manager.ensure_model_loaded(model_id)
+                if block is not None:
+                    manager.gpu_load_blocks(model_id, block)
+    return True
+
+
+def _pause_and_wait(gen, send_cmd, managers, suspended):
     with gen_lock:
         status = gen.get("process_status") or ""
         if gen.get("abort") or not status.startswith("request:"):
@@ -52,12 +101,6 @@ def pause_checkpoint(gen, send_cmd=None, managers=()):
             if status.startswith("request:"):
                 set_generation_state(gen, process_status=status.replace("request:", "process:", 1))
         time.sleep(0.1)
-    if not gen.get("abort"):
-        for manager, active in suspended:
-            for model_id, block in active:
-                manager.ensure_model_loaded(model_id)
-                if block is not None:
-                    manager.gpu_load_blocks(model_id, block)
     return True
 
 

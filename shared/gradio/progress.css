@@ -114,6 +114,16 @@
 @media (prefers-reduced-motion: reduce) {
     .wangp-activity-track:not([aria-valuenow]) > span { animation: none; margin: auto; }
 }
+.wangp-page-away .wangp-activity-track > span { animation-play-state: paused; }
+/* The activity bar among an app's buttons (activity_bar.js). The app gives the colors. */
+.wangp-activity { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; color: var(--activity-muted); font-size: 11px; }
+.wangp-activity [hidden] { display: none; }
+.wangp-activity-row { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.wangp-activity-text, .wangp-activity-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wangp-activity-text { color: var(--activity-text); font-weight: 600; }
+.wangp-activity-percent { flex: none; margin-left: auto; font-size: 11px; font-variant-numeric: tabular-nums; }
+.wangp-activity-track { height: 3px; border-radius: 4px; background: var(--activity-track); content-visibility: auto; }  /* scrolled out of view, the browser stops the sweep */
+.wangp-activity-track > span { border-radius: inherit; background: var(--activity-fill); }
 .wangp-progress.compact { --progress-scale: 1; height: 72px; grid-template-rows: minmax(0, 1fr) 20px minmax(0, 1fr); gap: 3px; padding: 6px 8px; }
 .wangp-progress.compact .progress-track { width: 100%; }
 @media (max-width: 550px) {
@@ -136,3 +146,5 @@
 .wangp-progress.has-model.finished .progress-model { grid-area: 1 / 1; max-width: 100%; }
 .wangp-progress.has-model.finished .progress-caption { grid-area: 2 / 1; justify-content: flex-start; }
 @media (prefers-reduced-motion: reduce) { .wangp-progress .indeterminate .progress-fill { animation: none; transform: translateX(90%); } }
+.gradio-container .wangp-stop-run { margin: 0 0 8px 12px; padding: 4px 12px; border: 1px solid var(--border-color-primary); border-radius: 6px; background: var(--button-secondary-background-fill); color: var(--button-secondary-text-color); font-size: 13px; cursor: pointer; }
+.gradio-container .wangp-stop-run:hover { background: var(--button-secondary-background-fill-hover); }

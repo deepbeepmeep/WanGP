@@ -10,10 +10,10 @@ CONFIG_DERIVED_KEY = "_derived"
 CONFIG_METADATA_KEYS = {CONFIG_ID_KEY, CONFIG_NAME_KEY, CONFIG_DEFAULT_LABEL_KEY, CONFIG_INFOS_KEY, CONFIG_DERIVED_KEY}
 
 
-def get_config_items(configs):
+def get_config_items(configs, *, include_derived=False):
     # A handler can derive a loading choice from an existing control during validation.
     # It still participates in the model cache key, without a second editable dropdown.
-    if configs.get(CONFIG_DERIVED_KEY):
+    if not include_derived and configs.get(CONFIG_DERIVED_KEY):
         return []
     return [(config_id, config_def) for config_id, config_def in configs.items() if config_id not in CONFIG_METADATA_KEYS]
 

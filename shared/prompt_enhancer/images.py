@@ -165,6 +165,15 @@ def window_contexts(windows, image_start, image_end, image_refs, *, fps, window_
             end = ends[end_index]
             end_index += 1
         images, labels = ([control_image], ["Control Image"]) if control_image is not None else ([], [])
+        if picture_labels == "timeline":
+            # <Picture N> are the window's injected frames in time order, those of its overlap included, then the reference images:
+            # no picture stands for the continued frame, and times count from the window's first frame.
+            injected = sorted(position for position in last_injection if start_frame <= position <= end_frame)
+            entries = [(references[last_injection[position]], f"injected frame at {(position - start_frame) / fps:g}s") for position in injected]
+            entries += [(image, reference_name(ref_no, main_reference)) for ref_no, image in enumerate(references[len(positions):], len(positions) + 1)]
+            contexts.append(ImageContext(images + [image for image, _ in entries], labels + [f"<Picture {number}>: {label}" for number, (_, label) in enumerate(entries, 1)], window["frame_num"] / fps))
+            guide_start += window["frame_num"] - overlap - window["discard_last_frames"] - window["trim_last_frames"]
+            continue
         if picture_labels:
             # Label every image with the <Picture N> the model receives, in its order: start / continuation frame, end image,
             # injected frames by time, reference images. Frames inside the overlap belong to the continuation and are dropped.

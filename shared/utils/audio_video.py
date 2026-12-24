@@ -345,6 +345,9 @@ def get_video_audio_extra_args(codec_key, output_path=None):
 
 
 def _infer_video_dimensions(tensor):
+    if isinstance(tensor, np.ndarray) and tensor.ndim in (3, 4):
+        # Imageio receives NumPy frames in HWC order, singly or in a sequence.
+        return int(tensor.shape[-2]), int(tensor.shape[-3])
     if torch.is_tensor(tensor):
         if tensor.ndim == 5:
             return int(tensor.shape[-1]), int(tensor.shape[-2])

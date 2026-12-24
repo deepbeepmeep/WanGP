@@ -64,8 +64,15 @@ def _select(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
     return x.index_select(0, index)
 
 
+def _select_geometry(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    # Compact motion maps contain BF16-rounded values. Restore FP32 before
+    # spline and visibility arithmetic in the non-fused renderer as well.
+    values = _select(x, index)
+    return values.float() if values.dtype == torch.bfloat16 else values
+
+
 def _select_traj(traj: Trajectory, index: torch.Tensor) -> Trajectory:
-    return replace(traj, **{k: _select(v, index) for k, v in traj.maps().items()})
+    return replace(traj, **{k: _select_geometry(v, index) for k, v in traj.maps().items()})
 
 
 class ObsSplat(ClipModel):
@@ -229,6 +236,7 @@ class ObsSplat(ClipModel):
                     frames.flatten(0, 1),
                     [m.weight for m in layers],
                     [m.bias for m in layers],
+                    compact=not gluon_supported(),
                 )
                 coeffs = maps[..., :32].unflatten(-1, (2, 16)).permute(0, 3, 1, 2, 4)
                 vis, z = maps[..., 32:36], maps[..., 36]
@@ -328,7 +336,7 @@ class ObsSplat(ClipModel):
             return clip * t + frame.clamp(0, t - 1), valid
 
         def weight(d: Direction, index, s):
-            return vis.at(_select(d.vis, index), _select(d.z, index), _select(d.c, index), s)
+            return vis.at(_select_geometry(d.vis, index), _select_geometry(d.z, index), _select(d.c, index), s)
 
         def disp(d: Direction, index, s):
             return displacement_at(_select_traj(d.traj, index), s, spline, base)

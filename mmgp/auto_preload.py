@@ -56,6 +56,11 @@ _planners = weakref.WeakSet()  # the AutoPreload objects of the process
 _settings = []  # register_setting
 
 
+def single_pass_encoder(manager, model_id):
+    """Check at use time. A language model registered as a text encoder may switch to token decoding."""
+    return model_id in ONCE_PER_LOAD_ENCODERS and not getattr(manager.models[model_id], "_mm_pinned_pool", False)
+
+
 def end_open_cycles(manager=None, model_id=None):
     """A model is loaded or starts a cycle: the cycles the other models left open end here (all offload objects). A cycle's measure is
     the process' allocation peak since it started, and a measure only grows: left open, the VRAM of the next model's work (a
@@ -390,8 +395,7 @@ class AutoPreload:
         return ranking[:count]
 
     def _encoder(self, model_id):
-        """A text encoder, which runs one pass per prompt. Read at each use: the model may declare itself (_mm_pinned_pool) at run time."""
-        return model_id in ONCE_PER_LOAD_ENCODERS and not getattr(self.manager.models[model_id], "_mm_pinned_pool", False)
+        return single_pass_encoder(self.manager, model_id)
 
     def _once(self, model_id):
         """A text encoder that leaves VRAM after its pass: its first pass streams beyond the preload of its budget."""
@@ -458,7 +462,13 @@ class AutoPreload:
         here -= {slot[1][len(prefix):] for slot in slots if slot[1] is not None}
         weights = sum(self._size(plan, name) for name in here) + m.slot_bytes(model_id)
         # what is reserved but for these weights stays taken, all the VRAM left is theirs but for the margin
-        target = allocator.room() + weights - (self._graph_room(plan) + min(plan.margin, ROOM_KEPT) if left is None else left) + self._reclaimable(plan)
+        if left is None:
+            # Transferring a large input into the graph leaves no freed input range
+            # for the eager tail. Keep the plan's normal margin until that tail runs.
+            adopted = getattr(m.cuda_graphs.get(model_id), "adopted_input", None)
+            margin = plan.margin if adopted is not None and adopted() is not None else min(plan.margin, ROOM_KEPT)
+            left = self._graph_room(plan) + margin
+        target = allocator.room() + weights - left + self._reclaimable(plan)
         target -= m.graph_bytes_to_resume(model_id)  # as good as taken
         target += min(memory_pressure.freed - plan.freed_start, stats["reserved"] - stats["allocated"])
         if plan.cap is not None:
@@ -668,7 +678,7 @@ class AutoPreload:
         self._end_cycle(plan, ended=True)
         if plan.ahead:
             early = frozenset(plan.ran).difference(plan.order, [block_name])  # ran before its first block since it was loaded, or since its last pass
-            if len(plan.towers) == 1 and self.window:
+            if len(plan.towers) == 1 and self.window and not self._encoder(model_id):
                 plan.before_tower = early
                 if early and not plan.passed:
                     self._wrap(plan)
@@ -1067,8 +1077,7 @@ class AutoPreload:
         m.next_blocks_names[tail] = None
 
     def _link(self, plan):
-        """Chains the streamed blocks as tune_preloading does: in the order they run, a single tower in a cycle (its last streamed block
-        prefetches the first one), the preloaded blocks out of the chain."""
+        """Link the streamed blocks in execution order. Only a recurrent single tower wraps to the next pass."""
         m, model_id = self.manager, plan.model_id
         preloaded = m.preloaded_blocks_per_model[model_id]
         for entry, target in m.next_blocks_names.items():
@@ -1097,7 +1106,7 @@ class AutoPreload:
                 prev = entry
             if prev is not None:
                 m.next_blocks_names[prev] = None
-                if len(plan.towers) == 1:
+                if len(plan.towers) == 1 and not self._encoder(model_id):
                     m.next_blocks_names[prev] = first
                     m.prev_blocks_names[first] = prev
                     m.learned_links.add(prev)

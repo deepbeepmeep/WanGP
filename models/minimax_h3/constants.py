@@ -1,6 +1,7 @@
 import os
 
 H3_PHASE_2_NOISE_LEVEL_START_DEFAULT = 0.9035
+H3_PHASE_2_NOISE_LEVEL_START_SETTING = {"label": "Phase 2 Noise Level Start", "type": "number", "min": 0.01, "max": 1.0, "step": 0.0001}
 REFVSR_LORA_KEY = "minimax_h3_refvsr_lora"
 REFVSR_ADAPTER = "taomate_refvsr_1550_adapter_bf16.safetensors"
 REFVSR_UPSAMPLER = "taomate_refvsr_1550_upsampler_bf16.safetensors"

@@ -267,7 +267,7 @@ class Inkling2PagedState(_SlotState, Attention):
         quantized = dict(k=layout.k.name, v=layout.v.name, scales=(self.k_scale, self.v_scale), mins=(self.k_min, self.v_min))
         if layout.overlay and self.k_overlay is not None and context.overlay_base is not None:
             quantized.update(overlay=(self.k_overlay, self.v_overlay), overlay_scales=(self.k_overlay_scale, self.v_overlay_scale), base=context.overlay_base, ring_start=context.ring_start,
-                             sink=layout.sink_tokens(self.k_cache.shape[1]), recent=layout.recent_tokens)
+                             sink=layout.sink_tokens(self.k_cache.shape[1]), recent=layout.slots)
         return self.k_cache, self.v_cache, context.block_tables[0], 0, quantized
 
     def append(self, k, v, positions):

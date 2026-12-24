@@ -30,8 +30,7 @@ def accelerator_autocast(dtype=torch.bfloat16):
 
 def empty_accelerator_cache():
     if torch.cuda.is_available():
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
+        torch.cuda.empty_cache()  # no torch.cuda.synchronize(): CUDA refuses it while another thread records a graph, and ends that recording
         try:
             torch.cuda.ipc_collect()
         except Exception:

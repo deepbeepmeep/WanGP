@@ -99,6 +99,91 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 
 
 ## 🔥 Latest Updates
+## 24th of December 2026: WanGP v24.00 - Goodies Time !
+
+- **Christmas Theme**: snow settles on buttons and menus while WanGP is idle; click to shake it loose. Trees and a snowman join the app bar, and snowfall pauses during generation. Hover over the trees to switch the snow off, or choose **Off / Always** in **Configuration > General > Christmas Decorations**. 
+
+### WanDini (new App!)
+
+- **A New Image Editor**: work on several pictures in tabs, arrange layers, add editable text and copy subjects between images. Projects autosave, with named versions and task history. Export a transparent **PNG**, send the composition to WanGP's gallery, or save an editable **project ZIP**. [WanDini guide](docs/WANDINI.md).
+
+- **Pick, Move and Repair**: click or name a person or object with **SAM 3.1**, lift it onto its own layer and automatically rebuild the background. Move, resize (upsample!), rotate or remove subjects, separate several at once, or split an entire design with **Ming** or **Qwen Image Layered**.
+
+- **Generate and Refine**: paint a repair mask, describe an edit, generate a new object where you draw a circle, or expand the canvas. Compare up to **four choices** and try lower-resolution drafts. Enlarging a subject can automatically upscale it; the whole canvas can also be upscaled or used to generate SVG, textured 3D or video.
+
+- **Turn Objects in 3D**: turn a cutout into a textured mesh, rotate and tilt it inside the picture, then export its posed **GLB**. **Quick 3D** offers a simpler photo relief for modest turns. The background can be repaired as you reposition the object. [3D posing](docs/WANDINI.md#turn-a-cutout-in-3d).
+
+- **Edit with Deepy**: ask Prime to **Suggest** changes for you to review, or **Execute on draft** to perform a sequence of edits with visual checks after each step. Keep the finished draft as one undoable change or cancel it. The editor also works with Deepy switched off. [Deepy editing](docs/WANDINI.md#suggest-or-execute-edits-with-deepy).
+
+### Showrunner
+
+- **Production Cleanup**: **Clean up…** in a production's **…** menu removes unused takes, test renders and replaced media, showing the file count and size first. Files needed by the current edit, cast, media bin and saved versions stay. Removed files go to the trash; empty it to reclaim disk space. Cleanup resets earlier undo history. [Cleanup guide](docs/SHOWRUNNER.md#where-productions-are-kept).
+
+- **Cast Library**: save recurring people, places and things with their pictures, looks, voices and LoRAs, then reuse them across productions. Save one member or the whole cast, import from another production, and share or back up casts as ZIPs. [Cast guide](docs/SHOWRUNNER.md#the-cast).
+
+- **Illustrated Ideas**: ask for **three alternatives** to a character's look, a place or a shot, each with a concept picture. Choose **Use this** to apply one; the previous picture is kept. For a shot, the showrunner rewrites its prompt before the next render.
+
+- **Timeline and Export Tools**: take **snapshots** for start/end images, references or cast pictures. Mark **In / Out** and export just that section with **Part**, including its transitions, sound, text and subtitles. **Frame** on the Deliver page crops the export to cinema, square or portrait formats without generating new shots; the crop is centered. [Timeline guide](docs/SHOWRUNNER.md#the-timeline).
+
+- **Use the Video Generator**: open a shot in WanGP's **Video Generator** with its model, prompt and inputs ready to edit, then bring your chosen result back as a take with **From WanGP…**. Available from Showrunner's tab in WanGP.
+
+- **Review Takes Yourself**: enable **I check the takes myself** alongside review before assembly to skip the showrunner's inspection of every take. Approve the results or mark them for a redo; it retries only the ones you marked.
+
+- **Shot Shortcuts and Browsing**: **Duplicate without its prompt** copies a shot's setup for a new scene. Step between shots with the inspector arrows, resize cast cards and zoom their pictures. Take details show generation time, and completed showrunner tasks report their total duration.
+
+- **Start a New Conversation**: clear the showrunner's conversation while keeping the brief, cast, shots, takes, versions and production media. Useful when old requests keep resurfacing or the chat grows too long. Keep lasting instructions in the brief or shot notes. [Conversation guide](docs/SHOWRUNNER.md#talking-to-the-showrunner).
+
+### Soulmancer
+
+- **Soulmancer Audio Only**: talk with one character or a group without loading the avatar model. Voice-reactive rings replace the video, reducing memory use and the wait for replies. Switch between voice and video within the same conversation; replays and exports still work. Studio keeps video. [Soulmancer guide](docs/SOULMANCER.md#audio-only).
+
+- **Faster Voice Input**: **NVIDIA Unified ASR** joins the microphone options for Deepy, prompts and Soulmancer, covering **25 European languages**. **Auto** selects it for supported languages and Whisper for the others. In Soulmancer, with an NVIDIA or AMD GPU, your words appear while you speak and replies can start sooner. Choose the **Live Voice Model** in **Configuration > Extensions > Speech Recognition**.
+
+### Quality of Life
+
+- **Keep Your Queue After a Crash**: choose **Configuration > General > Save the Queue > Task by Task** to save tasks as they are queued. Pending tasks return after a crash or restart; an interrupted task starts again from the beginning. Launch with **`--paused`** to rearrange the recovered queue before it runs. [Queue recovery](docs/TROUBLESHOOTING.md#the-queue-was-lost-after-a-crash).
+
+- **CUDA Graphs Replace PyTorch Compilation**: the deprecated compilation option is removed; saved selections and **`--compile`** now use **CUDA Graphs**. New Cuda Graphs are much faster to compile, faster to execute, ... 
+
+- **Magic Mask Upgraded**: say bye bye to Mask Generator, all you need is now in new Magic Mask: keywords selection, point & click selection, and as a bonus it is x3 faster [Magic Mask](docs/PROCESSING.md#magic-mask).
+
+- **Magic Object Picker**: use the wand on a **Reference Image** to keep just the subjects you want. Reopen the picker to adjust the selection or restore the original. 
+
+
+### Deepy
+
+- **Deepy Jobs and Publications**: ask Deepy Prime to publish a report, or schedule one-off and recurring work such as morning digests of the internet news, a review of the latest LoRAs published on CivitAI. Choose each job's permissions and whether it waits for idle time, runs between queued tasks or interrupts a generation. Open **Deepy Jobs** with **Alt+J** to manage schedules, read, search and pin documents, download **PDFs** or **ZIPs with attachments**, and receive optional completion notifications. Scheduled jobs require WanGP to stay running with its main web interface. [Jobs and publications guide](docs/DEEPY.md#publications-prime).
+
+- **Deepy Queue Controls**: while a generation runs, ask Prime to make something **next**, add it **at the end**, or **replace** the current job. It can reorder waiting tasks, report progress, warn about overdue jobs and continue a request when its queued media are ready: “make a picture, then animate it.” New work requested during a summon now defaults to running next, preserving the paused generation. [Queue controls](docs/DEEPY.md#prime-queue-controls-and-reports).
+
+
+### New Models
+
+- **ActionMesh V2**: transfer the motion of a **Control Video** to a **rigged, animated 3D mesh**. Supply your own mesh to keep its textures, or let WanGP build one from the first frame. A **3D Refiner** and a **Texturer** can also add detail and paint the mesh before it is animated. Use a steady camera and one fully visible subject; an input mesh should match its starting pose. [3D models](docs/MODELS.md#refine-split-and-animate-existing-meshes).
+
+- **Kandinsky ImageSR 2.0 Flash**: a lighter image enhancer with about **half the weights**, **×2 / ×4** upscaling and a new **×1** option to improve an image at its original size. Available in post-processing and Media Flow. Flash processes the whole picture at once; the regular tiled ImageSR remains the better choice for very large outputs on a small GPU. [Upsampler guide](docs/SPATIAL_UPSAMPLERS.md#kandinsky-sr-20).
+
+- **SAM 3D Objects**: reconstruct selected objects and clothed people from one photo, keeping them as separate parts in a **3D scene** with estimated positions and sizes. Select subjects with **Magic Object Picker**, then choose a quick **Scene Layout** or a colored **Detailed Mesh**. Deepy Prime can move, rotate, resize, extract or remove individual parts. Placement and hidden surfaces are estimates. [Scene reconstruction](docs/MODELS.md#reconstruct-selected-objects-from-one-photo).
+
+- **SAM 3D Body**: recover posed human meshes from a photo of one person or a group, with optional hand refinement. Choose **DINOv3** or the smaller, faster **ViT-H** backbone. Save a static **GLB** and pose data with landmarks and joints; body meshes are untextured and omit clothing and hair.
+
+
+### New Community Plugins
+
+Install them from **Apps & PlugIn Manager**. Many thanks to the following authors:
+
+- **CrossView Warp** by *@GameEnder*: reshoot a video from a new camera angle, static or with keyframed moves, with MiniMax H3 Ref2VA. Showrunner can also use it to reshoot a take.
+
+- **Showrunner Premiere Export** by *@GameEnder*: export a Showrunner edit as an Adobe Premiere Pro project, alone or in a ZIP with its media.
+
+- **Stereo 3D Studio** by *@elliott*: turn pictures and videos into 3D for red / cyan glasses or side-by-side viewers, and move the camera in a 3D preview.
+
+- **Krea 2 Regional LoRA** by *@MR-xBot*: give two or three characters their own LoRAs, prompts and regions in Krea 2 so that their identities stay apart (experimental).
+
+- **SANA-Video 2.5** by *@elliott*: adds NVIDIA's SANA-Video 2.5, text-to-video with synchronized sound.
+
+- **WanGP Studio** by *@Omar92*: start from what you want to make (video, image, audio, speech or 3D) and see only the models that can do it, then link tasks into your own reusable pipelines in a simple node editor.
+
 ## 20th of December 2026: WanGP v22.00 - It’s Alive… and Talking!
 
 - **Faster Avatar**: Avatar gets a new name **Soulmancer**. It should run faster on more systems thanks to a new distilled 2 step **PDD** checkpoint, compressed voice weights and video caches, plus **DBM LightVAE** and DLSS shimmer reduction.

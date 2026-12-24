@@ -18,6 +18,7 @@ from shared.utils.media_control import inference_checkpoint
 # AdaLN curves, shared attention backends, chunked FFNs, and early tensor release.
 
 from bisect import bisect_right
+from functools import partial
 import contextlib
 import math
 import time
@@ -36,7 +37,7 @@ from shared.kernels import ops as kernels
 from shared.utils.lora_mapping import convert_lora_keys
 from shared.utils.pdd import ParallelHead
 from shared.sol_core import Layout as SolLayout
-from mmgp import cuda_graphs, offload, runtime
+from mmgp import allocator, cuda_graphs, offload, runtime
 from .components.packing import (
     MINIMAX_H3_AUDIO_TAG,
     MINIMAX_H3_KEYFRAME_NOISE_AUG,
@@ -323,6 +324,7 @@ class Attention(nn.Module):
                                                     sol3_prefix_tokens=self.sol_attention.sink_tokens if self.sol_attention is not None else 0,
                                                     sol_blocks=self.sol_attention.blocks if self.sol_attention is not None else None,
                                                     extra_proj=self.gate_proj if use_vsa else None, head_split_level=VSA_HEAD_SPLIT_LEVEL if use_vsa else None,
+                                                    loop_heads=not use_vsa and not use_veda,
                                                     out_proj=self.out_proj, residual=residual, gate=gate, segments=segments, lora_rows=lora_rows)
             return output if residual is not None else output.view(seq_len, -1)
         vsa_gate = [self.gate_proj(x).view(1, seq_len, self.heads, self.head_dim)] if use_vsa else None
@@ -587,12 +589,17 @@ class FinalLayer(nn.Module):
             self.video_out = ParallelHead(hidden, video_dim, pdd_num_steps, device=device)
             self.audio_out = ParallelHead(hidden, audio_dim, pdd_num_steps, device=device) if audio else None
 
-    def _head(self, h_list, shift, scale, row, output):
+    def _head(self, h_list, shift, scale, row, output, *, eager=False):
         hidden = _take(h_list)
         rows = row if isinstance(row, list) else [(0, hidden.shape[0], row)]
+        # In Extreme mode only the final result must survive the next graph replay.
+        # Write it outside the pool so pooled() need not copy it out of scratch.
+        result_scope = allocator.normal_allocations if eager else contextlib.nullcontext
         whole = hidden.shape[0] * hidden.shape[1] * (scale.element_size() + 4)  # the norm output and its FP32 copy
         if hidden.shape[0] <= FINAL_CHUNK_ROWS or not attention_kit.chunking_needed(hidden.device, whole, ("h3 final", hidden.shape[0], hidden.shape[1])):
-            return output(kernels.norm_modulate([hidden], self.norm, shift, scale, rows, dtype=scale.dtype).to(torch.float32))
+            normalized = kernels.norm_modulate([hidden], self.norm, shift, scale, rows, dtype=scale.dtype).to(torch.float32)
+            with result_scope():
+                return output(normalized)
         # Smart Inputs Chunker: the norm output and its FP32 copy by chunks of rows, where the whole stream's would be the
         # generation's VRAM peak. Same time; cuBLAS sums the FP32 output linear in another order per row count.
         parts = []
@@ -600,17 +607,18 @@ class FinalLayer(nn.Module):
             stop = min(start + FINAL_CHUNK_ROWS, hidden.shape[0])
             spans = [(max(first, start) - start, min(last, stop) - start, index) for first, last, index in rows if first < stop and last > start]
             parts.append(output(kernels.norm_modulate([hidden[start:stop]], self.norm, shift, scale, spans, dtype=scale.dtype).to(torch.float32)))
-        return torch.cat(parts)
+        with result_scope():
+            return torch.cat(parts)
 
-    def forward(self, x_list, temb, video_segment, audio_segment):
-        # PDD heads read a sampling plan changed by the scheduler outside this call: eager, on the idle memory of the graph pool, whose
-        # chunks would otherwise stay beside the ordinary ones its temporaries take (the reserved VRAM would be their sum)
+    def forward(self, x_list, temb, video_segment, audio_segment, *, eager=False):
+        # Extreme heads run in chunks and PDD heads read a changing sampling plan.
+        # Both can use idle graph memory for their eager temporaries.
         with cuda_graphs.scope():
-            if isinstance(self.video_out, ParallelHead):
-                return cuda_graphs.pooled(self, self._forward, x_list, temb, video_segment, audio_segment)
+            if eager or isinstance(self.video_out, ParallelHead):
+                return cuda_graphs.pooled(self, self._forward, x_list, temb, video_segment, audio_segment, eager=eager)
             return cuda_graphs.run(self, x_list, temb, video_segment, audio_segment, method="_forward")
 
-    def _forward(self, x_list, temb, video_segment, audio_segment):
+    def _forward(self, x_list, temb, video_segment, audio_segment, *, eager=False):
         hidden = _take(x_list)
         a0, a1, arow = audio_segment
         v0, v1, vrow = video_segment
@@ -620,8 +628,8 @@ class FinalLayer(nn.Module):
         audio_list = [h_list[0][a0:a1]]
         video_list = [_take(h_list)[v0:v1]]
         audio = (video_list[0].new_empty((0, self.audio_dim), dtype=torch.float32) if self.audio_out is None
-                 else self._head(audio_list, shift, scale, arow, self.audio_out))
-        video = self._head(video_list, shift, scale, vrow, self.video_out)
+                 else self._head(audio_list, shift, scale, arow, self.audio_out, eager=eager))
+        video = self._head(video_list, shift, scale, vrow, self.video_out, eager=eager)
         return video, audio
 
 
@@ -838,6 +846,7 @@ class MiniMaxH3Model(nn.Module):
         self.dropped_blocks = tuple(dropped_blocks)
         self.own_lora_rows = None  # set at each forward: (adapter, first row, last row + 1, multiplier) of a LoRA the model applies itself (mmgp offload.own_lora) to these rows of the packed sequence only
         self.kept_blocks = [index for index in range(num_layers) if index not in dropped_blocks]
+        self.projection_peak_width = 0
         self.final_layer = FinalLayer(hidden_size, time_embed_dim, video_dim, audio_latents_dim, final_norm_eps, **curve,
                                       pdd_num_steps=pdd_num_steps or step_heads, audio=audio_enabled, dtype=dtype, device=device)
         self.control_layers = tuple(control_layers)
@@ -1015,6 +1024,13 @@ class MiniMaxH3Model(nn.Module):
         audio_t = audio_x.shape[-1]
         text_tags = payload["text_token_tags"].view(-1)
         layout = self._layout(text_tags, latent_t, latent_h, latent_w, audio_t, payload)
+        # Preparation precedes the first loaded attention block, where Auto
+        # decides. Avoid reserving a graph pool for the hidden state when the
+        # mixed tower already exceeds the room, or needed Extreme last step.
+        eager_stages = attention_kit.chunker == "extreme" or payload.get("extreme_layout") is layout
+        if not eager_stages and self.projection_peak_width and attention_kit.chunker == "auto":
+            peak = layout.sequence_length * (self.hidden_size + self.projection_peak_width) * dtype.itemsize
+            eager_stages = attention_kit.chunking_needed(device, peak, ("h3 stages", peak))
         # reference compression: the model's own LoRA on the rows of the pruned references' pictures and videos
         reference_lora = payload.get("reference_lora")
         self.own_lora_rows = None
@@ -1039,7 +1055,7 @@ class MiniMaxH3Model(nn.Module):
             temb = self._time_embedding(timestep)
             hidden = spectrum.predict(device, dtype, self._check_interrupt)
             video, audio = self.final_layer([hidden], temb, (target_audio_rows, target_audio_rows + target_video_rows, video_head_row),
-                                            (0, target_audio_rows, audio_row))
+                                            (0, target_audio_rows, audio_row), eager=eager_stages)
             del temb
             if target_video_inverse_order is not None:
                 video = video.index_select(0, target_video_inverse_order)
@@ -1047,7 +1063,11 @@ class MiniMaxH3Model(nn.Module):
             audio = _to_dtype([audio], audio_dtype)
             return (unpatchify_video_tokens(video, latent_t, latent_h, latent_w, self.latents_dim, self.patch_size),
                     unpack_audio(audio))
-        hidden = self._batched_input(video_x, audio_x, context, payload, layout, dtype) if batch > 1 else self._prepare_graph_input(video_x, audio_x, context, payload, layout, dtype)
+        hidden = None
+        if batch > 1:
+            hidden = self._batched_input(video_x, audio_x, context, payload, layout, dtype)
+        elif not eager_stages:
+            hidden = self._prepare_graph_input(video_x, audio_x, context, payload, layout, dtype)
         if hidden is None:
             video_x = video_x.to(torch.float32)
             video_rows = patchify_video(video_x, self.patch_size)
@@ -1065,14 +1085,22 @@ class MiniMaxH3Model(nn.Module):
             text_embeds = context[0]
             if text_embeds.shape[-1] != self.hidden_size:
                 text_embeds = self.preprocess_text_embeds(context)[0]
-            hidden = torch.empty(layout.sequence_length, self.hidden_size, dtype=dtype, device=device)
-            hidden.index_copy_(0, layout.text_indices.to(device), text_embeds)
-            del text_embeds
-            _project_into(hidden, layout.video_indices.to(device), self.video_patch_proj, video_rows, dtype)
-            del video_rows
-            if self.audio_patch_proj is not None:
-                _project_into(hidden, layout.audio_indices.to(device), self.audio_patch_proj, audio_rows, dtype)
-            del audio_rows
+            # Extreme prepares inputs eagerly, even when the tower replays a graph. Borrow only a free
+            # input of that tower. Its idle scratch can hold the patch projections until the next replay.
+            with cuda_graphs.scope(enabled=eager_stages, gated=False):
+                hidden = cuda_graphs.free_buffer(self, (layout.sequence_length, self.hidden_size), dtype, device) if eager_stages else None
+                if hidden is None:
+                    hidden = torch.empty(layout.sequence_length, self.hidden_size, dtype=dtype, device=device)
+                    project = _project_into
+                else:
+                    project = partial(cuda_graphs.pooled, self, _project_into)
+                hidden.index_copy_(0, layout.text_indices.to(device), text_embeds)
+                del text_embeds
+                project(hidden, layout.video_indices.to(device), self.video_patch_proj, video_rows, dtype)
+                del video_rows
+                if self.audio_patch_proj is not None:
+                    project(hidden, layout.audio_indices.to(device), self.audio_patch_proj, audio_rows, dtype)
+                del audio_rows
         else:
             video_x = audio_x = None
 
@@ -1153,7 +1181,9 @@ class MiniMaxH3Model(nn.Module):
         # Smart Inputs Chunker Auto: the extreme mode where the chunked attention would not fit (its inputs given by ranges of rows)
         attn = self.blocks[self.kept_blocks[0]].attn
         extreme = (attention_kit.plan_extreme(attn, device, hidden.dtype, hidden.shape[0], hidden.shape[-1], attn.heads, attn.heads, attn.head_dim,
-                                              (attn.q_proj, attn.k_proj, attn.v_proj), attn.out_proj)
+                                              (attn.q_proj, attn.k_proj, attn.v_proj), attn.out_proj, projection_peak_width=self.projection_peak_width,
+                                              graph_heads=bool(self.projection_peak_width) and (attn.sol_attention is None or attn.sol_attention.blocks is None)
+                                              and not any(hasattr(attn, mode) for mode in ("vsa", "veda", "solar")))
                    if batch == 1 and hasattr(attn, "q_proj") and not hasattr(attn, "vdn")
                    else contextlib.nullcontext())
         with extreme, cuda_graphs.scope():
@@ -1178,6 +1208,12 @@ class MiniMaxH3Model(nn.Module):
                     first_block_cache.apply_tail_residual(hidden[audio_start:])
                 control_list = None
 
+            # Keep the stage after the tower and the next step's input under
+            # the same graph policy. Otherwise their pools compete with the
+            # eager attention's scratch space for the rest of the generation.
+            eager_stages = attention_kit.extreme_low_vram()
+            payload["extreme_layout"] = layout if eager_stages else None
+
         if spectrum is not None:
             spectrum.observe(hidden[audio_start:], target_audio_rows, self._check_interrupt)
         dwd_convert = payload.pop("dwd_convert", None)  # the last step of a DWD model: its head reads the video rows the final layer is about to consume
@@ -1188,7 +1224,7 @@ class MiniMaxH3Model(nn.Module):
         if output_lora_steps is not None:
             offload.set_step_no_for_lora(self, output_lora_steps[1])
         if batch == 1:
-            video, audio = self.final_layer(h_list, final_input, (video_start, length, video_head_row), (audio_start, video_start, audio_row))
+            video, audio = self.final_layer(h_list, final_input, (video_start, length, video_head_row), (audio_start, video_start, audio_row), eager=eager_stages)
             audios = [audio]
         else:  # one image at a time, each reading its rows in place
             rows = _take(h_list)

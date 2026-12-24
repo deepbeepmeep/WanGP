@@ -49,6 +49,21 @@ Set `MMGP_DIAGNOSTICS=1` before starting the process or call `mmgp.diagnostics.e
 - **copied** counts graphs derived from another layer. **early** counts copies that immediately ran for the new layer, also included in **replayed**. **relocated** counts existing graphs rebound to moved weights. **checked** counts comparisons with eager results. **eager** counts calls the block manager explicitly sent down its eager path, excluding capture warmups.
 - Check the reasons below the table for the first differing input or operator, a hook, a seeded operation or a storage lifetime problem. A block class can have several reasons. The first compatible block in each group needs a recording.
 
+### Eager stages beside idle graph memory
+
+With the VMM allocator, offload diagnostics warn when at least 32 MiB of ordinary eager allocations overlap unused chunks of the same model's main graph pool. The report names the source location and distinguishes a fallback from a stage that could try `cuda_graphs.pooled()`. For allocation stacks run with `--vram-debug 16`. Review the saved JSON files without loading a model.
+
+```console
+python -m mmgp.allocator.debug idle outputs/vram_debug
+python -m mmgp.allocator.debug idle report.json --min-mib 16
+```
+
+Overlap is the smaller of the two measurements at a single allocated, reserved or OOM peak. The check excludes allocations still live at report time, suspended pools, weight pools and partially occupied chunks. It can miss stages between peaks. Measure the actual reserved peak after changing the stage.
+
+Use `cuda_graphs.pooled(owner, fn, ...)` inside `cuda_graphs.scope()` for disposable scratch. Keep caches outside it and create escaping outputs under `allocator.normal_allocations()`. On pause, idle scratch needs no copy. MMGP preserves live borrowed graph buffers in RAM. Ordinary eager activations remain in VRAM while their callers hold them.
+
+For a large backup, MMGP can borrow an idle staging ring or reserve a small ring within the pinned RAM budget. Two slots let the caller copy one chunk in RAM while the GPU transfers another. A stream-ordered write to mapped RAM signals completion, with CUDA events as a fallback. The copy runs on the calling thread. Small backups and transfers without room for staging use direct copies.
+
 ### Comparing recorded CUDA graphs
 
 Start a fresh process with `MMGP_GRAPH_COMPARE=1` to include **Recorded CUDA graph comparison** in the diagnostic report. Add `MMGP_GRAPH_TEMPLATES=0` for one run so all layers record. Remove both switches for timings. This reads completed CUDA graphs, including custom kernel nodes, without intercepting eager launches. It requires retained recordings and a driver with parameter inspection. The comparison never authorizes reuse.
@@ -110,7 +125,11 @@ The executable report counts **Updated in place after relocation** separately fr
 
 Recording a block once saves capture work. Keeping one executable for several blocks saves driver memory. For separate graph templates, switching owners uses `cudaGraphExecUpdate`. With direct patches the executable stays attached to its original recording and the CPU sets just the affected kernel arguments for each launch. Node count groups possible matches for CUDA to verify. There is no minimum graph size or duration. MMGP starts by sharing compatible executables. Incompatible updates and stream changes still fall back to separate executables.
 
-On returning bindings, MMGP uses CUDA events around nine successful switches on the launch stream. Each switch has a pair of adjacent markers for comparison. The executable report shows the median **stream gap**, median **control** and estimated **exposed** time (median of the paired differences, floored at zero). A consistent gap above marker cost and timing noise switches the group to private executables on demand. A long host update can be hidden behind queued GPU work and keep sharing. The timings estimate stream delay. Check representative runs with and without sharing.
+MMGP favors sharing when the measurements are inconclusive. A directly patched conditional recording stays shared even if a switch is expensive. CUDA cannot clone it, so splitting the family would require new captures. MMGP skips the switch probe for these recordings unless diagnostics are enabled. A failed patch or a stream change still stops reuse before launch.
+
+On returning bindings, the probe uses CUDA events around nine successful switches on the launch stream. Each switch has a pair of adjacent markers for comparison. The executable report shows the median **stream gap**, median **control** and estimated **exposed** time (median of the paired differences, floored at zero). A long host update can overlap queued GPU work and have little effect on the stream.
+
+For ordinary blocks, **replay** measures the stream interval from the end of the switch through the ensuing launch. MMGP only splits a group if the gap consistently exceeds noise, exceeds 1% of the median replay, and the estimated delay over those samples exceeds the cost of making private handles for the bindings seen. **Estimated private setup** uses the first instantiation time per binding. This avoids creating trial executables or querying driver memory in the launch path. It excludes graph cloning and does not predict the number of future steps. Decoder widths retain their separate switching budget and noise check.
 
 The measurements use existing launches. There is no extra forward pass or wait for the GPU. MMGP checks completion on subsequent switches, then releases the timing events. The decision stays with the group across suspension and weight relocation while the graph entries survive. A group that never switches needs no switch measurements.
 
@@ -222,7 +241,7 @@ To see the parameters set by a profile, add *verboseLevel = 2*.
 
 *offload.profile* and *offload.all* return an offload object:
 - *release()*: unloads the models from the VRAM, releases their reserved RAM and unloads their LoRAs. Call it before setting up other models.
-- *unload_all(keep = ())*: unloads from the VRAM every model except those whose ids are in *keep*.
+- *unload_all(keep = (), collect = True)* unloads every model from VRAM except those whose ids are in *keep*. To unload one model while keeping its co-tenants, use `mmgp.runtime.unload(module)`. Both calls accept `collect=False` for frequent handoffs where no GPU tensors are held in reference cycles. This defers the explicit Python cycle scan while preserving device synchronization, weight release and allocator cleanup.
 
 
 ## Alternatively you may want to create your own profile with specific parameters:
@@ -246,7 +265,8 @@ The smaller this number, the more VRAM is left for image data / longer videos, b
 - workingVRAM: either a number in mega bytes, a string that is a percentage of the total VRAM, or a dictionary that maps model ids to mega bytes: a minimum amount of VRAM that should be left for the data processed by the model. This number prevails if it is in conflict with a too high budget defined for the same model.
 - vram_safety_coefficient: float between 0 and 1, 0.85 by default: the maximum share of the VRAM that the models may occupy.
 - asyncTransfers: True by default. The next blocks of a model are transferred to the GPU while the current block is computed. This may increase speed by 20% (mostly visible on fast modern GPUs).
-  With dynamic preload, a model with a single tower can run conditioning layers before its first block. If those layers still stream, MMGP waits to observe the first transition between passes before prefetching across it. When the residency plan changes, it uses the learned order and skips layers already in VRAM. A model that knows its branch order can still set it with `runtime.next_block(block, following)`. Check the **wasted load** entries in offload diagnostics for unexpected branches.
+  For single-pass `text_encoder` and `text_encoder_2` towers, prefetch ends at the last streamed layer. This also applies when dynamic preload keeps the final layers in VRAM. Language models registered as text encoders that opt into token decoding with `_mm_pinned_pool=True` retain circular prefetching.
+  With dynamic preload, a recurrent model with a single tower can run conditioning layers before its first block. If those layers still stream, MMGP waits to observe the first transition between passes before prefetching across it. When the residency plan changes, it uses the learned order and skips layers already in VRAM. A model that knows its branch order can still set it with `runtime.next_block(block, following)`. Check the **wasted load** entries in offload diagnostics for unexpected branches.
 - prefetchWindow: None by default: 2 for the models whose budget also preloads blocks in VRAM, 1 for the others. With asyncTransfers, number of blocks transferred ahead of the block being computed, for the models that are pinned or copied through the staging ring. The GPU itself orders these transfers after the computation of the blocks whose memory they reuse, so the next transfers are prepared during the computation; the blocks in transit (window + 1) are taken from the budget of the model, so a window of 2 costs no VRAM beyond it. Windows beyond 1 are only used if their extra blocks fit in 5% of the VRAM. 0 waits for the GPU after every block.
 - autoPreload: False by default. With the MMGP Optimized VRAM Allocator (`mmgp.allocator.install()`), the models processed block by block keep in VRAM as much of their blocks as each workload (a denoising stage, a resolution, a model of the pipe) leaves free, instead of the preload of their budget: the first step of a new workload measures what it needs, the next ones fill the VRAM left, and part of the model leaves the VRAM if it runs short, instead of an out of memory error. *True* keeps what was measured for the process; a dictionary keeps it in it, so that an application can tie it to a model definition. Not applied to compiled models or without asynchronous transfers.
 - loras: a model id or list of model ids that will receive LoRAs (see *LoRAs*).
@@ -347,6 +367,44 @@ The typical workflow will be:
 ```
 The progress callback receives the current phase (reading, quantizing, pinning...), the progress within it and the model id. When *abort_requested* returns True, loading stops with an *offload.LoadingCancelled* exception, and *offload.profile* / *offload.all* first release what they had set up.
 
+
+### Interruptible generation
+
+```python
+from mmgp import runtime
+
+with runtime.pace_blocks(checkpoint, seconds=1.0):
+    output = pipeline.generate(...)
+```
+
+WanGP enters this scope for media generation. The callback runs before each managed tower block, after any host wait and before the block loads its weights. It can handle a pause or raise an exception to stop generation. Keep the model's own checks for work outside these blocks.
+
+MMGP times groups of blocks with three reusable CUDA events on the compute stream. Each group targets half the requested duration. While the GPU runs the latest group and prefetches weights, the host waits for the preceding group to finish. A change of model or input row count starts a fresh estimate. Nested calls during CUDA graph recording skip pacing.
+
+The target is approximate. A single block can take longer than the target, and another block may already be queued behind it. Model handoff and any work outside the tower add to the time before another worker can run.
+
+### Preparing a large input for graphed blocks
+
+With the VMM allocator, an eager stage can write the next hidden state directly into the tower's existing graph input. Inside `cuda_graphs.scope()`, call `cuda_graphs.free_buffer(owner, shape, dtype, device)` for the first contiguous argument of that shape and dtype. If it returns `None`, allocate the input normally.
+
+Before the first capture, MMGP can transfer an ordinary large allocation to the graph pool in place. The tensor keeps its address and physical pages. This requires an exclusive range on the current stream, without recorded consumers on other streams, weight ownership or other mappings that still use those pages. The transfer only changes allocator bookkeeping. If a transfer is unsafe or the installed allocator lacks this feature, MMGP follows its usual input copy rules. Later passes can fill the borrowed buffer directly.
+
+Keep the returned tensor alive until the block consumes it. MMGP tracks that reference to prevent a second loan and to save the contents during a pause. For temporary projection work, `cuda_graphs.pooled(owner, fn, *args)` can use idle graph scratch. The function must leave no temporary tensors in caches or other external state.
+
+### Pausing inside a forward pass
+
+WanGP wraps its pause and wait in `cuda_graphs.pause()`. Use this scope on the worker that owns the paused forward. With the VMM allocator and graph caching enabled, it lets a model give back graph memory while the caller still holds a live tensor from the pool.
+
+```python
+from mmgp import cuda_graphs
+
+with cuda_graphs.pause():
+    manager.unload_all()
+    wait_for_resume()
+manager.ensure_model_loaded(model_id)
+```
+
+Keep the paused model and its tensors idle until the scope exits. MMGP copies each borrowed storage still held by a caller to RAM once, preserving views. Scratch space and unused inputs need no backup. On exit, the live contents return before any eager operation or graph replay can read them. If the pool cannot be remapped, MMGP restores the tensors outside the pool and discards the affected graphs. An ordinary unload outside the scope still protects tensors that the caller may use immediately.
 
 ## MMGP Optimized VRAM Allocator
 Recycles more efficiently the VRAM no longer used: several GB less peak VRAM with long videos and large images, the same outputs and speed.

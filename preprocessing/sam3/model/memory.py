@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
@@ -8,6 +9,7 @@ from typing import Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from .graph import run_stage
 
 from .model_misc import get_clones, LayerNorm2d
 
@@ -117,7 +119,7 @@ class CXBlock(nn.Module):
         self.act = nn.GELU()
         self.pwconv2 = nn.Linear(4 * dim, dim)
         self.gamma = (
-            nn.Parameter(layer_scale_init_value * torch.ones((dim)), requires_grad=True)
+            nn.Parameter(torch.ones(dim).mul_(layer_scale_init_value), requires_grad=True)
             if layer_scale_init_value > 0
             else None
         )
@@ -182,8 +184,15 @@ class SimpleMaskEncoder(nn.Module):
         masks: torch.Tensor,
         skip_mask_sigmoid: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        ## Process masks
-        # sigmoid, so that less domain shift from gt masks which are bool
+        x = run_stage(self, pix_feat, masks, skip_mask_sigmoid, method="_features", enabled=masks.size(0) == 1)
+        # Memory is updated in place and kept across frames. It must not
+        # retain a graph output. Spatial tables stay outside the capture.
+        if not self.training:
+            x = x.clone()
+        pos = self.position_encoding(x).to(x.dtype)
+        return {"vision_features": x, "vision_pos_enc": [pos]}
+
+    def _features(self, pix_feat, masks, skip_mask_sigmoid):
         if not skip_mask_sigmoid:
             masks = F.sigmoid(masks)
         masks = self.mask_downsampler(masks)
@@ -195,8 +204,4 @@ class SimpleMaskEncoder(nn.Module):
         x = self.pix_feat_proj(pix_feat)
         x = x + masks
         x = self.fuser(x)
-        x = self.out_proj(x)
-
-        pos = self.position_encoding(x).to(x.dtype)
-
-        return {"vision_features": x, "vision_pos_enc": [pos]}
+        return self.out_proj(x)

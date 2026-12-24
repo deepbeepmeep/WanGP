@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 # Based on https://github.com/IDEA-Research/GroundingDINO
 
 # pyre-unsafe
@@ -75,6 +76,14 @@ class TransformerEncoderLayer(nn.Module):
         self.pos_enc_at_cross_attn_keys = pos_enc_at_cross_attn_keys
 
         self.layer_idx = None
+
+    def cuda_graph_replay_key(self, tgt, memory, **kwargs):
+        if type(self) is not TransformerEncoderLayer or self.training or not self.pre_norm or kwargs.get("dac"):
+            return None
+        return (self.activation_str, self.pos_enc_at_attn, self.pos_enc_at_cross_attn_keys,
+                self.pos_enc_at_cross_attn_queries, self.norm1.eps, self.norm2.eps, self.norm3.eps,
+                *((a.num_heads, a.batch_first, a.attn_type, a.use_fa3, a.add_zero_attn)
+                  for a in (self.self_attn, self.cross_attn_image)))
 
     def forward_ffn(self, x: Tensor) -> Tensor:
         def _forward(x):
@@ -364,15 +373,13 @@ class TransformerEncoder(nn.Module):
         src_flatten = torch.cat(src_flatten, 1)  # bs, \sum{hxw}, c
         mask_flatten = torch.cat(mask_flatten, 1) if has_mask else None  # bs, \sum{hxw}
         lvl_pos_embed_flatten = torch.cat(lvl_pos_embed_flatten, 1)  # bs, \sum{hxw}, c
-        spatial_shapes = torch.tensor(
-            spatial_shapes, dtype=torch.long, device=src_flatten.device
-        )
-        level_start_index = torch.cat(
-            (
-                spatial_shapes.new_zeros((1,)),
-                spatial_shapes.prod(1).cumsum(0)[:-1],
-            )
-        )
+        # These sizes are already host integers. No device reductions are
+        # needed to recover the start of each level (usually just zero).
+        starts = [0]
+        for height, width in spatial_shapes[:-1]:
+            starts.append(starts[-1] + height * width)
+        level_start_index = torch.tensor(starts, dtype=torch.long, device="cpu").to(src_flatten.device, non_blocking=True)
+        spatial_shapes = torch.tensor(spatial_shapes, dtype=torch.long, device="cpu").to(src_flatten.device, non_blocking=True)
         if has_mask:
             valid_ratios = torch.stack([get_valid_ratio(m) for m in masks], 1)
         else:
@@ -445,10 +452,11 @@ class TransformerEncoder(nn.Module):
             layer_kwargs = {}
 
             assert isinstance(layer, TransformerEncoderLayer)
+            # The first tensor is the in-place residual for MMGP block sharing.
+            layer_kwargs["tgt"] = output
             layer_kwargs["memory"] = prompt
             layer_kwargs["memory_key_padding_mask"] = prompt_key_padding_mask
             layer_kwargs["query_pos"] = lvl_pos_embed_flatten
-            layer_kwargs["tgt"] = output
             layer_kwargs["tgt_key_padding_mask"] = key_padding_masks_flatten
 
             if self.training:

@@ -1,5 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
-# Modified for WanGP.
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
@@ -10,9 +10,8 @@ from typing import Optional
 
 import torch
 import torch.nn as nn
-from accelerate import init_empty_weights
+from torch.utils._python_dispatch import TorchDispatchMode
 from huggingface_hub import hf_hub_download
-from iopath.common.file_io import g_pathmgr
 from mmgp import offload
 from .model.decoder import (
     DecoupledTransformerDecoderLayerv2,
@@ -72,6 +71,25 @@ class _PackageResources:
 
 
 pkg_resources = _PackageResources()
+
+
+class _EmptyInitializers(TorchDispatchMode):
+    """Skip value-only fills on SAM3's storage-free checkpoint placeholders."""
+    _fills = frozenset((torch.ops.aten.uniform_, torch.ops.aten.normal_, torch.ops.aten.erfinv_,
+                        torch.ops.aten.mul_, torch.ops.aten.add_, torch.ops.aten.clamp_, torch.ops.aten.triu_))
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func.overloadpacket in self._fills and args[0].is_meta:
+            return args[0]
+        return func(*args, **(kwargs or {}))
+
+
+@contextmanager
+def _empty_weights():
+    # Running random initialization on meta invokes PyTorch's symbolic shape
+    # machinery even for fixed sizes. Keep this local to the building thread.
+    with torch.device("meta"), _EmptyInitializers():
+        yield
 
 
 @contextmanager
@@ -653,7 +671,7 @@ def _create_sam3_transformer(
 
 def _load_checkpoint(model, checkpoint_path):
     """Load model checkpoint from file."""
-    with g_pathmgr.open(checkpoint_path, "rb") as f:
+    with open(checkpoint_path, "rb") as f:
         ckpt = torch.load(f, map_location="cpu", weights_only=True)
     if "model" in ckpt and isinstance(ckpt["model"], dict):
         ckpt = ckpt["model"]
@@ -917,7 +935,7 @@ def build_sam3_video_model(
     if load_from_HF and checkpoint_path is None:
         checkpoint_path = download_ckpt_from_hf(version="sam3")
     if checkpoint_path is not None:
-        with g_pathmgr.open(checkpoint_path, "rb") as f:
+        with open(checkpoint_path, "rb") as f:
             ckpt = torch.load(f, map_location="cpu", weights_only=True)
         if "model" in ckpt and isinstance(ckpt["model"], dict):
             ckpt = ckpt["model"]
@@ -1066,6 +1084,7 @@ def build_sam3_multiplex_video_model(
     init_device="cpu",
     move_to_device: bool = True,
     compile=False,
+    build_backbone: bool = True,
 ):
     """
     Build SAM3 multiplex video tracking model.
@@ -1096,7 +1115,7 @@ def build_sam3_multiplex_video_model(
         device = get_accelerator_device()
 
     construct_on_meta = init_device == "meta"
-    empty_context = init_empty_weights(include_buffers=True) if construct_on_meta else nullcontext()
+    empty_context = _empty_weights() if construct_on_meta else nullcontext()
     dtype_context = _default_dtype(torch.bfloat16) if construct_on_meta else nullcontext()
     device_context = _device_context(None if construct_on_meta else init_device)
 
@@ -1108,17 +1127,21 @@ def build_sam3_multiplex_video_model(
         transformer = _create_multiplex_transformer(
             use_fa3=use_fa3, use_rope_real=use_rope_real
         )
-        tri_neck = _create_multiplex_tri_backbone(
-            compile_mode="max-autotune" if compile else None,
-            use_fa3=use_fa3,
-            use_rope_real=use_rope_real,
-            init_device=None,
-        )
-        backbone = TriHeadVisionOnly(
-            visual=tri_neck,
-            n_features=256,
-            scalp=0,
-        )
+        # The combined predictor supplies features from its detector. Only
+        # a standalone tracker needs its own 32-layer vision encoder.
+        backbone = None
+        if build_backbone:
+            tri_neck = _create_multiplex_tri_backbone(
+                compile_mode="max-autotune" if compile else None,
+                use_fa3=use_fa3,
+                use_rope_real=use_rope_real,
+                init_device=None,
+            )
+            backbone = TriHeadVisionOnly(
+                visual=tri_neck,
+                n_features=256,
+                scalp=0,
+            )
         multiplex_controller = MultiplexController(
             multiplex_count=multiplex_count,
             eval_multiplex_count=multiplex_count,
@@ -1210,7 +1233,7 @@ def build_sam3_text_encoder(
             "SAM3.1 text encoding requires sam3.1_multiplex_bf16.safetensors."
         )
     target_device = torch.device("cpu")
-    with init_empty_weights(include_buffers=True), _default_dtype(torch.bfloat16):
+    with _empty_weights(), _default_dtype(torch.bfloat16):
         text_encoder = _create_text_encoder(bpe_path, init_device=None)
     _refresh_text_encoder_buffers_(text_encoder, target_device, torch.bfloat16)
     prefix = "detector.backbone.language_backbone."
@@ -1280,7 +1303,7 @@ def build_sam3_multiplex_video_predictor(
     from .model.sam3_multiplex_video_predictor import Sam3MultiplexVideoPredictor
 
     target_device = torch.device("cpu")
-    with init_empty_weights(include_buffers=True), _default_dtype(torch.bfloat16):
+    with _empty_weights(), _default_dtype(torch.bfloat16):
         # Build tracker
         tracker_model = build_sam3_multiplex_video_model(
             checkpoint_path=None,
@@ -1293,9 +1316,8 @@ def build_sam3_multiplex_video_predictor(
             strict_state_dict_loading=False,
             init_device=None,
             move_to_device=False,
+            build_backbone=False,
         )
-        del tracker_model.backbone
-        tracker_model.backbone = None
 
         sam2_predictor = Sam3MultiplexPredictorWrapper(
             model=tracker_model,

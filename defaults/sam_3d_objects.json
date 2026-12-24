@@ -1,0 +1,29 @@
+{
+    "model": {
+        "name": "SAM 3D Objects",
+        "architecture": "sam_3d_objects",
+        "description": "Locate multiple objects and people in 3D from one photo. Select each subject in Magic Object Picker to estimate its position, orientation and size relative to the others. Choose Scene Layout for placement or Detailed Mesh for more shape detail and color.",
+        "group": "recon3d",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/sam_3d_objects_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/sam_3d_objects_int8_convrot.safetensors"
+        ],
+        "system_configs": {
+            "_id": "people",
+            "_derived": true,
+            "body": {
+                "name": "With SAM 3D Body",
+                "URLs2": [
+                    "https://huggingface.co/DeepBeepMeep/3D/resolve/main/sam_3d_body_dinov3_bf16.safetensors",
+                    "https://huggingface.co/DeepBeepMeep/3D/resolve/main/sam_3d_body_dinov3_int8_convrot.safetensors"
+                ]
+            }
+        }
+    },
+    "prompt": "Object",
+    "num_inference_steps": 25,
+    "guidance_scale": 7,
+    "batch_size": 1,
+    "video_prompt_type": "VA",
+    "model_mode": "objects"
+}

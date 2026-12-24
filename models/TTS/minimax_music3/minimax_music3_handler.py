@@ -81,7 +81,6 @@ class family_handler:
             "lm_decoder": True,
             "device_explicit": True,
             "cuda_graphs": ["transformer"],
-            "compile": False,
             "prompt_class": "Lyrics",
             "prompt_enhancer_button_label": "Enhance",
             "prompt_enhancer_def": {

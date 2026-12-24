@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
@@ -21,11 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint as checkpoint
 
-try:
-    from timm.layers import trunc_normal_
-except ModuleNotFoundError:
-    # compatibility for older timm versions
-    from timm.models.layers import trunc_normal_
+from torch.nn.init import trunc_normal_
 from ..model.data_misc import NestedTensor
 from ..model.model_misc import AttentionType, LayerScale, chunked_ffn_forward
 from ..perflib.fused import addmm_act
@@ -452,7 +449,14 @@ class Attention(nn.Module):
 
         # init rel_pos embeddings and rope
         self._setup_rel_pos(rel_pos_zero_init)
-        self._setup_rope_freqs()
+        if self.qkv.weight.is_meta and use_rope and use_rope_real and not use_ve_rope:
+            # The checkpoint builder materializes these on CPU after meta
+            # construction. No need to evaluate the grid on empty tensors.
+            rows = input_size[0] * input_size[1] + int(cls_token)
+            for name in ("freqs_cis_real", "freqs_cis_imag"):
+                self.register_buffer(name, torch.empty((rows, self.head_dim // 2), device="meta", dtype=torch.float32))
+        else:
+            self._setup_rope_freqs()
 
     def _setup_rel_pos(self, rel_pos_zero_init: bool = True) -> None:
         if not self.use_rel_pos:
@@ -591,12 +595,15 @@ class Attention(nn.Module):
 
         # qkv with shape (3, B, nHead, L, C)
         qkv = self.qkv(x).reshape(B, L, 3, self.num_heads, -1)
+        paired = self.use_rope and self.use_rope_real and not self.use_ve_rope
+        if paired:
+            from shared.kernels import ops
+            ops.paired_qk_rope_(qkv[:, :, :2].flatten(2, 3), self.freqs_cis_real, self.freqs_cis_imag)
         # q, k, v with shape (B, nHead, L, C)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
         del qkv
-
-        # handle rope and rel pos embeddings
-        q, k = self._apply_rope(q, k)
+        if not paired:
+            q, k = self._apply_rope(q, k)
         if self.use_rel_pos:
             q, k = concat_rel_pos(
                 q.flatten(0, 1),
@@ -727,18 +734,27 @@ class Block(nn.Module):
         )
         self.window_size = window_size
 
-    def forward(self, x: Tensor) -> Tensor:
+    def cuda_graph_replay_key(self, x, window_size=None):
+        attn = self.attn
+        if type(self) is not Block or self.training or attn.use_rel_pos or attn.use_ve_rope or not attn.use_rope_real:
+            return None
+        return (self.window_size if window_size is None else window_size, attn.num_heads, attn.attn_type, attn.cls_token, attn.use_rope,
+                attn.use_fa3, self.norm1.eps, self.norm2.eps, type(self.mlp.act),
+                getattr(self.mlp.act, "approximate", None), type(self.ls1), type(self.ls2))
+
+    def forward(self, x: Tensor, window_size=None) -> Tensor:
+        window_size = self.window_size if window_size is None else window_size
         shortcut = x
         x = self.norm1(x)
         # Window partition
-        if self.window_size > 0:
+        if window_size > 0:
             H, W = x.shape[1], x.shape[2]
-            x, pad_hw = window_partition(x, self.window_size)
+            x, pad_hw = window_partition(x, window_size)
 
         x = self.ls1(self.attn(x))
         # Reverse window partition
-        if self.window_size > 0:
-            x = window_unpartition(x, self.window_size, pad_hw, (H, W))
+        if window_size > 0:
+            x = window_unpartition(x, window_size, pad_hw, (H, W))
 
         x = shortcut.add_(x)
         x.add_(self.ls2(self.mlp(self.norm2(x))))
@@ -929,13 +945,14 @@ class ViT(nn.Module):
             else [embed_dim]
         )
 
-        if self.pos_embed is not None:
+        if self.pos_embed is not None and not self.pos_embed.is_meta:
             trunc_normal_(self.pos_embed, std=0.02)
 
         self.ln_pre = norm_layer(embed_dim) if ln_pre else nn.Identity()
         self.ln_post = norm_layer(embed_dim) if ln_post else nn.Identity()
 
-        self.apply(self._init_weights)
+        if not self.patch_embed.proj.weight.is_meta:
+            self.apply(self._init_weights)
 
         if compile_mode is not None:
             self.forward = torch.compile(
@@ -988,7 +1005,10 @@ class ViT(nn.Module):
             if self.use_act_checkpoint and self.training:
                 x = checkpoint.checkpoint(blk, x, use_reentrant=False)
             else:
-                x = blk(x)
+                # Window and global blocks have the same residual shape.
+                # Pass the partition size so MMGP keeps both recordings
+                # across the alternating layers.
+                x = blk(x, blk.window_size)
             if (i == self.full_attn_ids[-1]) or (
                 self.return_interm_layers and i in self.full_attn_ids
             ):

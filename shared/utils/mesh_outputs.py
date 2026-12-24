@@ -9,6 +9,7 @@ The preview is the 3D gallery thumbnail and the image shown where a 3D asset can
 """
 import json
 import os
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 
@@ -33,6 +34,15 @@ def asset_stats(path):
         return {"kind": "splats", **splat_file_stats(path)}
     from shared.mesh3d.glb import mesh_file_stats
     return {"kind": "mesh", **mesh_file_stats(path)}
+
+
+def texture_summary(textures):
+    """Group texture maps by image size, including maps whose headers give no size."""
+    groups = []
+    for size, count in Counter(textures).items():
+        resolution = f"at {size[0]}×{size[1]}" if size else "(unknown size)"
+        groups.append(f"{count} {'map' if count == 1 else 'maps'} {resolution}")
+    return ", ".join(groups)
 
 
 def asset_summary(path):

@@ -16,6 +16,8 @@ from mmgp import offload
 from mmgp import offload as mmgp_offload
 from tqdm import tqdm
 
+from shared.deepy.assets import whisper_model_name
+from shared.deepy.transcribers import transcriber
 from shared.utils import files_locator as fl
 from shared.utils.audio_cleaning import ensure_trailing_silence, mute_isolated_transient_noise, trim_after_silence_boundary, trim_leading_noise_before_speech, trim_leading_transient_noise, trim_trailing_transient_noise
 from shared.utils.text_encoder_cache import TextEncoderCache
@@ -946,13 +948,11 @@ class ScenemaAudioPipeline(LTXAudioTTSPipelineBase):
         text_connector_path: str,
         gemma_path: str,
         config_path: str | None = None,
-        alignment_whisper: torch.nn.Module | None = None,
         kokoro_pipeline=None,
         seedvc=None,
         device: torch.device | None = None,
         dtype: torch.dtype = torch.bfloat16,
     ) -> None:
-        self.alignment_whisper = alignment_whisper
         self.kokoro_pipeline = kokoro_pipeline
         self.seedvc = seedvc
         super().__init__(
@@ -1132,11 +1132,13 @@ class ScenemaAudioPipeline(LTXAudioTTSPipelineBase):
                     return None
                 if self._interrupt:
                     return None
-                if SCENEMA_TRIM_EXTRA_WORDS:
-                    if set_progress_status is not None:
-                        set_progress_status(f"Trimming Extra Words {chunk_index + 1}/{len(chunks)}")
-                    audio = _trim_leading_extra_words_tensor(self.alignment_whisper, audio, output_audio_sampling_rate, chunk.expected_text, chunk.language, debug_prompt=debug_prompt)
-                audio = _trim_chunk_tail_to_silence_tensor(self.alignment_whisper, audio, output_audio_sampling_rate, chunk.expected_text, chunk.language, debug_prompt=debug_prompt)
+                if SCENEMA_TRIM_EXTRA_WORDS and set_progress_status is not None:
+                    set_progress_status(f"Trimming Extra Words {chunk_index + 1}/{len(chunks)}")
+                if chunk.expected_text:
+                    with transcriber(whisper_model_name()) as alignment_whisper:
+                        if SCENEMA_TRIM_EXTRA_WORDS:
+                            audio = _trim_leading_extra_words_tensor(alignment_whisper, audio, output_audio_sampling_rate, chunk.expected_text, chunk.language, debug_prompt=debug_prompt)
+                        audio = _trim_chunk_tail_to_silence_tensor(alignment_whisper, audio, output_audio_sampling_rate, chunk.expected_text, chunk.language, debug_prompt=debug_prompt)
                 generated_chunks.append((chunk, audio))
                 if self._early_stop_requested():
                     break
@@ -1144,7 +1146,7 @@ class ScenemaAudioPipeline(LTXAudioTTSPipelineBase):
                     speaker_active_latents[chunk.speaker] = self._encode_tail_reference(audio, output_audio_sampling_rate)
         finally:
             if offloadobj is not None:
-                offloadobj.unload_all()  # as before: the generation models and the alignment Whisper leave the VRAM before voice conversion
+                offloadobj.unload_all()  # the generation models leave the VRAM before voice conversion
 
         if not generated_chunks:
             return None

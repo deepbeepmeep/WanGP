@@ -153,6 +153,19 @@ class LowRankLinear(nn.Linear):
     def forward(self, x):
         return self.up(self.down(x))
 
+    def column_input(self, rows, dtype, device, lora_rows):
+        """Keep the attention output as down's input. Apply up only to the rows being added to the residual."""
+        from shared.kernels import ops
+        columns = ops.column_input(self.down, rows, dtype, device)
+        if columns is None:
+            return None
+        adapters = None
+        if offload.lora_active(self) or (lora_rows is not None and lora_rows.stop > lora_rows.start and lora_rows.data(self) is not None):
+            if not offload.linear_columns_supported(self):
+                return None
+            adapters = offload.LoraColumns(self, lora_rows)
+        return _LowRankColumns(columns, self.up, adapters)
+
     def dense_weight(self):
         """up @ down as one (out, in) matrix. down runs on the identity, so that each weight format gives its true values: an INT8 ConvRot
         down stores rotated rows, and one-hot inputs quantize exactly."""
@@ -161,6 +174,27 @@ class LowRankLinear(nn.Linear):
 
     def extra_repr(self):
         return f"in_features={self.in_features}, out_features={self.out_features}, rank={self.rank}"
+
+
+class _LowRankColumns:
+    def __init__(self, columns, up, adapters):
+        self.columns, self.up, self.adapters = columns, up, adapters
+
+    def append(self, x_list):
+        if self.adapters is not None:
+            self.adapters.append(x_list[0].reshape(self.columns.rows, -1))
+        self.columns.append(x_list)
+
+    def loop_columns(self):
+        if self.adapters is None and hasattr(self.columns, "loop_columns"):
+            return self.columns.loop_columns()
+        return None
+
+    def linear(self, start, stop):
+        out = self.up(self.columns.linear(start, stop))
+        if self.adapters is not None:
+            self.adapters.add_to(out, start, stop)
+        return out
 
 
 class _LowRankRows:
@@ -182,6 +216,19 @@ class _LowRankRows:
         return F.linear(h, module.up.weight[start:stop])
 
     @staticmethod
+    def loop_projection(module):
+        from shared.kernels.row_loop_triton import copy_rows_at
+        weight = module.up.weight
+        if not weight.is_contiguous():
+            return None
+
+        def stage(counter, width):
+            part = copy_rows_at(weight, counter, 0, width, width)
+            return lambda prepared, start, stop: F.linear(prepared.prepared[module], part[start:stop])
+
+        return stage
+
+    @staticmethod
     def slice_input(h, start, stop):  # rows of the input (offload.linear_input_rows)
         return h[start:stop]
 
@@ -200,6 +247,10 @@ def replace_low_rank_linears(model, ranks, dtype):
         owner = model.get_submodule(owner_name)
         dense = getattr(owner, attr)
         setattr(owner, attr, LowRankLinear(dense.in_features, dense.out_features, rank, dtype=dtype, device="meta"))
+        # Standard chunking keeps the attention output, down and up together.
+        # The first block can be dense, so its workspace alone is insufficient.
+        if name.endswith(".attn.out_proj"):
+            model.projection_peak_width = max(model.projection_peak_width, dense.in_features + rank + dense.out_features)
 
 
 def two_time_rows(layout, timestep, timestep_indices, endpoints, condition_video_timestep, keyframe_timesteps, pinned=(), *, row_starts=None):

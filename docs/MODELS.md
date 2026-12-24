@@ -45,6 +45,7 @@ Model links below select a model when this guide is opened inside WanGP. When re
 | A complete 3D mesh of a room or place from a few photos | [Grog3D Scene Completion](modeltype:grog3d) | One to sixteen photos or a video become a closed, optionally textured mesh to walk through; the parts no photo shows are invented. Non-commercial license. |
 | Add fine detail to a coarse mesh | [Hi3D](modeltype:hi3d), [Direct3D-V3](modeltype:direct3d_v3) | Refines a Hunyuan3D, TripoSG, TRELLIS.2 or Pixal3D shape into high-resolution geometry from the same picture; texture it afterwards with Hunyuan3D or SUPRA-Tex, or chain all three in post-processing. Direct3D-V3 also accepts a normal map of the picture for the finest relief. |
 | Split or animate an existing mesh | [GeoSAM2](modeltype:geosam2), [AnimateAnyMesh](modeltype:animate_any_mesh) | GeoSAM2 separates parts; AnimateAnyMesh creates a short animation from a motion description without a rig. |
+| Give a 3D mesh the motion of a video | [ActionMesh V2](modeltype:actionmesh_v2) | A video of one subject becomes a rigged, animated mesh. Supply the mesh, whose textures are kept, or let it be made from the first frame, with a Texturer and a 3D Refiner if you wish. Non-commercial license. |
 
 <a id="video-models"></a>
 
@@ -284,6 +285,20 @@ Use one whole, uncropped object on a plain or transparent background, preferably
 
 Sharp, overlapping views with a moving camera and a static scene work best. Moving subjects, reflections and textureless surfaces are harder to reconstruct. More views and higher working resolution increase memory use and processing time. The text field names the scene; it does not alter the reconstruction.
 
+### Locate multiple objects and people in 3D from one photo
+
+**[SAM 3D Objects](modeltype:sam_3d_objects)** estimates the relative positions, orientations and sizes of selected subjects in a shared 3D scene. For example, select a table and two chairs to see how far each chair sits from the table in scene units.
+
+Upload the original **Control Image** and click it to open **Magic Object Picker**. Select each object separately. Leave the surroundings in the photo so the model can estimate depth. For a mixed scene, select the people last and set **People at End** to their count, or leave it at zero to detect them.
+
+- **Scene Layout** builds coarse surfaces from the first stage. Use it to check placement quickly.
+- **Detailed Mesh** runs both stages and keeps the predicted vertex colors, including those of clothing. This is the default.
+- **Objects and SAM 3D Body** uses separate, untextured body meshes for the people, in either mode.
+
+The GLB contains a separate node for each object. Its `object_id` matches the entry in `_scene.json` and the entry's `mask_color` identifies the region in `_masks.png`. The GLB keeps the individual masks, including overlapping selections. A person located only by a body detection box has no source mask. Positions and sizes are relative estimates from the camera, so objects may intersect or float.
+
+Deepy Prime can extract a part as a new GLB. Use **Late Post Processing** on that part to refine or texture it. Applying these processors to a whole scene merges its meshes.
+
 ### Refine, split and animate existing meshes
 
 - **[Hi3D](modeltype:hi3d)** refines a coarse mesh into high-resolution geometry from a picture of the same object: seams, buttons, scales and engravings that image-to-3D models only suggest. Use the **To Input Mesh** button of a Hunyuan3D Shape, TripoSG or TRELLIS.2 result together with its picture. **1024** gives a strong improvement in a few minutes on a fast GPU; **512** is quicker and **1536** adds the finest relief for about twice the time of 1024. The result keeps the input's position and scale but has no textures: texture it afterwards with [SUPRA-Tex Texture](modeltype:supratex_texture), [Pixal3D Texture](modeltype:pixal3d_texture), [Hunyuan3D 2.1 Paint](modeltype:hunyuan3d_21_paint) or [TRELLIS.2 Texture](modeltype:trellis2_texture), or select a Texturer in Hi3D's own Post Processing tab, keeping enough faces that the detail survives. Hi3D keeps the overall shape, so fix missing or merged parts in the coarse mesh first. Its detail goes to solid parts: thin sheets such as leaves, fabric or paper are finer than its grid, so where it would perforate or lose them it keeps the coarse mesh's surface there, without added relief.
@@ -308,6 +323,7 @@ Combining them gives a shape, its fine relief and its textures in one generation
 
 - **[GeoSAM2](modeltype:geosam2)** splits an input mesh into separate parts within one GLB. Use automatic segmentation or optional point prompts to guide it. Existing textures are retained; small or hidden parts can be merged.
 - **[AnimateAnyMesh](modeltype:animate_any_mesh)** animates an input mesh from an English motion description, such as `The dragon flaps its wings and flies`. It needs no skeleton or rig and retains the mesh's textures. Motion is limited to 16 generated frames, with an optional forward-and-backward loop. It deforms the existing shape, so it cannot split a closed mesh into new pieces. Start with an upright mesh and try a few seeds.
+- **[ActionMesh V2](modeltype:actionmesh_v2)** animates a mesh with the motion of a **Control Video** and returns it with an automatic rig, ready for the 3D gallery, Blender or a game engine. The video must show one subject, entirely visible, filmed by a steady camera, for at least 16 frames; its background is removed automatically. The **Input Mesh** is optional: without it, a mesh is made from the first frame and saved next to the animation. An Input Mesh must be in the pose of that frame, but may face any way; its textures are kept. For a textured result from the video alone, choose a **Texturer**: it paints the mesh from the first frame before the animation. A **3D Refiner** can add detail first; raise its **Refined Max Faces** to keep it. Both are in the **Post Processing** tab and also work on an Input Mesh, whose textures they replace. Texture an animation this way rather than in late post-processing, which returns a still mesh. For non-commercial use only, results included.
 
 ### Reuse 3D assets
 

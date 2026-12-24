@@ -40,7 +40,7 @@ class Message(BaseModel):
 
 
 class Control(BaseModel):
-    action: Literal["stop", "pause", "reset", "resume", "queued", "abort", "rename", "delete"]
+    action: Literal["stop", "pause", "reset", "resume", "queued", "abort", "rename", "delete", "stop_run"]
     payload: dict = Field(default_factory=dict)
 
 

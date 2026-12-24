@@ -1,6 +1,7 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Layer/tile progress scoped to one generation, with throttled UI and abort polling."""
 from shared.utils.media_control import current_control, inference_checkpoint, checkpoint_modules, MediaProcessingAborted
+from shared.utils.generation_state import generation_clock
 
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -16,6 +17,19 @@ class GenerationAborted(Exception):
 
 
 _generation = ContextVar("phase_progress_generation", default=None)
+
+
+def media_tqdm(*args, **kwargs):
+    """Keep the console bar's elapsed time and rate on the same clock as the media callback."""
+    bar = tqdm(*args, **kwargs)
+    control = current_control()
+    if control is not None and not bar.disable:
+        # tqdm samples _time in its iterator and on display. Keep its original
+        # start timestamp and change the time source for just this bar.
+        gen = control.gen
+        origin = bar.start_t - generation_clock(gen)
+        bar._time = lambda: origin + generation_clock(gen)
+    return bar
 
 
 class _GenerationProgress:
@@ -207,7 +221,7 @@ def text_encoding_progress(layers, next_status="Preparing Conditioning", prompt_
     layer_count = sum(count for _, count in weighted_layers)
     handles, done = [], {}
     with PhaseProgress(layer_count, title, "layers", next_status,
-                       completion_hold=completion_hold) as progress, tqdm(total=layer_count, desc=title, mininterval=1 / 3, leave=False) as bar:
+                       completion_hold=completion_hold) as progress, media_tqdm(total=layer_count, desc=title, mininterval=1 / 3, leave=False) as bar:
         def completed(count, layer=None):
             if calls > 1 and layer is not None:
                 done[layer] = done.get(layer, 0) + 1
@@ -241,7 +255,7 @@ def vae_decoding_progress(total, decoder, count=1, cleanup=None, title="VAE Deco
         return
     handles = []
     try:
-        with PhaseProgress(total, title=title, next_status=next_status) as progress, tqdm(total=total, desc=title, unit="tiles", mininterval=1 / 3, leave=False) as bar:
+        with PhaseProgress(total, title=title, next_status=next_status) as progress, media_tqdm(total=total, desc=title, unit="tiles", mininterval=1 / 3, leave=False) as bar:
             def completed(*_):
                 bar.update(count)
                 progress.advance(count)

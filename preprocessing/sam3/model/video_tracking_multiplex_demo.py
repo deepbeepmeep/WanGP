@@ -1,3 +1,4 @@
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 import logging
 from collections import OrderedDict
 from copy import deepcopy
@@ -1797,7 +1798,7 @@ class VideoTrackingMultiplexDemo(VideoTrackingDynamicMultiplex):
         obj_idxs_t = torch.as_tensor(obj_idxs, device=video_res_masks.device)
         video_res_masks[obj_idxs_t] = torch.where(
             mask_inputs_video_res, -NO_OBJ_SCORE, NO_OBJ_SCORE
-        )
+        ).to(video_res_masks.dtype)
 
         current_out["pred_masks_video_res"] = video_res_masks
         with torch.profiler.record_function("add_new_masks._deepcopy"):
@@ -2681,8 +2682,8 @@ class VideoTrackingMultiplexDemo(VideoTrackingDynamicMultiplex):
             assert new_obj_idxs is not None
             assert new_obj_ids is not None
 
-        backbone_features_interactive = backbone_features["interactive"]
-        backbone_features_propagation = backbone_features["sam2_backbone_out"]
+        backbone_features_interactive = backbone_features.get("interactive")
+        backbone_features_propagation = backbone_features.get("sam2_backbone_out")
 
         if add_to_existing_state or reconditioning:
             with torch.profiler.record_function(

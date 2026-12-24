@@ -200,6 +200,17 @@ class model_factory:
                 progress.advance()
         return meshes
 
+    def object_mesh(self, image, seed, steps, guidance_scale, resolution, callback=None):
+        """The Mesh of one square object picture on white (object_image), for another model's pipeline: called inside its generation_progress
+        and inference mode."""
+        cond = self._condition(image)
+        generator = torch.Generator(device=self.device).manual_seed(seed)
+        latents = torch.randn((1, self.config["num_tokens"], self.config["transformer"]["in_channels"]), generator=generator, device=self.device, dtype=torch.float16)
+        mesh = self._meshes(self._denoise(latents, cond, steps, guidance_scale, 0, "Denoising Shape", callback), resolution)[0]
+        if mesh is None:
+            raise ValueError("TripoSG produced an empty volume: try another seed or a clearer picture of the object.")
+        return mesh
+
     # ---------------------------------------------------------------- generation
 
     @generation_progress

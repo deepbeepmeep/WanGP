@@ -717,7 +717,7 @@ def _dense_body(cache: torch.Tensor, scale: torch.Tensor, minimum: torch.Tensor 
 def _apply_overlays(dense: torch.Tensor, overlay: torch.Tensor, overlay_scale: torch.Tensor, context, layout, dtype: torch.dtype) -> None:
     """The exact Q8 overlay rows of every sequence written over its sink and ring positions of the dense cache (fallback paths only)."""
     page = int(dense.shape[1])
-    sink, recent = layout.sink_tokens(page), layout.recent_tokens
+    sink, recent = layout.sink_tokens(page), layout.slots
     lengths = (context.cu_seqlens_k[1:] - context.cu_seqlens_k[:-1]) if context.context_lens is None else context.context_lens
     for index, (base, start, length) in enumerate(zip(context.overlay_base.tolist(), context.ring_start.tolist(), lengths.tolist())):
         if base < 0:

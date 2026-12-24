@@ -1,5 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
-# Modified for WanGP.
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
@@ -22,7 +22,6 @@ from ..model.sam3_video_base import MaskletConfirmationStatus, Sam3VideoBase
 from ..model.utils.misc import copy_data_to_device
 from ..perflib.compile import compile_wrapper, shape_logging_wrapper
 from ..perflib.masks_ops import masks_to_boxes as perf_masks_to_boxes
-from torchvision.ops import masks_to_boxes
 from tqdm.auto import tqdm
 
 logger = get_logger(__name__)
@@ -496,6 +495,8 @@ class Sam3VideoInference(Sam3VideoBase):
                     out_binary_masks, out_obj_ids.tolist()
                 )
             else:
+                from torchvision.ops import masks_to_boxes
+
                 out_boxes_xyxy = masks_to_boxes(out_binary_masks)
 
             out_boxes_xywh = box_xyxy_to_xywh(out_boxes_xyxy)  # convert to xywh format

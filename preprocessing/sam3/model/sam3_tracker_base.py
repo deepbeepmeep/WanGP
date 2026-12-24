@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
@@ -13,11 +14,7 @@ from ..sam.prompt_encoder import PromptEncoder
 from ..sam.transformer import TwoWayTransformer
 from ..model.data_misc import BatchedDatapoint
 
-try:
-    from timm.layers import trunc_normal_
-except ModuleNotFoundError:
-    # compatibility for older timm versions
-    from timm.models.layers import trunc_normal_
+from torch.nn.init import trunc_normal_
 
 # a large negative value as a placeholder score for missing objects
 NO_OBJ_SCORE = -1024.0

@@ -143,10 +143,16 @@ CUE_WORDS = {"laughs": "happy", "laughing": "happy", "giggles": "happy", "chuckl
              "embarrassed": "hesitant", "furious": "angry", "heartbroken": "sad", "relieved": "calm"}
 
 
+def _spoken_signs(text):
+    """The voice reads ~ and * as "tilde" and "asterisk": they say what they mean beside a number and go elsewhere (cute~, *really*)."""
+    text = re.sub(r"(?<=\d)\s*~\s*(?=\d)", " to ", re.sub(r"(?<=\d)\s*\*+\s*(?=\d)", " times ", text))
+    return " ".join(re.sub(r"[~*]", "", re.sub(r"~\s*(?=[$€£]?\d)", "about ", text)).split())
+
+
 def voice_cues(text):
     """Deepy's speech with ZONOS3 emotion cues -> (what the voice reads, what the transcript shows). Each part of a bracket that is a cue
     the voice takes stays (it refuses any other: the whole line would fail), a common emotion word becomes its nearest cue, anything else
-    goes; [pause] tags stay. The transcript has no brackets."""
+    goes; [pause] tags stay. The transcript has no brackets and keeps the signs the voice does not read; it is empty with nothing to say."""
     from models.TTS.zonos3.prompt import BRACKET_RE, PAUSE_TAG_RE
     from models.TTS.zonos3.steering import parse_controls
 
@@ -166,10 +172,13 @@ def voice_cues(text):
         return f"[{kept}] " if kept and valid(kept) else " "
     pieces = re.split(r"(\[[^\[\]]*\])", BRACKET_RE.sub(cue, text))  # a bracket left open or closed alone goes too: the voice refuses it
     voiced = " ".join("".join(piece if piece.startswith("[") else piece.replace("[", " ").replace("]", " ") for piece in pieces).split())
-    return voiced, " ".join(re.sub(r"\[[^\[\]]*\]", " ", voiced).split())
+    said, shown = _spoken_signs(voiced), " ".join(re.sub(r"\[[^\[\]]*\]", " ", voiced).split())
+    return said, shown if re.sub(r"\[[^\[\]]*\]", "", said).strip() else ""
 
 
 class Voice:
+    stays = False  # a voice-only session: between its lines the voice keeps the VRAM that no other model needs, where it otherwise rests in RAM
+
     def __init__(self, plugin, before_resume=None):
         self.plugin = plugin
         self.before_resume = before_resume  # Called with the GPU held. False defers video until this line is complete.
@@ -181,14 +190,21 @@ class Voice:
 
     def load(self, progress=lambda text: None, warmup=True, weights="bf16"):
         """Loads ZONOS3 Mini (downloading its files the first time) into an offload object of its own, and captures its graphs on a short line
-        (warmup: a session's first line is then quick; an export's first line captures them)."""
+        (warmup: a session's first line is then quick; an export's first line captures them). A voice that stays comes back to VRAM."""
         from .store import voice_checkpoint
         checkpoint = voice_checkpoint(weights)
         if self.pipeline is not None and self.checkpoint != checkpoint:
             self.release()
+        if self._load(checkpoint, weights, progress) and warmup or self.stays and not self.awake:
+            progress("Warming up the Voice")
+            self.speak("Hello.", "warm", lambda audio: None)
+
+    def _load(self, checkpoint, weights, progress):
+        """Whether it was loaded now."""
         with self.lock:
             if self.pipeline is not None:
-                return
+                return False
+            from .store import voice_checkpoint
             from mmgp import offload
             from shared.llm_engines.lmgp.vllm_support import resolve_lm_features
             from shared.utils import offload_registry
@@ -228,9 +244,7 @@ class Voice:
                 pipeline.stream_graphs = True
             offload_registry.register_offloadobj(REGISTRY_NAME, self.offloadobj, self.release)
             self.checkpoint, self.pipeline = checkpoint, pipeline
-        if warmup:
-            progress("Warming up the Voice")
-            self.speak("Hello.", "warm", lambda audio: None)
+            return True
 
     def release(self):
         """Unloads the voice, once the line being made (an export's, the session's) is done: its models never leave in the middle of one."""
@@ -340,6 +354,8 @@ class Voice:
 
     def rest(self):
         """Return the voice's VRAM after warmup, a standalone export or the end of a session."""
+        if self.stays:
+            return self.park()
         with self.lock:
             if self.offloadobj is not None and self.awake:
                 self._suspend()
@@ -402,43 +418,80 @@ class VoiceDelivery:
 
 
 class Transcriber:
-    """WanGP's default transcriber (Whisper, the model Deepy's voice input uses), kept loaded in RAM during a session and moved to the GPU
-    only while it transcribes: its VRAM is the avatar's the rest of the time."""
+    """The ears: WanGP's shared transcriber of live voice (the model Deepy's voice input uses), in VRAM only while it reads, which is the avatar's
+    the rest of the time. In a voice-only session it stays there (stay)."""
 
     def __init__(self):
-        self.model, self.name = None, None
-        self.lock = threading.Lock()
+        self.name = None
+        self.stays = None  # the model it keeps in VRAM between two readings
+        self.browser = None  # the language of the user's browser: it picks the model when none is set in the Configuration
 
     def load(self):
-        from shared.deepy.assets import whisper_model_name
-        from shared.deepy.transcription import load_whisper
-        with self.lock:
-            if self.model is None:
-                self.name = whisper_model_name()
-                self.model = load_whisper(self.name, torch.device("cpu"))
+        from shared.deepy.assets import live_voice_model_name, running_config
+        from shared.deepy.config import DEEPY_VOICE_LANGUAGE_KEY
+        from shared.deepy.transcribers import shared_transcriber
+        if self.stays is None:  # (else another choice in the Configuration waits for its end)
+            self.name = live_voice_model_name(language=running_config().get(DEEPY_VOICE_LANGUAGE_KEY), browser=self.browser)  # (the language only picks the model: each recording's is detected)
+        if torch.cuda.is_available():
+            shared_transcriber(self.name)
+
+    @property
+    def live(self):
+        """Whether it can read a message while the user says it (LiveWords): NVIDIA's model on a GPU, fast enough to read it again and again."""
+        from shared.deepy.assets import NEMOTRON_ASR
+        return self.name == NEMOTRON_ASR and torch.cuda.is_available()
+
+    def wake(self):
+        """Prepare the microphone path and live transcription graphs before the first message."""
+        from shared.deepy.audio_inspection import has_voice
+        from shared.deepy.transcribers import transcriber
+        has_voice(np.zeros(16000, dtype=np.float32))
+        if self.live:
+            with torch.inference_mode(), transcriber(self.name) as model:
+                model.warmup(self._samples(model, np.zeros(48000, dtype=np.int16), 48000))
+        elif torch.cuda.is_available():
+            with transcriber(self.name) as model:
+                model.transcribe(torch.zeros(16000), temperature=0.)
+
+    def utterance(self):
+        from shared.deepy.transcribers import shared_transcriber
+        return shared_transcriber(self.name).utterance()
+
+    def stay(self):
+        from shared.deepy import transcribers
+        if self.stays is None:
+            self.stays = self.name
+            transcribers.stay(self.name)
+
+    def rest(self):
+        """The end of stay(): out of VRAM between its readings again."""
+        from shared.deepy import transcribers
+        if self.stays is not None:
+            name, self.stays = self.stays, None
+            transcribers.rest(name)
 
     def transcribe(self, path, language=None, include_audio=False):
-        result = self._transcribe(path, language=language, include_audio=include_audio)
+        from shared.deepy.transcription import transcribe_media
+        result = transcribe_media(str(path), timestamp_type="none", model_name=self.name, language=language, condition_on_previous_text=False,
+                                  include_audio=include_audio, skip_silence=True)  # (no voice: an empty text)
         return " ".join(str(result.get("text", "")).split()), result.get("audio_16k")
 
+    @staticmethod
+    def _samples(model, sound, rate):
+        from torchaudio.functional import resample
+        return resample(torch.from_numpy(sound).to(model.device).float() / 32768, rate, 16000)
+
+    @torch.inference_mode()
+    def read(self, sound, rate):
+        """(the words, the mono 16 kHz samples) of 16-bit samples at `rate`, for a message still being said (live)."""
+        from shared.deepy.transcribers import transcriber
+        with transcriber(self.name) as model:
+            samples = self._samples(model, sound, rate)
+            return " ".join(model.transcribe(samples)["text"].split()), samples
+
     def transcribe_words(self, path, check_cancelled):
-        """Only for an explicit voice script. The word timings stay out of live chat."""
-        return self._transcribe(path, timestamp_type="word", check_cancelled=check_cancelled)
-
-    def _transcribe(self, path, **options):
+        """Only for an explicit voice script: the word timings stay out of live chat. A model that gives none leaves it to the configured Whisper."""
+        from shared.deepy.assets import WHISPER_DOWNLOAD_DEFS, whisper_model_name
         from shared.deepy.transcription import transcribe_media
-        with self.lock:
-            if self.model is None:
-                raise RuntimeError("The transcriber is not loaded")
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            try:
-                return transcribe_media(str(path), device=device, model_name=self.name, prepared_model=[self.model],
-                                        condition_on_previous_text=False, **options)
-            finally:
-                self.model.to("cpu")
-
-    def release(self):
-        with self.lock:
-            self.model = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        return transcribe_media(str(path), timestamp_type="word", model_name=self.name if self.name in WHISPER_DOWNLOAD_DEFS else whisper_model_name(),
+                                condition_on_previous_text=False, check_cancelled=check_cancelled)

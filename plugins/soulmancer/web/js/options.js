@@ -14,13 +14,18 @@ for (const name of ['optional', 'theme', 'activity', 'advice']) {
 }
 
 const key = 'soulmancer.optional';
-const switches = ['soften', 'meter', 'cancel', 'timing', 'adaptiveLength', 'wav', 'subtitles', 'clean'];
+const switches = ['soften', 'cancel', 'timing', 'adaptiveLength', 'wav', 'subtitles', 'clean'];
+export const micModes = { manual: 'Manual', listen: 'Auto Listen', interrupt: 'Auto + Interrupt' };
 export const endpoints = { '': 'Standard (660 ms)', adaptive: 'Adaptive', quick: 'Quick (440 ms)', patient: 'Patient (1 s)' };
+export const thinkingDelays = { '0': 'Immediately', '250': 'Up to 250 ms', '500': 'Up to 500 ms', '1000': 'Up to 1 s', '2000': 'Up to 2 s', '5000': 'Up to 5 s' };
 
 function preferences(values) {
   const result = {};
   for (const id of switches) if (values[id] === true) result[id] = true;
+  if (values.micMode === 'listen' || values.micMode === 'interrupt') result.micMode = values.micMode;
   if (values.endpoint && Object.hasOwn(endpoints, values.endpoint)) result.endpoint = values.endpoint;
+  if (values.backgroundVoices === 'off' || values.backgroundVoices === 'strong') result.backgroundVoices = values.backgroundVoices;
+  if (Object.hasOwn(thinkingDelays, values.thinkingDelay) && values.thinkingDelay !== '0') result.thinkingDelay = values.thinkingDelay;
   if (values.interruption === 'sustained' || values.interruption === 'gaps') result.interruption = values.interruption;
   else if (values.interruption == null && values.briefSounds === true) result.interruption = 'sustained';
   return result;
@@ -48,7 +53,7 @@ export function bindOptions(root, draft) {
   for (const input of root.querySelectorAll('[data-option]')) {
     const id = input.dataset.option;
     if (input.type === 'checkbox') input.checked = !!draft[id];
-    else input.value = draft[id] || '';
+    else input.value = draft[id] ?? input.options[0].value;
     input.onchange = () => { draft[id] = input.type === 'checkbox' ? input.checked : input.value; };
   }
 }

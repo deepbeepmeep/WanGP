@@ -47,7 +47,7 @@ def _load_model_builder():
     raise FileNotFoundError("SAM3.1 code was not found under preprocessing/sam3.")
 
 
-def _checkpoint_path():
+def _checkpoint_path(*, download=True):
     for candidate in [
         os.path.join(_SAM3_FOLDER, _SAM3_CHECKPOINT_NAME),
         os.path.join("sam3.1", _SAM3_CHECKPOINT_NAME),
@@ -59,6 +59,8 @@ def _checkpoint_path():
     checkpoint = _PACKAGE_ROOT / _SAM3_CHECKPOINT_NAME
     if checkpoint.is_file():
         return os.fspath(checkpoint), "sam3.1"
+    if not download:
+        return None, "sam3.1"
     from .assets import query_download_def
     from shared.utils.download import process_files_def_if_needed
 
@@ -107,7 +109,8 @@ def _to_numpy(value):
     return np.asarray(value)
 
 
-def _sam3_outputs_to_binary_mask(outputs, height: int, width: int, color_palette=None, object_color_map=None, max_colored_objects=None, fill_hole_area: int = 0):
+def _sam3_outputs_to_binary_mask(outputs, height: int, width: int, color_palette=None, object_color_map=None, max_colored_objects=None,
+                                 fill_hole_area: int = 0, keyword_index=None):
     if outputs is None or "out_binary_masks" not in outputs:
         return np.zeros((height, width, 3), dtype=np.uint8) if color_palette is not None else np.zeros((height, width), dtype=np.bool_)
     masks = _to_numpy(outputs["out_binary_masks"])
@@ -128,22 +131,23 @@ def _sam3_outputs_to_binary_mask(outputs, height: int, width: int, color_palette
     if obj_ids.shape[0] != masks.shape[0]:
         obj_ids = np.arange(masks.shape[0], dtype=np.int64)
     object_color_map = object_color_map if object_color_map is not None else {}
-    obj_ids = obj_ids.astype(np.int64, copy=False)
+    # Each text prompt starts a new tracking run and may reuse the same numeric IDs.
+    # Preserve the ID across that prompt's frames and count palette slots across all prompts.
+    obj_ids = [int(i) if keyword_index is None else (keyword_index, int(i)) for i in obj_ids]
     max_colored_objects = len(color_palette) if color_palette is not None and max_colored_objects is None else max_colored_objects
     if max_colored_objects <= 0:
         return np.zeros((height, width, 3), dtype=np.uint8) if color_palette is not None else np.zeros((height, width), dtype=np.bool_)
-    new_indices = [i for i, obj_id in enumerate(obj_ids) if int(obj_id) not in object_color_map]
+    new_indices = [i for i, obj_id in enumerate(obj_ids) if obj_id not in object_color_map]
     slots = max_colored_objects - len(object_color_map)
     if slots > 0 and new_indices:
         areas = masks.reshape(masks.shape[0], -1).sum(axis=1)
         for idx in sorted(new_indices, key=lambda i: areas[i], reverse=True)[:slots]:
-            object_color_map[int(obj_ids[idx])] = color_palette[len(object_color_map)] if color_palette is not None else True
+            object_color_map[obj_ids[idx]] = color_palette[len(object_color_map)] if color_palette is not None else True
     if color_palette is None:
-        selected_masks = [mask for obj_id, mask in zip(obj_ids, masks) if int(obj_id) in object_color_map]
+        selected_masks = [mask for obj_id, mask in zip(obj_ids, masks) if obj_id in object_color_map]
         return np.any(selected_masks, axis=0) if selected_masks else np.zeros((height, width), dtype=np.bool_)
     colored_mask = np.zeros((height, width, 3), dtype=np.uint8)
     for obj_id, mask in zip(obj_ids, masks):
-        obj_id = int(obj_id)
         if obj_id not in object_color_map:
             continue
         if fill_hole_area > 0:
@@ -163,18 +167,25 @@ def resolve_sam3_grounding_batch_size(batch_size=None) -> int:
     return 4 if total_vram_gb >= 8 else 2
 
 
-def _encode_text_outputs(text_encoder, captions: list[str], device: torch.device):
-    masks, memories, embeds = [], [], []
-    if is_accelerator_device(device):
+def _encode_text_outputs(text_encoder, captions: list[str], device: torch.device, *, managed=False, cache=None):
+    if not managed and is_accelerator_device(device):
         text_encoder.to(device=device, dtype=torch.bfloat16)
-    for caption in captions:
+
+    def encode(batch):
         with torch.inference_mode(), _autocast_context():
-            text_attention_mask, text_memory, text_embeds = text_encoder([caption], device=device)
-        masks.append(text_attention_mask.detach().cpu())
-        memories.append(text_memory.detach().cpu())
-        embeds.append(text_embeds.detach().cpu())
-        del text_attention_mask, text_memory, text_embeds
-        _cleanup()
+            return [tuple(t.detach().cpu() for t in text_encoder(batch, device=device))]
+
+    if cache is not None:
+        # Keep each caption separate so all keywords share the two fixed
+        # visual and geometric prompts without changing the encoder batch.
+        outputs = cache.encode(encode, captions)
+    else:
+        outputs = []
+        for caption in captions:
+            outputs.extend(encode([caption]))
+            if not managed:
+                _cleanup()
+    masks, memories, embeds = zip(*outputs)
     return {
         "language_features": torch.cat(memories, dim=1),
         "language_mask": torch.cat(masks, dim=0),
@@ -230,12 +241,14 @@ def fill_sam3_binary_mask_holes(mask: np.ndarray, fill_hole_area: int):
     fill_hole_area = max(0, int(fill_hole_area))
     if fill_hole_area == 0 or not np.any(mask):
         return mask.astype(np.bool_, copy=False)
-    from .model.sam3_tracker_utils import fill_holes_in_mask_scores
+    # Match the tracker's 8-connected background test directly on the CPU
+    # mask. Avoid a full-frame torch comparison and reduction per component.
+    from scipy.ndimage import label
 
-    scores = torch.from_numpy(mask.astype(np.float32, copy=False))[None, None]
-    scores = scores * 2 - 1
-    filled = fill_holes_in_mask_scores(scores, max_area=fill_hole_area, fill_holes=True, remove_sprinkles=False)
-    return filled[0, 0].numpy() > 0
+    components, _ = label(mask <= 0.5, structure=np.ones((3, 3), dtype=bool))
+    foreground = np.bincount(components.ravel()) <= fill_hole_area
+    foreground[0] = True
+    return foreground[components]
 
 
 def _load_predictor(
@@ -345,7 +358,9 @@ def run_sam3_video(
     object_color_map = {}
 
     def merge_outputs(frame_index, outputs):
-        frame_mask = _sam3_outputs_to_binary_mask(outputs, height, width, color_palette=color_palette, object_color_map=object_color_map, max_colored_objects=max_colored_objects, fill_hole_area=fill_hole_area)
+        frame_mask = _sam3_outputs_to_binary_mask(outputs, height, width, color_palette=color_palette, object_color_map=object_color_map,
+                                                 max_colored_objects=max_colored_objects, fill_hole_area=fill_hole_area,
+                                                 keyword_index=keyword_index if colorize_objects else None)
         if colorize_objects:
             selector = frame_mask.any(axis=-1)
             dynamic_mask[frame_index][selector] = frame_mask[selector]

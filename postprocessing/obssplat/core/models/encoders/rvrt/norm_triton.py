@@ -407,6 +407,7 @@ def transformer_body(
     post: torch.Tensor | None,
     prepared: PreparedWindows | None = None,
     bf16_output: bool = False,
+    consume_inputs: bool = False,
 ) -> torch.Tensor | None:
     """Pipeline the eager inference blocks, or use the caller's ordinary body for other shapes.
 
@@ -416,7 +417,7 @@ def transformer_body(
     """
     from postprocessing.obssplat.core.models.encoders.rvrt import window_attn_triton
     from postprocessing.obssplat.core.models.encoders.rvrt.layers import window_size_for
-    from postprocessing.obssplat.core.models.encoders.rvrt.window_stack import window_stack
+    from postprocessing.obssplat.core.models.encoders.rvrt.window_stack import window_stack, window_stack_
 
     if not len(module.blocks) or not len(module.blocks[0].group.blocks):
         return None
@@ -433,6 +434,10 @@ def transformer_body(
     if prepared is None:
         prepared = prepare_windows(module, size)
     if prepared is not None:
+        if (consume_inputs and bf16_output and x.dtype == torch.bfloat16
+                and (input_delta is None or input_delta.dtype == x.dtype)):
+            window_stack_(x, input_delta, post, *prepared)
+            return x
         return window_stack(x, input_delta, post, *prepared, bf16_output)
     padded = any(s % win for s, win in zip(size, window, strict=True))
     base, delta = x, input_delta

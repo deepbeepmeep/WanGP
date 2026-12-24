@@ -24,14 +24,7 @@ def prepare_script(session, samples, check_cancelled):
         check_cancelled()
         with session.gpu.holding("voice-script"), session.turn.hold():
             check_cancelled()
-            temporary = ears.model is None
-            try:
-                ears.load()
-                check_cancelled()
-                result = ears.transcribe_words(path, check_cancelled)
-            finally:
-                if temporary:
-                    ears.release()
+            result = ears.transcribe_words(path, check_cancelled)
     check_cancelled()
     return delivery_script(result, samples)
 

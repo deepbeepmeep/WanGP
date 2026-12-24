@@ -1,0 +1,11 @@
+<!-- Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+  <g transform="rotate(45 16 16)">
+    <rect x="13" y="12" width="6" height="22" rx="2.4" fill="#222039" stroke="#90efd3" stroke-width="1.8"/>
+    <path d="M14 13h4v6h-4z" fill="#d4fff0"/>
+    <path d="M14 21h4m-4 9h4" stroke="#90efd3" stroke-width="1.6"/>
+  </g>
+  <path d="M22 1c1.6 6.5 2.5 7.4 9 9-6.5 1.6-7.4 2.5-9 9-1.6-6.5-2.5-7.4-9-9 6.5-1.6 7.4-2.5 9-9Z" fill="#ffc365" stroke="#ffe8a5" stroke-linejoin="round"/>
+  <path d="m22 5 1.3 3.7L27 10l-3.7 1.3L22 15l-1.3-3.7L17 10l3.7-1.3Z" fill="#fffdf3"/>
+  <path d="M7 1q.8 4.2 5 5Q7.8 6.8 7 11 6.2 6.8 2 6q4.2-.8 5-5Zm19 18q.8 4.2 5 5-4.2.8-5 5-.8-4.2-5-5 4.2-.8 5-5Z" fill="#90efd3"/>
+</svg>

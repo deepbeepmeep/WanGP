@@ -321,5 +321,29 @@ def warp_query(x, norm, rope, *, interleaved=False, rope_first=False, recycle=Fa
     return out, scales
 
 
+@triton.jit(do_not_specialize=["N", "H", "XB", "XT", "XH"], do_not_specialize_on_alignment=["N", "H", "XB", "XT", "XH"])
+def _paired_qk(X, ROPE, N, H, XB, XT, XH, D: tl.constexpr, BLOCK: tl.constexpr):
+    # One program owns whole heads, including both members of each pair.
+    # Q and K are adjacent in each token, with a gap for V between tokens.
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    batch = tl.program_id(1)
+    token = row // H
+    base = batch * XB + token * XT + (row % H) * XH
+    c = tl.arange(0, D)
+    ok = row < N
+    out = _rows(X, None, None, ROPE, None, base, token, ok, c, batch, 0, 0, D, 0, 0, 0, 0, 0.,
+                1, D // 2, D, D // 2, False, True, False, BLOCK, False, True, False, False, ROUND_COSINE=True)
+    tl.store(X + base[:, None] + c[None, :], out, ok[:, None])
+
+
+def paired_qk_(x, cosine, sine):
+    batch, tokens, heads, dim = x.shape
+    table = torch.stack((cosine, sine), dim=1)
+    block = 16
+    _paired_qk[(triton.cdiv(tokens * heads, block), batch)](
+        x, table, tokens * heads, heads, *x.stride()[:3], dim, block, num_warps=2, enable_fp_fusion=False)
+    torch.autograd.graph.increment_version(x)
+
+
 from shared.kernels.triton_compilation_log import install_triton_compilation_logger
 install_triton_compilation_logger()

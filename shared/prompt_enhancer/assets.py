@@ -137,7 +137,7 @@ QWEN35_VARIANT_SPECS = {
         "tie_word_embeddings": True,
     },
     QWEN38_VARIANT_9B: {
-        # Heretic ablation of the Qwen3.8 9B distill (Qwen3.5-9B architecture). It shares the
+        # Not offered in the UI (poor quality; ENGINE_QWEN38_9B). Heretic ablation of the Qwen3.8 9B distill (Qwen3.5-9B architecture). It shares the
         # Qwen3.5-9B tokenizer, config and vision tower; its GGUF embeds the MTP layer.
         "display_name": "Qwen3.8-9B Uncensored",
         "assets_dir_name": "Qwen3_5_9B_Abliterated",

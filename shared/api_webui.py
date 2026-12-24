@@ -365,6 +365,8 @@ class WebUIQueueProbe:
             if client_id in self._client_ids:
                 self._admitted_client_ids.add(client_id)
                 if client_id not in self._logged_admitted_client_ids:
+                    if getattr(self._job, "queue_admission", None) is not None:
+                        self._job.queue_admission.set()
                     print(f"WanGP API admitted client_id={client_id}")
                     self._logged_admitted_client_ids.add(client_id)
         if self._job.cancel_requested:

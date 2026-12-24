@@ -640,8 +640,110 @@
     font-size: 13px;
     font-weight: 600;
     white-space: nowrap;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 10px;
+}
+
+.chat__plugin-session > small {
+    order: 1;
+    flex: 0 0 100%;
+    font-weight: 400;
+    white-space: normal;
+}
+
+.chat__plugin-session > span {
+    flex: 1;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+}
+
+.chat__plugin-session > button {
+    flex: none;
+    padding: 3px 10px;
+    border: 1px solid currentColor;
+    border-radius: 6px;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+}
+
+.chat__pending {
+    position: relative;
+    z-index: 6;
+    flex: none;
+    font-size: 12.5px;
+    white-space: normal;
+}
+
+.chat > .chat__pending {
+    align-self: flex-end;
+    margin: 8px 16px 4px;
+}
+
+.chat__pending > button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 11px;
+    border: 1px solid var(--tool-border);
+    border-radius: 999px;
+    background: var(--chat-surface);
+    color: var(--user-text);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.chat__pending-list {
+    display: none;
+    position: absolute;
+    top: 100%;
+    right: 0;
+    width: min(340px, 78vw);
+    max-height: 320px;
+    overflow-y: auto;
+    font-weight: 400;
+    padding: 12px 14px;
+    border: 1px solid var(--tool-border);
+    border-radius: 12px;
+    background: var(--chat-surface);
+    color: var(--user-text);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+}
+
+.chat__pending:hover > .chat__pending-list,
+.chat__pending > button:focus-visible + .chat__pending-list,
+.chat__pending.is-open > .chat__pending-list {
+    display: block;
+}
+
+.chat__pending-list ol {
+    margin: 8px 0 0;
+    padding: 0;
+    list-style: none;
+}
+
+.chat__pending-list li + li {
+    margin-top: 9px;
+}
+
+.chat__pending-list b,
+.chat__pending-list small {
+    display: block;
+    overflow-wrap: anywhere;
+}
+
+.chat__pending-list b {
+    font-weight: 600;
+}
+
+.chat__pending-list small {
+    color: var(--muted-text);
+    font-size: 12px;
 }
 
 .chat__scroll {

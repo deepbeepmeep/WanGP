@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
@@ -20,10 +21,6 @@ from torch import nn, Tensor
 from torch.overrides import handle_torch_function, has_torch_function
 from typing_extensions import override
 
-try:
-    import xformers
-except ImportError:
-    xformers = None
 
 
 def inverse_sigmoid(x, eps=1e-3):
@@ -383,9 +380,7 @@ def multi_head_attention_forward(
 
     # convert mask to float
     if attn_mask is not None and attn_mask.dtype == torch.bool:
-        new_attn_mask = torch.zeros_like(attn_mask, dtype=q.dtype)
-        new_attn_mask.masked_fill_(attn_mask, float("-inf"))
-        attn_mask = new_attn_mask
+        attn_mask = torch.where(attn_mask, float("-inf"), q.new_zeros(()))
 
     # adjust dropout probability
     if not training:
@@ -440,6 +435,8 @@ def multi_head_attention_forward(
             attn_output.permute(2, 0, 1, 3).contiguous().view(bsz * tgt_len, embed_dim)
         )
     elif attn_type == AttentionType.Xformer:
+        import xformers.ops
+
         attn_output_weights = None
         assert not need_weights, "need_weights is not supported in efficient mode"
         attn_output = xformers.ops.memory_efficient_attention(
@@ -451,6 +448,8 @@ def multi_head_attention_forward(
         )
         attn_output = attn_output.permute(1, 0, 2, 3).reshape(bsz * tgt_len, embed_dim)
     elif attn_type == AttentionType.Sparse:
+        import xformers.ops
+
         attn_output_weights = None
         assert not need_weights, "need_weights is not supported in efficient mode"
         # Need to collapse heads and batch dimensions

@@ -12,6 +12,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import urllib.parse
 import uuid
 import zipfile
@@ -22,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from shared.utils.file_moves import write_synced
 from shared.utils.gallery_media import disambiguate_gallery_media_ids, gallery_media_ids
 from shared.utils.gallery_sources import MESH_EXTENSIONS, WORLD_EXTENSIONS
 from shared.utils.readable_paths import available_path, safe_name
@@ -32,6 +34,7 @@ CONTEXT_SCHEMA_VERSION = 1
 UI_JOURNAL_SCHEMA_VERSION = 1
 DEFAULT_SESSIONS_FOLDER = "deepy_sessions"
 SHARED_MEMORY_FOLDER = "_memory"  # Deepy Prime's notes kept across sessions (shared.deepy.memory), never a session's folder name
+PUBLICATIONS_FOLDER = "_publications"  # what Deepy Prime published (shared.deepy.publications), never a session's folder name either
 MONO_SESSION_POINTER_FILENAME = ".mono-session"
 UI_JOURNAL_FILENAME = "cards.jsonl"
 GALLERY_MEDIA_LINK = "link"
@@ -188,7 +191,7 @@ def _new_session_directory(root: Path, title: str) -> Path:
     name = safe_name(title)
     if _MONO_SESSION_DIR_RE.fullmatch(name):
         name = '_' + name
-    reserved = ['_exports', SHARED_MEMORY_FOLDER]
+    reserved = ['_exports', SHARED_MEMORY_FOLDER, PUBLICATIONS_FOLDER]
     for _directory, manifest in _session_manifests(root).values():
         reserved.extend(Path(path).name for path in manifest.get('previous_directories', []) if Path(path).parent == root)
     return available_path(root, name, reserved=reserved)
@@ -394,9 +397,18 @@ def _atomic_json(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        temporary.write_text(json.dumps(_json_safe(value), ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        write_synced(temporary, json.dumps(_json_safe(value), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))  # on disk before it replaces the previous version
         with _ROOT_LOCK:
-            os.replace(temporary, path)
+            # On Windows another reader (including a file indexer) can briefly
+            # deny replacement. Keep the last complete save until the rename works.
+            for attempt in range(5):
+                try:
+                    os.replace(temporary, path)
+                    break
+                except PermissionError as exc:
+                    if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 4:
+                        raise
+                    time.sleep(.01 * 2 ** attempt)
     finally:
         if temporary.exists():
             temporary.unlink()
@@ -1328,6 +1340,7 @@ def load_session(session, storage_id: str, deepy_type: str) -> dict[str, Any]:
     session.interruption_notice = str(chat.get("interruption_notice", "") or "")
     session.interruption_history = list(chat.get("interruption_history", []) or [])
     session.media_registry = list(context.get("media", []) or [])
+    session.mask_selections = {}
     from shared.deepy.media_links import restore_media_links
 
     restore_media_links(session.chat_transcript, replay_commands, session.media_registry)
@@ -1345,6 +1358,7 @@ def load_session(session, storage_id: str, deepy_type: str) -> dict[str, Any]:
     session.rendered_token_ids = []
     session.rendered_messages_len = 0
     session.runtime_snapshot = None
+    session.clock_note_at = None
     session.paused_runtime_snapshot = None
     session.pending_action_replay = pending_action
     session.pending_action_replay_messages = copy.deepcopy(session.messages) if pending_action is not None else []

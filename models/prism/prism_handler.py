@@ -58,7 +58,7 @@ class family_handler:
             'fps': 24, 'frames_minimum': 49, 'frames_steps': 4, 'frames_selection_maximum': 289, 'sliding_window': False, 'video_continuation': False,
             'image_prompt_types_allowed': 'S', 'i2v_class': True, 'capability_overrides': {'text_to_video': False}, 'lora_multiplier_phases': 3,
             'guidance_max_phases': 3, 'embedded_guidance': False, 'inference_steps': True, 'flow_shift': True, 'profiles_dir': ['wan_2_2'],
-            'tiny_vae_architecture': 't2v', 'compile': False, 'vae_block_size': 16,
+            'tiny_vae_architecture': 't2v', 'vae_block_size': 16,
             'resolution_budget': '2048x2048',
             'sample_solvers': [('Euler', 'euler'), ('LightX2V With Audio Substeps', 'lightx2v')],
             'alt_prompt': {'label': 'Audio Prompt (Optional)', 'name': 'Audio Prompt', 'lines': 3},

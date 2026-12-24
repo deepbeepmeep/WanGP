@@ -818,7 +818,7 @@ def _describe_llm_features(features: dict, kv_cache_int8: bool, speculative: str
         from shared.deepy.config import describe_deepy_kv_cache_quantization
         from shared.llm_engines.lmgp.layers.kv_formats import parse_layout
         layout = parse_layout(kv_cache_layout or "int8")
-        exact = f" with INT8 sink and last {layout.recent_tokens} tokens" if layout.overlay else ""
+        exact = f" with INT8 sink and last {layout.recent_tokens} tokens{', kept at rewind points' if layout.rewind_windows else ''}" if layout.overlay else ""
         parts.append(f"{describe_deepy_kv_cache_quantization(layout.value)} KV cache{exact}" + (" (Triton paged attention)" if features["triton"] else " (dequantized attention)"))
     else:
         parts.append(item("FlashAttention 2", features["flash"], features["flash_reason"]))

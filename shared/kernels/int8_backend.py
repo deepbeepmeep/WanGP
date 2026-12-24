@@ -39,8 +39,6 @@ _sm120_cutlass = False
 _original_forward = None
 _ops_registered = False
 _fusion_logged = False
-_compile_cache_root = None
-_compile_cache_backend = None
 _kitchen_triton = None  # Triton INT8 kernels for the layers the Kitchen GEMM cannot take, when Kitchen is the backend
 _rotated_triton = None  # fused ConvRot Triton kernels for large inputs (Triton backend, or Kitchen's Triton route)
 _column_triton = None  # the same kernels' quantizer writing in place into a ColumnInput, when WGPKernels is the backend
@@ -48,29 +46,9 @@ _blockwise_triton = None
 _blockwise_required = False
 _kitchen_dlpack_export = None  # (Kitchen module, its own DLPack exporter, its own Hadamard builder) while WanGP's replace them
 _prepared_capture_streams = set()
-# Bump when changes to INT8 custom operators invalidate compiled graphs.
-_COMPILE_CACHE_VERSION = 4
 # Includes row quantization, a possible INT32 GEMM result, and a temporary output.
 # Never allocate an activation-sized quantization buffer for a whole video.
 _SCRATCH_BYTES = 16 * 1024 * 1024
-
-
-def prepare_compile_cache(enabled):
-    """Isolate compiled graphs by resolved backend; leave eager runs untouched."""
-    global _compile_cache_root, _compile_cache_backend
-    if not enabled or _compile_cache_backend == _backend:
-        return
-    from torch._inductor.runtime.runtime_utils import cache_dir
-
-    if _compile_cache_root is None:
-        _compile_cache_root = cache_dir()
-    path = os.path.join(_compile_cache_root, f"wangp_int8_v{_COMPILE_CACHE_VERSION}", _backend)
-    os.makedirs(path, exist_ok=True)
-    # Reset in-memory graphs as well when switching backends in the same process.
-    torch.compiler.reset()
-    os.environ["TORCHINDUCTOR_CACHE_DIR"] = path
-    _compile_cache_backend = _backend
-    print(f"[INT8] Compile Cache: {_backend} (v{_COMPILE_CACHE_VERSION}).")
 
 
 def _export_dlpack(tensor):
@@ -1230,6 +1208,24 @@ class _WgpRowProjection:
             if into is not None:
                 offload._row_store_at(into, value, counter, first, step)
 
+    @staticmethod
+    def loop_projection(module):
+        """One moving slice of the output channels, reused for all row chunks of a head group."""
+        from .row_loop_triton import copy_rows_at
+        weight = module.qweight
+        data = weight._data
+        scale = _weight_scale(weight, data.shape[0], data.device)
+        if module.bias is not None or not scale.is_contiguous() or scale.shape[0] != data.shape[0]:
+            return None
+        key = _WgpRowProjection.key(module)
+
+        def stage(counter, width):
+            part = copy_rows_at(data, counter, 0, width, width)
+            scales = copy_rows_at(scale.view(len(data), -1), counter, 0, width, width).view(width, *scale.shape[1:])
+            return lambda prepared, start, stop: _wgp.linear_prepared(prepared.prepared[key], part[start:stop], scales[start:stop], None)
+
+        return stage
+
     rows_into = True  # rows() writes into a given output (offload.linear_rows(..., out=))
 
     @staticmethod
@@ -1323,19 +1319,26 @@ class ColumnInput:
         pieces = [q[max(first, start) - start:min(last, stop) - start] for start, stop, q in self.parts if start < last and stop > first]
         return pieces[0] if len(pieces) == 1 else torch.cat(pieces)
 
-    def append(self, x_list):
+    def loop_columns(self):
+        """Columns writable with a CUDA graph loop counter, in multiples of unit."""
+        return self if self.quantizer is not None and self.loras is None and self.parts is None else None
+
+    def allocate(self, device, dtype):
+        if self.parts is not None:
+            first, stop, _ = self.parts[1]
+            self.parts[1] = (first, stop, torch.empty((stop - first, self.module.in_features), dtype=torch.int8, device=device))
+        elif self.q is None:
+            self.q = torch.empty((self.rows, self.module.in_features), dtype=torch.int8, device=device)
+        self.scale = torch.empty((self.rows, self.module.in_features // self.block), dtype=torch.float32, device=device)
+        self.wide = {(start, stop): torch.empty((stop - start, self.module.in_features), dtype=dtype, device=device) for start, stop in self.wide}
+
+    def append(self, x_list, counter=None, step=0):
         """The next columns, (..., columns) in 16 bits, handed off in x_list."""
         x = x_list[0]
         x_list.clear()
         x = x.reshape(self.rows, -1)
         if self.scale is None:
-            if self.parts is not None:
-                first, stop, _ = self.parts[1]
-                self.parts[1] = (first, stop, torch.empty((stop - first, self.module.in_features), dtype=torch.int8, device=x.device))
-            elif self.q is None:
-                self.q = torch.empty((self.rows, self.module.in_features), dtype=torch.int8, device=x.device)
-            self.scale = torch.empty((self.rows, self.module.in_features // self.block), dtype=torch.float32, device=x.device)
-            self.wide = {(start, stop): x.new_empty((stop - start, self.module.in_features)) for start, stop in self.wide}
+            self.allocate(x.device, x.dtype)
         if self.loras is not None:
             self.loras.append(x)
         if self.carry is not None:  # one quantization per range: fewer kernels than the waiting columns on their own
@@ -1345,14 +1348,18 @@ class ColumnInput:
             first, last = self.done, self.done + ready
             for start, stop, kept in self.parts or [(0, self.rows, self.q)]:  # each part of the kept rows quantized on its own (rows are independent)
                 if self.quantizer is not None:
-                    self.quantizer.quantize_columns(x[start:stop, :ready], kept, self.scale[start:stop], first, self.group, self.block)
+                    self.quantizer.quantize_columns(x[start:stop, :ready], kept, self.scale[start:stop], first, self.group, self.block, counter, step)
                 else:
                     q, scale = _wgp.quantize_blocks(_wgp_aligned(x[start:stop, :ready]), self.group)
                     kept.view(torch.int64)[:, first // 8:last // 8].copy_(q.view(torch.int64))  # by 8 bytes: a third faster than the copy of single bytes
                     self.scale[start:stop, first // 128:last // 128].copy_(scale)
                     del q, scale
             for (start, stop), wide in self.wide.items():
-                wide[:, first:last].copy_(x[start:stop, :ready])
+                if counter is None:
+                    wide[:, first:last].copy_(x[start:stop, :ready])
+                else:
+                    from .row_loop_triton import store_columns_at
+                    store_columns_at(wide, x[start:stop, :ready], counter, first, step)
             self.done = last
         if ready < x.shape[1]:
             self.carry = x[:, ready:].clone()

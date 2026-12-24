@@ -30,6 +30,7 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--save-quantized", action="store_true", help="Save a quantized version of the current model")
     add("--convrot", action="store_true", help="Save INT8 ConvRot instead of Quanto INT8 (requires --save-quantized)")
     add("--test", action="store_true", help="Load the model and exit generation immediately")
+    add("--paused", action="store_true", help="Start with the queue reloaded from the last session paused: arrange it, then click Resume")
     add("--preload", type=str, default="0", help="Megabytes of each model to preload in VRAM, at least (initial budget for dynamic profiles 1/3; overrides the Configuration preload of every kind of output)")
     add("--multiple-images", action="store_true", help="Allow inputting multiple images with image to video")
     add("--loras", type=str, default="", help="Root folder for LoRAs (default: loras)")
@@ -53,7 +54,7 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--server-port", type=str, default=0, help="Server port")
     add("--theme", type=str, default="", help="set UI Theme")
     add("--perc-reserved-mem-max", type=float, default=0, help="Share of RAM that pinning may lock, as a fraction, e.g. 0.4 (default: the Configuration setting, else 0.4 on Windows and 0.6 on Linux)")
-    add("--offload-diagnostics", action="store_true", help="Report model offloading and CUDA graphs, and warn about CPU or CUDA tensor reference cycles at model release. Reports go to <outputs>/offload_diagnostics.")
+    add("--offload-diagnostics", action="store_true", help="Report model offloading and CUDA graphs. Warn about eager allocations beside idle graph memory with VMM and CPU or CUDA tensor reference cycles at model release. Reports go to <outputs>/offload_diagnostics.")
     # Development tools, not listed: reports of the VRAM alive at each phase's peak (allocations of MIN_MB and more) after each generation in
     # <outputs>/vram_debug, and of where the RAM goes (MIN_MB 16 when omitted) after each generation and model release in <outputs>/ram_debug
     add("--vram-debug", type=float, default=0, metavar="MIN_MB", help=argparse.SUPPRESS)
@@ -81,12 +82,13 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--vace-1-3B", action="store_true", help=argparse.SUPPRESS)
     add("--i2v-1-3B", action="store_true", help=argparse.SUPPRESS)
     add("--i2v-14B", action="store_true", help=argparse.SUPPRESS)
-    add("--compile", action="store_true", help="Enable pytorch compilation")
+    add("--compile", action="store_true", help="Use CUDA graphs whatever the configuration says")
     add("--listen", action="store_true", help="Server accessible on local network")
     add("--attention", type=str, default="", help="attention mode")
     add("--vae-config", type=str, default="", help="vae config mode")
     add("--process", type=str, default="", help="Process a saved queue (.zip) or settings file (.json) without launching the web UI")
     add("--offline", action="store_true", help="Never download anything: use only the files already on this computer; a missing file stops the operation with an error")
+    add("--no-deepy-scheduler", action="store_true", help="Do not run Deepy's scheduled jobs in this WanGP (another one using the same Deepy sessions folder can run them)")
     add("--deepy-server", action="store_true", help="Serve the Deepy chat and media galleries without the Gradio UI")
     from shared.authentication import add_arguments
     add_arguments(parser)

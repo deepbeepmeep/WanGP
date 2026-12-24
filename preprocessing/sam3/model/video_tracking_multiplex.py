@@ -1,3 +1,4 @@
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from collections import defaultdict
 
 """
@@ -9,6 +10,7 @@ This file extends the base video tracking with prompt functionality to add:
 """
 
 import logging
+from .graph import run_stage
 from copy import deepcopy
 
 try:
@@ -41,7 +43,7 @@ from ..model.sam3_tracker_utils import (
 from ..sam.mask_decoder import MaskDecoder
 from ..sam.prompt_encoder import PositionEmbeddingRandom, PromptEncoder
 from ..sam.transformer import TwoWayTransformer
-from timm.layers import trunc_normal_
+from torch.nn.init import trunc_normal_
 
 
 # a large negative value as a placeholder score for missing objects
@@ -648,6 +650,31 @@ class VideoTrackingMultiplex(nn.Module):
         pix_feat_with_mem = pix_feat_with_mem.permute(1, 2, 0).view(B, C, H, W)
         return pix_feat_with_mem
 
+    def _interactive_masks(self, backbone_features, sam_point_coords, sam_point_labels, sam_mask_prompt,
+                           multimask_output, interactive_high_res_features):
+        sparse_embeddings, dense_embeddings = self.interactive_sam_prompt_encoder(
+            points=(sam_point_coords, sam_point_labels),
+            boxes=None,
+            masks=sam_mask_prompt,
+        )
+
+        # Clone image_pe and the outputs of sam_prompt_encoder
+        # to enable compilation
+        sparse_embeddings = self._maybe_clone(sparse_embeddings)
+        dense_embeddings = self._maybe_clone(dense_embeddings)
+        image_pe = self._maybe_clone(
+            self.interactive_sam_prompt_encoder.get_dense_pe()
+        )
+        return self.interactive_sam_mask_decoder(
+            image_embeddings=backbone_features,
+            image_pe=image_pe,
+            sparse_prompt_embeddings=sparse_embeddings,
+            dense_prompt_embeddings=dense_embeddings,
+            multimask_output=multimask_output,
+            repeat_image=True,
+            high_res_features=interactive_high_res_features,
+        )
+
     def _forward_sam_heads(
         self,
         backbone_features: torch.Tensor,
@@ -753,33 +780,16 @@ class VideoTrackingMultiplex(nn.Module):
                 # a learned `no_mask_embed` to indicate no mask input in this case).
                 sam_mask_prompt = None
 
-            sparse_embeddings, dense_embeddings = self.interactive_sam_prompt_encoder(
-                points=(sam_point_coords, sam_point_labels),
-                boxes=None,
-                masks=sam_mask_prompt,
+            # Point count changes the attention length. Bound the exact
+            # layouts we record instead of padding or evicting prior clicks.
+            low_res_multimasks, ious, sam_output_tokens, object_score_logits = run_stage(
+                self, backbone_features, sam_point_coords, sam_point_labels, sam_mask_prompt,
+                multimask_output, interactive_high_res_features, method="_interactive_masks",
+                enabled=sam_point_coords.size(0) == 1 and sam_point_coords.size(1) <= 4 and sam_mask_prompt is None,
             )
-
-            # Clone image_pe and the outputs of sam_prompt_encoder
-            # to enable compilation
-            sparse_embeddings = self._maybe_clone(sparse_embeddings)
-            dense_embeddings = self._maybe_clone(dense_embeddings)
-            image_pe = self._maybe_clone(
-                self.interactive_sam_prompt_encoder.get_dense_pe()
-            )
-            (
-                low_res_multimasks,
-                ious,
-                sam_output_tokens,
-                object_score_logits,
-            ) = self.interactive_sam_mask_decoder(
-                image_embeddings=backbone_features,
-                image_pe=image_pe,
-                sparse_prompt_embeddings=sparse_embeddings,
-                dense_prompt_embeddings=dense_embeddings,
-                multimask_output=multimask_output,
-                repeat_image=True,
-                high_res_features=interactive_high_res_features,
-            )
+            # The video state retains these scores while later frames replay.
+            ious = ious.clone()
+            object_score_logits = object_score_logits.clone()
 
         else:
             """
@@ -804,7 +814,9 @@ class VideoTrackingMultiplex(nn.Module):
 
             # Clone image_pe to enable compilation
             image_pe = self._maybe_clone(self.get_propagation_dense_pe())
-            out = self.sam_mask_decoder(
+            out = run_stage(
+                self.sam_mask_decoder,
+                enabled=backbone_features.size(0) == 1,
                 image_embeddings=backbone_features,
                 image_pe=image_pe,
                 high_res_features=propagation_high_res_features,
@@ -865,12 +877,13 @@ class VideoTrackingMultiplex(nn.Module):
                 ious = ious * stability_score
 
             best_iou_inds = torch.argmax(ious, dim=-1)
-            batch_inds = torch.arange(ious.shape[0], device=device)
-
-            low_res_masks = low_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
-            high_res_masks = high_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
+            # Select one channel per object without building a batch index.
+            best = best_iou_inds[:, None, None, None]
+            low_res_masks = low_res_multimasks.gather(1, best.expand_as(low_res_multimasks[:, :1]))
+            high_res_masks = high_res_multimasks.gather(1, best.expand_as(high_res_multimasks[:, :1]))
             if sam_output_tokens.size(1) > 1:
-                sam_output_token = sam_output_tokens[batch_inds, best_iou_inds]
+                tokens = best_iou_inds[:, None, None].expand_as(sam_output_tokens[:, :1])
+                sam_output_token = sam_output_tokens.gather(1, tokens).squeeze(1)
         else:
             if multimask_output and not is_interactive:
                 assert self.decode_mask_with_shared_tokens
@@ -1231,13 +1244,14 @@ class VideoTrackingMultiplex(nn.Module):
             if neck_k not in backbone_out:
                 continue
             neck_out = backbone_out[neck_k]
-            assert len(neck_out["backbone_fpn"]) == len(neck_out["vision_pos_enc"])
+            if neck_k != "interactive" or neck_out["vision_pos_enc"]:
+                assert len(neck_out["backbone_fpn"]) == len(neck_out["vision_pos_enc"])
             assert len(neck_out["backbone_fpn"]) >= self.num_feature_levels
 
             feature_maps = neck_out["backbone_fpn"][-self.num_feature_levels :]
             vision_pos_embeds = neck_out["vision_pos_enc"][-self.num_feature_levels :]
 
-            feat_sizes = [(x.shape[-2], x.shape[-1]) for x in vision_pos_embeds]
+            feat_sizes = [x.tensors.shape[-2:] for x in feature_maps]
             # flatten NxCxHxW to HWxNxC
             vision_feats = [x.tensors.flatten(2).permute(2, 0, 1) for x in feature_maps]
             vision_pos_embeds = [
@@ -1577,6 +1591,7 @@ class VideoTrackingMultiplex(nn.Module):
         prompt_mask = None  # For now, we always masks are zeros anyways
         prompt_pos_embed = torch.cat(to_cat_prompt_pos_embed, dim=0)
 
+        full = False
         if self.save_image_features:
             assert prompt_mask is None
             assert vision_mask is None
@@ -1587,7 +1602,12 @@ class VideoTrackingMultiplex(nn.Module):
             image_feat = torch.cat(to_cat_image_feat, dim=0)
             image_pos_embed = torch.cat(to_cat_image_pos_embed, dim=0)
 
-            encoder_out = self.transformer.encoder(
+            # The history grows on the first frames. Only the full window
+            # repeats throughout a clip and has a stable attention shape.
+            full = (B == 1 and image_feat.size(0) == H * W * self.num_maskmem
+                    and num_obj_ptr_tokens == self.max_obj_ptrs_in_encoder * self.multiplex_count)
+            encoder_out = run_stage(
+                self.transformer.encoder, enabled=full,
                 image=current_vision_feats[-1],
                 src=vision_feat,
                 memory_image=image_feat,
@@ -1611,7 +1631,9 @@ class VideoTrackingMultiplex(nn.Module):
             )
         # reshape the output (HW)BC => BCHW
         pix_feat_with_mem = encoder_out["memory"].permute(1, 2, 0).view(B, C, H, W)
-        return pix_feat_with_mem
+        # A younger graph's borrowed output cannot be kept across replay
+        # of the earlier propagation decoder that consumes it.
+        return pix_feat_with_mem.clone() if full else pix_feat_with_mem
 
     def _encode_new_memory(
         self,
@@ -2428,7 +2450,7 @@ class VideoTrackingMultiplex(nn.Module):
             current_out["maskmem_features"] = maskmem_features
             current_out["maskmem_pos_enc"] = maskmem_pos_enc
 
-        if self.save_image_features:
+        if self.save_image_features and propagation_vision_feats is not None:
             current_out["image_features"] = propagation_vision_feats[-1]
             current_out["image_pos_enc"] = propagation_vision_pos_embeds[-1]
 

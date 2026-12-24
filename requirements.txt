@@ -56,14 +56,12 @@ spacy
 opencv-python>=4.12.0.88
 ultralytics
 scipy
-pycocotools
 segment-anything
 pymatting  # alpha matting of the background remover
 decord; sys_platform == "win32"
 # Same files as PyPI's decord 0.6.0 Linux wheel, whose metadata wrongly declares Python 3.6 only
 decord @ https://github.com/deepbeepmeep/kernels/releases/download/decord/decord-0.6.0%2Bwheeltag-py3-none-manylinux2010_x86_64.whl ; sys_platform == "linux"
 timm
-iopath>=0.1.10
 taichi
 vector_quantize_pytorch==1.27.19 
 
@@ -120,6 +118,7 @@ munch
 kaldifst==1.9.0
 wetext==0.1.2
 markdown
+tzdata  # time zones of scheduled jobs on Windows
 apprise==1.12.0
 keyring==25.7.0
 # Optional / commented out

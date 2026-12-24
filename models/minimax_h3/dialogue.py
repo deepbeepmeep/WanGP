@@ -201,23 +201,6 @@ def build_h3_dialogue_prompt(turn: DialogueTurn, has_reference: bool) -> str:
     ))
 
 
-def load_dialogue_whisper() -> torch.nn.Module:
-    from shared.deepy.assets import whisper_model_name
-    from shared.deepy.transcription import load_whisper
-
-    model = load_whisper(whisper_model_name(), torch.device("cpu"))
-    alignment_heads = model.alignment_heads
-    del model._buffers["alignment_heads"]
-    object.__setattr__(model, "alignment_heads", alignment_heads)
-    for module in model.modules():
-        if isinstance(module, torch.nn.LayerNorm):
-            module._lock_dtype = torch.float32
-    model._offload_hooks = ["transcribe"]
-    model._model_dtype = torch.float16
-    model._budget = 0
-    return model.eval().requires_grad_(False)
-
-
 def _normalize_words(text: str) -> list[str]:
     normalized = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode().casefold()
     return re.findall(r"[a-z0-9]+(?:'[a-z0-9]+)?", normalized)
@@ -353,7 +336,10 @@ def generate_dialogue(pipeline, input_prompt: str, *, audio_guide=None, audio_gu
                       input_waveform_sample_rate=None, audio_prompt_type="", duration_seconds=None,
                       sampling_steps=20, seed=0, shift=12.0, callback=None, VAE_tile_size=None, fps=24,
                       sample_solver="euler", attention_sparsity=1.0, loras_slists=None, loras_selected=None,
-                      custom_settings=None, set_progress_status=None, verbose_level=0) -> dict | None:
+                      custom_settings=None, set_progress_status=None, verbose_level=0, offloadobj=None) -> dict | None:
+    from shared.deepy.assets import whisper_model_name
+    from shared.deepy.transcribers import transcriber
+
     turns = plan_dialogue(input_prompt, seed, duration_seconds)
     if not turns:
         raise ValueError("MiniMax H3 dialogue prompt produced no Speaker N segments")
@@ -430,14 +416,16 @@ def generate_dialogue(pipeline, input_prompt: str, *, audio_guide=None, audio_gu
             break
     if set_progress_status is not None:
         set_progress_status("Loading Whisper dialogue alignment")
-    whisper = pipeline.dialogue_whisper
+    if offloadobj is not None:
+        offloadobj.unload_all()  # the VRAM of the H3 models goes to Whisper
     aligned = []
-    for index, (turn, audio) in enumerate(generated):
-        pipeline._check_abort()
-        if set_progress_status is not None:
-            set_progress_status(f"Segment {index + 1}/{len(generated)} | Whisper dialogue alignment")
-        trimmed = trim_dialogue_surplus(whisper, audio, sample_rate, turn.text, turn.language_code, verbose=verbose_level > 1)
-        aligned.append(trimmed.detach().to(device="cpu", non_blocking=False))
+    with transcriber(whisper_model_name()) as whisper:
+        for index, (turn, audio) in enumerate(generated):
+            pipeline._check_abort()
+            if set_progress_status is not None:
+                set_progress_status(f"Segment {index + 1}/{len(generated)} | Whisper dialogue alignment")
+            trimmed = trim_dialogue_surplus(whisper, audio, sample_rate, turn.text, turn.language_code, verbose=verbose_level > 1)
+            aligned.append(trimmed.detach().to(device="cpu", non_blocking=False))
     pause = torch.zeros((aligned[0].shape[0], round(H3_DIALOGUE_PAUSE_SECONDS * sample_rate)), dtype=aligned[0].dtype, device="cpu")
     pieces = [piece for index, audio in enumerate(aligned) for piece in ((pause,) if index else ()) + (audio,)]
     output = torch.cat(pieces, dim=-1)
@@ -452,6 +440,6 @@ def generate_dialogue(pipeline, input_prompt: str, *, audio_guide=None, audio_gu
 
 __all__ = [
     "DialogueTurn", "H3_DIALOGUE_GENERATION", "H3_DIALOGUE_MAX_TOTAL_SECONDS", "H3_DIALOGUE_PROMPT_INFOS",
-    "build_h3_dialogue_prompt", "generate_dialogue", "is_dialogue_prompt", "load_dialogue_whisper",
+    "build_h3_dialogue_prompt", "generate_dialogue", "is_dialogue_prompt",
     "parse_dialogue_prompt", "plan_dialogue", "trim_dialogue_surplus",
 ]

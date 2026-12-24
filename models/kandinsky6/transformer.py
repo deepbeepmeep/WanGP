@@ -41,13 +41,13 @@ def _fused_kernels(x):
     return _fused is not None and x.is_cuda and kernel_policy.allow_approximate() and _fused.supported(x.device)
 
 
-def scale_shift_norm(x, scale, shift):
-    """(layer_norm(x.float()) * (scale + 1) + shift).to(x.dtype) for x (batch, tokens, dim), by chunks of tokens: same values as the
-    whole-tensor expression of upstream apply_scale_shift_norm with a bounded FP32 scratch."""
+def scale_shift_norm(x, scale, shift, dtype=None):
+    """(layer_norm(x.float()) * (scale + 1) + shift).to(dtype, x's by default) for x (batch, tokens, dim), by chunks of tokens: same
+    values as the whole-tensor expression of upstream apply_scale_shift_norm with a bounded FP32 scratch."""
     if _fused_kernels(x):
-        return _fused.scale_shift_norm(x, scale, shift)
+        return _fused.scale_shift_norm(x, scale, shift, dtype)
     scale, shift = scale.float().unsqueeze(1) + 1.0, shift.float().unsqueeze(1)
-    out = torch.empty_like(x)
+    out = torch.empty_like(x, dtype=dtype)
     for start, stop in _row_ranges(x):
         out[:, start:stop] = F.layer_norm(x[:, start:stop].float(), x.shape[-1:]).mul_(scale).add_(shift)
     return out
@@ -247,7 +247,7 @@ class OutLayer(nn.Module):
 
     def forward(self, x, grid_shape, time_embed):
         shift, scale = self.modulation(time_embed).chunk(2, dim=-1)
-        x = _project(self.out_layer, scale_shift_norm(x, scale, shift))
+        x = _project(self.out_layer, scale_shift_norm(x, scale, shift, torch.bfloat16))
         frames, height, width = grid_shape
         pT, pH, pW = self.patch_size
         x = x.view(x.shape[0], frames, height, width, -1, pT, pH, pW).permute(0, 1, 5, 2, 6, 3, 7, 4)

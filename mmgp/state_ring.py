@@ -150,10 +150,15 @@ class _Lane:
     and a stream of their own, apart from the staging ring of the weights, its copier and the transfer stream. Shared by the rings of the
     process (_acquire_lane), closed with the last of them (a quiet point)."""
 
-    def __init__(self, device):
-        self.up = offload._StagingRing(LANE_BYTES[0])
+    def __init__(self, device, balanced=False):
+        # Producer/consumer streams write every record back. Let a whole large
+        # record download without waiting for the copier to recycle its start.
+        up, down = (sum(LANE_BYTES) // 2,) * 2 if balanced else LANE_BYTES
+        # Smaller pieces pipeline the host copy with PCIe in both directions.
+        self.piece = LANE_PIECE // 2 if balanced else LANE_PIECE
+        self.up = offload._StagingRing(up)
         try:
-            self.down = offload._StagingRing(LANE_BYTES[1])
+            self.down = offload._StagingRing(down)
         except BaseException:
             self.up.close()
             raise
@@ -207,7 +212,7 @@ class _Lane:
         self.down.release(region, torch.cuda.Event())  # an event never recorded counts as completed: the region is free
 
 
-def _acquire_lane(device, budget):
+def _acquire_lane(device, budget, balanced=False):
     """The lane, made by its first user if the reserved RAM (budget, 0: none) and the driver allow it; None otherwise."""
     global _lane
     with _lane_guard:
@@ -215,7 +220,7 @@ def _acquire_lane(device, budget):
             if not pinned.fits(sum(LANE_BYTES), budget):
                 return None
             try:
-                _lane = _Lane(device)
+                _lane = _Lane(device, balanced)
             except (RuntimeError, MemoryError):
                 return None
         _lane.users += 1
@@ -292,6 +297,8 @@ class StateSnapshot:
 
 
 class StateRing:
+    pageable_only = False  # an opt-in of TensorStateStream, no per-record locks or staging buffers
+
     def __init__(self, blocks, device, manager=None, name="state", modules=None, model_id=None, entries=None, resident=False, minimal=False):
         """blocks: number of blocks whose state is stored (indices 0 .. blocks - 1, fetched in that order at each pass); modules: the
         blocks themselves (a ModuleList), whose forward then fetches their state; model_id / entries: their model and block entries in the
@@ -447,7 +454,7 @@ class StateRing:
             self.staging_count = self.count
             self.held, self.ready, self.slot_saving = [None] * self.count, [None] * self.count, [None] * self.count
         budget = getattr(self.manager, "max_reservable_memory", 0)
-        room = pinned.room(budget) - offload._pool.reserved() if budget > 0 else 0
+        room = pinned.room(budget) - offload._pool.reserved() if budget > 0 and not self.pageable_only else 0
         # with MMGP's staging ring, the pageable records cross it with their blocks' weights while MMGP streams them (fetch decides per block),
         # if a record fits in it with the largest block of the ring; the others cross the lane
         mmgp_ring = getattr(self.manager, "ring", None) if self.entries is not None and MMGP_STAGES_RECORDS and not self.minimal else None
@@ -496,6 +503,8 @@ class StateRing:
             if own_staging and room >= (len(locked) + self.staging_count) * self.record:
                 self._make_staging()
             lane = self._lane() if not mmgp_staging and self.copier is None else None
+            if self.pageable_only:  # an explicitly pageable tensor record always uses the lane, with no slots until prefetch
+                return
             tqdm.write(f"[mmgp] {self.name}: {self.locked_bytes / 2 ** 20:.0f} MB locked, {self.pageable_bytes / 2 ** 20:.0f} MB in pageable RAM "
                        + ("moved ahead with their blocks through MMGP's staging ring" + (", or through locked staging buffers" if self.copier else "") if mmgp_staging
                           else "moved ahead through locked staging buffers" if self.copier
@@ -526,7 +535,7 @@ class StateRing:
     def _lane(self):
         """The lane for the ring's pageable records (acquired at its first need), None if its RAM was refused."""
         if self.lane is None and not self.lane_refused:
-            self.lane = _acquire_lane(self.device, getattr(self.manager, "max_reservable_memory", 0))
+            self.lane = _acquire_lane(self.device, getattr(self.manager, "max_reservable_memory", 0), balanced=self.pageable_only)
             self.lane_refused = self.lane is None
         return self.lane
 
@@ -1117,10 +1126,11 @@ class StateRing:
         free = torch.cuda.Event()
         free.record(torch.cuda.current_stream())
         waits = [free] + ([self.slot_saving[slot]] if self.slot_saving[slot] is not None else [])
+        piece = self.lane.piece
         address, pieces = self.records[block][0].data_ptr(), []
         for index, first, end in self._ranges(block):
             target, offset = _flat(self.views[slot][index]), self.layout[index][2]
-            pieces += [(address + offset + start, min(end, start + LANE_PIECE) - start, target[start:min(end, start + LANE_PIECE)]) for start in range(first, end, LANE_PIECE)]
+            pieces += [(address + offset + start, min(end, start + piece) - start, target[start:min(end, start + piece)]) for start in range(first, end, piece)]
         self.pending[slot] = self.lane.upload(pieces, waits, self.ready[slot], self.writebacks.get(block))
         self.held[slot] = block
 
@@ -1309,10 +1319,10 @@ class StateRing:
             event = torch.cuda.Event()
             event.record(self.save_stream)
         elif lane is not None:
-            pieces = []
+            piece, pieces = lane.piece, []
             for index, first, end in self._ranges(block, (rows.start or 0, rows.stop)):
                 source, address = _flat(sources[index]), ram.data_ptr() + self.layout[index][2]
-                pieces += [(source[start:min(end, start + LANE_PIECE)], min(end, start + LANE_PIECE) - start, address + start) for start in range(first, end, LANE_PIECE)]
+                pieces += [(source[start:min(end, start + piece)], min(end, start + piece) - start, address + start) for start in range(first, end, piece)]
             event, future = lane.download(self.save_stream, pieces)
             if future is not None:
                 self.writebacks[block] = future
@@ -1524,8 +1534,9 @@ class TensorStateStream:
     Each record uses a minimal StateRing. The caller prefetches the next record while consuming the current one.
     All writes use one save stream and the same revision, event and pageable transfer paths as KV updates.
     """
-    def __init__(self, device, manager, name):
+    def __init__(self, device, manager, name, *, pageable=False):
         self.device, self.manager, self.name = device, manager, name
+        self.pageable = pageable
         self.uploads = getattr(manager, "transfer_stream", None)
         if self.uploads is None:
             self.uploads = torch.cuda.Stream(device)
@@ -1534,6 +1545,7 @@ class TensorStateStream:
 
     def new_record(self):
         record = _TensorRecord(1, self.device, self.manager, self.name, minimal=True)
+        record.pageable_only = self.pageable
         record.upload_stream = self.uploads
         record.save_stream = self.saves
         self.records.append(record)

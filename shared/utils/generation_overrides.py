@@ -6,14 +6,16 @@ import ast
 
 OVERRIDE_DEFAULTS = {"memory_profile": -1, "compilation": "", "attention_mode": "", "transformer_quantization": "", "text_encoder_quantization": ""}
 ATTENTION_MODE_ALIASES = {"sol": "sol3", "xformers": "sdpa", "radial": "auto"}  # removed attention modes that saved settings and API calls may still name
+COMPILATION_ALIASES = {"auto": "cudagraph", "transformer": "cudagraph"}  # removed compilation choices (transformer: PyTorch compilation)
 
 
 def resolve_aliases(values):
-    """The overrides with removed attention modes replaced by the mode that serves them."""
-    mode = values.get("attention_mode")
-    for alias, current in ATTENTION_MODE_ALIASES.items():
-        if mode == alias:
-            return {**values, "attention_mode": current}
+    """The overrides with removed attention modes and compilation choices replaced by the ones that serve them."""
+    for name, aliases in (("attention_mode", ATTENTION_MODE_ALIASES), ("compilation", COMPILATION_ALIASES)):
+        for alias, current in aliases.items():
+            if values.get(name) == alias:
+                values = {**values, name: current}
+                break
     return values
 
 

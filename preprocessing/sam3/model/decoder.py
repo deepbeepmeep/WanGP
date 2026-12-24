@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 """
@@ -17,7 +18,6 @@ from ..sam.rope import apply_rotary_enc, apply_rotary_enc_real, compute_axial_ci
 from ..sam.transformer import RoPEAttention
 from torch import nn, Tensor
 from torch.nn.attention import sdpa_kernel, SDPBackend
-from torchvision.ops.roi_align import RoIAlign
 
 from .act_ckpt_utils import activation_ckpt_wrapper
 from .box_ops import box_cxcywh_to_xyxy
@@ -29,6 +29,30 @@ from .model_misc import (
     inverse_sigmoid,
     MLP,
 )
+
+
+class BoxPositionMLP(MLP):
+    """Project the 1-D relative offsets for each query in parallel."""
+
+    def forward(self, x):
+        first, last = self.layers
+        if (self.training or not x.is_cuda or x.ndim != 4 or x.shape[-1] != 2 or x.size(0) > 4
+                or last.weight.device != x.device or not torch.is_autocast_enabled()):
+            return super().forward(x)
+        # A single large output GEMM changes the BF16 reduction order.
+        # Keep the short rows grouped by query, sharing the same weights.
+        hidden = torchF.relu(first(x), inplace=True).flatten(0, 1)
+        weights = last.weight.t().expand(hidden.size(0), -1, -1)
+        return torch.baddbmm(last.bias, hidden, weights).view(*x.shape[:-1], -1)
+
+
+def _text_attention_bias(padding, queries, heads):
+    """Broadcast the decoder's additive text padding over queries without a symbolic shape check."""
+    if padding is None:
+        return None
+    if padding.shape[0] == 1:
+        return padding.expand(queries, -1)
+    return padding.repeat_interleave(heads, dim=0)[:, None, :].expand(-1, queries, -1)
 
 
 class TransformerDecoderLayer(nn.Module):
@@ -152,7 +176,7 @@ class TransformerDecoderLayer(nn.Module):
                 self.with_pos_embed(tgt, tgt_query_pos),
                 memory_text,
                 memory_text,
-                key_padding_mask=text_attention_mask,
+                attn_mask=_text_attention_bias(text_attention_mask, tgt.shape[0], self.ca_text.num_heads),
                 need_weights=False,
             )[0]
             tgt.add_(tgt2)
@@ -275,25 +299,15 @@ class TransformerDecoder(nn.Module):
                 nheads = self.layers[0].cross_attn.num_heads
 
             n_input = 4 if boxRPB == "both" else 2
-            self.boxRPB_embed_x = MLP(n_input, d_model, nheads, 2)
-            self.boxRPB_embed_y = MLP(n_input, d_model, nheads, 2)
-            self.compilable_cord_cache = None
-            self.compilable_stored_size = None
-            self.coord_cache = {}
+            self.boxRPB_embed_x = BoxPositionMLP(n_input, d_model, nheads, 2)
+            self.boxRPB_embed_y = BoxPositionMLP(n_input, d_model, nheads, 2)
 
-            if resolution is not None and stride is not None:
-                feat_size = resolution // stride
-                coords_h, coords_w = self._get_coords(
-                    feat_size, feat_size, device="cuda"
-                )
-                self.compilable_cord_cache = (coords_h, coords_w)
-                self.compilable_stored_size = (feat_size, feat_size)
+        self.roi_pooler = None
+        if interaction_layer is not None:
+            # Importing torchvision.ops also loads TorchDynamo on some stacks.
+            from torchvision.ops.roi_align import RoIAlign
 
-        self.roi_pooler = (
-            RoIAlign(output_size=7, spatial_scale=1, sampling_ratio=-1, aligned=True)
-            if interaction_layer is not None
-            else None
-        )
+            self.roi_pooler = RoIAlign(output_size=7, spatial_scale=1, sampling_ratio=-1, aligned=True)
         if frozen:
             for p in self.parameters():
                 p.requires_grad_(False)
@@ -330,35 +344,19 @@ class TransformerDecoder(nn.Module):
 
     @staticmethod
     def _get_coords(H, W, device):
-        coords_h = torch.arange(0, H, device=device, dtype=torch.float32) / H
-        coords_w = torch.arange(0, W, device=device, dtype=torch.float32) / W
-        return coords_h, coords_w
+        # Keep the divisor on device. Division by a Python scalar can round
+        # differently (reciprocal multiplication) and change a tracked mask.
+        def axis(length):
+            grid = torch.arange(length + 1, device=device, dtype=torch.float32)
+            return grid[:-1] / grid[-1]
 
-    def _get_rpb_matrix(self, reference_boxes, feat_size):
+        return axis(H), axis(W)
+
+    def _get_rpb_matrix(self, reference_boxes, feat_size, coords):
         H, W = feat_size
         boxes_xyxy = box_cxcywh_to_xyxy(reference_boxes).transpose(0, 1)
         bs, num_queries, _ = boxes_xyxy.shape
-        if self.compilable_cord_cache is None:
-            self.compilable_cord_cache = self._get_coords(H, W, reference_boxes.device)
-            self.compilable_stored_size = (H, W)
-
-        if torch.compiler.is_dynamo_compiling() or self.compilable_stored_size == (
-            H,
-            W,
-        ):
-            # good, hitting the cache, will be compilable
-            coords_h, coords_w = self.compilable_cord_cache
-        else:
-            # cache miss, will create compilation issue
-            # In case we're not compiling, we'll still rely on the dict-based cache
-            if feat_size not in self.coord_cache:
-                self.coord_cache[feat_size] = self._get_coords(
-                    H, W, reference_boxes.device
-                )
-            coords_h, coords_w = self.coord_cache[feat_size]
-
-            assert coords_h.shape == (H,)
-            assert coords_w.shape == (W,)
+        coords_h, coords_w = coords
 
         deltas_y = coords_h.view(1, -1, 1) - boxes_xyxy.reshape(-1, 1, 4)[:, :, 1:4:2]
         deltas_y = deltas_y.view(bs, num_queries, -1, 2)
@@ -388,14 +386,11 @@ class TransformerDecoder(nn.Module):
 
         if self.training:
             assert self.use_act_checkpoint, "activation ckpt not enabled in decoder"
-        deltas_x = activation_ckpt_wrapper(self.boxRPB_embed_x)(
-            x=deltas_x,
-            act_ckpt_enable=self.training and self.use_act_checkpoint,
-        )  # bs, num_queries, W, n_heads
-        deltas_y = activation_ckpt_wrapper(self.boxRPB_embed_y)(
-            x=deltas_y,
-            act_ckpt_enable=self.training and self.use_act_checkpoint,
-        )  # bs, num_queries, H, n_heads
+            deltas_x = activation_ckpt_wrapper(self.boxRPB_embed_x)(x=deltas_x, act_ckpt_enable=True)
+            deltas_y = activation_ckpt_wrapper(self.boxRPB_embed_y)(x=deltas_y, act_ckpt_enable=True)
+        else:
+            deltas_x = self.boxRPB_embed_x(deltas_x)
+            deltas_y = self.boxRPB_embed_y(deltas_y)
 
         if not torch.compiler.is_dynamo_compiling():
             assert deltas_x.shape[:3] == (bs, num_queries, W)
@@ -438,6 +433,7 @@ class TransformerDecoder(nn.Module):
         obj_roi_memory_feat=None,
         obj_roi_memory_mask=None,
         box_head_trk=None,
+        feature_size=None,
     ):
         """
         Input:
@@ -493,6 +489,9 @@ class TransformerDecoder(nn.Module):
             intermediate_ref_boxes = None
 
         output = tgt
+        if text_attention_mask is not None and text_attention_mask.dtype == torch.bool:
+            # All decoder layers attend to the same padded text.
+            text_attention_mask = torch.where(text_attention_mask, float("-inf"), tgt.new_zeros(()))
         presence_out = None
         if self.presence_token is not None and is_instance_prompt is False:
             # expand to batch dim
@@ -505,6 +504,14 @@ class TransformerDecoder(nn.Module):
         out_norm = self.norm
         if is_instance_prompt and self.instance_norm is not None:
             out_norm = self.instance_norm
+
+        # Build the grid once per decoder invocation. It belongs to the
+        # captured computation and never outlives a graph or a session.
+        if self.boxRPB != "none" and reference_boxes is not None:
+            assert spatial_shapes.shape[0] == 1, "only single scale support implemented"
+            if feature_size is None:
+                feature_size = (spatial_shapes[0, 0], spatial_shapes[0, 1])
+            coords = self._get_coords(*feature_size, reference_boxes.device)
 
         for layer_idx, layer in enumerate(self.layers):
             reference_points_input = (
@@ -520,13 +527,7 @@ class TransformerDecoder(nn.Module):
             query_pos = self.ref_point_head(query_sine_embed)  # nq, bs, d_model
 
             if self.boxRPB != "none" and reference_boxes is not None:
-                assert spatial_shapes.shape[0] == 1, (
-                    "only single scale support implemented"
-                )
-                memory_mask = self._get_rpb_matrix(
-                    reference_boxes,
-                    (spatial_shapes[0, 0], spatial_shapes[0, 1]),
-                )
+                memory_mask = self._get_rpb_matrix(reference_boxes, feature_size, coords)
                 memory_mask = memory_mask.flatten(0, 1)  # (bs*n_heads, nq, H*W)
             if self.training:
                 assert self.use_act_checkpoint, (
@@ -1084,8 +1085,8 @@ class SimpleRoPEAttention(nn.Module):
         self.compute_cis = partial(compute_fn, dim=d_model // num_heads, theta=rope_theta)
         device = None
         self.freqs_cis = None
-        self.freqs_cis_real = None
-        self.freqs_cis_imag = None
+        self.register_buffer("freqs_cis_real", None, persistent=False)
+        self.register_buffer("freqs_cis_imag", None, persistent=False)
 
         self.use_fa3 = use_fa3
         self.use_rope_real = use_rope_real

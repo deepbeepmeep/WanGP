@@ -22,6 +22,7 @@ import collections
 import ctypes
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy
@@ -37,6 +38,28 @@ _by_kind = collections.Counter()
 _failures = {} # keep backing allocations alive after an unregister/synchronization failure
 _retired = [] # owners whose registrations collect() closes at the next quiet point
 _registrar = None
+CAPTURE_WAIT = 60.0 # seconds a quiet point waits for a CUDA graph capture of another thread to end before leaving its registrations for the next one
+
+
+def _capture_running():
+    """Whether a CUDA graph records on some thread. A device synchronization, which unlocking RAM needs, then fails and ends that capture
+    ("operation not permitted when stream is capturing"), whatever its mode; locking and unlocking RAM alone do not."""
+    from . import allocator, cuda_graphs
+    return allocator.capture_running() or cuda_graphs.capturing()
+
+
+def _synchronize(device=None):
+    """torch.cuda.synchronize once no CUDA graph records on another thread. False, with nothing synchronized, when this thread records
+    itself or the capture outlasts CAPTURE_WAIT."""
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    deadline = time.monotonic() + CAPTURE_WAIT
+    while _capture_running():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.002)
+    torch.cuda.synchronize(device)
+    return True
 
 
 class Registration:
@@ -61,7 +84,9 @@ class Registration:
                     _by_kind[self.kind] += self.size
             return error
 
-    def close(self):
+    def close(self, wait=True):
+        """Unlock the RAM once the GPU is done with it. While a CUDA graph records, it is left for the next quiet point (retired) instead:
+        from the capturing thread, from a finalizer (wait False: it may hold locks the capture needs) or when the capture outlasts the wait."""
         global total_bytes
         with self.guard:
             if not self.registered:
@@ -72,7 +97,9 @@ class Registration:
                 if self.is_finalizing():
                     raise RuntimeError("Python is shutting down")
                 with torch.cuda.device(self.device):
-                    torch.cuda.synchronize(self.device)
+                    if not wait and _capture_running() or not _synchronize(self.device):
+                        _retired.append(self)
+                        return False
                     error = torch.cuda.cudart().cudaHostUnregister(self.pointer)
                     if int(error) != 0:
                         raise RuntimeError(f"cudaHostUnregister returned {error}")
@@ -93,7 +120,7 @@ class Registration:
             return True
 
     def __del__(self):
-        self.close()
+        self.close(wait=False)
 
 
 class LockedRAM(numpy.ndarray):
@@ -217,10 +244,14 @@ def retire(tensor):
 
 
 def collect():
-    """A quiet point: the registrations retired since the last one close (waiting for the GPU once)."""
-    if _retired:
-        torch.cuda.synchronize()
+    """A quiet point: the registrations retired since the last one close (waiting for the GPU once). While a CUDA graph records on this thread,
+    or longer than CAPTURE_WAIT on another, they wait for the next one."""
+    if _retired and _synchronize():
+        retired = _retired[:]
         _retired.clear()
+        for item in retired:  # a registration left by a close during a capture (its owner may still hold it): unlocked now
+            if isinstance(item, Registration):
+                item.close(wait=False)
 
 
 class Buffer:

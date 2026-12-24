@@ -325,5 +325,6 @@ class Gallery:
         gen["current_gallery_source"] = VIDEO.id
         gen["selected_video_time"] = None
         self._session.media_registry.clear()
+        self._session.mask_selections = {}
         with self._session.turn_lock:
             self._session.pending_chat_media.clear()

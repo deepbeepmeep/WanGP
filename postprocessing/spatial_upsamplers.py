@@ -137,6 +137,7 @@ spatial_upsampler_handlers = [
     "postprocessing.flashvsr.wgp_bridge.FlashVSRBridge",
     "postprocessing.relayvsr.wgp_bridge.RelayVSRBridge",
     "postprocessing.kandinsky_sr.wgp_bridge.ImageSR",
+    "postprocessing.kandinsky_sr.wgp_bridge.ImageSRFlash",
     "postprocessing.unlimited_svg.wgp_bridge.UnlimitedSVGBridge",
     "postprocessing.seedvr2.wgp_bridge.SeedVR2Bridge",
     "postprocessing.pid.wgp_bridge.PiDBridge",

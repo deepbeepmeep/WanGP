@@ -1,6 +1,7 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from . import debug_bootstrap as _debug_bootstrap
@@ -29,11 +30,20 @@ ZERO_SYSTEM_PROMPT = load_zero_system_prompt()
 _PRIME_ONLY = "[Prime only] "
 
 
-def _read_prime_system_prompt() -> str:
+def _prime_sections() -> list[str]:
     try:
-        return PRIME_SYSTEM_PROMPT_PATH.read_text(encoding="utf-8").strip()
+        text = PRIME_SYSTEM_PROMPT_PATH.read_text(encoding="utf-8").strip()
     except FileNotFoundError as exc:
         raise FileNotFoundError(f"Deepy Prime system prompt file not found: {PRIME_SYSTEM_PROMPT_PATH}") from exc
+    # Even sections are always present. Odd sections move to the skill only when requested.
+    sections = re.split(r"\[Generation\](.*?)\[/Generation\]", text, flags=re.DOTALL)
+    if any("[Generation]" in s or "[/Generation]" in s for s in sections):
+        raise ValueError(f"Unpaired generation instructions in {PRIME_SYSTEM_PROMPT_PATH}")
+    return sections
+
+
+def _read_prime_system_prompt() -> str:
+    return "".join(_prime_sections())
 
 
 def load_prime_system_prompt() -> str:
@@ -45,7 +55,16 @@ def load_agent_instructions() -> str:
     return "\n\n".join(paragraph for paragraph in _read_prime_system_prompt().split("\n\n") if not paragraph.startswith(_PRIME_ONLY))
 
 
-PRIME_SYSTEM_PROMPT = load_prime_system_prompt()
+_sections = _prime_sections()
+PRIME_SYSTEM_PROMPT = "".join(_sections).replace(_PRIME_ONLY, "")
+GENERATION_SKILL_URI = "wangp://skills/media-generation"
+PRIME_GENERATION_GUIDE = "\n\n".join(s.strip().replace(_PRIME_ONLY, "") for s in _sections[1::2])
+PRIME_CHAT_PROMPT = re.sub(r"\n{3,}", "\n\n", "".join(_sections[::2]).replace(_PRIME_ONLY, "")).strip() + (
+    f'\n\nBefore choosing a model or template, generating, editing or postprocessing media, call mcp_resource(uri="{GENERATION_SKILL_URI}") '
+    'alone unless already in context. Wait for its result and follow next_call until complete. '
+    'Call the listed functions such as wangp_templates and wangp_generate directly, never as wangp_toolbox actions. '
+    "Ordinary chat and the plugin's own live controls need no skill."
+)
 
 
 def load_default_compaction_prompt() -> str:
@@ -72,6 +91,9 @@ __all__ = [
     "ZERO_SYSTEM_PROMPT",
     "ZERO_SYSTEM_PROMPT_PATH",
     "PRIME_SYSTEM_PROMPT",
+    "PRIME_CHAT_PROMPT",
+    "PRIME_GENERATION_GUIDE",
+    "GENERATION_SKILL_URI",
     "PRIME_SYSTEM_PROMPT_PATH",
     "load_default_compaction_prompt",
     "load_zero_system_prompt",

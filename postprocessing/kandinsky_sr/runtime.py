@@ -18,6 +18,7 @@ from models.kandinsky6.piflow import DXPolicy, policy_rollout, segment_schedule,
 from postprocessing.memory import minimal_vram
 from shared.utils import offload_registry
 from shared.utils.media_control import controlled_model_loading, loading_callback
+from . import flash
 from .transformer import SRTransformer, Interrupted
 
 # Reserved GiB measured on causal 1+4-frame encodes under MMGP profile 0.
@@ -34,6 +35,7 @@ DECODE_COSTS = {
 }
 
 CREATIVITY = {
+    1: (0.005, 0.015, 0.025, 0.035, 0.05, 0.07, 0.086, 0.10, 0.118),
     2: (0.07, 0.086, 0.118, 0.134, 0.15, 0.18, 0.21, 0.27, 0.30),
     4: (0.17, 0.1885, 0.207, 0.2255, 0.244, 0.278, 0.312, 0.346, 0.38),
 }
@@ -105,9 +107,9 @@ def denoise_video(model, latent, generator, aborted, progress=None, tile_label="
 
 
 class SRRuntime:
-    def __init__(self, video):
-        self.video = video
-        self.label = "Kandinsky Video SR 2.0" if video else "Kandinsky ImageSR 2.0"
+    def __init__(self, video, flash=False):
+        self.video, self.flash = video, flash
+        self.label = "Kandinsky Video SR 2.0" if video else f"Kandinsky ImageSR 2.0{' Flash' if flash else ''}"
         self.manager = self.loaded = None
 
     @controlled_model_loading
@@ -116,7 +118,7 @@ class SRRuntime:
             return
         self.release()
         with init_empty_weights(include_buffers=True):
-            dit = SRTransformer(self.video)
+            dit = flash.FlashTransformer() if self.flash else SRTransformer(self.video)
             if self.video:
                 from .video_vae import VideoKVAE
                 from .latent_upscaler import Kandinsky6SRLatentUpscaler
@@ -217,13 +219,16 @@ class SRRuntime:
                         pixels = transfer.from_ram(pixels, device)
                         pixels = F.interpolate(pixels, size=(1024, 1024), mode="bicubic", align_corners=False)
                         pixels = (pixels.clamp_(0, 1) * 2 - 1).to(torch.bfloat16)
-                        latents = self.vae.reg(self.vae.encoder(pixels)).float() * self.vae.scale_factor
+                        with torch.autocast(device.type, torch.bfloat16):  # FP32 norms, and the kernels of the shared autoencoder
+                            latents = self.vae.reg(self.vae.encoder(pixels))
+                        latents = latents.float() * self.vae.scale_factor
                         progress.advance()
                         progress.phase(f"{tile_label} - Denoising", len(self.dit.visual_transformer_blocks), "layers")
                         pred = self.dit(latents.permute(0, 2, 3, 1).unsqueeze(1), time, aborted, progress.advance)
                         corrected = latents - time * pred[:, 0].permute(0, 3, 1, 2).float()
                         progress.phase(f"{tile_label} - Decoding Image", 1, "tiles")
-                        rgb = self.vae.decoder((corrected / self.vae.scale_factor).to(torch.bfloat16))[0]
+                        with torch.autocast(device.type, torch.bfloat16):
+                            rgb = self.vae.decoder((corrected / self.vae.scale_factor).to(torch.bfloat16))[0]
                         if direct:
                             pixels = rgb[:, : output_size[0], : output_size[1]].float().add_(1).mul_(0.5).clamp_(0, 1)
                             output = pixels.mul_(255).round_().byte().cpu().unsqueeze(1)
@@ -418,6 +423,10 @@ class SRRuntime:
         try:
             if self.video:
                 return self._video(sample, scale, seed, abort_callback, progress_callback, vae_config)
+            if self.flash:
+                with closing(_SRProgress(progress_callback)) as progress:
+                    device, time = runtime.execution_device(self.dit), CREATIVITY[int(scale)][int(creativity)]
+                    return flash.upscale(self.dit, self.vae, sample[:, 0], int(scale), time, device, self.label, progress, abort_callback)
             return self._image(sample, int(scale), int(creativity), abort_callback, progress_callback)
         except Interrupted:
             return None

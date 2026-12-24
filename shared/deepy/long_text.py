@@ -18,6 +18,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
+from shared.utils.file_moves import write_synced
 from shared.deepy.config import DEEPY_LONG_TEXT_TOOLS_EXPERIMENT
 
 
@@ -338,7 +339,7 @@ def _atomic_write(target: Path, data: bytes, *, create_only: bool = False) -> No
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
     try:
-        temporary.write_bytes(data)
+        write_synced(temporary, data)  # on disk before it replaces the previous version
         if create_only:
             os.link(temporary, target)
         else:

@@ -573,10 +573,13 @@ def prefill_suffix_chunk(llm, seq: Sequence, chunk: list[int], processed: int, *
 
 
 def rewind_state_from_snapshot(snapshot):
-    """Keep immutable RAM state only. The token prefix and KV pages belong to the conversation."""
+    """Keep immutable RAM state only. The token prefix and KV pages belong to the conversation; the exact overlay too, except with a layout whose
+    rewind points keep their exact window (KVCacheLayout.rewind_windows)."""
     seq = snapshot["sequence"]
     saved = snapshot.get("speculative_state")
+    overlay = snapshot.get("kv_overlay")
     return {
+        "kv_overlay": overlay if overlay is not None and overlay["rewind_windows"] else None,
         "context_id": snapshot["context_id"], "offset": len(seq["token_ids"]),
         "num_prompt_tokens": seq["num_prompt_tokens"], "num_cached_tokens": seq["num_cached_tokens"],
         "block_table": seq["block_table"], "linear_states": snapshot["linear_states"],
@@ -603,7 +606,8 @@ def _parked_rewind_prefix(parked, state):
         for key in ("key_cache", "value_cache"):
             prefix[key] = [None if layer is None else cache_prefix(layer, count) for layer in cache[key]]
         speculative = dict(speculative, mtp_cache=prefix)
-    return dict(parked, kv_tensors=kv, kv_overlay=None, linear_states=state["linear_states"],
+    # the exact overlay: the window the rewind point kept (rewind_windows), else the parked one, whose rows of the discarded future restore_rewind_state leaves to a refill
+    return dict(parked, kv_tensors=kv, kv_overlay=state.get("kv_overlay") or parked.get("kv_overlay"), linear_states=state["linear_states"],
                 position_states=state["position_states"], speculative_state=speculative)
 
 
@@ -1972,7 +1976,9 @@ class Qwen35AssistantRuntime:
         speculative_state = None
         if bool(getattr(self.model, "_prompt_enhancer_speculative_decoding", False)):
             speculative_state = runner.snapshot_speculative_rewind_state(seq.seq_id)
+        layout = runner.kv_layout
         return {
+            "kv_overlay": runner.snapshot_overlay(seq) if layout is not None and layout.rewind_windows else None,  # the exact window, rows a rewind would otherwise refill from the body
             "context_id": seq._assistant_context_id,
             "token_ids": [int(token_id) for token_id in seq.token_ids],
             "num_prompt_tokens": int(seq.num_prompt_tokens),
@@ -2044,9 +2050,12 @@ class Qwen35AssistantRuntime:
                 del block_manager.hash_to_block_id[tail.hash]
             tail.hash = -1
             tail.token_ids = []
-        # A quantized cache's rolling overlay may contain rows from the discarded
-        # future. The next pass refills it from the retained KV body, as on a prefix hit.
-        seq.ring_high = 0
+        # A quantized cache's rolling overlay may contain rows from the discarded future: the next pass refills them from the retained KV body, as on a prefix hit;
+        # the rows of the kept positions stay exact, those of the window the rewind point kept (rewind_windows) when it has one (a parked rewind restored it already).
+        if not states_loaded:
+            with torch.inference_mode():
+                runner.restore_overlay(seq, snapshot.get("kv_overlay"))
+        runner.rewind_overlay(seq, len(token_ids))
         if not states_loaded:
             with torch.inference_mode():
                 for module, saved_state in zip(linear_modules, linear_states):

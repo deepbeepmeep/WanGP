@@ -402,7 +402,7 @@ def grouped_attention(q: torch.Tensor, module, context, softmax_scale: float, bl
     mixed_grouped_partials_kernel[(context_lens.numel(), kv_heads, query_blocks * splits)](
         q.view(torch.int16) if bits else q, k_cache, v_cache, module.k_scale, module.v_scale, k_min, v_min, *overlay, context.block_tables, context_lens, base, ring, partial, maximum, denominator,
         queries_per_sequence, q.shape[1], kv_heads, head_dim, k_cache.shape[1], context.block_tables.shape[1], splits, block_m, 32, softmax_scale,
-        layout.k.bits, layout.k.asymmetric, layout.v.bits, layout.v.asymmetric, has_overlay, layout.sink_tokens(k_cache.shape[1]), max(layout.recent_tokens, 32),
+        layout.k.bits, layout.k.asymmetric, layout.v.bits, layout.v.asymmetric, has_overlay, layout.sink_tokens(k_cache.shape[1]), max(layout.slots, 32),
         Q_BITS=bits, GROUP=q.shape[1] // kv_heads, num_warps=num_warps, num_stages=num_stages)
     if bits:
         bf16_bits._q8_attention_reduce_kernel[(q.shape[0] * q.shape[1],)](partial, maximum, denominator, output.view(torch.int16), splits, head_dim, num_warps=4)
@@ -423,7 +423,7 @@ def prefill(q: torch.Tensor, module, context, softmax_scale: float, num_warps: i
         q, k_cache, v_cache, module.k_scale, module.v_scale, k_min, v_min, *overlay, context.block_tables, context.cu_seqlens_q, context.cu_seqlens_k, base, ring, output,
         q.stride(0), q.stride(1), context.block_tables.stride(0), output.stride(0), output.stride(1), softmax_scale,
         q.shape[1], k_cache.shape[2], q.shape[2], k_cache.shape[1], 32, 32,
-        layout.k.bits, layout.k.asymmetric, layout.v.bits, layout.v.asymmetric, has_overlay, layout.sink_tokens(k_cache.shape[1]), max(layout.recent_tokens, 32),
+        layout.k.bits, layout.k.asymmetric, layout.v.bits, layout.v.asymmetric, has_overlay, layout.sink_tokens(k_cache.shape[1]), max(layout.slots, 32),
         num_warps=num_warps, num_stages=num_stages)
     return output
 
@@ -443,7 +443,7 @@ def dense(module, context, dtype: torch.dtype, out: tuple[torch.Tensor, torch.Te
         out = tuple(torch.empty((capacity or int(context.cu_seqlens_k[-1]), kv_heads, head_dim), dtype=dtype, device=k_cache.device) for _ in range(2))
     for target, data, scale, minimum, rows, row_scale, fmt in ((out[0], k_cache, module.k_scale, k_min, overlay[0], overlay[2], layout.k), (out[1], module.v_cache, module.v_scale, v_min, overlay[1], overlay[3], layout.v)):
         dense_kernel[grid](data, scale, minimum, rows, row_scale, context.block_tables, context.cu_seqlens_k, base, ring, target, context.block_tables.shape[1], start, count,
-                           kv_heads, head_dim, page, 32, fmt.bits, fmt.asymmetric, has_overlay, layout.sink_tokens(page), max(layout.recent_tokens, 32), num_warps=4)
+                           kv_heads, head_dim, page, 32, fmt.bits, fmt.asymmetric, has_overlay, layout.sink_tokens(page), max(layout.slots, 32), num_warps=4)
     return out
 
 

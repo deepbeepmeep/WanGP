@@ -62,8 +62,10 @@ def plan(doc: dict[str, Any], resolve) -> dict[str, Any]:
     return {"clips": clips, "copy": copyable, "sound_untouched": layout_sound_untouched}
 
 
-def render(doc: dict[str, Any], resolve, out: str | Path, *, video_args: list[str] | Callable[[tuple[int, int]], list[str]] | None = None, audio_args: list[str] | None = None, progress=None) -> dict[str, Any]:
-    """Render the edit to `out`. resolve maps document paths to files. Returns the output facts and how it was made."""
+def render(doc: dict[str, Any], resolve, out: str | Path, *, video_args: list[str] | Callable[[tuple[int, int]], list[str]] | None = None, audio_args: list[str] | None = None, progress=None,
+           span: tuple[float, float] | None = None) -> dict[str, Any]:
+    """Render the edit to `out`. resolve maps document paths to files. span: (start_s, end_s), only that part of the edit, encoded as in the whole one
+    (transitions, sound measured on the whole mix, text, subtitles). Returns the output facts and how it was made."""
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     layout = plan(doc, resolve)
@@ -71,10 +73,11 @@ def render(doc: dict[str, Any], resolve, out: str | Path, *, video_args: list[st
     if not clips:
         raise ValueError("The edit has no shot with a take yet.")
     started = time.time()
-    if layout["copy"]:  # pictures are copied only from takes encoded alike: an x264 take and an NVENC one share a codec name, not their parameter sets
+    layout["copy"] = layout["copy"] and not doc["edit"].get("frame")  # a cropped export is encoded
+    if layout["copy"] and span is None:  # pictures are copied only from takes encoded alike: an x264 take and an NVENC one share a codec name, not their parameter sets
         from shared.utils.audio_video import video_stream_facts
         layout["copy"] = len({video_stream_facts(clip["path"])["encoding"] for clip in clips}) == 1
-    if layout["copy"]:
+    if layout["copy"] and span is None:
         with tempfile.TemporaryDirectory() as folder:
             listing = Path(folder) / "clips.txt"
             listing.write_text("".join(f"file '{Path(clip['path']).as_posix()}'\n" for clip in clips), encoding="utf-8")
@@ -90,7 +93,7 @@ def render(doc: dict[str, Any], resolve, out: str | Path, *, video_args: list[st
         _level_voices(doc, clips)
         measure = _encode_command(doc, clips, resolve, out, video_args or DEFAULT_VIDEO_ARGS, audio_args or DEFAULT_AUDIO_ARGS, measure=True)
         gain = None if layout["sound_untouched"] else _gain(-14.0 if doc["edit"].get("audio_mode") == "song" and not doc["edit"].get("audio_tracks") else -16.0, _loudness(measure, timeout=max(120.0, 5.0 * length))) if measure else 0.0  # a remake's sound alone stays at its own level
-        command = _encode_command(doc, clips, resolve, out, video_args or DEFAULT_VIDEO_ARGS, audio_args or DEFAULT_AUDIO_ARGS, gain_db=gain)
+        command = _encode_command(doc, clips, resolve, out, video_args or DEFAULT_VIDEO_ARGS, audio_args or DEFAULT_AUDIO_ARGS, gain_db=gain, span=span)
         _run_graph(command, timeout=max(300.0, 30.0 * length))  # an encode that stalls fails instead of blocking the director
         method = "single encode"
     info = media.probe(out)
@@ -238,8 +241,9 @@ def _atempo(speed: float) -> str:
     return ",".join([*halves, f"atempo={speed:g}"])
 
 
-def _encode_command(doc, clips, resolve, out, video_args, audio_args, gain_db: float = 0.0, measure: bool = False) -> list[str] | None:
-    """The single encode of the edit; measure=True: the command that measures its mixed sound alone (None without sound)."""
+def _encode_command(doc, clips, resolve, out, video_args, audio_args, gain_db: float = 0.0, measure: bool = False, span: tuple[float, float] | None = None) -> list[str] | None:
+    """The single encode of the edit; measure=True: the command that measures its mixed sound alone (None without sound). span: only that part is
+    encoded (the graph runs from the start, trimmed before the encoder)."""
     width, height, fps = _canvas(doc, clips)
     clips = _in_frames(clips, fps)
     offsets, overlaps, total = _places(clips)
@@ -271,7 +275,18 @@ def _encode_command(doc, clips, resolve, out, video_args, audio_args, gain_db: f
     audio_label = _audio_chain(doc, clips, resolve, inputs, filters, offsets, total, None if measure else gain_db)
     if measure:  # the sound alone: no picture is decoded or filtered
         return [media.ffmpeg(), *inputs, "-filter_complex", ";".join(filters[first_audio:] + [f"[{audio_label}]{MEASURE}[measured]"]), "-map", "[measured]", "-f", "null", "-"] if audio_label else None
+    ratio = model.frame_ratio(doc["edit"].get("frame"))
+    if ratio and abs(ratio - width / height) > 0.01:  # the export's shape, cropped from the middle of the picture; text cards are laid out on it
+        cropped = (width, int(width / ratio) // 2 * 2) if ratio > width / height else (int(height * ratio) // 2 * 2, height)
+        filters.append(f"[{label}]crop={cropped[0]}:{cropped[1]}[framed]")
+        label, (width, height) = "framed", cropped
     label = _overlays(doc, resolve, inputs, filters, label, width, height, fps, total)
+    if span:  # only that part: the graph runs from the edit's start, the encoder gets the part alone
+        filters.append(f"[{label}]trim=start={span[0]:.3f}:end={span[1]:.3f},setpts=PTS-STARTPTS[partv]")
+        label = "partv"
+        if audio_label:
+            filters.append(f"[{audio_label}]atrim=start={span[0]:.3f}:end={span[1]:.3f},asetpts=PTS-STARTPTS[parta]")
+            audio_label = "parta"
     command = [media.ffmpeg(), "-y", "-v", "error", *inputs, "-filter_complex", ";".join(filters), "-map", f"[{label}]"]
     if audio_label:
         command += ["-map", f"[{audio_label}]", *audio_args]
@@ -289,13 +304,18 @@ def _encode_command(doc, clips, resolve, out, video_args, audio_args, gain_db: f
         sung = model.checked_lyrics(doc) if model.on_the_song(doc) else None
         srt.write_text(dialogue_srt(clips, offsets, resolve) if sung is None else sung_srt(sung, float(doc["edit"].get("song_start_s") or 0.0), total), encoding="utf-8")
         subtitles = [{"path": str(srt), "language": LANGUAGES.get(str(doc["brief"].get("language") or "en")[:2].lower(), "und")}]
+    for index, item in enumerate(subtitles if span else []):  # the part's own cues, from its start
+        part = out.with_name(f"{out.stem}-{index}.srt")
+        cues = _srt_cues(resolve(item["path"]).read_text(encoding="utf-8"))
+        part.write_text(_srt([(max(start, span[0]) - span[0], min(end, span[1]) - span[0], text) for start, end, text in cues if end > span[0] and start < span[1]]), encoding="utf-8")
+        subtitles[index] = {**item, "path": str(part)}
     first_subtitle = inputs.count("-i")
     command[command.index("-filter_complex"):command.index("-filter_complex")] = [arg for item in subtitles for arg in ("-i", str(resolve(item["path"])))]
     for offset, item in enumerate(subtitles):
         command += ["-map", f"{first_subtitle + offset}:s", f"-metadata:s:s:{offset}", f"language={item.get('language', 'eng')}", f"-disposition:s:{offset}", "0"]  # the viewer turns them on
     if subtitles:
         command += ["-c:s", "mov_text" if out.suffix.lower() in (".mp4", ".mov", ".m4v") else "srt"]
-    return [*command, *(video_args((width, height)) if callable(video_args) else video_args), "-r", f"{fps:.6f}".rstrip("0").rstrip("."), "-t", f"{total:.3f}", "-movflags", "+faststart", str(out)]
+    return [*command, *(video_args((width, height)) if callable(video_args) else video_args), "-r", f"{fps:.6f}".rstrip("0").rstrip("."), "-t", f"{min(span[1], total) - span[0] if span else total:.3f}", "-movflags", "+faststart", str(out)]
 
 
 LANGUAGES = {"en": "eng", "fr": "fra", "de": "deu", "es": "spa", "it": "ita", "pt": "por", "nl": "nld", "ja": "jpn", "zh": "zho", "ko": "kor", "ru": "rus", "ar": "ara", "hi": "hin"}

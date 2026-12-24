@@ -4,13 +4,17 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from torchvision.ops import deform_conv2d
-from mmgp import runtime
+from mmgp import cuda_graphs, runtime
 from .swin import SwinTransformer, split_map
 from .common import check_abort
 
 
+UPSAMPLED_CHANNELS = 32  # channels of the decoder's output brought to the picture's size together
+
+
 def resize(x, reference):
-    return F.interpolate(x, size=reference.shape[-2:], mode='bilinear', align_corners=True)
+    # In FP32 explicitly: autocast's own cast is skipped while MMGP observes the operations (cuda_graphs.pooled)
+    return F.interpolate(x.float(), size=reference.shape[-2:], mode='bilinear', align_corners=True)
 
 
 def patches(x, reference):
@@ -134,11 +138,20 @@ class Decoder(nn.Module):
                 reference = features[level - 2]
                 value = resize(value, reference) + getattr(self, f'lateral_block{level}')(reference)
             check_abort()
-        value = resize(value, image)
-        return self.conv_out1(torch.cat((value, self.ipt_blk1(image)), dim=1))
+        # The upsampled features and the image's, joined in the dtype of the last convolution a few channels at a time: never whole in FP32
+        details = self.ipt_blk1(image)
+        joined = details.new_empty((len(details), value.shape[1] + details.shape[1], *details.shape[2:]))
+        for part, target in zip(value.split(UPSAMPLED_CHANNELS, dim=1), joined[:, :value.shape[1]].split(UPSAMPLED_CHANNELS, dim=1)):
+            target.copy_(resize(part, image))
+        joined[:, value.shape[1]:] = details
+        del value, details, part, target
+        return self.conv_out1(joined)
 
 
 class BiRefNet(nn.Module):
+    _cuda_graph_towers = ("bb.layers",)  # MMGP graphs a model that has towers of blocks: the backbone's stages, not the decoder's numbered layers
+    _offload_base_modules = ("decoder",)
+
     def __init__(self):
         super().__init__()
         self.bb = SwinTransformer()
@@ -146,8 +159,13 @@ class BiRefNet(nn.Module):
         self.decoder = Decoder()
 
     def forward(self, image):
-        features = self.bb(image)
-        small = self.bb(F.interpolate(image, scale_factor=.5, mode='bilinear', align_corners=True))
+        # Inside cuda_graphs.scope() the backbone, most of the network's kernels, replays a graph per scale. The rest never does: torchvision's
+        # deformable convolutions launch outside PyTorch's stream, a recording would miss them without an error.
+        features = cuda_graphs.run(self.bb, image, owner=self)
+        small = cuda_graphs.run(self.bb, F.interpolate(image, scale_factor=.5, mode='bilinear', align_corners=True), owner=self)
+        return cuda_graphs.pooled(self, self._decode, image, features, small)
+
+    def _decode(self, image, features, small):
         features = [torch.cat((full, resize(half, full)), dim=1) for full, half in zip(features, small)]
         del small
         context = torch.cat([resize(value, features[-1]) for value in features[:-1]] + [features[-1]], dim=1)

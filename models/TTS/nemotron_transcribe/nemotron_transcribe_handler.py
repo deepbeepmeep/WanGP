@@ -48,7 +48,7 @@ class family_handler:
         return {
             "group": FAMILY, "audio_only": True, "image_outputs": False, "sliding_window": False,
             "device_explicit": True, "dtype": "bf16", "auto_quantize": False, "lm_decoder": True, "no_model_swap": True, "profiles_dir": [ARCHITECTURE],
-            "no_negative_prompt": True, "inference_steps": False, "guidance_max_phases": 0, "temperature": False, "compile": False, "no_lora": True,
+            "no_negative_prompt": True, "inference_steps": False, "guidance_max_phases": 0, "temperature": False, "no_lora": True,
             "image_prompt_types_allowed": "", "any_audio_prompt": True,
             "guide_custom_choices": {"choices": [("Audio File", ""), ("Video File (Its Soundtrack)", "V")], "letters_filter": "V", "default": "", "label": "Recording",
                                      "audio_letters": {"": "A", "V": VIDEO_SOURCE}, "audio_letters_filter": "A" + VIDEO_SOURCE},  # the video is the Control Video

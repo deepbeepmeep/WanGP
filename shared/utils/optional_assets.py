@@ -5,7 +5,7 @@ import inspect
 
 def _builtin_entries():
     from shared.prompt_enhancer.assets import checkpoint_inventory as enhancer_inventory
-    from shared.deepy.assets import WHISPER_DOWNLOAD_DEFS
+    from shared.deepy.assets import NEMOTRON_ASR_DOWNLOAD_DEF, WHISPER_DOWNLOAD_DEFS
     from shared.tinyvae.decoder import REGISTRY
     from preprocessing.processors import depth_checkpoint_inventory, query_preprocessor_download_def
     from preprocessing.depth_anything_v3.assets import query_download_def as depth_v3
@@ -23,6 +23,7 @@ def _builtin_entries():
         yield {"family": "Deepy / Prompt Enhancer", **entry}
     for name, definition in WHISPER_DOWNLOAD_DEFS.items():
         yield {"family": "Audio Preprocessors", "name": "Whisper", "variant": name, "download_defs": [definition]}
+    yield {"family": "Audio Preprocessors", "name": "NVIDIA Unified ASR", "download_defs": [NEMOTRON_ASR_DOWNLOAD_DEF]}
     for entry in dwpose.query_checkpoint_inventory():
         yield {"family": "Video Preprocessors", **entry}
     for kind, label in [("scribble", "Scribble"), ("flow", "RAFT Optical Flow")]:

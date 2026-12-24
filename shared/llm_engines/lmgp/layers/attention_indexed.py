@@ -150,8 +150,9 @@ class IndexedAttention(Attention):
             return (data.view(*shape[:-1], scales.shape[-1], kvf.GROUP).float() * scales.float().unsqueeze(-1)).view(shape)
         return kvf.dequantize_heads(data, scales, None if minimum is None else minimum[pages, slots], fmt, torch.float32)
 
-    def _read_kv(self, positions, table, row, queries=None):
-        """queries: the positions of the queries of positions' rows (row rings: each query's exact range starts recent tokens before it)."""
+    def _read_kv(self, positions, table, row, queries=None, ring=None):
+        """queries: the positions of the queries of positions' rows (row rings: each query's exact range starts recent tokens before it); ring: the ring's floor
+        when it is not the pass's (a launch of a staged prompt pass, _staged)."""
         layout = self.kv_layout
         quantized = self.k_cache.dtype in (torch.int8, torch.uint8)
         page = self.k_cache.shape[1]
@@ -160,7 +161,7 @@ class IndexedAttention(Attention):
         values = self._read_rows(self.v_cache, self.v_scale, self.v_min, layout.v if quantized else None, pages, slots)
         if quantized and layout.overlay and self.k_overlay is not None and get_context().overlay_base is not None:
             context = get_context()
-            base, ring_start = context.overlay_base[row], context.ring_start[row]
+            base, ring_start = context.overlay_base[row], context.ring_start[row] if ring is None else ring[0]
             sink, recent = layout.sink_tokens(page), layout.slots
             if layout.ring_slots and queries is not None:  # as _select_kernel: the query's own start, the ring's floor at the lowest
                 ring_start = torch.maximum(ring_start, ((queries + 1 - layout.recent_tokens).clamp_min(sink) + kvf.TILE - 1) // kvf.TILE * kvf.TILE)[:, None]
@@ -179,10 +180,10 @@ class IndexedAttention(Attention):
         shape = data.shape
         return (data.view(*shape[:-1], scales.shape[-1], kvf.GROUP).float() * scales.float().unsqueeze(-1)).view(shape)
 
-    def _attend(self, q, positions, valid, table, row, query_positions=None):
-        """float32 q [queries, heads, dim]; [queries, heads * dim] attention over the rows of positions [queries, tokens] (query_positions [queries]: see _read_kv)."""
+    def _attend(self, q, positions, valid, table, row, query_positions=None, ring=None):
+        """float32 q [queries, heads, dim]; [queries, heads * dim] attention over the rows of positions [queries, tokens] (query_positions [queries], ring: see _read_kv)."""
         queries, groups = q.shape[0], self.num_heads // self.num_kv_heads
-        keys, values = self._read_kv(positions, table, row, query_positions)  # [queries, tokens, kv_heads, dim]
+        keys, values = self._read_kv(positions, table, row, query_positions, ring)  # [queries, tokens, kv_heads, dim]
         q = q.view(queries, self.num_kv_heads, groups, self.head_dim)
         scores = torch.matmul(q, keys.permute(0, 2, 3, 1)).mul_(self.scale)  # [queries, kv_heads, groups, tokens]
         keys = None
@@ -190,25 +191,50 @@ class IndexedAttention(Attention):
         output = torch.matmul(scores, values.permute(0, 2, 1, 3))  # [queries, kv_heads, groups, dim]
         return output.reshape(queries, -1)
 
+    def _staged(self, queries):
+        """A prompt pass longer than the ring keeps beside the exact keys of its rows (row rings: twice recent_tokens slots): stored a launch of LAUNCH_QUERIES rows at a
+        time, just before the launch attends, rather than whole before any row attends, so that the ring still holds the recent keys of every row of the launch when
+        it reads them, exact as decoding reads them. Whole, its rows before the last ring's worth read their recent keys from the body."""
+        layout = self.kv_layout
+        return (layout is not None and layout.overlay and bool(layout.ring_slots) and self.k_overlay is not None and get_context().overlay_base is not None
+                and queries > layout.slots - layout.recent_tokens)
+
+    def _store(self, k, v, context, rows):
+        """The keys and values of these rows of the pass into the cache."""
+        store_kvcache(k[rows], v[rows], self.k_cache, self.v_cache, context.slot_mapping[rows], self.k_scale, self.v_scale, use_triton_kv_cache=self.use_triton_kv_cache,
+                      k_min=self.k_min, v_min=self.v_min, k_overlay=self.k_overlay, v_overlay=self.v_overlay, k_overlay_scale=self.k_overlay_scale,
+                      v_overlay_scale=self.v_overlay_scale, overlay_mapping=None if context.overlay_mapping is None else context.overlay_mapping[rows], layout=self.kv_layout)
+
+    def _launch_rings(self, sequence, context):
+        """The floor of the ring for each launch of a staged pass once the launch's rows are stored (layout.ring_start of its last position), read by the launch in
+        place of the pass's: [launches, 1] on the device, computed once for the pass."""
+        layout, queries = self.kv_layout, sequence.shape[0]
+        last = torch.tensor([min(start + LAUNCH_QUERIES, queries) - 1 for start in range(0, queries, LAUNCH_QUERIES)], device=sequence.device)
+        start = (sequence[last] + 1 - layout.slots).clamp_min(layout.sink_tokens(self.k_cache.shape[1]))
+        return ((start + kvf.TILE - 1) // kvf.TILE * kvf.TILE).to(context.ring_start.dtype)[:, None]
+
     def forward_indexed(self, q, k, v, index_q, index_raw, cos, sin, sequence, k_norm):
         """float32 q [queries, heads, dim], k, v [queries, kv_heads, dim], index_q [queries, index_heads, index_dim] (normalized, rotated), index_raw [queries,
         index_dim], cos, sin [queries, rotary] and sequence, the positions in the cache [queries]. Writes the cache, returns [queries, heads * dim] in float32."""
         context = get_context()
         if self.k_cache.dtype not in (torch.int8, torch.uint8):
             k, v = k.to(self.k_cache.dtype), v.to(self.k_cache.dtype)
-        store_kvcache(k, v, self.k_cache, self.v_cache, context.slot_mapping, self.k_scale, self.v_scale, use_triton_kv_cache=self.use_triton_kv_cache,
-                      k_min=self.k_min, v_min=self.v_min, k_overlay=self.k_overlay, v_overlay=self.v_overlay, k_overlay_scale=self.k_overlay_scale,
-                      v_overlay_scale=self.v_overlay_scale, overlay_mapping=context.overlay_mapping, layout=self.kv_layout)
+        queries = q.shape[0]
+        staged = self._staged(queries)
+        if not staged:
+            self._store(k, v, context, slice(None))
         table = context.block_tables[0]
         self._append_index(index_raw, cos, sin, sequence, table, k_norm)
         positions, valid = self._selected_tokens(index_q, sequence, table)
-        queries = q.shape[0]
         if queries <= ATTENTION_ROWS:
             return self._attend(q, positions, valid, table, 0, sequence)
         outputs = q.new_empty(queries, self.num_heads * self.head_dim)
+        rings = self._launch_rings(sequence, context) if staged else None
         for start in range(0, queries, ATTENTION_ROWS):
             stop = start + ATTENTION_ROWS
-            outputs[start:stop] = self._attend(q[start:stop], positions[start:stop], valid[start:stop], table, 0, sequence[start:stop])
+            if staged and start % LAUNCH_QUERIES == 0:  # the rows of the next launch stored first, as in forward_fused
+                self._store(k, v, context, slice(start, start + LAUNCH_QUERIES))
+            outputs[start:stop] = self._attend(q[start:stop], positions[start:stop], valid[start:stop], table, 0, sequence[start:stop], rings[start // LAUNCH_QUERIES] if staged else None)
         return outputs
 
     def fused(self, x, *weights):
@@ -241,29 +267,36 @@ class IndexedAttention(Attention):
         ids, counts, table, base, ring = selection
         return fused_kernels.attend_selected(q, q_full, ids, counts, sequence, table, self, base, ring, precision=fused_kernels.SPLIT_BF16 if _DECODE_SPLIT and kernel_policy.allow_approximate() else fused_kernels.PRECISION)
 
-    def forward_fused(self, q, q_full, k, v, index_q, index_raw, cos, sin, sequence, k_norm):
+    def forward_fused(self, q, q_full, k, v, index_q, index_raw, cos, sin, sequence, k_norm, *, q_norm=None):
         """forward_indexed in the fused kernels: q, index_q float32 (normalized, rotated), k float32, v and index_raw in the dtype of the projections, the gate read from q_full [queries, heads, dim * 2].
-        Returns [queries, heads * dim] in BF16."""
+        For more than LAUNCH_QUERIES rows, q may be None with q_norm supplied to normalize one launch at a time. Returns [queries, heads * dim] in BF16."""
         context = get_context()
         if self.k_cache.dtype not in (torch.int8, torch.uint8):
             k, v = k.to(self.k_cache.dtype), v.to(self.k_cache.dtype)
-        store_kvcache(k, v, self.k_cache, self.v_cache, context.slot_mapping, self.k_scale, self.v_scale, use_triton_kv_cache=self.use_triton_kv_cache,
-                      k_min=self.k_min, v_min=self.v_min, k_overlay=self.k_overlay, v_overlay=self.v_overlay, k_overlay_scale=self.k_overlay_scale,
-                      v_overlay_scale=self.v_overlay_scale, overlay_mapping=context.overlay_mapping, layout=self.kv_layout)
+        queries = q_full.shape[0]
+        staged = self._staged(queries)
+        if not staged:
+            self._store(k, v, context, slice(None))
         table = context.block_tables[0]
         fused_kernels.append_index(index_raw, cos, sin, sequence, table, self.raw_ring, self.cos_ring, self.sin_ring, self.index_pool, k_norm, self.ratio, self.eps, real=context.real_rows)
         overlay = self.kv_layout is not None and self.kv_layout.overlay and self.k_overlay is not None and context.overlay_base is not None
         base, ring = (context.overlay_base[:1], context.ring_start[:1]) if overlay else (None, None)
         sink, recent = (self.kv_layout.sink_tokens(self.k_cache.shape[1]), self.kv_layout.recent_tokens if self.kv_layout.ring_slots else 0) if overlay else (0, 0)
-        queries = q.shape[0]
         if queries <= ATTENTION_ROWS:
             ids, counts = fused_kernels.select_blocks(index_q, self.index_pool, table, sequence, self.top_blocks, self.ratio, ring, sink, recent=recent)
             return fused_kernels.attend_selected(q, q_full, ids, counts, sequence, table, self, base, ring, precision=fused_kernels.SPLIT_BF16 if _DECODE_SPLIT and kernel_policy.allow_approximate() else fused_kernels.PRECISION)
-        outputs = q.new_empty(queries, self.num_heads * self.head_dim, dtype=torch.bfloat16)
+        outputs = q_full.new_empty(queries, self.num_heads * self.head_dim, dtype=torch.bfloat16)
         rows = LAUNCH_QUERIES if queries >= PROMPT_ROWS else ATTENTION_ROWS
         precision = fused_kernels.SPLIT_BF16 if queries >= PROMPT_ROWS and kernel_policy.allow_approximate() else fused_kernels.PRECISION  # what it adds is far below the BF16 rounding of the output
+        rings = self._launch_rings(sequence, context) if staged else None
         for start in range(0, queries, rows):
             stop = start + rows
+            if staged:  # (rows: LAUNCH_QUERIES)
+                self._store(k, v, context, slice(start, stop))
+                ring = rings[start // rows]
             ids, counts = fused_kernels.select_blocks(index_q[start:stop], self.index_pool, table, sequence[start:stop], self.top_blocks, self.ratio, ring, sink, recent=recent)
-            fused_kernels.attend_selected(q[start:stop], q_full[start:stop], ids, counts, sequence[start:stop], table, self, base, ring, precision=precision, chunks=1 if queries - start >= PROMPT_ROWS else None, output=outputs[start:stop])
+            query = q[start:stop] if q is not None else fused_kernels.norm_rope(
+                q_full[start:stop], q_norm, cos[start:stop], sin[start:stop], self.eps, self.num_heads, self.head_dim, self.head_dim * 2)
+            fused_kernels.attend_selected(query, q_full[start:stop], ids, counts, sequence[start:stop], table, self, base, ring, precision=precision, chunks=1 if queries - start >= PROMPT_ROWS else None, output=outputs[start:stop])
+            query = ids = counts = None
         return outputs

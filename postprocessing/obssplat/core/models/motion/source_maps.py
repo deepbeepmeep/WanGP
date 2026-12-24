@@ -22,6 +22,7 @@ def source_reference(payload, directions, indices, dt, valid, basis, vis_basis, 
     for d in range(2):
         index = indices[:, d]
         flow, coeff, vis, z, con, err = (x.index_select(0, index) for x in directions[6 * d : 6 * d + 6])
+        coeff, vis, z = coeff.float(), vis.float(), z.float()
         residual = torch.zeros_like(flow)
         for k in range(coeff.shape[-1]):
             residual = residual + basis[:, d, k, None, None, None] * coeff[..., k]
@@ -106,16 +107,16 @@ def _source(
     basis = tl.load(BASIS + s * K + k, k < K, 0.0)
     ap = (idx * AS0 + y * AS2 + x * AS3)[:, None] + k[None, :] * AS4
     for c in tl.static_range(2):
-        a = tl.load(A + ap + c * AS1, mask[:, None] & (k < K)[None, :], 0.0)
+        a = tl.load(A + ap + c * AS1, mask[:, None] & (k < K)[None, :], 0.0).to(tl.float32)
         residual = tl.sum(a * basis[None, :], axis=1)
         f = tl.load(F + idx * FS0 + c * FS1 + y * FS2 + x * FS3, mask, 0.0)
         disp = dt * f + residual
         tl.store(POS + i * 2 + c, 4.0 * ((x if c == 0 else y) + disp) + 1.5, mask)
     v = tl.arange(0, VKP)
     vp = (idx * VS0 + y * VS1 + x * VS2)[:, None] + v[None, :] * VS3
-    logits = tl.load(V + vp, mask[:, None] & (v < VK)[None, :], 0.0)
+    logits = tl.load(V + vp, mask[:, None] & (v < VK)[None, :], 0.0).to(tl.float32)
     lg = tl.sum(logits * tl.load(VB + s * VK + v, v < VK, 0.0)[None, :], 1)
-    z = tl.load(Z + idx * ZS0 + y * ZS1 + x * ZS2, mask, 0.0)
+    z = tl.load(Z + idx * ZS0 + y * ZS1 + x * ZS2, mask, 0.0).to(tl.float32)
     con = tl.load(C + idx * CS0 + y * CS1 + x * CS2, mask, 0.0)
     weight = (
         tl.div_rn(1.0, 1.0 + libdevice.exp(-lg))
@@ -165,7 +166,11 @@ def source_maps(
         or vis_basis.shape != (m, d, vk)
         or len(directions) != 12
         or any(v.shape != shape for v, shape in zip(directions, shapes, strict=True))
-        or any(v.dtype != torch.float32 for v in (*directions, valid, dt, basis, vis_basis))
+        or any(v.dtype != torch.float32 for v in (valid, dt, basis, vis_basis))
+        or any(
+            v.dtype != torch.float32 and not (i % 6 in (1, 2, 3) and v.dtype == torch.bfloat16)
+            for i, v in enumerate(directions)
+        )
         or any(v.device != payload.device for v in (*directions, indices, dt, valid, basis, vis_basis))
     ):
         raise ValueError("invalid source maps")

@@ -110,10 +110,10 @@ class Modulation(nn.Module):
 
 
 class ImageFFN(nn.Module):
-    def __init__(self, dim):
+    def __init__(self, dim, width):
         super().__init__()
-        self.in_layer = nn.Linear(dim, 4 * dim, bias=False)
-        self.out_layer = nn.Linear(4 * dim, dim, bias=False)
+        self.in_layer = nn.Linear(dim, width, bias=False)
+        self.out_layer = nn.Linear(width, dim, bias=False)
 
 
 class SRBlock(nn.Module):
@@ -123,7 +123,7 @@ class SRBlock(nn.Module):
         self.visual_modulation = Modulation(dim, 6 if video else 9)
         self.self_attention = MultiheadSelfAttention(dim, head_dim)
         self.self_attention.query_norm.eps = self.self_attention.key_norm.eps = torch.finfo(torch.float32).eps
-        self.feed_forward = FeedForward(dim, 4 * dim) if video else ImageFFN(dim)
+        self.feed_forward = FeedForward(dim, 4 * dim) if video else ImageFFN(dim, 4 * dim)
         if not video:
             self.register_buffer("xattn_bias_table", torch.empty(len(TIMESTEPS), dim, dtype=torch.float32))
 

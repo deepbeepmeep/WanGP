@@ -53,7 +53,30 @@ Masks decide where a process applies.
 
 For person or object replacement, a stable mask across frames is usually more important than a perfect mask on one frame.
 
-Matanyone is useful for creating Video Masks:
+#### Magic Mask
+
+Load a control image or video and click the **magic wand** to open Magic Mask. Use **Full Screen** for a larger preview.
+
+Magic Mask uses SAM 3.1 for both keyword searches and clicks, regardless of the model selected in Mask Generator. WanDini and Mask Generator in SAM 3.1 mode share the same loaded model. **Unload Models** releases it for all three.
+
+1. For a video, choose a **Reference Frame** where the objects are easy to see. Use **Clear All** to change frames after you start selecting.
+2. Enter one or more keywords separated by commas, such as `person, blue car`, and click **Add Keyword Masks**. Repeat with more keywords to keep adding to the selection.
+3. Each click creates and selects a new object. To refine a different object, select its name under **Selection**. Use **Ctrl + click** to add an inside point and **Ctrl + right-click** for a point to exclude. On a touchscreen, choose **Add** or **Exclude** and tap the image. Choose **New Object** to return to the default mode.
+4. Hold **Shift** or toggle **Show all Objects** to see all object boundaries. Hover over an entry or focus it with **Tab** to see its individual mask. Click the **×** beside a name to delete just that object. **Undo** reverses the last addition, refinement or removal.
+5. Keyword matches are numbered separately, largest first. The first refinement uses points inside just that match to start a point selection. Other matches keep their keyword masks. For videos, the keyword can still find new objects entering the scene. **Max Objects** limits the combined selection. **Negative Mask** inverts it.
+6. Click **Apply Mask** to send the selection to the image editor or track it in both directions from the reference frame and fill the Video Mask input. Refining an object keeps it on one track. If the selection needs several passes, the progress bar shows the pass number and frame count for each. For shorter clips, **Max Time (s)** limits processing from the start of the video.
+
+Reopen Magic Mask in the same session to resume your selection and undo history. This works after **Apply Mask** or **Cancel** while the source and mask remain unchanged. **Clear All** keeps the current reference frame and settings. **Reset** starts over with the first frame and default settings. Neither changes the mask in the main editor until you apply a new selection.
+
+**Using Magic Mask with Deepy Prime**
+
+Ask Deepy to select by name, by position, or both. For example, “Mask the cyclists and the sign at the top right, then exclude the bike in the foreground.” For video, choose objects visible in the first frame. Deepy tracks them through the clip.
+
+Deepy can show the individual matches and their bounding boxes. Coordinates run from 0 to 1000 on each axis, with the top left at (0, 0) and the centre at (500, 500). Ask it to remove a particular match, add another object, or refine just one selection with positive and negative points. Each edit saves a new mask in the Gallery. To revise a recent mask, stay in the same session and keep both the original media and the mask unchanged.
+
+#### Mask Generator
+
+The optional **Mask Generator** app lets you track objects and refine video masks with MatAnyone. On a new installation, open **Apps & PlugIn Manager** (**Alt+P**), find **Mask Generator** under **Available Locally**, select **Enable**, and restart WanGP. Upgrades keep the app enabled. Magic Mask works independently.
 
 1. Load the source video.
 2. Select the face, person, object, or region in the first frame.

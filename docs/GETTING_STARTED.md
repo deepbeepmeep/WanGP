@@ -62,6 +62,18 @@ python wgp.py --t2v-1-3B   # Wan Smaller, faster model
 
 When you launch WanGP, you'll see a web interface with several sections:
 
+In December, snow falls from the top of the screen while WanGP is idle. Flakes move with the page as you scroll and turn translucent in front of controls. A little snowman appears when there's room on the app bar.
+
+Snow settles on the model dropdowns and the tool buttons beside them. The model filter icons stay clear. Switching model filters gives the three dropdowns a small shake and dislodges a little snow. Clicking a dropdown, tool button, app tab or gallery tab also shakes snow onto the controls below.
+
+The settings selector, its filter buttons and both rows of buttons below catch falling flakes directly. Click **Apply** to drop its snow onto **Save**, or **Refresh** to drop it onto **Delete**. Clicking **Save** or **Delete** sends that button's snow down to the top of **Prompts**.
+
+The drifts gradually melt. Clicking **Generate** clears the whole button. When generation starts, only the flakes already on screen keep falling.
+
+Hover over the trees in the app bar to reveal the **Snow** switch. Turning it off clears the falling flakes and freezes the snow already on the controls. Your browser remembers the switch across tabs and reloads. If your device uses reduced motion, the snow stays still.
+
+To hide the decorations or keep them year-round, go to **Configuration → General → Christmas Decorations**, choose **Off** or **Always**, then click **Save Settings**.
+
 ### Main Generation Panel
 - **Model Selection**: Dropdown to choose between different models
 - **Prompt**: Text description of what you want to generate
@@ -184,7 +196,7 @@ Once you're comfortable with basic generation:
 2. **Improve Performance**:
    - Install better attention mechanisms
    - Optimize memory settings
-   - Use compilation for speed
+   - Keep *Transformer Compilation* on CUDA Graph for speed
 
 3. **Join the Community**:
    - [Discord Server](https://discord.gg/g7efUW9jGV) - Get help and share videos

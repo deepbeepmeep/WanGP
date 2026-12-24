@@ -84,6 +84,7 @@ _TOOLBOX_ACTIONS = {
     "resize_crop",
     "side_by_side",
     "render_3d_views",
+    "scene_objects",
     # render_3d_screenplay: hidden with its task (tool_settings.HIDDEN_TOOL_IDS)
     "draw_svg",
     "merge_videos",
@@ -113,6 +114,7 @@ _TOOLBOX_MEDIA_PARAMETERS = {
     "resize_crop": ("media_id",),
     "side_by_side": ("media_ids",),
     "render_3d_views": ("media_id",),
+    "scene_objects": ("media_id",),
     "merge_videos": ("media_ids",),
     "get_media_details": ("media_id",),
     "image_channels": ("media_id",),
@@ -1237,6 +1239,8 @@ def _toolbox_discovery(toolbox, allow_read_file_system: bool = False) -> list[di
                 maximum = int(parameter.get("maxItems", 0) or 0)
                 plural_description = f"One to {maximum} media IDs returned by wangp_list_gallery" if maximum > 0 else "Media IDs returned by wangp_list_gallery"
                 parameter["description"] = f"{plural_description if plural else 'A media ID returned by wangp_list_gallery'}" + (" or authorized existing server paths." if allow_read_file_system and plural else " or an authorized existing server path." if allow_read_file_system else ". Direct filesystem paths are disabled for this server.")
+        if name == "scene_objects" and getattr(getattr(toolbox, "file_access_policy_override", None), "workspace", None):
+            function["parameters"]["properties"]["media_id"]["description"] = "SAM 3D scene ID from the Gallery or a previous edit, or a GLB path such as @documents/scene/step1.glb."
         if name == "inspect_media":
             nested_media_id = function.get("parameters", {}).get("properties", {}).get("media_inputs", {}).get("items", {}).get("properties", {}).get("media_id")
             if isinstance(nested_media_id, dict):
@@ -1256,6 +1260,15 @@ def _resolve_toolbox_arguments(session, toolbox, action: str, arguments: dict[st
         value = value.strip()
         if not value or media_registry.get_media_record(toolbox.session, value) is not None:
             return value
+        # A draft has a public media ID but no Gallery entry. Only reuse it in its own workspace.
+        workspace = getattr(file_access_policy, "workspace", None)
+        if workspace is not None and _is_media_id(value):
+            for record in toolbox.session.media_registry:
+                if value.lower() in (record.get("settings") or {}).get("gallery_media_ids", ()):
+                    path = Path(record["path"]).resolve()
+                    if path.is_relative_to(workspace):
+                        file_access_policy.require_read(path, file=True)
+                        return record["media_id"]
         base, _, part = value.partition("|")
         base_record = media_registry.get_media_record(toolbox.session, base.strip()) if part.strip() else None
         if base_record is not None:  # a part of the session's own media
@@ -1312,7 +1325,7 @@ def _resolve_toolbox_arguments(session, toolbox, action: str, arguments: dict[st
 
 
 def _register_toolbox_result_media(session, result: Any) -> Any:
-    if not isinstance(result, dict):
+    if not isinstance(result, dict) or result.get("gallery") is False:
         return result
     output_paths = []
     if isinstance(result.get("output_file"), str) and result["output_file"].strip():
@@ -1421,7 +1434,7 @@ def _compact_job_snapshot(snapshot: dict[str, Any], *, keep_webui: bool = False,
             if not keep_paths and {Path(path).name for path in result.get("generated_files", [])} <= {item["filename"] if "filename" in item else Path(item["path"]).name for item in result.get("gallery_items", [])}:
                 compact["result"] = {key: value for key, value in result.items() if key != "generated_files"}
             if result.get("success") and any(item.get("media_type") == "3d" for item in result.get("gallery_items", [])):  # the way to look at a new 3D asset
-                compact["next"] = "Look at a 3D asset with wangp_toolbox render_3d_views: named views or angles, frame_no for an animation frame, turntable_s for a turntable video."
+                compact["next"] = "Look at a 3D asset with wangp_toolbox render_3d_views: named views or angles, frame_no for an animation frame, turntable_s for a turntable video. For SAM 3D Objects, scene_objects with media_id lists editable parts."
     elif isinstance(progress, dict) and isinstance(progress.get("status"), str):
         compact["progress"] = {**progress, "status": _UI_PROMPT_COUNTER.sub("", progress["status"])}  # the counter numbers the whole UI queue, not this job's tasks
     return compact
@@ -1700,15 +1713,17 @@ def build_server_for_session(session, settings: dict[str, Any] | None = None, to
         raise RuntimeError("WanGP MCP server requires the 'mcp' Python package. Install project requirements or run `pip install mcp`.") from exc
 
     jobs = _JobStore(session)
+    plugin_id = getattr(session, "_deepy_plugin_id", "")
     agent_instructions = None
     routing_instructions = ""
     if api_version == "2.1":
-        from .plugin_toolbox import instructions as plugin_toolbox_instructions
+        from .plugin_toolbox import active_toolboxes, instructions as plugin_toolbox_instructions
         from .skills import SkillStore, skill_mcp
 
         skills = SkillStore(session._root / "user_skills")
         # The enabled plugins' routing and the user's skills, for Prime and external agents alike, taken once per server (a Prime session)
-        routing_instructions = "\n\n".join(part for part in (plugin_toolbox_instructions(), skills.instructions()) if part)
+        plugin_guide = plugin_toolbox_instructions(active_toolboxes(plugin_id)) if getattr(session, "_deepy_plugin_toolboxes", True) else ""
+        routing_instructions = "\n\n".join(part for part in (plugin_guide, skills.instructions()) if part)
         if not compact_model_tools:  # Prime already carries these rules in its system prompt
             from shared.deepy import load_agent_instructions
             agent_instructions = "\n\n".join(part for part in (_AGENT_INSTRUCTIONS_HEADER, load_agent_instructions(), routing_instructions) if part)
@@ -2254,7 +2269,7 @@ def build_server_for_session(session, settings: dict[str, Any] | None = None, to
 
     from shared.utils.plugins import get_deepy_prime_plugin_tools
 
-    for definition in get_deepy_prime_plugin_tools():
+    for definition in get_deepy_prime_plugin_tools(plugin_id):
         plugin_read_enabled = file_access_policy.mode in {"read", "read_write"} if api_version != "1" else allow_read_file_system
         if definition.requires_file_system and not plugin_read_enabled:
             continue

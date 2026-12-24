@@ -175,6 +175,9 @@ def _load_autoencoder(filename: str, dtype: torch.dtype) -> AutoencoderKLFlux2:
         autoencoder = AutoencoderKLFlux2(AutoEncoderParamsFlux2())
     offload.load_model_data(autoencoder, filename, writable_tensors=False, default_dtype=None)
     autoencoder.eval().requires_grad_(False)
+    # BF16 whatever the transformer dtype: MMGP would give this FP32 file the FP16 of GPUs without BF16, and FP16 convolutions return NaN on a
+    # GeForce GTX 16 (black edits and outputs, as in issue 2637). Turing RTX cards run BF16 convolutions on their FP16 tensor cores (shared.kernels.scaled_fp16).
+    autoencoder._convertWeightsFloatTo = autoencoder._model_dtype = torch.bfloat16
     return autoencoder
 
 

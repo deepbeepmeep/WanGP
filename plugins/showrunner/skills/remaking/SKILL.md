@@ -46,6 +46,7 @@ Which frames:
 
 - **One per shot** that contains a change, where it is largest and sharp, at least 3 frames from a cut. When replacing people: every replaced person visible with the whole face. A person in no painted frame renders as the source person.
 - **A second one** when `seen` shows a face turning from frontal to profile or back, or a new person entering, at least 3 seconds from the first. A shot too short for two keeps the one that shows the face: a back view alone leaves the face to the model, a new one in every take. To move a frame, paint the new one with `replaces` set to the old one. For a scene change, only for a shot over 8 seconds or a big change of look.
+- **A shot with `windows` above 1** takes painted frames in each window that shows the change, up to 4 per window: a window without one only continues the frames before it, and the source person can come back.
 - **A shot that shows the people or what changes,** even dimmed or blurred under a title, is painted like any other. Never ask the painter to replace somebody you cannot see in that frame.
 - A part the frame does not show (legs, shoes, a bag) is fixed after the first take, by painting a frame of that take around that part, not by painting more of the source.
 - **A painted frame with `by: "user"`** is the user's own picture, brought from the page: keep it as it is. Never paint that frame again, or one that would replace it, unless the user asks.
@@ -66,7 +67,7 @@ How to paint:
 
 ## 4. Prompts
 
-Follow the template's prompt guidance, not the prompts of older productions: they may use a format since corrected (written lines of dialogue, a swap's painted frame as a `target keyframe`). For a six-section prompt, describe the finished video with `[Shot N]` times from `00:00.000` at the start of the shot's `source_range`, not at the source's start. Name every painted frame as `<Picture N>`, in frame order. A shot with `windows` above 1 needs one complete prompt per window, separated by a blank line, each with its own window times.
+Follow the template's prompt guidance, not the prompts of older productions: they may use a format since corrected (written lines of dialogue, a swap's painted frame as a `target keyframe`). For a six-section prompt, describe the finished video with `[Shot N]` times from `00:00.000` at the start of the shot's `source_range`, not at the source's start. Name every painted frame as `<Picture N>`, in frame order. A shot with `windows` above 1 needs one complete prompt per window, each with its own window times and its own pictures: `<Picture 1>` is the first painted frame of that window, the frames it shares with the window before included. A blank line starts the next window's prompt, so leave none between a prompt's sections.
 
 What each section of a shot's prompt carries, as the model's own examples have it:
 

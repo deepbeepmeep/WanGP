@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator
+from zoneinfo import ZoneInfo
 
 from shared.api import ProgressUpdate, SessionEvent, WanGPSession, extract_status_phase_label
 from shared.deepy import chat, context_checkpoints, media_registry, session_store
@@ -153,14 +154,21 @@ class DeepyJob:
 
     def __init__(self, service, owner, prompt, paths, *, media_mode, session_dir, workspace, title, instructions="", assistant=None, thinking=True, beside_generation=False, shared_memory=False, hold=False,
                  engine=None, yield_on_request=False, reference_titles=None, text_only=False, deferred_tools=None, turn_state=None, workspace_icon=None, chat_events=False, on_activity=None, chat_name=None,
-                 checkpoint=False, checkpoint_interval=context_checkpoints.DEFAULT_INTERVAL, rewind=None, on_prompt_checkpoint=None):
+                 checkpoint=False, checkpoint_interval=context_checkpoints.DEFAULT_INTERVAL, rewind=None, on_prompt_checkpoint=None, tool_overrides=None,
+                 local_time=False, at_once=False, publisher=None, permissions=None, documents=None, plugin_id="", generation_skill=False, plugin_toolboxes=True):
         self.owner, self.prompt, self.media_mode, self.workspace, self.title, self.hold = owner, prompt, media_mode, workspace, title, hold
+        self.plugin_id = plugin_id
+        self.generation_skill, self.plugin_toolboxes = generation_skill, plugin_toolboxes
         self.workspace_icon = workspace_icon
         self.chat_name = str(chat_name or "").strip() or owner
         self.instructions = instructions
         self.text_only = text_only
-        self.deferred_tools = deferred_tools
+        self.deferred_tools, self.tool_overrides = deferred_tools, tool_overrides
         self.turn_state = turn_state
+        self.at_once, self.acquired = at_once, False
+        self.local_time, self.publisher, self.permissions, self.documents = local_time, publisher, permissions, documents
+        self.holds_queue = False
+        self.failure = ""  # why the last turn crashed; its reply then only tells the user so
         self.engine = engine
         self._checkpoint_on_finish, self._checkpoint_interval = checkpoint, checkpoint_interval
         self._initial_rewind, self.final_checkpoint = rewind, None
@@ -326,6 +334,20 @@ class DeepyJob:
         self._service.submit(str(text), f"{self._submission_id}-steer-{number}", steering=True, author=self.owner, plugin_job=self)
         self._steers = number  # (once its request runs: a held job never reports the end of a turn not started yet)
 
+    def steer_thinking(self, text: str, *, grace_seconds: float = 0) -> bool:
+        """Replace a held job's in-progress response. False leaves the message with the caller, e.g. for
+        a listening tool. The current thought gets at most grace_seconds before the interruption."""
+        service = self._service
+        with service._mutation_lock:
+            if (not self.hold or service._plugin_job is not self or self._phase != "started" or self._cancel.is_set()
+                    or (self.yield_requested is not None and self.yield_requested.is_set()) or not text.strip()):
+                return False
+            number = self._steers + 1
+            if not service._deps.controller.steer_thinking(service._state, service._session, text, f"{self._submission_id}-steer-{number}", self.owner, grace_seconds):
+                return False
+            self._steers = number
+            return True
+
     def cancel(self) -> None:
         """Stop waiting for Deepy, or interrupt the request once it runs."""
         self._cancel.set()
@@ -428,8 +450,9 @@ class DeepyJob:
                             return False
                         continue
                     # Steering interrupts the turn to continue with the new message: that is not a stop, and the job follows that work until Deepy is done.
-                    return self._cancel.is_set() if self._steers else bool(state["interrupted"])
-                if self._cancel.is_set() and not stopping:
+                    return self._cancel.is_set() or stopping if self._steers else bool(state["interrupted"])
+                giving_way = not self.hold and self._phase == "started" and self.yield_requested is not None and self.yield_requested.is_set()
+                if (self._cancel.is_set() or giving_way) and not stopping:
                     stopping = True
                     service.control("stop", {})
         finally:
@@ -652,6 +675,7 @@ class PluginJobSupport:
     def _plugin_run(self, job):
         started = time.perf_counter()
         parked = self._plugin_acquire(job)
+        job.acquired = True
         job._stages.append(("Acquire session", started, time.perf_counter()))
         interrupted = True
         try:
@@ -661,6 +685,7 @@ class PluginJobSupport:
             with self._mutation_lock:
                 media = self._plugin_attach(job)
             interrupted = job._follow(media)
+            job.failure = self._session.turn_failure
             return interrupted
         finally:
             with self._condition:
@@ -678,6 +703,11 @@ class PluginJobSupport:
                 job._stages.append(("Return session", started, time.perf_counter()))
 
     def _plugin_acquire(self, job):
+        if job.at_once:  # never in line: a job waiting here would ask the one before it to give way
+            with self._mutation_lock:
+                if self._plugin_waiters or self._plugin_job is not None or not self._plugin_idle(job):
+                    raise JobCancelled()
+                return self._plugin_begin(job)
         with self._condition:
             self._plugin_waiters.append(job)
         try:
@@ -687,7 +717,8 @@ class PluginJobSupport:
                     while not (self._plugin_waiters[0] is job and self._plugin_job is None and self._plugin_idle(job)):
                         if job._cancel.is_set():
                             raise JobCancelled()
-                        _request_yield(self._plugin_job)
+                        if not (self.generation_running and not job.beside_generation and getattr(self._plugin_job, "holds_queue", False)):  # else it would stop for a job that has to wait for the queue anyway
+                            _request_yield(self._plugin_job)
                         if not queued:
                             queued = True
                             job._emit("queued")
@@ -695,26 +726,36 @@ class PluginJobSupport:
                 # Requests and generations start under the mutation lock: idle checked here stays idle.
                 with self._mutation_lock:
                     if self._plugin_job is None and self._plugin_idle(job):
-                        self._plugin_job = job
-                        try:
-                            return self._plugin_takeover(job)
-                        except BaseException:
-                            self._plugin_job = None
-                            raise
+                        return self._plugin_begin(job)
         finally:
             with self._condition:
                 self._plugin_waiters.remove(job)
                 self._condition.notify_all()
 
+    def _plugin_begin(self, job):
+        self._plugin_job = job
+        try:
+            parked = self._plugin_takeover(job)
+        except BaseException:
+            self._plugin_job = None
+            raise
+        if job.at_once:  # generations queued by others from now on do not hold the user's conversation back
+            job.beside_generation = True
+        return parked
+
     def _plugin_takeover(self, job):
         controller = self._deps.controller
         parked = controller.park_conversation(self._state, job._scratch / "parked")
+        parked["plugin_owner_id"] = job.plugin_id
         parked["keep_plugin_context"] = job.session_dir is not None
         parked["workspace_id"] = self.workspace_id
         parked["background"] = contextlib.ExitStack()
         try:
             with engine_scope(job.engine):
-                opened = controller.open_external_session(self._state, job._session_folder, job.title, job.title or session_store.automatic_title(job.prompt))
+                options = {"spare": True} if job.publisher is not None else {}
+                if job.plugin_id:
+                    options["plugin_id"] = job.plugin_id
+                opened = controller.open_external_session(self._state, job._session_folder, job.title, job.title or session_store.automatic_title(job.prompt), **options)
             session = self._session
             session.plugin_engine = job.engine
             if chat.set_plugin_chat_name(session, job.chat_name):
@@ -723,9 +764,15 @@ class PluginJobSupport:
             session.plugin_timings = job._timings
             session.stage_timings = job._stages
             session.plugin_instructions = job.instructions  # Prime's system prompt carries them for this job only
+            session.plugin_owner_id = job.plugin_id
+            session.plugin_generation_skill = job.generation_skill
+            session.plugin_toolboxes = job.plugin_toolboxes
             session.plugin_text_only = job.text_only
             session.plugin_deferred_tools = job.deferred_tools
+            session.plugin_tool_overrides = job.tool_overrides
             session.plugin_turn_state = job.turn_state
+            session.plugin_local_time, session.plugin_publisher = job.local_time, job.publisher
+            session.plugin_permissions, session.plugin_documents = job.permissions, job.documents
             session.plugin_prompt_checkpoint = job._mark_prompt if job._on_prompt_checkpoint is not None else None
             session.plugin_tool_starts = {}
             session.plugin_thinking = job.thinking
@@ -767,9 +814,11 @@ class PluginJobSupport:
             raise
         return parked
 
-    def plugin_folder_workspace(self, name, folder, icon=None, *, rename=False, default_icon=None):
+    def plugin_folder_workspace(self, name, folder, icon=None, *, rename=False, default_icon=None, create=True):
         with self._mutation_lock:
             existing = next((key for key in self.workspaces.records if self.workspaces.media_dir(key) == folder), None)
+            if existing is None and not create:
+                return None
             unique = self.workspaces.unique_plugin_name(name, existing)
             if icon is None and (existing is None or not self.workspaces.records[existing].get('icon')):
                 icon = default_icon
@@ -847,11 +896,16 @@ class PluginJobSupport:
     def _plugin_unpark(self, parked):
         self._plugin_gallery = None
         self._session.plugin_agent_id = ""
+        self._session.plugin_owner_id = ""
+        self._session.plugin_generation_skill = False
+        self._session.plugin_toolboxes = True
         self._session.plugin_chat_name = ""
         self._session.plugin_instructions = ""  # never into the user's conversation
         self._session.plugin_text_only = False
-        self._session.plugin_deferred_tools = None
+        self._session.plugin_deferred_tools = self._session.plugin_tool_overrides = None
         self._session.plugin_turn_state = None
+        self._session.plugin_local_time, self._session.plugin_publisher = False, None
+        self._session.plugin_permissions = self._session.plugin_documents = None
         self._session.plugin_prompt_checkpoint = None
         self._session.plugin_tool_starts = None
         self._session.plugin_thinking = True
@@ -863,6 +917,8 @@ class PluginJobSupport:
         return self._deps.controller.unpark_conversation(self._state, parked)
 
     def _plugin_restore(self, job, parked):
+        if job.publisher is not None:  # its next run may be days away: only an interrupted one goes on soon
+            parked["keep_plugin_context"] = "scheduled" if job.yield_requested.is_set() else False
         with self._mutation_lock:
             try:
                 try:
@@ -898,10 +954,11 @@ class PluginJobSupport:
 class DeepyClient:
     """Deepy for one plugin: list gallery media and run requests (WAN2GPPlugin.deepy)."""
 
-    def __init__(self, owner: str, *, workspace_icon: str | None = None, chat_name: str | None = None):
+    def __init__(self, owner: str, *, workspace_icon: str | None = None, chat_name: str | None = None, plugin_id: str = "", instructions: str = ""):
         if _service is None:
             raise RuntimeError("Deepy is available to plugins in the WanGP web UI, once it has started.")
         self._service, self.owner = _service, owner
+        self._plugin_id, self._instructions = plugin_id, instructions
         self.workspace_icon = workspace_icon
         self.chat_name = chat_name
 
@@ -933,6 +990,42 @@ class DeepyClient:
                     if service._last_plugin_chat and service._last_plugin_chat.key == key:
                         service._return_to_user_chat()
 
+    def forget_session(self, session_dir: str | os.PathLike, keep_in: str | os.PathLike | None = None) -> Path | None:
+        """Forget the conversation kept in session_dir: the next run() there starts a new one. keep_in: a new folder the old conversation moves to (it is deleted
+        otherwise). Refused while a job runs or waits in that session. Returns where it moved, None when there was nothing to forget."""
+        service, directory = self._service, Path(session_dir).expanduser().resolve()
+        with service._mutation_lock:
+            if any(getattr(job, "session_dir", None) == directory for job in (service._plugin_job, *service._plugin_waiters)):
+                raise RuntimeError("Deepy is working in this conversation: stop its job first.")
+            if session_store.session_folder_in_use(directory):
+                raise session_store.SessionLockedError("Another WanGP is using this Deepy conversation.")
+            if not directory.is_dir():
+                return None
+            if (directory / "gallery").is_dir():
+                raise ValueError("This conversation keeps its workspace's media in its folder: they would leave with it. Run conversations meant to start again in a workspace of your own (ensure_workspace).")
+            manifest = directory / "session.json"
+            storage_id = str(json.loads(manifest.read_text(encoding="utf-8")).get("id", "")) if manifest.is_file() else ""
+            if storage_id:  # its KV cache or its remote agent's conversation, kept for its next job
+                service._deps.controller._discard_context(storage_id)
+                session_store.close_external_session(storage_id)
+            session_store._forget_ui_journal(directory)
+            if service._last_plugin_chat is not None and service._last_plugin_chat.key == (self.owner, directory):
+                service._return_to_user_chat()
+            target = directory.with_name(f".{directory.name}-forgotten-{uuid.uuid4().hex[:8]}") if keep_in is None else Path(keep_in).expanduser().resolve()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            for attempt in range(40):  # one rename: a file held open fails it whole, where a copy and delete could leave half a session; Windows refuses it while an antivirus or a search index reads a file
+                try:
+                    directory.rename(target)
+                    break
+                except PermissionError:
+                    if attempt == 39:
+                        raise
+                    time.sleep(0.05)
+            if keep_in is None:
+                shutil.rmtree(target)
+                return None
+            return target
+
     def workspaces(self) -> list[dict[str, Any]]:
         """Workspaces: id, name, optional icon, storage_mode and whether the UI shows it."""
         return self._service.plugin_workspaces()
@@ -948,11 +1041,13 @@ class DeepyClient:
     def run(self, prompt: str, media=(), *, media_mode: str = "copy", session_dir: str | os.PathLike | None = None, workspace: str | None = None, title: str | None = None,
             instructions: str | None = None, assistant: dict | None = None, thinking: bool = True, beside_generation: bool = False, shared_memory: bool | str | os.PathLike = False,
             hold: bool = False, engine: LocalEngine | None = None, yield_on_request: bool = False, text_only: bool = False,
-            deferred_tools: tuple[str, ...] | None = None, turn_state: dict | None = None,
+            deferred_tools: tuple[str, ...] | None = None, tool_overrides: dict[str, dict | None] | None = None, turn_state: dict | None = None,
+            generation_skill: bool = False, plugin_toolboxes: bool = True,
             chat_events: bool | Callable[[dict], None] = False, on_activity: Callable[[SessionEvent], None] | None = None, chat_name: str | None = None,
             checkpoint: bool = False, checkpoint_interval: int = context_checkpoints.DEFAULT_INTERVAL,
             rewind: context_checkpoints.ContextCheckpoint | None = None,
-            on_prompt_checkpoint: Callable[[context_checkpoints.ContextCheckpoint], None] | None = None) -> DeepyJob:
+            on_prompt_checkpoint: Callable[[context_checkpoints.ContextCheckpoint], None] | None = None,
+            local_time: bool | str = False, at_once: bool = False, publisher: Any = None, permissions: frozenset[str] | None = None, documents: str | os.PathLike | None = None) -> DeepyJob:
         """Send a request to Deepy in its own session and return the running job (see docs/PLUGINS.md). instructions: rules added to Deepy Prime's
         system prompt for this job's session only (they survive context compaction, unlike the request); Deepy Zero ignores them. assistant:
         {"name", "persona"}, the session's own name and personality, saved with it. thinking: False answers without thinking first.
@@ -960,17 +1055,26 @@ class DeepyClient:
         Prime keeps across sessions: True for the user's, when Shared Memory is enabled in Deepy's settings, or a folder of the plugin's own
         (created if missing); the session's own notes are always on. hold: the job stays open when Deepy ends its turn (a "turn" event):
         steer() starts its next turn in the same session, with no return to the user's own conversation in between, until cancel() or close().
-        engine applies only to this job. With yield_on_request, a held job gives Deepy back between turns when another caller needs it.
+        engine applies only to this job. With yield_on_request, a held job gives Deepy back between turns when another caller needs it, and a job
+        that is not held stops as if it was cancelled (job.yield_requested is then set).
         A tool waiting indefinitely for user input should also observe job.yield_requested and finish its wait.
         A media item {"path": ..., "reference_title": ...} attaches a named reference without changing the gallery selection.
         chat_name labels assistant replies in the chat window without changing the model's identity. It defaults to the plugin name.
         text_only disables tool access for a Prime writing job. chat_events=True queues chat updates. A callable receives them directly.
         deferred_tools limits Prime to the named tools and this job's own system instructions.
+        generation_skill moves Prime's media instructions and local generation schemas to an on-demand skill.
+        plugin_toolboxes=False omits wangp_plugins and its routing guidance. Standalone tools remain available.
+        tool_overrides adapts the plugin's own Prime tools to this job: {name: {"description", "parameters": names to keep, "pause_reason"}}, or None to hide one.
+        A pause_reason override may be a function of no arguments, evaluated on the worker just before each call.
         turn_state is JSON data for the current request, separate from the standing instructions and visible chat.
         on_activity receives status, stats, tool, progress and lifecycle events without consuming job.events(). Keep callbacks nonblocking.
         For saved jobs, checkpoint=True returns a final_checkpoint on success. rewind resumes at a prior handle.
         on_prompt_checkpoint(mark) runs before the first reply and, for held jobs, after completed tool batches.
-        Held jobs also accept checkpoint() and rewind() between turns. checkpoint_interval counts tokens between recurrent snapshots."""
+        Held jobs also accept checkpoint() and rewind() between turns. checkpoint_interval counts tokens between recurrent snapshots.
+        local_time tells Prime the date and time as the user's chat does: True for this PC's, or a time zone ("Europe/Paris"). Leave it off when the prompt says it.
+        The scheduler's options (shared.deepy.scheduler): at_once ends the job cancelled, job.acquired False, unless Deepy is free right now.
+        publisher serves the publish action. permissions limits Prime's tools to these kinds of
+        work (shared.deepy.prime_tools.PERMISSION_TOOLS, folders and mcp). documents is a folder Prime reads as @job_documents."""
         prompt = str(prompt or "").strip()
         if not prompt:
             raise ValueError("The Deepy request is empty.")
@@ -981,6 +1085,8 @@ class DeepyClient:
             shared_memory = str(shared_memory)
         else:
             shared_memory = bool(shared_memory)
+        if isinstance(local_time, str):
+            ZoneInfo(local_time)  # an unknown time zone is refused here
         if media_mode not in MEDIA_MODES:
             raise ValueError(f"media_mode must be one of {', '.join(MEDIA_MODES)}.")
         session_dir = None if session_dir is None else Path(session_dir).expanduser().resolve()
@@ -1007,13 +1113,16 @@ class DeepyClient:
         paths = self._service.plugin_resolve_media(media)
         titles = {path: str(item["reference_title"]).strip() for item, path in zip(media, paths)
                   if isinstance(item, dict) and item.get("reference_title")}
+        instructions = "\n\n".join(filter(None, (self._instructions, str(instructions or "").strip())))
         return DeepyJob(self._service, self.owner, prompt, paths, media_mode=media_mode, session_dir=session_dir, workspace=workspace, title=title,
-                        instructions=str(instructions or "").strip(), assistant=assistant, thinking=bool(thinking), beside_generation=bool(beside_generation), shared_memory=shared_memory,
+                        plugin_id=self._plugin_id, instructions=instructions, generation_skill=bool(generation_skill), plugin_toolboxes=bool(plugin_toolboxes),
+                        assistant=assistant, thinking=bool(thinking), beside_generation=bool(beside_generation), shared_memory=shared_memory,
                         hold=bool(hold), engine=engine, yield_on_request=yield_on_request, reference_titles=titles, text_only=text_only,
                         deferred_tools=tuple(deferred_tools) if deferred_tools is not None else None,
                         turn_state=json.dumps(turn_state, ensure_ascii=False, separators=(",", ":")) if turn_state else None,
                         workspace_icon=self.workspace_icon, chat_events=chat_events, on_activity=on_activity, chat_name=chat_name or self.chat_name,
-                        checkpoint=checkpoint, checkpoint_interval=checkpoint_interval, rewind=rewind, on_prompt_checkpoint=on_prompt_checkpoint)
+                        checkpoint=checkpoint, checkpoint_interval=checkpoint_interval, rewind=rewind, on_prompt_checkpoint=on_prompt_checkpoint, tool_overrides=tool_overrides,
+                        local_time=local_time, at_once=at_once, publisher=publisher, permissions=permissions, documents=documents)
 
     def import_media(self, path) -> dict[str, Any]:
         """Adds a file to Deepy's gallery (a running job's workspace while it runs) and returns its entry: id (the Gallery media id a
@@ -1032,6 +1141,10 @@ class DeepyClient:
     def add_to_user_gallery(self, path) -> dict[str, Any]:
         """Copies a file into the workspace currently shown in WanGP. Returns {"path": the copy, "workspace": its workspace id}."""
         return self._service.plugin_add_to_user_gallery(path)
+
+    def clear_cached_checkpoints(self) -> None:
+        """For an explicit Unload action. Discard local Deepy caches for all plugins and ordinary chat."""
+        self._service._deps.controller.clear_cached_checkpoints(self._service._session)
 
     def release_vram(self, timeout: float = 120.0, beside_generation: bool = False, job=None) -> bool:
         """Take Deepy's model out of VRAM (its conversation stays, and comes back at its next request) once Deepy is idle: no job, request
@@ -1100,11 +1213,12 @@ class DeepyClient:
                     service._plugin_job = None
                     service._condition.notify_all()
 
-    def ensure_workspace(self, name: str, folder: str | os.PathLike, *, icon: str | None = None, rename: bool = False) -> str:
+    def ensure_workspace(self, name: str, folder: str | os.PathLike, *, icon: str | None = None, rename: bool = False, create: bool = True) -> str | None:
         """Find or create a folder workspace. Set rename when the production gets its title.
+        With create=False, update only an existing workspace and return None if absent.
         A single emoji overrides the plugin icon, an empty string resets it."""
         return self._service.plugin_folder_workspace(name, Path(folder).expanduser().resolve(), icon,
-                                                     rename=rename, default_icon=self.workspace_icon)
+                                                     rename=rename, default_icon=self.workspace_icon, create=create)
 
     def web_session(self, workspace: str | None = None):
         """A WanGPSession whose tasks join the web UI's queue from any thread. With a workspace id, its generations record in that

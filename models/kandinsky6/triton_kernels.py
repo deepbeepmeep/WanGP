@@ -75,8 +75,9 @@ def _norm_rope_kernel(X, WEIGHT, COS, SIN, HEADS, SXB, SXT, SXH, TOKENS, EPS, D:
     tl.store(X + offsets, y, valid)
 
 
-def scale_shift_norm(x, scale, shift):
-    """(layer_norm(x) * (scale + 1) + shift) of x (batch, tokens, dim) BF16 with FP32 scale/shift (batch, dim): a new BF16 tensor."""
+def scale_shift_norm(x, scale, shift, dtype=None):
+    """(layer_norm(x) * (scale + 1) + shift) of x (batch, tokens, dim) with FP32 scale/shift (batch, dim): a new tensor, BF16 from BF16 x, or
+    dtype (BF16 rows of an FP32 residual: rounded once)."""
     batch, tokens, dim = x.shape
     scale, shift = scale.float().contiguous(), shift.float().contiguous()
     block = triton.next_power_of_2(dim)
@@ -86,11 +87,11 @@ def scale_shift_norm(x, scale, shift):
                                                                        num_warps=config[0], enable_fp_fusion=False)
 
     def scratch(rows):
-        source, out = x[:1, :rows], torch.empty_like(x[:1, :rows])
+        source, out = x[:1, :rows], torch.empty_like(x[:1, :rows], dtype=dtype)
         return lambda config: launch(source, out, config)
 
-    out = torch.empty_like(x)
-    launch(x, out, _config("scale_shift_norm", dim, tokens, x.device, ((8,), (4,), (2,), (16,)), scratch))
+    out = torch.empty_like(x, dtype=dtype)
+    launch(x, out, _config("scale_shift_norm" if x.dtype == torch.bfloat16 else "scale_shift_norm_fp32", dim, tokens, x.device, ((8,), (4,), (2,), (16,)), scratch))
     return out
 
 

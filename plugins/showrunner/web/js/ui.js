@@ -240,7 +240,7 @@ export function shootEstimate(shots, rates) {
   }
   if (!timed) return untimed ? 'Time estimate after the first take' : '';
   const minutes = Math.max(1, Math.round(seconds / 60));
-  return `about ${minutes < 90 ? `${minutes} min` : `${(seconds / 3600).toFixed(1)} h`}${untimed ? `, plus ${count(untimed, 'shot')} not timed yet` : ''}`;
+  return `renders about ${minutes < 90 ? `${minutes} min` : `${(seconds / 3600).toFixed(1)} h`}${untimed ? `, plus ${count(untimed, 'shot')} not timed yet` : ''}`;  // the showrunner's own work comes on top
 }
 
 export function ago(timestamp) {
@@ -283,8 +283,10 @@ export function aspectValue(aspect) {
 }
 
 export function toast(message, kind = 'info', timeout = 3800) {
-  const element = h(`<div class="toast ${kind}">${icon(kind === 'error' ? 'alert' : kind === 'ok' ? 'check' : 'info')}<span>${esc(message)}</span></div>`);
-  document.getElementById('toasts').append(element);
+  const element = h(`<div class="toast ${kind}">${icon(kind === 'error' ? 'alert' : kind === 'ok' ? 'check' : 'info')}<span>${esc(message)}</span></div>`), root = document.getElementById('toasts');
+  const bars = [...document.querySelectorAll('.bin, .cta-bar')].map(bar => bar.getBoundingClientRect()).filter(rect => rect.height && rect.bottom > innerHeight - 260 && rect.top < innerHeight);
+  root.style.bottom = `${bars.length ? Math.max(18, innerHeight - Math.min(...bars.map(rect => rect.top)) + 10) : 18}px`;  // above the media bin and the turn bar, which it would hide
+  root.append(element);
   setTimeout(() => { element.style.opacity = '0'; element.style.transition = 'opacity .3s'; setTimeout(() => element.remove(), 320); }, timeout);
 }
 

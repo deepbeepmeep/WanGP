@@ -274,7 +274,7 @@ class MeasuredDrafts:
 
     def pass_times(self, limit):
         """Milliseconds of a pass by drafts, 0 to limit: measured (a count's second pass on), else a line between the measured counts around it; above the largest, the step of the two
-        largest measured counts with drafts (one alone: MEASURED_STEP of its time); below the smallest, SHAPE_PER_ROW per draft. Nothing measured yet: relative units."""
+        largest measured counts with drafts (one alone: MEASURED_STEP of its time), never below 0 (one slow pass of the smaller count gave negative times); below the smallest, SHAPE_PER_ROW per draft. Nothing measured yet: relative units."""
         known = [count for count in range(self.limit + 1) if self.samples[count] > 1]
         if not known:
             return [1 + SHAPE_PER_ROW * drafts for drafts in range(limit + 1)]
@@ -288,7 +288,7 @@ class MeasuredDrafts:
             elif below is None:
                 times.append(self.ms[above] * (1 + SHAPE_PER_ROW * drafts) / (1 + SHAPE_PER_ROW * above))
             else:
-                step = (self.ms[drafted[-1]] - self.ms[drafted[-2]]) / (drafted[-1] - drafted[-2]) if len(drafted) > 1 else MEASURED_STEP * self.ms[below]
+                step = max(0.0, self.ms[drafted[-1]] - self.ms[drafted[-2]]) / (drafted[-1] - drafted[-2]) if len(drafted) > 1 else MEASURED_STEP * self.ms[below]
                 times.append(self.ms[0] * (1 + SHAPE_PER_ROW) + step * (drafts - 1) if below == 0 else self.ms[below] + step * (drafts - below))
         return times
 
@@ -339,6 +339,7 @@ class ConfidentDrafts:
         self.reached = {sampled: [[0.0] * bins, [0.0] * bins] for sampled in (False, True)}
         self.credit = [0.0] * (measured.limit + 1)
         self.recent = []  # the counts of the latest CONFIDENT_RECENT windows
+        self.retried, self.wait = 0, MEASURED_STALE  # _measured_again: the window of its last count, the windows before the next one
 
     def span(self, limit, sampled):
         """The drafts of the chain to compute for the next window: its count is chosen among them. A sampled draft costs about 0.45 ms of the
@@ -363,6 +364,7 @@ class ConfidentDrafts:
         """The drafts to verify among the first `limit` of a chain whose drafts have these probabilities."""
         measured = self.measured
         limit = min(limit, len(confidences), measured.limit)
+        measured.windows += 1
         times, expected, chance = measured.pass_times(limit), [1.0], 1.0
         for rate in self.rates(confidences[:limit], sampled):
             chance *= rate
@@ -376,9 +378,26 @@ class ConfidentDrafts:
                 self.credit[drafts] += (values[drafts] - values[best]) * times[best]
                 if self.credit[drafts] >= CONFIDENT_CAPTURE_MS / unit * values[best] and (unlocked is None or values[drafts] > values[unlocked]):  # the tokens a capture costs
                     unlocked = drafts
-        best = best if unlocked is None else unlocked
+        best = self._measured_again(best, expected, times) if unlocked is None else unlocked
         self.recent = [*self.recent[1 - CONFIDENT_RECENT:], best]
         return best
+
+    def _measured_again(self, best, expected, times):
+        """A count its measured time keeps out, not run for MEASURED_STALE windows, is measured afresh where the time expected from the plain pass would make it the choice.
+        Without it one slow pass (a stage's capture in the first pass timed, another program's work) kept the drafts off until the model was reloaded. Each count measured
+        again doubles the wait for the next one until drafts are the choice: where they are slow (experts on the CPU) the trials cost next to nothing."""
+        measured = self.measured
+        if best > 0:
+            self.wait = MEASURED_STALE
+        if measured.samples[0] < 2 or measured.windows - self.retried < self.wait:
+            return best
+        hoped = [expected[drafts] / (times[0] * (1 + SHAPE_PER_ROW + MEASURED_STEP * (drafts - 1))) if drafts != best and measured.samples[drafts] > 1
+                 and measured.windows - measured.measured[drafts] >= MEASURED_STALE else 0.0 for drafts in range(len(times))]
+        drafts = max(range(len(times)), key=hoped.__getitem__)
+        if drafts == 0 or hoped[drafts] <= expected[best] / times[best]:
+            return best
+        self.retried, self.wait, measured.samples[drafts] = measured.windows, 2 * self.wait, 1  # (its next pass sets its time)
+        return drafts
 
     def observe(self, confidences, drafts, accepted, sampled):
         """Draft k was reached when the drafts before it held, it held when k < accepted."""

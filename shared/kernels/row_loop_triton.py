@@ -90,6 +90,20 @@ def store_rows_at(target, rows, counter, first, step):
     torch.autograd.graph.increment_version(target)
 
 
+@triton.jit
+def _store_columns_at(X, Y, COUNTER, FIRST, STEP, SX, SY, R, D: tl.constexpr, B: tl.constexpr):
+    start = FIRST + tl.load(COUNTER) * STEP
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    row, col = i // D, i % D
+    tl.store(Y + row * SY + start + col, tl.load(X + row * SX + col, row < R, 0), row < R)
+
+
+def store_columns_at(target, x, counter, first, step):
+    """The short, unquantized spans of a projection's column input in a head loop."""
+    _store_columns_at[(triton.cdiv(x.numel(), 1024),)](x, target, counter, first, step, x.stride(0), target.stride(0), x.shape[0], x.shape[1], 1024)
+    torch.autograd.graph.increment_version(target)
+
+
 _ADD_INTS = ["FIRST", "STEP", "SPAN", "LDY", "LDO", "ROWS", "D"]
 
 

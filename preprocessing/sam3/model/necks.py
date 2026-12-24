@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
@@ -10,6 +11,7 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn as nn
 from ..model.data_misc import NestedTensor
+from .io_utils import FrameBatch
 
 
 class Sam3DualViTDetNeck(nn.Module):
@@ -215,7 +217,7 @@ class Sam3TriViTDetNeck(nn.Module):
         need_interactive_out: bool = True,
         need_propagation_out: bool = True,
     ):
-        xs = self.trunk(tensor_list)
+        x = tensor_list.encode(self.trunk) if isinstance(tensor_list, FrameBatch) else self.trunk(tensor_list)[-1]
         sam3_out = []
         interactive_out = []
         propagation_out = []
@@ -223,7 +225,6 @@ class Sam3TriViTDetNeck(nn.Module):
         sam3_pos = []
         interactive_pos = []
         propagation_pos = []
-        x = xs[-1]  # simpleFPN
         # OSS trunk returns plain tensors; onevision trunk returns NestedTensors.
         # Use getattr to handle both in a torch.compile-friendly way.
         x_data = getattr(x, "tensors", x)
@@ -231,33 +232,25 @@ class Sam3TriViTDetNeck(nn.Module):
         for _, (conv, interactive_conv, propagation_conv) in enumerate(
             zip(self.convs, self.interactive_convs, self.propagation_convs)
         ):
-            if need_sam3_out:
-                sam3_conv_out = conv(x_data)
-                sam3_x_out = NestedTensor(sam3_conv_out, x_mask)
-                sam3_out.append(sam3_x_out)
-                sam3_pos.append(
-                    self.position_encoding(sam3_conv_out).to(sam3_conv_out.dtype)
-                )
-
-            if need_interactive_out:
-                interactive_conv_out_t = interactive_conv(x_data)
-                interactive_conv_out = NestedTensor(interactive_conv_out_t, x_mask)
-                interactive_out.append(interactive_conv_out)
-                interactive_pos.append(
-                    self.position_encoding(interactive_conv_out_t).to(
-                        interactive_conv_out_t.dtype
-                    )
-                )
-
-            if need_propagation_out:
-                propagation_conv_out = propagation_conv(x_data)
-                propagation_x_out = NestedTensor(propagation_conv_out, x_mask)
-                propagation_out.append(propagation_x_out)
-                propagation_pos.append(
-                    self.position_encoding(propagation_conv_out).to(
-                        propagation_conv_out.dtype
-                    )
-                )
+            # All three heads at a level use the same read-only spatial grid.
+            # Cast it once, before expanding it across frames.
+            position = None
+            for needed, projection, features, positions in (
+                (need_sam3_out, conv, sam3_out, sam3_pos),
+                (need_interactive_out, interactive_conv, interactive_out, interactive_pos),
+                (need_propagation_out, propagation_conv, propagation_out, propagation_pos),
+            ):
+                if not needed:
+                    continue
+                feature = projection(x_data)
+                features.append(NestedTensor(feature, x_mask))
+                # The interactive decoder uses its own dense point encoding.
+                # Only detection and temporal memory need the spatial grids.
+                if not need_sam3_out and not need_propagation_out:
+                    continue
+                if position is None:
+                    position = self.position_encoding(feature[:1]).to(feature.dtype)
+                positions.append(position.expand(feature.shape[0], -1, -1, -1))
 
         return (
             sam3_out,

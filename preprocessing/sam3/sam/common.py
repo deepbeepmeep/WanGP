@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
@@ -34,8 +35,11 @@ class LayerNorm2d(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        u = x.mean(1, keepdim=True)
-        s = (x - u).pow(2).mean(1, keepdim=True)
-        x = (x - u) / torch.sqrt(s + self.eps)
+        centered = x - x.mean(1, keepdim=True)
+        # Match pow's FP32 autocast result, keeping the subtraction in
+        # the activation dtype. The decoder only needs a square.
+        values = centered.float() if torch.is_autocast_enabled() and centered.dtype in (torch.float16, torch.bfloat16) else centered
+        s = (values * values).mean(1, keepdim=True)
+        x = centered / torch.sqrt(s + self.eps)
         x = self.weight[:, None, None] * x + self.bias[:, None, None]
         return x

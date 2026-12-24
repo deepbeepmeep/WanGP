@@ -85,6 +85,11 @@ class WanGPHost:
     def production_workspace(self, title: str, folder: Path) -> str:
         return self._client().ensure_workspace(title[:120], folder)
 
+    def recent_generations(self, limit: int = 40) -> list[dict]:
+        """The videos and pictures of the gallery WanGP shows, the latest first: what a shot can take from the video generator."""
+        items = [item for item in self._client().gallery() if item["kind"] in ("video", "image") and os.path.isfile(item["path"])]
+        return sorted(items, key=lambda item: os.path.getmtime(item["path"]), reverse=True)[:limit]
+
     def gallery_media(self, workspace: str, media_id: str) -> str | None:
         """The file of a Gallery media id in a production's workspace, None when its Gallery has no such media."""
         return next((item["path"] for item in self._client().gallery(workspace) if item["id"] == media_id), None)
@@ -95,6 +100,10 @@ class WanGPHost:
 
     def run_director(self, prompt: str, *, session_dir: Path, workspace: str, title: str, instructions: str = ""):
         return self._client().run(prompt, session_dir=session_dir, workspace=workspace, title=title[:120], instructions=instructions, chat_events=True)
+
+    def forget_director_session(self, session_dir: Path, keep_in: Path) -> None:
+        """The showrunner's next task starts a new conversation: Deepy lets go of the old one, which moves to keep_in."""
+        self._client().forget_session(session_dir, keep_in)
 
     def release_gpu(self) -> bool:
         """Free the VRAM after the director paused: WanGP's loaded models and Deepy's model leave the GPU (Deepy's conversation stays), as the
@@ -139,18 +148,21 @@ class WanGPHost:
         return [(word["word"], word["start"], word["end"]) for segment in payload["segments"] for word in segment.get("words", []) if word["start"] is not None and word["end"] is not None]
 
     def submit_generation(self, settings: dict, workspace: str, on_progress=None):
+        session = self._client().web_session(workspace)
+        return session.submit_task(self.expand_template(settings, session), callbacks=_Progress(on_progress))
+
+    def expand_template(self, settings: dict, session=None) -> dict:
         """settings may name a Deepy template ("task/name"), as the shots' do: they start from its settings, as with wangp_generate (whose
         expansion lives inside the MCP server): the template's example prompts dropped, the shot's keys over it, custom_settings merged."""
-        session = self._client().web_session(workspace)
-        if settings.get("template"):
-            from shared.mcp.server import _deepy_template_settings
-            task, _, name = settings["template"].partition("/")
-            base = {key: value for key, value in _deepy_template_settings(session, task, name.strip() or "default")["settings"].items() if key not in ("prompt", "alt_prompt")}
-            merged = {**base, **{key: value for key, value in settings.items() if key != "template"}}
-            if isinstance(base.get("custom_settings"), dict) and isinstance(settings.get("custom_settings"), dict):
-                merged["custom_settings"] = {**base["custom_settings"], **settings["custom_settings"]}
-            settings = merged
-        return session.submit_task(settings, callbacks=_Progress(on_progress))
+        if not settings.get("template"):
+            return settings
+        from shared.mcp.server import _deepy_template_settings
+        task, _, name = settings["template"].partition("/")
+        base = {key: value for key, value in _deepy_template_settings(session or self._client().web_session(), task, name.strip() or "default")["settings"].items() if key not in ("prompt", "alt_prompt")}
+        merged = {**base, **{key: value for key, value in settings.items() if key != "template"}}
+        if isinstance(base.get("custom_settings"), dict) and isinstance(settings.get("custom_settings"), dict):
+            merged["custom_settings"] = {**base["custom_settings"], **settings["custom_settings"]}
+        return merged
 
     def prompt_guide(self, model_type: str) -> str:
         """How a model's prompts are written, for an agent (its sections, how it names references): its agent prompt help, "" when it has none."""
@@ -328,6 +340,10 @@ class ShowrunnerPlugin(WAN2GPPlugin):
             self.request_global(name)
         for name in ("is_generation_in_progress", "release_model", "release_extension_offloadobjs"):  # pausing the director frees the GPU
             self.request_global(name)
+        self.request_global("load_settings_from_file")  # a shot sent to the video generator
+        for name in ("state", "main_tabs", "refresh_form_trigger", "model_choice_target"):
+            self.request_component(name)
+        self.add_custom_js(GENERATOR_BRIDGE)
         self.add_tab(tab_id=PlugIn_Id, label=PlugIn_Name, component_constructor=self.create_ui)
         self.register_web_app(WEB_PATH, self.create_web_app)
         from .toolbox import ShowrunnerToolbox
@@ -405,6 +421,33 @@ class ShowrunnerPlugin(WAN2GPPlugin):
   <iframe data-src=".{WEB_PATH}/?embedded=1" title="Showrunner" allow="fullscreen; clipboard-write" style="width:100%;height:calc(100vh - 150px);min-height:640px;border:0;background:#0b0d12"></iframe>
 </div>
 """, padding=False)
+        # A shot sent to the video generator: the page names its settings file (GENERATOR_BRIDGE), the generator's form loads it as from a settings file.
+        path = gr.Textbox(visible=False, elem_id="showrunner_generator_path")
+        load = gr.Button(visible=False, elem_id="showrunner_generator_load")
+        load.click(fn=self.to_generator, inputs=[self.state, path], outputs=[self.refresh_form_trigger, self.model_choice_target], show_progress="hidden").then(
+            fn=self.goto_media_tab, inputs=[self.state], outputs=[self.main_tabs])
+
+    def to_generator(self, state, path):
+        """Load a shot's settings file, written by the Showrunner page's Open in the Video Generator, into the generator's form (its model chosen)."""
+        path = Path(str(path or "")).resolve()
+        if path.suffix != ".json" or path.parent.name != "generator" or not path.is_relative_to(self.showrunner.store.root.resolve()) or not path.is_file():
+            raise gr.Error("This is not a shot's settings file of Showrunner.")
+        return self.load_settings_from_file(state, str(path))[:2]
+
+
+# In WanGP's page: the Showrunner tab's message "open this shot's settings in the video generator" sets the hidden path and presses the hidden button.
+GENERATOR_BRIDGE = r"""
+window.addEventListener("message", event => {
+  if (event.origin !== location.origin || event.data?.wangpShowrunner !== "generator" || typeof event.data.path !== "string") return;
+  const root = window.gradioApp ? window.gradioApp() : document;
+  const input = root.querySelector("#showrunner_generator_path textarea, #showrunner_generator_path input");
+  const button = root.querySelector("#showrunner_generator_load button, button#showrunner_generator_load, #showrunner_generator_load");
+  if (!input || !button) return;
+  input.value = event.data.path;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  setTimeout(() => button.click(), 50);
+});
+"""
 
 
 class _LazyShowrunner:

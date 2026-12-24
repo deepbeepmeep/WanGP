@@ -93,7 +93,7 @@
       const voiceStatus = await WAC.refreshVoiceConfig();
       if (recording.cancelled) return;
       if (voiceStatus.mode === 'disabled') throw new Error('Microphone transcription is disabled in Configuration.');
-      if (voiceStatus.download_required) message(recording, 'Preparing transcription… downloading Whisper for first use.');
+      if (voiceStatus.download_required) message(recording, 'Preparing transcription… downloading the speech recognition model for first use.');
       await recording.preparation;
       if (recording.cancelled) return;
       if (recording.preparationError) throw recording.preparationError;

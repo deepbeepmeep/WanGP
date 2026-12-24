@@ -10,7 +10,6 @@ class MaskGeneratorPlugin(WAN2GPPlugin):
         super().__init__()
         self.name = "Mask Generator"
         self.version = "1.2.0"
-        self.description = "Create masks for your videos with Matanyone. Now fully integrated with the plugin system."
         self._is_active = False
         
         self.matanyone_app = matanyone_app

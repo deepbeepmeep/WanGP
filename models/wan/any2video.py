@@ -113,6 +113,7 @@ class WanAny2V:
         self.num_train_timesteps = config.num_train_timesteps
         self.param_dtype = config.param_dtype
         self.model_def = model_def
+        self.pool_graph_stages = base_model_type in ("ti2v_2_2", "t2v_2_2", "i2v_2_2")
         self.model2 = None
         self.transformer_switch = model_def.get("URLs2", None) is not None
         self.is_mocha = model_def.get("mocha_mode", False)

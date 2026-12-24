@@ -9,6 +9,7 @@ window.WanGPImageZoom ||= (() => {
         return url.href;
     };
     function mount(image, options = {}) {
+        if (image.parentElement?.classList.contains('image-frame')) window.__wangpMagicMaskNS?.mountControlImage?.(image);
         const viewport = options.viewport || image.closest('.media-button, .modal-image-viewport');
         if (!viewport || !options.viewport && !image.matches('[data-testid="detailed-image"], .modal-image')) return;
         // Svelte reapplies the image's class attribute on source/fullscreen updates.
@@ -19,6 +20,8 @@ window.WanGPImageZoom ||= (() => {
                 known.source = options.source || original(image.src);
                 known.preview = image.src;
                 known.reset();
+                const gallery = image.closest('.amg-reference-images');
+                if (gallery) window.__wangpMagicMaskNS?.refreshObjectPicker?.(gallery);
             } else if (!known.fullscreen && known.scale === 1) {
                 known.preview = image.src;
             }
@@ -28,6 +31,7 @@ window.WanGPImageZoom ||= (() => {
         const fullscreenRoot = viewport.closest('.gallery-container') || viewport;
         const toolbar = host.querySelector(':scope > .icon-button-wrapper, :scope > .wv-preview-actions');
         const template = toolbar?.querySelector('button');
+        if (toolbar) window.__wangpMagicMaskNS?.mountObjectPicker?.(toolbar);
         const controls = document.createElement('div');
         // Reuse the neighboring actions' theme, spacing and icon dimensions.
         controls.className = toolbar?.className || '';
@@ -158,6 +162,7 @@ window.WanGPImageZoom ||= (() => {
             image.classList.remove('wangp-zoom-image');
             viewport.classList.remove('wangp-zoom-viewport', 'wangp-zoomed');
             controls.remove();
+            toolbar?.querySelectorAll(':scope > .amg-object-picker, :scope > .wangp-add-image').forEach(action => action.remove());
             viewers.delete(image);
         };
         layout();

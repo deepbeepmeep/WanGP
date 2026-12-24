@@ -1,6 +1,5 @@
 # Copyright (c) 2026 DeepBeepMeep - WanGP Community License 2.0 (see LICENSE.txt)
 import collections
-import gc
 import math
 import os
 import time
@@ -89,33 +88,24 @@ class FishAudioPipeline:
         self.transformer2.release_cache()
 
     def _reference_transcripts(self, guides, alt_prompt):
-        """The transcript of each voice reference: given in alt_prompt, else made by the configured Whisper model, loaded once for
-        all the references without one and released right after them."""
-        texts, whisper = reference_transcripts(alt_prompt, len(guides)), []
-        try:
-            return [text or self._transcribe(guide, index, whisper) for index, (guide, text) in enumerate(zip(guides, texts), 1)]
-        finally:
-            if whisper:
-                whisper.clear()
-                gc.collect()
-                torch.cuda.empty_cache()
+        """The transcript of each voice reference: given in alt_prompt, else made by the configured Whisper model, in VRAM until the last one."""
+        from shared.deepy.assets import whisper_model_name
+        from shared.deepy.transcribers import staying
+        with staying(whisper_model_name()):
+            return [text or self._transcribe(guide, index) for index, (guide, text) in enumerate(zip(guides, reference_transcripts(alt_prompt, len(guides))), 1)]
 
     @staticmethod
     def _file_key(path):
         stat = os.stat(path)
         return os.path.abspath(path), stat.st_size, stat.st_mtime_ns
 
-    def _transcribe(self, path, index, whisper):
-        """`whisper` holds the model (WanGP's shared loader, downloaded on first use), loaded at the first reference it transcribes."""
+    def _transcribe(self, path, index):
         from shared.deepy.assets import whisper_model_name
         model_name = whisper_model_name()
         def transcribe(paths):
-            from shared.deepy.transcription import load_whisper, transcribe_media
+            from shared.deepy.transcription import transcribe_media
             set_phase_status(f"Transcribing Voice Reference {index}")
-            if not whisper:
-                whisper.append(load_whisper(model_name, torch.device("cpu"), check_cancelled=self._check_abort))
-            # transcribe_media takes the model out of the list it receives: a copy keeps it here for the next reference.
-            return [transcribe_media(paths[0], timestamp_type="none", model_name=model_name, device="cuda", prepared_model=whisper[:], check_cancelled=self._check_abort)["text"]]
+            return [transcribe_media(paths[0], timestamp_type="none", model_name=model_name, device="cuda", check_cancelled=self._check_abort)["text"]]
         text = self.reference_cache.encode(transcribe, [path], cache_keys=[("transcript", model_name, *self._file_key(path))])[0]
         print(f"[Fish Audio] Whisper Transcript of Voice Reference {index}: {text}")
         validate_drama3_text(text, f"Whisper transcript of voice reference {index} (type its transcript instead)")

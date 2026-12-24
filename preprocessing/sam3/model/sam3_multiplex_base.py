@@ -1,3 +1,4 @@
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 import datetime
 import logging
 import math
@@ -436,6 +437,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
         orig_vid_height: int,
         orig_vid_width: int,
         is_image_only: bool = False,
+        mask_preview: bool = False,
     ):
         profiling_enabled = self._start_profiling(frame_idx)
 
@@ -452,6 +454,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
                 orig_vid_height=orig_vid_height,
                 orig_vid_width=orig_vid_width,
                 is_image_only=is_image_only,
+                mask_preview=mask_preview,
             )
         finally:
             if profiling_enabled:
@@ -480,6 +483,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
         orig_vid_height: int,
         orig_vid_width: int,
         is_image_only: bool,
+        mask_preview: bool = False,
     ):
         """
         This function handles one-step inference for the multiplex model in an SPMD manner.
@@ -536,13 +540,8 @@ class Sam3MultiplexBase(Sam3VideoBase):
             det_out = {k: det_out[k][0] for k in det_out}
             # Move detections we'll actually keep at the top for future logic
             pos_pred_mask_idx = pos_pred_mask.argsort(descending=True)
-            pos_pred_mask = torch.index_select(
-                pos_pred_mask, dim=0, index=pos_pred_mask_idx
-            )
-            det_out = {
-                k: torch.index_select(det_out[k], dim=0, index=pos_pred_mask_idx)
-                for k in det_out
-            }
+            pos_pred_mask = pos_pred_mask[pos_pred_mask_idx]
+            det_out = {k: v[pos_pred_mask_idx] for k, v in det_out.items()}
 
         # Step 3: based on detection outputs and the propagated SAM2 prediction masks, we make plans
         # for SAM2 masklet updates (i.e. which objects to add and remove, how to load-balance them, etc).
@@ -574,8 +573,10 @@ class Sam3MultiplexBase(Sam3VideoBase):
         )
 
         # Step 4: based on `sam2_update_plan`, each GPU executes the update w.r.t. its local SAM2 inference states
+        # Independent previews only consume this frame's detection masks.
+        # Avoid creating tracklets and running the temporal memory encoder.
         with torch.profiler.record_function("run_tracker_update_execution_phase"):
-            tracker_states_local_new = self.run_tracker_update_execution_phase(
+            tracker_states_local_new = tracker_states_local if mask_preview else self.run_tracker_update_execution_phase(
                 frame_idx=frame_idx,
                 num_frames=num_frames,
                 reverse=reverse,
@@ -743,43 +744,11 @@ class Sam3MultiplexBase(Sam3VideoBase):
 
         # Step 3: build SAM2 backbone features and store them in `feature_cache`
         backbone_cache = {}
-        if self.is_multiplex:
-            # For the multiplex model we have separate interaction and propagation features
-            # TODO: We do not need the interaction features every frame so there are rooms for optimization
-            interaction_sam_mask_decoder = self.tracker.interactive_sam_mask_decoder
-            interaction_backbone_fpn = [
-                interaction_sam_mask_decoder.conv_s0(
-                    sam3_image_out["interactive_backbone_fpn_0"]
-                ),
-                interaction_sam_mask_decoder.conv_s1(
-                    sam3_image_out["interactive_backbone_fpn_1"]
-                ),
-                sam3_image_out[
-                    "interactive_backbone_fpn_2"
-                ],  # fpn_2 doesn't need additional conv
-            ]
-            interaction_backbone_out = {
-                "vision_features": interaction_backbone_fpn[-1],  # top-level feature
-                "vision_mask": None,
-                "vision_pos_enc": sam3_image_out["interactive_backbone_pos_enc"],
-                "backbone_fpn": [
-                    NestedTensor(x, None) for x in interaction_backbone_fpn
-                ],
-            }
-            backbone_cache["interactive"] = interaction_backbone_out
-        sam_mask_decoder = self.tracker.sam_mask_decoder
-        sam2_backbone_fpn = [
-            sam_mask_decoder.conv_s0(sam3_image_out["sam2_backbone_fpn_0"]),
-            sam_mask_decoder.conv_s1(sam3_image_out["sam2_backbone_fpn_1"]),
-            sam3_image_out["sam2_backbone_fpn_2"],  # fpn_2 doesn't need additional conv
-        ]
-        sam2_backbone_out = {
-            "vision_features": sam2_backbone_fpn[-1],  # top-level feature
-            "vision_mask": None,
-            "vision_pos_enc": sam3_image_out["sam2_backbone_pos_enc"],
-            "backbone_fpn": [NestedTensor(x, None) for x in sam2_backbone_fpn],
-        }
-        backbone_cache["sam2_backbone_out"] = sam2_backbone_out
+        for prefix, key, decoder in self._tracker_heads():
+            levels = [sam3_image_out[f"{prefix}_backbone_fpn_{i}"] for i in range(3)]
+            backbone_cache[key] = self._tracker_features(
+                decoder, levels, sam3_image_out[f"{prefix}_backbone_pos_enc"]
+            )
 
         with torch.profiler.record_function("run_backbone_and_detection.feature_cache"):
             feature_cache[frame_idx] = (
@@ -789,6 +758,21 @@ class Sam3MultiplexBase(Sam3VideoBase):
         # remove from `feature_cache` old features to save GPU memory
         feature_cache.pop(frame_idx - 1 if not reverse else frame_idx + 1, None)
         return det_out, pos_pred_mask
+
+    def _tracker_heads(self):
+        if self.is_multiplex:
+            yield "interactive", "interactive", self.tracker.interactive_sam_mask_decoder
+        yield "sam2", "sam2_backbone_out", self.tracker.sam_mask_decoder
+
+    @staticmethod
+    def _tracker_features(decoder, levels, positions):
+        fpn = [decoder.conv_s0(levels[0]), decoder.conv_s1(levels[1]), levels[2]]
+        return {
+            "vision_features": fpn[-1],
+            "vision_mask": None,
+            "vision_pos_enc": positions,
+            "backbone_fpn": [NestedTensor(x, None) for x in fpn],
+        }
 
     def run_tracker_propagation(
         self,

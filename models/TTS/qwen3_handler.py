@@ -232,7 +232,6 @@ def get_qwen3_model_def(base_model_type: str) -> dict:
         "text_prompt_enhancer_instructions": TTS_MONOLOGUE_PROMPT,
         "text_prompt_enhancer_max_tokens": 512,
         "prompt_enhancer_button_label": "Write",
-        "compile": False,
         "parent_model_type": "qwen3_tts_base",
         "lm_decoder": True,
             "prompt_enhancer_def": {

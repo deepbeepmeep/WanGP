@@ -33,6 +33,7 @@ from .vidu_s3_model import FPS, PROGRESS_SECONDS, ViduS3EditingModel, ViduS3Text
 
 DAC_ENCODER_FILE = "vidu_s3/vidu_s3_dac_encoder_fp32.safetensors"  # FP32: its latents drift in BF16
 MAX_REFERENCES = 3
+KEPT_CAPTIONS = 32  # directions of a live video kept encoded in VRAM (about 2 MB each) besides the ones in use
 # the refiner's blocks run as CUDA graphs up to this many tokens per output frame (480p: 1620, 25 % faster refiner; 1080p class: 4128, where
 # their graph pool, 2 GB, stays reserved while the backbone runs and pushes refiner blocks out of VRAM: 1.6x slower overall on 32 GB)
 REFINER_GRAPH_FRAME_TOKENS = 2048
@@ -449,7 +450,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         end there, the instructions follow one another from it, the last one until the end. Their captions are encoded together (one text
         encoder load) into embeddings, the reference images they add encoded into latents. None when interrupted."""
         segments, segment_refs, captions = plan
-        kept = [index for index, (start, _, _, _) in enumerate(segments) if start < now]
+        kept = [index for index, (start, _, _, _) in enumerate(segments) if start < now][-1:]  # (a live video can last hours: the ones before are over)
         new_segments, new_refs, new_captions = [], [], []
         for index in kept:
             start, end, text, refs = segments[index]
@@ -477,7 +478,13 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         if missing:
             set_phase_status("Encoding Text Prompts")
             embeddings.update(zip(missing, self.text_encoder_cache.encode(self.text_encoder.encode, missing, device=self.device, parallel=True)))
-        return None if self._interrupt else (new_segments, new_refs, new_captions)
+        if self._interrupt:
+            return None
+        for caption in dict.fromkeys(new_captions):  # the directions used last stay encoded, at the end
+            embeddings[caption] = embeddings.pop(caption)
+        for caption in [caption for caption in embeddings if caption not in new_captions][:-KEPT_CAPTIONS]:
+            del embeddings[caption]
+        return new_segments, new_refs, new_captions
 
     def _wait_stream(self, stream, waiting, cache_key):
         """A live video waiting for speech (a feed idle between lines): the causal state of its VAE decoder stream goes to RAM meanwhile (other
@@ -772,9 +779,12 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                 upsampler.close()  # (its last chunks published)
             keep = stream.frames_published > 0 and not self._interrupt
         finally:
+            if isinstance(audio, live_stream.LiveFeed):
+                # The feed can outlive the run. Its idle callback holds the decoder's frame cache.
+                audio.model_waits = None
             if upsampler is not None:
                 upsampler.close(abort=True)
-            state = features = None
+            state = features = decode_stream = None
             self.backbone.close_cache(cache_key)
             self._tables = {}
             if live:

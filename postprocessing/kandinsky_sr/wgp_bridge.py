@@ -7,7 +7,9 @@ from shared.utils.download import process_files_def_if_needed
 
 
 class ImageSR(SimpleScaleSuffixMixin):
-    video = False
+    video = flash = False
+    file_prefix = "Kandinsky_ImageSR_2_"
+    description = "One-step tiled image super-resolution with adjustable creativity."
     method = "kandinsky_imagesr"
     name = "Kandinsky ImageSR 2.0"
     repo = "DeepBeepMeep/Kandinsky5"
@@ -32,9 +34,7 @@ class ImageSR(SimpleScaleSuffixMixin):
             "multipliers": {cls.method: cls.scales},
             "pos": 26,
             "postprocessing_category": "upsampler",
-            "description": "Two-step latent video super-resolution with a learned spatial upscaler."
-            if cls.video
-            else "One-step tiled image super-resolution with adjustable creativity.",
+            "description": cls.description,
         }
         if not cls.video:
             definition["method_parameters"] = {
@@ -51,9 +51,9 @@ class ImageSR(SimpleScaleSuffixMixin):
                         "default": 4,
                         "tooltip_label": "Creativity levels",
                         "description": (
-                            "Controls how strongly ImageSR redraws fine detail in its single refinement step per tile. "
-                            "0 still upscales, with the lightest touch to preserve small text and fine lines. "
-                            "4 is the model's default for both 2× and 4×. "
+                            "Controls how strongly ImageSR redraws fine detail in its single refinement step. "
+                            "0 has the lightest touch, to preserve small text and fine lines. "
+                            "4 is the model's default at every scale. "
                             "8 applies the strongest refinement and can invent texture, such as strands of hair or threads in fabric."
                         ),
                         "ui": ["postprocessing", "late_postprocessing", "media_flow"],
@@ -72,7 +72,7 @@ class ImageSR(SimpleScaleSuffixMixin):
         return ""
 
     def _defs(self, scale, precision):
-        prefix = "Kandinsky_VideoSR_2_" if self.video else "Kandinsky_ImageSR_2_"
+        prefix = self.file_prefix
         files = [prefix + precision + ".safetensors"]
         if self.video:
             native = 4 if scale == 4 else 2
@@ -122,7 +122,7 @@ class ImageSR(SimpleScaleSuffixMixin):
             for f in d["fileList"][0]
         )
         if self.runner is None:
-            self.runner = SRRuntime(self.video)
+            self.runner = SRRuntime(self.video, self.flash)
         self.runner.load(files, 4 if self.split_value(spatial_upsampling)[1] == 4 else 2, init_pipe)
 
     def upscale(
@@ -154,8 +154,19 @@ class ImageSR(SimpleScaleSuffixMixin):
             self.runner = None
 
 
+class ImageSRFlash(ImageSR):
+    flash = True
+    file_prefix = "Kandinsky_ImageSR_2_Flash_"
+    description = "A lighter Kandinsky ImageSR 2.0: half the weights, and a ×1 choice that enhances a picture at its own size. It refines the whole picture in one step."
+    method = "kandinsky_imagesr_flash"
+    name = "Kandinsky ImageSR 2.0 Flash"
+    scales = (1.0, 2.0, 4.0)
+
+
 class VideoSR(ImageSR):
     video = True
+    file_prefix = "Kandinsky_VideoSR_2_"
+    description = "Two-step latent video super-resolution with a learned spatial upscaler."
     method = "kandinsky_videosr"
     name = "Kandinsky Video SR 2.0"
     repo = "DeepBeepMeep/Kandinsky6"

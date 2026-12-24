@@ -68,6 +68,7 @@ class Engine:
             pipe, options = {"obssplat": self.model}, {"budgets": {"obssplat": 0}}
             setup = init_pipe or partial(memory.init_pipe, server_config=handler.server_config)
             profile = setup(pipe, options, 0)
+            self.model.encoder.rvrt.stream_history = memory.minimal_vram(options)
             self.manager = offload.profile(pipe, profile_no=profile, quantizeTransformer=False, convertWeightsFloatTo=None, **options)
             self.name = f"{NAME} Live {id(self)}" if live else NAME
             offload_registry.register_offloadobj(self.name, self.manager, self.release)

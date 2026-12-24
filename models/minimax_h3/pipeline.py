@@ -461,7 +461,6 @@ class MiniMaxH3Pipeline:
         self.ptd = False
         self.audio_only = bool(audio_only)
         self.reference_drop = None  # reference compression, while a generation adds its references: the share of each reference video's tokens left out
-        self.dialogue_whisper = None
         self.dtype = dtype
         self.text_encoder_cache = TextEncoderCache()
         self.recycle_latents = False  # model def "recycle_latents": a continuation's overlap rows are the previous call's latents (_recycled_overlap)
@@ -494,7 +493,7 @@ class MiniMaxH3Pipeline:
     @_interrupt.setter
     def _interrupt(self, value):
         self._abort = bool(value)
-        for name in ("transformer", "text_encoder", "vae", "audio_vae", "latent_upscaler", "dialogue_whisper"):
+        for name in ("transformer", "text_encoder", "vae", "audio_vae", "latent_upscaler"):
             if hasattr(self, name):
                 module = getattr(self, name)
                 if module is not None:
@@ -584,8 +583,6 @@ class MiniMaxH3Pipeline:
             self.audio_vae._interrupt = self._interrupt
         if self.latent_upscaler is not None:
             self.latent_upscaler._interrupt = self._interrupt
-        if self.dialogue_whisper is not None:
-            self.dialogue_whisper._interrupt = self._interrupt
 
     @staticmethod
     def _update_tensor_digest(digest, tensor):
@@ -952,7 +949,7 @@ class MiniMaxH3Pipeline:
                 duration_seconds=duration_seconds, sampling_steps=sampling_steps, seed=seed, shift=shift, callback=callback,
                 VAE_tile_size=VAE_tile_size, fps=fps, sample_solver=sample_solver, attention_sparsity=attention_sparsity,
                 loras_slists=loras_slists, loras_selected=loras_selected, custom_settings=custom_settings,
-                set_progress_status=set_progress_status, verbose_level=verbose_level)
+                set_progress_status=set_progress_status, verbose_level=verbose_level, offloadobj=offloadobj)
         self._use_shared_components()
         hyperflow = self.transformer.endpoint_gate is not None  # HyperFlow H3 Flash
         two_phases = int(guide_phases) > 1
@@ -1959,11 +1956,12 @@ class MiniMaxH3Pipeline:
             payload["hyperflow_lora"] = (hyperflow_lora, hyperflow_lora_2) if hyperflow_lora_2 else None
             self._check_abort()
             phase_2_generator = torch.Generator(device="cpu").manual_seed(int(seed))
-            phase_2_sigmas_video = (torch.tensor((float(switch_threshold), *H3_PHASE_2_SIGMAS[1:]), dtype=torch.float32, device=self.device)
-                                   if int(sampling_steps2) == len(H3_PHASE_2_SIGMAS) - 1
-                                   else torch.linspace(float(switch_threshold), 0.0, int(sampling_steps2) + 1, dtype=torch.float32, device=self.device))
             if phase_2_sigmas is not None:
                 phase_2_sigmas_video = torch.tensor([*phase_2_sigmas, 0.0], dtype=torch.float32, device=self.device)
+            elif int(sampling_steps2) == len(H3_PHASE_2_SIGMAS) - 1 and float(switch_threshold) > H3_PHASE_2_SIGMAS[1]:
+                phase_2_sigmas_video = torch.tensor((float(switch_threshold), *H3_PHASE_2_SIGMAS[1:]), dtype=torch.float32, device=self.device)
+            else:  # Keep the schedule descending even when the start is at or below the usual second sigma.
+                phase_2_sigmas_video = torch.linspace(float(switch_threshold), 0.0, int(sampling_steps2) + 1, dtype=torch.float32, device=self.device)
             if not dwd_two_phase:  # phase 2 keeps the audio of phase 1, except for DWD UltraFrame, which denoises it again
                 target_audio_condition_latents = audio_t
             target_video_condition_frames = 0

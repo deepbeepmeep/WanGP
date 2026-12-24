@@ -1,13 +1,12 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
 """Utilities for masks manipulation"""
 
 import numpy as np
-import pycocotools.mask as maskUtils
 import torch
-from pycocotools import mask as mask_util
 
 
 def instance_masks_to_semantic_masks(
@@ -147,6 +146,9 @@ def compute_F_measure(
 
     Assumes the boundary and dilated boundaries have already been computed and converted to RLE
     """
+    # Only offline evaluation and polygon annotation conversion need COCO tools.
+    from pycocotools import mask as maskUtils
+
     gt_match = maskUtils.merge([gt_boundary_rle, dt_dilated_boundary_rle], True)
     dt_match = maskUtils.merge([dt_boundary_rle, gt_dilated_boundary_rle], True)
 
@@ -173,6 +175,19 @@ def compute_F_measure(
         f_val = 2 * precision * recall / (precision + recall)
 
     return f_val
+
+
+def _coco_counts(runs):
+    """COCO stores signed five-bit groups, delta coding runs after the third."""
+    data = bytearray()
+    for i, count in enumerate(runs):
+        if i > 2:
+            count -= runs[i - 2]
+        while not -16 <= count < 16:
+            data.append(48 + 32 + (count & 31))
+            count >>= 5
+        data.append(48 + (count & 31))
+    return data.decode("ascii")
 
 
 @torch.no_grad()
@@ -236,10 +251,7 @@ def rle_encode(orig_mask, return_areas=False):
         end = boundaries[i].item()
         run_lengths = change_indices[beg:end]
 
-        uncompressed_rle = {"counts": run_lengths, "size": list(orig_mask.shape[1:])}
-        h, w = uncompressed_rle["size"]
-        rle = mask_util.frPyObjects(uncompressed_rle, h, w)
-        rle["counts"] = rle["counts"].decode("utf-8")
+        rle = {"counts": _coco_counts(run_lengths), "size": list(orig_mask.shape[1:])}
         if return_areas:
             rle["area"] = mask_areas[i]
         batch_rles.append(rle)
@@ -255,17 +267,8 @@ def robust_rle_encode(masks):
 
     try:
         return rle_encode(masks)
-    except RuntimeError as _:
-        masks = masks.cpu().numpy()
-        rles = [
-            mask_util.encode(
-                np.array(mask[:, :, np.newaxis], dtype=np.uint8, order="F")
-            )[0]
-            for mask in masks
-        ]
-        for rle in rles:
-            rle["counts"] = rle["counts"].decode("utf-8")
-        return rles
+    except RuntimeError:
+        return rle_encode(masks.cpu())
 
 
 def ann_to_rle(segm, im_info):
@@ -275,6 +278,8 @@ def ann_to_rle(segm, im_info):
     Returns:
         ann (rle)
     """
+    from pycocotools import mask as mask_util
+
     h, w = im_info["height"], im_info["width"]
     if isinstance(segm, list):
         # polygon -- a single object might consist of multiple parts

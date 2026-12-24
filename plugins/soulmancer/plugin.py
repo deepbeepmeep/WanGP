@@ -65,14 +65,14 @@ class SoulmancerPlugin(WAN2GPPlugin):
             self.request_global(name)
         self.add_tab(tab_id=PlugIn_Id, label=PlugIn_Name, component_constructor=self.create_ui)
         self.register_web_app(WEB_PATH, self.create_web_app)
-        self.register_deepy_prime_tool(self.soulmancer_say, name="soulmancer_say", display_name="Soulmancer: Say", pause_runtime=True, pause_reason="tool")
-        self.register_deepy_prime_tool(self.soulmancer_show, name="soulmancer_show", display_name="Soulmancer: Show", pause_runtime=False)
-        self.register_deepy_prime_tool(self.soulmancer_photos, name="soulmancer_photos", display_name="Soulmancer: Photos and Voices", pause_runtime=False)
-        self.register_deepy_prime_tool(self.soulmancer_table, name="soulmancer_table", display_name="Soulmancer: Table", pause_runtime=False)
+        self.register_deepy_prime_tool(self.soulmancer_say, name="soulmancer_say", display_name="Soulmancer: Say", pause_runtime=True, pause_reason="tool", private=True)
+        self.register_deepy_prime_tool(self.soulmancer_show, name="soulmancer_show", display_name="Soulmancer: Show", pause_runtime=False, private=True)
+        self.register_deepy_prime_tool(self.soulmancer_photos, name="soulmancer_photos", display_name="Soulmancer: Photos and Voices", pause_runtime=False, private=True)
+        self.register_deepy_prime_tool(self.soulmancer_table, name="soulmancer_table", display_name="Soulmancer: Table", pause_runtime=False, private=True)
         # waiting for the user, Deepy gives the GPU away but keeps its models loaded, parked (what loads meanwhile, e.g. the transcription,
         # takes only the blocks it needs): the user's words find it in VRAM, without the restore its say call's pause made it go through
-        self.register_deepy_prime_tool(self.soulmancer_listen, name="soulmancer_listen", display_name="Soulmancer: Listen", pause_runtime=True, pause_reason="light_job")
-        self.register_deepy_toolbox("Private Studio actions for an active Soulmancer request.", toolbox_id="soulmancer", display_name="Soulmancer",
+        self.register_deepy_prime_tool(self.soulmancer_listen, name="soulmancer_listen", display_name="Soulmancer: Listen", pause_runtime=True, pause_reason="light_job", private=True)
+        self.register_deepy_toolbox("Private Studio actions for an active Soulmancer request.", toolbox_id="soulmancer", display_name="Soulmancer", private=True,
                                     guide="Only when Studio requests it, use prepare for director review or production for continuity after approval.")
         self.register_deepy_action(self.prepare, scripts=False, listed=False, summary="Prepare the story and cast for director review.")
         self.register_deepy_action(self.production, scripts=False, listed=False, summary="Plan the approved production's continuity and staging.")

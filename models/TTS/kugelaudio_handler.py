@@ -111,7 +111,6 @@ def _get_kugelaudio_model_def():
             "default": "T",
         },
         "prompt_enhancer_button_label": "Write",
-        "compile": ["transformer"],
     }
 
 

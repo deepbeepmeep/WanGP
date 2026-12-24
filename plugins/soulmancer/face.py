@@ -9,7 +9,7 @@ import threading
 import torch
 
 REGISTRY_NAME = "soulmancer_face"
-GUEST_PROFILE = 3.5  # the generations made during a session (Deepy's, the user's): Profile 3+, none of the reserved RAM keeping the session's models
+GUEST_PROFILE = 0  # Profile 0 for main-queue generations while Soulmancer holds the slot's profile.
 
 
 def dlss_intensity(upscale):
@@ -178,19 +178,11 @@ class Face:
             return runtime.vram_capacity() > 6 * 2**30
         return True
 
-    def make_room(self, engine=None):
-        """A reduced Avatar can coexist with dense Bonsai under MMGP's allocator, giving VRAM back on demand.
-        For MoE Deepy retain immediate suspension so its experts see all the free room when they are placed."""
+    def make_room(self, residency=None):
+        """Only a live conversation with room for its next turn keeps the video stages parked."""
         if self.offloadobj is not None:
-            config = self.plugin.server_config
-            if engine is not None:
-                config = engine.apply(config)
-            reduced = self.options and self.options["refinement"] != "full"
-            from mmgp import runtime
-            if reduced and runtime.vram_capacity() >= 12 * 2**30 and config.get("prompt_enhancer_quantization") in ("gguf_ptq1", "gguf_ptq1_25"):
-                from shared.remote_llm.config import ENGINE_QWEN38_27B, resolve_role_engine
-                if resolve_role_engine(config, "deepy") == ENGINE_QWEN38_27B and self.offloadobj.park():
-                    return
+            if residency is not None and residency.park_avatar(self.offloadobj):
+                return
             self.offloadobj.suspend()
 
     def release(self):

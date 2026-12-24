@@ -182,6 +182,77 @@ def blend_weights(
     return axes[0][:, None] * axes[1][None, :]
 
 
+class _ByteCanvas:
+    """Keep only unfinished overlaps in FP32, rounding once after their last contribution."""
+
+    def __init__(self, contexts, scale, count, norm):
+        boxes = [box for members in contexts.values() for box, _ in members]
+        # Partition at every tile edge. Even the last, flush tile can overlap
+        # several neighbours, and boxes with a shared context run together.
+        ys = sorted({y for y0, _, y1, _ in boxes for y in (y0, y1)})
+        xs = sorted({x for _, x0, _, x1 in boxes for x in (x0, x1)})
+        self.regions, self.first, self.last = {}, {}, {}
+        self.norm, self.count = norm, count
+        self.pending, self.finished = {}, []
+        for box in boxes:
+            top, left, bottom, right = box
+            regions = self.regions[box] = []
+            for y, yy in zip(ys, ys[1:]):
+                if y < top or yy > bottom:
+                    continue
+                for x, xx in zip(xs, xs[1:]):
+                    if x < left or xx > right:
+                        continue
+                    key = (y, x)
+                    self.first.setdefault(key, box)
+                    self.last[key] = box
+                    dst = slice(y * scale, yy * scale), slice(x * scale, xx * scale)
+                    src = slice((y - top) * scale, (yy - top) * scale), slice((x - left) * scale, (xx - left) * scale)
+                    regions.append((key, dst, src))
+
+    def add(self, box, start, crop, weight):
+        stop = start + len(crop)
+        for key, dst, src in self.regions[box]:
+            value = crop[..., src[0], src[1]] * weight[src]
+            last = self.last[key] == box
+            if self.first[key] == box and not last:
+                # The weighted crop already owns a dense allocation.
+                self.pending.setdefault(key, []).append((start, value))
+                continue
+            if key in self.pending:
+                # Edge tiles may render a different number of frames per
+                # batch. Keep the sum in the first tile's batch until the
+                # last contribution, then let that allocation go.
+                batches = self.pending[key]
+                for i, (offset, prior) in enumerate(batches):
+                    if prior is None or offset >= stop or offset + len(prior) <= start:
+                        continue
+                    lo, hi = max(start, offset), min(stop, offset + len(prior))
+                    incoming = value[lo - start:hi - start]
+                    partial = prior[lo - offset:hi - offset]
+                    if last:
+                        incoming.add_(partial)
+                        if hi == offset + len(prior):
+                            batches[i] = (offset, None)
+                    else:
+                        partial.add_(incoming)
+                    del incoming, partial
+                if last and stop == self.count:
+                    del self.pending[key]
+            if last:
+                value.div_(self.norm[dst]).clamp_(0, 1).mul_(255).add_(.5)
+                self.finished.append((start, dst, value.byte()))
+
+    def finish(self):
+        # Allocate the contiguous output after the final render state and
+        # the FP32 overlaps have gone, instead of before the first encode.
+        out = self.norm.new_empty((self.count, 3, *self.norm.shape), dtype=torch.uint8)
+        for start, (ys, xs), data in self.finished:
+            out[start:start + len(data), :, ys, xs].copy_(data)
+        self.finished.clear()
+        return out
+
+
 @torch.no_grad()
 def tiled_video(
     model: ClipModel,
@@ -195,8 +266,9 @@ def tiled_video(
     overlap: int = 32,
     halo: int = 16,
     max_group_bytes: int = 8 << 30,
+    pack_tiles: bool = False,
 ) -> Iterator[torch.Tensor]:
-    """``ClipModel.video`` with spatial tiling (see the module docstring)."""
+    """``ClipModel.video`` with spatial tiling. With pack_tiles, CUDA stitching returns RGB bytes."""
     num_in, _, h, w = lr.shape
     s, dev = space_scale, lr.device
     tile_sz, eff_overlap = resolve_tile_plan(
@@ -222,6 +294,10 @@ def tiled_video(
     total = (num_in - 1) * time_scale + 1
     group, stitch_dev = _tile_group_plan(h, w, s, dev, max_group_bytes)
     boxes = tile_boxes(h, w, tile_sz, eff_overlap)
+    # Bounding the unfinished area by all duplicate pixels avoids a second
+    # canvas when almost the whole frame is shared by the flush edge tiles.
+    duplicate = sum((y1 - y0) * (x1 - x0) for y0, x0, y1, x1 in boxes) - h * w
+    pack_tiles = pack_tiles and stitch_dev.type == "cuda" and 4 * duplicate < 3 * h * w
     weights = [blend_weights(b, h, w, s, eff_overlap, stitch_dev) for b in boxes]
     norm = torch.zeros(h * s, w * s, device=stitch_dev)
     for (y0, x0, y1, x1), wt in zip(boxes, weights, strict=True):
@@ -254,7 +330,9 @@ def tiled_video(
                 tracker.begin(w1 - w0, len(tau), len(contexts), group)
             for g0 in range(0, len(tau), group):
                 iv, ta = interval[g0 : g0 + group], tau[g0 : g0 + group]
-                out = torch.zeros(len(ta), 3, h * s, w * s, device=stitch_dev)
+                canvas = _ByteCanvas(contexts, s, len(ta), norm) if pack_tiles else None
+                if canvas is None:
+                    out = torch.zeros(len(ta), 3, h * s, w * s, device=stitch_dev)
                 for tile_no, ((cy0, cx0, cy1, cx1), members) in enumerate(contexts.items(), 1):
                     check_abort()
                     if tracker is not None:
@@ -290,8 +368,15 @@ def tiled_video(
                             crop = o[:, :, oy : oy + (y1 - y0) * s, ox : ox + (x1 - x0) * s].float()
                             if stitch_dev != crop.device:
                                 crop = crop.to(stitch_dev)
-                            out[c0:c1, :, y0 * s : y1 * s, x0 * s : x1 * s] += crop * wt
+                            if canvas is None:
+                                out[c0:c1, :, y0 * s : y1 * s, x0 * s : x1 * s] += crop * wt
+                            else:
+                                canvas.add((y0, x0, y1, x1), c0, crop, wt)
                         del crop, o
                     del state
-                yield out.div_(norm)
-                del out
+                if canvas is None:
+                    yield out.div_(norm)
+                    del out
+                else:
+                    yield canvas.finish()
+                    del canvas

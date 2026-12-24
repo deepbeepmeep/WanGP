@@ -19,14 +19,16 @@ import anyio
 from anyio.from_thread import start_blocking_portal
 
 from shared.api import WanGPSession
-from shared.deepy import media_registry
-from shared.deepy.config import DEEPY_AUTO_CANCEL_QUEUE_TASKS_DEFAULT, DEEPY_AUTO_CANCEL_QUEUE_TASKS_KEY, DEEPY_CONTEXT_TOKENS_DEFAULT, DEEPY_CONTEXT_TOKENS_KEY, DEEPY_MCP_AUTO_DISCOVER_PATHS_DEFAULT, DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY, DEEPY_PRIME_MCP_SERVERS_KEY, get_deepy_config_value, get_deepy_runtime_config, normalize_deepy_auto_cancel_queue_tasks, normalize_deepy_context_tokens, normalize_deepy_mcp_auto_discover_paths, normalize_deepy_prime_mcp_servers
+from shared.deepy import GENERATION_SKILL_URI, PRIME_GENERATION_GUIDE, clock, media_registry
+from shared.deepy.python_sandbox import IO_FROM_SCRIPTS
+from shared.deepy.config import DEEPY_ALLOW_READ_FILE_SYSTEM_KEY, DEEPY_AUTO_CANCEL_QUEUE_TASKS_DEFAULT, DEEPY_AUTO_CANCEL_QUEUE_TASKS_KEY, DEEPY_CONTEXT_TOKENS_DEFAULT, DEEPY_CONTEXT_TOKENS_KEY, DEEPY_FILE_SYSTEM_ACCESS_DISABLED, DEEPY_MCP_AUTO_DISCOVER_PATHS_DEFAULT, DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY, DEEPY_PRIME_MCP_SERVERS_KEY, get_deepy_config_value, get_deepy_runtime_config, normalize_deepy_auto_cancel_queue_tasks, normalize_deepy_context_tokens, normalize_deepy_mcp_auto_discover_paths, normalize_deepy_prime_mcp_servers
 from shared.gradio import assistant_chat
 from shared.mcp.server import _compact_job_snapshot, build_inprocess_server, resolve_gallery_media_path
 from shared.mcp.resources import RESOURCE_ALIASES, RESOURCE_DESCRIPTION, query_resources, resource_record, _extract_markdown_sections, _select_markdown_sections, _search_markdown_sections, _resource_read_blocks
 
 
 REMOTE_JOB_WAIT_S = 600  # a remote engine's generation or post-processing call returns by then, its job still running
+LONG_CALL_CHARS = 4000  # an argument this long that arrives broken: the refusal advises smaller calls (a 10,600-character plan lost a brace, then its repeats failed)
 
 
 def _resolve_external_stdio_command(value: str, allow_changed_path_search: bool = False) -> str:
@@ -75,24 +77,47 @@ def _mcp_connection_error_message(error: BaseException) -> str:
     return "; ".join(dict.fromkeys(leaves)) or type(error).__name__
 
 
+# What a scheduled run may not do unless its job allows it (session.plugin_permissions; "folders" and "mcp" have no tool of their own)
+PERMISSION_TOOLS = {"generation": ("wangp_generate", "wangp_postprocess", "wangp_plugins"), "web": ("wangp_web_search",), "python": ("wangp_python",)}
+GENERATION_TOOLS = frozenset(("wangp_models", "wangp_model", "wangp_templates", "wangp_validate", "wangp_generate", "wangp_postprocess"))
+NOT_PERMITTED = "The user did not allow this for this scheduled job. Go on without it, and say in the document what is missing because of it."
+
+
 class DeepyPrimeTools:
     _POLL_INTERVAL_SECONDS = 0.2
     _plugin_tools_by_name = {}
+    plugin_owner_id = ""
+    generation_skill = False
+    plugin_toolboxes = True
     allow_async = False  # remote engines start jobs in the background (wait=false) and wait for them in bounded calls
     _queue_on_server = False  # their jobs join the queue whether or not a turn is still running to forward them
+    _prime_queue = None
+    _not_permitted = frozenset()
 
-    def __init__(self, state: dict[str, Any], send_cmd: Callable[..., None], assistant_session, zero_tools=None, allow_async: bool = False) -> None:
+    def __init__(self, state: dict[str, Any], send_cmd: Callable[..., None], assistant_session, zero_tools=None, allow_async: bool = False, event_service=None) -> None:
         self.allow_async = allow_async
         self.state = state
         self.send_cmd = send_cmd
         self.assistant_session = assistant_session
         self._zero_tools = zero_tools
         from shared.deepy.filesystem import build_file_access_policy
-        from shared.deepy.prime_filesystem import build_prime_policy, with_memory
+        from shared.deepy.prime_filesystem import build_prime_policy, with_job_documents, with_memory
         from shared.deepy import memory, session_store
 
-        base_policy = build_file_access_policy(zero_tools._server_config() if zero_tools is not None else get_deepy_runtime_config())
-        self._api_session = WanGPSession(webui_state=state, console_output=False, console_isatty=False, webui_concurrent=allow_async)
+        permissions = assistant_session.plugin_permissions
+        def permitted(kind):
+            return permissions is None or kind in permissions
+        config = zero_tools._server_config() if zero_tools is not None else get_deepy_runtime_config()
+        base_policy = build_file_access_policy(config if permitted("folders") else {**config, DEEPY_ALLOW_READ_FILE_SYSTEM_KEY: DEEPY_FILE_SYSTEM_ACCESS_DISABLED})
+        self._not_permitted = {name for kind, names in PERMISSION_TOOLS.items() if not permitted(kind) for name in names}
+        chat = not assistant_session.plugin_agent_id and not assistant_session.plugin_text_only and assistant_session.plugin_deferred_tools is None
+        self._api_session = WanGPSession(webui_state=state, console_output=False, console_isatty=False, webui_concurrent=allow_async or chat)
+        if chat:
+            from shared.deepy.prime_queue import PrimeQueue
+            self._prime_queue = self._api_session._prime_queue = PrimeQueue(self._api_session, assistant_session, event_service, self._finished_job)
+        from shared.deepy.publications import Publisher
+        self._api_session._publisher = Publisher() if chat else assistant_session.plugin_publisher
+        self._api_session._generation_refused = "" if permitted("generation") else NOT_PERMITTED
         from shared.utils.workspace_storage import host_for_gen
         host = host_for_gen(state['gen'])
         if host is not None:
@@ -100,7 +125,7 @@ class DeepyPrimeTools:
             if assistant_session.plugin_agent_id:
                 self._api_session._agent_context = assistant_session.plugin_agent_id
         from shared.deepy.hybrid import service_for
-        service = service_for(state) if allow_async else None
+        service = service_for(state) if allow_async or chat else None
         self._queue_on_server = service is not None
         self._api_session._gradio_webui_context = {"load_queue": service.load_inline_queue} if service is not None else {"defer_load_queue_trigger": True}
 
@@ -110,18 +135,28 @@ class DeepyPrimeTools:
         # The session's notes beside its workspace; the notes kept across sessions: the user's when enabled, or a plugin job's own folder (see memory.py)
         self.file_access_policy = with_memory(build_prime_policy(base_policy, workspace), workspace.parent / memory.SESSION_FOLDER, memory.shared_folder(assistant_session.shared_memory))
         self._memory_instructions = memory.instructions(self.file_access_policy)
+        if assistant_session.plugin_documents is not None:
+            self.file_access_policy = with_job_documents(self.file_access_policy, assistant_session.plugin_documents)
         if zero_tools is not None:
             zero_tools.file_access_policy_override = self.file_access_policy
         self.assistant_session.file_access_policy = self.file_access_policy
         self.allow_read_file_system = self.file_access_policy.read_enabled
         from shared.utils.plugins import get_deepy_prime_plugin_tools
 
-        self._plugin_tools_by_name = {definition.name: definition for definition in get_deepy_prime_plugin_tools() if not definition.requires_file_system or base_policy.read_enabled}
+        self.plugin_owner_id = self._api_session._deepy_plugin_id = assistant_session.plugin_owner_id
+        self.generation_skill = assistant_session.plugin_generation_skill
+        self.plugin_toolboxes = self._api_session._deepy_plugin_toolboxes = assistant_session.plugin_toolboxes
+        self._plugin_tools_by_name = {definition.name: definition for definition in get_deepy_prime_plugin_tools(self.plugin_owner_id) if not definition.requires_file_system or base_policy.read_enabled}
         self._tool_progress_callback: Callable[..., None] | None = None
         self._server = build_inprocess_server(self._api_session, toolbox=zero_tools, default_job_event_limit=0, file_access_policy=self.file_access_policy, api_version="2.1", allow_async=allow_async)
+        if self.generation_skill and not self.text_only and self.deferred_tools is None:
+            self._server.resource(GENERATION_SKILL_URI, name="media-generation", title="Media Generation",
+                                  description="Select models and templates, prepare settings, validate, generate and postprocess media. Includes tool schemas.",
+                                  mime_type="text/markdown")(self._generation_guide)
         self._server._wangp_wait_interrupted = self._is_interrupted  # the chat Stop button ends a wait for jobs
         if self._server._wangp_python_sandbox is not None:
             sandbox = self._server._wangp_python_sandbox
+            sandbox.plugin_owner_id = self.plugin_owner_id
             sandbox.interrupted = self._is_interrupted  # the chat Stop button kills a running script
             sandbox.call_tool = lambda name, arguments: self.call(name, arguments, inline=True)  # scripts call WanGP's tools with Prime's own bookkeeping
             sandbox.progress = self._report_script_progress
@@ -139,7 +174,7 @@ class DeepyPrimeTools:
         self.pause_runtime: Callable[..., None] | None = None  # set by the engine running this toolbox: releases Deepy's GPU before a script's GPU tool
         self.run_script_tool: Callable[..., dict[str, Any]] | None = None  # set by the engine too: gives a script's tool call its own transcript card
         self._background_jobs = {}
-        self._external_servers = normalize_deepy_prime_mcp_servers(get_deepy_config_value(DEEPY_PRIME_MCP_SERVERS_KEY, {}))
+        self._external_servers = normalize_deepy_prime_mcp_servers(get_deepy_config_value(DEEPY_PRIME_MCP_SERVERS_KEY, {}) if permitted("mcp") else {})
         self._auto_discover_mcp_paths = normalize_deepy_mcp_auto_discover_paths(get_deepy_config_value(DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY, DEEPY_MCP_AUTO_DISCOVER_PATHS_DEFAULT))
         self._external_server_errors: dict[str, str] = {}
         self._request_queue: queue.Queue[Any] = queue.Queue()
@@ -169,6 +204,9 @@ class DeepyPrimeTools:
             self._zero_tools.send_cmd = send_cmd
 
     def close(self) -> None:
+        if self._prime_queue and self._prime_queue.events:
+            self._prime_queue.events.close()
+            self._prime_queue.continuations.close()
         if self._active_job_id:
             try:
                 if self._active_session_job is not None:
@@ -189,8 +227,14 @@ class DeepyPrimeTools:
         self._worker_future.result(timeout=30)
         self._portal_context.__exit__(None, None, None)
         self._api_session.close()
+        if self._prime_queue:
+            self._api_session.__dict__.pop("_prime_queue", None)
 
     def cancel_active_job(self) -> str:
+        if self._prime_queue and self._prime_queue.reporting:
+            return ""  # stopping a report never cancels the jobs it observes
+        if self._prime_queue and self._prime_queue.continuations:
+            self._prime_queue.continuations.stop_turn()
         job_id = str(self._active_job_id or "").strip()
         background_id = ""
         auto_abort = normalize_deepy_auto_cancel_queue_tasks(get_deepy_config_value(DEEPY_AUTO_CANCEL_QUEUE_TASKS_KEY, DEEPY_AUTO_CANCEL_QUEUE_TASKS_DEFAULT))
@@ -327,6 +371,9 @@ class DeepyPrimeTools:
                                 return [{"uri": str(item.uri), "mime_type": str(item.mimeType or ""), **({"text": item.text} if hasattr(item, "text") else {"blob": item.blob})} for item in response.contents]
 
                             budget = min(16000, normalize_deepy_context_tokens(get_deepy_config_value(DEEPY_CONTEXT_TOKENS_KEY, DEEPY_CONTEXT_TOKENS_DEFAULT)) // 2)
+                            if self.generation_skill and arguments.get("uri") == GENERATION_SKILL_URI:
+                                # Keep the workflow and contracts in one read when they fit the tool result budget.
+                                budget = min(24000, 2 * budget - 1024)
                             future.set_result(await query_resources(self._server._wangp_pages, self._resource_defs, read_resource, arguments, servers=clients, unavailable_servers=self._external_server_errors, read_page_chars=budget))
                             continue
                         server_name, original_name = self._tool_routes[tool_name]
@@ -508,6 +555,15 @@ class DeepyPrimeTools:
                 snapshot["output_file"] = str(generated_files[-1])
         return _compact_job_snapshot(snapshot, keep_paths=True)  # the chat attaches generated_files / output_file
 
+    def _finished_job(self, record):
+        """The result a job's callback gives, None while it runs."""
+        from shared.mcp.v2 import public_media_result
+        if not record.done:
+            return None
+        result = self._finalize_generation_snapshot(record.snapshot(event_limit=0))
+        self._remember_generated_media(result)
+        return self.file_access_policy.virtualize_result(public_media_result(result))
+
     def _resume_generation(self, job_id, event_limit):
         from shared.mcp.v2 import public_media_result
         snapshot = self._server._wangp_jobs.get(job_id).snapshot(event_limit=event_limit)
@@ -570,15 +626,58 @@ class DeepyPrimeTools:
     def deferred_tools(self):
         return getattr(getattr(self, "assistant_session", None), "plugin_deferred_tools", None)
 
+    @property
+    def tool_overrides(self):
+        return getattr(getattr(self, "assistant_session", None), "plugin_tool_overrides", None) or {}
+
     def get_tool_schemas(self) -> list[dict[str, Any]]:
+        tools = self._available_tool_schemas()
+        # Local models can call a tool described by a skill. Remote function-calling APIs
+        # require the schema in the request. Reading the skill never changes the KV prefix.
+        if self.generation_skill and not self.allow_async and self.deferred_tools is None:
+            return [tool for tool in tools if tool["function"]["name"] not in GENERATION_TOOLS]
+        return tools
+
+    def _available_tool_schemas(self) -> list[dict[str, Any]]:
         if self.text_only:
             return []
+        tools = [tool for tool in self._tool_defs if tool["function"]["name"] not in self._not_permitted]
         if self.deferred_tools is not None:
             names = {name.partition(":")[0] for name in self.deferred_tools}
-            return [tool for tool in self._tool_defs if tool["function"]["name"] in names]
-        return list(self._tool_defs)
+            tools = [tool for tool in tools if tool["function"]["name"] in names]
+        overrides = self.tool_overrides
+        return [self._overridden_schema(tool, overrides) for tool in tools if overrides.get(tool["function"]["name"], {}) is not None] if overrides else tools
+
+    def _generation_guide(self) -> str:
+        """Build this session's skill from the very schemas that validate and execute its calls."""
+        parts = ["# Media generation", PRIME_GENERATION_GUIDE, "## Generation defaults", self._generation_defaults(),
+                 "## Callable tools", "Call these functions directly using the normal tool-call format. Use only the functions listed here."]
+        for tool in self._available_tool_schemas():
+            spec = tool["function"]
+            if spec["name"] in GENERATION_TOOLS:
+                parts.append("### " + spec["name"] + "\n" + json.dumps(spec, ensure_ascii=False, separators=(",", ":")))
+        return "\n\n".join(parts)
+
+    @staticmethod
+    def _overridden_schema(tool, overrides):
+        override = overrides.get(tool["function"]["name"])
+        if override is None:
+            return tool
+        function = {**tool["function"], "description": override.get("description", tool["function"]["description"])}
+        if "parameters" in override:
+            schema, kept = function["parameters"], override["parameters"]
+            function["parameters"] = {**schema, "properties": {name: schema["properties"][name] for name in kept}}
+            if "required" in schema:
+                function["parameters"]["required"] = [name for name in schema["required"] if name in kept]
+        return {**tool, "function": function}
 
     def _job_allows(self, name, arguments):
+        if name == "wangp_plugins" and not self.plugin_toolboxes:
+            return False
+        if self.tool_overrides.get(name, {}) is None:
+            return False
+        if self._prime_queue and self._prime_queue.reporting:
+            return name == "wangp_session" and arguments.get("action") in (None, *self._prime_queue.report_actions)
         if self.deferred_tools is None or name in self.deferred_tools:
             return True
         # A writing job may hand its work to one plugin action. Never expose the
@@ -593,8 +692,9 @@ class DeepyPrimeTools:
         return self._memory_instructions
 
     def get_remote_execution_instructions(self) -> str:
+        background = "wangp_toolbox and wangp_plugins accept" if self.plugin_toolboxes else "wangp_toolbox accepts"
         return (f"wangp_generate and wangp_postprocess wait for their job for up to {REMOTE_JOB_WAIT_S} seconds, or timeout_s when shorter. A job still running then returns status timeout with its job_id and keeps running: "
-                "follow it with wangp_session wait_jobs or get_job, and never submit it again. With wait=false they return the job_id at once, so you can start several jobs and keep working; wangp_toolbox and wangp_plugins accept wait=false too. "
+                f"follow it with wangp_session wait_jobs or get_job, and never submit it again. With wait=false they return the job_id at once, so you can start several jobs and keep working; {background} wait=false too. "
                 "Before your final answer, wait for the jobs whose results you still need and report the rest as running.")
 
     def get_runtime_context(self) -> str:
@@ -602,12 +702,16 @@ class DeepyPrimeTools:
 
         settings = normalize_assistant_tool_ui_settings(**self.assistant_session.tool_ui_settings)
         signature = f"{settings['model_speed']}:{settings['model_size']}"
+        note = clock.note(self.assistant_session)
         if signature == self.assistant_session.model_selection_runtime_signature:
-            return ""
+            return note
         self.assistant_session.model_selection_runtime_signature = signature
-        return f"Current model selection preferences: speed={settings['model_speed']}, size={settings['model_size']}. These replace earlier standing preferences. Model search applies them automatically; explicit user choices still win and configured templates remain the normal choice."
+        return f"{note}\n" * bool(note) + f"Current model selection preferences: speed={settings['model_speed']}, size={settings['model_size']}. These replace earlier standing preferences. Model search applies them automatically; explicit user choices still win and configured templates remain the normal choice."
 
     def get_system_context(self) -> str:
+        return "" if self.generation_skill else self._generation_defaults()
+
+    def _generation_defaults(self) -> str:
         from shared.deepy import ui_settings as deepy_ui_settings
 
         live_settings = self.assistant_session.tool_ui_settings
@@ -750,7 +854,7 @@ class DeepyPrimeTools:
         if tool_name == "wangp_plugins":
             from shared.mcp.plugin_toolbox import transcript_label
 
-            return transcript_label(arguments, humanize)
+            return transcript_label(arguments, humanize, self.plugin_owner_id)
         if tool_name == "wangp_validate" and isinstance(arguments.get("settings"), list) and len(arguments["settings"]) > 1:
             return f"Validate {len(arguments['settings'])} Tasks"
         if tool_name == "wangp_web_search":
@@ -867,13 +971,24 @@ class DeepyPrimeTools:
         if plugin_tool is not None:
             if self.deferred_tools and tool_name in self.deferred_tools:
                 return {"pause_runtime": False}
-            return {"pause_runtime": plugin_tool.pause_runtime, "pause_reason": plugin_tool.pause_reason}
+            reason = (self.tool_overrides.get(tool_name) or {}).get("pause_reason", plugin_tool.pause_reason)
+            return {"pause_runtime": plugin_tool.pause_runtime, "pause_reason": reason() if callable(reason) else reason}
         if tool_name == "wangp_plugins":
             from shared.mcp.plugin_toolbox import call_policy
 
-            return call_policy(call_arguments)
+            return call_policy(call_arguments, self.plugin_owner_id)
         if tool_name == "wangp_generate":
             return {"pause_runtime": isinstance(call_arguments.get("settings"), (dict, list, str)), "pause_reason": "tool"}
+        if self._prime_queue and not self._prime_queue.suspended and not self._prime_queue.reporting:
+            # A local Prime turn can own the GPU even without a summon. Release
+            # it before waiting so the media worker can advance or finish aborting.
+            inner = call_arguments.get("arguments")
+            action = call_arguments.get("action")
+            if isinstance(inner, dict):
+                if tool_name == "wangp_session" and action in ("get_job", "wait_jobs") and inner.get("wait_s", action == "wait_jobs"):
+                    return {"pause_runtime": True, "pause_reason": "tool"}
+                if tool_name == "wangp_python" and inner.get("code") and self.state["gen"].get("api_active_queue_task"):
+                    return {"pause_runtime": True, "pause_reason": "tool"}
         if tool_name == "wangp_python":
             inner = call_arguments.get("arguments")
             cutout = call_arguments.get("action") == "import_asset" and isinstance(inner, dict) and bool(inner.get("transparent"))
@@ -884,6 +999,9 @@ class DeepyPrimeTools:
             action = str(call_arguments.get("action", "") or "").strip()
             if not action or call_arguments.get("arguments") is None:
                 return {"pause_runtime": False, "pause_reason": "tool"}
+            from shared.mcp.v2 import SHORT_ACTION_NAMES
+
+            action = {**SHORT_ACTION_NAMES, "remux_media": "replace_audio"}.get(action, action)  # the tool's own name: an unknown one is taken for a generation, which unloads Deepy
             return {"pause_runtime": False, "pause_reason": "tool"} if action == "media_settings" else self._zero_tools.get_tool_policy(action, call_arguments["arguments"])
         return {"pause_runtime": False, "pause_reason": "tool"}
 
@@ -944,7 +1062,9 @@ class DeepyPrimeTools:
                         and error.msg == "Extra data" and value[error.pos:].strip() == "}" and value.lstrip().startswith("{")):
                     decoded = json.loads(value[:error.pos])
                 elif value.lstrip()[:1] in ("{", "["):  # malformed JSON object/array: point at the fault instead of a generic type error
-                    return f"{name} is not valid JSON: {error.msg} at character {error.pos}, near {value[max(0, error.pos - 40):error.pos + 20]!r}. Nothing was executed; fix that spot and repeat the call with {name} as an object."
+                    long_call = (f" This call is long ({len(value):,} characters), which makes such a slip likely again: when the action takes a list (shots, items,"
+                                 " lines), send it in several calls with a few entries each instead.") if len(value) > LONG_CALL_CHARS else ""
+                    return f"{name} is not valid JSON: {error.msg} at character {error.pos}, near {value[max(0, error.pos - 40):error.pos + 20]!r}. Nothing was executed; fix that spot and repeat the call with {name} as an object." + long_call
                 else:
                     continue
             if isinstance(decoded, dict) and "object" in kinds or isinstance(decoded, list) and "array" in kinds:
@@ -974,20 +1094,39 @@ class DeepyPrimeTools:
                 return f"{parameter_name} is required."
         return ""
 
+    def _normalize_generation_lookups(self, calls):
+        # Local Prime sometimes wraps a standalone lookup in the visible toolbox while reading the skill.
+        # Unwrap before deduplication, validation and GPU policy. Never turn a toolbox action into a submission.
+        if not self.generation_skill or self.allow_async or self.deferred_tools is not None:
+            return calls
+        for call in calls:
+            if call["name"] != "wangp_toolbox":
+                continue
+            args = call["arguments"]
+            if set(args) != {"action", "arguments"} or not isinstance(args["arguments"], dict):
+                continue
+            if args["action"] in ("templates", "models", "model", "validate"):
+                name = "wangp_" + args["action"]
+                if name in self._tool_defs_by_name and name not in self._not_permitted and self._job_allows(name, args["arguments"]):
+                    call.update(name=name, arguments=args["arguments"])
+        return calls
+
     def extract_tool_calls(self, raw_text: str) -> list[dict[str, Any]]:
         if self.text_only:
             return []
         from shared.prompt_enhancer.qwen35_assistant_runtime import extract_tool_calls
 
         parameters = {name: set(schema["function"]["parameters"].get("properties", {})) for name, schema in self._tool_defs_by_name.items()}
-        return extract_tool_calls(raw_text, tool_parameters=parameters, preserve_unknown_parameters=True)
+        calls = extract_tool_calls(raw_text, tool_parameters=parameters, preserve_unknown_parameters=True)
+        return self._normalize_generation_lookups(calls)
 
     def infer_tool_calls(self, raw_text: str) -> list[dict[str, Any]]:
         if self.text_only:
             return []
         from shared.deepy.engine import DeepyZeroTools
 
-        return DeepyZeroTools.infer_tool_calls(self, raw_text)
+        calls = DeepyZeroTools.infer_tool_calls(self, raw_text, schemas=self._available_tool_schemas())
+        return self._normalize_generation_lookups(calls)
 
     def _watch_background_job(self, job_id, *, trigger_queue=True):
         if job_id in self._background_jobs:
@@ -1012,9 +1151,11 @@ class DeepyPrimeTools:
         set by the engine), its progress also feeds the script's live summary, and everything after execution (generation waits, media bookkeeping) is shared."""
         if self.text_only:
             return {"status": "error", "error": "Tools are disabled for this writing job."}
-        if not (inline and cascade) and not self._job_allows(tool_name, arguments):
+        if tool_name in self._not_permitted:  # from a script or a plugin action too
+            return {"status": "error", "tool": tool_name, "error": NOT_PERMITTED}
+        if (not (inline and cascade) or self._prime_queue and self._prime_queue.reporting) and not self._job_allows(tool_name, arguments):
             return {"status": "error", "tool": tool_name, "error": "Tool unavailable in this session."}
-        if tool_name == "wangp_session" and arguments.get("action") == "cancel_queue_task" and self.assistant_session.active_summon:
+        if not self._prime_queue and tool_name == "wangp_session" and arguments.get("action") == "cancel_queue_task" and self.assistant_session.active_summon:
             return self.assistant_session.active_summon.cancel(arguments)
         if not inline:
             if tool_name == "wangp_plugins":
@@ -1090,7 +1231,16 @@ class DeepyPrimeTools:
 
             # job controls sit at the top level; post-processing calls may still carry them inside arguments
             action_arguments = arguments if tool_name == "wangp_generate" else {**{key: value for key, value in arguments["arguments"].items() if key in JOB_CONTROLS}, **{key: arguments[key] for key in JOB_CONTROLS if key in arguments}}
-            if action_arguments.get("wait", True):
+            record = self._server._wangp_jobs.get(result["job_id"]) if self._prime_queue else None
+            placement = getattr(record.job, "queue_placement", None) if record else None
+            if record and result.get("reused") and self._prime_queue.suspended:
+                result["info"] = "Already submitted. A suspended generation cannot advance until this turn ends."
+            elif placement in ("next", "append"):
+                # Keep the publication stream open only until admission (or rejection).
+                # Waiting for the media itself here would deadlock a suspended worker.
+                self._watch_background_job(result["job_id"])
+                result = self._prime_queue.admission(record, self._is_interrupted)
+            elif action_arguments.get("wait", True):
                 timeout_s = action_arguments.get("timeout_s")
                 if self.allow_async and route is None:  # scripts and plugin actions wait for their own calls to end
                     timeout_s = REMOTE_JOB_WAIT_S if timeout_s is None else min(timeout_s, REMOTE_JOB_WAIT_S)
@@ -1101,18 +1251,20 @@ class DeepyPrimeTools:
                 self._watch_background_job(result["job_id"])
                 # wait=False still needs an admission decision before this turn
                 # can return the checkpoint to the old generation.
-                summon = self.assistant_session.active_summon
+                summon = self._prime_queue.suspended if self._prime_queue else getattr(getattr(self, "assistant_session", None), "active_summon", None)
                 if summon:
                     job = self._server._wangp_jobs.get(result["job_id"]).job
                     while summon.gen.get("deepy_summon") is summon and not job.done and not self._is_interrupted():
                         time.sleep(self._POLL_INTERVAL_SECONDS)
+                if record and record.job.done:
+                    result = self._prime_queue.completed(record)
         elif tool_name in {"wangp_toolbox", "wangp_plugins"} and isinstance(result, dict) and result.get("job_id") and not result.get("done"):  # stops with the chat Stop button
             self._background_jobs = {job_id: job for job_id, job in self._background_jobs.items() if not job.done}
             self._background_jobs[result["job_id"]] = self._server._wangp_jobs.get(result["job_id"]).job
-        if ignored:
+        if ignored and result.get("status") not in ("queued", "submitted"):
             result["info"] = f"Ignored {', '.join(ignored)}: WanGP manages waiting for generation and post-processing."
         self._remember_generated_media(result)
-        if self.allow_async and tool_name in {"wangp_generate", "wangp_postprocess", "wangp_session"}:  # the browser-queue handshake of running jobs is not for the model
+        if (self.allow_async or self._prime_queue) and tool_name in {"wangp_generate", "wangp_postprocess", "wangp_session"}:  # the browser-queue handshake of running jobs is not for the model
             for job in (result, *result.get("jobs", [])):
                 job.pop("webui_submission_ready", None)
                 job.pop("webui_load_queue_token", None)
@@ -1130,7 +1282,8 @@ class DeepyPrimeTools:
         key = (tool_name, action)
         count = self._action_streak[1] + 1 if getattr(self, "_action_streak", (None, 0))[0] == key else 1
         self._action_streak = (key, count)
-        if count == 4 and action and tool_name in {"wangp_toolbox", "wangp_io"} and "wangp_python" in self._tool_defs_by_name and isinstance(result, dict):
+        if (count == 4 and action and tool_name in {"wangp_toolbox", "wangp_io"} and (tool_name != "wangp_io" or action in IO_FROM_SCRIPTS)  # (the file actions scripts may call)
+                and "wangp_python" in self._tool_defs_by_name and isinstance(result, dict)):
             helper = "wangp.io" if tool_name == "wangp_io" else "wangp.toolbox"
             result["hint"] = (str(result.get("hint") or "") + f" Fourth {action} call in a row: for the remaining items, one wangp_python script can loop over them ({helper}({action!r}, ...) per item, wangp.progress) and return only the summary, instead of one call each.").strip()
 

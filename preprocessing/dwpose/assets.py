@@ -7,8 +7,9 @@ DETECTOR_FILE, ESTIMATOR_FILE = "yolox_l_fp16.safetensors", "dw-ll_ucoco_384_fp1
 RETIRED_FILES = ("pose/yolox_l.onnx", "pose/dw-ll_ucoco_384.onnx")
 
 
-def query_download_def():
-    return {"repoId": "DeepBeepMeep/Wan2.1", "sourceFolderList": ['pose'], "fileList": [[ESTIMATOR_FILE, DETECTOR_FILE]]}
+def query_download_def(*, detector_only=False):
+    files = [DETECTOR_FILE] if detector_only else [ESTIMATOR_FILE, DETECTOR_FILE]
+    return {"repoId": "DeepBeepMeep/Wan2.1", "sourceFolderList": ['pose'], "fileList": [files]}
 
 
 def query_checkpoint_inventory():

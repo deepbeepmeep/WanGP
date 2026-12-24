@@ -96,12 +96,21 @@ Prime can also:
 - measure audio levels and silences, separate vocals, convert or combine image channels, and mask named objects
 - run Python in a sandbox to place exact text and layouts over generated images, draw charts and infographics, assemble grids and picture-book pages, extract palettes, write subtitle files from measured timings, build animated clips frame by frame, and model procedural 3D props that join the 3D gallery
 - look things up on the web when you enable it: facts, dates, current events, references, what a real place, object or style looks like before writing a prompt about it, and LoRAs from Civitai and Hugging Face for a style or an effect, installed for the model it is about to use
+- publish documents you can read, search and download as PDF (see [Publications](#publications-prime)), and carry out jobs on its own at the times you choose (see [Scheduler](#scheduler-prime))
 - run the workflows that enabled Plugins offer, such as Media Flow's restoration, outpainting, upscaling and interpolation of long videos and whole folders (see [Plugin workflows](#plugin-workflows-prime))
 
 Zero keeps a shorter tool list so that it stays fast and leaves most of its context for the conversation.
 
 Prime is especially useful for requests with dependencies. It can create an intermediate asset, inspect it, revise it if necessary, and use the accepted result in the next stage.
 Prime can use `remux_media` to mix stems into one audio stream, package separate selectable audio tracks, or add selectable subtitle tracks to a video. Subtitle files may be SRT, VTT, ASS, or SSA in an authorized workspace path; use `subtitle_tracks` with optional language, title, and default status. Existing video subtitle tracks are retained unless `include_video_subtitles=false`. With a video and subtitles but no audio inputs, compatible existing audio is copied; incompatible audio is converted only when the chosen container requires it. MP4/MOV subtitles use `mov_text`; MKV retains compatible subtitles or converts incompatible ones. Audio-only mixes follow the configured standalone WAV/MP3 format unless you request a supported output extension; separate audio-only tracks use M4A.
+
+### Edit objects in a SAM 3D scene with Prime
+
+For example, ask “Reconstruct the table and both chairs from this photo. Move the left chair to the right by half its width and show the result from the side. Keep only the final edit in the gallery.” The original scene stays available.
+
+Prime can select separate objects with `create_mask` using `instances=true`, then use the photo and color mask with **SAM 3D Objects**. The `scene_objects` action lists the IDs, image boxes, mask colors, 3D centers and dimensions. It can extract, remove, move, rotate or scale selected parts by ID. Its `mask` operation recovers the original image selection even after an object moves. Use `render_3d_views` on an extracted part to see it alone.
+
+For intermediate edits, give `scene_objects` a new `output_path` such as `@documents/scene/chairs.glb` or `@documents/scene/chair-mask.png` for a mask. Deepy keeps that file in the session workspace. Pass its path or returned ID as `media_id` for the next step. Use `render_3d_views` with `gallery=false` to check the result privately. Omit `output_path` on the final edit to save it to the gallery, or use `add_to_gallery` to publish an existing draft.
 
 ## Python sandbox (Prime)
 
@@ -198,6 +207,96 @@ Apps that drive Deepy, such as Showrunner, have their sessions' own notes. They 
 
 **Recommendation:** keep shared notes about you and your recurring work, and use **Guidance** for rules that must apply to every request. A note that Prime keeps getting wrong is better edited or deleted in the tab than corrected again in each session. Shared notes may hold personal details you told Deepy: they stay on this machine, but a remote LLM engine receives their first lines with every session.
 
+## Publications (Prime)
+
+A publication is a finished document: a digest, a report, a comparison, a review of your outputs. Ask Prime to publish one ("write a one-page comparison of these three clips and publish it"), or let a [scheduled job](#scheduler-prime) produce one at each run.
+
+Open them with the **Deepy Jobs** button (calendar and clock), the last one at the top right of the page, or with Alt+J. It is shown when Deepy Prime is the version chosen in Configuration. Its badge counts the ones you have not read. The page has its own address, `/publications/`, that you can bookmark or open on a phone. Its **Scheduler** tab holds the [jobs](#scheduler-prime) that write documents on their own.
+
+- **Find** a document by job, date, unread or pinned, or search its title and text. Sort by date, title or job.
+- **Read** it on the page, with its pictures, and move to the previous or next one of the current list. The **Full Screen** button (four corners) gives the document the whole screen and keeps its toolbar; press it again or Esc to leave.
+- **Keep** it: download the PDF, or everything (text, PDF and attached files) as a ZIP. Pin what you want to keep.
+- **Tidy up**: mark as read or unread, pin and delete, several at a time. Deleting is permanent.
+
+The PDF is made with the Edge, Chrome or Chromium browser of the PC WanGP runs on. Without one, the document can still be read on the page. Pictures must be attached by Deepy: a document never loads pictures or scripts from the web, so opening one tells nobody that you read it.
+
+Publications are kept in the `_publications` folder of the [Deepy sessions folder](CLI.md#deepy-session-location) and stay there when you delete the conversation or the job that made them.
+
+## Scheduler (Prime)
+
+A job is a request that Deepy Prime carries out on its own at the times you choose: the news of the day each morning, a review of the week's outputs every Friday, a document written from files you provide. Each run ends with a document in [Publications](#publications-prime), and you can be [notified](#be-notified) when it is ready.
+
+WanGP must be running at the planned time, with its usual web interface: the command line and the standalone Deepy Web server do not run jobs. Nobody has to be connected.
+
+### Create a job
+
+1. Open **Deepy Jobs > Scheduler** and choose **New Job**.
+2. Give it a name and describe **What Deepy Must Do**. Nobody can answer a question during a run, so say what matters: the length, the language, the sources, what to leave out.
+3. Add the documents Deepy needs, if any. It can read them and never changes them. It is told which ones changed since the last run.
+4. Choose its **Frequency**, and check the next five dates shown under the schedule.
+5. Choose **Save Job**, or **Save and Run Now** to try it without waiting for its first date.
+
+| Frequency | Example |
+|---|---|
+| Never (Run Now Only) | A report you ask for when you need it |
+| Once | Friday 8 January at 18:00 |
+| Minutes, 15 at least | Every 30 minutes, only from 08:00 to 20:00 |
+| Hours | Every 6 hours |
+| Days | Every 2 days at 09:00 |
+| Weeks | Every week on Monday, Wednesday and Friday |
+| Months | On the 1st of every month, or on the last day with 31 |
+
+Times follow the job's time zone, daylight saving included. **Last Date** ends the job.
+
+**Run Now** asks for a run without waiting for a date or for the five quiet minutes described below. The job's dates do not change. When the run is over, the page opens the document it published. If it published nothing, the job stays on screen with the result in its **Run History**. The **Enabled / Disabled** switch stops a job without losing it: a disabled job skips its dates, and **Run Now** still works. **Duplicate** copies a job with its documents.
+
+### When a run starts
+
+| When WanGP is busy | What happens | Choose it for |
+|---|---|---|
+| **Wait Until Idle** | The run waits until nothing is generated or queued, and 5 minutes after your last message or generation. | Most jobs. |
+| **Start Between Two Queued Tasks** | The queue stops for the run once its current entry ends, with all its windows and outputs, then goes on. | Queues that last for hours. |
+| **Interrupt a Running Generation** | The generation is suspended, then goes on after the run. | Short, punctual jobs that do not generate media. |
+
+- **You come first.** Send Deepy a message during a run and it answers you: the run gives way and goes on later from where it stopped. A generation the run was waiting for is made again.
+- **One run at a time.** A job that is due during another job's run waits for its turn, the oldest first: it never interrupts that run. A run still waiting when the next one of the same job is due, or after 24 hours, is skipped.
+- **If WanGP was not running** at the planned time, that run is skipped. For a job that must not miss a day, choose **Run Once When It Is Back**: it runs a single time, however many dates were missed.
+- **Pending events** are counted by a badge in Deepy's window. Point at it, or tap it on a phone, to see what is waiting and why: the runs in line, the requests Deepy will finish once their queued media are ready, and the reminders you asked it for.
+- While a job runs, a bar among its buttons shows what Deepy is doing: loading, writing, searching the internet, or the steps of a generation.
+- **Stop This Run** is in the job's view, in Deepy's window and, when the queue is stopped for a run, beside the Generator's status.
+- A run is stopped after its **Maximum Duration**. Deepy is told to finish and publish shortly before.
+- When there is nothing worth publishing, such as no news since the last run, Deepy can end the run without a document or a notification.
+- After 5 failures in a row the job is disabled. **Run History** gives the reason of each one and opens the documents of the others.
+
+### What Deepy may do
+
+**Deepy May Use** limits each job. Nobody confirms anything during a run, so allow only what the job needs.
+
+| Permission | Allows |
+|---|---|
+| Web search and pages | Searching and reading the web. |
+| Python | Charts, calculations and page layouts in Deepy's sandbox. |
+| Generate media | Images, videos, speech and postprocessing. This uses the GPU without asking you. |
+| Your configured folders | The folders open to Deepy in the **Filesystem** tab. |
+| External MCP servers | The servers of the **MCP Servers** tab. |
+
+A job never gets more than Deepy's own settings allow, and it cannot cancel or move your queued tasks. Avoid allowing the web and your folders together: a web page could try to make Deepy publish private files.
+
+### Conversation and notes
+
+- **Start Fresh at Each Run** deletes the previous conversation. **Continue the Same Conversation** keeps it, at the price of a slower start as it grows. In both cases Deepy keeps notes for the job and knows its last publications, so that it can avoid repeating itself.
+- **Last Conversation and Notes** shows what was said during the last run and what Deepy noted, and clears either one.
+
+Runs use the language model chosen for Deepy. Your own conversation is put aside during a run and comes back unchanged.
+
+**Recommendation:** try a new job with **Run Now** and read its first document before you leave it alone. Start with **Start Fresh**, the web and Python, and look at the first publications before you allow more. Run frequent jobs with a fresh conversation: a continued one grows at every run.
+
+### Be notified
+
+Tick **When a document is published**, **When a run fails** or both. Notifications go to the destinations of **Configuration > Notifications**, with the title, the summary and a link to the document. The link appears when other devices can reach WanGP: with `--public-url`, `--share` or `--listen`. It asks for the password when WanGP has one.
+
+**Attach the PDF** sends the document itself, up to 10 MB, to the notification service. Leave it off for private documents.
+
 ## Everyday workflow
 
 1. Select a suitable template for each generation tool.
@@ -268,11 +367,40 @@ You can also talk to Deepy while a generation runs: WanGP pauses the generation,
 | You or an MCP client | Pause and ask Deepy | Pause and ask Deepy |
 | Deepy | Queue your message for later | Pause and ask Deepy |
 
-When summoned, WanGP pauses the job at the next checkpoint and gives Deepy a one-time notice describing the job and who started it. After Deepy answers, the job resumes. If Deepy was waiting for the result, it finishes your original request before handling queued messages.
+When summoned, WanGP pauses the job at the next checkpoint and gives Deepy a one-time notice describing the job, who started it, how long it has run and what it is doing. Prime also gets a rough estimate of the time left, once WanGP has enough progress to make one. After Deepy answers, the job resumes. If Deepy was waiting for the result, it finishes your original request before handling queued messages.
 
-You can ask Deepy to stop the suspended job and continue with other work. If Deepy submits a new generation or post-processing job, WanGP cancels the suspended job once it accepts the replacement and runs the replacement next, even ahead of other priority jobs. A rejected submission leaves the suspended job intact.
+You can ask Deepy to stop the suspended job and continue with other work. A pause freezes the generation time shown in progress, the estimate and the duration saved with the output. The file's creation date remains the actual finish date.
 
-Deepy's generations run after the current task and ahead of the tasks you added to the queue yourself, so a request to Deepy does not wait behind a long queue. Several of them run in the order Deepy requested them.
+Ordinary Deepy generations run after the current task and ahead of manually added tasks, in request order. During a summon, **Prime** can choose what happens to the current job. **Zero** still replaces the suspended job when a new generation is accepted.
+
+### Prime queue controls and reports
+
+| Ask Prime | What happens |
+| --- | --- |
+| “Generate a sunset next.” | The suspended job resumes. The sunset runs immediately after it. This is Prime's default during a summon. |
+| “Add a sunset at the end of the queue.” | Prime appends the job and leaves the existing order intact. |
+| “Make a picture of a lighthouse, then animate it.” | Prime queues the picture next and lets the suspended job resume. When the picture is ready, Prime is called back by itself, looks at it and queues the animation. Up to 8 steps can follow each other this way. If you cancel one of the jobs, the rest is dropped. |
+| “How long will this take?” | Prime tells you the time spent, the current step and a rough estimate of what is left. |
+| “Generate a sunset instead.” | WanGP accepts the replacement before cancelling the suspended job. If validation fails, the original resumes. |
+| “Move the bird clip before the sunset.” | Prime can list, move and cancel waiting tasks in this workspace. A task that has since started is protected. |
+| “Report queue progress every five minutes.” | Prime schedules a repeating timer. Timers use wall time. |
+| “Warn me if this generation takes more than ten minutes.” | The warning uses active time since the job started, excluding time waiting in the queue and pauses. |
+| “Start an H3 video and cancel it after one minute of generation.” | Prime queues the video and watches that task. After one minute of active work, Prime wakes to request cancellation at a safe checkpoint. If the task has finished, the next task is unaffected. |
+| “Tell me when any generation fails.” | Prime can watch starts, completions, failures, cancellations, any finish, or the queue becoming empty. Ask for one task, a Prime job or all tasks in this workspace. |
+
+Prime knows the date and time, so requests such as “the photos of last weekend” work, including in a conversation you resume days later.
+
+Reports are available in Prime chat in the main UI and the standalone Web app. If Prime is busy, reports wait behind user requests. A generation that Prime is waiting for can yield at a checkpoint, just as it does for Steer. Frequent reports can therefore lengthen the real time until the job finishes. Repeated events for one subscription combine into a count and the latest details.
+
+Reports can check status and send requested notifications. A warning leaves the job running. Only an explicit request to cancel a specific overdue task lets Prime stop it during the event. Prime has to respond to the event, so a busy turn or a long step can delay the stop. Reports cannot submit new work, reorder the queue or cancel an unrelated job.
+
+Ask “What reports are active?” or “Stop all reports.” Reports belong to the live conversation and end when you change or reset it or stop the server. They are separate from saved chat history.
+
+Prime discovers queue and event actions by calling `wangp_session` without arguments. Calling it with `action="subscribe"` and no arguments lists the available events, their timing rules and an example. This lookup creates no subscription. The same toolbox includes `list_subscriptions` and `unsubscribe`.
+
+The queue actions are `list_queue`, `move_queue_task` and `cancel_queue_task`. A `queue_id` identifies one task. A `job_id` can cover a batch whose tasks generate separate events. The top-level `queue` option on `wangp_generate` and `wangp_postprocess` accepts `next`, `append` or `replace`. The first two return after submission so Prime can finish the turn.
+
+For a requested stop after a duration, Prime subscribes to `job_overdue` with the task's `queue_id` or a single-task `job_id`, the number of active `seconds` and `allow_cancel=true`. Prime finishes its turn so the task can run. When the event arrives, Prime can call `cancel_queue_task` only for the watched task while it is suspended.
 
 **Compacted View of Thoughts and Actions** keeps long turns readable. A collapsed turn shows its latest useful statement, generated media, and final answer; expand it to review individual thoughts and actions. The preference is shared between Gradio and Web.
 
@@ -420,7 +548,17 @@ In **Configuration > General**, choose the microphone transcription mode:
 - **CPU** avoids competing for GPU memory.
 - **Disabled** hides the microphone controls.
 
-Choose **Voice transcription language** to improve short recordings, or leave it on **Auto**. You can override the language for one launch with `--deepy-voice-language es`, `en`, or `auto`. Whisper files download on first use.
+Choose **Voice transcription language** to improve short recordings, or leave it on **Auto**. You can override the language for one launch with `--deepy-voice-language es`, `en`, or `auto`.
+
+**Configuration > Extensions > Speech Recognition > Live Voice Model** sets what turns your voice into text here, in the prompts' microphone and in Soulmancer:
+
+- **NVIDIA Unified ASR** is the fastest: the text comes almost at once, even on the CPU, with about as few errors as Whisper Large-v3. It covers 25 European languages: Bulgarian, Croatian, Czech, Danish, Dutch, English, Estonian, Finnish, French, German, Greek, Hungarian, Italian, Latvian, Lithuanian, Maltese, Polish, Portuguese, Romanian, Russian, Slovak, Slovenian, Spanish, Swedish and Ukrainian. When **Voice transcription language** is another one, Whisper is used instead.
+- **Whisper Medium** and **Whisper Large-v3** cover about 100 languages. They are slower.
+- **Auto**, the default, uses NVIDIA Unified ASR for the languages it covers and Whisper for the others. It goes by **Voice transcription language**. When that is on **Auto** too, it goes by the language of your browser, and the language you speak is still detected in each recording.
+
+NVIDIA Unified ASR cannot write languages it does not cover, such as Chinese or Japanese: it writes nonsense instead. If you speak one of them with a browser set to English, for example, set **Voice transcription language** or choose a Whisper model. In the opposite case, choose **NVIDIA Unified ASR**.
+
+The model downloads on first use. **Whisper Model**, just above it, is a separate choice: it serves everything that needs the time of each word, such as transcriptions of media files, subtitles and speech alignment.
 
 Dictating a request is different from asking Deepy to transcribe an existing audio or video file. For media transcription, select or attach the file and ask for segment timestamps, word timestamps, or a particular audio track.
 
@@ -524,7 +662,7 @@ Next to the quantization, **Uncensored** (enabled by default) lets Qwen4 answer 
 
 WanGP preselects the choice that suits your GPU; a choice you have already saved is never changed. Both use the faster language-model kernels of WGPKernels 1.6.0 where your GPU supports them (see the [installation guide](INSTALLATION.md#wgpkernels-installation)).
 
-On first launch, WanGP sets up Deepy Prime on the Qwen4 35B-A3B version that suits your NVIDIA GPU, with nothing to configure, so that Showrunner works right away: NVFP4 experts on RTX 50XX GPUs from 24 GB of VRAM, IQ4_XS experts on every other GPU from 8 GB, IQ2_XS experts instead of IQ4_XS below 24 GB of VRAM when the PC has less than 32 GB of RAM, always with a 64K context and Uncensored enabled; **Faster CPU Experts** is enabled on GPUs of 12 GB or less. Below 8 GB of VRAM, it chooses Qwen3.8 27B Bonsai 2.5 with a 32K context. Settings you have already saved are never changed. For Qwen3.8 27B, you can pick another version, but if it is less compressed than the one suited to your GPU, or if a Speculative Decoding you chose pushes the model out of VRAM, WanGP warns you that Deepy may perform poorly: in **Configuration > Deepy / Prompt Enhancer**, at the first request of a Deepy chat, and in Showrunner. The same places tell you when Speculative Decoding is Disabled although your version of Qwen3.8 fits in VRAM with MTP on your GPU, as Deepy could then run about twice as fast.
+On first launch, WanGP sets up Deepy Prime on the Qwen4 35B-A3B version that suits your NVIDIA GPU, with nothing to configure, so that Showrunner works right away: NVFP4 experts on RTX 50XX GPUs from 24 GB of VRAM, IQ4_XS experts on every other GPU from 8 GB, IQ2_XS experts instead of IQ4_XS when the PC has less than 96 GB of RAM with a GPU below 16 GB of VRAM, or less than 48 GB of RAM with 16 to 23 GB (otherwise the IQ4_XS experts that do not fit in VRAM crowd the RAM beside the image and video models, and Deepy can slow to a few words per second while Showrunner works), always with a 64K context and Uncensored enabled; **Faster CPU Experts** is enabled on GPUs of 12 GB or less. Below 8 GB of VRAM, it chooses Qwen3.8 27B Bonsai 2.5 with a 32K context. Settings you have already saved are never changed. For Qwen3.8 27B, you can pick another version, but if it is less compressed than the one suited to your GPU, or if a Speculative Decoding you chose pushes the model out of VRAM, WanGP warns you that Deepy may perform poorly: in **Configuration > Deepy / Prompt Enhancer**, at the first request of a Deepy chat, and in Showrunner. The same places tell you when Speculative Decoding is Disabled although your version of Qwen3.8 fits in VRAM with MTP on your GPU, as Deepy could then run about twice as fast.
 
 Deepy keeps as much of its local model in VRAM as fits beside its context cache. When the whole model does not fit, it streams the remaining layers from RAM at each step: it keeps working, but it answers more slowly the more layers are streamed, and it frees VRAM by itself when an image is inspected or another component needs memory. Deepy always uses the fastest kernels that are installed; there is no decoder setting to choose.
 
@@ -581,6 +719,8 @@ This chooses the assistant level:
 
 This controls how long a local Deepy model stays in GPU memory. It is not shown for a remote engine.
 
+Local Prime can reuse a checkpoint of the system instructions and tools when a new chat starts. Each Plugin has its own checkpoint in RAM for up to ten minutes after a job ends. A different model, context size, prompt or tool list can require a fresh prefill. **Unload models and extensions** and Soulmancer's **Unload** free cached local checkpoints across apps and ordinary chat. Your saved messages stay intact.
+
 - **Unload from VRAM as soon as possible** frees memory after Deepy becomes idle, but the next request must reload the model and starts more slowly. **Recommended for:** GPUs that need nearly all available VRAM for image or video generation; this is the safest default.
 - **Unload if VRAM is requested by another WanGP component** keeps Deepy responsive between requests but gives its memory back when another operation needs it. **Recommended for:** most systems with enough VRAM to hold Deepy during normal browsing and light generation.
 - **Always loaded in VRAM** gives the fastest Deepy response times. A generation still gets the memory it needs: it takes the parts of Deepy it requires, and Deepy's conversation memory only when nothing else is left (it is then saved to RAM, not lost). Deepy's next answer brings them back without starting the conversation over. **Recommended for:** systems where you alternate between Deepy and generations, or where Deepy asks for progress while a generation runs.
@@ -610,6 +750,8 @@ The KV cache holds the active conversation context in GPU memory. Quantizing it 
 - **Below INT8** (INT8 keys with Q4 values, Q6, Q6 keys with Q4 values, Q4.1, Q4) shrinks the cache further, by a quarter to almost a half of the INT8 size. The first page of the conversation and the most recent tokens always stay in INT8; only the older middle of the context uses the smaller format. Q6 and INT8 keys with Q4 values are practically indistinguishable from INT8 on long texts; Q4.1 and Q4 cost a little precision on the oldest part of the context. Decoding speed is unchanged; reading a long prompt is 5 to 12 percent slower. **Recommended for:** very long Prime sessions on cards where the cache, not the model, is what no longer fits.
 
 **Exact Sink and Recent Tokens** appears with a cache below INT8 and chooses which tokens keep the INT8 precision: the first page plus the last 1024 tokens (recommended), the first page plus the last 256 tokens, the last 1024 tokens alone, or none for a uniformly quantized cache.
+
+With the recommended choice, when Deepy goes back more than about 1024 tokens to an earlier point of the conversation (when it summarizes a long turn, for example), the tokens just before that point are rebuilt from the smaller format, so Deepy can continue slightly differently from the first time. **First page + last 1024 tokens in INT8, also exact after rewinds** keeps an INT8 copy of them at each point Deepy can go back to: it then continues exactly as it did the first time, as with an INT8 cache. It costs about 20 to 45 MB of RAM for each such point and no VRAM. Answers are not measurably better: choose it when you compare runs or want reproducible results. Whatever the cache, a text read in one go and the same text read in several parts can still lead to slightly different answers: the model rounds its calculations differently.
 
 The context-window label displays an estimated cache size. Treat that estimate as VRAM reserved before image or video model requirements.
 
@@ -795,4 +937,4 @@ Choose **Download Report (.txt)** for a file you can attach to a support request
 
 ---
 
-> Applies to: Choosing, enabling, launching, configuring, and using Deepy Zero or Deepy Prime in Gradio, CLI, and the standalone Web app, including media, templates, Plugin workflows, sessions, workspaces, phone access, voice input, and network protection.
+> Applies to: Choosing, enabling, launching, configuring, and using Deepy Zero or Deepy Prime in Gradio, CLI, and the standalone Web app, including media, templates, scheduled jobs, publications, Plugin workflows, sessions, workspaces, phone access, voice input, and network protection.

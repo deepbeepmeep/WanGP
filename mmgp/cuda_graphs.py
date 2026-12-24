@@ -31,6 +31,8 @@ synchronization or CPU round trip. The capture checks the reads and raises an er
 An in-place block may declare cuda_graph_template_key(self). Matching non-None keys promise the same CUDA commands and scalar
 arguments for the same graph inputs and weight layouts, with only the weight addresses varying. Include per-layer choices, including
 those of kernels outside PyTorch dispatch. MMGP additionally checks the eager calls and buffer identities. A mismatch captures normally.
+Tower setup groups interleaved blocks by module structure and parameter shapes. A unique layout skips the comparison trace.
+A repeated layout keeps a candidate per signature and still has to pass every runtime check.
 For first-call replay, declare cuda_graph_replay_key(self, *args, **kwargs) instead. A matching non-None result also guarantees
 that the block needs no per-layer warmup or Python side effects and reads only the declared weights and inputs. By default
 it returns and mutates only its first tensor. Set cuda_graph_replay_outputs = "inputs" for a fixed tree of input aliases and
@@ -106,10 +108,14 @@ class _ScopeState(threading.local):
     depth = 0
     recording_graph = None
     blocked = None  # _PENDING until a gated scope's first graphed call
+    pause = None
 
 
 _scope = _ScopeState()
-_recording = 0
+# New recordings share a capture stream and the stage protected from eviction. A different worker
+# (e.g. live transcription beside decoding) can still replay its own graphs while that stage records.
+_recording_lock = threading.Lock()
+_recording = 0  # thread recording the stage, or 0
 _key_providers = []
 _scoped_key_providers = []  # provider(graphs) -> hashable: a state of one model, part of its own graphs' keys only (register_key(scoped=True))
 _gates = []
@@ -203,7 +209,12 @@ def _gated():
 def recording():
     """True while a block of a graphed model runs to be captured (its first, eager call and its capture): a kernel launched outside
     PyTorch's current stream (e.g. on the legacy default stream) would be missing from its graph, so code with such kernels uses others."""
-    return _recording > 0
+    return bool(_recording)
+
+
+def _recording_here():
+    # Only calls nested in this thread's stage are part of its graph. Memory pressure still sees every recording.
+    return _recording == threading.get_ident()
 
 
 def capturing():
@@ -230,6 +241,23 @@ def _graphs(module):
     return manager.cuda_graphs.get(model_id)
 
 
+def register_pass(name, *modules):
+    """Keep these stages' graphs of different shapes together across suspensions. Declare before their first call.
+    The graph key of each call still includes its input shapes."""
+    for module in modules:
+        module._mm_graph_pass = name
+
+
+def suspend(owner):
+    """Give back the graph pools of an idle model, keeping its weights loaded. Its next graph call resumes them.
+    The caller must exclude concurrent uses of the model. Returns the bytes given back by this call."""
+    from . import allocator
+    graphs = _graphs(owner)
+    if graphs is None or graphs.suspended or not graphs.entries or allocator.active != "vmm" or allocator.capture_running():
+        return 0
+    return graphs.suspended_bytes if graphs.suspend(keep=True) else 0
+
+
 def is_enabled(module, stage=None):
     """Whether a managed module can use graphs in the current scope.
 
@@ -254,8 +282,8 @@ def free_buffer(owner, shape, dtype, device):
     keeps one. None when the model's blocks are not graphed or no such buffer exists yet (before the first capture): the stage then makes
     its own output (pooled())."""
     from . import allocator
-    graphs = _graphs(owner) if _scope.depth and not _recording and allocator.active == "vmm" else None
-    if graphs is None or _gated() is not None or graphs.disabled is not None or not graphs.ready():
+    graphs = _graphs(owner) if _scope.depth and not _recording_here() and allocator.active == "vmm" else None
+    if graphs is None or _gated() is not None or graphs.disabled is not None or not graphs.scratch_ready():
         return None
     if graphs.suspended:
         graphs._resume()
@@ -309,8 +337,11 @@ def pooled(owner, fn, *args, **kwargs):
     the others move to ordinary memory.
     """
     from . import allocator
-    graphs = _graphs(owner) if _scope.depth and not _recording and allocator.active == "vmm" else None
-    if graphs is None or _gated() is not None or graphs.disabled is not None or not graphs.ready():
+    graphs = _graphs(owner) if _scope.depth and not _recording_here() and allocator.active == "vmm" else None
+    # An output head finishing a paused pass can use the restored scratch space
+    # even before the next preload cycle. A second workspace could evict weights.
+    if graphs is None or _gated() is not None or graphs.disabled is not None or not (
+            graphs.scratch_ready() or graphs.resuming_forward and graphs.resumable(owner)):
         return fn(*args, **kwargs)
     return graphs.pooled(fn, args, kwargs)
 
@@ -324,7 +355,7 @@ def register_state(owner, name, tensors, holders=()):
     graphs = _graphs(owner)
     if graphs is None:
         return
-    if _recording:
+    if _recording_here():
         raise RuntimeError("CUDA graph state must be registered before its graphs are prepared or captured")
     tensors = tuple(t for t in tensors if type(t) is torch.Tensor and t.is_cuda)  # plain tensors: subclasses (weights) are not state
     holders = tuple(holders)
@@ -485,7 +516,7 @@ def run_blocks(owner, blocks, step, carry, *shared):
     consecutive blocks kept in VRAM is one graph, the others go through MMGP's hooks (transfers, block graphs); the first block of a tower
     whose automatic preload starts its cycles there runs through its hooks. The step of a run follows the contract of a block call (no
     Python side effect)."""
-    graphs = _graphs(owner) if _scope.depth and not _recording else None
+    graphs = _graphs(owner) if _scope.depth and not _recording_here() else None
     if graphs is None or _gated() is not None or graphs.disabled is not None or not graphs.ready():
         for index, block in enumerate(blocks):
             carry = step(index, block, carry, *shared)
@@ -1056,6 +1087,19 @@ def anchor_generator_state(device=None):
 SUSPEND_GRAPH_POOLS = os.environ.get("MMGP_SUSPEND_GRAPH_POOLS", "1") != "0"  # comparison switch: 0 keeps a suspended owner's graph pools in VRAM
 
 
+@contextlib.contextmanager
+def pause():
+    """Enclose the unload and wait of a paused forward. Its caller must not access the
+    model's tensors until this scope exits, even when resuming without a graph replay."""
+    previous = _scope.pause
+    with contextlib.ExitStack() as restore:
+        _scope.pause = restore
+        try:
+            yield
+        finally:
+            _scope.pause = previous
+
+
 def suspend_graph_pools(owner):
     """The pools of owner's graphs (Graph(owner), captured) give their VRAM back to the driver while it is suspended, their addresses kept
     and the contents of their live allocations (the state some graphs keep between replays, their static buffers) copied to RAM: what
@@ -1169,6 +1213,7 @@ def _update_exec(handle, template):
 
 
 _UPDATE_SAMPLES = 9
+_SWITCH_FRACTION = .01  # tolerate up to 1% of a block to retain the shared executable
 
 
 class _SwitchProbe:
@@ -1177,31 +1222,52 @@ class _SwitchProbe:
     A back-to-back control measures the cost of the markers themselves. No extra block execution."""
     def __init__(self):
         self.samples = []
+        self.bindings = set()
+        self.pending = None
 
-    def begin(self, binding):
+    def begin(self, binding, decoding=False):
         # The first switch of a binding can be part of constructing a tower, even during capture
         # of its siblings. Only measure returning bindings, never the first layer-by-layer setup.
         if not binding._switch_warm:
             binding._switch_warm = True
             return None
-        if len(self.samples) >= _UPDATE_SAMPLES:
+        if self.pending is not None or len(self.samples) >= _UPDATE_SAMPLES:
             return None
         stream = torch.cuda.current_stream()
         control, start, end = (torch.cuda.Event(enable_timing=True) for _ in range(3))
         # CUDA creates an event lazily. Pay for that before the two measured intervals.
+        done = None
+        if not decoding:
+            done = torch.cuda.Event(enable_timing=True)
+            done.record(stream)
         start.record(stream)
         end.record(stream)
         control.record(stream)
         start.record(stream)
-        self.samples.append((control, start, end))
-        return end, stream
+        return control, start, end, done, stream
 
-    def result(self):
+    def switched(self, sample, binding):
+        control, start, end, done, stream = sample
+        end.record(stream)
+        self.samples.append((control, start, end, done))
+        if done is not None:
+            self.bindings.add(id(binding))
+            self.pending = done, stream
+
+    def launched(self):
+        done, stream = self.pending
+        done.record(stream)
+        self.pending = None
+
+    def result(self, group):
         # All markers are on one stream. Query only the last, and never wait for it.
-        if len(self.samples) < _UPDATE_SAMPLES or not self.samples[-1][2].query():
+        if len(self.samples) < _UPDATE_SAMPLES or self.pending is not None:
+            return None
+        last = self.samples[-1][3] or self.samples[-1][2]
+        if not last.query():
             return None
         control, observed, extra = [], [], []
-        for a, b, c in self.samples:
+        for a, b, c, _ in self.samples:
             empty, switch = a.elapsed_time(b), b.elapsed_time(c)
             control.append(empty)
             observed.append(switch)
@@ -1213,23 +1279,43 @@ class _SwitchProbe:
         exposed = sorted(extra)[mid]
         jitter = sorted(abs(t - exposed) for t in extra)[mid]
         slower = sorted(extra)[mid // 2] > 0 and exposed > max(baseline, 2 * jitter)
-        return slower, baseline, interval, max(0., exposed)
-
+        exposed = max(0., exposed)
+        reason = ""
+        if not group.decoding:
+            # Private handles increase driver memory. Charge one measured instantiation per
+            # observed binding as a setup estimate, without allocating any trial handles.
+            runs = sorted(end.elapsed_time(done) for _, _, end, done in self.samples)
+            replay = runs[mid]
+            if group.conditional:
+                slower = False  # splitting would invalidate the entire family and force recapture
+                reason = ", conditional recording requires recapture to split"
+            else:
+                setup = (group.instantiate_ms or 0.) * len(self.bindings)
+                slower = (slower and replay > 0. and setup > 0.
+                          and exposed > replay * _SWITCH_FRACTION and exposed * len(runs) > setup)
+                if diagnostics.enabled:
+                    reason = f", {len(self.bindings)} bindings, estimated private setup {setup:.3f} ms"
+            if diagnostics.enabled and replay:
+                reason = f", replay {replay:.3f} ms, exposed/replay {exposed / replay:.2%}" + reason
+        return slower, baseline, interval, exposed, reason
 
 
 class _ExecGroup:
     """One executable for similar blocks called in sequence. Only its last user owns it, so drop, relocation and teardown still
     have just one handle to destroy. CUDA checks the whole topology and changes future launches only. All calls under _exec_lock."""
 
-    def __init__(self, decoding=False):
+    def __init__(self, decoding=False, *, conditional=False):
         self.decoding = decoding
+        self.conditional = conditional
+        self.instantiate_ms = None
         self.last = None
         self.stream = None
         self.replay_ms = None
         self.replays = 0
         self.credit_ms = self.cost_ms = 0.  # decoding budget carried forward and cost of the last switch
         self.enabled = True
-        self.probe = _SwitchProbe()
+        # A conditional patch has no private copy. Only diagnostics need to time it.
+        self.probe = _SwitchProbe() if not conditional or diagnostics.enabled else None
         self.events = None  # time one decoding replay for the independent width-switch budget
 
     def holder(self):
@@ -1249,27 +1335,25 @@ class _ExecGroup:
                         diagnostics.executable(graph, "Separate executable - decode width switched too often")
                     graph._group = None
                     return False
-            sample = self.probe.begin(graph) if self.probe is not None else None
+            sample = self.probe.begin(graph, self.decoding) if self.probe is not None else None
             start = time.perf_counter() if self.decoding else None
             rejected = _update_exec(previous._exec, graph._template())
             if self.decoding:
                 cost = (time.perf_counter() - start) * 1000
-            if sample is not None:
-                if rejected is None:
-                    sample[0].record(sample[1])
-                else:
-                    self.probe.samples.pop()
             if rejected is not None:  # Keep the previous holder and isolate just this variant.
                 if diagnostics.enabled:
                     diagnostics.executable(graph, f"Separate executable - CUDA rejected update (result {rejected})")
                 graph._group = None
                 return False
+            if sample is not None:
+                self.probe.switched(sample, graph)
             if self.decoding:
                 self.cost_ms = cost
                 self.credit_ms = min(2 * self.cost_ms, available) - self.cost_ms
                 self.replays = 0
             graph._own_nodes = previous._own_nodes = False
             graph._exec, previous._exec = previous._exec, None
+            graph._source, previous._source = previous._source, None
             _live.discard(previous)
             _live.add(graph)
         self.last = weakref.ref(graph)
@@ -1289,15 +1373,18 @@ class _ExecGroup:
             self.events = None
             self.replay_ms = start.elapsed_time(end)
         if self.probe is not None:
-            result = self.probe.result()
+            result = self.probe.result(self)
             if result is not None:
-                slower, baseline, interval, exposed = result
+                slower, baseline, interval, exposed, reason = result
                 self.enabled = not slower
                 self.probe = None
                 if diagnostics.enabled:
                     decision = "Kept sharing" if self.enabled else "Stopped sharing"
                     diagnostics.executable(graph, f"{decision} - stream gap {interval * 1000:.1f} us, control {baseline * 1000:.1f} us, "
-                                                  f"exposed {exposed * 1000:.1f} us over {_UPDATE_SAMPLES} switches")
+                                                  f"exposed {exposed * 1000:.1f} us over {_UPDATE_SAMPLES} switches{reason}")
+
+
+_DRIVER_ERRORS = (RuntimeError, getattr(torch, "AcceleratorError", RuntimeError))
 
 
 class Graph(torch.cuda.CUDAGraph):
@@ -1311,6 +1398,7 @@ class Graph(torch.cuda.CUDAGraph):
     def __init__(self, owner=None):
         super().__init__(True) if KEEP_TEMPLATES else super().__init__()
         self._exec, self._seeded, self._ops = None, False, None
+        self._source = None  # weak reference to the graph whose recording its executable was made from: a sibling's after a transfer
         self._group = None
         self._deferred = False
         self._own_nodes = self._patch_declined = self._switch_warm = self._looped = False
@@ -1380,6 +1468,18 @@ class Graph(torch.cuda.CUDAGraph):
     def capture_end(self, block_key=None, *, decoding=False):
         try:
             super().capture_end()
+        except _DRIVER_ERRORS as error:
+            # On Windows PyTorch can leave cudaErrorStreamCaptureInvalidated or Unjoined pending in its own
+            # CUDA runtime. The next launch (even capture_begin's seed fill) then reports it again. Check it
+            # with a zero-cycle PyTorch launch, which needs no allocation even after an OOM.
+            code = getattr(error, "error_code", None)
+            if code in (901, 904):
+                try:
+                    torch.cuda._sleep(0)
+                except _DRIVER_ERRORS as pending:
+                    if getattr(pending, "error_code", None) != code:
+                        raise
+            raise
         finally:
             self._end_ops()
         if KEEP_TEMPLATES:
@@ -1416,9 +1516,23 @@ class Graph(torch.cuda.CUDAGraph):
                 diagnostics.executable(self, "Reused via cudaGraphExecUpdate")
             return True
         _drop_idle()  # a transfer needs no new executable and should not evict other models
+        if self._looped:
+            # CUDA refuses a second executable of a recording with a conditional node while its first one exists ("operation not supported").
+            # When sharing stops, a sibling can still hold it: it goes, and that sibling makes its own from its own recording at its next replay.
+            for graph in list(_live):
+                if graph._source is not None and graph._source() is self:
+                    graph.drop()
+                    if diagnostics.enabled:
+                        diagnostics.executable(graph, "Dropped - its loop recording's owner builds its own")
         handle = ctypes.c_void_p()
+        group = self._group
+        measure = group is not None and group.probe is not None and not group.decoding and group.instantiate_ms is None
+        if measure:
+            start = time.perf_counter()
         _check(_cudart().cudaGraphInstantiateWithFlags(ctypes.byref(handle), self._template(), INSTANTIATE_FLAGS), "cudaGraphInstantiate")
-        self._exec = handle
+        if measure:
+            group.instantiate_ms = (time.perf_counter() - start) * 1000
+        self._exec, self._source = handle, weakref.ref(self)
         self._own_nodes = self._moved is None
         _live.add(self)
         if diagnostics.enabled:
@@ -1452,6 +1566,8 @@ class Graph(torch.cuda.CUDAGraph):
             _check(_runtime.cudaGraphLaunch(self._exec, stream), "cudaGraphLaunch")
             if sample:
                 group.events[1].record()
+            if group is not None and group.probe is not None and group.probe.pending is not None:
+                group.probe.launched()
             if group is not None and group.decoding and group.enabled:
                 group.replays += 1
 
@@ -1507,7 +1623,9 @@ class _BlockPatches:
     def __init__(self, base, plan):
         self.base, self.plan = base, plan
         self.fallback = base._group
-        base._group = _ExecGroup()  # retain the timing and stream checks, outside the transfer groups
+        base._group = _ExecGroup(conditional=plan.conditional)  # outside the transfer groups
+        if self.fallback is not None:
+            base._group.instantiate_ms = self.fallback.instantiate_ms
 
     def replay(self, binding):
         base, plan = self.base, self.plan
@@ -1528,7 +1646,7 @@ class _BlockPatches:
             error = plan.apply(plan.pointer, base._exec, binding.starts)
             if not error:
                 if sample is not None:
-                    sample[0].record(sample[1])
+                    group.probe.switched(sample, binding)
                 if diagnostics.enabled:
                     diagnostics.executable(base, "Patched executable nodes")
                 base.replay()
@@ -1578,7 +1696,11 @@ class _PatchedBlock:
                 self.ordinary, count = _ordinary_copy(self.family.base, self.family.fallback, moves)
                 return count
             self.starts = starts
-            return sum(n for n, old, new in zip(plan.uses, plan.starts, starts) if old != new)
+            return self.changed_pointers()
+
+    def changed_pointers(self):
+        plan = self.family.plan
+        return sum(n for n, old, new in zip(plan.uses, plan.starts, self.starts) if old != new)
 
     def replay(self):
         with _exec_lock:
@@ -1593,7 +1715,7 @@ class _PatchedBlock:
             self.ordinary.replay()
 
 
-def _bind_block(source, moves):
+def _bind_block(source, moves, *, relocating=False):
     from . import graph_relocate
     base = source.graph
     if isinstance(base, _PatchedBlock):
@@ -1605,7 +1727,9 @@ def _bind_block(source, moves):
         if family.plan.conditional:
             return None
         return _ordinary_copy(family.base, family.fallback, moves)[0]
-    if (PATCH_BLOCKS and UPDATE_BLOCKS and base._group is not None and base._group.enabled and not base._group.decoding
+    # A rejected executable swap with another layout does not prevent patching
+    # a conditional graph's own nodes when only its weight addresses changed.
+    if (PATCH_BLOCKS and UPDATE_BLOCKS and (relocating or (base._group is not None and base._group.enabled and not base._group.decoding))
             and (base._own_nodes or base._looped) and base._moved is None and not base._patch_declined):
         plan = graph_relocate.patch_plan(base.raw_cuda_graph(), source.weights.values())
         if plan is not None:
@@ -1722,9 +1846,6 @@ def _execute_lifetimes(forward, args, kwargs, positions, leaves):
     return out, tuple(released)
 
 
-_DRIVER_ERRORS = (RuntimeError, getattr(torch, "AcceleratorError", RuntimeError))
-
-
 def _out_of_memory(error):
     """An allocator's out of memory error (torch.OutOfMemoryError, or a RuntimeError without its companion library), or the driver's."""
     return isinstance(error, torch.OutOfMemoryError) or type(error) in _DRIVER_ERRORS and "out of memory" in str(error)
@@ -1754,7 +1875,7 @@ def _pass_of(module, leaves):
 class BlockGraphs:
     """CUDA graphs of the tower blocks of one model."""
 
-    def __init__(self, name, weights_key, weight_tensors, extra_inputs, ready, forget=None, verbose=1, alive=None):
+    def __init__(self, name, weights_key, weight_tensors, extra_inputs, ready, forget=None, verbose=1, alive=None, tower=()):
         # extra_inputs(block) -> [(list, index)]: tensors read by the block that are neither weights nor arguments, read by its graphs from
         # static buffers (their list items are these buffers during a capture); ready() -> False while the weights may move; forget(): the
         # graphs are gone, so are the records that weights_key keeps on the blocks; alive(weights key) -> whether the weights it names may still
@@ -1778,11 +1899,18 @@ class BlockGraphs:
         self.state_ids = set()  # their ids
         self.holders = {}  # name -> the objects holding these tensors that blocks take as arguments
         self.holder_ids = set()  # their ids
+        self.template_families, self.unique_blocks = self._template_groups(tower)
         self.clear()
         _managers.append(self)
+        if diagnostics.enabled:
+            from .allocator import debug
+            debug.watch_graphs()
 
     def clear(self):
         if diagnostics.enabled:
+            if getattr(self, "pool", None) is not None:
+                from .allocator import debug
+                debug.graph_pool(self.pool, self.name)
             for key in getattr(self, "entries", ()):
                 diagnostics.discarded(self, key, "graph cache cleared")
         # entries: key -> graph; keys: block -> its keys, least recently used first; static: buffers shared by the graphs
@@ -1790,6 +1918,7 @@ class BlockGraphs:
         self.lora_plans, self.lora_host, self.lora_call = {}, set(), None
         self.exec_groups = weakref.WeakValueDictionary()  # only the graphs of a group keep it alive
         self.suspended = False  # the pool gave its VRAM back while the blocks are unloaded (suspend): mapped again before the next replay
+        self.resuming_forward = False
         # the static buffers made outside the pool once graphs were captured in it (late inputs, pooled stage outputs) with graphs kept between
         # generations: a pool of their own where no graph captures (no scratch over them), suspended with the pool (side_suspended)
         self.side_pool, self.side_suspended = None, False
@@ -1801,6 +1930,7 @@ class BlockGraphs:
         self.settings = []  # the passes of each generation setting whose graphs are kept, the most recently used last (GRAPH_CACHE)
         self.static_by_buffer, self.static_by_base, self.extra_roots = {}, {}, {}
         self.borrowed = set()
+        self.adopted_input = None  # weakly track the large input transferred from an ordinary pool
         self.state_keys = set()  # static buffers that are registered state passed as arguments (register_state): read and written in place, never lent to another argument
         self._tensor_refs = {}
         self.spans, self.span_runs = {}, {}  # (tower, start, stop, step) -> _Span; (tower, step) -> the runs its spans were made for
@@ -1815,17 +1945,21 @@ class BlockGraphs:
     def suspend(self, keep=False):
         """The model's blocks unload. With GRAPH_CACHE, the graphs of its GRAPH_CACHE generation settings used last stay for its next generations, their
         pool's VRAM given back to the driver (its addresses kept), and with keep (offload.suspend) those of its last setting at least; otherwise,
-        or when a caller still holds one of their output buffers, they all go (clear). Returns whether graphs were kept."""
+        or when a caller still holds one of their buffers outside pause(), they all go (clear). Returns whether graphs were kept."""
         from . import allocator
         if self.suspended:
             return True
+        self.resuming_forward = False
         limit = max(GRAPH_CACHE, 1) if keep or self.keeping else GRAPH_CACHE
         setting = frozenset(self.passes)
         settings = ([s for s in self.settings if s != setting] + [setting] * bool(setting))[-limit:] if limit > 0 else []
         kept = set().union(*settings)
-        # (a buffer its caller holds makes the graphs go, unless it is registered state: its owner keeps it at its address by contract, through the unload too)
+        # A normal unload can return tensors to code that still uses them. Only a paused
+        # forward promises not to read them while their pool is unmapped.
         state = {_storage(tensor) for tensors in self.state.values() for tensor in tensors}
-        if not kept or self.pool is None or allocator.active != "vmm" or any(k in self.borrowed and not _unshared(self.static[k]) and _storage(self.static[k]) not in state for k in self.static):
+        held = {_storage(self.static[k]): self.static[k] for k in self.borrowed
+                if not _unshared(self.static[k]) and _storage(self.static[k]) not in state}
+        if not kept or self.pool is None or allocator.active != "vmm" or (held and _scope.pause is None):
             if diagnostics.enabled and self.entries:
                 diagnostics.note(self.name, "graphs dropped", self._drop_reason(kept, state))
             moved = self._release_held()
@@ -1855,13 +1989,14 @@ class BlockGraphs:
             return False
         torch.cuda.synchronize()
         mapped = allocator.stats()["graph_pools"]
-        if not allocator.suspend_pool(self.pool):
+        if not self._suspend_pool(self.pool, held):
             if diagnostics.enabled:
                 diagnostics.note(self.name, "graphs dropped", "the allocator could not suspend their pool")
             self.clear()
             return False
         self.suspended = True
-        # the side pool too when it holds only static buffers no caller holds (contents rewritten by their next calls, as the pool's)
+        # The side pool can suspend when its contents are either overwritten on
+        # replay or backed up for this pause. Registered state stays mapped.
         # (the roots of the extra inputs, LoRA factors filled before each replay, are shared by their views: no caller holds them)
         side = {_storage(buffer): buffer for buffer in self.static.values() if self.side_pool is not None and allocator.in_pool(buffer, self.side_pool)}
         roots = {_storage(root) for root in self.extra_roots.values()}
@@ -1871,7 +2006,8 @@ class BlockGraphs:
                 side[_storage(plan.row)] = plan.row
                 roots.add(_storage(plan.row))
         self.side_suspended = (bool(side) and allocator.pool_live(self.side_pool) == len(side)
-                               and all((key in roots or _unshared(buffer)) and key not in state for key, buffer in side.items()) and allocator.suspend_pool(self.side_pool))
+                               and all((key in roots or key in held or _unshared(buffer)) and key not in state for key, buffer in side.items())
+                               and self._suspend_pool(self.side_pool, held))
         self.suspended_bytes = max(0, mapped - allocator.stats()["graph_pools"])  # what _resume takes back (bytes_to_resume)
         if diagnostics.enabled and side and not self.side_suspended:
             held = [buffer for key, buffer in side.items() if key not in roots and not _unshared(buffer)]
@@ -1888,6 +2024,42 @@ class BlockGraphs:
                        f"{sum(outside.values()) / 2**20:.1f} MiB of their static buffers stay in VRAM.")
         self.captured = self.copied = self.early = self.rebuilt = self.relocated = 0
         return True
+
+    def _suspend_pool(self, pool, held):
+        from . import allocator, transfer
+        # One copy per live storage, including any aliases. Scratch and unborrowed
+        # static inputs are repopulated on replay. Other pools keep their own contents.
+        saved = []
+        for buffer in held.values():
+            if allocator.in_pool(buffer, pool):
+                storage = buffer.untyped_storage()
+                data = torch.empty(0, dtype=torch.uint8, device=buffer.device).set_(storage, 0, (storage.nbytes(),), (1,))
+                saved.append((data, torch.empty(data.numel(), device="cpu", dtype=torch.uint8)))
+        transfer.pause_copy(saved, to_ram=True, manager=self.manager() if self.manager else None)
+        if not allocator.suspend_pool(pool):
+            return False
+        if saved:
+            _scope.pause.callback(self._restore_paused, pool, saved)
+            if diagnostics.enabled:
+                size = sum(ram.numel() for _, ram in saved)
+                diagnostics.note(self.name, "graph pause", f"saved {len(saved)} live storage(s), {size} bytes")
+        return True
+
+    def _restore_paused(self, pool, saved):
+        from . import transfer
+        # Restore before the forward can read even one input, including an eager
+        # operation before its next graph. The first callback resumes both pools.
+        if self.suspended:
+            self._resume()
+        self.resuming_forward = bool(self.entries)
+        for data, ram in saved:
+            if pool is not self.pool and pool is not self.side_pool:
+                # The cache was evicted or did not fit. Rehome every view together
+                # without asking resize_ to copy from an unmapped address.
+                storage = data.untyped_storage()
+                storage.resize_(0)
+                storage.resize_(ram.numel())
+        transfer.pause_copy(saved, to_ram=False, manager=self.manager() if self.manager else None)
 
     def _drop_reason(self, kept, state):
         # why suspend() could not keep the graphs (diagnostics)
@@ -1992,11 +2164,24 @@ class BlockGraphs:
                 diagnostics.graph(self.name, module, "eager", "Eager only - conditional executable sharing stopped")
             return forward(*args, **kwargs)
 
-    def _call(self, module, forward, args, kwargs):
+    @contextlib.contextmanager
+    def _record_stage(self, module):
         global _recording, _recorded
+        with _recording_lock:
+            _recording, _recorded = threading.get_ident(), module
+            try:
+                yield
+            finally:
+                _recorded, _recording = None, 0
+                lora_schedule.recording.plan = None
+                self._prune()
+
+    def _call(self, module, forward, args, kwargs):
         # A block called by a stage being prepared or captured (a stage spanning several blocks) runs inside that stage's graph.
-        if _recording or _gated() is not None or self.disabled is not None:
-            if diagnostics.enabled and not _recording:
+        if _recording_here():
+            return forward(*args, **kwargs)
+        if _gated() is not None or self.disabled is not None:
+            if diagnostics.enabled:
                 diagnostics.graph(self.name, module, "eager", "Eager only - " + str(self.disabled or _gated()))
             return forward(*args, **kwargs)
         # not ready: the weights may still move with the plan of the model's first pass since its load. Until then a graph kept for a stage
@@ -2124,9 +2309,7 @@ class BlockGraphs:
             for ordinal, index in enumerate(positions):  # before the warmup, which then runs on the moved arguments
                 if not _same_buffer(buffers[ordinal], leaves[index]) and _movable(leaves[index], buffers[ordinal]):
                     self._move(static_key[ordinal], leaves[index])
-            _recording += 1
-            _recorded = module
-            try:
+            with self._record_stage(module):
                 if self.lora_call is not None:
                     self.lora_call.bind()
                     self.lora_call.used_host = False
@@ -2250,11 +2433,6 @@ class BlockGraphs:
                         self.__dict__.pop('_capture_lifetimes', None)
                         self.__dict__.pop('_capture_output_plan', None)
                         plan.close()
-            finally:
-                _recording -= 1
-                _recorded = None
-                lora_schedule.recording.plan = None
-                self._prune()
             if entry:
                 keys[key] = None
             return self._escape(out)
@@ -2313,6 +2491,12 @@ class BlockGraphs:
         leaf.set_(static.untyped_storage(), static.storage_offset(), static.shape, static.stride())
         self.borrowed.add(key)
 
+    def scratch_ready(self):
+        # A preload adjustment can delay replay. It does not invalidate the active pool's
+        # input or scratch. An eager producer must still be able to fill the existing input.
+        return self.ready() or (not self.suspended and not self.parked and self.adopted_input is not None
+                                and self.adopted_input() is not None and bool(self.entries))
+
     def free_buffer(self, shape, dtype, device):
         # free_buffer(): the first static buffer of this contiguous signature that no caller holds
         from . import allocator
@@ -2328,7 +2512,9 @@ class BlockGraphs:
                 if key in self.borrowed:
                     allocator.prepare_reuse(self.static[key])
                 self.borrowed.add(key)
-                return self.static[key]
+                # A second TensorImpl makes the borrow visible to _unshared until the caller
+                # drops it. A Python reference to the static tensor alone would lose its data on pause.
+                return _buffer_alias(self.static[key])
         return None
 
     def _free_static(self, leaf):
@@ -2587,6 +2773,8 @@ class BlockGraphs:
             reason("No declaration - inspect cuda_graph_template_key or cuda_graph_replay_key")
         elif not COPY_BLOCKS:
             reason("Template sharing disabled by MMGP_GRAPH_TEMPLATES=0. Remove after the comparison run.")
+        elif id(module) in self.unique_blocks:
+            reason("Unique tower layout - skipped template comparison during warmup")
         elif declaration is None:
             reason("Call excluded by declaration, keyword arguments on guarded path or retained output")
         elif pattern is None and not blocked:
@@ -2638,7 +2826,33 @@ class BlockGraphs:
             else:
                 reason("Check static buffer identity, named tensor ranges and CUDA address relocation")
 
+    @staticmethod
+    def _template_groups(tower):
+        """Partition the known tower once, before placement. Only use invariants already checked by _block_pattern.
+        Keep just module ids across cache clears. Extra stages outside the tower still use the ordinary search."""
+        layouts = {}
+        for module in tower:
+            cls = type(module)
+            if not (hasattr(cls, "cuda_graph_replay_key") or hasattr(cls, "cuda_graph_template_key")):
+                continue
+            try:
+                parts = tuple((path, type(sub)) for path, sub in module.named_modules())
+                shapes = tuple((name, p.shape) for name, p in module.named_parameters())
+            except (ValueError, RuntimeError):
+                # Lazy parameters may have no shape yet. Leave the normal comparisons enabled.
+                return {}, set()
+            layouts.setdefault((parts, shapes), set()).add(id(module))
+        families, unique = {}, set()
+        for ids in layouts.values():
+            if len(ids) == 1:
+                unique.update(ids)
+            else:
+                families.update(dict.fromkeys(ids, next(iter(ids))))
+        return families, unique
+
     def _template_key(self, module, args, kwargs, retained):
+        if id(module) in self.unique_blocks:
+            return None, False
         from . import allocator, graph_relocate
         if (not COPY_BLOCKS or not RELOCATE or not KEEP_TEMPLATES or allocator.active != "vmm" or retained
                 or not self._shareable_state(module) or not graph_relocate.available()):
@@ -2682,7 +2896,7 @@ class BlockGraphs:
         # key providers must all agree. Separate slots allow A/B/A/B calls to reuse their respective recordings.
         # A registered tower can bind a different ring slot per layer. _copy_block checks every
         # buffer individually. Preserve all buffer identities in the normal replay key.
-        return key[1:4], key[4][1:], (key[5:6] + key[7:] if self.state else key[5:])
+        return self.template_families.get(key[0]), key[1:4], key[4][1:], (key[5:6] + key[7:] if self.state else key[5:])
 
     def _early_copy(self, module, key, declaration, buffers):
         # The model promises the same launches, mutation and output alias without an eager trace. Still verify the call,
@@ -2984,7 +3198,17 @@ class BlockGraphs:
                 moves = [(start, size, current[name][0]) for name, (start, size) in entry.weights.items()]
                 if all(start == new for start, _, new in moves):
                     moves = []  # back at the original placement: reuse the unmodified template
-                count = entry.graph.relocate(moves)
+                if isinstance(entry.graph, Graph) and entry.graph._looped:
+                    # CUDA cannot clone a conditional graph. A unique layout has no
+                    # sibling to trigger direct binding, so bind it on its first move.
+                    with _exec_lock:
+                        binding = None if type(module) in self._failed_loop_patches else _bind_block(entry, moves, relocating=True)
+                        count = None
+                        if binding is not None:
+                            entry.graph = binding
+                            count = binding.changed_pointers()
+                else:
+                    count = entry.graph.relocate(moves)
                 if count is None:
                     entry.weights = None  # never tried again: its nodes are not read again at each miss
                     continue
@@ -3085,6 +3309,14 @@ class BlockGraphs:
                 if state:
                     self.static[key] = _buffer_alias(source)
                     self.state_keys.add(key)
+                elif (arguments and pooled and source is not None and type(source) is torch.Tensor
+                      and source.numel() * source.element_size() >= MOVE_BYTES and not getattr(source, "_mm_state_ring", False)
+                      and _adoptable(source, self) and _unshared(source) and allocator._adopt_input(source, self.pool)):
+                    # The allocator transferred the live range itself. Retain the same alias and
+                    # pause semantics as an input that was produced inside the pool.
+                    self.static[key] = _buffer_alias(source)
+                    self.adopted_input = weakref.ref(self.static[key])
+                    self.borrowed.add(key)
                 elif (source is not None and not (stage_ring and getattr(source, "_mm_state_ring", False))
                       and (getattr(source, "_mm_state_ring", False)  # a dynamic state ring's tensor, dropped by the ring before it frees it
                                               or (allocator.in_pool(source, self.pool) if pooled else allocator.in_pool(source, side) if side is not None

@@ -52,8 +52,10 @@ class BlockDraftRunner(ModelRunner):
 
     def _device_sampling(self, seq):
         """Whether the drafter's own pass draws this sequence's drafts and the LM decoding parts verify them (device_acceptance): a sampled sequence, a drafter on the parts."""
-        from . import device_acceptance
-        return (getattr(self.model.mtp, "_parts_on", False) and seq.top_k != 1 and device_acceptance.supported(self.model, seq) and self._can_batch_dflash_acceptance(seq))
+        if not (getattr(self.model.mtp, "_parts_on", False) and seq.top_k != 1 and self._can_batch_dflash_acceptance(seq)):
+            return False
+        from . import device_acceptance  # (imports Triton: the acceptance above holds only where the runner samples with it)
+        return device_acceptance.supported(self.model, seq)
 
     def _can_batch_dflash_acceptance(self, seq):
         from .speculative_sampling import can_batch_acceptance
@@ -304,6 +306,7 @@ class BlockDraftRunner(ModelRunner):
                 tokens, probabilities, length, confidences = self._dspark_gpu_chain(seq, inputs, logits, anchor, fixed_bias, noise, threshold, confident)
             state = (graph, inputs, logits, anchor, fixed_bias, noise, tokens, probabilities, length, confidences)
             graphs[key] = state
+            self._chain_captured = True
         graph, inputs, logits, anchor, fixed_bias, noise, tokens, probabilities, length, confidences = state
         inputs.copy_(hidden[:draft_count])
         logits.copy_(unary[:draft_count])

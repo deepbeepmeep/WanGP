@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 from contextlib import nullcontext
+from pathlib import Path
 
 from shared.deepy import chat, media_registry, session_store
 from shared.deepy.errors import DeepyBusy
@@ -87,23 +88,40 @@ class WorkspaceSupport:
 
     def _workspace_choices(self, items, assigned):
         groups = {'users': 'Users', 'deepy': 'Deepy', 'mcp': 'MCP'}
-        for key, provider in get_workspace_providers().items():
+        providers = get_workspace_providers()
+        for key, provider in providers.items():
             groups[key] = provider.label
+        images = {}
         # Keep catalog order, independent of which records represent each app.
         latest = {}
         for item in items:
             key = self._workspace_group(item)
-            if key == 'users':
-                continue
             identity = item['id']
             record = self.workspaces.records[identity]
+            # A renamed app may recognize a previous default icon without taking
+            # ownership of old folders or changing any saved workspace metadata.
+            source = key
+            if key not in providers and key not in ('deepy', 'mcp') and item.get('storage_mode') == 'dedicated':
+                folder = Path(record['folder'])
+                if folder.is_absolute():
+                    for name, candidate in providers.items():
+                        if candidate.legacy_icon and candidate.legacy_icon(folder, item.get('icon')):
+                            source = name
+                            item['icon'] = candidate.icon
+                            break
+            provider = providers.get(source)
+            if provider and provider.picker_image and item.get('icon') == provider.icon:
+                images[source] = provider.picker_image
+                item['picker_icon'] = source
+            if key == 'users':
+                continue
             groups.setdefault(key, record.get('workspace_provider_label', key.partition(':')[0]))
             priority = (bool(item.get('live_deepy') or item.get('live_mcp')), identity == assigned,
                         self._last_workspaces.get(key) == identity, record.get('last_session', record['last_activity']))
             if key not in latest or priority > latest[key][0]:
                 latest[key] = priority, identity
         visible = {identity for _, identity in latest.values()}
-        return groups, [item['id'] for item in items if self._workspace_group(item) == 'users' or item['id'] in visible]
+        return groups, [item['id'] for item in items if self._workspace_group(item) == 'users' or item['id'] in visible], images
 
     def workspace_snapshot(self):
         if self.workspaces is None:
@@ -124,9 +142,9 @@ class WorkspaceSupport:
                 # Detached generations can outlive the MCP transport that submitted them.
                 if item['id'] in agents or not item.get('live_deepy') and background_gallery(self, item['id']) is not None:
                     item['live_mcp'] = True
-            groups, main = self._workspace_choices(items, assigned)
+            groups, main, images = self._workspace_choices(items, assigned)
             return {'revision': self.workspace_revision, 'selected': self.workspace_id, 'items': items, 'session_workspace_id': assigned,
-                    'groups': groups, 'main': main,
+                    'groups': groups, 'main': main, 'picker_icons': images,
                     'deepy_locked': locked, 'deepy_selected': self.workspace_id if plugin else destination}
 
     def deepy_workspace_id(self):

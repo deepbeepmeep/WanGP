@@ -515,6 +515,7 @@ class LiveFeed(LiveMicrophone):
         self.opening_silence = 0  # producer guarantees this many silent reads before accepting audio
         # A listener can request a timeline for this read only. The model takes it on return from read().
         self.chunk_timing = None
+        self.keep_audio = True  # for soundtrack(); a reader without one can run for hours
         with _feeds_lock:
             _feeds[address] = self
 
@@ -690,7 +691,8 @@ class LiveFeed(LiveMicrophone):
         self._silent, self._rest = (0, False) if speech else (self._silent + 1, self._rest)  # speech read: a rest() asked before it is over
         if speech < samples:
             taken = np.pad(taken, ((0, 0), (0, samples - speech)))
-        self._kept.append(taken)
+        if self.keep_audio:
+            self._kept.append(taken)
         index, self.reads = self.reads, self.reads + 1
         if self.listener is not None:
             self.listener(index, taken, speech)
@@ -1522,6 +1524,13 @@ class LiveStream:
             lines = self.stats.lines((frames.shape[2], frames.shape[1]))
         self._work.put((frames, list(times), captures, lines))
 
+    def publish_still(self, jpeg, times):
+        """A picture already encoded, shown at each of these times (a stream that is not recorded)."""
+        if self.on_publish is not None:
+            self.on_publish(times)
+        self._published += len(times)
+        self._queue_jpegs([jpeg] * len(times), times, None)
+
     def add_references(self, images):
         """Reference images a viewer adds (PIL) -> their positions in reference_images (from 1)."""
         with self._condition:
@@ -1753,9 +1762,9 @@ def install_gradio_routes():
             token = socket.cookies.get(f"access-token-{app.cookie_id}") or socket.cookies.get(f"access-token-unsecure-{app.cookie_id}")
             return app.tokens.get(token) is not None
 
-        async def send_frames(socket, frames):
-            """Each JPEG of the frames generator as a binary message (after a text message with its time, for (time, JPEG) frames), until it
-            ends or the page leaves."""
+        async def send_frames(socket, frames, pictures=True):
+            """Each JPEG of the frames generator as a binary message (after a text message with its time, for (time, JPEG) frames; pictures False:
+            the times alone), until it ends or the page leaves."""
             if not signed_in(socket):
                 await socket.close(code=1008)
                 return
@@ -1764,6 +1773,8 @@ def install_gradio_routes():
                 while (frame := await run_in_threadpool(next, frames, None)) is not None:
                     if isinstance(frame, tuple):
                         await socket.send_text(f'{{"t": {frame[0]:.4f}}}')
+                        if not pictures:
+                            continue
                         frame = frame[1]
                     await socket.send_bytes(frame)
                 await socket.close()
@@ -1789,7 +1800,8 @@ def install_gradio_routes():
             if stream is None:  # ended: the page keeps the picture it has
                 await socket.close()
                 return
-            await send_frames(socket, _paced(stream, times=stream.listen is not None or socket.query_params.get("times") == "1"))  # times=1: a page that plays its own audio
+            # times=1: a page that plays its own audio; pictures=0: one that draws the sound in their place and only needs their clock
+            await send_frames(socket, _paced(stream, times=stream.listen is not None or socket.query_params.get("times") == "1"), socket.query_params.get("pictures") != "0")
 
         @app.get(f"{API_PREFIX}/wangp_live_controls/{{stream_id}}", dependencies=[Depends(login_check)])
         def controls_route(stream_id: str):

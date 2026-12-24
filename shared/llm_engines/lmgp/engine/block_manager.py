@@ -39,7 +39,7 @@ class BlockManager:
     def allocate_overlay_slot(self, seq: Sequence) -> None:
         if seq.overlay_slot < 0 and self.free_overlay_slots:
             seq.overlay_slot = self.free_overlay_slots.popleft()
-            seq.ring_high = 0
+            seq.ring_high, seq.sink_kept, seq.ring_kept = 0, 0, (0, 0)
 
     def release_overlay_slot(self, seq: Sequence) -> None:
         if seq.overlay_slot >= 0:

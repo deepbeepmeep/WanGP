@@ -92,7 +92,8 @@ def prompt_warnings(shot: dict[str, Any]) -> list[str]:
     except ValueError as error:
         return [str(error)]
     warnings, count = [], len(shot.get("painted_frames") or [])
-    if missing := [number for number in range(1, count + 1) if f"<Picture {number}>" not in prompt]:
+    several = shot["generation"]["settings"].get("multi_prompts_gen_type") == "PW"  # one prompt per window, whose pictures are numbered from 1
+    if not several and (missing := [number for number in range(1, count + 1) if f"<Picture {number}>" not in prompt]):
         warnings.append(f"{sid}'s prompt never names {_listed([f'<Picture {number}>' for number in missing])}: name each painted frame, in frame order.")
     if extra := sorted({int(number) for number in re.findall(r"<Picture (\d+)>", prompt) if int(number) > count}):
         warnings.append(f"{sid}'s prompt names {_listed([f'<Picture {number}>' for number in extra])}, but the shot has {count} painted frame{'s' if count != 1 else ''}.")

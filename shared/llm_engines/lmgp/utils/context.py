@@ -2,6 +2,8 @@
 # MIT License (see docs/third_party_licenses/MIT.txt). Modified for WanGP.
 # Modifications Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from dataclasses import dataclass
+import threading
+
 import torch
 from mmgp import cuda_graphs
 
@@ -35,30 +37,34 @@ class Context:
     # a padded prompt pass (ModelRunner._prompt_graph_pass): its real rows, int32 [1] on the device; the rows after them write no state
     real_rows: torch.Tensor | None = None
 
-_CONTEXT = Context()
+
+class _Contexts(threading.local):
+    # MMGP reads the graph key on every worker. A verification step must not change a concurrent transcriber's key.
+    def __init__(self):
+        self.current = Context()
+
+
+_contexts = _Contexts()
 
 def get_context():
-    return _CONTEXT
+    return _contexts.current
 
 def set_context(is_prefill, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0, max_seqlen_k=0, slot_mapping=None, context_lens=None, block_tables=None, has_previous_state=False, speculative_verify=False,
                 overlay_mapping=None, overlay_base=None, ring_start=None, tree_mask=None, tree_paths=None, tree_rows=None, real_rows=None):
-    global _CONTEXT
-    _CONTEXT = Context(is_prefill, bool(has_previous_state), cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, context_lens, block_tables, bool(speculative_verify),
-                       overlay_mapping, overlay_base, ring_start, tree_mask, tree_paths, tree_rows, real_rows=real_rows)
+    _contexts.current = Context(is_prefill, bool(has_previous_state), cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, context_lens, block_tables, bool(speculative_verify),
+                                overlay_mapping, overlay_base, ring_start, tree_mask, tree_paths, tree_rows, real_rows=real_rows)
 
 def use_context(context):
     # an existing context made current as is (its buffers kept), e.g. to switch between the sequences of a pass and back
-    global _CONTEXT
-    _CONTEXT = context
+    _contexts.current = context
 
 def reset_context():
-    global _CONTEXT
-    _CONTEXT = Context()
+    _contexts.current = Context()
 
 
 def _graph_key():
     # the Python values of the context that change what the blocks compute: part of the keys of their MMGP graphs
-    context = _CONTEXT
+    context = get_context()
     return context.is_prefill, context.has_previous_state, context.speculative_verify, context.block_tables is None, context.max_seqlen_q, context.max_seqlen_k, context.tree_mask is not None, context.real_rows is not None
 
 

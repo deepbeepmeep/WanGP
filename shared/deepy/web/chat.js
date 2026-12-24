@@ -1275,6 +1275,39 @@ WAC.ensureShell = function () {
   return true;
 };
 
+// What will wake Deepy: a badge, and its list when it is pointed at, focused or tapped.
+WAC.showPending = function (rows) {
+  if (rows) WAC.pendingEvents = rows;
+  const events = WAC.pendingEvents || [];
+  const label = document.querySelector('#assistant_chat_html .chat__plugin-session'), parent = label || WAC.shell();
+  let badge = document.querySelector('#assistant_chat_html .chat__pending');
+  if (!parent || !events.length && !badge) return;
+  const reading = WAC.captureAutoscrollState();
+  if (!events.length) {
+    badge.remove();
+    WAC.applyAutoscrollState(reading);
+    return;
+  }
+  if (!badge) {
+    badge = document.createElement('div');
+    badge.className = 'chat__pending';
+    badge.innerHTML = '<button type="button"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span></span></button><div class="chat__pending-list"><strong>Pending Events</strong><ol></ol></div>';
+    badge.querySelector('button').onclick = () => badge.classList.toggle('is-open');
+    badge.addEventListener('focusout', () => badge.classList.remove('is-open'));
+  }
+  if (badge.parentNode !== parent) label ? label.append(badge) : parent.prepend(badge);
+  badge.querySelector('span').textContent = `${events.length} Pending`;
+  badge.querySelector('ol').replaceChildren(...events.map(event => {
+    const line = document.createElement('li'), title = document.createElement('b'), detail = document.createElement('small');
+    title.textContent = event.title;
+    const due = event.due_at ? new Date(event.due_at * 1000).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+    detail.textContent = [due, event.waits].filter(Boolean).join(' - ');
+    line.append(title, detail);
+    return line;
+  }));
+  WAC.applyAutoscrollState(reading);
+};
+
 WAC.isNearBottom = function () {
   const scroll = WAC.scroll();
   if (!scroll) return true;

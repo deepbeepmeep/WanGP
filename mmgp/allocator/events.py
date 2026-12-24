@@ -186,9 +186,9 @@ def _install():
         return wrapped
 
     def close(original):
-        def wrapped(self):
+        def wrapped(self, wait=True):
             pointer = self.pointer
-            closed = original(self)
+            closed = original(self, wait=wait)
             if closed:
                 with _lock:
                     info = registrations.pop(pointer, None)

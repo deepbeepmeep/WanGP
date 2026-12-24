@@ -20,11 +20,13 @@ returns an object read with the fields below (every one optional). An upsampler 
     carries_cache(value)                  True: the upsampler is called with return_continue_cache=True and what it returns beside the
                                           frames is handed to the next chunk as continue_cache
     release_continue_cache()              called once the last chunk is done, or the video stopped
+    open_chunk_session()                  optional per-video resources. activate() scopes each driver call, close() ends the video
 
 Every chunk also receives frame_offset, the place of its first frame in the video."""
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -313,6 +315,8 @@ class ProcessedVideo(FrameChunks):
         self.frames, self.aborted = 0, False
         rules, plans, minimum, return_cache = self.rules, self.plans, int(getattr(self.rules, "minimum_requested_frames", 1)), carries_cache(self.rules, self.value)
         cache = left = None  # left: the output frames a chunk leaves to the next one, which shares their source frames
+        open_session = getattr(rules, "open_chunk_session", None)
+        session = open_session() if callable(open_session) else None
         try:
             for no, plan in enumerate(plans):
                 if self.progress is not None:
@@ -325,7 +329,9 @@ class ProcessedVideo(FrameChunks):
                 frames, last = frames.permute(3, 0, 1, 2), read < plan.requested_frames or no + 1 == len(plans)
                 pieces = [frames]
                 if self.driver is not None:
-                    frames, cache = self.driver[1](frames, plan.control_start_frame, cache, return_cache)
+                    # The caller may interleave videos between yields.
+                    with session.activate() if session is not None else nullcontext():
+                        frames, cache = self.driver[1](frames, plan.control_start_frame, cache, return_cache)
                     if frames is None:
                         self.aborted = True
                         return
@@ -335,6 +341,8 @@ class ProcessedVideo(FrameChunks):
                 if last or not given:
                     return
         finally:
+            if session is not None:
+                session.close()
             release = getattr(rules, "release_continue_cache", None)
             if callable(release):
                 release()

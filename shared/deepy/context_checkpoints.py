@@ -10,12 +10,76 @@ or on its single inference worker. Releasing a handle never needs the GPU.
 from __future__ import annotations
 
 import copy
+import threading
 import weakref
 from array import array
 from dataclasses import dataclass
 
 
 DEFAULT_INTERVAL = 2048
+
+
+@dataclass(frozen=True)
+class PromptHeader:
+    """Only the local system/tools snapshot in host RAM. Never retain a job, conversation or runtime here."""
+    engine: tuple
+    tokens: list[int]
+    snapshot: dict
+    signature: str
+    window: int
+
+    @classmethod
+    def capture(cls, session, engine):
+        if session.reset_base_snapshot is None or not session.reset_base_token_ids or not session.reset_base_signature:
+            return None
+        return cls(engine, list(session.reset_base_token_ids), session.reset_base_snapshot,
+                   session.reset_base_signature, session.reset_base_context_window_tokens)
+
+    def offer(self, session, engine):
+        # The engine checks the rendered signature, token prefix and window before using this candidate.
+        if self.engine == engine:
+            session.reset_base_token_ids = list(self.tokens)
+            session.reset_base_snapshot = self.snapshot
+            session.reset_base_signature = self.signature
+            session.reset_base_context_window_tokens = self.window
+
+
+class PluginHeaders:
+    """At most one idle system prompt per installed plugin. A running job takes its entry out."""
+    def __init__(self, idle_seconds=600):
+        self._idle_seconds = idle_seconds
+        self._idle = {}
+        self._lock = threading.Lock()
+
+    def park(self, plugin_id, header):
+        if not plugin_id or header is None:
+            return
+        timer = threading.Timer(self._idle_seconds, self._expire, args=(plugin_id,))
+        timer.daemon = True
+        with self._lock:
+            if old := self._idle.get(plugin_id):
+                old[1].cancel()
+            self._idle[plugin_id] = (header, timer)
+            timer.start()
+
+    def _expire(self, plugin_id):
+        with self._lock:
+            entry = self._idle.get(plugin_id)
+            if entry and entry[1] is threading.current_thread():
+                del self._idle[plugin_id]
+
+    def take(self, plugin_id):
+        with self._lock:
+            if entry := self._idle.pop(plugin_id, None):
+                entry[1].cancel()
+                return entry[0]
+        return None
+
+    def clear(self):
+        with self._lock:
+            for _, timer in self._idle.values():
+                timer.cancel()
+            self._idle.clear()
 
 
 @dataclass
@@ -95,6 +159,15 @@ def archive(session, *, keep_through=0):
             source.archive(keep_through=keep_through)
 
 
+def discard_cached_states(session):
+    """Keep rewind positions usable by replay, without retaining local model state through plugin handles."""
+    for source in list(session.checkpoint_sources):
+        source.archive()
+    session.checkpoint_prompt = None
+    if session.pending_context_rewind is not None:
+        session.pending_context_rewind.state = session.pending_context_rewind.parked = None
+
+
 @dataclass
 class _Point:
     source: _Prompt
@@ -158,6 +231,8 @@ def capture(session, identity, interval=DEFAULT_INTERVAL, *, open_reply=False, r
     if source is None or not source.extends(identity, session, remote):
         archive(session)
         source = _Prompt(identity, session, remote)
+        if not remote:
+            session.checkpoint_sources.add(source)
         session.checkpoint_prompt = weakref.ref(source)
     source.append(session)
     offset = len(source.tokens)
@@ -216,6 +291,7 @@ def rewind(session, identity, handle):
         session.interruption_notice = build_interruption_notice("", "steered")
         session.messages.append({"role": "assistant", "content": session.interruption_notice})
     session.runtime_status_note = session.runtime_status_signature = session.pending_replay_reason = ""
+    session.clock_note_at = None
     session.pending_action_replay = None
     session.pending_action_replay_messages = []
     session.pending_action_replay_transcript = []

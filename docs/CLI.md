@@ -8,7 +8,11 @@ This document covers current command line options for WanGP. Deprecated Wan mode
 # Default launch
 python wgp.py
 
+# The queue of the last session reloaded but waiting: arrange it in Queue Management (every task can be moved or removed), then click Resume
+python wgp.py --paused
 ```
+
+The queue reloaded at startup comes from `queue.zip`, saved when WanGP closes, or with **Configuration > General > Save the Queue: Task by Task** from the `queue_tasks` folder, which also survives a crash.
 
 ## Deepy: Gradio, CLI or Web
 
@@ -35,6 +39,7 @@ Common Deepy launch options:
 | `--deepy-sessions-dir FOLDER` | Persistent-session location; see [session storage](#deepy-session-location) |
 | `--output-dir FOLDER` | Override image, video and audio output folders in CLI or Web mode |
 | `--deepy-voice-language CODE` | Overrides the configured microphone transcription language in Gradio or Web; `fr`, `en`, etc., or `auto` for detection |
+| `--no-deepy-scheduler` | Does not run Deepy's [scheduled jobs](DEEPY.md#scheduler-prime) in this WanGP. Useful for a second or a test WanGP: with one shared sessions folder, only one of them runs the jobs in any case |
 | `--debug-deepy FOLDER` | Deepy debug logs |
 | `--llm-io FOLDER` | LLM input/output transcripts; see [LLM I/O Transcript](#llm-io-transcript) |
 
@@ -187,7 +192,7 @@ Each materialized session keeps its canonical decoder context in `context.json` 
 ### Model Configuration
 ```bash
 --quantize-transformer BOOL   # Enable/disable transformer quantization (default: True)
---compile                     # Enable PyTorch compilation (requires Triton)
+--compile                     # Use CUDA Graphs even if Transformer Compilation is disabled in the configuration
 --attention MODE              # Force attention mode: sdpa, flash, sage, sage2
 --profile NUMBER              # Performance profile 0-5, or 3.5 for 3+, 4.5 for 4+ (default: 4)
 --preload NUMBER              # Preload N MB of diffusion model in VRAM (Manual VRAM Preload for every kind of output)
@@ -233,7 +238,7 @@ For Flux dev at 1024x1024, a manual 6000 MB shortened the profile 4 steps by abo
 - Each denoising stage has its own preload: a low resolution first stage (LTX-2, two-pass H3) keeps more of the model in VRAM than the full resolution stage that follows, and each model of a two-model video generator (Wan 2.2) gets its own.
 - What is measured is kept for each model until WanGP closes or its definitions are refreshed (for instance after a finetune is edited), and is measured again with another quantization. Later generations with the same settings bring back at once the parts that were in VRAM.
 - If VRAM runs short anyway (another program took VRAM, or a later step needs more than the first), parts of the model that are quick to transfer leave the VRAM instead of an out of memory error, and the following steps of that resolution keep that much less in VRAM so that it does not happen again. The generated images and videos are the same as with a manual preload.
-- The VRAM stays filled during denoising: other programs that need VRAM at the same time get less. Not used with compilation (*Compile Transformer Model*) or when `--preload` is set.
+- The VRAM stays filled during denoising: other programs that need VRAM at the same time get less. Not used when `--preload` is set.
 
 ### Memory Management
 ```bash
@@ -394,7 +399,7 @@ With `--offline`, WanGP and the libraries it uses never download anything: model
 # Launch with specific model and loras
 python wgp.py ----lora-preset mystyle.lset
 
-# High-performance setup with compilation
+# High-performance setup
 python wgp.py --compile --attention sage2 --profile 3
 
 # Low VRAM setup

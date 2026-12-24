@@ -516,8 +516,10 @@ class ModelRunner:
         self._prepare_verify_step()
         if _OUTPUT_STAGE and getattr(getattr(self.model, "output", None), "lm_engine_graph_forward", None) is not None:
             for graph_vars in self.speculative_graph_vars.values():  # the logits of the verification windows too: a buffer made at a window's first pass registers the state again, which drops the model's graphs
+                logits = self.model.output(graph_vars["outputs"])  # (outside the pool: see _prepare_decode_step)
                 with allocator.pool_allocations(self._state_pool):  # (with the sequence state: out of VRAM while the runtime is suspended)
-                    graph_vars["verify_logits"] = torch.empty_like(self.model.output(graph_vars["outputs"]))
+                    graph_vars["verify_logits"] = torch.empty_like(logits)
+                del logits
         if getattr(self.model, "_lm_engine_capture_on_demand", False):
             # One eager pass starts MMGP's preload plan before the prompt. Capture each decoding shape on its first real use,
             # with the expert placement of that pass. ensure_runtime_ready registers state after this initialization.
@@ -575,8 +577,12 @@ class ModelRunner:
             self._decode_words, self._decode_words_gpu = host.view(torch.int64).numpy(), gpu.view(torch.int64)
         host, gpu = mapped.empty(8 * 8, device, "lm")
         self._step_token, self._step_done = host.view(torch.int64).numpy(), torch.cuda.Event()
+        # The head runs outside the pool: a stream's first cuBLAS call allocates the stream's workspace, which PyTorch keeps; in the pool, suspend_runtime
+        # would unmap it and the next product on that stream (the DiT after ACE Music's LM) would read unmapped memory. Only the buffer goes in.
+        logits = self.model.compute_logits(graph_vars["outputs"])
         with allocator.pool_allocations(self._state_pool):
-            graph_vars["step_logits"] = torch.empty_like(self.model.compute_logits(graph_vars["outputs"]))
+            graph_vars["step_logits"] = torch.empty_like(logits)
+        del logits
         graph_vars["step_words"], graph_vars["step_token"] = self._decode_words_gpu, gpu.view(torch.int64)[:1]
 
     def _prepare_verify_step(self) -> None:
@@ -591,10 +597,13 @@ class ModelRunner:
         self._verify_words, words = host.view(torch.int64).numpy(), gpu.view(torch.int64)
         with allocator.pool_allocations(self._state_pool):
             drafts = torch.zeros(max(16, max(self._wide_rows, default=0)), dtype=torch.int64, device=device)
-            for graph_vars in self.speculative_graph_vars.values():
-                if graph_vars.get("verify_logits") is None:
-                    graph_vars["verify_logits"] = torch.empty_like(self.model.output(graph_vars["outputs"]))
-                graph_vars["verify_words"], graph_vars["verify_drafts"] = words, drafts
+        for graph_vars in self.speculative_graph_vars.values():
+            if graph_vars.get("verify_logits") is None:
+                logits = self.model.output(graph_vars["outputs"])  # (outside the pool: see _prepare_decode_step)
+                with allocator.pool_allocations(self._state_pool):
+                    graph_vars["verify_logits"] = torch.empty_like(logits)
+                del logits
+            graph_vars["verify_words"], graph_vars["verify_drafts"] = words, drafts
 
     def _verify_step_ready(self) -> bool:
         """Whether this verification window runs as the verify step graph: its buffers made, the model's weights all in VRAM."""
@@ -652,18 +661,15 @@ class ModelRunner:
     def reset_generation_state(self):
         if self.model is None:
             return
-        try:
-            for module in self.model.modules():
-                reset_sequence_state = getattr(module, "reset_sequence_state", None)
-                if callable(reset_sequence_state):
-                    reset_sequence_state()
-                    continue
-                if hasattr(module, "conv_state"):
-                    module.conv_state = None
-                if hasattr(module, "recurrent_state"):
-                    module.recurrent_state = None
-        except Exception:
-            pass
+        for module in self.model.modules():  # a reset that fails raises: a partly reset model would carry the last request's state
+            reset_sequence_state = getattr(module, "reset_sequence_state", None)
+            if callable(reset_sequence_state):
+                reset_sequence_state()
+                continue
+            if hasattr(module, "conv_state"):
+                module.conv_state = None
+            if hasattr(module, "recurrent_state"):
+                module.recurrent_state = None
         self._logits_bias_cache.clear()
         self._repetition_token_cache.clear()
         self._speculative_drafts.clear()
@@ -772,8 +778,8 @@ class ModelRunner:
                     "events": [torch.cuda.Event(enable_timing=True) for _ in range(11)],
                     "distribution_counts": torch.empty((5, 2), dtype=torch.int64, device=self._get_runtime_device()),
                     "distribution_masses": torch.empty(5, dtype=torch.float32, device=self._get_runtime_device()),
-                    "cpu_distribution_counts": torch.empty((5, 2), dtype=torch.int64, pin_memory=torch.cuda.is_available()),
-                    "cpu_distribution_masses": torch.empty(5, dtype=torch.float32, pin_memory=torch.cuda.is_available()),
+                    "cpu_distribution_counts": torch.empty((5, 2), dtype=torch.int64, device="cpu", pin_memory=torch.cuda.is_available()),
+                    "cpu_distribution_masses": torch.empty(5, dtype=torch.float32, device="cpu", pin_memory=torch.cuda.is_available()),
                 }
                 for _ in range(2)
             ]
@@ -1355,23 +1361,41 @@ class ModelRunner:
             return None
         rows = self.kv_layout.overlay_rows(self.block_size)
         base = seq.overlay_slot * rows
-        return {"data": transfer.move(self.kv_overlay[:, :, base:base + rows], "cpu"), "scales": transfer.move(self.kv_overlay_scales[:, :, base:base + rows], "cpu"), "ring_high": int(seq.ring_high)}
+        return {"data": transfer.move(self.kv_overlay[:, :, base:base + rows], "cpu"), "scales": transfer.move(self.kv_overlay_scales[:, :, base:base + rows], "cpu"), "ring_high": int(seq.ring_high),
+                "sink_kept": int(seq.sink_kept), "ring_kept": tuple(seq.ring_kept), "rewind_windows": self.kv_layout.rewind_windows}
 
     def restore_overlay(self, seq: Sequence, saved: dict | None) -> None:
+        """saved: a snapshot_overlay of the same layout (its ring holds the positions before its ring_high, or after a rewind the rows it kept)."""
         if saved is None or getattr(self, "kv_overlay", None) is None or seq.overlay_slot < 0:
             return
         rows = self.kv_layout.overlay_rows(self.block_size)
         base = seq.overlay_slot * rows
+        if saved["data"].shape[2] != rows:
+            raise RuntimeError(f"KV snapshot of another exact-token layout ({saved['data'].shape[2]} overlay rows, {rows} expected).")
         transfer.copy_(self.kv_overlay[:, :, base:base + rows], saved["data"])
         transfer.copy_(self.kv_overlay_scales[:, :, base:base + rows], saved["scales"])
-        seq.ring_high = int(saved["ring_high"])
+        seq.ring_high, seq.sink_kept, seq.ring_kept = int(saved["ring_high"]), int(saved["sink_kept"]), tuple(saved["ring_kept"])
+
+    def rewind_overlay(self, seq: Sequence, length: int) -> None:
+        """A sequence cut back to its first length positions: the rows of the sink and of the ring that still hold kept positions stay exact (no later position wrote
+        them); the next pass refills the others from the body (_fill_overlays_from_body), since the ring may hold positions of the discarded future."""
+        layout = self.kv_layout
+        if seq.ring_high and layout is not None and layout.overlay:
+            sink = layout.sink_tokens(self.block_size)
+            seq.sink_kept, seq.ring_kept = min(seq.ring_high, length, sink), (max(seq.ring_high - layout.slots, sink), min(seq.ring_high, length))
+        else:  # a rewind before any pass refilled the overlays: what the last one kept
+            seq.sink_kept, seq.ring_kept = min(seq.sink_kept, length), (seq.ring_kept[0], min(seq.ring_kept[1], length))
+        seq.ring_high = 0
 
     def _fill_overlays_from_body(self, seq: Sequence, count: int) -> None:
-        """The exact overlays of positions [0, count) that were cached from other sequences (prefix cache): requantized from the body."""
+        """The exact overlays of positions [0, count) that were cached from other sequences (prefix cache) or cut by a rewind: requantized from the body, except the rows
+        a rewind kept (requantized, they would lose their Q8 precision)."""
         layout, page = self.kv_layout, self.block_size
         sink = layout.sink_tokens(page)
-        positions = torch.cat((torch.arange(0, min(count, sink)), torch.arange(max(count - layout.slots, sink), count)))
-        seq.ring_high = max(seq.ring_high, count)
+        ring = torch.arange(max(count - layout.slots, sink), count)
+        low, high = seq.ring_kept
+        positions = torch.cat((torch.arange(min(seq.sink_kept, count, sink), min(count, sink)), ring[(ring < low) | (ring >= high)]))
+        seq.ring_high, seq.sink_kept, seq.ring_kept = max(seq.ring_high, count), 0, (0, 0)
         if positions.numel() == 0:
             return
         device = self.kv_overlay.device
@@ -1418,7 +1442,10 @@ class ModelRunner:
                 if seq.ring_high < start:
                     self._fill_overlays_from_body(seq, start)
                 positions = torch.arange(start, end, dtype=torch.int32)
-                mapping.append(base + torch.where(positions < sink, positions, sink + (positions & (layout.slots - 1))))
+                targets = base + torch.where(positions < sink, positions, sink + (positions & (layout.slots - 1)))
+                # A pass stored whole: a ring row that a later position of the pass writes again is not written (one writer per row; these positions are read from the
+                # body). Row rings store a long prompt pass a launch at a time (IndexedAttention._staged), each row read before a later launch overwrites it.
+                mapping.append(targets if layout.ring_slots else torch.where((positions >= sink) & (positions < end - layout.slots), -1, targets))
                 seq.ring_high = max(seq.ring_high, end)
             else:
                 mapping.append(torch.full((end - start,), -1, dtype=torch.int32))
@@ -2564,7 +2591,7 @@ class ModelRunner:
             logits.copy_(draft_state["logits"])
         entry = dict(logits=logits, hidden=hidden,
                      uniforms=torch.full((draft_count,), 0.5, device=device), bases=torch.tensor([start_position, cache.get_seq_length()], dtype=torch.int64, device=device),
-                     host_bases=torch.zeros(2, dtype=torch.int64, pin_memory=True), input_ids=torch.zeros((1, 1), dtype=torch.int64, device=device),
+                     host_bases=torch.zeros(2, dtype=torch.int64, device="cpu", pin_memory=True), input_ids=torch.zeros((1, 1), dtype=torch.int64, device=device),
                      positions=torch.zeros(1, dtype=torch.int64, device=device))
 
         def run():
@@ -2701,7 +2728,8 @@ class ModelRunner:
         target_token = self._sample_speculative_target(seq, self.model.compute_logits(hidden_states)[0], sample_params, [])
         self._window_lookup, self._window_confidences = 0, ()
         self._observe_window(1, started, 0)
-        self._measured_drafts().observe_pass(0, 1000.0 * (time.perf_counter() - started))
+        if not self._chain_captured:
+            self._measured_drafts().observe_pass(0, 1000.0 * (time.perf_counter() - started))
         self._advance_mtp(seq, [target_token], positions, hidden_states)
         reset_context()
         self.speculative_stats["target_passes"] += 1
@@ -2715,8 +2743,11 @@ class ModelRunner:
         self.speculative_stats["emitted_tokens"] += 1
         return [[sampled_token]]
 
+    _chain_captured = False  # this window captured the graph of a drafts' chain: its time says nothing of its draft count (MeasuredDrafts)
+
     @torch.inference_mode()
     def _run_native_mtp(self, seq: Sequence, is_prefill: bool) -> list[list[int]]:
+        self._chain_captured = False
         if not self.model._prompt_enhancer_speculative_method_logged:
             sampling_method = "rejection sampling" if seq.top_k != 1 else "greedy exact-match"
             execution = "eager" if self.enforce_eager else "CUDA graph"
@@ -2832,7 +2863,8 @@ class ModelRunner:
             confident.observe(window_confidences, len(draft_tokens), accepted_count, seq.top_k != 1)
         if not self._window_lookup:
             self._draft_costs().observe_pass(len(draft_tokens), 1000.0 * (time.perf_counter() - pass_started), verdict_key)
-            self._measured_drafts().observe_pass(len(draft_tokens), 1000.0 * (time.perf_counter() - pass_started))
+            if not self._chain_captured:
+                self._measured_drafts().observe_pass(len(draft_tokens), 1000.0 * (time.perf_counter() - pass_started))
         stage_started = time.perf_counter()
         self._commit_speculative_target_state(len(emitted), len(draft_tokens) + 1)
         self._mark_mtp_stage_profile(profile, 7, "commit", stage_started)
@@ -2852,9 +2884,12 @@ class ModelRunner:
     def _device_sampled_token(self, seq, logits) -> bool:
         """Whether a token decoded without drafts is drawn by device_acceptance.sample_token: the sequence's rules are the batch rules and the library's sampler takes its law."""
         from shared.kernels import lm_parts
-        from . import device_acceptance, speculative_sampling
-        return (speculative_sampling._ALL_MODELS and "sampled" in lm_parts.PARTS and torch.is_tensor(logits) and logits.is_cuda and logits.numel() == logits.shape[-1]
-                and speculative_sampling.can_batch_acceptance(self, seq) and device_acceptance.kernels_supported(seq, logits))
+        from . import speculative_sampling
+        if not (speculative_sampling._ALL_MODELS and "sampled" in lm_parts.PARTS and torch.is_tensor(logits) and logits.is_cuda and logits.numel() == logits.shape[-1]
+                and speculative_sampling.can_batch_acceptance(self, seq)):
+            return False
+        from . import device_acceptance  # (imports Triton: can_batch_acceptance holds only where the runner samples with it)
+        return device_acceptance.kernels_supported(seq, logits)
 
     def _sample_verified_block(self, seq, logits, draft_tokens, draft_distributions, sample_params, profile=None):
         from .speculative_sampling import can_batch_acceptance, sample_verified_block

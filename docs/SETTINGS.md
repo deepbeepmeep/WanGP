@@ -87,6 +87,18 @@ A start image or reference image can set the canvas shape. With a start image, o
 
 ## Image And Video Inputs
 
+Select a thumbnail in **Reference Images** and click the wand beside Download to open **Magic Object Picker**. Click a subject or enter keywords separated by commas. Each click starts a new object. Select a name to refine it with **Ctrl + click** (add) or **Ctrl + right-click** (exclude). Hold **Shift** to show the boundaries in different colors. On touchscreens, use **New Object**, **Add**, **Exclude** and **Show all Objects**. The **×** removes an object. The preview dims unselected areas. **Apply Selection** replaces them with the model's fill color on that reference alone. The wand turns teal for an edited reference, and a matching checkmark appears on its thumbnail.
+
+**Apply Selection** sets automatic background removal to **Keep Backgrounds behind all Reference Images**. If the dropdown is visible, you can turn removal back on immediately. Applying another selection resets it to **Keep Backgrounds**.
+
+Reopen the picker to adjust your selection or **Restore Original**. The original and editing history stay in the current session when you switch models. Settings JSON omits them. **Include Media** exports the edited reference.
+
+For **SAM 3D Objects**, upload the original **Control Image** and click it to open **Magic Object Picker**. The full photo stays intact for depth and placement. Each color in the saved mask represents one subject. The picker restores the subjects as numbered objects when the original clicks and keywords are unavailable. **Ctrl + click** and **Ctrl + right-click** refine the selected subject. Use **Apply Selection** to save changes, including clearing the selection. For API tasks, use `video_prompt_type` set to `VA`, supply the photo as `image_guide` and an optional `image_mask` with one color per subject on black. Standalone **SAM 3D Body** uses one reference image.
+
+In **Advanced Mode → Post Processing**, **3D Refiner** changes each selected object's geometry before **Texturer** paints it. Both choices also apply to people reconstructed with clothing. When **Texturer** is **None**, **Built-in Colors** controls whether visible details come from the scene photo or the decoder. SAM 3D Body meshes stay untextured.
+
+On a reference or control image, click **Add to Image Gallery** (the picture with a plus sign) to save a full-resolution PNG in the current workspace. For references this saves the displayed image with any applied selection. For the control image editor it combines the background with the current mask and brush strokes.
+
 | Setting | Type | Meaning |
 | --- | --- | --- |
 | `image_prompt_type` | string flags | Start/end/source continuation mode. See flag details below. |
@@ -140,7 +152,7 @@ A start image or reference image can set the canvas shape. With a start image, o
 | `film_grain_intensity` | number | Film grain amount. `0` disables. |
 | `film_grain_saturation` | number | Saturation of generated film grain. |
 | `RIFLEx_setting` | integer | RIFLEx long-video policy. `0` auto, `1` always on, `2` always off. |
-| `overrides` | string | Configuration choices replaced for this task, written as `name=value` pairs separated by commas, for example `attention_mode='sage2', memory_profile=4`. Empty uses the WanGP configuration for all of them. `memory_profile`: memory/offload profile `0`, `1`, `2`, `3`, `3.5`, `4`, `4.5` or `5` instead of the Video, Image or Audio profile of the configuration; it controls RAM/VRAM placement and speed only, is not a saved settings/accelerator profile and does not accept a `setting_id`. `compilation`: `'disabled'`, `'cudagraph'` or `'transformer'`. `attention_mode`: an attention backend such as `'sdpa'` or `'sage2'`, or a model-specific mode. `transformer_quantization`: `'int8'`, `'fp8'` or `'bf16'`; `text_encoder_quantization`: `'bf16'` or `'int8'`; when the model has no weights in that format, the closest available ones are used. A change of profile, compilation or quantization reloads the model. |
+| `overrides` | string | Configuration choices replaced for this task, written as `name=value` pairs separated by commas, for example `attention_mode='sage2', memory_profile=4`. Empty uses the WanGP configuration for all of them. `memory_profile`: memory/offload profile `0`, `1`, `2`, `3`, `3.5`, `4`, `4.5` or `5` instead of the Video, Image or Audio profile of the configuration; it controls RAM/VRAM placement and speed only, is not a saved settings/accelerator profile and does not accept a `setting_id`. `compilation`: `'disabled'` or `'cudagraph'` (`'transformer'`, the former PyTorch compilation, now selects `'cudagraph'`). `attention_mode`: an attention backend such as `'sdpa'` or `'sage2'`, or a model-specific mode. `transformer_quantization`: `'int8'`, `'fp8'` or `'bf16'`; `text_encoder_quantization`: `'bf16'` or `'int8'`; when the model has no weights in that format, the closest available ones are used. A change of profile, compilation or quantization reloads the model. |
 
 ## Post-Processing Audio
 

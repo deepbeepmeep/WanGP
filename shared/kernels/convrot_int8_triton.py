@@ -78,7 +78,11 @@ def _hadamard_step(a, BM: tl.constexpr, SEG: tl.constexpr, STRIDE: tl.constexpr)
 
 @triton.jit(do_not_specialize=["m", "stride_x", "first", "step"], do_not_specialize_on_alignment=["x", "q", "scales"])  # ranges of columns start at any 4-byte scale
 def _rotate_quantize_kernel(x, q, scales, m, k, stride_x, BM: tl.constexpr, SEG: tl.constexpr, GROUP: tl.constexpr, NORM: tl.constexpr,
-                            BK: tl.constexpr, counter=None, first=0, step=0, AT: tl.constexpr = False):
+                            BK: tl.constexpr, counter=None, first=0, step=0, AT: tl.constexpr = False, COLUMNS: tl.constexpr = False):
+    if COLUMNS:  # Write directly at the current head group's column offset.
+        turn = tl.load(counter)
+        q += turn * step
+        scales += turn * (step // BK)
     if AT:  # x's rows from first + counter * step (a CUDA graph loop's turn)
         x += (first + tl.load(counter) * step) * stride_x
     rows = tl.program_id(0) * BM + tl.arange(0, BM)
@@ -200,7 +204,7 @@ def rotated_linear(x, weight, scale, bias, group):
     return out
 
 
-def quantize_columns(x, q, scales, first, group, block=SCALE_BLOCK):
+def quantize_columns(x, q, scales, first, group, block=SCALE_BLOCK, counter=None, step=0):
     """x (M, columns) BF16/FP16 with unit column stride, whole rotation groups and scale blocks (max(group, block) columns each),
     rotated and quantized in place into the columns [first, first + columns) of q (M, K) INT8 and their scales (M, K / block), as
     rotated_linear quantizes its input: nothing in it spans more columns, so an input received by ranges of columns is quantized
@@ -210,7 +214,7 @@ def quantize_columns(x, q, scales, first, group, block=SCALE_BLOCK):
     def launch(source, target, target_scales, count, width, row_stride, config):
         rows, warps = config
         _rotate_quantize_kernel[(triton.cdiv(count, rows), columns // seg)](source, target, target_scales, count, width, row_stride, rows, seg, group,
-                                                                            group ** -0.5, block, num_warps=warps)
+                                                                            group ** -0.5, block, counter, 0, step, False, counter is not None, num_warps=warps)
 
     def scratch():
         sample = x[:_TUNE_ROWS].clone()
@@ -218,7 +222,7 @@ def quantize_columns(x, q, scales, first, group, block=SCALE_BLOCK):
         scales_scratch = torch.empty((len(sample), columns // block), dtype=torch.float32, device=x.device)
         return lambda config: launch(sample, q_scratch, scales_scratch, len(sample), columns, sample.stride(0), config)
     identity = f"k{k} g{group}{'' if block == SCALE_BLOCK else f' b{block}'} {str(x.dtype)[6:]}"
-    config = _TUNER.config("rotate_quantize", identity, x.device, _QUANTIZE_CANDIDATES, scratch, m >= 256)
+    config = _TUNER.config("rotate_quantize", identity, x.device, _QUANTIZE_CANDIDATES, scratch, m >= 256 and counter is None)
     launch(x, q[:, first:], scales[:, first // block:], m, k, x.stride(0), config)
 
 

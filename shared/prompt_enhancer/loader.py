@@ -79,6 +79,17 @@ def download_prompt_enhancer_assets(enhancer_enabled: int, qwen_backend: str = "
     return downloaded
 
 
+def missing_prompt_enhancer_files(config) -> list[str]:
+    """Files the engine of this configuration would download before it could run."""
+    from shared.prompt_enhancer.config import PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT, PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, normalize_prompt_enhancer_speculative_decoding
+    from shared.utils.download import download_def_missing_files
+
+    missing = []
+    ensure_prompt_enhancer_assets(lambda **download_def: missing.extend(download_def_missing_files(download_def)), config.get("enhancer_enabled", 0), config.get("prompt_enhancer_quantization", "quanto_int8"),
+                                  normalize_prompt_enhancer_speculative_decoding(config.get(PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT)))
+    return missing
+
+
 def unload_prompt_enhancer_models(*models):
     seen = set()
     for model in models:

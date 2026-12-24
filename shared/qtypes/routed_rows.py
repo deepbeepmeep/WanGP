@@ -6,7 +6,7 @@ import os
 import torch
 from torch import nn
 from mmgp.safetensors2 import load_metadata_state_dict
-from shared.kernels import dispatch, kernel_policy
+from shared.kernels import dispatch, kernel_policy, ops
 from . import asym_w4a8_int8, nvfp4
 from .asym_w4a8_int8 import _quantize_activation, _TRITON_AVAILABLE, tl, tl_libdevice, triton
 from .int8_convrot import _rotate_activation
@@ -250,10 +250,9 @@ class RoutedGatedMLP(nn.Module):
         self.down_proj = RoutedRows(source.down_proj.shape, fmt, correction)
 
     def forward(self, ids, rows):
-        gate, up = self.gate_up_proj(ids, rows).chunk(2, dim=-1)
-        del rows
-        inputs = [torch.nn.functional.silu(gate) * up]
-        del gate, up
+        # A fresh SiLU result is contiguous for the down projection. Multiply into it so
+        # there is no fourth plane and no strided gate view retaining the packed rows.
+        inputs = [ops.swiglu([self.gate_up_proj(ids, rows)], in_place=False)]
         return self.down_proj(ids, inputs)
 
 

@@ -2,12 +2,14 @@
 from models import goals_3d
 from models.grog3d import settings as grog3d
 from models.lingbot_map2 import settings as lingbot
+from models.sam_3d_body import settings as sam_body
+from models.sam_3d_objects import settings as objects
 
 from .prompts import (DA3_DEEPY_INFOS, DA3_INFOS, DEEPY_PROMPT_INFOS, MAPANYTHING_DEEPY_INFOS, MAPANYTHING_INFOS, MOGE2_DEEPY_INFOS, MOGE2_INFOS,
                       PROMPT_INFOS)
 from .settings import CUSTOM_SETTINGS, MOGE2_MODES
 
-ARCHITECTURES = ["moge2", "mapanything", "da3_points", lingbot.ARCH, grog3d.ARCH]
+ARCHITECTURES = ["moge2", "mapanything", "da3_points", lingbot.ARCH, grog3d.ARCH, *sam_body.ARCHITECTURES, objects.ARCH]
 INFOS = {"moge2": (MOGE2_INFOS, MOGE2_DEEPY_INFOS), "mapanything": (MAPANYTHING_INFOS, MAPANYTHING_DEEPY_INFOS), "da3_points": (DA3_INFOS, DA3_DEEPY_INFOS),
          lingbot.ARCH: (lingbot.INFOS, lingbot.DEEPY_INFOS), grog3d.ARCH: (grog3d.INFOS, grog3d.DEEPY_INFOS)}
 SPECIALITIES = {
@@ -20,6 +22,12 @@ SPECIALITIES = {
     "da3_points": [{"name": "video to point cloud", "aliases": ["depth to 3D", "camera poses"],
                     "description": "Fast point cloud and cameras from photos or video frames (relative scale)."}],
 }
+for arch in sam_body.ARCHITECTURES:
+    INFOS[arch] = sam_body.INFOS, sam_body.DEEPY_INFOS
+    SPECIALITIES[arch] = [sam_body.SPECIALITY]
+
+SETTINGS = {**CUSTOM_SETTINGS, lingbot.ARCH: lingbot.SETTINGS, grog3d.ARCH: grog3d.SETTINGS,
+            objects.ARCH: [], **dict.fromkeys(sam_body.ARCHITECTURES, sam_body.SETTINGS)}
 
 
 class family_handler:
@@ -45,7 +53,6 @@ class family_handler:
 
     @staticmethod
     def query_model_def(base_model_type, model_def):
-        infos, deepy_infos = INFOS[base_model_type]
         extra_model_def = {
             "image_outputs": True,
             "mesh_outputs": True,
@@ -62,21 +69,27 @@ class family_handler:
             "inference_steps": False,
             "lock_inference_steps": True,
             "image_batch_size_max": 1,
-            "custom_settings": [one.copy() for one in {lingbot.ARCH: lingbot.SETTINGS, grog3d.ARCH: grog3d.SETTINGS}.get(base_model_type, CUSTOM_SETTINGS.get(base_model_type))],
+            "custom_settings": [one.copy() for one in SETTINGS[base_model_type]],
             "prompt_enhancer_def": {"selection": [], "labels": {}, "default": ""},
             "profiles_dir": [base_model_type],
-            "infos": infos,
-            "prompt_infos": PROMPT_INFOS,
-            "deepy_infos": deepy_infos,
-            "deepy_prompt_infos": DEEPY_PROMPT_INFOS,
-            "specialities": SPECIALITIES[base_model_type],
         }
-        if base_model_type == "moge2":
+        if base_model_type == objects.ARCH:
+            del extra_model_def["no_model_swap"], extra_model_def["mesh_navigation"]
+            extra_model_def.update(objects.definition())
+            return extra_model_def
+        infos, deepy_infos = INFOS[base_model_type]
+        extra_model_def.update({
+            "infos": infos, "deepy_infos": deepy_infos,
+            "prompt_infos": PROMPT_INFOS, "deepy_prompt_infos": DEEPY_PROMPT_INFOS,
+            "specialities": SPECIALITIES[base_model_type],
+        })
+        if base_model_type == "moge2" or base_model_type in sam_body.ARCHITECTURES:
+            modes = MOGE2_MODES if base_model_type == "moge2" else sam_body.MODES
             extra_model_def.update({
                 "image_ref_choices": {"choices": [("Photo", "I")], "letters_filter": "I", "default": "I"},
                 "one_image_ref_needed": True,
                 "one_image_ref_only": True,
-                "model_modes": {**MOGE2_MODES, "choices": list(MOGE2_MODES["choices"])},
+                "model_modes": {**modes, "choices": list(modes["choices"])},
             })
         else:
             extra_model_def.update({
@@ -86,6 +99,12 @@ class family_handler:
                 "skip_video_guide_preprocess": True,  # generate() samples its frames from the file
                 "video_guide_label": "Reference Video",
             })
+        if base_model_type in sam_body.ARCHITECTURES:
+            del extra_model_def["no_model_swap"], extra_model_def["mesh_navigation"]
+            extra_model_def["image_ref_choices"]["visible"] = False
+            extra_model_def.update({"prompt_infos": sam_body.PROMPT_INFOS, "deepy_prompt_infos": sam_body.DEEPY_PROMPT_INFOS,
+                                    "image_refs_keep_alpha": True, "capability_overrides": {"text_to_3d": False},
+                                    "extra_outputs": ["json"], "dtype": "bf16", "cuda_graphs": ["transformer"]})
         if base_model_type == lingbot.ARCH:
             extra_model_def["capability_overrides"] = {"text_to_3d": False}
         if base_model_type == grog3d.ARCH:  # a generated mesh: several models per generation, 12 steps of guided flows
@@ -95,7 +114,23 @@ class family_handler:
         return extra_model_def
 
     @staticmethod
+    def resolve_runtime_model_def(model_def, runtime_context):
+        if model_def.get("architecture") == objects.ARCH:
+            graphs = ["transformer", "body_transformer"] if "URLs2" in model_def else ["transformer"]
+            return dict(model_def, cuda_graphs=graphs, sam_encoders=objects.ENCODERS.get(runtime_context["transformer_quantization"], objects.ENCODERS["bf16"]))
+        return model_def
+
+    @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
+        if base_model_type == objects.ARCH:
+            files = objects.files(model_def or {})
+            if not model_def or "sam_encoders" not in model_def or "URLs2" in model_def:
+                files.extend(family_handler.query_model_files(computeList, sam_body.DINO))
+            return files
+        if base_model_type in sam_body.ARCHITECTURES:
+            from preprocessing.dwpose.assets import query_download_def
+            return [{"repoId": "DeepBeepMeep/3D", "sourceFolderList": ["sam_3d_body"], "fileList": [["mhr_lod1.safetensors", "LICENSE", "LICENSE_MHR"]]},
+                    query_download_def(detector_only=True)]
         if base_model_type == grog3d.ARCH:
             return [{"repoId": "DeepBeepMeep/3D", "sourceFolderList": ["trellis2", "dinov3_vitl16", "vggt_omega", grog3d.FILES_FOLDER],
                      "fileList": [["trellis2_ss_decoder_fp16.safetensors", "trellis2_shape_decoder_fp16.safetensors", "trellis2_shape_encoder_fp16.safetensors",
@@ -110,7 +145,36 @@ class family_handler:
         return [query_download_def(metric=False)]  # the checkpoint of WanGP's Depth Anything 3 depth preprocessor (DA3-LARGE-1.1)
 
     @staticmethod
+    def custom_preprocess(video_guide, video_mask, expand_scale=0, **kwargs):
+        from models.sam_3d_objects.selection import prepare_control
+        return prepare_control(video_guide, video_mask, expand_scale)
+
+    @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):
+        if base_model_type in (*sam_body.ARCHITECTURES, objects.ARCH):
+            from shared import config_groups
+            if base_model_type == objects.ARCH:
+                if inputs["video_prompt_type"] not in ("V", "VA") or inputs.get("image_guide") is None:
+                    return "Add the original photo as a Control Image."
+                mode = inputs.get("model_mode") or "objects"
+                if mode not in dict(objects.MODES["choices"]).values():
+                    return "Choose what to extract from the control image."
+                if (inputs.get("custom_settings") or {}).get("reconstruction", "detailed") not in ("layout", "detailed"):
+                    return "Choose Scene Layout or Detailed Mesh."
+                inputs["model_mode"] = mode
+                choice = "body" if mode == "body" else ""
+            else:
+                if inputs["video_prompt_type"] != "I" or len(inputs.get("image_refs") or []) != 1:
+                    return "SAM 3D Body needs exactly one photo."
+                backbone = (inputs.get("custom_settings") or {}).get("backbone", "dinov3")
+                if backbone not in ("dinov3", "vith"):
+                    return "Choose DINOv3 or ViT-H."
+                choice = "vith" if backbone == "vith" else ""
+            groups = [model_def.get(key) or {} for key in config_groups.CONFIG_KEYS]
+            choices = config_groups.split_config_selection(groups, inputs.get("config"))
+            choices[0] = choice
+            inputs["config"] = config_groups.serialize_config_selection(groups, *choices)
+            return None
         if base_model_type == lingbot.ARCH and "V" not in inputs["video_prompt_type"] and ("I" not in inputs["video_prompt_type"] or len(inputs["image_refs"] or []) < 8):
             return "LingBot-Map 2.0 needs at least eight ordered photos or video frames."
         if base_model_type != "moge2" and "I" not in inputs["video_prompt_type"] and "V" not in inputs["video_prompt_type"]:
@@ -119,6 +183,15 @@ class family_handler:
 
     @staticmethod
     def load_model(model_filename, model_type, base_model_type, model_def, save_quantized=False, **kwargs):
+        if base_model_type == objects.ARCH:
+            from models.sam_3d_objects.pipeline import Pipeline
+            model = Pipeline(model_filename, model_type, model_def, save_quantized)
+            return model, model.pipe()
+        if base_model_type in sam_body.ARCHITECTURES:
+            from models.sam_3d_body.pipeline import Pipeline
+            architecture = model_def.get("body_architecture", base_model_type)
+            model = Pipeline(model_filename[0], model_type, architecture, save_quantized)
+            return model, {"transformer": model.transformer, "pose_detector": model.detector}
         if base_model_type == grog3d.ARCH:
             from models.grog3d.grog3d_main import model_factory as grog3d_factory
             model = grog3d_factory(model_filename, model_type, base_model_type, save_quantized=save_quantized)
@@ -133,9 +206,20 @@ class family_handler:
         return model, {"transformer": model.transformer}
 
     @staticmethod
+    def fix_settings(base_model_type, settings_version, model_def, ui_defaults):
+        if base_model_type == objects.ARCH:
+            ui_defaults["video_prompt_type"] = "VA"
+        elif base_model_type in sam_body.ARCHITECTURES:
+            ui_defaults["video_prompt_type"] = "I"
+
+    @staticmethod
     def update_default_settings(base_model_type, model_def, ui_defaults):
         ui_defaults.update({"image_mode": 1, "video_prompt_type": "I", "batch_size": 1, "num_inference_steps": 1, "remove_background_images_ref": 0})
+        if base_model_type == objects.ARCH:
+            ui_defaults.update({"video_prompt_type": "VA", "model_mode": "objects", "num_inference_steps": 25, "guidance_scale": 7})
         if base_model_type == "moge2":
             ui_defaults["model_mode"] = MOGE2_MODES["default"]
+        if base_model_type in sam_body.ARCHITECTURES:
+            ui_defaults["model_mode"] = sam_body.MODES["default"]
         if base_model_type == grog3d.ARCH:
             ui_defaults.update({"num_inference_steps": 12, "guidance_scale": 7.5, "model_mode": grog3d.MODEL_MODES["default"]})

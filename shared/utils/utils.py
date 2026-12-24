@@ -532,7 +532,13 @@ def get_outpainting_full_area_dimensions(frame_height,frame_width, outpainting_d
     return frame_height, frame_width  
 
 def rgb_bw_to_rgba_mask(img, thresh=127):
-    if img.mode=="RGBA": return img 
+    if img.mode == "RGBA":
+        return img
+    if img.mode == "RGB":
+        rgb = np.asarray(img)
+        if not (np.array_equal(rgb[..., 0], rgb[..., 1]) and np.array_equal(rgb[..., 1], rgb[..., 2])):
+            # The editor restores Magic Mask instance labels on a transparent background.
+            return Image.fromarray(np.dstack((rgb, (rgb.max(-1) > thresh).astype(np.uint8) * 255)))
     arr = np.array(img.convert('L'))
     alpha = (arr > thresh).astype(np.uint8) * 255
     rgba = np.dstack([np.full_like(alpha, 255)] * 3 + [alpha])
@@ -542,6 +548,10 @@ def rgb_bw_to_rgba_mask(img, thresh=127):
 def image_editor_layer_to_rgb_mask(layer):
     if isinstance(layer, Image.Image) and layer.mode == "RGBA":
         alpha = layer.getchannel("A")
+        # White brushes use coverage only. Keep distinct Magic Mask labels through form submission.
+        rgb = np.asarray(layer)[..., :3]
+        if not (np.array_equal(rgb[..., 0], rgb[..., 1]) and np.array_equal(rgb[..., 1], rgb[..., 2])):
+            return Image.composite(layer.convert("RGB"), Image.new("RGB", layer.size), alpha)
         return Image.merge("RGB", (alpha, alpha, alpha))
     return layer
 

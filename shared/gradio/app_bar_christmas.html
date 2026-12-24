@@ -1,0 +1,126 @@
+<!-- Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) -->
+<script type="text/html" id="wangp-christmas">
+  <span class="app-bar-winter">
+    <style>
+      #wangp-app-bar .christmas .app-bar-viewport { position: relative; }
+      #wangp-app-bar .app-bar-winter { position: absolute; bottom: 0; right: 0; height: 37px; overflow: hidden; mask-image: linear-gradient(to right, transparent, black 6px); pointer-events: none; user-select: none; }
+      #wangp-app-bar .app-bar-winter svg { position: absolute; right: 0; bottom: 0; width: 204px; max-width: none; height: 37px; }
+      #wangp-app-bar .snow-switch {
+          position: absolute; inset: 0; display: grid; place-items: center; padding: 0;
+          opacity: 0; pointer-events: auto; cursor: pointer; background: transparent;
+          container-type: inline-size; outline-offset: -3px;
+      }
+      #wangp-app-bar .snow-switch:is(:hover, :focus-visible) { opacity: 1; }
+      #wangp-app-bar .snow-switch:disabled { cursor: default; }
+      #wangp-app-bar .snow-switch > span {
+          display: flex; align-items: center; gap: 7px; padding: 4px 6px; border-radius: 20px;
+          font: 600 12px/1 var(--font); color: #fff; background: #10263bf5;
+          border: 1px solid #d6ebffab; box-shadow: 0 1px 5px #07172655;
+      }
+      @container (min-width: 90px) {
+          .snow-switch > span::before { content: "Snow"; padding-left: 3px; }
+      }
+      .snow-switch i { display: block; width: 28px; height: 16px; border-radius: 10px; background: #657587; }
+      .snow-switch i::after {
+          content: ""; display: block; width: 12px; height: 12px; margin: 2px; border-radius: 50%; background: white;
+      }
+      .snow-switch[aria-checked="true"] i { background: #16835d; }
+      .snow-switch[aria-checked="true"] i::after { transform: translateX(12px); }
+      #wangp-app-bar .christmas .app-bar-apps [data-app-route="media_gen"] { position: relative; }
+      #wangp-app-bar .christmas .app-bar-apps [data-app-route="media_gen"]::before {
+          content: ""; pointer-events: none; position: absolute; top: 0; left: 2px; width: 21px; height: 14px;
+          background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 21 14'%3E%3Cpath fill='%23df3244' d='M4 10Q1 -6 18 7L5 12Z'/%3E%3Cpath fill='%23ff6470' d='M4 7Q3 0 10 3Q5 3 4 7'/%3E%3Cg fill='white' stroke='%237cabc6' stroke-width='.8'%3E%3Ccircle cx='3' cy='9' r='2.5'/%3E%3Crect x='5' y='7.5' width='15.5' height='4.4' rx='2' transform='rotate(-15 13 10)'/%3E%3C/g%3E%3C/svg%3E") center / contain no-repeat;
+      }
+      :root.wangp-gpu-page { --wangp-snow-frame-ms: 100; }
+      /* Small independent flakes keep the full viewport out of the paint loop. */
+      .wangp-snowfall {
+          position: absolute; inset: 0; z-index: 61; overflow: clip;
+          pointer-events: none; user-select: none; color: #647181;
+      }
+      .dark .wangp-snowfall { color: #f4f8ff; }
+      .wangp-snowfall i {
+          position: absolute; left: 0; top: 0; border-radius: 50%; background: currentColor;
+      }
+      .wangp-snowfall .star, .wangp-snowfall .star::before, .wangp-snowfall .star::after {
+          background: linear-gradient(currentColor, currentColor) center / 1.4px 100% no-repeat;
+      }
+      .wangp-snowfall .star::before, .wangp-snowfall .star::after {
+          content: ""; position: absolute; inset: 0; transform: rotate(60deg);
+      }
+      .wangp-snowfall .star::after { transform: rotate(-60deg); }
+      #wangp-app-bar .christmas .app-bar-apps .app-bar-label { position: relative; }
+      /* The strips sit in the gaps above the controls, outside the clipped players. */
+      canvas.wangp-snow {
+          position: absolute; bottom: calc(100% - 1px); left: 0; width: 100%; height: 14px;
+          pointer-events: none; user-select: none;
+      }
+      .wangp-snow-spill { position: absolute; pointer-events: none; }
+      body:not(.dark) :is(canvas.wangp-snow, .wangp-snow-spill) { filter: drop-shadow(0 -.7px 1.2px rgb(41 45 52 / .35)); }
+      #wangp-app-bar .app-bar-label > canvas.wangp-snow { bottom: calc(100% - 3.5px); }
+      .wangp-model-selector-tool > canvas.wangp-snow {
+          bottom: calc(100% - 2px); left: 2px; width: calc(100% - 4px);
+      }
+      .wangp-lset-filter > canvas.wangp-snow { left: 2px; width: calc(100% - 4px); }
+      #wangp-gallery-tabs .column:has(.strip-player-wrapper > .block > .html-container.padding) > canvas.wangp-snow {
+          bottom: calc(100% - 1px - var(--spacing-xl));
+          left: var(--spacing-xl); width: calc(100% - 2 * var(--spacing-xl));
+      }
+    </style>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 204 37" aria-hidden="true">
+      <!-- The snowman, tree and village can each end the bar on their own. -->
+      <path fill="#94c2dd" opacity=".3" d="M1 34Q14 31 30 23T54 21L74 10 92 25Q114 32 137 24T176 25L201 35Z"/>
+      <path fill="#e1f6ff" d="m61 19 13-9 10 8-7-2-2 2-4-3Z"/>
+      <path fill="#719fc2" opacity=".65" d="m15 33 7-11-3 1 5-9 5 9-3-1 6 10 13-3 34 1 7-11-3 1 5-10 5 10-3-1 6 10h-3l3 5Z"/>
+      <path fill="#497e9a" d="m9 34 6-10-2 1 4-8 4 8-2-1 6 10Zm61 0 7-10-3 1 5-10 5 10-3-1 6 10Z"/>
+      <path fill="#ffd675" d="M36 3a5 5 0 1 0 6 7 6 6 0 0 1-6-7"/>
+      <!-- Chalet -->
+      <path fill="#9e5140" d="M36 34V23l10-9h13l9 9v11Z"/>
+      <path fill="#ce7850" d="M48 34V23l10-10 10 10v11Z"/>
+      <path fill="#633c43" d="M34 24l10-11h14L47 24Zm21 2h6v8h-6ZM43 10h4v8h-4Z"/>
+      <path fill="#fff1a1" d="M39 26h3v4h-3Zm5 0h2v4h-2Zm12-7h4v4h-4Zm7 7h3v4h-3Z"/>
+      <path stroke="#f8fdff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none" d="M34 23l10-10h14L48 23m10-10 11 10M43 10h4"/>
+      <path stroke="#9bc5db" fill="#effaff" stroke-width=".8" d="M1 36q22-7 45-4t34-1q11-2 19 4 22-6 44-3t28-1q18-1 32 5"/>
+      <!-- A single layer drifts down behind the tree and snowman. -->
+      <g class="flakes" fill="#97cce8">
+        <path d="m12 6 1 3 3 1-3 1-1 3-1-3-3-1 3-1Zm94 9 1 3 3 1-3 1-1 3-1-3-3-1 3-1Zm45-13 1 3 3 1-3 1-1 3-1-3-3-1 3-1Zm46 4 1 3 3 1-3 1-1 3-1-3-3-1 3-1Z"/>
+        <path fill="none" stroke="#86badc" stroke-width="2.4" stroke-linecap="round" d="M5 24h0M24 7h0M32 17h0M53 5h0M64 9h0M81 4h0M97 13h0M114 4h0M141 14h0M160 19h0M168 5h0M194 26h0M14 42h0M42 54h0M58 39h0M72 48h0M98 41h0M112 58h0M135 40h0M147 52h0M164 39h0M188 49h0M200 37h0"/>
+        <path d="m26 35 1 3 3 1-3 1-1 3-1-3-3-1 3-1Zm62 12 1 3 3 1-3 1-1 3-1-3-3-1 3-1Zm68-12 1 3 3 1-3 1-1 3-1-3-3-1 3-1Z"/>
+      </g>
+      <!-- Decorated fir and parcel -->
+      <path fill="#764236" d="M123 27h5v8h-5Z"/>
+      <path fill="#116351" d="m125 5 8 11-3-1 7 9-4-1 8 8q-16 4-32 0l8-8-4 1 7-9-3 1Z"/>
+      <path fill="#279872" d="m125 6-2 8 4 1-6 6 4 1-8 8-6 1 8-9-4 1 7-9-3 1Z"/>
+      <path fill="none" stroke="#d7f6fb" stroke-width="1.7" stroke-linecap="round" d="M117 16q5 1 8-2 3 3 8 2m-20 8q5 1 9-2 6 3 11 1m-23 8q4 1 8 0"/>
+      <path fill="#ffce46" stroke="#eb982c" stroke-width=".6" d="m125 1 1.5 3 3.5.5-2.6 2.4.6 3.3-3-1.6-3 1.6.6-3.3-2.6-2.4 3.5-.5Z"/>
+      <g fill="#ffdc74">
+        <circle cx="123" cy="12" r="1.5"/><circle cx="128" cy="20" r="1.5"/><circle cx="120" cy="27" r="1.6"/><circle cx="133" cy="29" r="1.4"/>
+      </g>
+      <g fill="#ff5855">
+        <circle cx="121" cy="19" r="1.6"/><circle cx="127" cy="28" r="1.8"/>
+        <path d="M139 26h12v9h-12Z"/>
+      </g>
+      <path fill="#ffca4e" d="M138 26h14v2h-14Zm6 0h2v9h-2Z"/>
+      <path fill="none" stroke="#f2a638" stroke-width="1.3" d="M145 26q-7-2-4-4 2-1 4 4 2-5 4-4 3 2-4 4Z"/>
+      <!-- Snowman -->
+      <g stroke-linecap="round" stroke-linejoin="round">
+        <path fill="none" stroke="#794936" stroke-width="1.8" d="m176 27-11-6-3-5m3 5-5-1m26 7 10-6 1-5m-1 5 5-3"/>
+        <ellipse cx="180" cy="27" rx="11" ry="9" stroke="#82acc6" fill="#fff"/>
+        <path fill="#c6e7f8" d="M172 22q-2 13 17 9c-9 9-25 2-17-9Z"/>
+        <circle cx="180" cy="14" r="8.5" stroke="#82acc6" fill="#fff"/>
+        <path fill="#d93144" d="M171 19q8 3 17 0l1 3q-5 2-12 2l-4 7-4-2 5-6-4-1Z"/>
+        <path fill="none" stroke="#ffac59" stroke-width="1.4" d="m174 26-2-1m4-4v1m8-1v1"/>
+        <path fill="#e53747" d="M171 11q0-12 14-8l5 4-3 2Z"/>
+        <path fill="#ff6972" d="M173 8q2-6 8-5-4 1-4 4Z"/>
+        <path fill="#fff" stroke="#8ab6d0" d="M171 9q7-4 16-2l.5 4q-9-2-16 2Z"/>
+        <circle fill="#fff" stroke="#8ab6d0" cx="190" cy="7" r="3"/>
+        <path stroke="#233f54" stroke-width="2.2" d="M176 14h0m6-1h0m-1 13h0m0 4h0"/>
+        <path fill="#ff8529" d="m180 14-6 3h6Z"/>
+        <path stroke="#233f54" stroke-width="1.1" fill="none" d="M178 18q3 2 5-1"/>
+        <path stroke="#ffa4a0" stroke-width="2" d="M174 17h0m10-2h1"/>
+      </g>
+    </svg>
+    <button class="snow-switch" type="button" role="switch" aria-label="Snowfall" aria-checked="true">
+      <span aria-hidden="true"><i></i></span>
+    </button>
+  </span>
+</script>

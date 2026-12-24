@@ -83,7 +83,7 @@
         if (await this.commit(this.dialog.dataset.action, payload)) this.dialog.close();
       };
     }
-    static setOptions(select, items) {
+    static setOptions(select, items, images = {}) {
       // Native selects without rich option support still get the emoji and the Live label.
       const rich = window.HTMLSelectedContentElement && CSS.supports('appearance', 'base-select') && CSS.supports('selector(::picker(select))');
       // Replacing selectedcontent on a refresh leaves Chromium's closed picker blank.
@@ -111,7 +111,13 @@
         if (!rich) return option;
         const glyph = document.createElement('span');
         glyph.className = 'wangp-workspace-icon' + (live ? ' is-live' : '');
-        glyph.textContent = icon;
+        const src = images[item.picker_icon];
+        if (src) {
+          const image = document.createElement('img');
+          image.src = src;
+          image.alt = icon;
+          glyph.append(image);
+        } else glyph.textContent = icon;
         if (badge) glyph.dataset.storageIcon = badge;
         const name = document.createElement('span');
         name.textContent = label;
@@ -144,7 +150,7 @@
       if (selected === null) items.unshift({id:'', icon:'🤖', name:'New Deepy session'});
       const choices = JSON.stringify(items);
       if (choices !== this.choices) {
-        WorkspacePicker.setOptions(this.select, items);
+        WorkspacePicker.setOptions(this.select, items, state.picker_icons);
         this.choices = choices;
       }
       this.select.value = selected || '';

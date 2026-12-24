@@ -1,5 +1,17 @@
 [
   {
+    "name": "CrossView Warp",
+    "author": "GameEnder",
+    "version": "1.2.1",
+    "description": "Reshoot a video from a new camera angle: estimates the scene's depth with WanGP's MoGe-2 or Depth Anything, lets you aim a static or keyframed camera with a live warp preview, then renders the new view with MiniMax H3 Ref2VA and the CrossView-Warp LoRA. Showrunner can also use it to reshoot a take. Clips of up to about 15 seconds.",
+    "type": [
+      "app"
+    ],
+    "date": "2026-12-15",
+    "wan2gp_version": "12.0",
+    "url": "https://github.com/GameEnder/Crossview-Plugin"
+  },
+  {
     "name": "File Gallery",
     "author": "Tophness and Neires",
     "version": "2.0.3",
@@ -60,6 +72,18 @@
     "defaults": "./defaults",
     "profiles": "./profiles",
 	"url": "https://github.com/totideyouover2026-max/wan2gp-krea2-identity-edit"
+  },
+  {
+    "name": "Krea 2 Regional LoRA",
+    "author": "Javier-bat (MR-xBot)",
+    "version": "0.7.1",
+    "description": "Give each of two or three characters its own LoRAs (up to four each, with their own strengths), prompt and region in Krea 2 Raw or Turbo, so that their identities stay apart. Draw the regions or pick a layout; Turbo adds Fast Preview, Auto Composition and optional face and body refinement. Experimental; NAG must be off.",
+    "type": [
+      "extension"
+    ],
+    "date": "2026-12-22",
+    "wan2gp_version": "",
+    "url": "https://github.com/Javier-bat/wangp-krea2-regional-LoRA"
   },
   {
     "name": "LTX Director",
@@ -129,18 +153,6 @@
     "date": "2026-08-20",
     "wan2gp_version": "",
 	"url": "https://github.com/bsenftner/midom-wangp-bridge-plugin/"
-  },
-  {
-    "name": "MiniMax H3 Prompt Builder",
-    "author": "JedsDeadBaby",
-    "version": "2.0.0",
-    "description": "Builds MiniMax H3 prompts. Base modes write the three-field schema, a reference-mode switch writes the six-section Ref2VA format, and start/end image checkboxes add the keyframe instruction line. A button in the Audio section hands the scene to WanGP's Prompt Enhancer and has it write the soundscape and score. Beats can be action, dialogue or voiceover, with the spec's required voiceover phrasing and closed-lips clause written for you; <scenetrans> is marked at both sides of a cut with the continuity stated in words, and <cutoff> marks speech the clip ends mid-line. Per-shot on-screen text is quoted verbatim. Character creator per subject composes a physical description from name, ethnicity, gender, age, height, build, hair, eyes and clothing. Sliding-window support, combined cast and subjects list, ordered beats with intra-shot timing, per-shot lens and rig, and audio references for voice, ambience and score.",
-    "type": [
-      "extension"
-    ],
-    "date": "2026-08-19",
-    "url": "https://github.com/jedsdead/Wan2GP-Minimax-H3-Prompt-Builder",
-    "wan2gp_version": "1.0"
   },
   {
     "name": "MiniMax Ref2VA Prompt Studio",
@@ -261,14 +273,38 @@
   {
     "name": "Refmods Studio",
     "author": "JedsDeadBaby; Refmods built on g3n3rativ3's Wan2GP port of Luisa's ComfyUI-MiniMaxH3Mod",
-    "version": "1.0.1",
+    "version": "1.7.0",
     "description": "Create and reuse reference mods for MiniMax H3 and Flux 2/3, and build H3 prompts from your references in one tab. Disable the standalone Refmods and MiniMax H3 Prompt Builder plugins before enabling Studio.",
     "type": [
       "app"
     ],
-    "date": "2026-11-26",
+    "date": "2026-12-18",
     "wan2gp_version": "1.0",
     "url": "https://github.com/jedsdead/Refmods-Studio-For-WanGP"
+  },
+  {
+    "name": "SANA-Video 2.5",
+    "author": "g3n3rativ3 (port of NVIDIA SANA-Video)",
+    "version": "1.2.0",
+    "description": "Adds NVIDIA SANA-Video 2.5: text-to-video with synchronized stereo sound (speech, effects, music) at 1344x768, 5 to 15 s, with a 30-step base model and an 8/4-step model, plus an experimental start image. The weights (34 GB in BF16) download on first use.",
+    "type": [
+      "model"
+    ],
+    "date": "2026-12-08",
+    "wan2gp_version": "",
+    "url": "https://github.com/g3n3rativ3/sana25_wangp"
+  },
+  {
+    "name": "Showrunner Premiere Export",
+    "author": "GameEnder",
+    "version": "1.2.0",
+    "description": "Export a Showrunner edit as a native Adobe Premiere Pro project (.prproj), alone or in a ZIP with copies of its media, from Showrunner's Timeline and Deliver pages.",
+    "type": [
+      "extension"
+    ],
+    "date": "2026-12-21",
+    "wan2gp_version": "12.0",
+    "url": "https://github.com/GameEnder/Showrunner-Premiere"
   },
   {
     "name": "Stable Diffusion 1.4 Model Plugin",
@@ -285,12 +321,27 @@
   {
     "name": "Status Pro",
     "author": "totideyouover2026-max",
-    "version": "1.0.2",
+    "version": "1.3.1",
     "description": "Persistent generation status, per-step performance and memory telemetry, queue-aware history, exports, live ETA, and plugin-only download telemetry.",
-    "type": "extension",
-    "date": "2026-08-15",
+    "type": [
+      "extension"
+    ],
+    "date": "2026-11-03",
+    "wan2gp_version": "0",
+    "url": "https://github.com/totideyouover2026-max/wan2gp-status-pro",
+    "last_check": "2026-11-13T22:49:19"
+  },
+  {
+    "name": "Stereo 3D Studio",
+    "author": "g3n3rativ3",
+    "version": "1.6.0",
+    "description": "Turn pictures and videos (up to 20 s) into 3D for red / cyan glasses or side-by-side viewers: each frame becomes a 3D Gaussian Splat (Apple SHARP, with Depth Pro 2 for videos). Preview in 3D, move the camera and tune the depth before saving. Models download on first use (2.7 GB, plus 3.6 GB for videos); Apple's weights are for non-commercial use.",
+    "type": [
+      "app"
+    ],
+    "date": "2026-11-30",
     "wan2gp_version": "",
-    "url": "https://github.com/totideyouover2026-max/wan2gp-status-pro"
+    "url": "https://github.com/g3n3rativ3/wan2gp-stereo3d-studio"
   },
   {
     "name": "Video Compressor",
@@ -307,12 +358,12 @@
   {
     "name": "Video Editor",
     "author": "jedsdeadbaby",
-    "version": "3.6",
+    "version": "4.1",
     "description": "Edit generated clips on a multitrack timeline with trimming, transitions, colour grading, speed ramps and audio mixing, then export the finished video.",
     "type": [
       "app"
     ],
-    "date": "2026-10-27",
+    "date": "2026-12-14",
     "wan2gp_version": "",
     "url": "https://github.com/jedsdead/Video-Editor-For-WanGP"
   },
@@ -327,6 +378,18 @@
     "date": "",
     "wan2gp_version": "",
     "url": "https://github.com/g3n3rativ3/vram_ram_adj"
+  },
+  {
+    "name": "WanGP Studio",
+    "author": "Omar92",
+    "version": "0.85.2",
+    "description": "Create by task instead of by model: choose Video, Image, Audio, Speech or 3D and Studio shows only the models that can do it, with their install status and download size. Pipelines link whole tasks (text to image, AI edit, image to video, upscaling...) in a simple node editor and save them as your own reusable tasks.",
+    "type": [
+      "app"
+    ],
+    "date": "2026-12-22",
+    "wan2gp_version": "22.10",
+    "url": "https://gitlab.com/ooomar92/wangp-studio"
   },
   {
     "name": "Wildcards",
@@ -352,18 +415,4 @@
     "wan2gp_version": "",
     "url": "https://github.com/deepbeepmeep/wan2gp-blender-upsampler"
   }
-  ,
-  {
-    "name": "Status Pro",
-    "author": "totideyouover2026-max",
-    "version": "1.3.1",
-    "description": "Persistent generation status, per-step performance and memory telemetry, queue-aware history, exports, live ETA, and plugin-only download telemetry.",
-    "type": [
-      "extension"
-    ],
-    "date": "2026-11-03",
-    "wan2gp_version": "0",
-    "url": "https://github.com/totideyouover2026-max/wan2gp-status-pro",
-    "last_check": "2026-11-13T22:49:19"
-  }  
 ]

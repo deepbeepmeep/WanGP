@@ -669,6 +669,9 @@ def _constrained_attention(qkv, mask, causal, window, q_lens, k_lens, scale, dro
     batch, heads, nq, _ = q.shape
     nk, value_dim = k.size(2), v.size(-1)
     out_dtype = q.dtype
+    if v.dtype == torch.bfloat16 and v.is_cuda and not bfloat16_supported:  # before Ampere SDPA has no fused BF16 kernel (its math one holds every score)
+        v = v.to(torch.float16)
+        mask = mask.to(torch.float16) if mask is not None and mask.dtype == torch.bfloat16 else mask  # (a float mask matches the queries)
     q, k = q.to(v.dtype), k.to(v.dtype)
     if mask is not None:
         mask = sage_attention_mask(mask)
@@ -756,6 +759,8 @@ def pay_attention(
     if attention_mask is not None and causal:
         raise ValueError("pay_attention received both attention_mask and causal=True; build a combined mask once and pass causal=False.")
     mode = force_attention or offload.shared_state["_attention"]
+    if mode in ("veda", "vsa"):  # attention of their own model's layers: every other call of the generation takes the selected mode
+        mode = force_attention = offload.shared_state.get("_attention_fallback") or get_default_attention_mode()
     if mode in sparge_core.MODES.values():
         if causal or window_size != (-1, -1) or dropout_p or q_lens is not None or k_lens is not None or softmax_scale is not None:
             if attention_mask is not None:
@@ -789,8 +794,6 @@ def pay_attention(
         del q,k,v
         force_attention = get_default_attention_mode()
     attn = offload.shared_state["_attention"] if force_attention== None else force_attention
-    if attn in ("veda", "vsa"):
-        attn = offload.shared_state.get("_attention_fallback") or get_default_attention_mode()
     attn = get_default_attention_mode() if attn in ("sol", "vdn") else attn
 
     q,k,v = qkv_list

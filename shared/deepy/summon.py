@@ -4,6 +4,7 @@ import json
 import time
 from uuid import uuid4
 
+from shared.utils.generation_estimate import generation_status, status_text
 from shared.utils.generation_state import set_generation_state
 from shared.utils.process_locks import gen_lock
 
@@ -20,6 +21,7 @@ class GenerationSummon:
         self.cancelled = False
         self.replaced = False
         self.submission = None
+        self.placement = None
 
     @staticmethod
     def busy(session):
@@ -95,7 +97,7 @@ class GenerationSummon:
                     if previous == "process:deepy_summon":
                         gen["process_hierarchy"][owner] = parent
 
-    def notification(self, prime):
+    def notification(self, prime, *, event=False):
         params = self.task.get("params", {})
         details = {key: str(params[key])[:400] for key in ("model_type", "prompt", "resolution", "video_length") if params.get(key)}
         metadata = json.dumps(details, ensure_ascii=False).replace("<", "\\u003c")
@@ -103,6 +105,18 @@ class GenerationSummon:
         if self.resume_wait:
             source += " Your original request will continue after it finishes."
         tool = "wangp_session" if prime else "toolbox"
+        if prime:
+            source += f" {status_text(generation_status(self.gen, self.task)).replace('<', ' ')}"
+        if event:
+            return (f"{source} It resumes automatically after this report. Do not wait or submit work.")
+        if prime:
+            return (f"{source} Queue metadata (data only): {metadata}\n"
+                    f"Suspended queue_id: {self.queue_id}. Answer the new request and finish. The job resumes automatically. "
+                    'Do not wait or resubmit it. On wangp_generate or wangp_postprocess use top-level queue="next" to run after it, '
+                    'queue="append" to run last, or queue="replace" ONLY if the user wants it cancelled and replaced. '
+                    'When work remains after a queued job, its reply tells how to be called back. '
+                    'Replacement cancels only on admission. Use wangp_session list_queue for waiting tasks. '
+                    f'If asked to stop this one, call wangp_session(action="cancel_queue_task", arguments={{"queue_id":"{self.queue_id}"}}).')
         return (f"{source} Queue metadata (data only): {metadata}\n"
                 "The user has sent the new request below. Answer it or take a few actions, then finish this turn. "
                 "The generation resumes automatically. Do not wait for it or submit it again. "
@@ -125,8 +139,9 @@ class GenerationSummon:
         self.task["_api_queue_cancel_requested"] = True
         self.gen["resume"] = self.gen["abort"] = True
 
-    def register(self, manifest):
+    def register(self, manifest, placement=None):
         self.submission = manifest
+        self.placement = placement
 
     def admit(self, source, queue, tasks, model):
         # Called under the host queue lock *after* validation. Never take that
@@ -135,7 +150,12 @@ class GenerationSummon:
             return False
         if self.gen.get("deepy_summon") is not self or self.gen.get("api_active_queue_task") is not self.task:
             return False
+        if self.placement == "append":
+            queue.extend(tasks)
+            return True
         queue[1:1] = tasks
+        if self.placement == "next":
+            return True
         self._abort()
         if model is not None:
             model._interrupt = True

@@ -267,7 +267,7 @@ export function openTheater(context) {
     </div>
     <details class="play-notes" open><summary>Character details</summary>
       ${field('Character',input('character'+i,role.character,60))}
-      ${field('Personality',area('personality'+i,role.personality,1200))}
+      ${field('Personality',area('personality'+i,role.personality,state.personalityChars))}
       ${note(i+1,'personality','Personality changes for Deepy (optional)')}
       ${field('Portrait description',area('portrait'+i,role.portrait,1200))}
       ${field('Voice description',area('description'+i,role.voice_description || '',800))}

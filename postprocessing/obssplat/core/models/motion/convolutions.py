@@ -87,19 +87,18 @@ def head_convs(
     rgb: torch.Tensor,
     weights: list[torch.Tensor],
     biases: list[torch.Tensor],
+    compact: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     # Pack inside the op. Passing the two 136-channel directions through the
     # dispatcher would keep them alive until both heads have finished.
-    from .packed import pack_motion
+    from .packed import _pack_motion
 
-    x, pair, err, confidence = pack_motion(feat, fwd, bwd, alpha, beta, scale, consistency, aligned)
+    clip = feat
     feat = feat.flatten(0, 1)
     n, c, h, w = feat.shape
     if (
         c != 64
-        or x.shape != (2 * n, 136, h, w)
         or rgb.shape != (n, 3, h, w)
-        or x.dtype != torch.bfloat16
         or feat.dtype != torch.bfloat16
         or len(weights) != 7
         or len(biases) != 7
@@ -107,14 +106,14 @@ def head_convs(
             v.shape != s or b.shape != (s[0],) or v.dtype != torch.float32 or b.dtype != torch.float32
             for v, b, s in zip(weights, biases, _SHAPES, strict=True)
         )
-        or any(v.device != x.device for v in (feat, rgb, *weights, *biases))
+        or any(v.device != feat.device for v in (rgb, *weights, *biases))
     ):
         raise ValueError("invalid frame heads")
-    with torch.cuda.device(x.device), torch.autocast("cuda", enabled=False):
+    with torch.cuda.device(feat.device), torch.autocast("cuda", enabled=False):
         from postprocessing.obssplat.core.utils.triton_compat import gluon_supported
 
         direct = None
-        capability = torch.cuda.get_device_capability(x.device)
+        capability = torch.cuda.get_device_capability(feat.device)
         if (
             n > 0
             and min(h, w) > 1
@@ -140,19 +139,27 @@ def head_convs(
             torch.autograd.graph.increment_version(v)
             return v
 
-        for i in range(3):
+        x, pair, err, confidence = _pack_motion(clip, fwd, bwd, alpha, beta, scale, consistency, aligned, act)
+        for i in (1, 2):
             x = act(x, i)
         if direct is not None:
             maps = direct(x, torch.cat(weights[3:5]), torch.cat(biases[3:5])).permute(0, 2, 3, 1)
+            del x
+            if compact:
+                maps = maps.to(feat.dtype)
         else:
             raw = F.conv2d(x, kernel_w(torch.cat(weights[3:5])), padding=1).contiguous(
                 memory_format=torch.channels_last
             )
             del x
-            maps = raw.new_empty((2 * n, h, w, 37), dtype=torch.float32)
+            # The bias kernel rounds to BF16 already. Keep those exact bits in
+            # the convolution buffer until the renderer reads each sample.
+            maps = raw.permute(0, 2, 3, 1) if compact else raw.new_empty((2 * n, h, w, 37), dtype=torch.float32)
             _bias[(triton.cdiv(raw.numel(), 1024),)](
                 raw, torch.cat(biases[3:5]), maps, raw.numel(), 37, False, 1024
             )
+            if compact:
+                torch.autograd.graph.increment_version(raw)
             del raw
         if direct is not None and capability in ((8, 0), (8, 6), (8, 9), (12, 0)):
             payload = weights[6].contiguous(), biases[6].contiguous(), rgb
@@ -166,11 +173,11 @@ def head_convs(
 
 
 @head_convs.register_fake
-def _(feat, fwd, bwd, alpha, beta, scale, consistency, aligned, rgb, weights, biases):
+def _(feat, fwd, bwd, alpha, beta, scale, consistency, aligned, rgb, weights, biases, compact=False):
     b, t, _, h, w = feat.shape
     n = b * t
     return (
-        fwd.new_empty((2 * n, h, w, 37)),
+        (feat if compact else fwd).new_empty((2 * n, h, w, 37)),
         feat.new_empty((n, h, w, 19)).permute(0, 3, 1, 2),
         fwd.new_empty((2, n, 2, h, w)),
         fwd.new_empty((2, n, h, w)),

@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .presets import UNHEARD
 from .recorder import LISTEN_SECONDS, TAIL_SECONDS
 
 HEIGHT, WIDTH, CHAT_MIN, CHAT_GROUP = 1080, 1920, 760, 700  # the video; the chat's width: at least CHAT_MIN beside one character, CHAT_GROUP beside a group
@@ -457,7 +458,7 @@ def plan(store, conversation_id):
         elif entry["role"] == "user":
             voice = folder / entry["voice"] if entry.get("voice") else None
             segment = {"kind": "user", "entry": entry, "recording": voice if voice is not None and voice.is_file() else None}
-            if segment["recording"] is None and not entry["text"].startswith("(shared "):
+            if segment["recording"] is None and entry["text"] != UNHEARD and not entry["text"].startswith("(shared "):
                 segment["script"] = typed_speech(entry["text"])
                 if segment["script"]:
                     typed.append(segment)

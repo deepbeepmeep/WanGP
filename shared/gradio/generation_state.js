@@ -18,7 +18,9 @@
                 }
             }
         }
+        const busyChanged = current?.busy !== value.busy;
         current = value;
+        if (busyChanged) window.dispatchEvent(new Event('wangp-generation-busy-change'));
         for (const id of forms) refresh(id);
     }
     function register(id) {
@@ -38,5 +40,5 @@
     function registerOperation(id, component) {
         operations.set(id, component);
     }
-    window.WanGPGenerationState = {receive, register, registerOperation, updates};
+    window.WanGPGenerationState = {receive, register, registerOperation, updates, get busy() { return current?.busy; }};
 })();

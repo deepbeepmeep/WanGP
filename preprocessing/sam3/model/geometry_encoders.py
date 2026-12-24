@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
@@ -10,6 +11,7 @@ import torchvision
 from typing_extensions import override
 
 from .act_ckpt_utils import activation_ckpt_wrapper
+from .graph import MAX_GRAPH_BATCH, run_stage
 from .box_ops import box_cxcywh_to_xyxy
 from .model_misc import get_clones
 
@@ -731,6 +733,15 @@ class SequenceGeometryEncoder(nn.Module):
             else torch.zeros_like(seq_first_img_feats)
         )
 
+        # A text-only request has no spatial prompts to pool or pad. Its
+        # learned class token still attends to the image in every layer.
+        if (not self.training and self.cls_embed is not None and masks is None
+                and points is not None and boxes is not None and points.size(0) == boxes.size(0) == 0):
+            final_embeds = self.cls_embed.weight.view(1, 1, self.d_model).repeat(1, points.size(1), 1)
+            final_mask = points_mask.new_zeros((points.size(1), 1))
+            return run_stage(self, final_embeds, final_mask, seq_first_img_feats, seq_first_img_pos_embeds,
+                             method="_encode_sequence", enabled=points.size(1) <= MAX_GRAPH_BATCH), final_mask
+
         if self.points_pool_project or self.boxes_pool_project:
             assert len(img_feats) == len(img_sizes)
             cur_img_feat = img_feats[-1]
@@ -817,6 +828,15 @@ class SequenceGeometryEncoder(nn.Module):
                 final_embeds, final_mask, cls, cls_mask
             )
 
+        final_embeds = self._encode_sequence(final_embeds, final_mask, seq_first_img_feats, seq_first_img_pos_embeds)
+        # Finally, concat mask embeddings if any
+        if masks is not None and self.mask_encoder is not None:
+            final_embeds, final_mask = concat_padded_sequences(
+                final_embeds, final_mask, masks_embed, masks_mask
+            )
+        return final_embeds, final_mask
+
+    def _encode_sequence(self, final_embeds, final_mask, seq_first_img_feats, seq_first_img_pos_embeds):
         if self.final_proj is not None:
             final_embeds = self.norm(self.final_proj(final_embeds))
 
@@ -830,9 +850,4 @@ class SequenceGeometryEncoder(nn.Module):
                     act_ckpt_enable=self.training and self.use_act_ckpt,
                 )
             final_embeds = self.encode_norm(final_embeds)
-        # Finally, concat mask embeddings if any
-        if masks is not None and self.mask_encoder is not None:
-            final_embeds, final_mask = concat_padded_sequences(
-                final_embeds, final_mask, masks_embed, masks_mask
-            )
-        return final_embeds, final_mask
+        return final_embeds

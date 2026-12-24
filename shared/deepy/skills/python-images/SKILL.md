@@ -49,6 +49,7 @@ Open each image, `ImageOps.fit(img, (cell_w, cell_h))`, paste on a canvas with g
 
 - Dominant colours: `small = img.convert("RGB").resize((64, 64)); pal = small.quantize(6).getpalette()[:18]`, swatches with hex labels (`"#%02x%02x%02x"`).
 - To change one object (recolour a product, blur a background, cut out a subject), ask WanGP for its mask first: `m = wangp.toolbox("create_mask", media_id=image, keywords=["the sneaker"])` gives a mask image (its `media_id` in the result), far cleaner than thresholds or OpenCV contours. Then `mask = Image.open(wangp.path(m["media_id"])).convert("L")` and work only inside it: hue shift in HSV with numpy, `Image.composite(edited, original, mask)`.
+- For a particular object, use `points=[{"x":350,"y":600}]` alone or with keywords. Coordinates run from 0 to 1000 from the top left. Add `"exclude":True` to subtract the object at a point. Inspect `m["objects"]` for IDs and bounding boxes. To drop match 2 while keeping later selections, use `m = wangp.toolbox("create_mask", media_id=m["media_id"], remove_objects=[2])`. Give a point an `object_id` on a follow-up call to refine just that match.
 - Masks from `image_channels` are images too; the centroid of a mask tells where the subject sits.
 - Visual duplicates: a perceptual hash (8x8 or 16x16 grey thumbnail, bits above the mean) groups resized copies; confirm close pairs with a pixel comparison at one size.
 

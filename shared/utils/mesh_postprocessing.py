@@ -7,9 +7,13 @@ supplies in the reference images input shared by both slots (postprocessing_refe
 Model definitions describe their 3D outputs:
 - ``mesh_texture``: True, or a callable of the generation inputs, when the generated meshes carry a texture. A texturer is then
   redundant, and a refiner would discard the texture: validation refuses both.
-- ``mesh_postprocessing: False``: the outputs are not static meshes (Gaussian splats, animated or segmented meshes)."""
+- ``mesh_postprocessing: False``: the outputs are not static meshes (Gaussian splats, animated or segmented meshes).
+- ``model_upsamplers: {"spatial": "3d", "temporal": "3d"}``: generate() receives the chosen processors as model_upsampling and runs them itself
+  through process_mesh (postprocessing.model_upsampling), such as on a mesh it animates afterwards; WanGP does not run them."""
 
 from __future__ import annotations
+
+import json
 
 import torch
 
@@ -31,6 +35,25 @@ def mesh_texture(model_def, inputs) -> bool:
 
 def _label(value, temporal: bool) -> str:
     return (temporal_upsampler_api.format_temporal_upsampling_label(value) if temporal else upsampler_api.format_upsampling_label(value)) or str(value)
+
+
+def processor_labels(path, settings) -> tuple[str, str]:
+    """Refiner and Texturer for Media Info. Some scenes recorded these only in their companion file."""
+    spatial = (settings or {}).get("spatial_upsampling")
+    temporal = (settings or {}).get("temporal_upsampling")
+    if not selected(spatial, temporal):
+        from shared.utils.side_files import saved_side_files
+        scene = saved_side_files(path).get("_scene.json")
+        if scene is None:
+            return "", ""
+        try:
+            data = json.loads(scene.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "", ""
+        if isinstance(data, dict):
+            spatial, temporal = data.get("refiner"), data.get("texturer")
+    return (_label(upsampler_api.normalize_upsampling_value(spatial), False) if isinstance(spatial, str) else "",
+            _label(temporal_upsampler_api.normalize_temporal_upsampling_value(temporal), True) if isinstance(temporal, str) else "")
 
 
 def validate_processors(spatial_upsampling, temporal_upsampling) -> str:
@@ -96,10 +119,24 @@ def process_glb(data: bytes, spatial_upsampling, temporal_upsampling, **kwargs) 
 def _processed_glb(mesh, source, extras) -> bytes:
     """The GLB of a processed mesh with the extras of its GLB source and the source pictures embedded there (they index its buffer)."""
     from shared.mesh3d.glb import glb_add_files, glb_read_files, mesh_to_glb
+    from shared.mesh3d.scene import MASKS, SCENE
     from shared.utils.mesh_outputs import SOURCE_IMAGES_KEY
 
     files = glb_read_files(source, SOURCE_IMAGES_KEY) if SOURCE_IMAGES_KEY in extras else {}
-    return glb_add_files(mesh_to_glb(mesh.to("cpu"), extras={key: value for key, value in extras.items() if key != SOURCE_IMAGES_KEY}), files, SOURCE_IMAGES_KEY)
+    metadata = {k: v for k, v in extras.items() if k not in (SOURCE_IMAGES_KEY, SCENE, MASKS)}
+    scene = extras.get(SCENE)
+    if isinstance(scene, dict) and len(scene.get("nodes", [])) == 1:
+        # A single extracted part keeps its ID. A whole scene has been merged into one mesh and has no separate parts left.
+        from shared.mesh3d.glb import meshes_to_glb
+        node = dict(scene["nodes"][0])
+        node["bounds_xyz"] = [mesh.vertices.amin(0).tolist(), mesh.vertices.amax(0).tolist()]
+        metadata[SCENE] = dict(scene, nodes=[node])
+        data = meshes_to_glb([mesh.to("cpu")], [node["node"]], extras=metadata, node_extras=[{"object_id": node["object_id"]}])
+        if MASKS in extras:
+            data = glb_add_files(data, glb_read_files(source, MASKS), MASKS)
+    else:
+        data = mesh_to_glb(mesh.to("cpu"), extras=metadata)
+    return glb_add_files(data, files, SOURCE_IMAGES_KEY)
 
 
 def is_mesh_file(path) -> bool:

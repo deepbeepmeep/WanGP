@@ -66,6 +66,9 @@ body[data-deepy-app] #workspace-toolbar { max-width: 460px; margin-top: 5px; pad
 .session-bar select { padding: 3px; border: 0; background: transparent; border-radius: 6px; color: #375a70; }
 #rename-session, #delete-session { flex: 0 0 32px; align-self: center; display: grid; place-items: center; height: 32px; padding: 6px; border: 0; border-radius: 7px; color: #375a70; background: transparent; }
 #rename-session:hover, #delete-session:hover { background: #dfedf4; }
+#rename-session[hidden], #delete-session[hidden] { display: none; }
+#stop-run { flex: none; min-height: 32px; padding: 4px 10px; border: 1px solid #b9d2df; border-radius: 7px; background: #fff; color: #24485d; font-size: 12px; white-space: nowrap; }
+#stop-run[hidden] { display: none; }
 #rename-session svg, #delete-session svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .dialog-actions { display: flex; gap: 10px; }
 #cancel-session-rename { background: #e5edf2; color: #24485d; }

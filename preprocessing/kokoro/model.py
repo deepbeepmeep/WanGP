@@ -3,6 +3,7 @@ from .modules import CustomAlbert, ProsodyPredictor, TextEncoder
 from dataclasses import dataclass
 from huggingface_hub import hf_hub_download
 from loguru import logger
+from torch.nn.utils import remove_weight_norm
 from transformers import AlbertConfig
 from typing import Dict, Optional, Union
 import json
@@ -77,6 +78,11 @@ class KModel(torch.nn.Module):
                 logger.debug(f"Did not load {key} from state_dict")
                 state_dict = {k[7:]: v for k, v in state_dict.items()}
                 getattr(self, key).load_state_dict(state_dict, strict=False)
+        # WanGP: each weight-normed convolution keeps its merged weight only. Computed again at every call, it was a second copy on the GPU,
+        # out of MMGP's sight, which stayed there after the model was unloaded.
+        for module in self.modules():
+            if hasattr(module, 'weight_g'):
+                remove_weight_norm(module)
 
     @property
     def device(self):

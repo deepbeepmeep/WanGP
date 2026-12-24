@@ -57,10 +57,10 @@ def _tile_pixels(tile, lane, H: tl.constexpr, W: tl.constexpr, TW: tl.constexpr)
 
 
 @triton.jit
-def _spatial_offset(frame, tile, group, tap):
-    # Private workspace: [frame, source * 16 + group, tap, tile, xy, lane].
+def _spatial_offset(frame, tile, group, tap, heads: tl.constexpr = 8):
+    # Private workspace: [frame, source * (2 * heads) + group, tap, tile, xy, lane].
     # Neighboring CTAs of the same head see consecutive 64-pixel records.
-    return (((frame * 32 + group) * 9 + tap) * tl.num_programs(0) + tile) * 128
+    return (((frame * (4 * heads) + group) * 9 + tap) * tl.num_programs(0) + tile) * 128
 
 
 @triton.jit
@@ -79,12 +79,17 @@ def _positions_kernel(
     MEAN: tl.constexpr,
     TW: tl.constexpr = 0,
     START=0,
+    HEADS: tl.constexpr = 8,
+    FIRST=0,
 ):
     # 64 pixels x two consecutive groups. Pad each group's 18 output channels to a
     # 32-wide GEMM tile; store only its nine (x, y) pairs, in tap-major order.
     frame = tl.program_id(2).to(tl.int64)
     tile = tl.program_id(0)
-    pair = tl.program_id(1)
+    local = tl.program_id(1)
+    # K and V each have eight groups for each flow. Keep the mean partials
+    # at their original indices so their final FP32 reduction is unchanged.
+    pair = (local // (HEADS // 2)) * 4 + local % (HEADS // 2) + FIRST // 2
     src = pair // 8
     row = tl.arange(0, 64)
     pix, valid = _tile_pixels(tile + START, row, H, W, TW)
@@ -110,7 +115,7 @@ def _positions_kernel(
     xx = tl.minimum(tl.maximum(((pix % W - 1)[:, None] + (tap % 3)[None, :]) + ox, -1.0), W)
     yy = tl.minimum(tl.maximum(((pix // W - 1)[:, None] + (tap // 3)[None, :]) + oy, -1.0), H)
     if TW:
-        offset = _spatial_offset(frame, tile, pair * 2 + col2 // 16, tap)
+        offset = _spatial_offset(frame, tile, local * 2 + col2 // 16, tap, HEADS)
         addr = POS + offset[:, None] + row[None, :]
     else:
         base = POS + ((frame * tl.cdiv(H * W, 64) + tile) * 32 + pair * 2) * 9 * 2 * 64
@@ -201,8 +206,10 @@ def _tap_positions_kernel(
     RESIDUE: tl.constexpr,
     TW: tl.constexpr = 0,
     START=0,
+    HEADS: tl.constexpr = 8,
+    FIRST=0,
 ):
-    # 64 pixels x one tap of all 32 groups: the 64 GEMM columns are exactly the (y, x)
+    # 64 pixels x one tap of each group: the GEMM columns are exactly the (y, x)
     # offsets of that tap, so no padded column runs the convolution epilogue or tanh.
     # Every value is computed as in _positions_kernel (per-column dot, BF16 roundings).
     frame = tl.program_id(2).to(tl.int64)
@@ -210,19 +217,20 @@ def _tap_positions_kernel(
     tap = tl.program_id(1)
     row = tl.arange(0, 64)
     pix, valid = _tile_pixels(tile + START, row, H, W, TW)
-    lane = tl.arange(0, 64)
-    group = tl.arange(0, 32)
-    col = (lane // 2) * 18 + tap * 2 + lane % 2
+    lane = tl.arange(0, 8 * HEADS)
+    group = tl.arange(0, 4 * HEADS)
+    source_group = (lane // (2 * HEADS)) * 8 + (lane // 2) % HEADS + FIRST
+    col = source_group * 18 + tap * 2 + lane % 2
     d = tl.arange(0, 64)
     x = tl.load(X + frame * H * W * 64 + pix[:, None] * 64 + d[None, :], valid[:, None], 0.0)
     w = tl.load(WEIGHT + col[:, None] * 64 + d[None, :]).to(tl.bfloat16)
     conv = tl.dot(x, tl.trans(w)).to(tl.bfloat16).to(tl.float32)
     bias = tl.load(BIAS + col).to(tl.bfloat16).to(tl.float32)
     raw = (conv + bias[None, :]).to(tl.bfloat16).to(tl.float32)
-    oy, ox = tl.split(tl.reshape(RESIDUE * libdevice.tanh(raw), (64, 32, 2)))
-    # Groups 0-15 follow the first flow, 16-31 the second.
+    oy, ox = tl.split(tl.reshape(RESIDUE * libdevice.tanh(raw), (64, 4 * HEADS, 2)))
+    # Each flow supplies one K and one V group per head.
     flow = frame * H * W * 2 + pix * 2
-    first = (group < 16)[None, :]
+    first = (group < 2 * HEADS)[None, :]
     ox += tl.where(first, tl.load(F1 + flow, valid, 0.0)[:, None], tl.load(F2 + flow, valid, 0.0)[:, None])
     oy += tl.where(
         first, tl.load(F1 + flow + 1, valid, 0.0)[:, None], tl.load(F2 + flow + 1, valid, 0.0)[:, None]
@@ -230,7 +238,7 @@ def _tap_positions_kernel(
     xx = tl.minimum(tl.maximum((pix % W - 1 + tap % 3)[:, None] + ox, -1.0), W)
     yy = tl.minimum(tl.maximum((pix // W - 1 + tap // 3)[:, None] + oy, -1.0), H)
     if TW:
-        offset = _spatial_offset(frame, tile, group, tap)
+        offset = _spatial_offset(frame, tile, group, tap, HEADS)
         addr = POS + offset[:, None] + row[None, :]
     else:
         addr = (
@@ -248,9 +256,9 @@ def _positions_output(x):
     return x.new_empty((b, t, triton.cdiv(h * w, 64), 2, 16, 9, 2, 64), dtype=torch.float32)
 
 
-def _spatial_workspace(hidden, count):
+def _spatial_workspace(hidden, count, heads=8):
     b, t = hidden.shape[:2]
-    return hidden.new_empty((b, t, 2, 16, 9, count, 2, 64), dtype=torch.float32)
+    return hidden.new_empty((b, t, 2, 2 * heads, 9, count, 2, 64), dtype=torch.float32)
 
 
 def _position_inputs(hidden, weight, bias, f1, f2, need_mean):
@@ -273,17 +281,17 @@ def _position_inputs(hidden, weight, bias, f1, f2, need_mean):
     return args, m1, m2
 
 
-def _write_positions(args, pos, m1, m2, residue, need_mean, tile_width, start, count):
+def _write_positions(args, pos, m1, m2, residue, need_mean, tile_width, start, count, heads=8, first=0):
     b, t, h, w, _ = args[0].shape
     if need_mean:
         # Partial sums are indexed by absolute pixel, even when the position
         # workspace is reused for successive batches of tiles.
-        _positions_kernel[(count, 16, b * t)](
-            *args, pos, m1, m2, h, w, residue, True, tile_width, start, enable_fp_fusion=False
+        _positions_kernel[(count, 2 * heads, b * t)](
+            *args, pos, m1, m2, h, w, residue, True, tile_width, start, heads, first, enable_fp_fusion=False
         )
     else:
         _tap_positions_kernel[(count, 9, b * t)](
-            *args, pos, h, w, residue, tile_width, start, enable_fp_fusion=False
+            *args, pos, h, w, residue, tile_width, start, heads, first, enable_fp_fusion=False
         )
 
 
@@ -394,15 +402,15 @@ def _project_kernel(
 
 @triton.jit
 def _qkv_kernel(
-    Q, K, V, WQ, WK, WV, BQ, BK, BV, OQ, OK, OV, H: tl.constexpr, W: tl.constexpr, BAND: tl.constexpr
+    Q, K, V, WQ, WK, WV, BQ, BK, BV, OQ, OK, OV, H: tl.constexpr, W: tl.constexpr, BAND: tl.constexpr, KV: tl.constexpr = 256
 ):
     stream = tl.program_id(2) % 3
     if stream == 0:
         _project_kernel(Q, WQ, BQ, OQ, H, W, 128, 256, 64, 128, 64, False, GROUPED=True, BAND=BAND)
     elif stream == 1:
-        _project_kernel(K, WK, BK, OK, H, W, 128, 256, 64, 128, 64, True, GROUPED=True, BAND=BAND)
+        _project_kernel(K, WK, BK, OK, H, W, 128, KV, 64, 128, 64, True, GROUPED=True, BAND=BAND)
     else:
-        _project_kernel(V, WV, BV, OV, H, W, 128, 256, 64, 128, 64, True, GROUPED=True, BAND=BAND)
+        _project_kernel(V, WV, BV, OV, H, W, 128, KV, 64, 128, 64, True, GROUPED=True, BAND=BAND)
 
 
 def project_qkv_reference(q, k, v, weights, biases):
@@ -418,18 +426,16 @@ def project_qkv_reference(q, k, v, weights, biases):
     return query, *planes
 
 
-def _projection_outputs(x):
+def _projection_outputs(x, heads=8):
     b, t, h, w, _ = x.shape
     return (
         x.new_empty((b, t, h, w, 256), dtype=torch.bfloat16),
-        *(x.new_empty((b, t, 8, h + 3, w + 3, 32), dtype=torch.bfloat16) for _ in range(2)),
+        *(x.new_empty((b, t, heads, h + 3, w + 3, 32), dtype=torch.bfloat16) for _ in range(2)),
     )
 
 
-def _project_qkv(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, weights: list[torch.Tensor], biases: list[torch.Tensor]
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    b, t, h, w, c = q.shape
+def _check_projections(q, k, v, weights, biases):
+    c = q.shape[-1]
     if (
         not all(x.is_contiguous() for x in (q, k, v))
         or any(a.device != q.device for a in (k, v, *weights, *biases))
@@ -442,6 +448,13 @@ def _project_qkv(
         or any(x.shape != (256,) for x in biases)
     ):
         raise ValueError("expected three width-128 inputs with width-256 projection parameters")
+
+
+def _project_qkv(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, weights: list[torch.Tensor], biases: list[torch.Tensor]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    b, t, h, w, c = q.shape
+    _check_projections(q, k, v, weights, biases)
     outputs = _projection_outputs(q)
     # All three projections have the same GEMM shape. Select the independent
     # projection per CTA; each 128-channel tile writes four complete heads.
@@ -512,7 +525,8 @@ def _sample_kernel(
 ):
     frame = tl.program_id(2).to(tl.int64)
     hw: tl.constexpr = H * W
-    c: tl.constexpr = HEADS * 32
+    # The grouped path offsets Q/O to the first head of this panel.
+    c: tl.constexpr = 256
     if TW:
         # Consecutive CTAs gather from nearby parts of the same K/V plane.
         tl.static_assert(P == 64)
@@ -538,7 +552,7 @@ def _sample_kernel(
             for kv in tl.static_range(2):
                 if TW:
                     group = (t * 2 + kv) * HEADS + hd
-                    addr = POS + _spatial_offset(frame, tile, group, tap) + lane
+                    addr = POS + _spatial_offset(frame, tile, group, tap, HEADS) + lane
                 else:
                     addr = pos + ((kv * HEADS + hd) * 9 + tap) * 2 * 64 + lane
                 xx = tl.load(addr)
@@ -606,14 +620,12 @@ def _(q, k, v, positions):
     return q.new_empty(q.shape)
 
 
-def _spatial_sample(q, k, v, hidden, weight, bias, f1, f2, residue, need_mean):
+def _spatial_sample(q, k, v, hidden, weight, bias, f1, f2, residue, need_mean, panels=None):
     """Project and consume private 16x4 position tiles in the same stream.
 
-    Q/K/V are the contiguous projections produced by _project_qkv. A band
-    of 80 two-frame tiles on Ada (136 on Blackwell) takes 22.5 MiB of position
-    storage (38.25 MiB on Blackwell), leaving L2 space for their bilinear
-    neighborhoods. The final, shorter band uses the
-    same scratch with its tap stride given by the launch grid.
+    Full-width projections and four-head panels use the same position
+    budget. A half-width panel can cover twice as many spatial tiles in
+    one launch. The final, shorter band has the launch grid's tap stride.
     """
     b, t, h, w, _ = q.shape
     width = 16
@@ -621,24 +633,34 @@ def _spatial_sample(q, k, v, hidden, weight, bias, f1, f2, residue, need_mean):
     capability = torch.cuda.get_device_capability(q.device)
     ada = capability in ((8, 0), (8, 6), (8, 9))
     band = {(8, 0): 512, (8, 6): 160, (8, 9): 80}.get(capability, 136)
-    step = max(1, min(tiles, band // max(1, b)))
+    heads = k.shape[2]
+    step = max(1, min(tiles, band * (8 // heads) // max(1, b)))
     # Round the filter once per call rather than in each projection tile.
     args, m1, m2 = _position_inputs(hidden, weight.bfloat16(), bias, f1, f2, need_mean)
-    scratch = _spatial_workspace(hidden, step)
-    # Each tile reads its own query rows and writes those same rows exactly
-    # once. Only K and V are sampled across tiles. Q is private to this op.
+    scratch = _spatial_workspace(hidden, step, heads)
+    # Every query row is consumed exactly once. Only K/V need to remain
+    # accessible across the entire image. Refill their planes per head panel.
     out = q
-    for start in range(0, tiles, step):
-        count = min(step, tiles - start)
-        if ada and need_mean:
-            _ada_positions[(count, 8, b * t)](
-                *args, scratch, m1, m2, h, w, residue, width, start, num_warps=4, enable_fp_fusion=False
+    for first in range(0, 8, heads):
+        panel = q[..., first * 32:(first + heads) * 32]
+        if panels is not None:
+            inputs, weights, biases = panels
+            start_row = first * 32
+            params = [x[start_row:start_row + heads * 32] for x in (*weights, *biases)]
+            _qkv_kernel[(triton.cdiv((h + 3) * (w + 3), 64), 1, b * t * 3)](
+                *inputs, *params, panel, k, v, h, w, 0, heads * 32
             )
-        else:
-            _write_positions(args, scratch, m1, m2, residue, need_mean, width, start, count)
-        _sample_kernel[(count, 8, b * t)](
-            q, k, v, scratch, out, h, w, 8, 64, width, start, UNROLL=9 if ada else 1, num_warps=8
-        )
+        for start in range(0, tiles, step):
+            count = min(step, tiles - start)
+            if ada and need_mean:
+                _ada_positions[(count, 8, b * t)](
+                    *args, scratch, m1, m2, h, w, residue, width, start, num_warps=4, enable_fp_fusion=False
+                )
+            else:
+                _write_positions(args, scratch, m1, m2, residue, need_mean, width, start, count, heads, first)
+            _sample_kernel[(count, heads, b * t)](
+                panel, k, v, scratch, panel, h, w, heads, 64, width, start, UNROLL=9 if ada else 1, num_warps=8
+            )
     torch.autograd.graph.increment_version(out)
     return (out, m1.sum(2), m2.sum(2)) if need_mean else (out, m1, m2)
 
@@ -653,7 +675,9 @@ def guided_output_reference(x, weights, biases):
         return skip + linear(F.gelu(linear(skip, 1), approximate="tanh"), 2)
 
 
-def _guided_output(x: torch.Tensor, weights: list[torch.Tensor], biases: list[torch.Tensor]) -> torch.Tensor:
+def _guided_output(
+    x: torch.Tensor, weights: list[torch.Tensor], biases: list[torch.Tensor], *, reuse: bool = False
+) -> torch.Tensor:
     """Output projection, GELU MLP, and skip. Each linear output rounds to BF16."""
     channels = (256, 128, 256, 128)
     if x.shape[-1] != 256 or x.dtype != torch.bfloat16 or len(weights) != 3 or len(biases) != 3:
@@ -681,7 +705,15 @@ def _guided_output(x: torch.Tensor, weights: list[torch.Tensor], biases: list[to
                 return project_output(v, weights, biases)
         for i, (w, b) in enumerate(zip(weights, biases, strict=True)):
             ic, oc = channels[i : i + 2]
-            out = x.new_empty((*x.shape[:-1], oc))
+            # Inside guided_alignment the sampled tensor belongs to this
+            # call. FC1 can reuse it after the first projection. FC2 reads
+            # and replaces exactly the skip rows owned by its program.
+            if reuse and i == 1:
+                out = x
+            elif reuse and i == 2:
+                out = skip
+            else:
+                out = x.new_empty((*x.shape[:-1], oc))
             _project_kernel[(triton.cdiv(rows, 64), oc // 128, 1)](
                 v,
                 w.contiguous(),
@@ -698,15 +730,17 @@ def _guided_output(x: torch.Tensor, weights: list[torch.Tensor], biases: list[to
                 skip if i == 2 else None,
                 i == 1,
             )
+            if reuse and i:
+                torch.autograd.graph.increment_version(out)
             if i == 0:
                 skip = out
             v = out
     return v
 
 
-guided_output = torch.library.custom_op("wangp_obssplat::rvrt_guided_output", mutates_args=(), device_types="cuda")(
-    _guided_output
-)
+@torch.library.custom_op("wangp_obssplat::rvrt_guided_output", mutates_args=(), device_types="cuda")
+def guided_output(x: torch.Tensor, weights: list[torch.Tensor], biases: list[torch.Tensor]) -> torch.Tensor:
+    return _guided_output(x, weights, biases)
 
 
 @guided_output.register_fake
@@ -745,10 +779,21 @@ def guided_alignment(
     ):
         raise ValueError("incompatible guided alignment inputs or parameters")
     with torch.cuda.device(q.device):
-        if torch.cuda.get_device_capability(q.device) in ((8, 0), (8, 6), (8, 9), (12, 0)):
-            query, key, value = _project_qkv(q, k, v, weights[1:4], biases[1:4])
+        capability = torch.cuda.get_device_capability(q.device)
+        if capability in ((8, 0), (8, 6), (8, 9), (12, 0)):
+            panels = None
+            if capability == (12, 0):
+                _check_projections(q, k, v, weights[1:4], biases[1:4])
+                query, key, value = _projection_outputs(q, 4)
+                panels = (
+                    (q, k, v),
+                    [a.bfloat16().contiguous() for a in weights[1:4]],
+                    [a.contiguous() for a in biases[1:4]],
+                )
+            else:
+                query, key, value = _project_qkv(q, k, v, weights[1:4], biases[1:4])
             sampled, mean1, mean2 = _spatial_sample(
-                query, key, value, hidden, weights[0], biases[0], f1, f2, residue, need_mean
+                query, key, value, hidden, weights[0], biases[0], f1, f2, residue, need_mean, panels
             )
         else:
             pos, mean1, mean2 = _guided_positions(hidden, weights[0], biases[0], f1, f2, residue, need_mean)
@@ -756,7 +801,7 @@ def guided_alignment(
             sampled = _guided_sample(query, key, value, pos)
             del pos
         del query, key, value
-        return _guided_output(sampled, weights[4:], biases[4:]), mean1, mean2
+        return _guided_output(sampled, weights[4:], biases[4:], reuse=True), mean1, mean2
 
 
 @guided_alignment.register_fake

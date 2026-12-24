@@ -15,7 +15,8 @@ merges, this document and its actions replace them:
 - no plan file: the document is the plan;
 - the cast's pictures are reference images, never start images;
 - no merge or remux: `assemble` cuts, mixes, levels and subtitles the edit;
-- subtitles come from the shots' `dialogue`, not from transcribing the cut.
+- no SRT files: `assemble` makes the subtitles, from the shots' `dialogue`; on a cut that plays the song, when lyrics subtitles are on, from the
+  lyrics as `check_song` timed them. Never from transcribing the cut.
 
 ## 1. Read before you decide
 
@@ -136,7 +137,8 @@ advice's automatic picks.
   retake instead of only the seed.
 - Inspect every take with your own tools before the next decision, then record a `verdict` with a short note and the measured values
   (`black_ranges_seconds`, `cut_times_seconds`, loudness, the transcript of sung or spoken words). Only the user approves; a good verdict
-  of yours leaves the take for the user to review.
+  of yours leaves the take for the user to review. When the brief says the user checks the takes, they are the user's alone: render, do
+  not inspect them, and redo only those the user marks for a redo.
 - When a shot fails twice for the same reason, change the approach (shorter shot, other template, other framing) instead of rerolling,
   and `log` why.
 - The GPU time is the user's: retake a shot at most twice on your own. Then keep its best take, leave it for the user's review with a
@@ -268,6 +270,8 @@ A first version is not the end of the work. When you find a fault, or the user p
 - Two new takes at most for one fault. If it is still there, stop: keep the best take, say plainly what the model cannot do here, and offer what the user can choose (another take, another framing, another line, leaving the shot out). Do not change other things to make up for it.
 - When the user names shots to fix, the tools keep everything else as it is for that task. If the fault needs more, end your turn saying what you would change and what it costs; their answer starts a task that can do it.
 - A change the user asks for as a whole (another actor, a new song, a new style, another structure) is not a fix: do all of it. Say first what it renders again.
+
+When the user asks for ideas, options or suggestions for a shot or a cast member, change nothing: make one concept picture per idea with the image template (the production's style and format, the cast as they look now; a member's idea is made from their current picture and keeps its background unless the user asks for another), and record each idea with `idea` (the shot or the `cast_id`, its text written as the shot's new "what happens" or the member's new description, its picture). Three ideas that really differ, unless the user asks for another number. The user takes one or drops them; do not shoot or update the shot or member yourself.
 
 A deep review is asked by the user after a version, and changes nothing. `deep_review` measures words, subtitles, voices, lips, sound and picture and records its findings on the version; you add what you see by comparing frames with the cast and place pictures (`deep_review(add=[...])`), then tell the user what matters most. A **fault** is measured; a **check** is a suspicion the user judges by eye, so do not present it as a fact.
 

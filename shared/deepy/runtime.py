@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import traceback
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -44,6 +45,7 @@ class RuntimeDeps:
     generate_media: Callable[..., Any]
     default_model_type: str
     callbacks: RuntimeCallbacks = field(default_factory=RuntimeCallbacks)
+    queue_lock: Any = field(default_factory=nullcontext)
 
 
 class _CliEvent:
@@ -166,25 +168,47 @@ class GenerationRuntime:
         # The standalone Deepy server runs its own queue. Give each task the
         # same identity and GPU checkpoints as the main UI's queue worker.
         from shared.utils.process_locks import acquire_main_GPU_ressources, release_GPU_ressources, set_main_generation_running
+        from shared.deepy.prime_events import signal_task
         gen = self._state["gen"]
         queue = gen["queue"]
+        # Match the API's lock when choosing and retiring a task. A concurrent
+        # move or cancellation must see it either waiting or already active.
+        queue_lock = getattr(getattr(self, "_deps", None), "queue_lock", nullcontext())
         set_main_generation_running(self._state, True)
         acquired = False
         try:
             acquired = acquire_main_GPU_ressources(self._state)
-            while acquired and queue:
-                task = gen["api_active_queue_task"] = queue[0]
+            while acquired:
+                with queue_lock:
+                    if not queue:
+                        break
+                    task = gen["api_active_queue_task"] = queue[0]
+                    signal_task(gen, task, "started")
                 self._active_generation_client_id = task["params"].get("client_id", "")
                 success, error = self._run_loaded_queue([task])
-                if gen.pop("abort", False):
-                    gen["queue_errors"][self._active_generation_client_id] = ("abort", True, False)
-                elif not success:
-                    self._record_queue_error(queue, error)
-                    break
-                if queue and queue[0] is task:
-                    queue.pop(0)
+                with queue_lock:
+                    aborted = gen.pop("abort", False)
+                    if aborted:
+                        gen["queue_errors"][self._active_generation_client_id] = ("abort", True, False)
+                    elif not success:
+                        self._record_queue_error(queue, error)
+                        break
+                    if queue and queue[0] is task:
+                        queue.pop(0)
+                    gen.pop("api_active_queue_task", None)
+                    signal_task(gen, task, "cancelled" if aborted else "completed")
         finally:
-            gen.pop("api_active_queue_task", None)
+            with queue_lock:
+                unfinished = gen.pop("api_active_queue_task", None)
+                if unfinished is not None:
+                    if queue and queue[0] is unfinished:
+                        queue.pop(0)
+                    signal_task(gen, unfinished, "failed")
+                if queue:
+                    waiting = queue[:]
+                    queue.clear()
+                    if listener := gen.get("prime_task_listener"):
+                        listener.removed(waiting)
             set_main_generation_running(self._state, False)
             if acquired:
                 release_GPU_ressources(self._state, "main")
@@ -203,7 +227,6 @@ class GenerationRuntime:
             self._run_interruptible_queue()
         finally:
             self._active_generation_client_id = ""
-            self._state["gen"]["queue"].clear()
             self._gallery.sync_latest_generated(before_counts)
             release_ram_cache()  # the queue is done, as in the web UI: freed RAM goes back to the system, then what the loaded models keep for a generation in progress
 

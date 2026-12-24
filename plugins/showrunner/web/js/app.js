@@ -86,9 +86,9 @@ export const actions = {
     renderSide();
     mounted?.selection?.();
   },
-  async direct(task, message = '', shots = [], { show = false, newVersion = true } = {}) {  // show: the user just asked for it and wants to see it taken up, even with a shot open
+  async direct(task, message = '', shots = [], { show = false, newVersion = true, label = '' } = {}) {  // show: the user just asked for it and wants to see it taken up, even with a shot open; label: the panel's line for a long instruction of the page
     try {
-      const status = await api.direct(state.pid, task, message, shots, newVersion);
+      const status = await api.direct(state.pid, task, message, shots, newVersion, label);
       state.directorBaseline = structuredClone(state.doc);
       state.live = { text: '', tools: [], status: null, progress: null, running: true, task, summary: null };
       if (show || !(state.side === 'inspector' && state.selection.size)) state.side = 'director';  // a shot being looked at stays in view
@@ -108,6 +108,19 @@ export const actions = {
     try { await api.steer(state.pid, text); } catch (error) { toast(error.message, 'error', 6000); }
   },
   async stop() { try { await api.stop(state.pid); toast('Stopping the showrunner…'); } catch (error) { toast(error.message, 'error'); } },
+  // A shot in WanGP's video generator, to change it there by hand: its settings as Render now sends them, loaded in the generator's form.
+  generatorBlocked: () => host && host.location.pathname.replace(/\/$/, '') !== location.pathname.replace(/\/$/, '') ? '' : 'Open Showrunner in its tab of WanGP: the video generator is beside it.',
+  async toGenerator(shotId) {
+    try {
+      const sent = await api.toGenerator(state.pid, shotId);
+      host.postMessage({ wangpShowrunner: 'generator', path: sent.path }, location.origin);
+      toast(sent.unrecorded_lines ? `Opening it in the Video Generator without its ${sent.unrecorded_lines === 1 ? 'line' : `${sent.unrecorded_lines} lines`}: they are not recorded yet (Render now records them first).` : 'Opening it in the Video Generator…', 'ok', 7000);
+    } catch (error) { toast(error.message, 'error', 7000); }
+  },
+  async newConversation() {
+    if (!(await confirmDialog({ title: 'Start a new conversation?', text: 'The showrunner forgets what was said and starts again from the production as it is: the brief, cast, shots, takes and versions stay. Wishes you only said in the conversation are forgotten: write the lasting ones in the brief first. Your messages so far leave this panel.', ok: 'New conversation' }))) return;
+    try { await api.newConversation(state.pid); refreshDoc(); } catch (error) { toast(error.message, 'error', 7000); }
+  },
   async pause(now = false) {
     try { await api.pause(state.pid, now); toast(now ? 'Pausing the showrunner now…' : 'The showrunner pauses after its current step…'); refreshDoc(); } catch (error) { toast(error.message, 'error'); }
   },
@@ -214,8 +227,12 @@ function setDoc(doc) {
   if (!doc || doc.id !== state.pid) return;
   if (state.doc && doc.revision < state.doc.revision) return;
   if (state.doc && doc.revision === state.doc.revision && JSON.stringify(doc) === JSON.stringify(state.doc)) return;  // a catch-up that found nothing new redraws nothing (no flash when the tab comes back)
-  const first = !state.doc;
+  const first = !state.doc, restarted = !first && doc.director.conversation_start !== state.doc.director.conversation_start;
   state.doc = doc;
+  if (restarted) {  // a new conversation, from this page or another: what the last task showed goes with the old one
+    state.live = { text: '', tools: [], status: null, progress: null, running: false };
+    conversation?.reset();
+  }
   document.documentElement.style.setProperty('--aspect', aspectValue(doc.brief.aspect));
   const [aspectWidth, aspectHeight] = aspectValue(doc.brief.aspect).split('/').map(Number);
   document.documentElement.style.setProperty('--aspect-num', String(aspectWidth / aspectHeight));  // for sizes computed in CSS
@@ -350,7 +367,8 @@ async function reportChanges(outcome) {
     JSON.stringify(doc.edit.subtitles) !== JSON.stringify(before.edit.subtitles) && 'set the subtitles',
     doc.deliverables.length > before.deliverables.length && 'assembled a new version',
   ].filter(Boolean);
-  state.live.summary = parts.length ? `The showrunner ${parts.join(', ')}.` : doc.revision === before.revision ? 'The showrunner changed nothing in the production.' : '';
+  const took = doc.director.started ? Date.now() / 1000 - doc.director.started : 0, timed = took >= 1 ? ` It took ${formatDuration(took)}.` : '';  // the whole task, from the request to its end
+  state.live.summary = parts.length ? `The showrunner ${parts.join(', ')}.${timed}` : doc.revision === before.revision ? `The showrunner changed nothing in the production.${timed}` : '';
   director?.live?.();
   renderTopbar();
   if ((outcome === 'done' || outcome === 'caught_up') && state.live.summary) toast(state.live.summary, 'ok', 9000);

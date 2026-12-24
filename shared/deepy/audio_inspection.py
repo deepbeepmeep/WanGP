@@ -285,6 +285,35 @@ def speech_spans(samples, *, isolated=None, margin_db=9.0, min_speech=0.06, min_
     return [(round(float(start), 3), round(float(end), 3)) for start, end in spans if end - start >= min_speech]
 
 
+def has_voice(samples):
+    """Whether a recording (mono, at SPEECH_RATE) holds a voice, however quiet: sound that rises and falls as speech does, or, in a short
+    recording without a pause, a clear pitch. A microphone that is off, a steady noise, a hum or a few clicks do not count, nor does the
+    noise of a microphone that wakes up during the recording: its silent start is left out."""
+    from scipy.signal import butter, sosfilt
+
+    frames = samples[: len(samples) // SPEECH_FRAME * SPEECH_FRAME].reshape(-1, SPEECH_FRAME)
+    live = frames[np.abs(frames).max(axis=1) >= 1e-4].reshape(-1)
+    if len(live) < SPEECH_RATE // 10:
+        return False
+    band = sosfilt(butter(2, (200, 4000), btype="bandpass", fs=SPEECH_RATE, output="sos"), live / np.abs(live).max())
+    if speech_spans(band, isolated=False):
+        return True
+    size = 1024
+    windows = live[: len(live) // size * size].reshape(-1, size).astype(np.float64)
+    return len(windows) > 0 and float((_pitch(windows)[1] > 0.6).mean()) >= 0.3
+
+
+def _pitch(windows):
+    """The strongest period of each window, in samples, and its clarity (0 to 1)."""
+    size = windows.shape[1]
+    windows = windows - windows.mean(axis=1, keepdims=True)
+    spectrum = np.fft.rfft(windows, 2 * size)
+    correlation = np.fft.irfft(spectrum * np.conj(spectrum), 2 * size)[:, :size]
+    low, high = SPEECH_RATE // 1000, SPEECH_RATE // 70
+    lags = low + np.argmax(correlation[:, low:high], axis=1)
+    return lags, correlation[np.arange(len(lags)), lags] / (correlation[:, 0] + 1e-12)
+
+
 def voice_pitch(path, *, start_time=0.0, duration=None):
     """Median fundamental frequency (Hz) of an isolated voice (a vocal stem or speech), from the autocorrelation of its clearly
     voiced 64 ms frames between 70 and 1000 Hz, or None without enough voiced frames: female voices mostly sit above about 165 Hz,
@@ -304,11 +333,6 @@ def median_pitch(samples):
     loud = frames[10 * np.log10(np.square(frames).mean(axis=1) + 1e-12) > -40]
     if len(loud) < 10:
         return None
-    loud = loud - loud.mean(axis=1, keepdims=True)
-    spectrum = np.fft.rfft(loud, 2 * size)
-    correlation = np.fft.irfft(spectrum * np.conj(spectrum), 2 * size)[:, :size]
-    low, high = SPEECH_RATE // 1000, SPEECH_RATE // 70
-    lags = low + np.argmax(correlation[:, low:high], axis=1)
-    clarity = correlation[np.arange(len(lags)), lags] / (correlation[:, 0] + 1e-12)
+    lags, clarity = _pitch(loud)
     voiced = lags[clarity > 0.6]
     return None if len(voiced) < 10 else round(float(np.median(SPEECH_RATE / voiced)), 1)

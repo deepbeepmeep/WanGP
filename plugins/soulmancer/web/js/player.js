@@ -61,6 +61,7 @@ const LATE = 0.3;   // a frame due this long ago starts a new stretch (the model
 const FADE = 6;     // frames over which new frames cross-fade from the idle loop
 const PASSES = [3, 3, 3, 3, 5, 5, 5, 7, 7, 9];  // passes over a stretch without a blink before the loop crosses the blink: mostly 3
 
+const NO_PICTURE = { close() {} };  // audio only: the stream's times keep the clock, nothing is drawn
 const EPS = 0.25 / FPS;  // (video times compared across frames, speech and events)
 
 // Estimate the first audible speech. Two adjacent 5 ms windows above -46 dBFS
@@ -122,9 +123,15 @@ export class SpeechQueue {
     return false;
   }
 
+  // The avatar's stream was replaced: its lines get no more speech. Each ends with what is already on the clock (scheduled(id) seconds).
+  leave(avatar, scheduled) {
+    for (const [id, line] of this.lines) if (line.avatar === avatar) { line.seconds = scheduled(id); line.left = true; }
+    this.advance();
+  }
+
   duration(id, seconds) {
     const line = this.lines.get(id);
-    if (!line) return;
+    if (!line || line.left) return;
     line.seconds = seconds;
     this.advance();
   }
@@ -171,6 +178,8 @@ export class AvatarPlayer {
     this.sources = new Set();  // {source, item, when, audible}: speech placed on the clock
     this.speaking = false;     // its speech is heard now (onSpeaking: the tile's speaking outline follows what is heard, not what the model makes)
     this.onSpeaking = null;
+    this.voice = false;        // audio only: set before connect()
+    this.onSource = null;      // onSource(source): a piece of its speech goes on the clock (its spectrum is drawn)
     this.onLine = null;        // onLine(line id): a line's first words are heard (the page shows its text from then on)
     this.lineAudio = new Map();  // line id -> Map(stream:time -> {when, duration}): its speech placed on the clock (a piece placed again replaces its entry)
     this.quiet = null;
@@ -211,11 +220,15 @@ export class AvatarPlayer {
     this.lookFrom = -Infinity;
     if (this.interrupted) { this.fadeFrom(); this.interrupted = false; }
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-    const socket = new WebSocket(`${scheme}://${location.host}/gradio_api/wangp_stream_ws/${stream}?times=1`);
+    const socket = new WebSocket(`${scheme}://${location.host}/gradio_api/wangp_stream_ws/${stream}?times=1${this.voice ? '&pictures=0' : ''}`);
     socket.binaryType = 'blob';
     let time = null;
     socket.onmessage = (event) => {
-      if (typeof event.data === 'string') { time = JSON.parse(event.data).t; return; }
+      if (typeof event.data === 'string') {
+        time = JSON.parse(event.data).t;
+        if (this.voice && time >= presentFrom - EPS) this.receive(NO_PICTURE, time);
+        return;
+      }
       // Theater stages the portrait on silence. Skip those JPEGs before decoding or starting
       // the playback clock. Speech and the retained listening loop keep their stream times.
       if (time == null || time >= presentFrom - EPS) this.receive(event.data, time);
@@ -258,7 +271,7 @@ export class AvatarPlayer {
         if (epoch !== this.epoch) return;
         const stats = time == null ? null : this.frameTimes.get(Math.round(time * FPS));
         if (stats) stats.decodeStart = performance.now() / 1000;
-        const bitmap = await createImageBitmap(blob);
+        const bitmap = blob === NO_PICTURE ? blob : await createImageBitmap(blob);
         if (epoch !== this.epoch) { bitmap.close(); return; }
         if (stats) stats.decoded = performance.now() / 1000;
         if (this.loop && time != null && time < this.loop.until) {  // a late frame of the looped stretch (none for a spare replayed)
@@ -364,6 +377,7 @@ export class AvatarPlayer {
 
   draw(bitmap, time) {
     if (time != null) this.displayed = { stream: this.stream, time };
+    if (bitmap === NO_PICTURE) { this.onFrame?.(); return; }
     const { canvas } = this;
     if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) { canvas.width = bitmap.width; canvas.height = bitmap.height; }
     this.context2d.drawImage(bitmap, 0, 0);
@@ -738,6 +752,7 @@ export class AvatarPlayer {
     const source = context.createBufferSource();
     source.buffer = buffer;
     source.connect(audio.output || context.destination);
+    this.onSource?.(source);
     // A delayed packet must never count as heard before a sample actually plays.
     // Carry a real underrun forward on both clocks and preserve the whole packet.
     const late = context.currentTime - (this.base.clock + item.t);
@@ -766,6 +781,10 @@ export class AvatarPlayer {
     let played = 0;
     for (const { when, duration } of pieces.values()) played += Math.min(duration, Math.max(0, now - when));
     return played;
+  }
+
+  lineScheduled(line) {
+    return [...this.lineAudio.get(line)?.values() ?? []].reduce((sum, { duration }) => sum + duration, 0);
   }
 
   forgetLine(line) {

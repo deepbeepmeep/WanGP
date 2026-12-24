@@ -88,6 +88,32 @@ function wangpGradio(...args) {
     return wangpGradioValue;
 }
 """
+# Gradio 5.29's Settings panel observes the locale, but mounted controls only
+# translate again when their Gradio prop is set. Subscribe for the lifetime of
+# the layout store and refresh just that prop, leaving values and drafts alone.
+_LOCALIZED_LAYOUT = """
+const l = le(e, () => pe.subscribe(() => {
+    o?.forEach(({instance, props}) => instance?.$set({gradio: props.gradio}));
+}));
+"""
+_LANGUAGE_PREFERENCE = """
+const wangpLanguageKey = "wangp-gradio-language";
+function wangpInitialLanguage() {
+    try {
+        const saved = localStorage.getItem(wangpLanguageKey);
+        if (at.includes(saved)) return saved;
+    } catch {} // Browser storage is optional.
+    return Wb();
+}
+function Vw(language) {
+    if (!at.includes(language) || language === ce()) return;
+    pe.set(language);
+    try { localStorage.setItem(wangpLanguageKey, language); } catch {}
+}
+window.addEventListener("storage", event => {
+    if (event.key === wangpLanguageKey && at.includes(event.newValue)) pe.set(event.newValue);
+});
+"""
 # WebKit's fetch body reader can strand SSE bytes while its consumer is busy
 # (WebKit bug 322545). Native EventSource does not use that reader. Preserve
 # Gradio's fetch transport for clients that require custom request headers.
@@ -528,7 +554,7 @@ _PATCHES = {
         # forced clear reset both Pixi canvases, rebuilt their cursors and read
         # layout for each tool change even when nothing was drawn or loaded.
         # Clear only when the editors hold something, as a user clear does.
-        ('if (await R0(), !wn() || (await Q(!0, !1, wn), !wn())) return;', 'if (await R0(), !wn() || (await Q(!1, !1, wn), !wn())) return;'),
+        ('if (await R0(), !xn() || (await ue(!0, !1, xn), !xn())) return;', 'if (await R0(), !xn() || (await ue(!1, !1, xn), !xn())) return;'),
     ],
     'Blocks-BMC4HgbM.js': [
         ('function Mu(l){', _STUDIO_CLASSES + 'function Mu(l){'),
@@ -576,6 +602,9 @@ _PATCHES = {
         ('return l.$$set=w=>{' + _NODE_INPUTS, 'return l.$$set=w=>{' + _NODE_SKIP + _NODE_INPUTS),
     ],
     'index-Do3LSwBC.js': [
+        ('const l=le(e);let c=[],u,_={},h;', _LOCALIZED_LAYOUT + 'let c=[],u,_={},h;'),
+        ('const e=Wb();', 'const e=wangpInitialLanguage();'),
+        ('function Vw(e){pe.set(e)}', _LANGUAGE_PREFERENCE),
         # Use the same element identity on initial mount and keyed rerenders.
         ('function Nw(e){', _STUDIO_ROLE_MAP + 'function Nw(e){let wangpStudioMap;'),
         ('q(),u=k,B(c),c=g,', 'q(),wangpStudioMap=wangpStudioRoles(g),u=k,B(c),c=g,'),

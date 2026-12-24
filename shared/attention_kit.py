@@ -23,6 +23,7 @@ projecting q/k/v and calling pay_attention.
   Optional bits=4 uses the LM engines' packed q4_0 format, about half of q8's storage, dequantized per head group with every backend.
 """
 import contextlib
+from contextvars import ContextVar
 import dataclasses
 import inspect
 import time
@@ -102,9 +103,11 @@ def configure(mode):
     _last_wave_split(mode == "extreme")
 
 
-# Extreme: the models' blocks run without CUDA graphs. Each block keeps the GPU busy far longer than the host takes to launch it (H3 1080p,
-# 2.5 s per block: the same speed with graphs, which add their capture and 0.13 GiB of reserved VRAM). LM decoders' scopes are not gated.
-cuda_graphs.register_gate(lambda: "the Smart Inputs Chunker is Extreme (blocks long enough to need none)" if extreme_low_vram() else None)
+# Extreme normally keeps the block scratch available to the rest of the model. Only towers
+# with a compact head loop and room for the graph pool can opt in, inside plan_extreme.
+_extreme_graphs = ContextVar("extreme_graphs", default=False)
+_extreme_cap = ContextVar("extreme_cap", default=0)  # largest group the tower's memory estimate allows
+cuda_graphs.register_gate(lambda: "this Extreme stage has no compact head loop or insufficient room for its graph pool" if extreme_low_vram() and not _extreme_graphs.get() else None)
 
 
 def _last_wave_split(on):
@@ -170,14 +173,14 @@ def chunker_budget(device, budget, kind, extra_bytes=None):
     return budget // (2 if chunker == "on" else 4)
 
 
-_extreme_levels = {}  # Auto: (shapes, LoRA ranks) -> the extreme level plan_extreme chose (0: none), at the first pass of these shapes
+_extreme_levels = {}  # shapes and LoRA ranks -> (initial width, graph eligibility, Peak Fit cap), stable across steps
 
 
 @contextlib.contextmanager
-def plan_extreme(owner, device, dtype, rows, hidden, heads, kv_heads, head_dim, projections, out_proj):
+def plan_extreme(owner, device, dtype, rows, hidden, heads, kv_heads, head_dim, projections, out_proj, *, projection_peak_width=0, graph_heads=False):
     """Auto: the blocks of a model that gives its attentions' inputs by ranges of rows (an mmgp offload.RowSource: EXTREME_LOW_VRAM) run
     in the extreme mode where the chunked attention ("on") would not fit, for the blocks run inside this context: groups of 2 key / value
-    heads where they fit, else of 1 (the lowest VRAM). Decided at the first extreme_low_vram() inside it (the graph gate at the first
+    heads where they fit, else of 1 (the lowest VRAM), before Peak Fit. Decided at the first extreme_low_vram() inside it (the graph gate at the first
     graphed block call, or the model's block), once MMGP has loaded that block's weights: their format says what the attention keeps.
     The estimates follow the shapes: the room of the model with its blocks streamed (_auto_room), and the attention's peak
     of each mode: chunked, its normalized input whole (rows x hidden, 16-bit), prepared in place, beside out_proj's kept input (INT8
@@ -190,18 +193,26 @@ def plan_extreme(owner, device, dtype, rows, hidden, heads, kv_heads, head_dim, 
     EXTREME_MIN_SAVING over the chunked attention (images, short videos: inputs of a few hundred MB), they run as Standard (CUDA graphs,
     the Peak Fit groups) at its speed.
     owner: a module of the model (its MMGP manager); projections: the q / k / v linears, out_proj the output projection (None: the
-    attention's output is kept whole in 16 bits, read with another stream: Flux's single blocks)."""
+    attention's output is kept whole in 16 bits, read with another stream: Flux's single blocks).
+    projection_peak_width: maximum simultaneous elements per row for a larger output projection elsewhere in the tower
+    with ordinary chunking. Extreme reads these projections in ranges of rows.
+    graph_heads: the tower supports a CUDA loop over uniform head groups in Extreme and reuses the graph input and scratch for preparation."""
     global _extreme_plan, EXTREME_LOW_VRAM, EXTREME_GROUP_HEADS, EXTREME_LORA_PRODUCTS
     if chunker not in ("auto", "extreme") or rows < MIN_SPLIT_TOKENS or device.type != "cuda" or kv_heads < 2:
         yield
         return
     saved = EXTREME_LOW_VRAM, EXTREME_GROUP_HEADS, EXTREME_LORA_PRODUCTS
-    _extreme_plan = (owner, device, dtype, rows, hidden, heads, kv_heads, head_dim, projections, out_proj)
+    token = _extreme_graphs.set(False)
+    cap_token = _extreme_cap.set(0)
+    _extreme_plan = (owner, device, dtype, rows, hidden, heads, kv_heads, head_dim, projections, out_proj, projection_peak_width, graph_heads)
     cuda_graphs.reset_gates()  # an enclosing scope's graphed calls (a model's preparation) read the gate before this decision
     try:
         yield
     finally:
         _extreme_plan = None
+        _extreme_graphs.reset(token)
+        _extreme_cap.reset(cap_token)
+        cuda_graphs.reset_gates()
         if (EXTREME_LOW_VRAM, EXTREME_GROUP_HEADS, EXTREME_LORA_PRODUCTS) != saved:
             EXTREME_LOW_VRAM, EXTREME_GROUP_HEADS, EXTREME_LORA_PRODUCTS = saved
             _last_wave_split(EXTREME_LOW_VRAM)
@@ -215,39 +226,54 @@ def extreme_low_vram():
     global _extreme_plan, EXTREME_LOW_VRAM, EXTREME_GROUP_HEADS, EXTREME_LORA_PRODUCTS
     if _extreme_plan is None:
         return EXTREME_LOW_VRAM
-    owner, device, dtype, rows, hidden, heads, kv_heads, head_dim, projections, out_proj = _extreme_plan
+    owner, device, dtype, rows, hidden, heads, kv_heads, head_dim, projections, out_proj, projection_peak_width, graph_heads = _extreme_plan
     _extreme_plan = None
     rank_qkv, rank_out = offload.lora_rank(projections), 0 if out_proj is None else offload.lora_rank([out_proj])
-    key = (rows, hidden, heads, kv_heads, head_dim, rank_qkv, rank_out, dtype)
-    level = _extreme_levels.get(key)
-    if level is None:
+    key = (rows, hidden, heads, kv_heads, head_dim, rank_qkv, rank_out, dtype, projection_peak_width, graph_heads)
+    plan = _extreme_levels.get(key)
+    if plan is None:
         budget = _auto_room(device, owner)
         inner = rows * heads * head_dim  # out_proj's input: kept in INT8 by its weight format where it can (column_input), else in 16 bits
-        kept = inner + inner // 128 * 4 if out_proj is not None and ops.column_input(out_proj, rows, dtype, device) is not None else inner * 2
+        columns = ops.column_input(out_proj, rows, dtype, device) if out_proj is not None else None
+        kept = inner + inner // 128 * 4 if columns is not None else inner * 2
         group = lambda h: rows * h * head_dim * 2 * (heads // kv_heads + 2)
         norm = rows * hidden * 2
         if offload.prepares_in_place(projections, dtype, device):
             chunked = norm + max(0, kept - norm // 2) + group(-(-kv_heads // MOST_GROUPS))
         else:  # prepared beside its input (Triton, Comfy Kitchen): an upper bound, the input, a rotated copy and the prepared rows
             chunked = 3 * norm + kept + group(-(-kv_heads // MOST_GROUPS))
+        chunked = max(chunked, rows * projection_peak_width * dtype.itemsize)
         extreme = lambda h: (kept + group(h) + EXTREME_RANGE_BYTES // 2 + rows * rank_qkv * 2 + rows * rank_out * 4
                              + (rows * head_dim * 2 if kv_heads % h else 0))
         if chunker == "extreme":  # forced: only where it saves EXTREME_MIN_SAVING (its groups: the floor's)
             floor = extreme_group_heads(kv_heads, group(1))
-            level = _extreme_levels[key] = floor if chunked - extreme(floor) >= EXTREME_MIN_SAVING else 0
+            level = floor if chunked - extreme(floor) >= EXTREME_MIN_SAVING else 0
             if not level:
                 tqdm.write(f"Smart Inputs Chunker Extreme: Standard chunking for these blocks, the extreme mode would save "
                            f"{max(0, chunked - extreme(floor)) / 2**20:.0f} MB of attention peak")
-            if not level:
-                EXTREME_LOW_VRAM = EXTREME_LORA_PRODUCTS = False
-                _last_wave_split(False)
-            return EXTREME_LOW_VRAM
-        # the largest group up to the floor (at least 2 heads, as before) whose peak fits the room, else 1 head
-        most = extreme_group_heads(kv_heads, group(1), max(2, kv_heads))
-        level = _extreme_levels[key] = 0 if chunked <= budget else next((h for h in range(max(2, most), 1, -1) if (h == 2 or kv_heads % h == 0) and extreme(h) <= budget), 1)
+        else:
+            # The largest group up to the floor whose peak fits the room, else 1 head.
+            most = extreme_group_heads(kv_heads, group(1), max(2, kv_heads))
+            level = 0 if chunked <= budget else next((h for h in range(max(2, most), 1, -1) if (h == 2 or kv_heads % h == 0) and extreme(h) <= budget), 1)
+            if level:
+                tqdm.write(f"Smart Inputs Chunker Auto: extreme mode, starting with groups of {level} head{'s' if level > 1 else ''} (estimated attention peak "
+                           f"{extreme(level) / 2**30:.2f} GiB, chunked {chunked / 2**30:.2f} GiB, room {budget / 2**30:.2f} GiB)")
+        # The input is already live in _auto_room. A graph_heads tower writes the next input
+        # directly into its static buffer and borrows idle graph scratch for eager projections.
+        use_graphs = (graph_heads and level > 0 and not rank_qkv and not rank_out and kv_heads % level == 0
+                      and budget >= extreme(level) and allocator.active == "vmm" and cuda_graphs.loop_available(device)
+                      and hasattr(columns, "loop_columns") and columns.loop_columns() is not None)
+        # Keep the existing safety margin for enlarging groups. Enabling capture must
+        # not spend the same headroom on a wider attention or change Peak Fit choices.
+        cap = level
         if level:
-            tqdm.write(f"Smart Inputs Chunker Auto: extreme mode, groups of {level} head{'s' if level > 1 else ''} (estimated attention peak "
-                       f"{extreme(level) / 2**30:.2f} GiB, chunked {chunked / 2**30:.2f} GiB, room {budget / 2**30:.2f} GiB)")
+            room = min(budget - (2 * norm if graph_heads else 0), chunked - EXTREME_MIN_SAVING)
+            cap += max(0, int((room - extreme(level)) // group(1)))
+        plan = _extreme_levels[key] = (level, use_graphs, min(kv_heads, cap))
+    level, use_graphs, cap = plan
+    _extreme_cap.set(cap)
+    if use_graphs:
+        _extreme_graphs.set(True)
     if chunker == "extreme":
         if not level:
             EXTREME_LOW_VRAM = EXTREME_LORA_PRODUCTS = False
@@ -261,7 +287,7 @@ def extreme_low_vram():
 
 
 def _graph_key():  # a block recorded in one mode runs other kernels than in another: part of every CUDA graph key
-    return chunker, WAVE_SPLIT, UNEQUAL_GROUPS, WAVE_POLICY, FIT_VRAM, FIT_HEADS, FIT_ROOM
+    return chunker, WAVE_SPLIT, UNEQUAL_GROUPS, WAVE_POLICY, FIT_VRAM, FIT_HEADS, FIT_ROOM, EXTREME_LOW_VRAM, EXTREME_GROUP_HEADS, _extreme_cap.get(), HEAD_LOOP_COST
 
 
 @torch.compiler.disable()
@@ -316,8 +342,8 @@ FIT_ROOM = True  # comparison switch: Peak Fit also takes the measured free room
 ADD_AFTER_ROWS = 16384  # rows of out_proj's output per part with add_after: the INT8 kept input's GEMM parts (int8_backend.COLUMN_ROWS)
 CHUNK_STATISTICS = True  # comparison switch: False takes the statistics of norms over all heads from norm_stats or by groups of heads when no q / k is kept
 ROW_SOURCES = True  # comparison switch: False makes an input given by ranges of rows (mmgp offload.RowSource) whole before it is prepared
-# Extreme low VRAM: every attention that can be split runs one head per group, whatever the chunker decides: the least VRAM of the
-# attention's own tensors, for more and smaller launches (H3 1080p 15 s: about 8 % slower blocks). Models forcing a level keep it.
+# Extreme low VRAM starts at the small group floor. Peak Fit can use uniform groups
+# within the tower's budget. Models forcing a level keep it.
 EXTREME_LOW_VRAM = False
 EXTREME_GROUP_HEADS = 1  # key / value heads per group with it
 # With it, an input given by ranges of rows (an mmgp offload.RowSource, a norm of the residual) is never prepared whole: each head group
@@ -447,7 +473,7 @@ def _room_end(room, failed=False):
     _Room.last_end = time.perf_counter()
 
 
-def _wave_partition(heads, most, per_head, model, largest=None, equal=None, progressive=False, group_cost=0.0, last=None):
+def _wave_partition(heads, most, per_head, model, largest=None, equal=None, progressive=False, group_cost=0.0, last=None, uniform=False):
     """Sizes of at most `most` groups of `heads` heads (per_head attention programs each), the largest last. With `largest`: the
     fastest partition into groups of at most `equal` heads (a group more only when it saves WAVE_GAIN), or of at most `largest`
     heads when that saves WAVE_ALLOWANCE_GAIN more. Without: the smallest largest group whose
@@ -455,6 +481,10 @@ def _wave_partition(heads, most, per_head, model, largest=None, equal=None, prog
     (the largest group sets the peak: more, smaller groups beside it would only add kernels), the fewest that fit.
     progressive with `last`: the last group may have up to `last` heads, the others up to `largest` (the last one runs once the
     prepared input is released); the groups before it in ascending order."""
+    if uniform:  # Extreme repeats one fixed-width body. Price each divisor, including the repeated row preparations.
+        choices = (size for size in range(1, min(largest, last) + 1) if heads % size == 0)
+        width = min(choices, key=lambda size: model.cost(size * per_head) + group_cost / size)
+        return [width] * (heads // width)
     times = [0.0] + [(1 + model.cost(size * per_head)) * size for size in range(1, heads + 1)]  # of a launch of `size` heads, in heads on full waves
     limit = times[heads] + WAVE_TOLERANCE * heads + 1e-9
 
@@ -531,7 +561,7 @@ def fit_headroom(head_bytes):
     return int(min(FIT_VRAM[1], max(FIT_VRAM[0], FIT_HEADS * head_bytes)))
 
 
-def head_partition(kv_heads, tokens, level=None, waves=None, fixed_heads=0.0, head_bytes=0, slack=0, keys=None, last_slack=0, group_ms=None):
+def head_partition(kv_heads, tokens, level=None, waves=None, fixed_heads=0.0, head_bytes=0, slack=0, keys=None, last_slack=0, group_ms=None, *, extreme=None):
     """Sizes, in key / value heads, of the groups of heads of an attention over tokens (of all batch items), in the order they are
     attended. Equal groups (head_groups) unless the attention core gives its kernel's launch waves (see head_groups): equal groups
     can only be as many as a divisor of the heads, and at many token counts all of those end their launches on part-empty waves.
@@ -546,36 +576,45 @@ def head_partition(kv_heads, tokens, level=None, waves=None, fixed_heads=0.0, he
     split that costs no more than one launch of all heads plus WAVE_TOLERANCE.
     The largest group comes last, once the prepared input is released. group_ms: what one group adds whatever its size, its
     projections reading their input again and its small kernels (_group_ms, probed per GPU and weight format), GROUP_OVERHEAD_MS
-    where nothing is probed yet."""
-    target = head_groups(kv_heads, tokens, level)
-    if target == 1:
-        return [kv_heads]
-    if waves is None or not WAVE_SPLIT:
-        return [kv_heads // target] * target
-    if not UNEQUAL_GROUPS:
-        groups = head_groups(kv_heads, tokens, level, waves)
-        return [kv_heads // groups] * groups
+    where nothing is probed yet. Extreme supplies (initial width, memory cap) in heads. Keep the loop uniform, including its
+    last turn. One group per head is allowed here even when that exceeds MOST_GROUPS."""
+    if extreme is not None:
+        equal, cap = extreme
+        if cap <= 0 or kv_heads % equal or waves is None or not WAVE_SPLIT or WAVE_POLICY != "fit":
+            return [min(equal, kv_heads - start) for start in range(0, kv_heads, equal)]
+        most = kv_heads
+        cap = min(cap, max(equal, kv_heads // 3))  # never lose a loop by dropping below three groups
+    else:
+        target = head_groups(kv_heads, tokens, level)
+        if target == 1:
+            return [kv_heads]
+        if waves is None or not WAVE_SPLIT:
+            return [kv_heads // target] * target
+        if not UNEQUAL_GROUPS:
+            groups = head_groups(kv_heads, tokens, level, waves)
+            return [kv_heads // groups] * groups
+        equal, most, cap = kv_heads // target, max(target, min(kv_heads, MOST_GROUPS)), kv_heads
     programs, model = waves
-    equal, most = kv_heads // target, max(target, min(kv_heads, MOST_GROUPS))
     last = free = None
     if WAVE_POLICY == "fit":
         headroom = fit_headroom(head_bytes) if head_bytes else 0
         # the headroom counts from the finest split, the free room from the peaks reached: the larger of both, never their sum (a
         # reference call already grew by the headroom)
-        caps = [min(kv_heads, equal + (room // head_bytes if head_bytes else 0)) for room in (max(headroom, slack), max(headroom, last_slack), slack, last_slack)]
+        caps = [min(cap, equal + (room // head_bytes if head_bytes else 0)) for room in (max(headroom, slack), max(headroom, last_slack), slack, last_slack)]
         largest, last, free = caps[0], caps[1], caps[2:]
     else:
         largest = None if WAVE_POLICY == "speed" else int((equal + fixed_heads) * (1 + WAVE_VRAM) - fixed_heads + 1e-9)
     group_ms = GROUP_OVERHEAD_MS if group_ms is None else group_ms
-    key = (kv_heads, programs, id(model), largest, last, None if free is None else tuple(free), WAVE_POLICY, keys, round(group_ms, 4))
+    uniform = extreme is not None
+    key = (kv_heads, programs, id(model), uniform, largest, last, None if free is None else tuple(free), WAVE_POLICY, keys, round(group_ms, 4))
     if key not in _partitions:
         per_head = programs // kv_heads
         # each group's own cost, in heads of attention: group_ms against a head's time (its programs in waves of the probe's)
         head_ms = per_head / model.slots * model.wave_ms * (keys or tokens) / model.keys if getattr(model, "wave_ms", None) and getattr(model, "keys", None) else 0
         group_cost = group_ms / head_ms if head_ms else 0.0
-        sizes = _wave_partition(kv_heads, most, per_head, model, largest, equal, WAVE_POLICY == "fit", group_cost, last)
+        sizes = _wave_partition(kv_heads, most, per_head, model, largest, equal, WAVE_POLICY == "fit", group_cost, last, uniform)
         if free is not None and (free[0], free[1]) != (largest, last):  # what the headroom buys must be faster: else the split within the free room
-            within = _wave_partition(kv_heads, most, per_head, model, free[0], equal, True, group_cost, free[1])
+            within = _wave_partition(kv_heads, most, per_head, model, free[0], equal, True, group_cost, free[1], uniform)
             time = lambda partition: sum((1 + model.cost(size * per_head)) * size + group_cost for size in partition)
             sizes = sizes if time(sizes) < time(within) - FIT_TIE * kv_heads else within
         _partitions[key] = sizes
@@ -1335,6 +1374,7 @@ class LoopRows:
         return self.stop - self.start
 
 
+HEAD_LOOP_COST = 0.001  # up to 0.1% of measured head time for the WHILE decision
 QUERY_CHUNK_LOOP_COST = 0.001  # share of a turn's chunks' time its pause may cost (cuda_graphs.loop_turn_size)
 
 
@@ -1544,7 +1584,8 @@ def joint_qkv_attention(streams, *args, by_items=None, **kwargs):
             and kwargs.get("kv_window") is None and not callable(kwargs.get("attention_mask"))):
         return _by_items(streams, args, kwargs, by_items)
     # no reference to the inputs here: the call hands them off
-    room = _room_begin(streams[0][0][0].device, (sum(x_list[0].shape[-2] for x_list, _ in streams), args[0] if args else kwargs["heads"], args[1] if len(args) > 1 else kwargs["head_dim"]))
+    kind = (sum(x_list[0].shape[-2] for x_list, _ in streams), args[0] if args else kwargs["heads"], args[1] if len(args) > 1 else kwargs["head_dim"])
+    room = _room_begin(streams[0][0][0].device, kind + (EXTREME_GROUP_HEADS, _extreme_cap.get()) if EXTREME_LOW_VRAM else kind)
     try:
         result = _joint_qkv_attention(streams, *args, _room=room, **kwargs)
     except BaseException:
@@ -1560,7 +1601,7 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
                         attention_mask=None, force_attention=None, attention_fn=None, norm_stats=None, _cross=False, norm_v=None, softmax_scale=None,
                         head_split_level=None, fused_quant=None, kv_window=None, out_proj=None, residual=None, gate=None, segments=None, norm_rows=False, head_gate=None,
                         add_after=False, _room=None, sample_query=None, out_stream=None, sol3_prefix_tokens=0, sol3_suffix_tokens=0, sol_tau=None, sol_blocks=None, sinks=None, lora_rows=None,
-                        staged_kqv=None):
+                        staged_kqv=None, loop_heads=False):
     """Attention of the q/k/v projections of several streams joined along the tokens in their order: streams is a list of
     (x_list, (q_proj, k_proj, v_proj)), each x handed off in its list, of shape (batch, tokens, features) or (tokens, features), or
     an mmgp offload.RowSource of shape (batch, tokens, features): an input only its projections read, prepared by ranges of tokens
@@ -1569,6 +1610,8 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
     norm_rope(query, key, group) normalizes and rotates in place query and/or key, the other one may be None: the joined projections,
     (batch, all tokens, heads of the group, head_dim), for the head ranges group.q and group.kv. With norm_spans_heads, a split group
     gets group.mean_squares to scale its rows; otherwise the tensors hold all heads. split_heads=False keeps all heads together.
+    loop_heads=True promises the callbacks and attention do the same work for every group, independent of its absolute head
+    index. In Extreme a graph may then repeat one set of groups, advancing the projection weights and output columns on the GPU.
     attention_fn: optional model-specific sparse attention accepting the disposable qkv_list and HeadGroup. It owns attention
     computation; projection preparation, head splitting and normalization still use this kit. Staged Sage quantization is disabled.
     sample_query: optional (projected_rows, token_ids, core) callback reproducing the fused query norm and RoPE at the requested positions.
@@ -1724,6 +1767,14 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
         ranged_index = None
     out_columns = (ops.column_input(out_proj, batch * out_tokens, dtype, device, None if add_after else segments, None if add_after else residual, lora_rows)
                    if out_proj is not None and groups > 1 else None)  # add_after reads it by spans of rows (linear(first, last))
+    if extreme and groups > 1 and out_columns is None and residual is not None:
+        # A composite projection can keep the input of its first linear by columns.
+        # Its remaining layers and the residual update run on the same row ranges.
+        factory = getattr(out_proj, "column_input", None)
+        if factory is not None:
+            out_columns = factory(batch * out_tokens, dtype, device, lora_rows)
+            if lora_rows is None or out_columns is not None:
+                add_after = True
     # one stream projected by groups and read back by out_proj's kept input: its input is prepared in its own memory, which then
     # holds that kept input too (the bytes the preparation frees: out_proj's input is as large as INT8, where its width is the input's)
     in_place = out_columns is not None and hasattr(out_columns, "reuse") and not _cross and len(inputs) == 1 and ranged_source is None
@@ -1756,7 +1807,7 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
     shape, token_keep = None, 0
     # The token cache joins NHD packed tensors and batch-major scales. Sage1 uses flattened varlen rows and offsets.
     batch_packed = staged is not None and "qk_quant_gran" in staged[1] and staged[1].get("padded_dim") is None
-    token_capable = (norm_rows and norm_spans_heads and batch_packed and attention_fn is None and kv_prefix is None and sinks is None
+    token_capable = (not extreme and norm_rows and norm_spans_heads and batch_packed and attention_fn is None and kv_prefix is None and sinks is None
                      and kv_window is None and not callable(attention_mask) and not extra and not shared_kv and norm_v is None and (len(lengths) == 1 or _cross)
                      and TOKEN_QK_POLICY != "none" and all(prepared is not None and offload.linear_input_rows(prepared, 0, 1) is not None for prepared in linear_inputs))
     if groups > 1 and WAVE_SPLIT and attention_fn is None and not callable(attention_mask) and device.type == "cuda":  # the launch probe, asked only where the heads are split
@@ -1768,6 +1819,11 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
             head_bytes = _head_bytes(_cross, batch, lengths, tokens, heads, kv_heads, head_dim, dtype, staged)
             keys = max(lengths) if _cross else tokens
             shape = (heads, kv_heads, head_dim, batch, tuple(lengths), dtype, staged is not None, out_columns is not None, kv_prefix is not None)
+            if extreme:
+                shape += (group_heads, _extreme_cap.get())
+                if ranged_source is not None and group_ms is None:
+                    # Each group reads, prepares and projects the input again, one range at a time.
+                    group_ms = GROUP_OVERHEAD_MS * ((ranged_source.rows() + range_rows - 1) // range_rows)
             q_width, k_width = _in_width(projections[0][0]), _in_width(projections[1][1] if _cross else projections[0][1])
             speed_keep = lambda partition: _speed_keep(partition, heads // kv_heads, batch, max(lengths) if _cross else tokens, lengths[1] if _cross else tokens,
                                                        q_width, k_width, head_dim) if token_capable else 0
@@ -1786,10 +1842,9 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
                 if token_keep:
                     sizes = base
                 else:
-                    slack, last_slack = _room_slack(_room, shape, kv_heads // groups, head_bytes)
-                    sizes = head_partition(kv_heads, split_tokens, head_split_level, waves, kv_heads / (dtype.itemsize + 3), head_bytes, slack, keys, last_slack, group_ms)
-            if extreme:
-                sizes, token_keep = extreme_sizes, 0
+                    slack, last_slack = _room_slack(_room, shape, group_heads if extreme else kv_heads // groups, head_bytes)
+                    sizes = head_partition(kv_heads, split_tokens, head_split_level, waves, kv_heads / (dtype.itemsize + 3), head_bytes, slack, keys, last_slack, group_ms,
+                                           extreme=(group_heads, _extreme_cap.get()) if extreme else None)
             groups = len(sizes)
             if _room is not None:
                 _room[2][:] = [shape, tuple(sizes), head_bytes, batch * tokens * (heads // kv_heads) * head_dim * (1 if out_columns is not None else dtype.itemsize), *prepared_room]
@@ -1880,6 +1935,10 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
             prepared = None
         return tuple(s.view(batch, -1).div_(width * head_dim).unsqueeze(-1) for s, width in zip(squares, (heads, kv_heads)))
 
+    # Move either the group's weight rows or the input rows on each turn. The two
+    # alternatives share one capture stream and never need a nested WHILE.
+    head_counter = stages = None
+
     def grouped_rows(wanted):
         """{(which, start, stop): output columns of projection which for these heads} from one pass over the ranges of rows of the input:
         each range made and prepared (offload.prepare_rows: in one pass where the source can), projected and released, so that the
@@ -1889,12 +1948,19 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
         step = range_rows
         full = total // step
         # while a block is captured, the full ranges after the first in one CUDA graph loop: a turn per range, not its kernels per range
-        group = offload.rows_loop_group(ranged_source, present, step) if full >= 3 else None
+        group = fill = None
+        if stages is None and full >= 3:
+            group = offload.rows_loop_group(ranged_source, present, step)
+            if (group is None and loop_heads and ranged_source.fill_at is not None and lora_products is None
+                    and cuda_graphs.capturing() and cuda_graphs.loop_available(device) and cuda_graphs.loop_allocations()):
+                fill = ranged_source.fill_at(step, step, step)
         outs = {}
 
         def project(prepared, store):
             for which, head_range in wanted:
-                part = offload.linear_rows(modules[which], prepared, head_range.start * head_dim, head_range.stop * head_dim)
+                start, stop = head_range.start * head_dim, head_range.stop * head_dim
+                part = (stages[which](prepared, start, stop) if stages is not None else
+                        offload.linear_rows(modules[which], prepared, start, stop))
                 part = part.reshape(-1, part.shape[-1])
                 key = (which, head_range.start, head_range.stop)
                 if key not in outs:
@@ -1902,14 +1968,16 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
                 store(outs[key], part)
                 del part
 
-        firsts = [0, *range(full * step, total, step)] if group is not None else range(0, total, step)
+        loop_rows = group is not None or fill is not None
+        firsts = [0, *range(full * step, total, step)] if loop_rows else range(0, total, step)
         for first in firsts:
             last = min(total, first + step)
             project(offload.prepare_rows(ranged_source, first, last, present, lora_products), lambda target, part: target[first:last].copy_(part))
-            if group is not None and first == 0:
+            if loop_rows and first == 0:
                 counter = torch.empty(1, dtype=torch.int64, device=ranged_source.device)
                 with cuda_graphs.loop(full - 1, counter):
-                    project(offload.prepare_rows_at(ranged_source, counter, step, step, present, group, lora_products),
+                    project(offload.prepare_linear_input([fill(counter)], present) if fill is not None else
+                            offload.prepare_rows_at(ranged_source, counter, step, step, present, group, lora_products),
                             lambda target, part: offload.store_rows_at(target, part, counter, step, step))
         for which, head_range in wanted if ranged_lora else ():  # the model's own LoRA: its rows of the assembled projections
             if modules[which] in ranged_lora:
@@ -2123,167 +2191,212 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
     if _room is not None and _room[2] and not _room[3]:  # the call's own peak before its groups (inputs beside their prepared form, statistics), then each group's
         _room[2].append(allocator.probe_peak(device) - _room[1])
         allocator.probe_reset(device)
-    for index in range(groups):
-        group = HeadGroup(q_ranges[index], kv_ranges[index], mean_squares)
-        last = index == groups - 1
-        if ranged_source is not None:
-            ranged.clear()
-            ranged["group"] = group
-        if split_dense is not None:
-            core = split_dense[0]
-            settings = kept[index][1] if index < len(kept) else split_dense[1].copy()
-        if index and _room is not None and len(_room[2]) > 6:
-            _room[2].append(allocator.probe_peak(device) - _room[1])
-            allocator.probe_reset(device)
-        if index < len(kept) and split_dense is None:  # regular core: both q and k have already been packed
-            value_list = [project(2, group.kv)]
-            quantized = [None, None, core.staged_quantize_v(value_list, settings)]
-            if last:
-                release()
-            quantized[:2], kept[index] = kept[index], None
-            mask = _head_slice(attention_mask, 1, group.q)
-            if out_columns is not None:
-                attention = torch.empty((batch, tokens, len(group.q), head_dim), dtype=dtype, device=device)
-                gate_(core.staged_attention(attention, quantized, settings, mask), group.q)
-                attention_list, attention, output = [stream_rows(attention, group.q)], None, out_columns
-                out_columns.append(attention_list)
-                continue
-            if output is None:
-                output = torch.empty((batch, tokens, heads, head_dim), dtype=dtype, device=device)
-            gate_(core.staged_attention(output[..., group.q.start:group.q.stop, :], quantized, settings, mask), group.q)
-            continue
-        if staged is None:
-            qkv_list = [project(0, group.q), project(1, group.kv)]
-            qkv_list.append(qkv_list[1].clone() if shared_kv else project(2, group.kv))
-            extra_list = [project(3, group.q)] if extra else None
-            if last:
-                release()
-            if norm_v is not None:
-                norm_v(qkv_list[2], group)
-            norm_rope(qkv_list[0], qkv_list[1], group)
-            qkv_list[1:] = [with_prefix(qkv_list[which], which, group.kv) for which in (1, 2)]
-            if kv_window is not None:
-                window(1, qkv_list[1], group.kv)
-                window(2, qkv_list[2], group.kv)
-            if callable(attention_mask):
-                attention_mask(None, qkv_list[1], group)
-                mask = attention_mask(qkv_list[0], None, group)
-                if mask is not None and token_mask:
-                    mask = mask.transpose(1, 2) if mask.ndim == 4 else mask  # callable token masks return kernel layout
-            else:
-                mask = _head_slice(attention_mask, 2, group.q)
-            if ratio != 1:  # preserve each unstaged backend's projection layout and arithmetic
-                qkv_list[1:] = [tensor.repeat_interleave(ratio, dim=2) for tensor in qkv_list[1:]]
-            if sinks is not None:
-                if mask is not None:
-                    raise ValueError("Attention sinks with a token mask need a staged core")
-                attention, lse = attention_with_lse(qkv_list)
-                attention = _sink_scale_(attention, lse, sink_lse[group.q.start:group.q.stop])
-                del lse
-            elif attention_fn is None:
-                attention = pay_attention(qkv_list, attention_mask=mask, force_attention=force_attention, recycle_q=True, softmax_scale=softmax_scale, sol3_prefix_tokens=sol3_prefix_tokens, sol3_suffix_tokens=sol3_suffix_tokens, sol_tau=sol_tau, sol_blocks=sol_blocks)
-            else:
-                attention = attention_fn(qkv_list, group) if extra_list is None else attention_fn(qkv_list, group, extra_list)
-            gate_(attention, group.q)
-            if groups == 1:
-                return finish(attention)
-            if out_columns is not None:
-                attention_list, attention, output = [stream_rows(attention, group.q)], None, out_columns
-                out_columns.append(attention_list)
-                continue
-            if output is None:
-                output = attention.new_empty((batch, tokens, heads, head_dim))
-            output[..., group.q.start:group.q.stop, :].copy_(attention)
-            del attention
-            continue
-        key = project(1, group.kv) if shared_kv else None
-        quantized = [None, None, pack_value(key, group, core, settings) if staged_kqv is None else None]
-        if (sample_query is not None and fusing_k and fusing_q and batch == 1 and len(lengths) == 1
-                and not _cross and not norm_spans_heads and kv_prefix is None and kv_window is None
-                and linear_inputs[0] is not None and hasattr(core, "early_query_ids")):
-            ids = core.early_query_ids(settings, tokens, len(group.q), device)
-            if ids is not None:
-                # Use the original GEMM dimensions, including LoRAs. Projecting only the pilot rows
-                # can change a BF16 rounding and, through the fitted value decoder, the generated clip.
-                pilot = project(0, group.q)[0].index_select(0, ids).unsqueeze(0)
-                settings["early_q"] = sample_query(pilot, ids, core)
-                del pilot
-        # the keys of a native prefix's passes share its mean
-        k_settings = {**settings, "k_mean": core.prefix_mean_heads(kv_prefix.k_mean, group.kv)} if native else settings
-        # k is quantized and released before q is projected: one 16-bit tensor of the group (or of all heads) at a time
-        if split_dense is not None and index < len(kept):
-            quantized[1], kept[index] = kept[index][0], None
+    # Only callers with normalization and rotary embedding independent of the absolute head index
+    # can opt in. Unsupported projections keep the regular row path.
+    count = groups
+    timing = None
+    if (loop_heads and extreme and ranged_source is not None and groups >= 3 and not _cross and len(inputs) == 1
+            and not extra and not shared_kv and heads == kv_heads and not norm_spans_heads and not kept and split_dense is None
+            and all(size == sizes[0] for size in sizes) and kv_prefix is None and kv_window is None and attention_mask is None and attention_fn is None
+            and sinks is None and sol_blocks is None and head_gate is None and norm_v is None and out_stream is None
+            and staged_kqv is None and lora_rows is None and lora_products is None and hasattr(out_columns, "loop_columns")):
+        group_width = sizes[0] * head_dim
+        timer_key = ("head group", group_width, tokens)
+        if cuda_graphs.capturing() and cuda_graphs.loop_available(device) and cuda_graphs.loop_allocations():
+            columns = out_columns.loop_columns()
+            if columns is not None:
+                per_turn = cuda_graphs.loop_turn_size(device, cuda_graphs.loop_turn_ms(out_proj, timer_key), groups, HEAD_LOOP_COST)
+                # Process whole quantization units. No partial group crosses a turn boundary.
+                count = next((n for n in range(per_turn, groups) if groups % n == 0 and n * group_width % columns.unit == 0), groups)
+                if count < groups:
+                    head_stages = offload.loop_row_projections(ranged_source, projections[0], range_rows)
+                    if head_stages is None:
+                        count = groups
+                    else:
+                        head_counter = torch.empty(1, dtype=torch.int64, device=device)
+                        head_stride = count * group_width
+                        # Previous turns' columns survive the entire loop. Allocating them at append()
+                        # could overlap the scratch used earlier in the next turn.
+                        columns.allocate(device, dtype)
+        elif cuda_graphs.recording():
+            timing = cuda_graphs.loop_turn_begin(out_proj, timer_key)
+
+    def append_group(x_list):
+        if head_counter is None:
+            out_columns.append(x_list)
         else:
-            if not shared_kv:
-                key = project(1, group.kv)
-            fused = fused_quant(None, key, group, core, k_settings) if fusing_k else None
-            if fused is None:
-                norm_rope(None, key, group)
-                packed_key = (_cached_projection(core, k_settings, kv_prefix, group.kv, key, True)
-                              if cached and not native and not callable(attention_mask) else None)
-                if packed_key is None:
-                    key = with_prefix(key, 1, group.kv, (core, k_settings, True))
-                    if isinstance(key, _PackedHistory):
-                        packed_key, key = key, None
-                    elif getattr(core, "joined_hnd", False) and not native:
-                        k_settings = {**k_settings, "k_mean": core.prefix_mean(key)}
-                if staged_kqv is not None:
-                    staged_kqv(1, key, group.kv)
+            columns.append(x_list, head_counter, head_stride)
+
+    with cuda_graphs.loop(groups // count, head_counter) if head_counter is not None else contextlib.nullcontext():
+        if head_counter is not None:
+            # One contiguous weight slice per projection and turn, shared by every group and row range.
+            stages = [factory(head_counter, head_stride) for factory in head_stages]
+        for index in range(count):
+            if index == 1 and timing is not None:
+                timing()
+            group = HeadGroup(q_ranges[index], kv_ranges[index], mean_squares)
+            last = index == count - 1
+            if ranged_source is not None:
+                ranged.clear()
+                ranged["group"] = group
+            if split_dense is not None:
+                core = split_dense[0]
+                settings = kept[index][1] if index < len(kept) else split_dense[1].copy()
+            if index and _room is not None and len(_room[2]) > 6:
+                _room[2].append(allocator.probe_peak(device) - _room[1])
+                allocator.probe_reset(device)
+            if index < len(kept) and split_dense is None:  # regular core: both q and k have already been packed
+                value_list = [project(2, group.kv)]
+                quantized = [None, None, core.staged_quantize_v(value_list, settings)]
+                if last:
+                    release()
+                quantized[:2], kept[index] = kept[index], None
+                mask = _head_slice(attention_mask, 1, group.q)
+                if out_columns is not None:
+                    attention = torch.empty((batch, tokens, len(group.q), head_dim), dtype=dtype, device=device)
+                    gate_(core.staged_attention(attention, quantized, settings, mask), group.q)
+                    attention_list, attention, output = [stream_rows(attention, group.q)], None, out_columns
+                    append_group(attention_list)
+                    continue
+                if output is None:
+                    output = torch.empty((batch, tokens, heads, head_dim), dtype=dtype, device=device)
+                gate_(core.staged_attention(output[..., group.q.start:group.q.stop, :], quantized, settings, mask), group.q)
+                continue
+            if staged is None:
+                qkv_list = [project(0, group.q), project(1, group.kv)]
+                qkv_list.append(qkv_list[1].clone() if shared_kv else project(2, group.kv))
+                extra_list = [project(3, group.q)] if extra else None
+                if last:
+                    release()
+                if norm_v is not None:
+                    norm_v(qkv_list[2], group)
+                norm_rope(qkv_list[0], qkv_list[1], group)
+                qkv_list[1:] = [with_prefix(qkv_list[which], which, group.kv) for which in (1, 2)]
                 if kv_window is not None:
-                    window(1, key, group.kv)
+                    window(1, qkv_list[1], group.kv)
+                    window(2, qkv_list[2], group.kv)
                 if callable(attention_mask):
-                    attention_mask(None, key, group)
-                if sinks is not None:  # the mean the core subtracts from the keys, chosen here: its term is added back to the log-sum-exp
-                    sink_mean = core.prefix_mean(key)
-                    k_settings = {**k_settings, "k_mean": sink_mean}
-                if packed_key is not None:
-                    quantized[1], packed_key = packed_key[0], None
-                elif hasattr(core, "staged_quantize_k_with_v"):
-                    quantized[1] = core.staged_quantize_k_with_v([key], quantized[2], k_settings)
+                    attention_mask(None, qkv_list[1], group)
+                    mask = attention_mask(qkv_list[0], None, group)
+                    if mask is not None and token_mask:
+                        mask = mask.transpose(1, 2) if mask.ndim == 4 else mask  # callable token masks return kernel layout
                 else:
-                    quantized[1] = core.staged_quantize_k([key], k_settings)
+                    mask = _head_slice(attention_mask, 2, group.q)
+                if ratio != 1:  # preserve each unstaged backend's projection layout and arithmetic
+                    qkv_list[1:] = [tensor.repeat_interleave(ratio, dim=2) for tensor in qkv_list[1:]]
+                if sinks is not None:
+                    if mask is not None:
+                        raise ValueError("Attention sinks with a token mask need a staged core")
+                    attention, lse = attention_with_lse(qkv_list)
+                    attention = _sink_scale_(attention, lse, sink_lse[group.q.start:group.q.stop])
+                    del lse
+                elif attention_fn is None:
+                    attention = pay_attention(qkv_list, attention_mask=mask, force_attention=force_attention, recycle_q=True, softmax_scale=softmax_scale, sol3_prefix_tokens=sol3_prefix_tokens, sol3_suffix_tokens=sol3_suffix_tokens, sol_tau=sol_tau, sol_blocks=sol_blocks)
+                else:
+                    attention = attention_fn(qkv_list, group) if extra_list is None else attention_fn(qkv_list, group, extra_list)
+                gate_(attention, group.q)
+                if groups == 1:
+                    return finish(attention)
+                if out_columns is not None:
+                    attention_list, attention, output = [stream_rows(attention, group.q)], None, out_columns
+                    append_group(attention_list)
+                    continue
+                if output is None:
+                    output = attention.new_empty((batch, tokens, heads, head_dim))
+                output[..., group.q.start:group.q.stop, :].copy_(attention)
+                del attention
+                continue
+            key = project(1, group.kv) if shared_kv else None
+            quantized = [None, None, pack_value(key, group, core, settings) if staged_kqv is None else None]
+            if (sample_query is not None and fusing_k and fusing_q and batch == 1 and len(lengths) == 1
+                    and not _cross and not norm_spans_heads and kv_prefix is None and kv_window is None
+                    and linear_inputs[0] is not None and hasattr(core, "early_query_ids")):
+                ids = core.early_query_ids(settings, tokens, len(group.q), device)
+                if ids is not None:
+                    # Use the original GEMM dimensions, including LoRAs. Projecting only the pilot rows
+                    # can change a BF16 rounding and, through the fitted value decoder, the generated clip.
+                    pilot = project(0, group.q)[0].index_select(0, ids).unsqueeze(0)
+                    settings["early_q"] = sample_query(pilot, ids, core)
+                    del pilot
+            # the keys of a native prefix's passes share its mean
+            k_settings = {**settings, "k_mean": core.prefix_mean_heads(kv_prefix.k_mean, group.kv)} if native else settings
+            # k is quantized and released before q is projected: one 16-bit tensor of the group (or of all heads) at a time
+            if split_dense is not None and index < len(kept):
+                quantized[1], kept[index] = kept[index][0], None
             else:
-                quantized[1] = fused[1]
-            del key, fused
-        query = project(0, group.q)
-        if last and staged_kqv is None:
-            release()
-        fused = fused_quant(query, None, group, core, settings) if fusing_q else None
-        if fused is None:
-            norm_rope(query, None, group)
-            if staged_kqv is not None:
-                staged_kqv(0, query, group.q)
-            mask = attention_mask(query, None, group) if callable(attention_mask) else _head_slice(attention_mask, 1, group.q)
-            if sinks is not None:
-                sink_terms[:] = [_sink_lse_correction(query, sink_mean, ratio, head_dim ** -0.5), sink_lse[group.q.start:group.q.stop]]
-                del sink_mean
-            quantized[0] = core.staged_quantize_q(query, settings)
-        else:
-            mask, quantized[0] = _head_slice(attention_mask, 1, group.q), fused[0]
-        del fused
-        if staged_kqv is not None:
-            quantized[2] = pack_value(None, group, core, settings)
-            if last:
+                if not shared_kv:
+                    key = project(1, group.kv)
+                fused = fused_quant(None, key, group, core, k_settings) if fusing_k else None
+                if fused is None:
+                    norm_rope(None, key, group)
+                    packed_key = (_cached_projection(core, k_settings, kv_prefix, group.kv, key, True)
+                                  if cached and not native and not callable(attention_mask) else None)
+                    if packed_key is None:
+                        key = with_prefix(key, 1, group.kv, (core, k_settings, True))
+                        if isinstance(key, _PackedHistory):
+                            packed_key, key = key, None
+                        elif getattr(core, "joined_hnd", False) and not native:
+                            k_settings = {**k_settings, "k_mean": core.prefix_mean(key)}
+                    if staged_kqv is not None:
+                        staged_kqv(1, key, group.kv)
+                    if kv_window is not None:
+                        window(1, key, group.kv)
+                    if callable(attention_mask):
+                        attention_mask(None, key, group)
+                    if sinks is not None:  # the mean the core subtracts from the keys, chosen here: its term is added back to the log-sum-exp
+                        sink_mean = core.prefix_mean(key)
+                        k_settings = {**k_settings, "k_mean": sink_mean}
+                    if packed_key is not None:
+                        quantized[1], packed_key = packed_key[0], None
+                    elif hasattr(core, "staged_quantize_k_with_v"):
+                        quantized[1] = core.staged_quantize_k_with_v([key], quantized[2], k_settings)
+                    else:
+                        quantized[1] = core.staged_quantize_k([key], k_settings)
+                else:
+                    quantized[1] = fused[1]
+                del key, fused
+            query = project(0, group.q)
+            if last and staged_kqv is None:
                 release()
-        if groups == 1:
-            return finish(gate_(_attend_with_prefix(core, settings, query, quantized, kv_prefix, group.kv) if native else attend(query, quantized, mask), group.q))
-        if out_columns is not None:  # attended into q's storage, as all heads together are
-            if native:
-                _attend_with_prefix(core, settings, query, quantized, kv_prefix, group.kv)
+            fused = fused_quant(query, None, group, core, settings) if fusing_q else None
+            if fused is None:
+                norm_rope(query, None, group)
+                if staged_kqv is not None:
+                    staged_kqv(0, query, group.q)
+                mask = attention_mask(query, None, group) if callable(attention_mask) else _head_slice(attention_mask, 1, group.q)
+                if sinks is not None:
+                    sink_terms[:] = [_sink_lse_correction(query, sink_mean, ratio, head_dim ** -0.5), sink_lse[group.q.start:group.q.stop]]
+                    del sink_mean
+                quantized[0] = core.staged_quantize_q(query, settings)
             else:
-                attend(query, quantized, mask)
-            gate_(query, group.q)
-            query_list, query, output = [stream_rows(query, group.q)], None, out_columns
-            out_columns.append(query_list)
-            continue
-        if output is None:
-            output = query.new_empty((batch, tokens, heads, head_dim))
-        if native:
-            _attend_with_prefix(core, settings, output[..., group.q.start:group.q.stop, :], quantized, kv_prefix, group.kv)
-        else:
-            attend(output[..., group.q.start:group.q.stop, :], quantized, mask)
-        gate_(output[..., group.q.start:group.q.stop, :], group.q)
-        del query
+                mask, quantized[0] = _head_slice(attention_mask, 1, group.q), fused[0]
+            del fused
+            if staged_kqv is not None:
+                quantized[2] = pack_value(None, group, core, settings)
+                if last:
+                    release()
+            if groups == 1:
+                return finish(gate_(_attend_with_prefix(core, settings, query, quantized, kv_prefix, group.kv) if native else attend(query, quantized, mask), group.q))
+            if out_columns is not None:  # attended into q's storage, as all heads together are
+                if native:
+                    _attend_with_prefix(core, settings, query, quantized, kv_prefix, group.kv)
+                else:
+                    attend(query, quantized, mask)
+                gate_(query, group.q)
+                query_list, query, output = [stream_rows(query, group.q)], None, out_columns
+                append_group(query_list)
+                continue
+            if output is None:
+                output = query.new_empty((batch, tokens, heads, head_dim))
+            if native:
+                _attend_with_prefix(core, settings, output[..., group.q.start:group.q.stop, :], quantized, kv_prefix, group.kv)
+            else:
+                attend(output[..., group.q.start:group.q.stop, :], quantized, mask)
+            gate_(output[..., group.q.start:group.q.stop, :], group.q)
+            del query
+    if head_counter is not None:
+        stages = None
+        columns.done = groups * group_width
     return finish(output)
 
 

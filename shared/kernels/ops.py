@@ -163,6 +163,16 @@ def norm_modulate_rows(x, norm, shift, scale, segments, shape=None, dtype=None):
     fused = _fused_norm(norm, x.dtype) if dtype in (None, x.dtype) else None
     if fused is not None:
         source.fill_prepared, source.fill_prepared_at = row_fills(x, fused[0], fused[1], scale, shift, segments, fused[2])
+        if shape is not None and scale is not None and x.dim() == 2 and x.is_contiguous():
+            # A factorized projection prepares its own input from the original 16-bit modulation.
+            # Only loop ranges wholly inside a single modulation span. Keep norm and rounding unchanged.
+            def fill_at(first, step, count):
+                from .row_loop_triton import copy_rows_at
+                end = first + (x.shape[0] - first - count) // step * step + count
+                for start, stop, row in segments:
+                    if start <= first and end <= stop:
+                        return lambda counter: norm_modulate([copy_rows_at(x, counter, first, step, count)], norm, shift, scale, [(0, count, row)])
+            source.fill_at = fill_at
     return source
 
 
@@ -1255,6 +1265,17 @@ def paired_rope_(x, cosine, sine, scratch=None, *, interleaved=False):
     first.mul_(cosine).addcmul_(second, sine, value=-1)
     second.mul_(cosine).addcmul_(scratch, sine)
     return x
+
+
+def paired_qk_rope_(x, cosine, sine):
+    """Interleaved rotation of adjacent Q/K heads in B,T,H,D order, rounding the cosine product to the projection dtype."""
+    cosine, sine = cosine.to(x), sine.to(x)
+    if (_qk_quant is not None and cuda_inference(x) and x.size(-1) == 64 and x.stride(-1) == 1
+            and cosine.shape == sine.shape == (x.size(1), x.size(-1) // 2)
+            and choose("Paired Q/K RoPE", owned_triton=True)):
+        _qk_quant.paired_qk_(x, cosine, sine)
+    else:
+        paired_rope_(x, cosine[:, None], sine[:, None], interleaved=True)
 
 
 def interleaved_rope(x_list, freqs):

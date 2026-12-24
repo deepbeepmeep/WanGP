@@ -195,8 +195,8 @@ def unload_models_from_ram(state, *, server_config, any_GPU_process_running, rel
         if any_GPU_process_running(state, "configuration"):
             gr.Info(f"Unable to unload {unload_targets} while GPU resources are allocated.")
             return
-        if deepy_available(server_config):
-            release_deepy_vram(state, clear_session_state=False, discard_runtime_snapshot=True)
+        if deepy_available(server_config) or state.get("assistant_session") is not None:
+            release_deepy_vram(state, clear_session_state=False, discard_runtime_snapshot=True, discard_checkpoints=True)
         if "Prompt Enhancer" in unload_targets:
             reset_prompt_enhancer()
             reset_prompt_enhancer_if_requested()

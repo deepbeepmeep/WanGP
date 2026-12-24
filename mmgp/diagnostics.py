@@ -331,7 +331,7 @@ def _python_holders(floor=MiB):
     return lines, total
 
 
-def report(label=""):
+def report(label="", *, vram_report=None):
     """The diagnostics since the last report, as Markdown lines, and the short lines worth printing (flags); the events start again."""
     from . import allocator
     global _since
@@ -339,11 +339,14 @@ def report(label=""):
     lines, flags = [f"# Offload diagnostics{(' - ' + label) if label else ''}", "", f"{now - _since:.1f} s since the previous report (load and generation)."], []
     _since = now
     if allocator.active == "vmm":
+        from .allocator import debug
+        from .allocator.idle_graphs import describe
         _set_baseline()
         stats = allocator.stats()
         delta = stats["allocated"] - (_baseline or 0)
         lines.append(f"VRAM allocated now {stats['allocated'] / MiB:.1f} MiB, {delta / MiB:+.1f} MiB against the start of the diagnostics "
                      f"(reserved {stats['reserved'] / MiB:.1f} MiB, graph pools {stats['graph_pools'] / MiB:.1f} MiB).")
+        idle_graphs = debug.graph_overlap() if vram_report is None else vram_report.get("idle_graphs")
         from . import offload
         loaded = [f"{model_id}{' (parked)' if manager.parked else ''}" for manager in list(offload._managers) if manager.models is not None for model_id in manager.active_models_ids]
         if loaded:  # a model kept loaded for the next task (no_model_swap, parking): its weights and graphs count, not a leak
@@ -360,6 +363,10 @@ def report(label=""):
                                                                                        ": held by no Python tensor (a library's or kernel's own buffer)"))
             lines += [f"- {delta / MiB:.1f} MiB still allocated after the release; Python tensors on the GPU ({total / MiB:.1f} MiB):"] + [f"  - {line}" for line in held]
         lines.append("")
+        if idle_graphs is not None:
+            details, alerts = describe(idle_graphs)
+            lines += details or ["No qualifying eager overlap at the recorded CUDA graph memory peaks.", ""]
+            flags += alerts
     by_model = collections.defaultdict(lambda: collections.defaultdict(list))
     for (model, kind, detail), count in _events.items():
         by_model[model][kind].append((count, detail))

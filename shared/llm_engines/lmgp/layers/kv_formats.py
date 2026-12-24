@@ -158,7 +158,8 @@ Q8 = FORMATS["q8"]
 
 # config values of the body (keys, values) and of the exact overlays (sink pages, recent tokens)
 BODY_PRESETS = {"int8": ("q8", "q8"), "q6": ("q6_0", "q6_0"), "int8_q4": ("q8", "q4_0"), "q6_q4": ("q6_0", "q4_0"), "q4_1": ("q4_1", "q4_1"), "q4": ("q4_0", "q4_0")}
-EXACT_PRESETS = {"s1r1024": (1, 1024), "s1r256": (1, 256), "s0r1024": (0, 1024), "s0r0": (0, 0)}
+EXACT_PRESETS = {"s1r1024": (1, 1024), "s1r1024e": (1, 1024), "s1r256": (1, 256), "s0r1024": (0, 1024), "s0r0": (0, 0)}
+REWIND_WINDOWS = {"s1r1024e"}  # Deepy's rewind points keep their exact overlay (KVCacheLayout.rewind_windows): a rewind continues as the conversation did
 DEFAULT_EXACT = "s1r1024"
 
 
@@ -171,6 +172,7 @@ class KVCacheLayout:
     sink_pages: int
     recent_tokens: int
     ring_slots: int = 0  # rows of the ring: recent_tokens, or twice as many for a model whose attention starts each row's exact range at the row's own position (with_row_rings)
+    rewind_windows: bool = False  # REWIND_WINDOWS: Deepy's rewind points keep the overlay (RAM), restored at a rewind instead of refilled from the body
 
     @property
     def slots(self) -> int:
@@ -234,7 +236,7 @@ def parse_layout(value: str) -> KVCacheLayout:
         raise ValueError(f"Unknown KV cache exact-token preset {exact!r}; expected one of {', '.join(EXACT_PRESETS)}.")
     sink_pages, recent = EXACT_PRESETS[exact]
     assert recent == 0 or (recent & (recent - 1) == 0 and recent % TILE == 0), "the ring size must be a power of two multiple of 32"
-    return KVCacheLayout(body, exact, k, v, sink_pages, recent)
+    return KVCacheLayout(body, exact, k, v, sink_pages, recent, rewind_windows=exact in REWIND_WINDOWS)
 
 
 def paged_kv_bytes(layers: int, kv_heads: int, head_dim: int, tokens: int, layout: str | KVCacheLayout | None = None, page_size: int = 256,

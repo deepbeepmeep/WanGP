@@ -377,6 +377,18 @@ class Qwen4Format(ChatFormat):
     of its own, without <tool_response>."""
     name = "qwen4"
 
+    def render_messages(self, tokenizer, messages, tools, add_generation_prompt, thinking_enabled):
+        # Its template writes <think> + reasoning_content + </think> before every assistant content: a turn kept with its reasoning as a leading <think> block of the
+        # content (Deepy's history) gives that block as reasoning_content, as the model wrote it, instead of an empty <think></think> followed by a second block.
+        messages = [self._reasoning_apart(message) for message in messages]
+        return super().render_messages(tokenizer, messages, tools, add_generation_prompt, thinking_enabled)
+
+    @staticmethod
+    def _reasoning_apart(message):
+        content = message.get("content")
+        match = _THINK_BLOCK_RE.match(content) if message.get("role") == "assistant" and isinstance(content, str) and "reasoning_content" not in message else None
+        return message if match is None else {**message, "reasoning_content": match.group(1), "content": content[match.end():]}
+
     def render_prompt(self, tokenizer, messages, thinking_enabled):
         return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=bool(thinking_enabled))  # it ends where the model writes
 

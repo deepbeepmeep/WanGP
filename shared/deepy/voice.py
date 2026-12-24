@@ -53,15 +53,15 @@ async def save_upload(upload: UploadFile, directory: Path, *, limit: int, extens
         await upload.close()
 
 
-def transcribe_recording(path, *, service, language=None, prepared_model=None, check_cancelled=lambda: None, report_status=lambda value: None):
+def transcribe_recording(path, *, service, language=None, browser=None, model_name=None, prepared_model=None, check_cancelled=lambda: None, report_status=lambda value: None):
     import torch
-    from shared.deepy.assets import whisper_model_name
+    from shared.deepy.assets import live_voice_model_name
     from shared.deepy.transcription import transcribe_media
     from shared.utils.process_locks import try_acquire_GPU_ressources, release_GPU_ressources
 
     with _voice_lock:
         check_cancelled()
-        mode, model_name = voice_mode(service._deps.get_server_config()), whisper_model_name(service._deps.get_server_config())
+        mode, model_name = voice_mode(service._deps.get_server_config()), model_name or live_voice_model_name(service._deps.get_server_config(), language, browser)
         if mode == "disabled":
             raise HTTPException(403, "Microphone transcription is disabled in Configuration.")
         cuda_available = torch.cuda.is_available()
@@ -86,26 +86,27 @@ def transcribe_recording(path, *, service, language=None, prepared_model=None, c
                 time.sleep(.1)
         try:
             report_status("transcribing")
-            print(f"[Voice] Whisper {model_name}: {device.upper()}; mode={mode}; language={language or 'Auto'}; GPU wait={time.perf_counter() - waiting:.2f}s.", flush=True)
-            prepared = {} if prepared_model is None else {"prepared_model": prepared_model, "check_cancelled": check_cancelled}
+            print(f"[Voice] {model_name}: {device.upper()}; mode={mode}; language={language or 'Auto'}; GPU wait={time.perf_counter() - waiting:.2f}s.", flush=True)
             check_cancelled()
-            return transcribe_media(str(path), timestamp_type="none", device=device, model_name=model_name, language=language, **prepared)["text"]
+            return transcribe_media(str(path), timestamp_type="none", device=device, model_name=model_name, language=language, prepared_model=prepared_model, check_cancelled=check_cancelled)["text"]
         finally:
             if device == "cuda":
                 release_GPU_ressources(service._state, "deepy_voice")
 
 
 class RecordingPreparation:
-    """One bounded, cancellable CPU preload shared by both browser interfaces."""
-    def __init__(self, recording_id, service):
-        self.id, self.service = recording_id, service
+    """The transcriber made ready while the user speaks, for both browser interfaces: the shared one of the GPU, or one for this recording on the
+    CPU. Bounded and cancellable."""
+    def __init__(self, recording_id, service, language, browser=None):
+        from shared.deepy.assets import live_voice_model_name
+        self.id, self.service, self.language = recording_id, service, language
+        self.model_name = live_voice_model_name(service._deps.get_server_config(), language, browser)
         self.cancelled = threading.Event()
         self.audio_ready = threading.Event()
         self.ready = threading.Event()
         self.done = threading.Event()
         self.created = time.monotonic()
         self.path = None
-        self.language = None
         self.text = ""
         self.error = ""
         self.submitted = False
@@ -122,15 +123,18 @@ class RecordingPreparation:
             raise InterruptedError("Voice recording cancelled.")
 
     def run(self):
-        from shared.deepy.assets import whisper_model_name
-        from shared.deepy.transcription import load_whisper
+        from shared.deepy.transcribers import shared_transcriber
+        from shared.deepy.transcription import load_transcriber
         import torch
         try:
             while not _voice_lock.acquire(timeout=.1):
                 self.check_cancelled()
             try:
                 self.check_cancelled()
-                self.model.append(load_whisper(whisper_model_name(), torch.device("cpu"), check_cancelled=self.check_cancelled))
+                if torch.cuda.is_available() and voice_mode(self.service._deps.get_server_config()) != "cpu":
+                    shared_transcriber(self.model_name, self.check_cancelled)
+                else:
+                    self.model.append(load_transcriber(self.model_name, torch.device("cpu"), check_cancelled=self.check_cancelled))
                 self.status = "ready"
                 self.ready.set()
             finally:
@@ -138,7 +142,7 @@ class RecordingPreparation:
             while not self.audio_ready.wait(.1):
                 self.check_cancelled()
             self.check_cancelled()
-            self.text = transcribe_recording(self.path, service=self.service, language=self.language, prepared_model=self.model, check_cancelled=self.check_cancelled, report_status=self.report_status)
+            self.text = transcribe_recording(self.path, service=self.service, language=self.language, model_name=self.model_name, prepared_model=self.model, check_cancelled=self.check_cancelled, report_status=self.report_status)
         except InterruptedError:
             self.error = "Voice recording cancelled."
         except Exception as exc:
@@ -159,6 +163,7 @@ class RecordingPreparation:
 def mount_voice_routes(app, *, get_service, dependencies=None, language=None):
     from fastapi import File
     from starlette.concurrency import run_in_threadpool
+    from shared.deepy.assets import browser_language
 
     def recording_language():
         configured = get_service()._deps.get_server_config().get(DEEPY_VOICE_LANGUAGE_KEY, "auto")
@@ -166,14 +171,13 @@ def mount_voice_routes(app, *, get_service, dependencies=None, language=None):
         return None if value == "auto" else value
 
     @app.get("/deepy_api/voice", dependencies=dependencies or [])
-    def voice_status():
-        from shared.deepy.transcription import _whisper_medium_files_present
-        from shared.deepy.assets import whisper_download_def, whisper_model_name
-        from shared.utils import files_locator
+    def voice_status(request: Request):
+        from shared.deepy.transcription import model_files_present
+        from shared.deepy.assets import live_voice_model_name, transcriber_download_def
 
-        model = whisper_model_name(get_service()._deps.get_server_config())
-        directory = files_locator.locate_folder(whisper_download_def(model)["sourceFolderList"][0], error_if_none=False)
-        return {"download_required": not _whisper_medium_files_present(Path(directory) if directory else None), "model": model, "language": recording_language(), "mode": voice_mode(get_service()._deps.get_server_config())}
+        language = recording_language()
+        model = live_voice_model_name(get_service()._deps.get_server_config(), language, browser_language(request.headers.get("accept-language")))
+        return {"download_required": not model_files_present(transcriber_download_def(model)), "model": model, "language": language, "mode": voice_mode(get_service()._deps.get_server_config())}
 
     @app.post("/deepy_api/voice/{recording_id}/prepare", dependencies=dependencies or [])
     async def prepare(recording_id: uuid.UUID, request: Request):
@@ -184,7 +188,7 @@ def mount_voice_routes(app, *, get_service, dependencies=None, language=None):
         with _preparations_lock:
             if _preparations:
                 raise HTTPException(409, "Another voice recording is being prepared or transcribed. Please wait.")
-            job = RecordingPreparation(key, service)
+            job = RecordingPreparation(key, service, recording_language(), browser_language(request.headers.get("accept-language")))
             _preparations[key] = job
             threading.Thread(target=job.run, name="wangp-voice-prepare", daemon=True).start()
         try:
@@ -234,7 +238,6 @@ def mount_voice_routes(app, *, get_service, dependencies=None, language=None):
                 if job.done.is_set():
                     path.unlink(missing_ok=True)
                     raise HTTPException(410, job.error or "Voice preparation ended.")
-                job.language = recording_language()
                 job.path = path
                 job.audio_ready.set()
             while not job.done.is_set():
@@ -249,14 +252,14 @@ def mount_voice_routes(app, *, get_service, dependencies=None, language=None):
             raise
 
     @app.post("/deepy_api/transcribe", dependencies=dependencies or [])
-    async def transcribe(file: UploadFile = File(...)):
+    async def transcribe(request: Request, file: UploadFile = File(...)):
         if voice_mode(get_service()._deps.get_server_config()) == "disabled":
             await file.close()
             raise HTTPException(403, "Microphone transcription is disabled in Configuration.")
         directory = Path(tempfile.gettempdir()) / "wangp" / "deepy_voice"
         path = await save_upload(file, directory, limit=VOICE_LIMIT, extensions={".webm", ".mp4", ".m4a", ".wav", ".ogg", ".mp3", ".flac"})
         try:
-            text = await run_in_threadpool(transcribe_recording, path, service=get_service(), language=recording_language())
+            text = await run_in_threadpool(transcribe_recording, path, service=get_service(), language=recording_language(), browser=browser_language(request.headers.get("accept-language")))
             return {"text": text}
         except HTTPException:
             raise

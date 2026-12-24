@@ -2,14 +2,18 @@
 """One persistent Deepy service shared by Gradio and the standalone browser client."""
 from __future__ import annotations
 
+import contextlib
 import json
+import socket
 import threading
+import time
 import traceback
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace
 
-from shared.deepy import plugin_jobs
+from shared.deepy import plugin_jobs, publications, scheduler
+from shared.deepy.config import DEEPY_ENABLED_KEY, DEEPY_TYPE_DEFAULT, DEEPY_TYPE_KEY, DEEPY_TYPE_PRIME, deepy_mode_from_config
 from shared.deepy.drivers import GradioGallery
 from shared.deepy.runtime import GenerationRuntime
 from shared.deepy.service import DeepyService
@@ -85,6 +89,8 @@ class HybridService(DeepyService):
         self._host_worker.start()
         self.host_changed()
         plugin_jobs.attach_service(self)
+        publications.on_change(self.publications_changed)
+        self.web_address = lambda: ''  # where another device can open this server, set at launch
 
     def record_model_form(self, model_type, settings):
         snapshot = deepcopy(settings)
@@ -99,6 +105,15 @@ class HybridService(DeepyService):
     def host_changed(self):
         self._host_changes.set()
         self._host_dirty.set()
+
+    def publications_view(self):
+        """How many are unread, None when Deepy Prime is not the one in use: open pages then hide their button."""
+        config = self._deps.get_server_config()
+        prime = deepy_mode_from_config(config.get(DEEPY_ENABLED_KEY, 0), config.get(DEEPY_TYPE_KEY, DEEPY_TYPE_DEFAULT)) == DEEPY_TYPE_PRIME
+        return publications.library().unread() if prime else None
+
+    def publications_changed(self):
+        self.publish('publications', self.publications_view())
 
     def generation_state_changed(self):
         self._host_changes.set()
@@ -141,7 +156,10 @@ class HybridService(DeepyService):
             task = gen.get('api_active_queue_task')
             model_name = self._task_label(task) if active and task is not None else self._model_label()
             html = None if gen.get('model_preloading') else progress.render(active=active, aborting=aborting, hold_complete=True, model_name=model_name)
-            view = {'html': html, 'pending': pending, 'paused': paused}
+            if html is not None and gen.get('queue_stopped'):  # between two tasks, for a scheduled Deepy run
+                html += '<button type="button" class="wangp-stop-run" onclick="window.WanGPStopScheduledRun?.()">Stop This Run</button>'
+            busy = self.generation_running or active or bool(gen.get('model_preloading') or gen.get('process_status'))
+            view = {'html': html, 'pending': pending, 'paused': paused, 'busy': busy}
             current = None if self._progress_event is None else {**self._progress_event, 'description': progress.description, 'aborting': aborting, 'html': progress.render(compact=True, aborting=aborting, hold_complete=True)}
             if current != self._progress:
                 self._progress = current
@@ -244,6 +262,7 @@ class HybridService(DeepyService):
         result['host_view'] = self.host_view()
         result['forms'] = self.forms.revisions()
         result['generation_state'] = self.generation_view()
+        result['publications'] = self.publications_view()
         return result
 
     def command(self, command, data=None):
@@ -279,6 +298,8 @@ class HybridService(DeepyService):
     def start_generation(self):
         with self._mutation_lock:
             if self._queue_worker is None and self._state['gen']['queue']:
+                if self._plugin_job is None:
+                    self.user_generation_at = time.monotonic()
                 self._queue_worker = threading.Thread(target=self._run_generation, name='WanGP generation service', daemon=True)
                 self._queue_worker.start()
             return self._queue_worker
@@ -355,7 +376,7 @@ class HybridService(DeepyService):
     def _process_inline_queue(self, payload=None):
         self._deps.load_queue_action(None, self._state, SimpleNamespace(target=1))
         worker = self.start_generation()
-        if worker is not None:
+        if worker is not None and not (self._plugin_job is not None and self._plugin_job.beside_generation):  # such a job follows its own task: the queue may be waiting for it
             worker.join()
 
     def gradio_generation(self):
@@ -384,7 +405,9 @@ class HybridService(DeepyService):
         return (gr.update(),) * (3 + 3 * len(STRIP_SOURCES) + 6)
 
     def close(self):
+        scheduler.stop(self)
         plugin_jobs.detach_service(self)
+        publications.off_change(self.publications_changed)
         super().close()
         self._host_dirty.set()
         if threading.current_thread() is not self._host_worker:
@@ -414,6 +437,18 @@ class HybridService(DeepyService):
             self.close()
 
 
+def network_address(host, port, cert):
+    """The server's address for other devices of the network, "" when it only answers this PC."""
+    if host in ('localhost', '::1') or host.startswith('127.'):
+        return ''
+    if host in ('0.0.0.0', '::'):
+        with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(('192.0.2.1', 9))  # nothing is sent: it only chooses the network card
+            return f'{"https" if cert else "http"}://{probe.getsockname()[0]}:{port}'
+        return ''
+    return f'{"https" if cert else "http"}://{host}:{port}'
+
+
 def launch_gradio(demo, service, args, **kwargs):
     """Use Gradio's supported lifespan hook to mount the shared Web application."""
     from shared.deepy.server import server_options
@@ -426,6 +461,7 @@ def launch_gradio(demo, service, args, **kwargs):
     if args.mcp_webui is None:
         args.mcp_webui = service._deps.get_server_config().get('mcp_webui', False)
     host, port, cert, key, https_port, auth = server_options(args)
+    service.web_address = lambda: auth.public_url or demo.share_url or network_address(host, https_port or port, cert)
     print("WanGP web authentication disabled." if auth.gate is None else "WanGP web authentication enabled.")
     scheme = 'https' if cert and https_port is None else 'http'
     print(f"Deepy Web app: {scheme}://{host}:{port}/deepy/")
@@ -440,7 +476,9 @@ def launch_gradio(demo, service, args, **kwargs):
         app.startup_events_triggered = True
         base_url = auth.public_url or f'{"https" if cert else "http"}://{host}:{https_port or port}'
         async with service.lifespan(app, base_url=base_url, auth=auth, voice_language=args.deepy_voice_language, https_port=https_port):
-            # Agents start after the saved queue has been restored.
+            # Agents and scheduled jobs start after the saved queue has been restored.
+            if not args.no_deepy_scheduler:
+                scheduler.start(service)
             if args.mcp_webui:
                 threading.Thread(target=mcp_server.run, name='WanGP MCP server', daemon=True).start()
             yield

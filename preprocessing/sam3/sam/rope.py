@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 # pyre-unsafe
 
@@ -12,7 +13,6 @@ Adapted from:
 from typing import Optional
 
 import torch
-from einops import rearrange, repeat
 from torch import broadcast_tensors, nn
 
 
@@ -56,6 +56,10 @@ def compute_axial_cis_real(
     offset: int = 0,
     device=None,
 ):
+    if device is None and torch.empty(0).is_meta:
+        # _refresh_rope_buffers_ builds the real tables once on CPU after loading.
+        shape = (end_x * end_y, 2 * (dim // 4))
+        return tuple(torch.empty(shape, dtype=torch.float32, device="meta") for _ in range(2))
     freqs_x = 1.0 / (
         theta ** (torch.arange(0, dim, 4, device=device)[: (dim // 4)].float() / dim)
     )
@@ -155,10 +159,8 @@ def broadcat(tensors, dim=-1):
 
 
 def rotate_half(x: torch.Tensor):
-    x = rearrange(x, "... (d r) -> ... d r", r=2)
-    x1, x2 = x.unbind(dim=-1)
-    x = torch.stack((-x2, x1), dim=-1)
-    return rearrange(x, "... d r -> ... (d r)")
+    x1, x2 = x.unflatten(-1, (-1, 2)).unbind(-1)
+    return torch.stack((-x2, x1), dim=-1).flatten(-2)
 
 
 class VisionRotaryEmbeddingVE(nn.Module):
@@ -182,7 +184,7 @@ class VisionRotaryEmbeddingVE(nn.Module):
         t = torch.arange(seq_len) * scale + offset
 
         freqs = torch.einsum("..., f -> ... f", t, freqs)
-        freqs = repeat(freqs, "... n -> ... (n r)", r=2)
+        freqs = freqs.repeat_interleave(2, dim=-1)
 
         freqs = broadcat((freqs[None, :, :], freqs[:, None, :]), dim=-1)
         freqs_cos = freqs.cos().view(-1, freqs.shape[-1])

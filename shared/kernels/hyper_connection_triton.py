@@ -365,13 +365,17 @@ def _ngram_gate_kernel(STATE, KEY, VALUE, NORM_QUERY, NORM_KEY, NORM_CONV, GATED
     tl.store(NORMALIZED + base, normalized, mask=mask)
 
 
+def _ngram_gate_into(state, key, value, norm_query, norm_key, norm_conv, eps, streams, hidden, gated, normalized, flag):
+    tokens = state.shape[0]
+    _ngram_gate_kernel[(tokens, streams)](state, key, value, norm_query, norm_key, norm_conv, gated, normalized, eps, hidden, streams, triton.next_power_of_2(hidden), PDL=flag, num_warps=8, launch_pdl=flag)
+
+
 def ngram_gate(state, key, value, norm_query, norm_key, norm_conv, eps, streams, hidden):
     """(gated, normalized), float32 [tokens, streams * hidden], of state [tokens, streams * hidden], key [tokens, streams * hidden] and value [tokens, hidden] (any float dtypes, contiguous)."""
     tokens = state.shape[0]
     gated = torch.empty(tokens, streams * hidden, dtype=torch.float32, device=state.device)
     normalized = torch.empty_like(gated)
-    flag = pdl.enabled(state.device)
-    _ngram_gate_kernel[(tokens, streams)](state, key, value, norm_query, norm_key, norm_conv, gated, normalized, eps, hidden, streams, triton.next_power_of_2(hidden), PDL=flag, num_warps=8, launch_pdl=flag)
+    _ngram_gate_into(state, key, value, norm_query, norm_key, norm_conv, eps, streams, hidden, gated, normalized, pdl.enabled(state.device))
     return gated, normalized
 
 
@@ -709,11 +713,12 @@ def launch_plan(down, up, inject, streams, hidden, device):
 from shared.kernels import pdl  # noqa: E402  (after the kernels: their source lines stay where Triton's cache keys saw them)
 
 
-@triton.jit(do_not_specialize=("T",))
-def _ngram_conv_kernel(STATE, GATED, NORMALIZED, RING, CONV, SEQUENCE, OUT, T, WIDTH: tl.constexpr, TAPS: tl.constexpr, DILATION: tl.constexpr, SLOTS: tl.constexpr, BLOCK: tl.constexpr):
+@triton.jit
+def _ngram_conv_kernel(STATE, GATED, NORMALIZED, RING, CONV, SEQUENCE, OUT, WIDTH: tl.constexpr, TAPS: tl.constexpr, DILATION: tl.constexpr,
+                       SLOTS: tl.constexpr, BLOCK: tl.constexpr, FRESH: tl.constexpr, WRITE_RING: tl.constexpr):
     """A block of columns of a token of the n-gram layer: out = state + gated + silu(the dilated convolution of the normalized rows, those of the pass and before them
-    those the ring keeps by position), and the token's normalized row into the ring."""
-    block, token = tl.program_id(0), tl.program_id(1)
+    those the ring keeps by position). Write the ring here only when its input and output slots are disjoint."""
+    block, token = tl.program_id(0) % (WIDTH // BLOCK), tl.program_id(0) // (WIDTH // BLOCK)
     columns = block * BLOCK + tl.arange(0, BLOCK)
     first = tl.load(SEQUENCE).to(tl.int32)
     tapped = tl.zeros((BLOCK,), tl.float32)
@@ -721,24 +726,58 @@ def _ngram_conv_kernel(STATE, GATED, NORMALIZED, RING, CONV, SEQUENCE, OUT, T, W
         source = token - (TAPS - 1 - tap) * DILATION
         if source >= 0:
             value = tl.load(NORMALIZED + source * WIDTH + columns).to(tl.float32)
+        elif FRESH:
+            value = tl.zeros((BLOCK,), tl.float32)
         else:
             value = tl.load(RING + (((first + source) % SLOTS + SLOTS) % SLOTS) * WIDTH + columns).to(tl.float32)
         term = libdevice.mul_rn(value, tl.load(CONV + columns * TAPS + tap).to(tl.float32))  # each product rounded before the sums, as PyTorch's (never contracted)
         tapped = term if tap == 0 else tapped + term
-    own = tl.load(NORMALIZED + token * WIDTH + columns)
     out = tl.load(STATE + token * WIDTH + columns).to(tl.float32) + tl.load(GATED + token * WIDTH + columns).to(tl.float32) + tl.div_rn(tapped, 1.0 + libdevice.exp(-tapped))
     tl.store(OUT + token * WIDTH + columns, out)
-    tl.store(RING + (tl.load(SEQUENCE + token).to(tl.int32) % SLOTS) * WIDTH + columns, own)
+    if WRITE_RING:
+        own = tl.load(NORMALIZED + token * WIDTH + columns)
+        tl.store(RING + (tl.load(SEQUENCE + token).to(tl.int32) % SLOTS) * WIDTH + columns, own)
 
 
-def ngram_conv(state, gated, normalized, ring, conv, sequence, dilation):
-    """The n-gram layer after its gate, for a short pass: float32 [tokens, width] = state + gated + silu(taps), the taps being the dilated convolution (conv float32
-    [width, taps], tap t reading the row (taps - 1 - t) * dilation positions back) over normalized [tokens, width] and, before the pass, the rows ring [slots, width] keeps
-    by position (sequence: the tokens' positions, consecutive); the pass's normalized rows then take their places in the ring. The rows read and written are different
-    ones as long as tokens + (taps - 1) * dilation <= slots (the caller's condition)."""
+def ngram_conv(state, gated, normalized, ring, conv, sequence, dilation, *, fresh=False, reuse_gated=False):
+    """state + gated + silu(dilated convolution of normalized), float32 [tokens, width] at consecutive positions.
+    Before the pass, read zeros for a fresh prompt or the preceding rows from the ring. With reuse_gated the output replaces gated in place."""
     tokens, width = state.shape
     block = min(512, width & -width)
-    out = torch.empty(tokens, width, dtype=torch.float32, device=state.device)
-    _ngram_conv_kernel[(width // block, tokens)](state, gated, normalized, ring, conv, sequence, out, tokens, width, conv.shape[1], dilation, ring.shape[0], block, num_warps=4, enable_fp_fusion=False)
-    torch.autograd.graph.increment_version(ring)
+    slots, taps = ring.shape[0], conv.shape[1]
+    write_ring = tokens + (taps - 1) * dilation <= slots
+    out = gated if reuse_gated else torch.empty(tokens, width, dtype=torch.float32, device=state.device)
+    _ngram_conv_kernel[(tokens * (width // block),)](state, gated, normalized, ring, conv, sequence, out, width, taps, dilation, slots, block,
+                                                    fresh, write_ring, num_warps=4, enable_fp_fusion=False)
+    if reuse_gated:
+        torch.autograd.graph.increment_version(out)
+    if write_ring:
+        torch.autograd.graph.increment_version(ring)
+    else:
+        # A long pass can wrap many times. Finish every read of the old history before writing each slot at most once.
+        ring.index_copy_(0, sequence[-slots:] % slots, normalized[-slots:])
+    return out
+
+
+# Keep at most 24 MiB of normalized rows at width 8,192. Short prompts cost less in one launch.
+NGRAM_PREFILL_MIN = 2048
+_NGRAM_TILE_ROWS = 768
+
+
+def ngram_prefill(state, key, value, norm_query, norm_key, norm_conv, eps, streams, hidden, ring, conv, sequence, dilation, *, fresh):
+    """FP32 residual, contiguous inputs and consecutive positions. Write the gate into its final output rows
+    and consume it there. Each tile reads its left context from the ring updated by the preceding tile."""
+    tokens, width = state.shape
+    out = torch.empty_like(state)
+    # Balance the tiles so a short tail never pays for a full pair of launches.
+    tiles = max(1, triton.cdiv(tokens, _NGRAM_TILE_ROWS))
+    rows = triton.cdiv(tokens, tiles)
+    scratch = out.new_empty((rows, width))
+    flag = pdl.enabled(state.device)
+    for start in range(0, tokens, rows):
+        span = slice(start, start + rows)
+        x, gated = state[span], out[span]
+        normalized = scratch[:x.shape[0]]
+        _ngram_gate_into(x, key[span], value[span], norm_query, norm_key, norm_conv, eps, streams, hidden, gated, normalized, flag)
+        ngram_conv(x, gated, normalized, ring, conv, sequence[span], dilation, fresh=fresh and start == 0, reuse_gated=True)
     return out

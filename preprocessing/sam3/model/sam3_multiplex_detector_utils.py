@@ -1,3 +1,4 @@
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 import logging
 
 import numpy as np
@@ -313,31 +314,13 @@ def generic_nms_cpu(
 def generic_nms_mask(
     ious: torch.Tensor, scores: torch.Tensor, is_valid: torch.Tensor, iou_threshold=0.5
 ) -> torch.Tensor:
-    """
-    A generic version of `torchvision.ops.nms` that takes a pairwise IoU matrix. (CPU implementation
-    using vectorized operations similar to nms_masks_kernel)
-    """
-    # Sort by score descending
+    """Suppress a mask if any higher-ranked mask overlaps it above the threshold."""
     order = scores.argsort(descending=True)
-
-    # Reorder IoU matrix according to sorted scores
-    ious_sorted = ious[order][:, order]
-
-    # Create threshold mask
-    threshold_mask = ious_sorted > iou_threshold
-
-    # Initialize keep mask
-    # keep = torch.ones(len(scores), device=ious.device, dtype=torch.bool)
-    keep = is_valid[order]
-
-    # Upper triangular mask to avoid double processing
-    tr = torch.triu(torch.ones_like(threshold_mask), diagonal=1)
-
-    # Vectorized NMS
-    for i in range(len(scores)):
-        # Suppress all boxes that have high IoU with current box
-        m = threshold_mask[i]
-        keep = torch.where(m & tr[i], torch.zeros_like(keep), keep)
+    overlaps = ious[order[:, None], order[None, :]] > iou_threshold
+    # This path tests every higher rank, including suppressed rows. Reduce
+    # those comparisons together instead of launching kernels per detection.
+    suppressed = torch.triu(overlaps, diagonal=1).any(dim=0)
+    keep = is_valid[order] & ~suppressed
 
     # Return keep mask in original order
     original_keep = torch.zeros_like(keep)

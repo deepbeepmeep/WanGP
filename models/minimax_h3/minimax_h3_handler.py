@@ -26,9 +26,10 @@ from .excerpts import H3_AUDIO_EXCERPTS_SETTING, H3_EXCERPT_SETTINGS, H3_VIDEO_E
 from .reference_compression import (H3_REFERENCE_COMPRESSION, H3_REFERENCE_COMPRESSION_SETTING, H3_REFERENCE_LORA_FILE, H3_REFERENCE_LORA_KEY,
                                     reference_compression_drop)
 from .constants import (H3_AUDIO_REFINEMENT_SETTING, H3_CONTROL_LATENT_CONTINUATION, H3_MASK_MODE_DEFAULT, H3_MASK_MODE_GROUPED_ROWS,
-                        H3_MASK_MODE_SHARED_TIMESTEP, H3_MASK_MODE_SETTING, H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, H3_HYPERFLOW_LORA, H3_REGENERATE_LORA,
+                        H3_MASK_MODE_SHARED_TIMESTEP, H3_MASK_MODE_SETTING, H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, H3_PHASE_2_NOISE_LEVEL_START_SETTING,
+                        H3_HYPERFLOW_LORA, H3_REGENERATE_LORA,
                         H3_VEDA_FULL_LAYERS_CHOICES, H3_VEDA_FULL_LAYERS_SETTING, h3_grouped_masking_enabled, h3_veda_full_layers)
-from .dialogue import H3_DIALOGUE_GENERATION, H3_DIALOGUE_MAX_TOTAL_SECONDS, H3_DIALOGUE_PROMPT_INFOS, load_dialogue_whisper
+from .dialogue import H3_DIALOGUE_GENERATION, H3_DIALOGUE_MAX_TOTAL_SECONDS, H3_DIALOGUE_PROMPT_INFOS
 from .constants import (AUDIO_VAE_FILE, LATENT_UPSCALER_FILE, LATENT_UPSCALER_FOLDER, REFVSR_ADAPTER, REFVSR_LORA_KEY, REFVSR_UPSAMPLER, refvsr_phase_2, TEXT_ENCODER_FOLDER,
                               VIDEO_VAE_FILE, VIDEO_VAE_FP8MIX_FILE, VIDEO_VAE_INT8_FILE, VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE,
                               VIDEO_VAE_SOL_INT8_FILE)
@@ -45,8 +46,8 @@ from .mockup import MOCKUP_GUIDE, mockup_task
 from .ptd import PTD_FOLDER, PTD_HEAD_FILE, PTD_INFOS, PTD_DEEPY_INFOS
 from .vae_upsampler import X2_VAE_DESCRIPTION, X2_VAE_FILE, X2_VAE_INT8_FILE, X2_VAE_METHOD, X2_VAE_VALUE, query_x2_vae_files
 from .viggle import (VIGGLE_ARCHITECTURE, VIGGLE_ASSET_FOLDER, VIGGLE_INFOS, VIGGLE_PROMPT_FILE, VIGGLE_REMAKE_ARCHITECTURE, VIGGLE_REMAKE_DEEPY_INFOS, VIGGLE_REMAKE_DEEPY_PROMPT_INFOS,
-                     VIGGLE_REMAKE_ENHANCER_INSTRUCTIONS, VIGGLE_REMAKE_INFOS, VIGGLE_REMAKE_MAX_FRAMES, VIGGLE_REMAKE_MAX_PICTURES, VIGGLE_REMAKE_MIN_FRAMES, VIGGLE_REMAKE_OVERLAP, VIGGLE_REMAKE_PROMPT_INFOS,
-                     VIGGLE_REMAKE_SHIFT, VIGGLE_REMAKE_STEPS, VIGGLE_REPO_ID)
+                     VIGGLE_REMAKE_ENHANCER_INSTRUCTIONS, VIGGLE_REMAKE_INFOS, VIGGLE_REMAKE_MAX_FRAMES, VIGGLE_REMAKE_MAX_PICTURES, VIGGLE_REMAKE_MAX_VIDEO_FRAMES, VIGGLE_REMAKE_MIN_FRAMES, VIGGLE_REMAKE_OVERLAP, VIGGLE_REMAKE_PROMPT_INFOS,
+                     VIGGLE_REMAKE_SHIFT, VIGGLE_REMAKE_STEPS, VIGGLE_REPO_ID, remake_pictures_error)
 from .prompt_enhancer import (FL2VA_DEEPY_PROMPT_INFOS, FL2VA_IMAGE_SYSTEM_PROMPT, FL2VA_PROMPT_INFOS, FL2VA_TEXT_SYSTEM_PROMPT,
                               H3_AUDIO_DEEPY_PROMPT_INFOS, H3_AUDIO_DIALOGUE_SYSTEM_PROMPT, H3_AUDIO_MONOLOGUE_SYSTEM_PROMPT,
                               H3_STILL_IMAGE_SYSTEM_PROMPT, H3_STILL_TEXT_SYSTEM_PROMPT,
@@ -385,7 +386,7 @@ Enable **Advanced Mode**, open **General**, and choose an option under **Phases*
 - **Two Phases:** use it for faster high-resolution generation and improved fine detail. Most of the work is performed at a lower resolution before H3 enhances the result at the selected output resolution. This mode does not reduce the peak VRAM required by the final enhancement.
 - **Two Phases with Tiling (experimental):** use it when regular two-phase generation runs out of VRAM. It processes the final enhancement as four overlapping areas, reducing peak VRAM at the cost of extra processing time and a possible risk of visible seams or local inconsistencies.
 
-**Phase 2 Steps** controls the final enhancement independently of the first phase; the default is 3. Other counts use evenly spaced noise levels from **Phase 2 Noise Level Start** to zero. Start with the default noise level; lower it to keep the result closer to the first phase and favor smoother tile blending, or raise it to encourage stronger new details, with a greater risk of seams or changes between tiles. More steps are not necessarily better with a few-step accelerator.
+**Phase 2 Steps** controls the final enhancement independently of the first phase. The default 3 steps start at **Phase 2 Noise Level Start**, then use 0.6316 and 0.3158. A start of 0.6316 or less, or a different step count, spaces the steps evenly down to zero. Lower starts keep the result closer to the first phase and can smooth tile blending. Below 0.7, WanGP warns that you may get less new detail and continues with your setting. Higher starts encourage stronger new details, with a greater risk of seams or changes between tiles.
 
 Leave **Custom Sigmas** empty for the normal schedules. Use commas between values and `;` between phases; an empty phase slot keeps its normal schedule. Explicit values set that phase's steps and starting noise. The **i** beside the field explains the syntax.
 
@@ -990,11 +991,12 @@ class family_handler:
                 "specialities": [{"name": "character replacement", "aliases": ["recasting", "person swap"], "description": "Recasts the people of a video from painted frames, keeping motion, camera, timing and soundtrack."}]
                                 if mode == "swap" else
                                 [{"name": "video object and scene editing", "aliases": ["object removal", "background replacement", "weather change"], "description": "Removes, replaces or adds objects and changes setting, weather or light from painted frames, keeping people and motion."}],
-                "video_edit": {"kind": mode, "input": "painted_frames", "pins": True, "max_images": VIGGLE_REMAKE_MAX_PICTURES, "continuation_overlap": VIGGLE_REMAKE_OVERLAP},
+                "video_edit": {"kind": mode, "input": "painted_frames", "pins": True, "max_images_per_window": VIGGLE_REMAKE_MAX_PICTURES, "continuation_overlap": VIGGLE_REMAKE_OVERLAP},
                 "infos": VIGGLE_REMAKE_INFOS[mode] + H3_SELF_REFINER_INFOS,
                 "prompt_infos": VIGGLE_REMAKE_PROMPT_INFOS,
                 "deepy_infos": VIGGLE_REMAKE_DEEPY_INFOS[mode] + SELF_REFINER_DEEPY_INFOS,
                 "deepy_prompt_infos": VIGGLE_REMAKE_DEEPY_PROMPT_INFOS,
+                "prompt_enhancer_picture_labels": "timeline",  # the pipeline presents a window's pinned frames in time order, those of its overlap included, and no picture for the continued frame
                 "prompt_enhancer_def": {"selection": ["TI"], "labels": {"TIV": "A Remake Prompt from Text + {image_inputs}"}, "default": ""},  # it cannot see the source video: without the painted frames it invents what they show
                 "text_prompt_enhancer_instructions": VIGGLE_REMAKE_ENHANCER_INSTRUCTIONS[mode],
                 "video_prompt_enhancer_instructions": VIGGLE_REMAKE_ENHANCER_INSTRUCTIONS[mode],
@@ -1002,7 +1004,7 @@ class family_handler:
                 "video_prompt_enhancer_max_tokens": 2048,
                 "image_outputs": False, "v2i_switch_supported": False, "sliding_window": True, "video_continuation": False,
                 "resolution_budget": "1280x736",
-                "frames_minimum": VIGGLE_REMAKE_MIN_FRAMES,
+                "frames_minimum": VIGGLE_REMAKE_MIN_FRAMES, "frames_selection_maximum": VIGGLE_REMAKE_MAX_VIDEO_FRAMES,
                 "sliding_window_defaults": {"window_min": VIGGLE_REMAKE_MIN_FRAMES, "window_max": VIGGLE_REMAKE_MAX_FRAMES, "window_step": 17, "window_default": 294,
                                             "overlap_min": VIGGLE_REMAKE_OVERLAP, "overlap_max": 119, "overlap_step": 17, "overlap_offset": 0, "overlap_default": VIGGLE_REMAKE_OVERLAP, "discard_step": 1},
                 "extract_guide_from_window_start": True, "control_video_trim_disabled": False, "control_video_trim": False,
@@ -1134,13 +1136,7 @@ class family_handler:
                 ],
                 "audio_prompt_type_not": "S" if reference_mode else "AK",
             }],
-            "switch_threshold": {
-                "label": "Phase 2 Noise Level Start",
-                "type": "number",
-                "min": 0.7,
-                "max": 1.0,
-                "step": 0.0001,
-            },
+            "switch_threshold": H3_PHASE_2_NOISE_LEVEL_START_SETTING.copy(),
             "inference_steps": True,
             "inference_steps2": not single_phase and not dwd_two_phase,
             "lock_inference_steps": pdd or fasth3 or bool(dwd),
@@ -1409,7 +1405,6 @@ class family_handler:
                                           "(Euler, `flow_shift` 12, exactly 8 steps, no custom phase-1 sigmas).")
             result["deepy_infos"] += " `custom_sigmas` defaults to empty. Commas separate positive descending sigmas below 1; semicolons separate exactly `guidance_phases` slots. Blank slots use normal schedules; trailing zero is ignored. Explicit schedules override that phase's steps and starting sigma without another flow shift. FL2VA and Ref2VA share the H3 presets. Open-H3 Regenerate uses `;0.909375,0.8571428571428571,0.6666666666666666` and `open_h3_regenerate_2k_lora.safetensors` at `0;1` before `|`; it uses phase-1 audio as frozen phase-2 conditioning and retains phase-1 output audio. Tiling is experimental. The presets replace accelerator LoRAs while preserving additional LoRAs and their multipliers. Original Phase 2 and Vanilla Phase 1 reset presets clear custom sigmas."
         if veda:
-            result["compile"] = False
             result["custom_settings"] = result["custom_settings"] + [H3_VEDA_FULL_LAYERS]
             help_text = " Veda variants always use learned sparse attention in the H3 transformer; the attention override is locked to Veda. Other attention operations use the application attention backend. It reuses the standard H3 settings, LoRAs and step counts. The predictor follows Transformer Quantization (BF16 or INT8 ConvRot). Sparsity can change fine detail or motion; compare with a standard H3 variant at the same seed. Speed benefits are greatest for large videos. Requires Triton and an NVIDIA SM80+ GPU. Veda runs without CUDA graphs or transformer compilation."
             result["infos"] += ("\n\n**Veda Full Attention Layers:** if white or overexposed frames flash in your Veda videos, choose **Full Attention on the First "
@@ -1421,7 +1416,6 @@ class family_handler:
             result["deepy_infos"] += help_text
         if reference_mode and not fixed_schedule and not vdn and not veda and not model_def.get("world_outputs"):
             result[REFVSR_LORA_KEY] = build_hf_url(REPO_ID, "loras", REFVSR_ADAPTER)
-            result["switch_threshold"]["min"] = 0.01
             result["preset_profiles_dir"].append("minimax_h3_refvsr")
             result["infos"] += ("\n\n**TaoMate-RefVSR (3 + 2 Steps)** makes a draft at about a third of the selected dimensions, then "
                                 "uses the original reference images to restore detail before decoding. Choose the final resolution, for example 2560×1440. "
@@ -1534,8 +1528,6 @@ class family_handler:
                 return "Use one or two steps for TaoMate-RefVSR Phase 2 and a starting noise level above zero"
             if str((inputs.get("custom_settings") or {}).get(H3_AUDIO_REFINEMENT_SETTING)).partition(":")[0] in ("enabled", "high", "medium", "low"):
                 return "Turn off Audio Refinement to keep the draft soundtrack with TaoMate-RefVSR"
-        elif REFVSR_LORA_KEY in model_def and int(inputs.get("guidance_phases", 1)) > 1 and float(inputs.get("switch_threshold", H3_PHASE_2_NOISE_LEVEL_START_DEFAULT)) < 0.7:
-            return "Use Phase 2 Noise Level Start of at least 0.7 for standard H3 upscaling"
         if model_def.get("dwd") or ultra:
             phases = int(inputs["guidance_phases"])
             if not ultra and phases > 1:
@@ -1567,6 +1559,10 @@ class family_handler:
                 steps = model_def["dwd"]
             inputs.update({"num_inference_steps": steps, "flow_shift": 12.0, "guidance_scale": 1.0, "guidance_phases": 2 if ultra else 1,
                            "custom_sigmas": "", "skip_steps_cache_type": ""})
+        elif not refvsr and model_def.get("inference_steps2") and int(inputs["guidance_phases"]) > 1:
+            start = float(inputs["switch_threshold"])
+            if start < 0.7 and (not model_def.get("hyperflow") or inputs["custom_sigmas"].partition(";")[2].strip()):
+                gr.Warning(f"H3 Phase 2 will start at sigma {start:g}. Values below 0.7 may add less detail during upscaling.")
         if int(inputs["image_mode"]) > 0 and int(inputs["batch_size"]) > 1:  # images denoised together share one schedule and the standard attention
             if int(inputs["guidance_phases"]) > 1:
                 return "MiniMax H3 generates several images at once in one phase: set Number of Images to 1 for two phases"
@@ -1588,8 +1584,8 @@ class family_handler:
             if "A" in inputs["video_prompt_type"] and "U" in inputs["video_prompt_type"]:
                 return "Viggle Remake takes a Video Mask with `VA` in place of `VU`"
             image_count = len(inputs["image_refs"] or [])
-            if not 1 <= image_count <= VIGGLE_REMAKE_MAX_PICTURES:
-                return f"Viggle Remake takes 1 to {VIGGLE_REMAKE_MAX_PICTURES} painted frames (found {image_count})"
+            if image_count == 0:
+                return "Viggle Remake requires painted frames of the Source Video"
             if "F" in inputs["video_prompt_type"]:
                 positions = [position for position in (inputs["frames_positions"] or "").replace(",", " ").split() if position.upper() != "X"]
                 if len(positions) != image_count:
@@ -1599,6 +1595,10 @@ class family_handler:
             window = inputs["sliding_window_size"]
             if not VIGGLE_REMAKE_MIN_FRAMES <= window <= VIGGLE_REMAKE_MAX_FRAMES:
                 return f"Viggle Remake windows run {VIGGLE_REMAKE_MIN_FRAMES} to {VIGGLE_REMAKE_MAX_FRAMES} frames"
+            pins = [int(position) for position in positions] if "F" in inputs["video_prompt_type"] else None
+            pictures_error = remake_pictures_error(inputs, model_def, image_count, pins) if image_count > VIGGLE_REMAKE_MAX_PICTURES else None
+            if pictures_error:
+                return pictures_error
             inputs.update({"num_inference_steps": VIGGLE_REMAKE_STEPS, "flow_shift": VIGGLE_REMAKE_SHIFT, "guidance_scale": 1.0, "guidance_phases": 1, "sample_solver": "euler", "custom_sigmas": "", "skip_steps_cache_type": ""})
             inputs["sliding_window_overlap"] = normalize_overlap(int(inputs["sliding_window_overlap"] or VIGGLE_REMAKE_OVERLAP), 17, 0)[0]
             if "K" in inputs["audio_prompt_type"]:
@@ -2042,9 +2042,6 @@ class family_handler:
             if pipeline.latent_upscaler is not None:
                 pipe["latent_upscaler"] = pipeline.latent_upscaler
             return pipeline, {"pipe": pipe, "pinnedMemory": False} if disable_pinning else pipe
-        if base_model_type == TTS_REF2VA_PRUNED_ARCHITECTURE and H3_DIALOGUE_GENERATION:
-            pipeline.dialogue_whisper = load_dialogue_whisper()
-            pipe["dialogue_whisper"] = pipeline.dialogue_whisper
         if shared_h3_pipeline is None:
             pipe.update({
                 "vae": pipeline.video_decoder,

@@ -18,7 +18,7 @@ from mmgp import cuda_graphs, expert_stream, offload, runtime
 from mmgp.expert_compute import RoutedExperts
 
 from ..layers import branches, expert_placement
-from ..layers.attention_indexed import IndexedAttention, fused_kernels, rms_norm, rotate_
+from ..layers.attention_indexed import LAUNCH_QUERIES, IndexedAttention, fused_kernels, rms_norm, rotate_
 from ..layers.layernorm import RMSNorm
 from ..layers.linear import ColumnParallelLinear, RowParallelLinear
 from ..layers.moe import routed_experts, softmax_topk
@@ -492,7 +492,14 @@ class Qwen4ExpPLE(nn.Module):
             branch.join(key, value)
         else:
             key, value = self._key_value(ids, sequence, tokens, state.device)
+        engine = get_context()
+        fresh = engine.is_prefill and not engine.has_previous_state and not engine.speculative_verify
+        fused_conv = ("ple_conv" in lm_parts.PARTS and lm_parts.ENABLED and FUSED_HC and engine.real_rows is None
+                      and state.is_cuda and state.dtype == torch.float32)
         if FUSED_HC and state.is_cuda and self.norm_key.is_cuda:  # PyTorch's reductions change their order with the rows of the pass
+            if fused_conv and tokens >= hc_kernels.NGRAM_PREFILL_MIN and engine.is_prefill and not engine.speculative_verify:
+                return hc_kernels.ngram_prefill(state.contiguous(), key.contiguous(), value.contiguous(), self.norm_query, self.norm_key, self.norm_conv,
+                                                self.eps, self.streams, self.hidden, self.conv_ring, self.conv, sequence.contiguous(), self.dilation, fresh=fresh)
             gated, normalized = hc_kernels.ngram_gate(state.contiguous(), key.contiguous(), value.contiguous(), self.norm_query, self.norm_key, self.norm_conv, self.eps, self.streams, self.hidden)
         else:
             key = _grouped_rms(key, self.norm_key, self.hidden, self.eps).view(tokens, self.streams, self.hidden)
@@ -504,11 +511,10 @@ class Qwen4ExpPLE(nn.Module):
             normalized = _grouped_rms(gated, self.norm_conv, self.hidden, self.eps)
         key = value = None
         history = (self.kernel - 1) * self.dilation
-        engine = get_context()
-        if ("ple_conv" in lm_parts.PARTS and lm_parts.ENABLED and FUSED_HC and tokens <= QUEUED_ROWS and tokens + history <= STATE_RING and state.is_cuda and state.dtype == normalized.dtype == torch.float32
-                and not (engine.is_prefill and not engine.has_previous_state and not engine.speculative_verify)):
-            return hc_kernels.ngram_conv(state.contiguous(), gated, normalized, self.conv_ring, self.conv, sequence.contiguous(), self.dilation)  # what follows, in one kernel
-        if engine.is_prefill and not engine.has_previous_state and not engine.speculative_verify:
+        if fused_conv and normalized.dtype == torch.float32:
+            return hc_kernels.ngram_conv(state.contiguous(), gated, normalized, self.conv_ring, self.conv, sequence.contiguous(), self.dilation,
+                                         fresh=fresh, reuse_gated=tokens > QUEUED_ROWS)
+        if fresh:
             previous = torch.zeros(history, normalized.shape[1], dtype=normalized.dtype, device=normalized.device)
         else:
             previous = self.conv_ring[(sequence[0] - history + torch.arange(history, device=ids.device)) % STATE_RING]
@@ -734,12 +740,16 @@ class Qwen4ExpBlock(Qwen3_5Block):
                 index_q, index_raw = self.index_q(x), self.index_k(x)
             if branch is None:
                 index_q = fused_kernels.norm_rope(index_q, self.index_q_norm, cos, sin, self.eps, self.index_heads, self.index_dim)
-            q = fused_kernels.norm_rope(q_full, self.attn_q_norm.weight, cos, sin, self.eps, self.num_heads, self.head_dim, self.head_dim * 2)
+            # Defer the norm until block selection only when at least two full launches benefit.
+            q = None
+            if tokens < 2 * LAUNCH_QUERIES:
+                q = fused_kernels.norm_rope(q_full, self.attn_q_norm.weight, cos, sin, self.eps, self.num_heads, self.head_dim, self.head_dim * 2)
             k = fused_kernels.norm_rope(k_raw, self.attn_k_norm.weight, cos, sin, self.eps, self.num_kv_heads, self.head_dim)
+            k_raw = None
             if branch is not None:
                 branch.join(index_q, index_raw)
-            output = self.attn.forward_fused(q, q_full, k, v_raw.view(tokens, self.num_kv_heads, self.head_dim), index_q, index_raw, cos, sin, sequence, self.index_k_norm)
-            q = k = q_full = k_raw = v_raw = index_q = index_raw = None
+            output = self.attn.forward_fused(q, q_full, k, v_raw.view(tokens, self.num_kv_heads, self.head_dim), index_q, index_raw, cos, sin, sequence, self.index_k_norm, q_norm=self.attn_q_norm.weight)
+            q = k = q_full = v_raw = index_q = index_raw = None
             if self._stream_write is not None:
                 return write_streams(self._stream_write, output.to(torch.bfloat16))
             return self.attn_output(output.to(x.dtype))
@@ -755,8 +765,12 @@ class Qwen4ExpBlock(Qwen3_5Block):
         return self.attn_output(output.to(x.dtype))
 
     def forward(self, state, cos, sin, sequence, ids, layer_idx):
-        """state [1, tokens, streams * hidden]"""
+        """state [1, tokens, streams * hidden], or a one-element carry at the n-gram layer during a long prompt."""
         if self.ple is not None:
+            # A long prompt passes the streams in a disposable carry. Drop the
+            # original allocation as soon as the n-gram layer replaces it.
+            if isinstance(state, list):
+                state = state.pop()
             state = self.ple(state[0], ids, sequence)[None]
         rows_parts = self.parts is not None and self.hc_attn.rows_parts(state[0]) is not None  # more rows than a decoding pass, every step on the LM decoding parts' weights
         many = rows_parts or state.shape[1] > QUEUED_ROWS and self.hc_attn.fused_rows(state)
@@ -909,6 +923,18 @@ class Qwen4ExpForCausalLM(LMEngineModel):
                     ids = torch.tensor(token_ids[max(0, start - before):stop], dtype=torch.int32, device="cpu")
                     block.ple.read_ahead(torch.cat((torch.full((max(0, before - start),), block.ple.eos, dtype=torch.int32, device="cpu"), ids)))
 
+    def _prompt_experts(self, tokens):
+        """Size the copy ring for a layer and a half of Qwen4 experts, counting whole transfer batches."""
+        banks = [block.moe.experts for block in self.blk]
+        ring_bytes = None
+        if tokens >= expert_stream.AHEAD_TOKENS and not runtime.shared_memory() and runtime.streamed_experts(self):
+            # Leave room for the next layer while this one runs. Below six regions copy overlap suffered on long prompts.
+            batches = max(math.ceil(bank.num_experts / expert_stream.batch_experts(bank)) for bank in banks)
+            regions = max(6, math.ceil(1.5 * batches))
+            if regions < expert_stream.RING_REGIONS:
+                ring_bytes = regions * expert_stream.REGION_BYTES
+        return runtime.stream_experts(self, banks, tokens, tokens * self._prompt_bytes_per_token + PROMPT_VRAM_MARGIN, ring_bytes=ring_bytes)
+
     def lm_engine_prefill_chunk(self, tokens):
         """The tokens of a prompt read together (expert_placement.prompt_chunk): equal passes of about 8K tokens that fit in the free VRAM while every expert is in VRAM;
         while experts are out of it, which each pass reads once, the whole prompt or the longest chunk that fits with what the experts may lend."""
@@ -961,13 +987,14 @@ class Qwen4ExpForCausalLM(LMEngineModel):
         hidden = None
         if self._block_draft:  # a block drafter reads the streams of its target layers: the blocks one after the other, inside the pass's own stage (as Qwen3.5's)
             with pdl.rows(tokens):
-                return self._forward_with_taps(carry[0], cos[0], sin[0], sequence, None if input_ids is None else input_ids[0])
+                # Hand off the streams so the original allocation can be released when the n-gram layer replaces it.
+                return self._forward_with_taps(carry.pop(), cos[0], sin[0], sequence, None if input_ids is None else input_ids[0])
         # MMGP: inside a graph scope, each run of blocks kept in VRAM is one graph, the streamed blocks go through their hooks
         if tokens <= QUEUED_ROWS or torch.cuda.is_current_stream_capturing() or get_context().speculative_verify:  # (a wide copy window: experts in VRAM, no prompt progress)
             with pdl.rows(tokens):
                 (state,) = cuda_graphs.run_blocks(self, self.blk, self._run_block, carry, cos[0], sin[0], sequence, None if input_ids is None else input_ids[0])
         else:
-            with runtime.stream_experts(self, [block.moe.experts for block in self.blk], tokens, tokens * self._prompt_bytes_per_token + PROMPT_VRAM_MARGIN):  # the experts of a prompt chunk stream ahead of their use
+            with self._prompt_experts(tokens):  # the experts of a prompt chunk stream ahead of their use
                 (state,) = cuda_graphs.run_blocks(self, self.blk, self._run_prompt_block, carry, cos[0], sin[0], sequence, None if input_ids is None else input_ids[0])
         return state
 
@@ -977,13 +1004,17 @@ class Qwen4ExpForCausalLM(LMEngineModel):
         tokens, taps = state.shape[1], []
         tapped = {layer + 1 for layer in self.mtp.target_layer_ids}
         streaming = tokens > QUEUED_ROWS and not torch.cuda.is_current_stream_capturing() and not get_context().speculative_verify
+        if streaming:
+            self._draft_features = None  # the previous chunk has already been appended to the drafter's context
         for block in self.blk[1:]:  # (a first layer's n-gram rows have no layer to run beside)
             if block.ple is not None:
                 block.ple.ahead(block._owner, state, ids, sequence)
-        with runtime.stream_experts(self, [block.moe.experts for block in self.blk], tokens, tokens * self._prompt_bytes_per_token + PROMPT_VRAM_MARGIN) if streaming else nullcontext():
+        with self._prompt_experts(tokens) if streaming else nullcontext():
             for layer_idx, block in enumerate(self.blk):
                 block._draft_tap = layer_idx in tapped  # the same for every pass: a block's graph keeps its outputs
                 block._state_owned = True  # the streams are this pass's own from the embeddings on
+                if streaming and block.ple is not None:
+                    state = [state]
                 state = block(state, cos, sin, sequence, ids, layer_idx)
                 if block._draft_tap:
                     state, tap = state
@@ -999,7 +1030,10 @@ class Qwen4ExpForCausalLM(LMEngineModel):
 
     def _run_prompt_block(self, layer_idx, block, carry, cos, sin, sequence, ids):
         """A layer of a prompt pass, whose progress reaches a loading context (a first call reads the experts out of VRAM from the drive)."""
-        carry = self._run_block(layer_idx, block, carry, cos, sin, sequence, ids)
+        if block.ple is not None:
+            carry = [block(carry, cos, sin, sequence, ids, layer_idx)]
+        else:
+            carry = self._run_block(layer_idx, block, carry, cos, sin, sequence, ids)
         offload.report_progress("Reading the Prompt", layer_idx + 1, len(self.blk))
         return carry
 

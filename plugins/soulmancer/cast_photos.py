@@ -186,7 +186,7 @@ class CastPhotos:
                     clip = next((c for c in reversed(self.session.clips) if c["id"] == entry["id"]), None)
                     if clip:
                         self._add_voice(avatar, clip, publish=True)
-            if key == self.published.get(aid):
+            if key == self.published.get(aid) or not self.session.video:  # (voice only: the portrait is all there is to see)
                 return True
             try:
                 jpeg = recorded_frame(self.session.session_dir / "recordings" / line["run"], stamp)

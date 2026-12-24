@@ -38,6 +38,10 @@ try:
     from . import causal_pad_triton as _causal_pad
 except (ImportError, OSError, RuntimeError):
     _causal_pad = None
+try:
+    from . import wide_attention_triton as _wide
+except (ImportError, OSError, RuntimeError):
+    _wide = None
 
 _AUDIO_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -459,7 +463,10 @@ def attention(q, k, v, chunk_bytes=64 << 20):
     """F.scaled_dot_product_attention(q, k, v) of (batch, heads, tokens, dim) tensors: one call where SDPA has a flash, memory-efficient or
     cuDNN kernel for them. Elsewhere (BF16 on Turing...) its math path materializes every score in FP32, 2.4 GiB for the single-head
     mid-block attention of a VAE's 1024 px tile: there, by chunks of queries whose scores take at most chunk_bytes, each attending all the
-    keys (values differ by rounding only)."""
+    keys (values differ by rounding only). A 512-channel head, too wide for the flash kernel, takes WanGP's (approximate: the sums' order)."""
+    if (choose("Wide Attention", owned_triton=_wide is not None and q.shape[-1] == _wide.DIM and q.shape[-2] * k.shape[-2] >= _wide.MIN_SCORES
+               and q.dtype == k.dtype == v.dtype and cuda_inference(q, dtypes=_DTYPES, approximate=True)) is not None):
+        return _wide.attention(q, k, v)
     sdpa = torch.backends.cuda
     params = sdpa.SDPAParams(q, k, v, None, 0.0, False, False)
     rows = max(1, chunk_bytes // (q.shape[0] * q.shape[1] * k.shape[-2] * 4))

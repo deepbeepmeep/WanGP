@@ -52,19 +52,20 @@ VIGGLE_REMAKE_STEPS = 6
 VIGGLE_REMAKE_SHIFT = 12.0
 VIGGLE_REMAKE_KEYFRAME_UNTIL = 0.9  # pinned frames condition the forwards whose sigma is at least this: the first 4 of 6
 VIGGLE_REMAKE_MIN_FRAMES = 90
-VIGGLE_REMAKE_MAX_FRAMES = 345
-VIGGLE_REMAKE_MAX_PICTURES = 4
+VIGGLE_REMAKE_MAX_FRAMES = 345  # of one window
+VIGGLE_REMAKE_MAX_VIDEO_FRAMES = 2895  # 2 minutes at 24 fps, over sliding windows
+VIGGLE_REMAKE_MAX_PICTURES = 4  # of one window
 VIGGLE_REMAKE_OVERLAP = 17  # one VAE clip of the previous take opens the next window
 
 _REMAKE_COMMON_INFOS = """### What You Supply
 
 - **Source Video:** sets the motion, camera, framing and timing, and everything the prompt does not change. Its soundtrack is kept; a silent source gives a silent result.
-- **Painted Frames:** one to four frames of the source changed in an image editor, at its proportions. They carry the new look: the model sees nothing else of it. Paint one frame per shot, and add another only when {more_frames}. They are `<Picture 1>` to `<Picture 4>` in the prompt.
+- **Painted Frames:** frames of the source changed in an image editor, at its proportions. They carry the new look: the model sees nothing else of it. Paint one frame per shot, and add another only when {more_frames}. Each window takes up to four: `<Picture 1>` to `<Picture 4>` in its prompt.
 - **Prompt:** six sections describing the finished video. The **Write** button drafts it from your request and the painted frames; the prompt help explains the format.
 
 ### Pinning Painted Frames
 
-Choose **Pin Painted Frames at Chosen Positions** and give the source frame each one was painted from, in order, counting the first frame as 1. The video then passes through that picture at that moment, so shots stay on time. A frame pinned at another moment pulls the video toward its composition. Without pins, painted frames only set the look. {pin_when}
+Choose **Pin Painted Frames at Chosen Positions** and give the source frame each one was painted from, in order, counting the first frame as 1. The video then passes through that picture at that moment, so shots stay on time. A frame pinned at another moment pulls the video toward its composition. Without pins, painted frames only set the look. In a video of several windows, a pinned frame reaches only the window that contains it, so pin up to four in each: a window without one only continues the frames before it. A frame pinned in the 17 frames two windows share counts in both. Unpinned frames reach every window, so four at most for the whole video. {pin_when}
 
 ### Video Mask
 
@@ -74,7 +75,7 @@ A mask is optional: choose **Use Source Video with a Mask**. Source pixels are r
 
 - Each window runs 90 to 345 frames at 24 fps, up to 294 recommended.
 - Start at **832x480**, which is much faster, and use **1280x736** for finals.
-- Longer videos use Sliding Window: each window continues the last 17 frames of the previous one. Timestamps in a prompt are window time, so give one prompt per window, and end windows on cuts when you can.
+- Longer videos, up to about 2 minutes, use Sliding Window: each window continues the last 17 frames of the previous one. Timestamps in a prompt are window time, and `<Picture 1>` is the first painted frame of that window, so give one prompt per window, without blank lines inside a prompt, and end windows on cuts when you can.
 
 ### Limits
 
@@ -98,7 +99,7 @@ VIGGLE_REMAKE_INFOS = {
 
 VIGGLE_REMAKE_PROMPT_INFOS = """Write six sections, in this order, describing the **finished video**: `subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`. Only this format has been tested.
 
-- `<Video 1>` is the source, `<Picture N>` the Nth painted frame and `<Subject N>` each thing that changes or stays.
+- `<Video 1>` is the source, `<Picture N>` the Nth painted frame of the window and `<Subject N>` each thing that changes or stays.
 - Describe the result as it plays, never instructions ("replace", "change"). Say what changes in `retention_analysis`: anything marked preserved is kept literally.
 - Describe each subject well enough to tell it apart from similar people in the frame. When replacing people, bind each new character to the painted frames that show them, describe their whole look down to the shoes, and say whom they replace by that person's own looks.
 - Give each `[Shot N]` times as `MM:SS.mmm`, inside the window: `00:00.000` is its first frame. Open each shot with its framing; a later shot opens on its cut: `[Shot 2] At 00:03.792, the shot cuts to a close-up of...`.
@@ -135,7 +136,7 @@ N/A
 
 VIGGLE_REMAKE_DEEPY_PROMPT_INFOS = "Six plain-text sections in order, a blank line between, nothing before the first: `subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, `non_diegetic_music:`. Describe the target video as it plays, present tense, never instructions (no replace, change, make). English, plain ASCII punctuation; never write \"dim\" (it darkens the whole render). subject_definitions: `<Video 1> is the source video for the editing task: <what it shows>.` (edit: `for the target video edit`); the painted frames, every one named in frame order: swap `<Picture 1> and <Picture 2> are frames of the target video, <Picture 1> from [Shot 1] at 00:01.750 and <Picture 2> from [Shot 1] at 00:09.250.`, edit one line each `<Picture N> is a frame of the target video, exactly as the target video shows it at that moment.`; swap: one `<Subject N>` per replacement character, bound to every picture that shows them, with face, hair, skin and the whole outfit down to the shoes, then whom they replace, by the source person's own looks and place: `<Subject 1> is Mara in <Picture 1> and <Picture 2>: <looks>. She replaces the woman in the green coat on the left in <Video 1>.`; edit: one subject per person kept, the object (and what replaces it) and the setting. summary: swap `[video editing + character replacement] The target video is an edited version of <Video 1> in which <source person> becomes <Subject 1>, looking exactly as she does in <Picture 1>. All other people, the place and the soundtrack are unchanged; the shots, cuts, camera, motion and timing of <Video 1> are kept.`, edit `[video editing] The target video is an edited version of <Video 1>. ...`. retention_analysis: `<Video 1> (source video editing): fully_preserved - the shots and the cuts at <MM:SS.mmm>, the camera framing and movement, the background, the unchanged people, and the motion and timing of every performance.`; each `<Picture N>`: swap `(appears in [Shot K]): reference - a frame of the target video. The people in it, their faces and clothing, and the background, framing and lighting are taken from <Picture N>.`, edit `(target keyframe): fully_preserved - the target video passes through this exact frame.`; each subject `(appears in [Shot K]): fully_preserved - <its look> stays identical in every frame`, or for an edit `removed - ...`, `replaced - ... by <Subject k>`, `new - ...`. detailed_description: a style line (realism, light, colour, camera), then `[Shot N]` opening with its framing (`[Shot 1] A medium shot of <Subject 1> skating down a dusty street, matching <Picture 1>.`), later shots `[Shot 2] At 00:03.792, the shot cuts to a close-up of ...`, times `MM:SS.mmm` in window time; who is where (replaced people as `<Subject N>`, everyone else by their look), what they do, the time each `<Picture N>` matches. Speech or singing: who and when, `<Subject 1> (S1) is singing with natural lip movements synchronized, <d>[unclear]</d>`, never the words (the sound comes from the source), and nothing else for the mouth at that moment (a smile competes with it). An action at a given moment gets its time (`only at about 00:03.200`); on-screen text is quoted verbatim. A swap ends with what must not come back: `In every frame <Subject 1> is this same woman exactly as in <Picture 1>: no short silver hair, no sunglasses at any moment.` Whole-person replacement: describe the outfit as the character's own, never `only the face` or `keeps the original clothes`. overall_soundscape: the ambience, voices and physical sounds of <Video 1> (`The soundtrack of <Video 1>, unchanged.` at least). non_diegetic_music: `N/A` unless the source has music the characters do not hear."
 
-_REMAKE_DEEPY_COMMON = " Input: `video_guide` (source; `video_prompt_type` holds `VU`) and 1-4 painted frames of it in `image_refs`, at its proportions. `video_prompt_type` `IVU` = painted frames only set the look; `FIVU` with `frames_positions` (one per image, ascending, the frame it was painted from, 1 = the first frame) pins them as keyframes: {pin_when}. With `video_mask`, `VA` in place of `VU` (`IVA`, `FIVA`) restores source pixels outside the mask. `audio_prompt_type` `K` keeps the source soundtrack (a silent source stays silent), `A` holds `audio_guide` instead. Fixed: 6 Euler steps, no guidance. Windows 90-345 frames (17n+5, 24 fps, up to 294 recommended); 832x480 for drafts, up to 1280x736. Longer: sliding window, overlap 17; prompts are window time, so one prompt per window (`multi_prompts_gen_type` `PW`). Identity comes only from the painted frames. For a video with cuts, `plan_video_windows` (wangp_toolbox) gives windows ending on cuts: `extract_video` each `render` range, trim the take to `own`, `merge_videos`; `detect_video_cuts` lists its shots and `check_video_edit` measures a take's cuts and borders against its source. Only for footage the user may change; never depict a real person without their agreement."
+_REMAKE_DEEPY_COMMON = " Input: `video_guide` (source; `video_prompt_type` holds `VU`) and painted frames of it in `image_refs`, 1-4 per window, at its proportions. `video_prompt_type` `IVU` = painted frames only set the look; `FIVU` with `frames_positions` (one per image, ascending, the frame it was painted from, 1 = the first frame) pins them as keyframes: {pin_when}. With `video_mask`, `VA` in place of `VU` (`IVA`, `FIVA`) restores source pixels outside the mask. `audio_prompt_type` `K` keeps the source soundtrack (a silent source stays silent), `A` holds `audio_guide` instead. Fixed: 6 Euler steps, no guidance. Windows 90-345 frames (17n+5, 24 fps, up to 294 recommended); 832x480 for drafts, up to 1280x736. Longer, up to `video_length` 2895 (2 min): sliding window, overlap 17; a pinned frame reaches only the windows that contain it (the 17 shared frames count in both), up to 4 per window, so pin some in each; unpinned ones reach all, so 4 in total. Prompts are window time and `<Picture N>` restarts at 1 in each window: one prompt per window (`multi_prompts_gen_type` `PW`, no blank line inside a prompt). Identity comes only from the painted frames. For a video with cuts, `plan_video_windows` (wangp_toolbox) gives windows ending on cuts: `extract_video` each `render` range, trim the take to `own`, `merge_videos`; `detect_video_cuts` lists its shots and `check_video_edit` measures a take's cuts and borders against its source. Only for footage the user may change; never depict a real person without their agreement."
 VIGGLE_REMAKE_DEEPY_INFOS = {
     "swap": "Replaces people or characters in a video, keeping motion, camera, timing and soundtrack; template of `swap_video`. For objects, scenery, weather or light use Viggle Remake Edit (`edit_video`). One painted frame per shot showing every replaced person, largest and sharp, at least 3 frames from a cut: a person absent from every frame renders as the source person. A second frame only for a face flipping side or a new person." + _REMAKE_DEEPY_COMMON.format(pin_when="pin every painted frame of a swap, as unpinned the source person can come back"),
     "edit": "Removes, replaces or adds objects, or changes setting, weather, light or style in a video, keeping people, motion, camera, timing and soundtrack; template of `edit_video`. To recast people use Viggle Remake Swap (`swap_video`). One painted frame per shot showing the change clearly, a second only for shots over 8 s or a big change of look." + _REMAKE_DEEPY_COMMON.format(pin_when="use for cuts or when composition matters"),
@@ -201,6 +202,25 @@ VIGGLE_REMAKE_ENHANCER_INSTRUCTIONS = {
         ending="For a removal, say what is visible where the thing stood and repeat that it is absent: \"no wind turbine anywhere in the frame\".",
     ),
 }
+
+
+def remake_pictures_error(inputs, model_def, count, pins):
+    """Which window would receive more painted frames than the model takes, None when none does. `pins`: their frame numbers in the video (1 = the
+    first), each reaching the windows that contain it, overlap included; None when unpinned: every window gets them all, or those its [/refs] names."""
+    from shared.prompt_enhancer.images import window_plan
+
+    scheduler, start = inputs.get("frame_scheduler"), 0
+    windows = scheduler["windows"] if scheduler is not None and scheduler["active"] else window_plan([""], inputs, model_def, fps=24, source_frames=0, has_start=False)[0]
+    for number, window in enumerate(windows, 1):
+        start -= window["overlap_frames"] if number > 1 else 0
+        end = start + window["frame_num"]
+        held = len({pin for pin in pins if start < pin <= end}) if pins is not None else count if window.get("refs") is None else len(window["refs"])
+        if held > VIGGLE_REMAKE_MAX_PICTURES:
+            limit = f"Viggle Remake takes at most {VIGGLE_REMAKE_MAX_PICTURES} painted frames per window"
+            return (f"{limit}: window {number}, frames {start + 1} to {end}, holds {held}" if pins is not None else
+                    f"{limit}, and window {number} gets {held}: pin them at their positions, or choose each window's with [/refs=...]")
+        start = end - window["discard_last_frames"] - window["trim_last_frames"]
+    return None
 
 
 def load_fixed_prompt(filename):

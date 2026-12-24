@@ -38,10 +38,10 @@ def media_entries(result: Any) -> list[dict[str, Any]]:
     return found
 
 
-def active_toolboxes() -> dict:
+def active_toolboxes(plugin_id: str = "") -> dict:
     from shared.utils.plugins import get_deepy_plugin_toolboxes
 
-    return get_deepy_plugin_toolboxes()
+    return get_deepy_plugin_toolboxes(plugin_id)
 
 
 def plugin_skills(plugin_id: str | None = None) -> tuple:
@@ -86,28 +86,28 @@ def action_definition(action) -> dict[str, Any]:
     return definition
 
 
-def call_policy(arguments: dict[str, Any] | None) -> dict[str, Any]:
+def call_policy(arguments: dict[str, Any] | None, plugin_id: str = "") -> dict[str, Any]:
     """Deepy's runtime policy for a wangp_plugins call: discovery and contracts never pause it; executions follow the action's uses_gpu."""
     arguments = dict(arguments or {})
-    box = active_toolboxes().get(str(arguments.get("plugin") or ""))
+    box = active_toolboxes(plugin_id).get(str(arguments.get("plugin") or ""))
     action = box.actions.get(str(arguments.get("action") or "")) if box is not None else None
     executes = action is not None and isinstance(arguments.get("arguments"), dict)
     return {"pause_runtime": bool(executes and action.uses_gpu), "pause_reason": "tool"}
 
 
-def script_problem(arguments: dict[str, Any] | None) -> str:
+def script_problem(arguments: dict[str, Any] | None, plugin_id: str = "") -> str:
     """Why a script may not run this call, or an empty string."""
     arguments = dict(arguments or {})
-    box = active_toolboxes().get(str(arguments.get("plugin") or ""))
+    box = active_toolboxes(plugin_id).get(str(arguments.get("plugin") or ""))
     action = box.actions.get(str(arguments.get("action") or "")) if box is not None else None
     if action is not None and not action.scripts and isinstance(arguments.get("arguments"), dict):
         return f"{TOOL_NAME} {box.toolbox_id}.{action.name} cannot be called from a script: call it directly."
     return ""
 
 
-def transcript_label(arguments: dict[str, Any] | None, humanize: Callable[[Any], str]) -> str:
+def transcript_label(arguments: dict[str, Any] | None, humanize: Callable[[Any], str], plugin_id: str = "") -> str:
     arguments = dict(arguments or {})
-    box = active_toolboxes().get(str(arguments.get("plugin") or ""))
+    box = active_toolboxes(plugin_id).get(str(arguments.get("plugin") or ""))
     if box is None:
         return "Explore Plugins"
     action = str(arguments.get("action") or "").strip()
@@ -247,7 +247,7 @@ def register(mcp, session, jobs, policy, *, allow_async: bool, virtualized: bool
     files by the client's @alias roots (external agents; Deepy Prime does it for its own results)."""
     from .v2 import invocation
 
-    toolboxes = active_toolboxes()
+    toolboxes = mcp._wangp_plugin_toolboxes = active_toolboxes(getattr(session, "_deepy_plugin_id", "")) if getattr(session, "_deepy_plugin_toolboxes", True) else {}
     mcp._wangp_plugins = None
     if not toolboxes:
         return None
@@ -315,7 +315,7 @@ def finalize(mcp, *, allow_async: bool) -> None:
     else:  # without asynchronous jobs (Prime's server) wait=false could only fail
         tool.parameters["properties"].pop("wait")
     hints: dict[str, list[str]] = {}
-    for box in active_toolboxes().values():
+    for box in mcp._wangp_plugin_toolboxes.values():
         for action in box.actions.values():
             if action.instead_of:
                 hints.setdefault(action.instead_of, []).append(f"{action.routing or action.summary}: {TOOL_NAME} plugin=\"{box.toolbox_id}\" action=\"{action.name}\".")

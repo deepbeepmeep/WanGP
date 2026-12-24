@@ -106,7 +106,7 @@ class family_handler:
             "guidance_max_phases": 0, "no_negative_prompt": True, "inference_steps": True,
             "sample_solvers": [("AB3", "ab3"), ("Euler", "euler")],
             "temperature": True, "top_k_slider": True, "top_p_slider": True, "embedded_guidance": False,
-            "image_prompt_types_allowed": "", "profiles_dir": [ARCH], "compile": False,
+            "image_prompt_types_allowed": "", "profiles_dir": [ARCH],
             "lm_decoder": True, "prompt_class": "Lyrics", "prompt_optional": True,
             "text_encoder_folder": LM_FOLDER,
             "text_encoder_URLs": [f"https://huggingface.co/{REPO}/resolve/main/{LM_FOLDER}/{LM_FOLDER}_{p}.safetensors"

@@ -342,10 +342,14 @@ def begin(session, marks):
             deepy.settings(run, session.engine.apply(config) if session.engine else config)
             settings = session._settings()
             avatar = session.store.config()
-            run.record("Soulmancer", **{"Deepy engine setting": session.engine_setting, "Requested resolution": avatar["resolution"],
-                       "Effective mode": render_mode(avatar, session.service.render_config).menu_label})
-            run.record("Soulmancer", **{k: settings[k] for k in ("avatar_model", "refinement", "text_encoder", "voice_weights", "memory_profile",
+            run.record("Soulmancer", **{"Deepy engine setting": session.engine_setting, **({"Requested resolution": avatar["resolution"],
+                       "Effective mode": render_mode(avatar, session.service.render_config).menu_label} if session.video else {"Video": "Off (voice only)"})})
+            run.record("Soulmancer", **{k: settings[k] for k in settings if k in ("avatar_model", "refinement", "text_encoder", "voice_weights", "memory_profile",
                                                               "video_quality", "rendering", "made_at", "upscaler", "upsampling", "dlss_intensity", "dlss_stabilize", "kv_cache", "idle_kv")})
+            plan = session.residency
+            if plan and plan.enabled:
+                run.record("Soulmancer", **{"GPU handoff": "Park" if plan.sharing else "Suspend",
+                                            "Measured Deepy MiB": round(plan.deepy / 2**20), "Reserve MiB": round(plan.margin / 2**20)})
         except Exception:
             run.finish("error", "Could not read the current settings")
 
@@ -364,8 +368,9 @@ def complete(marks):
             run.record("Soulmancer preparation (ms)", **marks["response_ms"]["preparation"])
         if marks.get("direction_io"):
             run.record("Direction encoding reads", **marks["direction_io"])
-        analyze(run, "Live video", run.chunks, run.publications, marks["voiced"])
-        run.finding("Time to first speaking picture", f"{marks['first_chunk'] - marks['input']:.2f} s from input, "
+        voice_only = "Video" in run.details.get("Soulmancer", {})
+        analyze(run, "Live voice" if voice_only else "Live video", run.chunks, run.publications, marks["voiced"])
+        run.finding("Time to first words" if voice_only else "Time to first speaking picture", f"{marks['first_chunk'] - marks['input']:.2f} s from input, "
                     f"including {marks['first_chunk'] - marks['voiced']:.2f} s after the first audio samples.")
         times = run.details["First speaking picture (ms)"]
         if times["Deepy"] > max(1000, .5 * times["Input to picture"]):

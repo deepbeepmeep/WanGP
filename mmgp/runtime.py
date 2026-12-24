@@ -31,6 +31,59 @@ def checkpoint():
         callback()
 
 
+_block_queue = ContextVar("mmgp_block_queue", default=None)
+
+
+class _BlockQueue:
+    """Keep up to two groups of work in flight on a serial compute stream."""
+
+    def __init__(self, checkpoint, seconds):
+        self.checkpoint = checkpoint
+        self.group_ms = seconds * 1000 / 2
+        self.stream = None
+
+    def before(self, model, rows):
+        stream = torch.cuda.current_stream()
+        if self.stream != stream.cuda_stream:
+            self.stream = stream.cuda_stream
+            self.start, self.middle, self.end = (torch.cuda.Event(enable_timing=True, blocking=True) for _ in range(3))
+            self.middle.record(stream)
+            self.previous = self.count = 0
+            self.current = 1
+        else:
+            changed = model != self.model or rows != self.rows
+            if changed or self.count >= self.current:
+                self.advance(stream, changed)
+        self.model, self.rows = model, rows
+        self.count += 1
+        self.checkpoint()  # a request may have arrived during the wait
+
+    def advance(self, stream, changed):
+        # Wait on the host for the older group only. The newer group and its prefetch can keep running.
+        self.end.record(stream)
+        target = 1
+        if self.previous:
+            self.middle.synchronize()
+            if self.same_size and not changed:
+                ms = self.start.elapsed_time(self.middle) / self.previous
+                # Grow gradually. Even a single block can exceed the time budget.
+                target = max(1, min(2 * self.current, int(self.group_ms / max(ms, 0.001))))
+        self.start, self.middle, self.end = self.middle, self.end, self.start
+        # A new resolution or model needs fresh timing samples. Keep fencing the work already submitted.
+        self.same_size = not changed
+        self.previous, self.count, self.current = self.count, 0, target
+
+
+@contextmanager
+def pace_blocks(checkpoint, seconds=1.0):
+    """Call checkpoint before each managed tower block and limit queued GPU time to an approximate target."""
+    token = _block_queue.set(_BlockQueue(checkpoint, seconds))
+    try:
+        yield
+    finally:
+        _block_queue.reset(token)
+
+
 _release_callbacks = weakref.WeakKeyDictionary()  # module -> callbacks run when its offload object is released (on_release)
 
 
@@ -267,21 +320,29 @@ def prefetch(*modules):
         manager.prefetch_models(model_ids)
 
 
-def unload(module):
-    """Unload only the managed model owning module, leaving its co-tenants and profile in place."""
+def unload(module, *, collect=True):
+    """Unload only the managed model owning module, leaving its co-tenants and profile in place.
+
+    For frequent handoffs with no GPU tensors held in reference cycles, collect=False skips the
+    explicit cycle scan. Synchronization, weight release and allocator cleanup still run.
+    """
     owner = _owner(module)
     if owner is not None:
         manager, model_id = owner
         with manager.park_lock:
             if model_id in manager.active_models_ids:
-                manager.unload_all(keep=tuple(name for name in manager.models if name != model_id))
+                manager.unload_all(keep=tuple(name for name in manager.models if name != model_id), collect=collect)
 
 
-def state_stream(module, name="state"):
-    """An explicitly scheduled stream of differently shaped producer/consumer records using the KV state ring's transfers."""
+def state_stream(module, name="state", *, pageable=False):
+    """Explicitly scheduled producer/consumer records using the KV state ring's transfers.
+
+    With pageable=True only the shared transfer rings use reserved RAM. The records stay
+    in pageable RAM and transfer synchronously if the rings do not fit the budget.
+    """
     from .state_ring import TensorStateStream
     owner = _owner(module)
-    return TensorStateStream(execution_device(module), owner[0] if owner else None, name)
+    return TensorStateStream(execution_device(module), owner[0] if owner else None, name, pageable=pageable)
 
 
 def state_ring(blocks, name="state", resident=False, minimal=False):
