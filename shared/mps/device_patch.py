@@ -6,6 +6,7 @@ stub attributes for CUDA-only code paths.
 """
 import os
 import sys
+import time
 import types
 
 # CRITICAL: Disable torch.compile / dynamo before torch is imported.
@@ -35,12 +36,7 @@ def apply_mps_patch():
     print(f"[MPS Patch] Device capability: {dev_cap}, BF16: {bfloat16_supported}")
 
     # Dummy objects
-    _dummy_stream = types.SimpleNamespace(
-        synchronize=_torch.mps.synchronize,
-        wait_stream=lambda *a, **kw: None,
-        query=lambda: True,
-        priority=0,
-    )
+    _dummy_stream = None  # set to a _PatchedStream once that class exists (below)
 
     class _CudaDeviceProperties:
         def __init__(self):
@@ -49,15 +45,46 @@ def apply_mps_patch():
             self.major = dev_cap[0]
             self.minor = dev_cap[1]
             _torch.cuda._device_props_cache = self
-        multi_processor_count = 0
-        warp_size = 32
+        # Hardware fields CUDA code reads (chunk sizing, launch heuristics). Apple values where meaningful, safe neutral ones otherwise.
+        multi_processor_count = _get_gpu_core_count()  # Apple GPU cores (never 0: code divides by it)
+        warp_size = 32                                 # Apple SIMD-group width
+        L2_cache_size = 32 << 20                       # Apple system-level cache, order of magnitude (sizes MLP chunks)
+        shared_memory_per_block = 32 << 10             # Metal threadgroup memory
+        shared_memory_per_block_optin = 32 << 10
+        is_integrated = False   # keeps mmgp's NVIDIA shared-memory (RTX/DGX Spark) paths off; unified memory is handled by MPS itself
+        pci_domain_id = pci_bus_id = pci_device_id = 0
+        gcnArchName = ""        # AMD-only field
+        uuid = ""
+
+    class _SafeMpsEvent(_torch.mps.Event):
+        def __del__(self):  # torch's __del__ fails once torch itself is torn down at interpreter exit
+            try:
+                super().__del__()
+            except Exception:
+                pass
 
     class _DummyEvent:
-        def __init__(self, *a, **kw): pass
-        def record(self, *a, **kw): pass
-        def elapsed_time(self, *a, **kw): return 0.0
-        def synchronize(self, *a, **kw): pass
-        def query(self): return True
+        """torch.cuda.Event on MPS, backed by a real torch.mps.Event. MPS has one command queue, so every 'stream' is that queue:
+        record() marks the point reached by the work queued so far, query() is False until the GPU has finished it and
+        synchronize() waits for it. A dummy that always said 'done' let mmgp's staging ring reuse RAM still being copied to the
+        GPU (corrupted weights, NaN output); timing events measure real GPU time (benchmarks divide by elapsed_time)."""
+        def __init__(self, enable_timing=False, *a, **kw):
+            self._event, self._recorded = _SafeMpsEvent(enable_timing=enable_timing), False
+        def record(self, *a, **kw):
+            self._event.record()
+            self._recorded = True
+        def query(self):
+            return not self._recorded or self._event.query()
+        def synchronize(self, *a, **kw):
+            if self._recorded:
+                self._event.synchronize()
+        def wait(self, *a, **kw):
+            pass  # one queue: work queued later already runs after the recorded point
+        def elapsed_time(self, end_event, *a, **kw):
+            if not (self._recorded and getattr(end_event, "_recorded", False)):
+                return 1e-3
+            end_event.synchronize()
+            return max(self._event.elapsed_time(end_event._event), 1e-3)  # ms, never 0
 
     class _DummyDeviceContext:
         def __init__(self, device=None): pass
@@ -123,13 +150,23 @@ def apply_mps_patch():
     _cuda.device = _DummyDeviceContext
 
     class _PatchedStream:
+        """torch.cuda.Stream on MPS: one command queue, so ordering between streams is implicit (wait_* are no-ops) but completion
+        is not: synchronize() and query() really wait for the queued GPU work."""
         priority = 0
         def __init__(self, *a, **kw): pass
-        def synchronize(self, *a, **kw): pass
+        def synchronize(self, *a, **kw): _torch.mps.synchronize()
         def wait_stream(self, *a, **kw): pass
-        def query(self): return True
+        def wait_event(self, *a, **kw): pass
+        def query(self):
+            _torch.mps.synchronize()
+            return True
+        def record_event(self, event=None):
+            event = event if event is not None else _DummyEvent()
+            event.record()
+            return event
 
     _cuda.Stream = _PatchedStream
+    _dummy_stream = _PatchedStream()
     _cuda.stream = lambda s: _DummyStreamContext(s)
     _cuda.Event = _DummyEvent
     _cuda.is_bf16_supported = lambda device=None: bfloat16_supported
@@ -298,6 +335,19 @@ def apply_mps_patch():
 
     return True  # signal success
 
+def _get_gpu_core_count():
+    """Apple GPU core count (ioreg, ~20 ms); 16 if it cannot be read. Stands in for CUDA's SM count."""
+    try:
+        import re, subprocess
+        out = subprocess.check_output(['ioreg', '-rc', 'AGXAccelerator', '-d1'], encoding='utf-8', stderr=subprocess.DEVNULL, timeout=5)
+        match = re.search(r'"gpu-core-count"\s*=\s*(\d+)', out)
+        if match and int(match.group(1)) > 0:
+            return int(match.group(1))
+    except Exception:
+        pass
+    return 16
+
+
 def _get_chip_name():
     try:
         import subprocess
@@ -354,24 +404,43 @@ if _is_mps:
     _orig_sdpa = _torch.nn.functional.scaled_dot_product_attention
     _sdpa_call_count = [0]
 
-    def _manual_sdpa_fallback(query, key, value, attn_mask=None, is_causal=False, scale=None):
-        """Manual attention fallback: matmul + softmax, no Metal SDPA."""
-        # query: (B, H, L, D) or (B, L, H, D) after sdpa_kernel wrap
-        L = query.size(-2)
-        D = query.size(-1)
+    def _manual_sdpa_fallback(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None,
+                              enable_gqa=False, **_unused):
+        """Manual attention fallback: matmul + softmax, no Metal SDPA. Inference only (dropout_p ignored).
+        Queries are processed in chunks so long video sequences never build one full L x L score matrix."""
+        Lq, Lk, D = query.size(-2), key.size(-2), query.size(-1)
         if scale is None:
             scale = D ** -0.5
+        if key.size(-3) != query.size(-3) and query.dim() >= 3:  # grouped-query attention: share each K/V head across query heads
+            rep = query.size(-3) // key.size(-3)
+            key = key.repeat_interleave(rep, dim=-3)
+            value = value.repeat_interleave(rep, dim=-3)
+        if attn_mask is not None and attn_mask.dtype == _torch.bool:  # bool mask: True = attend
+            attn_mask = _torch.zeros(attn_mask.shape, dtype=query.dtype, device=query.device).masked_fill(~attn_mask, float("-inf"))
+        heads = 1
+        for n in query.shape[:-2]:
+            heads *= n
+        # rows per chunk so a chunk's scores stay near 512 MB (fp32 softmax)
+        chunk = max(1, min(Lq, (512 << 20) // max(1, heads * Lk * 4)))
+        key_t = key.transpose(-2, -1)
+        out = _torch.empty(query.shape[:-1] + (value.size(-1),), dtype=query.dtype, device=query.device)
+        for i in range(0, Lq, chunk):
+            j = min(Lq, i + chunk)
+            w = _torch.matmul(query[..., i:j, :], key_t).float() * scale
+            if attn_mask is not None:
+                m = attn_mask[..., i:j, :] if attn_mask.size(-2) == Lq else attn_mask
+                w = w + m.float()
+            if is_causal:
+                rows = _torch.arange(i, j, device=query.device).unsqueeze(-1)
+                cols = _torch.arange(Lk, device=query.device).unsqueeze(0)
+                w = w.masked_fill(cols > rows, float("-inf"))
+            w = _torch.softmax(w, dim=-1).to(value.dtype)
+            out[..., i:j, :] = _torch.matmul(w, value)
+            del w
+        return out
 
-        attn_weights = _torch.matmul(query, key.transpose(-2, -1)) * scale
-        if attn_mask is not None:
-            attn_weights = attn_weights + attn_mask
-        if is_causal:
-            causal_mask = _torch.triu(
-                _torch.ones(L, L, device=query.device, dtype=_torch.bool), diagonal=1
-            )
-            attn_weights = attn_weights.masked_fill(causal_mask, float('-inf'))
-        attn_weights = _torch.nn.functional.softmax(attn_weights, dim=-1)
-        return _torch.matmul(attn_weights, value)
+    _sdpa_fallback_reported = [False]
+    _SDPA_DIRECT_MAX_BYTES = 4 << 30  # score matrices larger than this use the chunked attention directly
 
     def _patched_sdpa(*args, **kwargs):
         # Flush pending MPS fallback ops before SDPA
@@ -382,12 +451,25 @@ if _is_mps:
         if _sdpa_call_count[0] % 256 == 0:
             _torch.mps.empty_cache()
 
+        # The MATH backend materializes the whole (heads x Lq x Lk) score matrix: past a few GB (long videos: ~160 GB at 81 frames
+        # 832x480) Metal refuses the buffer on every call, so go straight to the chunked attention instead of failing first.
+        query, key = (args[0] if args else kwargs.get("query")), (args[1] if len(args) > 1 else kwargs.get("key"))
+        if _torch.is_tensor(query) and _torch.is_tensor(key) and query.dim() >= 2:
+            score_bytes = query[..., 0].numel() * key.size(-2) * 4
+            if score_bytes > _SDPA_DIRECT_MAX_BYTES:
+                return _manual_sdpa_fallback(*args, **kwargs)
+
         try:
             with _torch.nn.attention.sdpa_kernel([_torch.nn.attention.SDPBackend.MATH]):
                 return _orig_sdpa(*args, **kwargs)
-        except Exception:
+        except Exception as error:
             # Metal command buffer corruption caught — fall back to manual attention
             # This handles cases where synchronize isn't sufficient (e.g. macOS 26.x bugs)
+            if not _sdpa_fallback_reported[0]:
+                _sdpa_fallback_reported[0] = True
+                print(f"[MPS Patch] SDPA failed ({type(error).__name__}: {str(error)[:300]}); using chunked manual attention", file=sys.stderr)
+            if "mps" in str(error).lower() or "memory" in str(error).lower():
+                _torch.mps.empty_cache()
             return _manual_sdpa_fallback(*args, **kwargs)
 
     _torch.nn.functional.scaled_dot_product_attention = _patched_sdpa

@@ -39,6 +39,14 @@ _retired = [] # owners whose registrations collect() closes at the next quiet po
 _registrar = None
 
 
+def _no_cuda_driver():
+    """True where there is no CUDA driver to lock RAM with (e.g. Apple Silicon under the MPS patch)."""
+    try:
+        return not torch.cuda.is_available()
+    except Exception:
+        return True
+
+
 class Registration:
     """Own the backing RAM until CUDA has finished using it and successfully unregistered it. flags: cudaHostRegister's (2 maps the RAM in
     the GPU's address space, mapped.py). kind: what it is for, in stats()."""
@@ -53,7 +61,11 @@ class Registration:
         with self.guard:
             if self.registered:
                 raise RuntimeError("Host memory is already registered")
-            error = torch.cuda.cudart().cudaHostRegister(self.pointer, self.size, self.flags)
+            if _no_cuda_driver():
+                # Apple Silicon (MPS): RAM is unified with the GPU, so there is nothing to lock; the registration is only bookkeeping
+                error = 0
+            else:
+                error = torch.cuda.cudart().cudaHostRegister(self.pointer, self.size, self.flags)
             if int(error) == 0:
                 self.registered = True
                 with _bytes_lock:
@@ -71,11 +83,14 @@ class Registration:
             try:
                 if self.is_finalizing():
                     raise RuntimeError("Python is shutting down")
-                with torch.cuda.device(self.device):
-                    torch.cuda.synchronize(self.device)
-                    error = torch.cuda.cudart().cudaHostUnregister(self.pointer)
-                    if int(error) != 0:
-                        raise RuntimeError(f"cudaHostUnregister returned {error}")
+                if _no_cuda_driver():
+                    error = 0 # MPS: nothing was locked, so nothing to unlock
+                else:
+                    with torch.cuda.device(self.device):
+                        torch.cuda.synchronize(self.device)
+                        error = torch.cuda.cudart().cudaHostUnregister(self.pointer)
+                if int(error) != 0:
+                    raise RuntimeError(f"cudaHostUnregister returned {error}")
             except Exception as error:
                 self.error = str(error)
                 self.failures[self.pointer] = self # retain RAM and its accounting until process exit
