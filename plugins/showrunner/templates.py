@@ -6,8 +6,7 @@ reference images. The catalog is each Deepy category's template list as Deepy's 
 from __future__ import annotations
 
 import math
-import re
-from typing import Any
+from typing import Any, Sequence
 
 from . import production as model
 
@@ -17,8 +16,6 @@ STAGED_TASK = "gen_video_from_mockup"  # a shot staged in 3D (stage_3d): its mod
 MOVING_TASKS = (*VIDEO_TASKS, STAGED_TASK)  # every task that makes a moving shot from nothing
 DRAWN ="draw_svg"  # the template of a shot the director draws (a card, a diagram, a map) and records with record_take
 SHOT_RANGE_MARGIN_S = 0.5  # a model's lengths come in steps: the nearest one to the user's range is not outside it
-LIP_SYNC_WORDS = re.compile(r"\s+with natural lip[- ]movements?(?:\s+synchronized)?", re.I)  # for a face that follows a recording
-WORD_S, SPARE_S = 0.4, 2.0  # a word's time when a model says it, and the time left in a shot past which it adds words of its own (measured on H3)
 LANGUAGE_NAMES = {"ar": "Arabic", "de": "German", "en": "English", "es": "Spanish", "fr": "French", "hi": "Hindi", "it": "Italian", "ja": "Japanese", "ko": "Korean",
                   "nl": "Dutch", "pl": "Polish", "pt": "Portuguese", "ru": "Russian", "tr": "Turkish", "zh": "Chinese"}  # the brief's language, as a prompt names it
 RULE = ("Shots that show a cast member take that member's pictures as reference images (a template whose inputs include references), "
@@ -34,10 +31,7 @@ PROMPT_RULES_NOTE = ("user_prompt_rules are the user's own rules for the prompts
 ROLES = (
     {"id": "images", "task": "gen_image", "hint": "Stills, illustrated pages and backgrounds"},
     {"id": "image_edits", "task": "edit_image", "hint": "The cast's reference pictures and looks, made from their photos"},
-    # Its own Auto, not Deepy's image editor: H3-Image keeps poses and expressions and handles several people with someone staying
-    # (12 draws of two remakes: 8 clean against Klein's 9, Viggle Image Swap's 2 and Qwen 2.1 Turbo's swaps that left people unchanged: specs).
-    {"id": "frame_painter", "task": "edit_image", "label": "Frame Painter", "hint": "A remake's frames where people are replaced by the cast, painted before the video",
-     "auto_template": "edit_image/H3-Image Pruned 6 Steps"},
+    {"id": "frame_painter", "task": "edit_image", "label": "Frame Painter", "hint": "A remake's frames where people are replaced by the cast, painted before the video"},
     {"id": "shots_without_cast", "task": "gen_video", "hint": "Shots without the cast: landscapes, objects, crowds, inserts"},
     {"id": "cast_shots_lip_synced", "task": "gen_video_with_speech", "hint": "Shots where someone sings or speaks, lip-synced to the song or to their line"},
     {"id": "cast_shots", "task": "gen_video_with_refs", "hint": "Shots with the cast, keeping each person's face, hair and outfit from their pictures"},
@@ -87,7 +81,10 @@ def _fits(role: str, entry: dict[str, Any]) -> bool:
 
 def automatic(catalog: list[dict[str, Any]]) -> dict[str, str]:
     """The template of each role when the user picks none: the one selected in Deepy's settings for its category, or the role's own."""
-    return {role["id"]: entry_name(entry) for role in ROLES if (entry := resolve(catalog, role.get("auto_template") or role["task"])) is not None}
+    picks = {role["id"]: entry_name(entry) for role in ROLES if role["id"] != "frame_painter" and (entry := resolve(catalog, role["task"])) is not None}
+    if painter := next((entry for entry in catalog if entry.get("frame_painter")), None):
+        picks["frame_painter"] = entry_name(painter)
+    return picks
 
 
 def chosen(doc: dict[str, Any], catalog: list[dict[str, Any]]) -> dict[str, str]:
@@ -148,8 +145,8 @@ def choose(doc: dict[str, Any], catalog: list[dict[str, Any]], role: str, templa
 
 
 def speaks_its_lines(entry: dict[str, Any] | None) -> bool:
-    """A template whose model voices words written in its prompt and follows no audio given to it."""
-    return bool(entry and entry.get("spoken_line") and not entry["audio"])
+    """A template whose model voices words written in its prompt, possibly with voice samples, without a driving soundtrack."""
+    return bool(entry and entry.get("spoken_line") and entry["spoken_line"].speaks)
 
 
 def own_audio(shot: dict[str, Any]) -> bool:
@@ -179,34 +176,22 @@ def voicing_template(doc: dict[str, Any], catalog: list[dict[str, Any]], shown: 
     return next((entry_name(entry) for entry in entries if speaks_its_lines(entry)), None)
 
 
-def with_spoken_lines(doc: dict[str, Any], shot: dict[str, Any], entry: dict[str, Any], prompt: str) -> str:
-    """A shot's prompt with the lines its model says, as its model reads them, before what the prompt says about the sound. The speaker's described voice goes with them, the one thing
-    that carries a voice from shot to shot, and the card of a speaker on screen whom the prompt does not name: the lines name people, and a prompt may only describe them. A line the prompt
-    already has stays where it is. The showrunner's words for a recording go; a prompt the user changed keeps what it says."""
-    if shot.get("updated_by") != "user":
-        prompt = LIP_SYNC_WORDS.sub("", prompt)
-    code, form = str(doc["brief"].get("language") or "en")[:2].lower(), entry["spoken_line"]
-    ids, voices, lines = {}, [], []
+def spoken_settings(doc: dict[str, Any], shot: dict[str, Any], entry: dict[str, Any], settings: dict[str, Any], pictured: Sequence[str] = ()) -> dict[str, Any]:
+    """Resolve the cast in script order. The template's model decides how to write the lines and which media to use."""
+    dialogue = []
+    pictures = {speaker: number for number, speaker in enumerate(pictured, 1)}
     for line in shot.get("dialogue") or []:
-        if not str(line.get("line") or "").strip() or model.says(prompt, line["line"]):
+        if not (words := str(line.get("line") or "").strip()):
             continue
-        member = model.speaker(doc, line["speaker"])
-        name = member["name"] if member and member["name"] else "A voice"
-        card = model.without_quoted_words(str((member or {}).get("description") or "")).rstrip(".")
-        if line["speaker"] not in ids and card and line["speaker"] in (shot.get("cast") or []) and not re.search(rf"\b{re.escape(name)}\b", prompt, re.I):
-            voices.append(f"{name}: {card}.")
-        if line["speaker"] not in ids and member and str(member.get("voice_description") or "").strip():
-            voices.append(f"{name}'s voice: {member['voice_description'].strip().rstrip('.')}.")
-        number = ids.setdefault(line["speaker"], len(ids) + 1)
-        note = str(line.get("note") or "").strip()
-        lines.append(("" if line["speaker"] in (shot.get("cast") or []) else "Off screen, ")
-                     + form["line"].format(speaker=name, note=f", {note}," if note else "", id=f"S{number}", language=LANGUAGE_NAMES.get(code, code), line=line["line"].strip()))
-    if not lines:
-        return prompt
-    text = " ".join([*voices, *lines])
-    at = prompt.find(form["before"]) if form.get("before") else -1
-    closed = lambda part: part if part[-1:] in (".", "!", "?", ":", ";", "") else f"{part}."  # a prompt may end without its full stop: the lines start a sentence
-    return f"{closed(prompt[:at].rstrip())} {text}\n{prompt[at:]}" if at >= 0 else f"{closed(prompt.rstrip())} {text}"
+        member = model.speaker(doc, line["speaker"]) or {}
+        speaker = member.get("id", line["speaker"])
+        dialogue.append({"speaker": speaker, "name": member.get("name"), "shown": speaker in (shot.get("cast") or []), "picture": pictures.get(speaker),
+                         "description": member.get("description") or "", "voice": member.get("voice"), "voice_description": member.get("voice_description") or "",
+                         "line": words, "note": str(line.get("note") or "").strip(), "in_prompt": model.says(settings["prompt"], words)})
+    code = str(doc["brief"].get("language") or "en")[:2].lower()
+    return entry["spoken_line"].settings(settings, dialogue, language=LANGUAGE_NAMES.get(code, code), user_prompt=shot.get("updated_by") == "user",
+                                         start=bool(shot.get("continues") or shot.get("start_from") or settings.get("image_start")),
+                                         end=bool(shot.get("end_on") or settings.get("image_end")))
 
 
 def speech_settings(entry: dict[str, Any], text: str, *, note: str = "", description: str = "", sample: str | None = None, sample_text: str = "") -> dict[str, Any]:
@@ -289,8 +274,8 @@ def whole_take(doc: dict[str, Any], catalog: list[dict[str, Any]], shot: dict[st
 
 
 def soundtrack_choice(model_def: dict[str, Any]) -> str:
-    """A model's audio choice that keeps an audio_guide as the soundtrack its picture follows: the one with S (H3, LTX-2), else A where the input
-    audio is the output's (Viggle); "" when it has none."""
+    """A model's audio choice that keeps an audio_guide as the soundtrack its picture follows: the one with S, else A where the input
+    audio is the output's; "" when it has none."""
     choices = (model_def.get("audio_prompt_type_sources") or {}).get("selection") or []
     return next((choice for choice in choices if "A" in choice and "S" in choice), "") or ("A" if model_def.get("output_audio_is_input_audio") and "A" in choices else "")
 
@@ -355,8 +340,10 @@ def advice(doc: dict[str, Any], catalog: list[dict[str, Any]], any_length: bool 
         for key in ("cast_shots_lip_synced", "lip_synced_without_cast", "lip_sync"):
             result.pop(key, None)
         result.update({role: template for role, shown in (("cast_shots", True), ("shots_without_cast", False)) if role not in user and (template := voicing_template(doc, catalog, shown))})
-        result["spoken_lines"] = ("The user chose that the video model says the lines (the brief's Voices). Write them in the shots' dialogue as usual and do not call speak: render writes them into the prompt. "
-                                  "Leave their words and any lip-sync wording out of the prompt, quote nobody there (the model says what a prompt quotes) and name who speaks. Give a shot about 0.4 s a word plus a second: with more time, the model adds words of its own. A shot with lines takes a template that can say them: "
+        result["spoken_lines"] = ("The user chose that the video model says the lines. The template's prompt guide shows the final model input. "
+                                  "Write the scene in the shot prompt, naming the speakers. Put their exact words and delivery notes only in dialogue. "
+                                  "Render adds the lines, speaker labels and supported cast voice references. Leave the audio inputs to render and do not call speak. "
+                                  "Templates that can say the lines include "
                                   + ", ".join(entry_name(entry) for entry in catalog if entry["task"] in VIDEO_TASKS and speaks_its_lines(entry)) + ".")
     speaking_exception = "" if voiced else " A speaking shot is the exception, as it ends after its line."
     shortest = {template: entry["shortest_s"] for key in ("cast_shots", "shots_without_cast", "cast_shots_lip_synced", "lip_synced_without_cast")
@@ -436,15 +423,13 @@ def lint(doc: dict[str, Any], catalog: list[dict[str, Any]], shot_ids: list[str]
         if doc["brief"].get("voices_from_model") and lines and entry["task"] in VIDEO_TASKS and not speaks_its_lines(entry) and not cut_on_the_song(doc) and not shot.get("audio_slice") and not settings.get("audio_guide") \
                 and (able := voicing_template(doc, catalog, bool(shown))):
             warnings.append(f"{shot['id']} has lines and the user wants the video model to say them, but {entry_name(entry)} cannot: use {able}.")
-        if model_speaks(doc, shot, entry) and lines and shot.get("updated_by") != "user":
-            words, duration = sum(len(line["line"].split()) for line in lines), float(shot.get("duration_s") or 0.0)
-            if duration - words * WORD_S > SPARE_S and duration > entry["shortest_s"] + 0.1 and not any(model.shot_range(doc)):
-                warnings.append(f"{shot['id']} gives {words} words {duration:g} s: with time left, its model adds words of its own. Make it about {words * WORD_S + 1:.0f} s, as near as its model's lengths allow, or give it more to say.")
-            if model.without_quoted_words(prompt := re.sub(r"<d>.*?</d>", " ", str(settings.get("prompt") or ""), flags=re.S)) != prompt.strip(" ;,"):
-                warnings.append(f"{shot['id']}'s prompt quotes words that are not its lines: its model will say them. Describe them instead.")
-        if lines and "<d>" in str(settings.get("prompt") or "") and not model_speaks(doc, shot, entry):  # the model would speak in a voice of its own, not the speaker's sample
-            warnings.append(f"{shot['id']} writes its spoken words in the prompt (<d>): the model voices them itself, in a voice of its own. "
-                            "Speak the lines with `speak` and leave their words out of the prompt: render drives the lips with the recordings.")
+        if lines and (form := entry.get("spoken_line")):
+            voiced = model_speaks(doc, shot, entry)
+            if not voiced or shot.get("updated_by") != "user":
+                duration = float(shot.get("duration_s") or 0.0)
+                issues = form.warnings(str(settings.get("prompt") or ""), voiced=voiced, words=sum(len(line["line"].split()) for line in lines), duration=duration,
+                                       check_length=duration > entry["shortest_s"] + 0.1 and not any(model.shot_range(doc)))
+                warnings.extend(f"{shot['id']} {issue}" for issue in issues)
     if unstaged:
         warnings.append(f"Not staged in 3D yet, as the brief asks: {', '.join(unstaged)}. Give each its shot in the screenplay and call stage_3d: render refuses them until then.")
     return warnings

@@ -1185,12 +1185,12 @@ def split_reads(copies, direct=True, mapped=True, uncached=False):
 
 def close_direct(path=None):
     """The handles of path that direct and buffered reads opened (all without it), once its last view is closed."""
-    if _LINUX:
-        close = os.close
-    else:
+    if sys.platform == "win32":
         kernel = ctypes.WinDLL('kernel32', use_last_error=True)
         kernel.CloseHandle.argtypes = [ctypes.c_void_p]
         close = kernel.CloseHandle
+    else:
+        close = os.close
     with _views_lock:
         if path is not None and any(view[2] == path for view in _views):
             return

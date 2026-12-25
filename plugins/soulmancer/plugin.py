@@ -160,7 +160,7 @@ class SoulmancerPlugin(WAN2GPPlugin):
 
     def migrate_app_data(self):
         from .migration import migrate_data
-        migrate_data(self.settings_root(), self.workspaces_root())
+        migrate_data(self.settings_root(), self.workspaces_root(), report_conflict=True)
 
     def create_web_app(self):
         from .api import create_app

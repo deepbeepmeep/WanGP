@@ -285,26 +285,26 @@ def shot_prompt(shot: dict[str, Any]) -> str:
     return str(shot["generation"].get("settings", {}).get("prompt", "") or "")
 
 
-_QUOTED_CLAUSE = re.compile(r"""[^.;!?]*(?<!\w)['"\u201c\u2018\u00ab][^'"\u201d\u2019\u00bb\n]{2,}?['"\u201d\u2019\u00bb](?!\w)[^.;!?]*[.;!?]?""")
-
-
-def without_quoted_words(text: str) -> str:
-    """A text without the clauses that quote someone's words: a model that voices its prompt says them, whoever they were written for."""
-    return _QUOTED_CLAUSE.sub("", text).strip(" ;,")
-
-
-def compiled_prompt(doc: dict[str, Any], shot: dict[str, Any], lip_sync: bool = True) -> str:
-    """A shot's prompt from what the user wrote on its card and in the brief, for a shot rendered without the showrunner: no language model rewrites it. Empty until the shot says what happens.
-    lip_sync: its speakers follow a recording, and the prompt asks for it. Off, its model says what the prompt quotes, so the cast's quoted words stay out."""
+def compiled_prompt(doc: dict[str, Any], shot: dict[str, Any], lip_sync: bool = True, spoken_line=None) -> str:
+    """The shot written by hand, with the selected model's treatment of cast descriptions and recorded speech."""
     if not str(shot.get("intent") or "").strip():
         return ""
     members = {member["id"]: member for member in doc["cast"]}
     shown = [members[cast_id] for cast_id in shot.get("cast") or [] if cast_id in members]
     speakers = {line.get("speaker") for line in shot.get("dialogue") or []}
     look = ", ".join(str(item).strip() for item in [*(doc["brief"].get("style_tags") or []), doc["brief"].get("style")] if str(item or "").strip())
-    described = lambda member: member["description"] if lip_sync else without_quoted_words(member["description"])
-    parts = [shot["intent"], shot.get("motion"), shot.get("camera"), *(f"{member['name']}: {described(member)}" for member in shown if member.get("description") and described(member)),
-             *(f"{member['name']} is speaking with natural lip movements synchronized" for member in shown if lip_sync and member["id"] in speakers), look]
+    parts = [shot["intent"], shot.get("motion"), shot.get("camera")]
+    for member in shown:
+        description = member.get("description") or ""
+        if spoken_line and not lip_sync:
+            description = spoken_line.description(description)
+        if description:
+            parts.append(f"{member['name']}: {description}")
+    if lip_sync:
+        for member in shown:
+            if member["id"] in speakers:
+                parts.append(spoken_line.lip_sync(member["name"]) if spoken_line else f"{member['name']} is speaking")
+    parts.append(look)
     return " ".join(f"{part.strip().rstrip('.')}." for part in parts if str(part or "").strip())
 
 
@@ -397,6 +397,11 @@ def take_length(doc: dict[str, Any], shot: dict[str, Any]) -> float:
     return length
 
 
+def follows_recording(take: dict[str, Any]) -> bool:
+    """Whether the take followed a recording. Cast samples guide the voice and carry no timing."""
+    return bool((take.get("settings") or {}).get("audio_guide")) and not take.get("voice_references")
+
+
 def cut_lines(doc: dict[str, Any]) -> list[str]:
     """Lines driving a shot's lips that are longer than what the cut plays of the shot: their end is lost."""
     played = {item["shot"]: item["duration_s"] for item in timeline(doc)}
@@ -404,7 +409,7 @@ def cut_lines(doc: dict[str, Any]) -> list[str]:
     for shot in doc["shots"]:
         take = chosen_take(shot)
         spoken = sum(float(line.get("duration_s") or 0.0) for line in spoken_lines(doc, shot))
-        if shot.get("included", True) and take and (take.get("settings") or {}).get("audio_guide") and spoken > played.get(shot["id"], 0.0) + 0.05:
+        if shot.get("included", True) and take and follows_recording(take) and spoken > played.get(shot["id"], 0.0) + 0.05:
             found.append(f"Shot {shot['id']} plays {played[shot['id']]:.2f} s and its line lasts {spoken:.2f} s: the end of the line is cut. Set its `trim` to hold the whole line (take it again if the take is too short).")
         elif shot.get("included", True) and take and spoken and played.get(shot["id"], 9.0) < 2.0:
             found.append(f"Shot {shot['id']} plays only {played[shot['id']]:.2f} s for its line: too short to register. Follow it with a silent reaction shot, or set a longer `trim` after `transcribe_media` shows that part of the take says nothing.")
@@ -641,7 +646,7 @@ def song_drift(doc: dict[str, Any]) -> list[str]:
             away.append((shot["id"], shot["audio_slice"][0] + _trim_of(shot)[0] - start - item["start_s"]))
         if has_lips(doc, shot) and float(shot["duration_s"]) > shot["audio_slice"][1] - shot["audio_slice"][0] + 0.1:
             longer.append(shot["id"])
-        if (take.get("settings") or {}).get("audio_guide") and not shot.get("audio_slice"):
+        if follows_recording(take) and not shot.get("audio_slice"):
             spoken.append(shot["id"])
         if abs(item["duration_s"] - float(shot["duration_s"])) > 0.1 and not away:  # the shots before the first one away from its part
             short.append(f"{shot['id']} plays {item['duration_s']:.2f} s of its planned {float(shot['duration_s']):.2f} s")
@@ -675,7 +680,7 @@ def singing_without_song(doc: dict[str, Any]) -> list[str]:
         return []
     def driven(shot):  # a take by what it was made with, a shot still to shoot by what it asks
         take = chosen_take(shot)
-        return bool((take.get("settings") or {}).get("audio_guide")) if take else bool(shot.get("audio_slice") or (shot["generation"].get("settings") or {}).get("audio_guide"))
+        return follows_recording(take) if take else bool(shot.get("audio_slice") or (shot["generation"].get("settings") or {}).get("audio_guide"))
     found = [shot["id"] for shot in doc["shots"] if shot.get("included", True) and shot.get("cast") and re.search(r"\bsing(s|ing)?\b", shot_prompt(shot), re.IGNORECASE) and not driven(shot)]
     if not found:
         return []
@@ -999,7 +1004,7 @@ def _pictures(shot: dict[str, Any]) -> list[Any]:
     return copy.deepcopy([shot.get("start_from"), shot.get("end_on"), *(settings.get(key) for key in ("image_start", "image_end", "image_refs"))])
 
 
-NUMBERED_PICTURE = re.compile(r"\b(picture|image)\s*\d", re.IGNORECASE)  # "Picture 2", "<Picture 1>", "image 3": a prompt that names pictures by their order
+NUMBERED_PICTURE = re.compile(r"\b(picture|image)\s*\d", re.IGNORECASE)  # "Picture 2", "image 3": a prompt that names pictures by their order
 
 
 def _set_shot_fields(shot: dict[str, Any], fields: dict[str, Any], by: str, revision: int) -> list[str]:
@@ -1126,7 +1131,7 @@ def _add_take(shot: dict[str, Any], take: dict[str, Any], by: str, choose: bool 
               "gpu_s": take.get("gpu_s")}  # gpu_s: the measured generation time, for shoot estimates
     if take.get("base_loras"):  # its LoRAs before the cast's (activated, multipliers): a new take adds the cast's as they are then
         record["base_loras"] = copy.deepcopy(take["base_loras"])
-    record.update({key: take[key] for key in ("tier", "kept_source", "links") if take.get(key)})  # tier: "draft" until it is shot final; kept_source: the edit reads the shot from the source itself;
+    record.update({key: take[key] for key in ("tier", "kept_source", "links", "voice_references") if take.get(key)})  # tier: "draft" until it is shot final; kept_source: the edit reads the shot from the source itself;
     # links: the takes of other shots it was made from (frame_links), to tell when one of them changed
     shot["takes"].append(record)
     if choose or shot["chosen_take"] is None:  # not chosen: another shot's render gave it this take, beside the one it uses

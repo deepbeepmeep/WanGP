@@ -2452,7 +2452,15 @@ def _extract_tie_weights_from_sd(sd , sd_name, verboseLevel =1):
             print(f"Found {tied_weights_count} tied weights for a total of {tied_weights_total/ONE_MB:0.2f} MB, last : {tied_weights_last}")
     return tied_weights
 
-def _pin_sd_to_memory(sd, sd_name, tied_weights = None, gig_tensor_size = BIG_TENSOR_MAX_SIZE, verboseLevel = 1, transposed = {}):
+def _lora_pin_cap(model):
+    # A wrapper can collect LoRA targets from several managed models. They share the process's pinned bytes and promises.
+    sub_loras = getattr(model, "_subloras", None) or ()
+    targets = (model, *(sub_loras.values() if isinstance(sub_loras, dict) else sub_loras))
+    caps = [owner[0].max_reservable_memory for target in targets if (owner := runtime._owner(target)) is not None]
+    return min(caps, default=None)
+
+
+def _pin_sd_to_memory(sd, sd_name, tied_weights = None, gig_tensor_size = BIG_TENSOR_MAX_SIZE, verboseLevel = 1, transposed = {}, cap=None):
     # the tensors of the state dicts (LoRAs) moved into buffers of locked RAM of their own, as far as the reserved RAM budget allows: each
     # tensor is swapped in place with its pinned copy (its tied names follow it), which frees its source. transposed: id -> tensor to store
     # transposed (_prepare_joined_loras): they are written so directly, and leave this dictionary
@@ -2512,7 +2520,8 @@ def _pin_sd_to_memory(sd, sd_name, tied_weights = None, gig_tensor_size = BIG_TE
     total = 0
     planned = 0 # page-rounded bytes of the blocks, locked only once they are filled
     incomplete_pinning = False
-    cap = _get_max_reservable_memory(_get_perc_reserved_mem_max())
+    if cap is None:  # standalone state dict, without an offload object's configured budget
+        cap = _get_max_reservable_memory(_get_perc_reserved_mem_max())
     for size in big_tensors_sizes:
         rounded = -(-size // pinned.PAGE) * pinned.PAGE
         try:
@@ -3819,8 +3828,10 @@ def load_loras_into_model(model, lora_path, lora_multi = None, activate_all_lora
         model._loras_internal = own
         transposed = _prepare_joined_loras(loras_model_data, own) if len(adapters) > 1 else {}
         # each LoRA in locked RAM of its own, released with it when a later load no longer uses it
-        for sd, name, tied_weights in zip(pinned_sd_list, pinned_names_list, pinned_tied_weights_list):
-            _pin_sd_to_memory(sd, name, tied_weights, transposed=transposed)
+        if pinned_sd_list:
+            cap = _lora_pin_cap(model)
+            for sd, name, tied_weights in zip(pinned_sd_list, pinned_names_list, pinned_tied_weights_list):
+                _pin_sd_to_memory(sd, name, tied_weights, transposed=transposed, cap=cap)
         _transpose_in_ram(transposed)
         model._loras_adapters = adapters
         if DROP_UNREFERENCED_PAGES: # what the load read of the LoRA files for copies (factors of split projections, conversions, pinned copies) is not read again

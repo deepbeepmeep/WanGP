@@ -7,6 +7,9 @@ Every pinned byte is normal RAM locked in place (cudaHostRegister):
 - counted in total_bytes, by kind (stats()), against the reserved RAM budget (fits());
 - given back when its owner is closed.
 
+On Apple Silicon, ordinary staging buffers use unified memory. Their reservations count against the same budget and keep the
+same lifetime, without CUDA page registration. CUDA address mappings are unavailable.
+
 PyTorch's pinned allocator (pin_memory=True) rounds each block up to a power of two and keeps freed blocks until
 torch._C._host_emptyCache(), outside any budget. MMGP uses it only for small transient buffers (activations, step inputs).
 
@@ -29,6 +32,7 @@ import numpy
 import torch
 
 PAGE = 4096
+_MPS = sys.platform == "darwin" and torch.backends.mps.is_available()
 LOCKS_RAM = True # pinned tensors live in normal RAM locked in place once filled (cudaHostRegister, about 1 ms per 256 MB), instead of
                  # pinned memory allocated by the CUDA driver (cudaHostAlloc, used if False: tens of ms per 256 MB, or seconds per GB)
 total_bytes = 0 # every byte locked by a Registration
@@ -76,7 +80,9 @@ class Registration:
         with self.guard:
             if self.registered:
                 raise RuntimeError("Host memory is already registered")
-            error = torch.cuda.cudart().cudaHostRegister(self.pointer, self.size, self.flags)
+            if _MPS and self.flags:
+                raise MemoryError("MPS staging memory cannot be mapped as CUDA host memory")
+            error = 0 if _MPS else torch.cuda.cudart().cudaHostRegister(self.pointer, self.size, self.flags)
             if int(error) == 0:
                 self.registered = True
                 with _bytes_lock:
@@ -100,7 +106,7 @@ class Registration:
                     if not wait and _capture_running() or not _synchronize(self.device):
                         _retired.append(self)
                         return False
-                    error = torch.cuda.cudart().cudaHostUnregister(self.pointer)
+                    error = 0 if _MPS else torch.cuda.cudart().cudaHostUnregister(self.pointer)
                     if int(error) != 0:
                         raise RuntimeError(f"cudaHostUnregister returned {error}")
             except Exception as error:

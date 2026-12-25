@@ -4,7 +4,10 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
+
+from tqdm import tqdm
 
 
 _PENDING = ".migrating-from-avatar"
@@ -76,18 +79,41 @@ def _update(path, rebase):
             temp.unlink(missing_ok=True)
 
 
-def migrate_data(settings_root, workspaces_root=None):
+def _empty_layout(folder):
+    """Return only the empty directories the store creates on startup, or None if there is anything to keep."""
+    def plain_directory(path):
+        info = path.lstat()
+        return stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+    if not plain_directory(folder):
+        return None
+    children = list(folder.iterdir())
+    for child in children:
+        if child.name not in ("portraits", "voices", "sessions", "media") or not plain_directory(child) or any(child.iterdir()):
+            return None
+    return children
+
+
+def migrate_data(settings_root, workspaces_root=None, *, report_conflict=False):
     old, new = settings_root / "avatar", settings_root / "soulmancer"
-    if old.is_dir() and (not new.exists() or any(old.iterdir())):
+    marker = new / _PENDING
+    if old.is_dir() and not marker.is_file():
         if new.exists():
-            if any(new.iterdir()):
-                raise FileExistsError(f"Both {old} and {new} exist. Neither data folder was overwritten.")
+            if old.samefile(new) or _empty_layout(old) is not None:
+                return new
+            empty = _empty_layout(new)
+            if empty is None:
+                # The two installations can have different recordings and workspaces with the same IDs.
+                if report_conflict:
+                    tqdm.write(f"[Soulmancer] Using {new}. Existing data in {old} was left untouched and will not appear in Soulmancer.")
+                return new
+            for child in empty:
+                child.rmdir()
             new.rmdir()
         # The marker moves with the recordings. A restart can finish the metadata
         # changes after an interruption without ever duplicating the media.
         (old / _PENDING).touch()
         old.rename(new)
-    marker = new / _PENDING
     if not marker.is_file():
         return new
 

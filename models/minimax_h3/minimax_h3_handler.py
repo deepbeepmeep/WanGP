@@ -940,6 +940,8 @@ class family_handler:
                     "distilled_4b": DISTILLED_TEXT_ENCODER_CONFIG,
                 },
             }, H3_DENOISING_PRIORITY_INFOS)
+            if base_model_type == H3_IMAGE_PRUNED_ARCHITECTURE:
+                result["frame_painter_template"] = "H3-Image Pruned 6 Steps"
             return _with_self_refiner(result)
         if base_model_type == P_H3_IMAGE_ARCHITECTURE:  # phase 2 adds the FL2VA LoRA Accelerator when no accelerator has a phase-2 multiplier
             return _with_self_refiner({**query_p_h3_image_def(H3_DENOISING_PRIORITY_INFOS), TURBO_LORA_KEY: build_hf_url(REPO_ID, "loras", TURBO_LORA_FILE)})
@@ -991,7 +993,8 @@ class family_handler:
                 "specialities": [{"name": "character replacement", "aliases": ["recasting", "person swap"], "description": "Recasts the people of a video from painted frames, keeping motion, camera, timing and soundtrack."}]
                                 if mode == "swap" else
                                 [{"name": "video object and scene editing", "aliases": ["object removal", "background replacement", "weather change"], "description": "Removes, replaces or adds objects and changes setting, weather or light from painted frames, keeping people and motion."}],
-                "video_edit": {"kind": mode, "input": "painted_frames", "pins": True, "max_images_per_window": VIGGLE_REMAKE_MAX_PICTURES, "continuation_overlap": VIGGLE_REMAKE_OVERLAP},
+                "video_edit": {"kind": mode, "input": "painted_frames", "pins": True, "window_prompt": True, "max_cuts_per_window": 3,
+                               "max_images_per_window": VIGGLE_REMAKE_MAX_PICTURES, "continuation_overlap": VIGGLE_REMAKE_OVERLAP},
                 "infos": VIGGLE_REMAKE_INFOS[mode] + H3_SELF_REFINER_INFOS,
                 "prompt_infos": VIGGLE_REMAKE_PROMPT_INFOS,
                 "deepy_infos": VIGGLE_REMAKE_DEEPY_INFOS[mode] + SELF_REFINER_DEEPY_INFOS,
@@ -1158,7 +1161,7 @@ class family_handler:
             "sample_solvers": [("Euler", "euler")] if fixed_schedule else [("Euler", "euler"), ("RES Multistep", "res_multistep"), ("Ralston 2S (~2x slower)", "ralston_2s")] + ([("Pika Re-noise (6 Steps)", PIKA_SOLVER), ("DMAD Re-noise", DMAD_SOLVER)] if pika_supported else []),
             "no_negative_prompt": True,
             "returns_audio": True,
-            "spoken_line_prompt": {"line": "{speaker}{note} says ({id}) <d>[{language}] {line}</d>", "before": "overall_soundscape:"},  # a line for H3 to voice, and the section of a structured prompt it goes before
+            "spoken_line_prompt": True,  # the handler supplies the shot prompt for this template
             "audio_window_alignment": True,
             "audio_overlap_repair_ms": 25,  # sources without an audio tail: one audio latent, plus the measured waveform shortfall
             "audio_tail_ms": 100,  # generate() returns audio running past the last frame (H3_AUDIO_TAIL_LATENTS)
@@ -1482,6 +1485,17 @@ class family_handler:
                 "infos": H3_WORLD_INFOS, "prompt_infos": H3_WORLD_PROMPT_INFOS, "deepy_infos": H3_WORLD_DEEPY_INFOS, "deepy_prompt_infos": H3_WORLD_DEEPY_PROMPT_INFOS,
             })
         return result
+
+    @staticmethod
+    def video_edit_prompt(video_edit):
+        from .remake_prompt import RemakePrompt
+        return RemakePrompt(video_edit["kind"])
+
+    @staticmethod
+    def spoken_line_prompt(base_model_type, preset):
+        """Prepare dialogue and check shot prompts. Deepy reads the template's deepy_prompt_infos."""
+        from .shot_prompt import SpokenPrompt
+        return SpokenPrompt(base_model_type in (REF2VA_ARCHITECTURE, REF2VA_PRUNED_ARCHITECTURE), preset)
 
     @staticmethod
     def mockup_guide_task(base_model_type, part, settings=None):

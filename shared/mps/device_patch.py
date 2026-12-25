@@ -6,7 +6,6 @@ stub attributes for CUDA-only code paths.
 """
 import os
 import sys
-import types
 
 # CRITICAL: Disable torch.compile / dynamo before torch is imported.
 # PyTorch 2.11 on macOS is built with USE_CUDA=OFF. torch.compile traces into
@@ -16,8 +15,13 @@ os.environ.setdefault('TORCH_COMPILE', '0')
 os.environ.setdefault('TORCHINDUCTOR', '0')
 os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')
 
+_patch_applied = False
+
 def apply_mps_patch():
     """Patch torch.cuda functions for MPS compatibility."""
+    global _patch_applied
+    if _patch_applied:  # Both module import and startup request the patch.
+        return True
     import torch as _torch
 
     chip_name = _get_chip_name()
@@ -34,13 +38,62 @@ def apply_mps_patch():
     print(f"[MPS Patch] Detected: {chip_name}, {system_ram_gb:.0f}GB RAM")
     print(f"[MPS Patch] Device capability: {dev_cap}, BF16: {bfloat16_supported}")
 
-    # Dummy objects
-    _dummy_stream = types.SimpleNamespace(
-        synchronize=_torch.mps.synchronize,
-        wait_stream=lambda *a, **kw: None,
-        query=lambda: True,
-        priority=0,
-    )
+    # All CUDA stream handles here refer to the same MPS command queue. A host buffer can be reused only after its copy completes.
+    class _MpsEvent:
+        def __init__(self, enable_timing=False, blocking=False, interprocess=False, external=False):
+            self._timing = enable_timing
+            self._event = None
+
+        def record(self, stream=None):
+            if self._event is None:
+                self._event = _torch.mps.Event(enable_timing=self._timing)
+            self._event.record()
+
+        def query(self):
+            # MMGP releases cancelled transfers with a fresh, unrecorded event.
+            return self._event is None or self._event.query()
+
+        def synchronize(self):
+            if self._event is not None:
+                self._event.synchronize()
+
+        def wait(self, stream=None):
+            if self._event is not None:
+                self._event.wait()
+
+        def elapsed_time(self, end_event):
+            if self._event is None or end_event._event is None:
+                raise RuntimeError("Both MPS events must be recorded before measuring elapsed time")
+            return self._event.elapsed_time(end_event._event)
+
+    class _MpsStream:
+        cuda_stream = 0  # one stable stream identity for block pacing
+        priority = 0
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def record_event(self, event=None):
+            if event is None:
+                event = _MpsEvent()
+            event.record(self)
+            return event
+
+        def wait_event(self, event):
+            event.wait(self)
+
+        def wait_stream(self, stream):
+            pass  # both handles submit to the same queue
+
+        def synchronize(self):
+            _torch.mps.synchronize()
+
+        def query(self):
+            # MPS has no stream query. Polling a new event on every call could wait forever.
+            self.synchronize()
+            return True
+
+    _stream = _MpsStream()
 
     class _CudaDeviceProperties:
         def __init__(self):
@@ -51,13 +104,6 @@ def apply_mps_patch():
             _torch.cuda._device_props_cache = self
         multi_processor_count = 0
         warp_size = 32
-
-    class _DummyEvent:
-        def __init__(self, *a, **kw): pass
-        def record(self, *a, **kw): pass
-        def elapsed_time(self, *a, **kw): return 0.0
-        def synchronize(self, *a, **kw): pass
-        def query(self): return True
 
     class _DummyDeviceContext:
         def __init__(self, device=None): pass
@@ -108,30 +154,23 @@ def apply_mps_patch():
     _cuda.is_available = lambda: False
     _cuda._is_compiled = lambda: False
     _cuda.empty_cache = _torch.mps.empty_cache
-    _cuda.synchronize = _torch.mps.synchronize
+    _cuda.synchronize = lambda device=None: _torch.mps.synchronize()
     _cuda.get_device_capability = lambda device=None: dev_cap
     _cuda.manual_seed_all = lambda seed: None
     _cuda.manual_seed = lambda device_or_seed, seed=None: None
-    _cuda.current_stream = lambda device=None: _dummy_stream
+    _cuda.current_stream = lambda device=None: _stream
     _cuda.get_device_properties = lambda device=None: _CudaDeviceProperties()
     _cuda._CudaDeviceProperties = _CudaDeviceProperties
-    _cuda.default_stream = lambda device=None: _dummy_stream
+    _cuda.default_stream = lambda device=None: _stream
     _cuda.set_device = lambda device: None
     _cuda.current_device = lambda: 0
     _cuda.device_count = lambda: 1
     _cuda.ipc_collect = lambda: None
     _cuda.device = _DummyDeviceContext
 
-    class _PatchedStream:
-        priority = 0
-        def __init__(self, *a, **kw): pass
-        def synchronize(self, *a, **kw): pass
-        def wait_stream(self, *a, **kw): pass
-        def query(self): return True
-
-    _cuda.Stream = _PatchedStream
+    _cuda.Stream = _MpsStream
     _cuda.stream = lambda s: _DummyStreamContext(s)
-    _cuda.Event = _DummyEvent
+    _cuda.Event = _MpsEvent
     _cuda.is_bf16_supported = lambda device=None: bfloat16_supported
     _cuda.bfloat16_supported = lambda device=None: bfloat16_supported
     _cuda.is_current_stream_capturing = lambda: False
@@ -296,7 +335,8 @@ def apply_mps_patch():
     if not hasattr(_torch.nn.Parameter, "weight"):
         _torch.nn.Parameter.weight = property(lambda self: self)
 
-    return True  # signal success
+    _patch_applied = True
+    return True
 
 def _get_chip_name():
     try:

@@ -98,13 +98,15 @@ def mount_web_apps(app, base_url):
     """Called once by the shared server after the Plugin manager has loaded apps."""
     import traceback
     public_apps = {}
+    failed_paths = set()
     for web_app in get_plugin_web_apps():
         try:
             app.mount(web_app.path, web_app.factory())
             public_apps[web_app.plugin_id] = web_app
         except Exception:
+            failed_paths.add(web_app.path)
             print(f"[Plugins] Could not start the web app of Plugin '{web_app.plugin_id}':")
             traceback.print_exc()
-    public_apps.update({entry.plugin_id: entry for entry in get_plugin_navigation() if entry.enabled})
+    public_apps.update({entry.plugin_id: entry for entry in get_plugin_navigation() if entry.enabled and entry.path not in failed_paths})
     for entry in public_apps.values():
         tqdm.write(f"{entry.name} App: {base_url.rstrip('/')}{entry.path}/")

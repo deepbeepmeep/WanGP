@@ -472,11 +472,11 @@ class Showrunner:
 
     def add_take(self, production_id: str, shot_id: str, path: str | Path, *, by: str, settings: dict[str, Any] | None = None, media_id: str | None = None,
                  note: str = "", gpu_s: float | None = None, base_loras: list[Any] | None = None, tier: str | None = None, kept_source: bool = False, choose: bool = True,
-                 links: dict[str, Any] | None = None) -> dict[str, Any]:
+                 links: dict[str, Any] | None = None, voice_references: bool = False) -> dict[str, Any]:
         production = self.store.get(production_id)
         facts = self.take_facts(production, production.resolve(production.adopt(path)))  # a take from outside the production is copied in
         take = {**facts, "media": media_id, "settings": production.rel_settings(settings or {}), "note": note, "gpu_s": None if gpu_s is None else round(gpu_s, 1), "base_loras": base_loras, "tier": tier, "kept_source": kept_source,
-                "links": links}
+                "links": links, "voice_references": voice_references}
         result = production.apply([{"op": "add_take", "shot": shot_id, "take": take, "choose": choose}], by=by)
         return {**result[0], **facts}
 
@@ -488,7 +488,7 @@ class Showrunner:
         take = model.find(shot["takes"], take_id, "take")
         lines = [line["line"] for line in shot.get("dialogue") or [] if str(line.get("line") or "").strip()
                  and (not shot.get("staged") or model.says(model.shot_prompt(shot), line["line"]))]  # a shot staged in 3D says the lines its staging wrote into its prompt
-        if not lines or take.get("kind") != "video" or not take.get("has_audio") or (take.get("settings") or {}).get("audio_guide") and not shot.get("staged") \
+        if not lines or take.get("kind") != "video" or not take.get("has_audio") or model.follows_recording(take) and not shot.get("staged") \
                 or not templates.model_speaks(doc, shot, templates.resolve(self.catalog(doc), shot["generation"].get("template"))):
             return None
         if listening:
@@ -951,16 +951,17 @@ class Showrunner:
             raise ValueError("This shot has no take with saved settings yet: use Render now.")
         tier = take.get("tier")
         ends = {"image_start", "image_end"}
-        if shot.get("continues") or shot.get("start_from") or shot.get("end_on") or ends & set(take["settings"]) or ends & set(shot["generation"].get("settings") or {}) or shot.get("audio_slice") or templates.own_audio(shot) or shot.get("staged"):
-            # Rebuild the shot with the current pictures and audio, including its excerpt of the current song (a shot staged in 3D: with its staging's settings as they are now).
+        template = shot["generation"].get("template")
+        entry = templates.resolve(self.catalog(doc), template or take["settings"].get("template"))
+        if shot.get("continues") or shot.get("start_from") or shot.get("end_on") or ends & set(take["settings"]) or ends & set(shot["generation"].get("settings") or {}) \
+                or shot.get("audio_slice") or templates.own_audio(shot) or shot.get("staged") or take.get("voice_references") or shot.get("dialogue") and templates.model_speaks(doc, shot, entry):
+            # Rebuild from the current pictures, staging, audio and cast. A new line or a changed sample can renumber every voice in the prompt.
             self.render_directly(production_id, [shot_id], final=tier == "final", new_seed=True if new_seed else take["settings"].get("seed", False))
             return {"shot": shot_id, "status": "rendering"}
         settings = production.resolve_settings(take["settings"])
         settings.update({key: value for key, value in shot["generation"].get("settings", {}).items() if key in ("prompt", "alt_prompt", "negative_prompt")})
         if take.get("base_loras"):  # the cast cards say which LoRAs of the cast this take gets, as they are now
             settings["activated_loras"], settings["loras_multipliers"] = take["base_loras"]
-        template = shot["generation"].get("template")
-        entry = templates.resolve(self.catalog(doc), template or settings.get("template"))
         if template and settings.get("template") and template != settings["template"]:  # the user picked another model: the shot's content on it, not the old model's settings
             settings = {"template": template, **{key: value for key, value in settings.items() if key in CONTENT_SETTINGS}}
             if entry is not None and not entry["refs"]:
@@ -968,8 +969,6 @@ class Showrunner:
         if letters := templates.soundtrack_letters(shot, entry, settings):
             settings["audio_prompt_type"] = letters  # as render: the driving audio kept as the soundtrack the picture follows
         settings.update(templates.planned_length(doc, shot, entry))  # the shot as it is now, not its last take's length
-        if not settings.get("audio_guide") and templates.model_speaks(doc, shot, entry) and settings.get("prompt"):
-            settings["prompt"] = templates.with_spoken_lines(doc, shot, entry, settings["prompt"])  # the shot's prompt does not hold its lines
         settings, base_loras = self.with_cast_loras(doc, shot, entry, settings)
         if new_seed:
             settings["seed"] = random.randint(0, 2 ** 31 - 1)
@@ -1049,7 +1048,7 @@ class Showrunner:
             generation["template"] = template
         if not model.shot_prompt(shot).strip():
             entry = templates.resolve(catalog, generation.get("template") or shot["generation"].get("template"))
-            if not (prompt := model.compiled_prompt(doc, shot, lip_sync=not templates.model_speaks(doc, shot, entry))):
+            if not (prompt := model.compiled_prompt(doc, shot, lip_sync=not templates.model_speaks(doc, shot, entry), spoken_line=entry and entry.get("spoken_line"))):
                 raise ValueError(f"{shot['title'] or shot['id']} has nothing to render yet: write what happens in it, or its prompt.")
             generation["settings"] = {"prompt": prompt}
         return generation

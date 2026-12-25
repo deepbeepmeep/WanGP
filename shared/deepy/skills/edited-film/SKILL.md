@@ -25,14 +25,13 @@ The timeline comes first: every shot, sound and subtitle is placed on it, and th
   or the user's recording) and speak every line with `gen_speech_from_sample` from it. Describing the voice again for each line gives
   another voice each time.
 - Drive each speaking shot by its own speech clip (`gen_video_with_speech`) with `video_length` set to the speech's duration in seconds (such as `"6.4s"`).
-- Two people talking in one shot: a model that takes audio references (`model.media_inputs.audio` lists `reference`; check the
-  `gen_video_with_speech` and the `gen_video_with_refs` defaults) can voice both. Give each speaker's voice sample (at least 2 s) as an audio reference (`audio_prompt_type` `AB`: `audio_guide`, `audio_guide2`),
-  bind it to that speaker's picture in the prompt (`<Subject 1> is the woman from <Picture 1>, speaking with the voice of <Audio 1>`),
-  and write the words the way its `prompt_infos` say. The model then says the words itself, less exactly than a spoken clip: keep one
-  speech clip per shot for a single speaker.
+- For several people talking in one shot, check `model.media_inputs.audio` for `reference` on the `gen_video_with_speech` and
+  `gen_video_with_refs` templates. Read the selected template's input and prompt guidance for sample lengths, supported speaker count,
+  how to bind each voice to the right person and how to write their words. The video model may improvise. Use a recorded clip when
+  the words must be exact.
 - A line shorter than its shot: pad the clip with silence to the shot's length, and cut the shot about 0.35 s after the line ends. The
   model fills the silence with invented words, so the part after the line is not usable.
-- Describe a speaking shot as the person speaking to camera with natural lip movements synchronized, and nothing that competes with the mouth: no written line of dialogue, no language or audio mention, no smiling, waving or nodding. Written dialogue in the prompt leaves the lips still in about half of the shots.
+- For a recorded line, follow the template's lip-sync guidance. Keep the mouth visible and avoid competing facial actions.
 - A lip-synced shot carries its speech in its own soundtrack, aligned with the lips: mix with `include_video_audio: true`, add only music and other sounds, and duck the music under it with `ducking: {"tracks": [<music index>], "under": ["video"]}`. Placing the speech files again at computed offsets drifts them away from the lips.
 - Narration over inserts: one clip per insert, placed where the insert starts (`remux_media` mix `offsets_s`).
 - `merge_videos` with cuts keeps every clip's speech aligned; a crossfade fades the last `transition_s` of the outgoing clip's sound, so cut around speech.
