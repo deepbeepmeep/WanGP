@@ -1164,6 +1164,7 @@ class family_handler:
             "spoken_line_prompt": True,  # the handler supplies the shot prompt for this template
             "audio_window_alignment": True,
             "audio_overlap_repair_ms": 25,  # sources without an audio tail: one audio latent, plus the measured waveform shortfall
+            "audio_overlap_repair_frames": 1,  # native continuation regenerates the join frame's audio only
             "audio_tail_ms": 100,  # generate() returns audio running past the last frame (H3_AUDIO_TAIL_LATENTS)
             "end_image_before_discarded_frames": True,  # discarded last frames follow the end image of non-final windows
             "multimedia_generation": True,
