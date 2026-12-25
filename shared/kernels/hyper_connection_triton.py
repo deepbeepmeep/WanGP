@@ -220,7 +220,7 @@ def launch_norm(state, next_state, output, weights, norm, normed, eps, streams, 
     assert state.is_cuda and norm.is_cuda and (not fold or (output.is_cuda and weights.is_cuda))
     flag = pdl.enabled(state.device)
     _norm_kernel[(state.shape[0], streams)](state, next_state, output if fold else state, weights if fold else state, norm, normed, normed if low is None else low, eps, hidden, streams, fold, low is not None, triton.next_power_of_2(hidden),
-                                            PDL=flag, num_warps=8, launch_pdl=flag)
+                                            PDL=flag, num_warps=8, **pdl.pdl_kwargs(state.device))
 
 
 def dense(weight):
@@ -304,7 +304,7 @@ def combine_(state, routed, weights, streams, hidden, shared=None, gate=None):
     block, has_shared = 256, shared is not None
     assert hidden % block == 0 and state.is_cuda and routed.is_cuda and weights.is_cuda and (not has_shared or (shared.is_cuda and gate.is_cuda))
     flag = pdl.enabled(state.device)
-    _combine_kernel[(hidden // block, streams, tokens)](state, routed, shared if has_shared else routed, gate if has_shared else weights, weights, hidden, streams, has_shared, block, PDL=flag, num_warps=4, launch_pdl=flag)
+    _combine_kernel[(hidden // block, streams, tokens)](state, routed, shared if has_shared else routed, gate if has_shared else weights, weights, hidden, streams, has_shared, block, PDL=flag, num_warps=4, **pdl.pdl_kwargs(state.device))
     torch.autograd.graph.increment_version(state)
     return state
 
@@ -320,7 +320,7 @@ def router_rows(x, router, gate_row, config=None):
     gate = torch.empty(tokens, 1, dtype=torch.float32, device=device)
     groups = triton.cdiv(experts, rows)
     flag = pdl.enabled(device)
-    _router_kernel[(groups + 1, tokens)](x, router, gate_row, logits, gate, experts, width, groups, rows, columns, PDL=flag, num_warps=warps, launch_pdl=flag)
+    _router_kernel[(groups + 1, tokens)](x, router, gate_row, logits, gate, experts, width, groups, rows, columns, PDL=flag, num_warps=warps, **pdl.pdl_kwargs(device))
     return logits, gate
 
 
@@ -330,7 +330,7 @@ def softmax_topk(logits, top, ids=None, weights=None):
     ids = torch.empty(tokens, top, dtype=torch.int32, device=logits.device) if ids is None else ids
     weights = torch.empty(tokens, top, dtype=torch.float32, device=logits.device) if weights is None else weights
     flag = pdl.enabled(logits.device)
-    _route_kernel[(tokens,)](logits, ids, weights, experts, top, triton.next_power_of_2(experts), triton.next_power_of_2(top), PDL=flag, num_warps=1, launch_pdl=flag)
+    _route_kernel[(tokens,)](logits, ids, weights, experts, top, triton.next_power_of_2(experts), triton.next_power_of_2(top), PDL=flag, num_warps=1, **pdl.pdl_kwargs(logits.device))
     return ids, weights
 
 
@@ -340,7 +340,7 @@ def silu_product(gate, value):
     output = torch.empty(gate.shape, dtype=gate.dtype, device=gate.device)
     block = 64
     flag = pdl.enabled(gate.device)
-    _silu_product_kernel[(width // block, tokens)](gate, value, output, width, block, PDL=flag, num_warps=2, launch_pdl=flag)
+    _silu_product_kernel[(width // block, tokens)](gate, value, output, width, block, PDL=flag, num_warps=2, **pdl.pdl_kwargs(gate.device))
     return output
 
 
@@ -367,7 +367,7 @@ def _ngram_gate_kernel(STATE, KEY, VALUE, NORM_QUERY, NORM_KEY, NORM_CONV, GATED
 
 def _ngram_gate_into(state, key, value, norm_query, norm_key, norm_conv, eps, streams, hidden, gated, normalized, flag):
     tokens = state.shape[0]
-    _ngram_gate_kernel[(tokens, streams)](state, key, value, norm_query, norm_key, norm_conv, gated, normalized, eps, hidden, streams, triton.next_power_of_2(hidden), PDL=flag, num_warps=8, launch_pdl=flag)
+    _ngram_gate_kernel[(tokens, streams)](state, key, value, norm_query, norm_key, norm_conv, gated, normalized, eps, hidden, streams, triton.next_power_of_2(hidden), PDL=flag, num_warps=8, **pdl.pdl_kwargs(state.device))
 
 
 def ngram_gate(state, key, value, norm_query, norm_key, norm_conv, eps, streams, hidden):
@@ -502,7 +502,7 @@ def _down_tokens(normed, down, inject, low, connection, streams, group, config, 
     inject_rows, inject_type, inject_bytes = down if inject is None else inject
     _down_tokens_kernel[(groups + (0 if inject is None else triton.cdiv(streams, rows)), triton.cdiv(tokens, group))](
         normed, down[0], inject_rows, low, low if inject is None else connection, tokens, down[2], inject_bytes, rank, width, streams, groups, rows, columns, group,
-        rank % rows == 0 and streams % rows == 0, dense_weights, down[1], inject_type, PDL=pdl.enabled(normed.device), num_warps=warps, launch_pdl=pdl.enabled(normed.device))
+        rank % rows == 0 and streams % rows == 0, dense_weights, down[1], inject_type, PDL=pdl.enabled(normed.device), num_warps=warps, **pdl.pdl_kwargs(normed.device))
 
 
 def _up_tokens(low, normed, up, mixed, unrounded, streams, hidden, group, config, rank, dense_weight):
@@ -510,10 +510,10 @@ def _up_tokens(low, normed, up, mixed, unrounded, streams, hidden, group, config
     keep = unrounded is not None
     if tile == rank:  # the candidates' tiles are powers of two
         _up_whole_kernel[(hidden // columns, triton.cdiv(normed.shape[0], group))](low, normed, up[0], mixed, unrounded if keep else low, normed.shape[0], up[2], rank, hidden, streams, columns, group,
-                                                                                    keep, dense_weight, up[1], PDL=pdl.enabled(normed.device), num_warps=warps, launch_pdl=pdl.enabled(normed.device))
+                                                                                    keep, dense_weight, up[1], PDL=pdl.enabled(normed.device), num_warps=warps, **pdl.pdl_kwargs(normed.device))
         return
     _up_tokens_kernel[(hidden // columns, triton.cdiv(normed.shape[0], group))](low, normed, up[0], mixed, unrounded if keep else low, normed.shape[0], up[2], rank, hidden, streams, columns, tile, group,
-                                                                                 keep, dense_weight, up[1], PDL=pdl.enabled(normed.device), num_warps=warps, launch_pdl=pdl.enabled(normed.device))
+                                                                                 keep, dense_weight, up[1], PDL=pdl.enabled(normed.device), num_warps=warps, **pdl.pdl_kwargs(normed.device))
 
 
 def launch_down_tokens(normed, down, inject, low, connection, streams, group, config=DOWN_CONFIG):

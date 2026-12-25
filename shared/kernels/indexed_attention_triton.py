@@ -51,7 +51,7 @@ def project_pair(x, weight_a, weight_b):
     out_a = torch.empty(tokens, rows_a, dtype=torch.float32, device=x.device)
     out_b = torch.empty(tokens, rows_b, dtype=torch.float32, device=x.device)
     _project_pair_kernel[(triton.cdiv(rows_a + rows_b, PROJECT_ROWS), tokens)](x, weight_a, weight_b, out_a, out_b, rows_a, rows_b, width, PROJECT_ROWS, PROJECT_COLUMNS, PDL=pdl.enabled(x.device), num_warps=PROJECT_WARPS,
-                                                                               launch_pdl=pdl.enabled(x.device))
+                                                                               **pdl.pdl_kwargs(x.device))
     return out_a, out_b
 
 
@@ -81,7 +81,7 @@ def norm_rope(x, weight, cos, sin, eps, heads, dim, stride_dim=None):
     assert x.is_cuda and weight.is_cuda and cos.is_cuda and sin.is_cuda
     out = torch.empty(rows, heads, dim, dtype=torch.float32, device=x.device)
     _norm_rope_kernel[(rows, heads)](x, out, weight, cos, sin, heads * stride_dim, stride_dim, heads * dim, dim, cos.shape[1], eps, dim, cos.shape[1], PDL=pdl.enabled(x.device), num_warps=2, num_stages=1,
-                                     launch_pdl=pdl.enabled(x.device))
+                                     **pdl.pdl_kwargs(x.device))
     return out
 
 
@@ -141,7 +141,7 @@ def append_index(raw, cos, sin, sequence, table, raw_ring, cos_ring, sin_ring, p
     rotary, ring = cos.shape[1], raw_ring.shape[0]
     fits = tokens + ratio - 1 <= ring
     _append_kernel[(tokens,)](raw, cos, sin, sequence, table, raw_ring, cos_ring, sin_ring, pool, weight, table.shape[0], sequence if real is None else real, eps, dim, rotary, ratio, pool.shape[1], ring, fits, real is not None, PDL=pdl.enabled(raw.device), num_warps=2,
-                              num_stages=1, launch_pdl=pdl.enabled(raw.device))
+                              num_stages=1, **pdl.pdl_kwargs(raw.device))
     if not fits:  # a long pass: the end of it, after the programs that read the rings (of a padded pass, its last real rows: the first one repeated where they are fewer than the ring)
         last = slice(-ring, None) if real is None else (real.long() - ring + torch.arange(ring, device=raw.device)).clamp_min(0); rows = sequence[last] % ring
         raw_ring[rows] = raw[last].float()
@@ -273,14 +273,14 @@ def select_blocks(q, pool, table, sequence, budget, ratio, ring_start=None, sink
     stride = table.shape[0] * per_page
     scores = torch.empty(queries, stride, dtype=torch.float32, device=device)
     _scores_kernel[(queries, table.shape[0])](q, pool, table, sequence, scores, stride, budget, heads, dim, per_page, ratio, precision, PDL=pdl.enabled(q.device), num_warps=4, num_stages=1,
-                                                launch_pdl=pdl.enabled(q.device))
+                                                **pdl.pdl_kwargs(q.device))
     ids = torch.empty(queries, budget + 1, dtype=torch.int32, device=device)
     counts = torch.empty(queries, 3, dtype=torch.int32, device=device)
     ring = torch.full((1,), 1 << 30, dtype=torch.int32, device=device) if ring_start is None else ring_start
     capacity = max(LIST_FACTOR * budget, SELECT_CHUNK)
     listed_keys, listed_ids = torch.empty(2, queries, capacity, dtype=torch.int32, device=device) if stride > 2 * SELECT_CHUNK else (ids, ids)  # a table this short reads the scores only
     _select_kernel[(queries,)](scores.view(torch.int32), sequence, ring, ids, counts, listed_keys, listed_ids, stride, budget, budget + 1, sink, capacity, recent if ring_start is not None else 0, ratio, SELECT_CHUNK, SELECT_SAMPLE, PDL=pdl.enabled(q.device), num_warps=SELECT_WARPS,
-                               num_stages=1, launch_pdl=pdl.enabled(q.device))
+                               num_stages=1, **pdl.pdl_kwargs(q.device))
     return ids, counts
 
 
@@ -466,7 +466,7 @@ def _gate_kernel(ATTENDED, GATE, OUT, D: tl.constexpr, PDL: tl.constexpr = False
 def gate_rows(attended, q_full, rows, dim, dtype):
     """[rows, dim] in dtype, the rows of heads: attended [rows, dim] by the sigmoid of the gates in q_full [rows, 2 * dim]."""
     output = torch.empty(rows, dim, dtype=dtype, device=attended.device)
-    _gate_kernel[(rows,)](attended, q_full, output, dim, PDL=pdl.enabled(attended.device), num_warps=4, num_stages=1, launch_pdl=pdl.enabled(attended.device))
+    _gate_kernel[(rows,)](attended, q_full, output, dim, PDL=pdl.enabled(attended.device), num_warps=4, num_stages=1, **pdl.pdl_kwargs(attended.device))
     return output.view(attended.shape[0], -1)
 
 
@@ -497,9 +497,9 @@ def attend_selected(q, q_full, ids, counts, sequence, table, module, base, ring_
     _attend_kernel[(queries, module.num_kv_heads, chunks)](q, k_cache, v_cache, k_scale, v_scale, k_min, v_min, *overlay, ids, counts, sequence, table, base if has_overlay else dummy, ring_start if has_overlay else dummy, partial, maximum, denominator,
                                                            ids.shape[1], table.shape[0], triton.cdiv(module.top_blocks, chunks), heads, module.num_kv_heads, dim, page, module.ratio, chunks, triton.next_power_of_2(groups), TILE_TOKENS, module.scale, k_bits, k_asym, v_bits, v_asym,
                                                            has_overlay, layout.sink_tokens(page) if has_overlay else 0, max(layout.slots, TILE_TOKENS) if has_overlay else TILE_TOKENS, PRECISION if precision == SPLIT_BF16 else precision, precision == SPLIT_BF16, PDL=pdl.enabled(device), num_warps=4, num_stages=1,
-                                                           launch_pdl=pdl.enabled(device))
+                                                           **pdl.pdl_kwargs(device))
     output = torch.empty(queries, heads * dim, dtype=dtype, device=device) if output is None else output
-    _reduce_gate_kernel[(queries * heads,)](partial, maximum, denominator, q_full, output, chunks, dim, PDL=pdl.enabled(device), num_warps=4, num_stages=1, launch_pdl=pdl.enabled(device))
+    _reduce_gate_kernel[(queries * heads,)](partial, maximum, denominator, q_full, output, chunks, dim, PDL=pdl.enabled(device), num_warps=4, num_stages=1, **pdl.pdl_kwargs(device))
     return output
 
 
