@@ -3,9 +3,9 @@ import math
 import torch
 import torch.nn.functional as F
 
-from shared.utils.utils import guide_mask_to_float, guide_to_float
+from shared.utils.utils import guide_mask_to_float, guide_to_float, resize_lanczos_frames
 
-from .ltx2_runtime import LTX2_LAPLACIAN_BLEND_MASK_LOW_RES_LONG_SIDE, LTX2_MASKED_CONTROL_VIDEO_PAD_RGB
+from .ltx2_runtime import LTX2_LAPLACIAN_BLEND_MASK_LOW_RES_LONG_SIDE, LTX2_MASKED_CONTROL_VIDEO_PAD_RGB, LTX2_OUTPAINTING_LAPLACIAN_MASK_LOW_RES_DILATION
 
 
 def _normalize_outpainting_dims(outpainting_dims) -> list[float] | None:
@@ -151,6 +151,66 @@ def _laplacian_pyramid_blend(generated: torch.Tensor, source: torch.Tensor, mask
     for level in reversed(blended[:-1]):
         result = F.interpolate(result, size=level.shape[-2:], mode="bilinear", align_corners=False) + level
     return result.clamp_(0.0, 1.0).permute(1, 0, 2, 3)
+
+
+def prepare_outpaint_refinement(decoded, source, mask, height, width, interrupt_check=None):
+    """Blend stage-one THWC pixels, then Lanczos resize into the tiled encoder's uint8 BCTHW input."""
+    from .ltx_pipelines.utils.media_io import resize_and_center_crop
+
+    frames, low_h, low_w, _ = decoded.shape
+    # Work in small batches so a long clip never needs a full-resolution float copy.
+    canvas = torch.empty((1, 3, frames, height, width), dtype=torch.uint8, device="cpu")
+    for start in range(0, frames, 8):
+        if interrupt_check is not None and interrupt_check():
+            return None
+        stop = min(start + 8, frames)
+        pixels = decoded[start:stop].permute(3, 0, 1, 2)
+        if start < min(source.shape[1], mask.shape[1]):
+            # Match the guide crop. Interpolate the mask with the same kernel so even
+            # partially green samples at an odd boundary are sanitised before blending.
+            guide = guide_to_float(source[:, start:stop]).permute(1, 2, 3, 0)
+            matte = guide_mask_to_float(mask[:, start:stop]).permute(1, 2, 3, 0)
+            pixels = _apply_ltx2_mask_blend(
+                pixels, resize_and_center_crop(guide, low_h, low_w)[0],
+                resize_and_center_crop(matte, low_h, low_w)[0], stop - start, low_h, low_w,
+                mask_low_res_dilation=LTX2_OUTPAINTING_LAPLACIAN_MASK_LOW_RES_DILATION,
+                sanitize_masked_source=True,
+            )
+        resized = resize_lanczos_frames(pixels.permute(1, 2, 3, 0), height, width)
+        canvas[0, :, start:stop] = torch.stack(resized).permute(3, 0, 1, 2)
+    return canvas
+
+
+def _restore_outpaint_source(video: torch.Tensor, source: torch.Tensor, mask: torch.Tensor, rect: tuple[int, int, int, int], prefix_frames: int) -> None:
+    """Restore aligned source pixels in place, tapering only along outpainted edges."""
+    top, bottom, left, right = rect
+    height, width = video.shape[-2:]
+    feather = 64
+
+    def edge_distance(start, stop, size):
+        pos = torch.arange(stop - start, device=video.device)
+        near = pos if start > 0 else torch.full_like(pos, feather)
+        return torch.minimum(near, pos.flip(0)) if stop < size else near
+
+    rows = edge_distance(top, bottom, height)
+    cols = edge_distance(left, right, width)
+    distance = torch.minimum(rows[:, None], cols[None, :]).clamp_max_(feather)
+    ramp = torch.arange(feather + 1, device=video.device, dtype=torch.float64)
+    weight = ((1 - torch.cos(ramp * (math.pi / feather))) / 2).float()[distance]
+
+    # Prefix frames contain a reference or overlap. Padded tails and edited pixels are masked.
+    frames = min(video.shape[1], source.shape[1], mask.shape[1])
+    for start in range(prefix_frames, frames, 8):
+        region = (slice(None), slice(start, min(start + 8, frames)), slice(top, bottom), slice(left, right))
+        dst = video[region]
+        src = guide_to_float(source[region]).to(device=video.device, dtype=torch.float32)
+        alpha = weight * (mask[region].to(video.device) == 0)
+        if video.dtype == torch.uint8:
+            src = (src + 1).mul_(127.5).round_().clamp_(0, 255)
+        restored = src * alpha + dst * (1 - alpha)
+        if video.dtype == torch.uint8:
+            restored.round_()
+        dst.copy_(restored)
 
 
 def _apply_ltx2_mask_blend(video_tensor: torch.Tensor, source: torch.Tensor | None, mask: torch.Tensor | None, output_frame_num: int, height: int, width: int, mask_low_res_dilation: int = 0, sanitize_masked_source: bool = False) -> torch.Tensor:
