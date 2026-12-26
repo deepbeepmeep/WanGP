@@ -730,7 +730,7 @@ def _ngram_conv_kernel(STATE, GATED, NORMALIZED, RING, CONV, SEQUENCE, OUT, WIDT
             value = tl.zeros((BLOCK,), tl.float32)
         else:
             value = tl.load(RING + (((first + source) % SLOTS + SLOTS) % SLOTS) * WIDTH + columns).to(tl.float32)
-        term = libdevice.mul_rn(value, tl.load(CONV + columns * TAPS + tap).to(tl.float32))  # each product rounded before the sums, as PyTorch's (never contracted)
+        term = value * tl.load(CONV + columns * TAPS + tap).to(tl.float32)  # enable_fp_fusion=False on the launch keeps each product rounded before the sums, as PyTorch's (never contracted); HIP libdevice has no mul_rn
         tapped = term if tap == 0 else tapped + term
     out = tl.load(STATE + token * WIDTH + columns).to(tl.float32) + tl.load(GATED + token * WIDTH + columns).to(tl.float32) + tl.div_rn(tapped, 1.0 + libdevice.exp(-tapped))
     tl.store(OUT + token * WIDTH + columns, out)
