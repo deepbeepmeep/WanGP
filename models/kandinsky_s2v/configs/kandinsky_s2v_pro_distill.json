@@ -1,0 +1,83 @@
+{
+  "transformer": {
+    "in_visual_dim": 16,
+    "out_visual_dim": 80,
+    "in_text_dim": 3584,
+    "in_text_dim2": 768,
+    "in_audio_dim": 3584,
+    "time_dim": 1024,
+    "patch_size": [
+      1,
+      2,
+      2
+    ],
+    "frame_buckets": [
+      2,
+      4,
+      24
+    ],
+    "enable_framepack": true,
+    "index_rope_ref_image": 40,
+    "patch_proj1x_coef": [
+      1,
+      1,
+      1
+    ],
+    "patch_proj2x_coef": [
+      2,
+      2,
+      2
+    ],
+    "patch_proj4x_coef": [
+      4,
+      4,
+      4
+    ],
+    "model_dim": 4096,
+    "ff_dim": 16384,
+    "num_text_blocks": 4,
+    "num_audio_blocks": 4,
+    "num_visual_blocks": 60,
+    "axes_dims": [
+      32,
+      48,
+      48
+    ],
+    "audio_inject_layers": [
+      0,
+      4,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32,
+      35,
+      38,
+      41,
+      44,
+      47,
+      50,
+      53,
+      56,
+      59
+    ],
+    "text_rope_max_pos": 4096
+  },
+  "num_latent_frames": 32,
+  "audio_tokens_per_second": 25,
+  "rope_scale_factor": [
+    1.0,
+    2.0,
+    2.0
+  ],
+  "piflow": {
+    "num_train_timesteps": 1000,
+    "shift": 10.0,
+    "n_grid": 5,
+    "eps": 1e-06,
+    "final_step_size_scale": 0.5,
+    "num_policy_substeps": 128
+  }
+}
