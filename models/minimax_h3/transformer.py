@@ -279,20 +279,13 @@ class Attention(nn.Module):
     def _norm_rope_(self, query, key, rope, packed_rope, allow_fusion):
         kernels.split_half_norm_rope_(query, key, rope, packed_rope, self.q_norm, self.k_norm, allow_fusion=allow_fusion)
 
-    def _out_projection(self, attention_list, seq_len, residual, gate, segments):
-        output = _take(attention_list).reshape(seq_len, -1)
-        if residual is not None and gate is None:
-            output_list, output = [output], None
-            return kernels.linear_residual_(self.out_proj, output_list, residual)
-        if residual is not None:
-            output_list, output = [output], None
-            return kernels.gated_linear(self.out_proj, output_list, residual, gate, segments)
-        return self.out_proj(output)
+    def _out_projection(self, attention_list, seq_len, residual, gate, segments, lora_rows=None):
+        return kernels.project(self.out_proj, [_take(attention_list).reshape(seq_len, -1)], residual, gate, segments, lora_rows)
 
     def forward(self, x_list, rope=None, transformer_options=None, residual=None, gate=None, segments=None, input_again=None, lora_rows=None):
         solar = self.__dict__.get("solar")  # SolarWM's passes (solarwm.SolarHistory): its camera, window and history
-        if lora_rows is not None and (solar is not None or hasattr(self, "vdn") or not hasattr(self, "q_proj")):  # lora_rows: the rows of the model's own LoRA (an mmgp offload.InternalLoraRows)
-            raise NotImplementedError("A LoRA on a range of rows needs split q / k / v projections, without VDN or SolarWM")
+        if lora_rows is not None and (solar is not None or hasattr(self, "vdn")):
+            raise NotImplementedError("A LoRA on a range of rows is not supported with VDN or SolarWM")
         if solar is not None:
             return solar(self, x_list, residual, gate, segments)
         x = _take(x_list)
@@ -332,8 +325,8 @@ class Attention(nn.Module):
             x_list, x, vdn_input = [x], None, None
             return self.vdn(x_list, (self.q_proj, self.k_proj, self.v_proj), lambda query, key: self._norm_rope_(query, key, rope, packed_rope, False),
                             self.out_proj, input_again)
-        qkv = self.qkv_proj(x)
-        x = None
+        x_list, x = [x], None
+        qkv = kernels.project(self.qkv_proj, x_list, lora_rows=lora_rows)
         if self.qkv_interleaved:
             query, key, value = qkv.view(batch, tokens, self.heads, 3, self.head_dim).unbind(3)
         else:
@@ -361,7 +354,7 @@ class Attention(nn.Module):
                                       sol_tau=self.sol_attention.tau if self.sol_attention is not None else None,
                                       sol_blocks=self.sol_attention.blocks if self.sol_attention is not None else None)
         attention_list, attention = [attention], None
-        return self._out_projection(attention_list, seq_len, residual, gate, segments)
+        return self._out_projection(attention_list, seq_len, residual, gate, segments, lora_rows)
 
 
 class RefinerBlock(nn.Module):
@@ -767,27 +760,35 @@ class MiniMaxH3Model(nn.Module):
             tqdm.write(f"MiniMax H3 LoRA: converted {count} AdaLN adapters from {source} to {target} in {time.perf_counter() - start:.2f}s")
         if hasattr(self.blocks[0].attn, "q_proj"):
             return converted
-        for down_suffix, up_suffix in (("lora_A.weight", "lora_B.weight"), ("lora_down.weight", "lora_up.weight"),
-                                       ("lora_A.default.weight", "lora_B.default.weight"),
-                                       ("lora_down.default.weight", "lora_up.default.weight"),
-                                       ("lora.A.weight", "lora.B.weight"), ("lora.down.weight", "lora.up.weight"),
-                                       ("lora.A.default.weight", "lora.B.default.weight"),
-                                       ("lora.down.default.weight", "lora.up.default.weight")):
-            marker = "q_proj." + down_suffix
-            for key in [key for key in converted if key.endswith(marker)]:
-                prefix = key[:-len(marker)]
-                down, up, scales = [], [], []
-                for projection in ("q_proj", "k_proj", "v_proj"):
-                    down.append(converted.pop(prefix + projection + "." + down_suffix))
-                    up.append(converted.pop(prefix + projection + "." + up_suffix))
-                    alpha = converted.pop(prefix + projection + ".alpha", None)
-                    scales.append(1.0 if alpha is None else float(alpha) / down[-1].shape[0])
-                converted[prefix + "qkv_proj." + down_suffix] = torch.cat(down)
-                up = torch.block_diag(*(weight * scale for weight, scale in zip(up, scales)))
-                attention = self.get_submodule(prefix.rstrip("."))
-                if attention.qkv_interleaved:
-                    up = up.reshape(3, attention.heads, attention.head_dim, -1).permute(1, 0, 2, 3).reshape(3 * self.attention_inner_size, -1).contiguous()
-                converted[prefix + "qkv_proj." + up_suffix] = up
+        # convert_lora_keys has normalized the factor names. CodecOPSD adapts only K and V in the last block.
+        projections = split_map["qkv_proj"]["mapped_modules"]
+        for name, attention in modules.items():
+            if not isinstance(attention, Attention):
+                continue
+            down, up = [], {}
+            for projection in projections:
+                prefix = f"{name}.{projection}"
+                a = converted.pop(prefix + ".lora_A.weight", None)
+                b = converted.pop(prefix + ".lora_B.weight", None)
+                if a is None and b is None:
+                    continue
+                if a is None or b is None:
+                    raise ValueError(f"Incomplete MiniMax H3 LoRA factor pair for {prefix}")
+                alpha = converted.pop(prefix + ".alpha", None)
+                down.append(a)
+                up[projection] = b if alpha is None else b * (float(alpha) / a.shape[0])
+            if not down:
+                continue
+            fused = name + ".qkv_proj"
+            if fused + ".lora_A.weight" in converted or fused + ".lora_B.weight" in converted:
+                raise ValueError(f"MiniMax H3 LoRA targets both {fused} and its separate projections")
+            # A zero-column block keeps the missing projection's output rows zero without adding rank.
+            empty = down[0].new_empty((self.attention_inner_size, 0))
+            weight = torch.block_diag(*(up.get(projection, empty) for projection in projections))
+            if attention.qkv_interleaved:
+                weight = weight.reshape(3, attention.heads, attention.head_dim, -1).permute(1, 0, 2, 3).reshape(3 * self.attention_inner_size, -1).contiguous()
+            converted[fused + ".lora_A.weight"] = torch.cat(down)
+            converted[fused + ".lora_B.weight"] = weight
         return converted
 
     def __init__(self, hidden_size=5376, num_layers=50, token_refiner_num_layers=2,

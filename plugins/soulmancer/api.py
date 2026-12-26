@@ -16,6 +16,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from PIL import Image
 from pydantic import BaseModel, Field, model_validator
 from starlette.concurrency import run_in_threadpool
 
@@ -206,7 +207,11 @@ def create_app(service) -> FastAPI:
         resolution, model_type = render_plan(config, server_config)[0], face_model(config, server_config)[0]
         listed = store.avatars()
         for avatar in listed:
-            avatar["aspect"] = round(service.face.frame_aspect(avatar["portrait"], resolution, model_type), 4)
+            try:
+                avatar["aspect"] = round(service.face.frame_aspect(avatar["portrait"], resolution, model_type), 4)
+            except (OSError, Image.DecompressionBombError):
+                # Keep the card editable. The placeholder is only for the page, never a face for generation.
+                avatar.update(aspect=0.75, portrait_url="portraits/unavailable.svg")
         return listed
 
     def state():

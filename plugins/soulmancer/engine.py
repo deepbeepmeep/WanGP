@@ -36,7 +36,7 @@ from .presets import CAST_VIDEO_GUIDANCE, GROUP_BATCH, INSTRUCTIONS, LISTENING, 
 from .recorder import Recorder
 from .residency import VideoResidency
 from .playback import Playback, SPEECH_RATE
-from .store import DEEPY_ENGINES, MAX_GROUP, PDD_WEIGHTS, RENDER_MODES, RESOLUTIONS, TEXT_ENCODERS, UPSCALERS, VOICE_WEIGHTS, WEIGHTS, saved_upscaling, saved_weights
+from .store import DEEPY_ENGINES, MAX_GROUP, PDD_WEIGHTS, RENDER_MODES, RESOLUTIONS, TEXT_ENCODERS, UPSCALERS, VOICE_WEIGHTS, WEIGHTS, require_portrait, saved_upscaling, saved_weights
 from .tts import AVATAR_RATE, REGISTRY_NAME as VOICE_REGISTRY, Transcriber, Voice, VoiceDelivery, voice_cues
 
 FPS = 24
@@ -518,6 +518,12 @@ class SoulmancerService:
                 raise ValueError("This request is no longer in the conversation.")
             if self.session and self.session.alive and self.session.conversation_id != conversation:
                 raise RuntimeError("A different conversation is running.")
+        # A failed cast switch must leave the current conversation and its history alone.
+        archive = theater and theater.archive and theater.archive == conversation
+        available = self.store.play_cast(conversation) if archive else {actor["id"]: actor for actor in self.store.avatars()}
+        for key in cast_ids:
+            if (actor := available.get(key)) and actor.get("portrait"):
+                require_portrait(actor)
         self.end(wait=60, keep_models=True)
         self._keep_voice()
         with self._lock:
@@ -534,11 +540,9 @@ class SoulmancerService:
                     raise RuntimeError(f"Deepy is not available: {reason}")
                 if self.plugin.deepy.deepy_type != "prime":
                     raise RuntimeError("Soulmancer needs Deepy Prime: choose it in Configuration > Deepy.")
-            archive = theater and theater.archive and theater.archive == conversation
             review = theater and theater.saved_review
             if review and (not conversation or self.store.conversation_info(conversation).get("review_draft") != review.name):
                 raise ValueError("This production draft has changed. Select it again.")
-            available = self.store.play_cast(conversation) if archive else {actor["id"]: actor for actor in self.store.avatars()}
             if archive and (list(available) != cast_ids or any(not a.get("portrait") for a in available.values())):
                 raise ValueError("This production is missing an actor or portrait.")
             if not cast_ids or any(key not in available and not (theater and not key) for key in cast_ids):

@@ -152,6 +152,16 @@ MEMORY_CHOICES = [
 MAX_GROUP = 3
 
 
+def require_portrait(avatar):
+    """Check only the cast about to be used, before starting a session or packing an avatar."""
+    from PIL import Image
+    try:
+        with Image.open(avatar["portrait"]) as image:
+            image.load()
+    except (OSError, Image.DecompressionBombError) as error:
+        raise ValueError(f"The portrait for {avatar['name']} is missing or unreadable. Edit this avatar and choose a new image.") from error
+
+
 class SoulmancerStore:
     def __init__(self, settings_root, workspaces_root=None):
         from .migration import migrate_data
@@ -240,8 +250,12 @@ class SoulmancerStore:
             portrait, sample = self._portrait_path(avatar), self.voice_samples / f"{avatar['id']}.wav"
             extra = {"voice_sample": str(sample), "voice_sample_url": f"api/voice_sample/{avatar['id']}?v={int(sample.stat().st_mtime)}"} if sample.is_file() else {}
             voice = avatar["voice"] if avatar["voice"] != "sample" or extra else DEFAULT_VOICE
+            try:
+                version = portrait.stat().st_mtime_ns
+            except OSError:
+                version = 0
             result.append({**avatar, "voice": voice, **extra, "builtin": False, "portrait": str(portrait),
-                           "portrait_url": f"api/portrait/{avatar['id']}?v={int(portrait.stat().st_mtime) if portrait.is_file() else 0}"})
+                           "portrait_url": f"api/portrait/{avatar['id']}?v={version}"})
         return result
 
     def avatar(self, avatar_id):
@@ -327,6 +341,7 @@ class SoulmancerStore:
         avatar = self.avatar(avatar_id)
         if avatar is None:
             raise ValueError("This avatar does not exist.")
+        require_portrait(avatar)
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
             fields = {"format": "wangp-avatar", "version": 1, **{key: avatar.get(key, "") for key in AVATAR_FIELDS}}

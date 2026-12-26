@@ -592,6 +592,8 @@ class ModelRunner:
         if not (_STEP_GRAPH and self.speculative_graph_vars) or getattr(self.model, "lm_engine_segmented_graph_forward", None) is not None or getattr(self.model, "output", None) is None:
             return
         from mmgp import allocator, mapped
+        if not mapped.supported():  # ROCm keeps the regular verification graphs and their tensor inputs.
+            return
         device = self._get_runtime_device()
         host, gpu = mapped.empty(max(64, 32 + max(self._wide_rows, default=0)) * 8, device, "lm")  # (load_verify_context: the overlay rows from word 32 on)
         self._verify_words, words = host.view(torch.int64).numpy(), gpu.view(torch.int64)
@@ -2303,9 +2305,9 @@ class ModelRunner:
         for count in range(2, self._max_speculative_draft_tokens + 2):
             buffers, graph = stage(count)
             self.mtp_refresh_graphs[count] = dict(buffers, graph=graph)
+        from mmgp import mapped
         self._advance_words = None
-        if _STEP_GRAPH and getattr(self, "_verify_outputs", None) is not None:  # the advance after a window as one stage (_advance_step), its tokens and lengths in mapped RAM
-            from mmgp import mapped
+        if _STEP_GRAPH and getattr(self, "_verify_outputs", None) is not None and mapped.supported():  # the advance after a window as one stage (_advance_step), its tokens and lengths in mapped RAM
             host, gpu = mapped.empty(16 * 8, device, "lm")
             self._advance_words, words = host.view(torch.int64).numpy(), gpu.view(torch.int64)
             kept = dict(advance_arange=torch.arange(self._max_speculative_draft_tokens + 1, dtype=torch.int64, device=device), kept_logits=torch.zeros(vocab, dtype=self.dtype, device=device),

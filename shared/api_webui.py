@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Sequence
+from tqdm import tqdm
 
 from shared.api import GeneratedArtifact, GenerationError, GenerationResult, PreviewUpdate, SessionJob, WanGPSession
 from shared.tinyvae.media import VideoPreview
@@ -231,6 +232,7 @@ class WebUIQueueProbe:
     _POLL_INTERVAL_SECONDS = 0.2
     _MISSING_OUTPUT_TIMEOUT_SECONDS = 5.0
     _QUEUE_ADMISSION_SUSPEND_NOTICE_SECONDS = 10.0
+    _QUEUE_ADMISSION_TIMEOUT_SECONDS = 120.0
     _INLINE_QUEUE_SLOT_TIMEOUT_SECONDS = 10.0
     _CANCEL_GRACE_SECONDS = 1.0
 
@@ -255,10 +257,10 @@ class WebUIQueueProbe:
         self._last_progress_key: tuple[Any, ...] | None = None
         self._last_preview_key: tuple[Any, ...] | None = None
         self._active_progress_seed: Any = None
-        self._cancel_issued = False
         self._cancel_requested_at: float | None = None
         self._cancel_dispatched_client_ids: set[str] = set()
         self._submitted_at = 0.0
+        self._server_submission = False
         self._queue_wait_suspended = False
         self._logged_admitted_client_ids: set[str] = set()
         self._logged_missing_output_client_ids: set[str] = set()
@@ -312,7 +314,12 @@ class WebUIQueueProbe:
             print(f"WanGP API queued client_ids={self._client_ids}")
             gradio_context = getattr(self._session, "_gradio_webui_context", None)
             if not isinstance(gradio_context, dict) or not gradio_context.get("defer_load_queue_trigger", False):
-                self._trigger_load_queue_event()
+                try:
+                    self._trigger_load_queue_event()
+                except BaseException:
+                    if self._gen.get("inline_queue") is manifest:
+                        self._gen.pop("inline_queue")
+                    raise
         self._submitted_at = time.time()
         self._publish("status", "Queued in WanGP...", "on_status")
 
@@ -321,6 +328,7 @@ class WebUIQueueProbe:
         if not isinstance(gradio_context, dict):
             raise RuntimeError("WanGP WebUI queue submission requires an active Gradio session context.")
         if "load_queue" in gradio_context:  # in-process server: no browser request to replay
+            self._server_submission = True
             return gradio_context["load_queue"]()
         fn_index = gradio_context.get("load_queue_fn_index")
         blocks = gradio_context.get("blocks")
@@ -370,10 +378,10 @@ class WebUIQueueProbe:
                     print(f"WanGP API admitted client_id={client_id}")
                     self._logged_admitted_client_ids.add(client_id)
         if self._job.cancel_requested:
-            self._request_cancel()
+            self._request_cancel(queue_client_ids)
         # Historical admissions do not mean the remaining requests have resumed.
         if self._queue_wait_suspended and any(client_id in self._client_ids for client_id in queue_client_ids):
-            print("WanGP back in focus API queue resumed")
+            tqdm.write("WanGP API queue resumed")
             self._queue_wait_suspended = False
         self._check_queue_errors()
         self._check_outputs(queue_client_ids)
@@ -420,7 +428,8 @@ class WebUIQueueProbe:
         for client_id in self._client_ids:
             if client_id in self._outputs_by_client_id or client_id in self._errors_by_client_id:
                 continue
-            if client_id in queue_client_ids:  # still queued or running: no output yet, and no gallery read (each job polls 5 times a second)
+            if client_id in queue_client_ids or self._inline_item_matches_client_id(self._gen.get("api_active_queue_task"), client_id):
+                # Still queued or running: avoid reading the gallery five times a second.
                 self._missing_output_since.pop(client_id, None)
                 self._logged_missing_output_client_ids.discard(client_id)
                 continue
@@ -492,7 +501,19 @@ class WebUIQueueProbe:
                 for output_path in output_paths:
                     self._publish("output", {"client_id": client_id, "path": output_path}, "on_output")
                 continue
+            if self._job.cancel_requested:
+                continue  # cancellation has its own grace period
             if client_id not in self._admitted_client_ids:
+                # The server loads the manifest synchronously. An item skipped in a partially
+                # valid batch (or finished between polls) may never appear in the live queue.
+                # A deferred Gradio request may still be unpacking its inputs.
+                if self._inline_queue_contains_client_id(client_id):
+                    self._missing_output_since.pop(client_id, None)
+                    continue
+                missing_since = self._missing_output_since.setdefault(client_id, time.time())
+                timeout = self._MISSING_OUTPUT_TIMEOUT_SECONDS if self._server_submission else self._QUEUE_ADMISSION_TIMEOUT_SECONDS
+                if time.time() - missing_since >= timeout:
+                    self._register_error(client_id, f"WanGP received no queue entry, output or error for client_id '{client_id}'. Check the console for skipped tasks.", stage="generation")
                 continue
             started_missing_at = self._missing_output_since.setdefault(client_id, time.time())
             if client_id not in self._logged_missing_output_client_ids:
@@ -572,72 +593,73 @@ class WebUIQueueProbe:
             for client_id in self._client_ids
             if client_id not in self._outputs_by_client_id and client_id not in self._errors_by_client_id and client_id not in self._admitted_client_ids
         ]
-        if not pending_client_ids:
+        if not pending_client_ids or self._job.cancel_requested:
             self._queue_wait_suspended = False
             return
         if self._gen.get("in_progress", False) or list(self._gen.get("queue", []) or []):
             self._submitted_at = time.time()
             return
-        if self._submitted_at <= 0 or time.time() - self._submitted_at < self._QUEUE_ADMISSION_SUSPEND_NOTICE_SECONDS or self._queue_wait_suspended:
+        elapsed = time.time() - self._submitted_at
+        if elapsed >= self._QUEUE_ADMISSION_TIMEOUT_SECONDS:
+            for client_id in pending_client_ids:
+                if self._remove_inline_queue_client_id(client_id):
+                    self._register_error(client_id, f"Media Generator did not pick up client_id '{client_id}' within {elapsed:.0f} seconds.", stage="generation")
             return
-        print("WanGP API queue suspended while waiting for Media Generator to get browser focus")
-        self._publish("status", "Waiting for WanGP Media Generator to get browser focus...", "on_status")
+        if self._submitted_at <= 0 or elapsed < self._QUEUE_ADMISSION_SUSPEND_NOTICE_SECONDS or self._queue_wait_suspended:
+            return
+        tqdm.write(f"WanGP API waiting for queue admission client_ids={pending_client_ids}")
+        self._publish("status", "Waiting for Media Generator to accept the task...", "on_status")
         self._queue_wait_suspended = True
 
     def _finalize_cancelled_clients(self, queue_client_ids: list[str]) -> None:
-        if not self._cancel_issued or self._cancel_requested_at is None:
+        if self._cancel_requested_at is None:
             return
         if time.time() - self._cancel_requested_at < self._CANCEL_GRACE_SECONDS:
             return
         for client_id in self._client_ids:
             if client_id in self._outputs_by_client_id or client_id in self._errors_by_client_id:
                 continue
-            if client_id in queue_client_ids or self._inline_queue_contains_client_id(client_id):
+            if client_id in queue_client_ids or self._inline_queue_contains_client_id(client_id) or self._inline_item_matches_client_id(self._gen.get("api_active_queue_task"), client_id):
                 continue
             self._register_error(client_id, "Generation was cancelled", stage="cancelled")
 
-    def _request_cancel(self) -> None:
-        dispatched_any = False
+    def _request_cancel(self, queue_client_ids: list[str]) -> None:
+        # A lost submission has nothing to abort. Still start the grace period, and
+        # keep checking for a late admission until cancellation is final.
+        if self._cancel_requested_at is None:
+            self._cancel_requested_at = time.time()
+        queue_ids = None
         for client_id in self._client_ids:
             if client_id in self._outputs_by_client_id or client_id in self._errors_by_client_id:
                 continue
             if client_id in self._cancel_dispatched_client_ids:
                 continue
-            if self._remove_inline_queue_client_id(client_id):
-                self._cancel_dispatched_client_ids.add(client_id)
-                dispatched_any = True
+            if self._remove_inline_queue_client_id(client_id) or client_id not in queue_client_ids:
                 continue
-            if client_id in self._admitted_client_ids:
-                self._queue_abort_client_id(client_id)
-                self._cancel_dispatched_client_ids.add(client_id)
-                dispatched_any = True
-        if dispatched_any:
-            self._cancel_issued = True
-            self._cancel_requested_at = time.time()
-
-    def _queue_abort_client_id(self, client_id: str) -> None:
-        self._wgp.abort_generation(self._session._state, client_id, notify=False)
-        print(f"WanGP API dispatched abort for client_id={client_id}")
+            # Cancel by queue ID under the session's queue lock. The task may
+            # finish between these calls, leaving another generation at the head.
+            if queue_ids is None:
+                queue_ids = {row["client_id"]: row["queue_id"] for row in self._session.list_queue()["tasks"]}
+            if client_id not in queue_ids:
+                continue
+            try:
+                self._session.cancel_queue_task(queue_ids[client_id])
+            except KeyError:
+                continue  # already finished
+            self._cancel_dispatched_client_ids.add(client_id)
+            tqdm.write(f"WanGP API dispatched abort for client_id={client_id}")
 
     def _remove_inline_queue_client_id(self, client_id: str) -> bool:
         inline_queue = self._gen.get("inline_queue")
         if inline_queue is None:
             return False
 
-        def _matches(item: Any) -> bool:
-            if not isinstance(item, dict):
-                return False
-            params = item.get("params")
-            if isinstance(params, dict) and str(params.get("client_id", "") or "").strip() == client_id:
-                return True
-            return str(item.get("client_id", "") or "").strip() == client_id
-
-        if _matches(inline_queue):
+        if self._inline_item_matches_client_id(inline_queue, client_id):
             self._gen.pop("inline_queue", None)
             return True
         if isinstance(inline_queue, list):
-            remaining = [item for item in inline_queue if not _matches(item)]
-            if len(remaining) != len(inline_queue):
+            remaining = [item for item in inline_queue if not self._inline_item_matches_client_id(item, client_id)]
+            if len(remaining) != len(inline_queue) and self._gen.get("inline_queue") is inline_queue:
                 if remaining:
                     self._gen["inline_queue"] = remaining
                 else:

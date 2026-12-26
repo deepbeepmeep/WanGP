@@ -496,11 +496,12 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
                 item_classes = []
                 if uninstallable and plugin_id in remote_plugins_info:
                     remote_entry = remote_plugins_info[plugin_id]
-                    if compare_release_metadata(remote_entry, plugin) > 0:
-                        remote_version = remote_entry.get('version') or remote_entry.get('date') or "unknown"
-                        update_notice_html = (
-                            f'<span class="update-available-notice">New version {escape(str(remote_version))} is available !</span>'
-                        )
+                    if self.app.plugin_manager.plugin_update_available(plugin_id, remote_entry, plugin):
+                        notice = "New commits available"
+                        if compare_release_metadata(remote_entry, plugin) > 0:
+                            remote_version = remote_entry.get('version') or remote_entry.get('date')
+                            notice = f"New version {remote_version} is available"
+                        update_notice_html = f'<span class="update-available-notice">{escape(notice)}</span>'
                         item_classes.append('update-available')
 
                 bundled_badge_html = ''
@@ -647,7 +648,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
                 if not plugin_id or plugin_id not in remote_plugins_info:
                     continue
                 remote_entry = remote_plugins_info[plugin_id]
-                if compare_release_metadata(remote_entry, plugin) > 0:
+                if self.app.plugin_manager.plugin_update_available(plugin_id, remote_entry, plugin):
                     count += 1
             return count
         except Exception:

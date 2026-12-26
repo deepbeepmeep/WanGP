@@ -1,0 +1,13 @@
+<!-- Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 320" width="240" height="320">
+  <title>Portrait unavailable. Edit the avatar to choose a new image.</title>
+  <rect width="240" height="320" fill="#222637"/>
+  <g stroke="#abb4cd" fill="none" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="83" y="95" width="74" height="64" rx="8"/>
+    <circle cx="105" cy="115" r="6"/>
+    <path d="M84 146l21-18 17 15 13-11 21 17"/>
+    <path d="M80 89l80 76" stroke="#222637" stroke-width="14"/>
+    <path d="M80 89l80 76"/>
+  </g>
+  <text x="120" y="202" fill="#e6e9f4" font-family="system-ui, sans-serif" font-size="18" text-anchor="middle">Portrait unavailable</text>
+</svg>

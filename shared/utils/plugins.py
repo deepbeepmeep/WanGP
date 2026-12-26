@@ -21,6 +21,7 @@ import json
 from shared.utils.config_store import config_lock, write_config
 from shared.utils.files_locator import is_safe_filename
 import requests
+from packaging.version import InvalidVersion, Version
 from tqdm import tqdm
 from shared.extra_settings import _CUSTOM_SETTINGS_MAX as CUSTOM_SETTINGS_MAX
 from shared.utils.bundled_apps import migrate_featured_apps
@@ -351,22 +352,26 @@ def _parse_date(value: Any) -> Optional[datetime.datetime]:
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     try:
-        return datetime.datetime.fromisoformat(text)
+        date = datetime.datetime.fromisoformat(text)
+        return date.astimezone(datetime.timezone.utc).replace(tzinfo=None) if date.tzinfo else date
     except ValueError:
         return None
 
 def compare_release_metadata(left: Dict[str, Any], right: Dict[str, Any]) -> int:
+    # Catalog dates can be the day an entry was listed. They cannot establish
+    # that an equal or older numbered release is an update.
+    versions = [str(entry.get("version") or "").strip() for entry in (left, right)]
+    if all(re.search(r"\d", version) for version in versions):
+        try:
+            a, b = map(Version, versions)
+        except InvalidVersion:
+            return compare_versions(*versions)
+        return (a > b) - (a < b)
     left_date = _parse_date(left.get("date"))
     right_date = _parse_date(right.get("date"))
-    if left_date or right_date:
-        if left_date and right_date:
-            if left_date != right_date:
-                return 1 if left_date > right_date else -1
-        elif left_date:
-            return 1
-        else:
-            return -1
-    return compare_versions(left.get("version", ""), right.get("version", ""))
+    if left_date and right_date:
+        return (left_date > right_date) - (left_date < right_date)
+    return 0
 
 def is_wangp_compatible(required_version: str, current_version: str) -> bool:
     if not _has_value(required_version):
@@ -771,6 +776,7 @@ class PluginManager:
         self.server_config: Optional[Dict[str, Any]] = None
         self.server_config_filename: str = ""
         self._plugin_metadata_cache: Dict[str, tuple[Optional[int], Optional[Dict[str, Any]]]] = {}
+        self._git_updates: Dict[str, bool] = {}
 
     def set_server_config(self, server_config: Optional[Dict[str, Any]], server_config_filename: str = "") -> None:
         self.server_config = server_config if isinstance(server_config, dict) else None
@@ -1295,7 +1301,7 @@ class PluginManager:
             local_entry = local_map.get(plugin_id)
             if base_entry and local_entry:
                 comparison = compare_release_metadata(local_entry, base_entry)
-                if comparison > 0:
+                if comparison > 0 or (comparison == 0 and local_entry.get("last_check")):
                     merged_entry = dict(local_entry)
                     merged_entry["type"] = merge_plugin_types(local_entry.get("type"), base_entry.get("type"))
                 else:
@@ -1406,6 +1412,37 @@ class PluginManager:
             return ""
         return ""
 
+    def _check_git_update(self, plugin_id: str, url: str) -> Optional[bool]:
+        """Check the branch Update would pull. Only run on explicit refresh, never on a UI redraw."""
+        path = self._plugin_action_dir(plugin_id)
+        if not path or not os.path.isdir(os.path.join(path, ".git")):
+            return None
+        try:
+            with git.Repo(path) as repo:
+                if repo.head.is_detached or normalize_plugin_url(repo.remotes.origin.url) != url:
+                    return None
+                branch = repo.active_branch.path
+                result = subprocess.run(
+                    [git.Git.GIT_PYTHON_GIT_EXECUTABLE, "ls-remote", "--heads", url, branch],
+                    env={**os.environ, **GIT_NO_PROMPT}, capture_output=True, timeout=10, check=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                remote = result.stdout.split()
+                if len(remote) != 2 or remote[1] != branch.encode():
+                    return None
+                tip = remote[0].decode("ascii")
+                if repo.head.commit.hexsha == tip:
+                    return False
+                # Local commits ahead of origin do not constitute an update.
+                return not repo.is_valid_object(tip, "commit") or not repo.is_ancestor(repo.commit(tip), repo.head.commit)
+        except (git.GitError, OSError, ValueError, AttributeError, subprocess.SubprocessError):
+            return None
+
+    def plugin_update_available(self, plugin_id: str, remote: Dict[str, Any], installed: Dict[str, Any]) -> bool:
+        if plugin_id in self._git_updates:
+            return self._git_updates[plugin_id]
+        return compare_release_metadata(remote, installed) > 0
+
     def refresh_catalog(self, installed_only: bool = True, use_remote: bool = True) -> Dict[str, int]:
         base_entries = self.load_catalog_entries(use_remote=False)
         local_entries = self.load_local_catalog_entries()
@@ -1466,6 +1503,7 @@ class PluginManager:
             base_entry = target.get("base_entry", {})
             info_entry = target.get("info_entry", {})
             checked += 1
+            self._git_updates.pop(plugin_id, None)
             metadata = self._fetch_plugin_json(url, quiet=True)
             if not metadata:
                 continue
@@ -1481,7 +1519,10 @@ class PluginManager:
             catalog_entry = self._normalize_catalog_entry(catalog_entry)
             existing_entry = local_map.get(plugin_id, {})
             if info_entry:
-                if compare_release_metadata(catalog_entry, info_entry) > 0:
+                git_update = self._check_git_update(plugin_id, url)
+                if git_update is not None:
+                    self._git_updates[plugin_id] = git_update
+                if self.plugin_update_available(plugin_id, catalog_entry, info_entry):
                     updates_available += 1
             elif existing_entry:
                 if compare_release_metadata(catalog_entry, existing_entry) > 0:
@@ -1496,6 +1537,7 @@ class PluginManager:
     def record_plugin_metadata(self, plugin_id: str, url: str = "") -> bool:
         if not plugin_id:
             return False
+        self._git_updates.pop(plugin_id, None)
         url = normalize_plugin_url(url)
         plugin_path = os.path.join(self.plugins_dir, plugin_id)
         metadata = self._load_plugin_metadata(plugin_path) if os.path.isdir(plugin_path) else None
@@ -1688,8 +1730,9 @@ class PluginManager:
                 return f"[Error] Update failed: could not resolve remote branch for '{plugin_id}'."
 
             if local_commit == remote_commit:
-                 self.record_plugin_metadata(plugin_id)
-                 return f"[Info] Plugin '{plugin_id}' is already up to date."
+                self.record_plugin_metadata(plugin_id)
+                self._git_updates[plugin_id] = False
+                return f"[Info] Plugin '{plugin_id}' is already up to date."
 
             if progress is not None: progress(0.6, desc=f"Pulling updates for '{plugin_id}'...")
             origin.pull()
@@ -1701,6 +1744,7 @@ class PluginManager:
 
             if progress is not None: progress(1.0, desc="Update complete.")
             self.record_plugin_metadata(plugin_id)
+            self._git_updates[plugin_id] = False
             return f"[Success] Plugin '{plugin_id}' updated. Please restart WanGP for changes to take effect."
         except git.exc.GitCommandError as e:
             traceback.print_exc()
