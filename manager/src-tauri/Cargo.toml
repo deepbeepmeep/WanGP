@@ -1,6 +1,6 @@
 [package]
 name = "wangp-manager"
-version = "0.1.25"
+version = "0.1.26"
 description = "Install, launch and maintain WanGP"
 edition = "2021"
 rust-version = "1.90"

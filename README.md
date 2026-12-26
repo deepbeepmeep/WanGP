@@ -627,6 +627,8 @@ In [Pinokio](https://pinokio.computer/), use the *wan2gp* or *wan2gp-amd* commun
 
 **Download:** [WanGPManager.exe](https://github.com/deepbeepmeep/WanGP/releases/latest/download/WanGPManager.exe). This permanent link downloads the latest Manager release.
 
+**WanGP Manager 0.1.26** stores installation previews and the dependency cache on the destination drive. Open **Storage** to check folder sizes, prune caches or forget a removed installation without deleting any files. Reconnect offline drives before cleaning up shared environments.
+
 Run `WanGPManager.exe`, open Manager and follow **Install / Add**. Already have WanGP? Choose **Use existing installation** at the top, browse to its folder and let Manager detect its saved, `env_uv` or venv environment. You can also select a Conda environment. Registration leaves your packages unchanged. Existing-installation updates require a Git checkout and a Conda or virtual environment.
 
 On Windows and Linux, **Overview** shows separate update statuses for WanGP and Manager. Choose **Start WanGP** or, when a new build is available, **Update & Start**. Under **Update WanGP → Saved versions and rollback**, you can pin a working version, check disk usage and optionally limit how many older versions to keep. See the [installation guide](docs/INSTALLATION.md) for details.

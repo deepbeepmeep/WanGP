@@ -22,15 +22,16 @@ def default_data_directory():
 
 
 class UvRuntime:
-    def __init__(self, executable="uv", data_directory=None, offline=False, base_python=None):
+    def __init__(self, executable="uv", data_directory=None, offline=False, base_python=None, cache_directory=None):
         self.executable = str(executable)
         self.data_directory = Path(data_directory or default_data_directory()).resolve()
+        self.cache_directory = cache_directory or self.data_directory / "cache" / "uv"
         self.offline = offline
         self.base_python = str(base_python) if base_python else None
 
     def environment(self, target=None, base=None):
         env = clean_environment(base)
-        env.update(UV_CACHE_DIR=str(self.data_directory / "cache" / "uv"), UV_PYTHON_INSTALL_DIR=str(self.data_directory / "python"), UV_PYTHON_BIN_DIR=str(self.data_directory / "bin"), UV_PYTHON_INSTALL_REGISTRY="0", UV_PYTHON_INSTALL_BIN="0")
+        env.update(UV_CACHE_DIR=str(self.cache_directory), UV_PYTHON_INSTALL_DIR=str(self.data_directory / "python"), UV_PYTHON_BIN_DIR=str(self.data_directory / "bin"), UV_PYTHON_INSTALL_REGISTRY="0", UV_PYTHON_INSTALL_BIN="0")
         if target is not None:
             path_key = next((key for key in env if key.upper() == "PATH"), "PATH")
             prefix = Path(target).parent

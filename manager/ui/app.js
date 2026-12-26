@@ -16,7 +16,8 @@ const state = {
   registration:{root:"",python:""}, detected:{environments:[],loading:false,error:null}, managerUpdate:undefined, latest:undefined, selectedLog:null, consoleExpanded:false, progressExpanded:false, launchDraft:null, preferencesDraft:null, authenticationDraft:{password:""}, savingPreferences:false,
   conda:{environments:[],warnings:[],loading:false,loaded:false,error:null},
   renderedView:null, scrollPositions:new Map(), flowKey:"install", flows:new Map(), panels:new Map(),
-  preparing:false, retention:null, latestChecking:false, managerChecking:false
+  preparing:false, retention:null, latestChecking:false, managerChecking:false,
+  disk:null, diskReview:null, forgetRoot:null, forgetting:false
 };
 state.remote={manual:false,kind:"github",repository:OFFICIAL_REPOSITORY,commit:"",choices:[],page:1,has_more:false,catalog_id:null,loaded_repository:null};
 const initialForm={...state.form},initialRemote={...state.remote};
@@ -46,6 +47,7 @@ const icons = {
   box:'<path d="m3 7 9-4 9 4-9 5zM3 7v10l9 4 9-4V7M12 12v9M7 5l10 5"/>',
   play:'<path d="m8 4 13 8-13 8z"/>',
   copy:'<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V3H3v13h5"/>',
+  storage:'<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/>',
   save:'<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12l4 4v12a2 2 0 0 1-2 2Z"/><path d="M7 3v6h10V3M7 21v-8h10v8"/>',
   minimize:'<path d="M5 12h14"/>',
   expand:'<path d="M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5"/>',
@@ -158,7 +160,7 @@ function managerStatus(){
   return '<section class="card manager-row"><h2>WanGP Manager <span>'+esc(state.version)+'</span></h2><span class="pill '+(!checking&&version?(available?"amber":"green"):"")+'">'+label+'</span>'+
     (available?button("view-manager-update","View update","small"):button("manager-update",unchecked?"Check Manager":version?"Check again":"Retry","small",checking||state.runtime_error))+'</section>';
 }
-const busyJob = () => [...state.jobs.values()].find(x=>!x.done&&["preview","apply","recover","environment_usage","remove_version","set_retention","demo","register","sources","catalog"].includes(x.action));
+const busyJob = () => [...state.jobs.values()].find(x=>!x.done&&["preview","apply","recover","environment_usage","manager_storage","remove_version","set_retention","demo","register","sources","catalog"].includes(x.action));
 const launchLog = () => [...state.jobs.values()].reverse().find(x=>x.action==="launch"&&x.args?.root===selected()?.root);
 const usingRemote = () => !state.remote.manual||state.remote.kind==="github";
 const sourceArgs = () => usingRemote()?{repository:state.remote.repository,commit:state.remote.commit}:{source:state.form.source,release_id:state.form.release_id};
@@ -186,7 +188,7 @@ function progressMarkup(){
 function operationProgress(job){
   const last=[...job.events].reverse().find(e=>e.title)||{};
   const line=[...job.events].reverse().find(e=>e.type==="log"&&e.text.trim());
-  return {title:last.title||({preview:"Preparing Installation",apply:"Installing WanGP",environment_usage:"Checking Environments",remove_version:"Removing Saved Version",recover:"Recovering Installation",demo:"Preparing Test Installation",register:"Reading Installation",sources:"Finding WanGP Versions",catalog:"Reading Installation Configuration"}[job.action]),
+  return {title:last.title||({preview:"Preparing Installation",apply:"Installing WanGP",environment_usage:"Checking Environments",manager_storage:"Checking Storage",remove_version:"Removing Saved Version",recover:"Recovering Installation",demo:"Preparing Test Installation",register:"Reading Installation",sources:"Finding WanGP Versions",catalog:"Reading Installation Configuration"}[job.action]),
     message:last.message||({building_environment:"Creating Python and downloading the required packages.",validating_environment:"Checking installed packages and GPU compatibility.",caching_release:"Saving source files for installation and rollback.",backing_up:"Saving the previous version before applying changes.",activating:"Activating the prepared version."}[last.phase])||"Working… Live output appears below as it becomes available.",
     total:Number.isFinite(last.total)&&last.total>0?last.total:null,completed:Math.max(0,last.completed||0),
     output:line?line.text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g,"").split(/[\r\n]+/).filter(x=>x.trim()).at(-1)?.slice(-220)||"":""};
@@ -216,12 +218,12 @@ function render(){
   const scroll=document.scrollingElement;
   if(state.renderedView)state.scrollPositions.set(state.renderedView,scroll?.scrollTop||0);
   const logPositions=["server-log","live-log","operation-log"].map(id=>{const node=document.getElementById(id);return node?{id,top:node.scrollTop,bottom:node.scrollTop+node.clientHeight>=node.scrollHeight-30}:null;}).filter(Boolean);
-  if(!state.preferences.installations.length&&state.page!=="preferences"){state.page="install";selectFlow("install");}
+  if(!state.preferences.installations.length&&!["preferences","storage"].includes(state.page)){state.page="install";selectFlow("install");}
   const nextView=viewKey(),sameView=state.renderedView===nextView;
   const scrollTop=state.scrollPositions.get(nextView)||0;
   state.renderedView=nextView;
-  const nav=[["overview","home","Overview"],["install","install","Install / Add"],["maintenance","maintain","Update WanGP"],["diagnostics","diagnostic","Diagnostics"],["activity","activity","Activity"],["preferences","settings","Preferences"]]
-    .filter(([page])=>state.preferences.installations.length||page==="install"||page==="preferences");
+  const nav=[["overview","home","Overview"],["install","install","Install / Add"],["maintenance","maintain","Update WanGP"],["storage","storage","Storage"],["diagnostics","diagnostic","Diagnostics"],["activity","activity","Activity"],["preferences","settings","Preferences"]]
+    .filter(([page])=>state.preferences.installations.length||["install","preferences","storage"].includes(page));
   document.querySelector("#app").innerHTML=html(
     '<div class="shell" {shellState}><aside class="sidebar"><div class="brand"><img class="brand-icon" src="manager.png" alt=""><div><div class="brand-name">WanGP</div><div class="brand-sub">Manager</div></div></div><div class="nav-label">YOUR INSTALLATIONS</div><nav class="nav">{nav}</nav><div class="sidebar-bottom"><div><span class="dot {warn}"></span>{runtime}</div><div class="badge-label">VERSION {version} · EXPERIMENTAL</div>{managerNew}{star}</div></aside><main class="main"><header class="topbar"><div class="breadcrumb">WanGP Manager / <strong>{page}</strong></div><div class="topbar-tools">{picker}{toggle}</div></header><div class="content">{error}{message}{progress}{content}</div></main></div>{expandedConsole}<dialog id="close-dialog"><h2>Work is still running</h2><p>Keep Manager open, or stop its servers and cancel active operations before exiting. Interrupted installation work can be recovered when you return.</p><div class="actions">{keep}{exit}</div></dialog>',{
       shellState:state.consoleExpanded?'inert aria-hidden="true"':"",
@@ -232,10 +234,10 @@ function render(){
       star:button("github-star","★ Star WanGP on GitHub","text-link small manager-new",false,'title="Opens the WanGP project page in your browser"'),
       page:nav.find(x=>x[0]===state.page)?.[2],
       toggle:iconButton("toggle-theme",dark?"sun":"moon",dark?"Switch to light mode":"Switch to dark mode",state.savingPreferences||state.runtime_error,'id="toggle-theme"'),
-      picker:state.preferences.installations.length?'<select id="installation-picker" aria-label="Active installation" '+disabled(busyJob()||state.preparing)+'>'+installationOptions()+'</select>':'<span class="pill">WanGP installations</span>',
+      picker:state.preferences.installations.length?'<select id="installation-picker" aria-label="Active installation" '+disabled(busyJob()||state.preparing||state.forgetting)+'>'+installationOptions()+'</select>':'<span class="pill">WanGP installations</span>',
       error:state.runtime_error?notice(esc(state.runtime_error),"error"):"",
       message:state.message?'<div class="toast notice '+state.message.type+'" role="'+(state.message.type==="error"?'alert':'status')+'"><div class="row"><span>'+esc(state.message.text)+'</span>'+button("dismiss","×","quiet small",false,'aria-label="Dismiss notification"')+'</div></div>':"",
-      progress:progressMarkup(),content:({overview,install,maintenance,diagnostics,activity,preferences}[state.page])(),
+      progress:progressMarkup(),content:({overview,install,maintenance,storage:storagePage,diagnostics,activity,preferences}[state.page])(),
       keep:button("keep-open","Keep working"),exit:button("exit","Stop and exit","danger")
     });
   for(const panel of document.querySelectorAll?.("details[data-panel]")||[]){
@@ -353,6 +355,78 @@ function diskSize(bytes){
   while(bytes>=1024&&unit<units.length-1){bytes/=1024;unit++;}
   return bytes.toLocaleString(undefined,{maximumFractionDigits:2})+" "+units[unit];
 }
+function installationList(){
+  return state.preferences.installations.map(item=>{
+    const root=item.root,attr='data-root="'+esc(root)+'"';
+    const running=[...state.jobs.values()].some(job=>job.action==="launch"&&!job.done&&job.args?.root===root);
+    const locked=state.forgetting||state.preparing||busyJob()||running||state.runtime_error||state.runtime_pending;
+    const review=state.forgetRoot===root;
+    return '<div class="storage-item"><div class="storage-line"><div><strong>'+esc(item.name||root)+'</strong> '+
+      (root===state.preferences.selected?'<span class="pill purple">Selected</span>':'')+
+      '<div class="path">'+esc(root)+'</div></div>'+
+      (running?'<span class="pill">Running</span>':review?'':button("forget","Forget installation","small",locked,attr))+'</div>'+
+      (review?notice('<strong>Forget this installation?</strong> Manager will remove it from the list and leave all files in place. '+
+        'Future cleanup will no longer check its shared environments. If the drive is temporarily offline, reconnect it instead.'+
+        '<div class="actions">'+button("cancel-forget","Cancel","small",state.forgetting)+
+        button("confirm-forget","Forget installation","danger small",locked,attr)+'</div>'):'')+'</div>';
+  }).join("");
+}
+function storagePage(){
+  const blocked=busyJob()||state.preparing||state.forgetting||state.runtime_error;
+  const rows=state.disk?.rows;
+  const list=(rows||[]).map(row=>{
+    const attr='data-category="'+esc(row.key)+'"', isPreview=row.action==="previews";
+    const action=isPreview?"Remove old previews":"Prune cache";
+    const locked=blocked||server();
+    const review=row.action&&state.diskReview===row.key;
+    const detail=isPreview?'Remove '+row.expired+' unused preview'+(row.expired===1?'':'s')+' older than seven days? Open plans and saved versions are kept.':
+      'Run uv cache prune here? It removes dangling package files and cached build environments. Packages may need to download again.';
+    return '<div class="storage-item"><div class="storage-line"><div><strong>'+esc(row.label)+'</strong><div class="path">'+esc(row.path)+'</div></div>'+
+      '<span class="storage-size">'+(row.bytes===null?'Unavailable':diskSize(row.bytes))+'</span>'+
+      (row.action&&!review?button("review-storage",action,"small",locked,attr):'')+'</div>'+
+      (row.error?'<p class="hint">'+esc(row.error)+'</p>':'')+
+      (review?notice(detail+'<div class="actions">'+button("cancel-storage","Cancel","small",blocked)+
+        button("clean-storage",action,"danger small",locked,attr)+'</div>'):'')+'</div>';
+  }).join("");
+  return heading("STORAGE","Disk usage","Check Manager folders and the selected installation. Shared files can count toward more than one folder.")+
+    '<section class="card env-panel"><div class="row"><h2>Manager and installation files</h2>'+
+    button("scan-storage",rows?"Scan again":"Scan disk usage","primary small",blocked)+'</div>'+
+    '<p class="hint">Manager prepares updates on the installation drive and clears unused previews older than seven days when you prepare a new plan.</p>'+
+    (server()?notice("Stop WanGP before cleaning caches or previews."):"")+list+
+    '<p class="hint">For temporary uploads and video previews, open WanGP → Configuration → Outputs → Gradio Media Cache → Check Cache Size.</p></section>'+
+    '<section class="card env-panel"><h2>Registered installations</h2><p class="hint">Forgetting an installation only removes its entry from Manager. You can add it again from Install / Add.</p>'+
+    (installationList()||'<p>No registered installations.</p>')+'</section>';
+}
+async function scanStorage(clean=null){
+  const root=selected()?.root||null;
+  if(clean&&(!state.disk?.rows.some(row=>row.key===clean&&row.action)||root!==state.disk.root))return;
+  state.diskReview=null;state.forgetRoot=null;state.message=null;
+  const result=await run("manager_storage",{root,clean});
+  if(state.page!=="storage"||(selected()?.root||null)!==root)return;
+  state.disk=result;
+  if(clean)notify("Cleanup finished. Folder sizes have been refreshed.");
+  else render();
+}
+async function forgetInstallation(root){
+  if(state.forgetting||!root||root!==state.forgetRoot)return;
+  state.forgetting=true;render();
+  try{
+    const previous=state.preferences.selected, wasReviewing=!!state.storage, wasScanned=!!state.disk;
+    state.preferences=await invoke("forget_installation",{root});
+    state.forgetRoot=null;state.storage=null;state.disk=null;state.diskReview=null;
+    for(const flow of state.flows.values())if(flow.preview?.plan?.installation_root===root)flow.preview=null;
+    const key="maintenance:"+root;
+    if(state.flowKey===key)selectFlow("install");
+    state.flows.delete(key);
+    if(previous!==state.preferences.selected){
+      state.inspection=null;state.versions=[];state.retention=null;
+      if(state.page==="maintenance"&&selected())await navigate("maintenance");
+    }
+    if(wasReviewing&&state.page==="maintenance"&&selected()&&canMaintain(selected()))await showEnvironments();
+    if(wasScanned&&state.page==="storage")await scanStorage();
+    notify("Removed "+root+" from Manager. All files were left in place.");
+  }finally{state.forgetting=false;render();}
+}
 function environmentRow(group,storage,locked){
   const badges=[];
   if(group.active)badges.push('<span class="pill green">Active</span>');
@@ -397,7 +471,8 @@ function environmentPanel(item){
   const locked=off||server()||storage.warnings.length;
   const unused=storage.environments.filter(group=>group.unused);
   return start+'<p class="hint">Manager checks registered installations, saved versions and named CLI environments. Select saved versions here to preview removal from this installation.</p>'+
-    (storage.warnings.length?notice("Cleanup is unavailable until Manager can check all installations. "+storage.warnings.map(esc).join("<br>"),"error"):"")+
+    (storage.warnings.length?notice("Cleanup is unavailable until Manager can check all installations. "+storage.warnings.map(esc).join("<br>"),"error")+
+      '<p class="hint">Reconnect temporarily unavailable drives. If you permanently removed an installation, you can forget it below.</p>'+installationList():"")+
     (storage.environments.map(group=>environmentRow(group,storage,locked||storage.review)).join("")||'<p>No environments found.</p>')+
     (storage.review?cleanupReview(storage.review,locked):'<div class="actions">'+
       button("review-versions","Remove selected versions ("+storage.keys.size+")","small",locked||!storage.keys.size)+
@@ -567,6 +642,9 @@ const backgroundJob=action=>["inspect","hardware","manager_update","latest_versi
 async function run(action,args={}){
   if(state.runtime_pending)await state.runtimeCheck;
   if(state.runtime_error)throw new Error(state.runtime_error);
+  if(action==="preview"||action==="manager_storage"){
+    args={...args,protected:[...state.flows.values()].map(flow=>flow.preview?.preview_id).filter(Boolean)};
+  }
   const id=await invoke("start_job",{action,args}),existing=state.jobs.get(id);
   state.jobs.set(id,{id,action,done:false,events:[],...existing,args});
   if(!backgroundJob(action))render();
@@ -763,6 +841,7 @@ async function changeRetention(args){
   notify(args.checkpoint?(args.pinned?"Version pinned.":"Version unpinned."):"Rollback settings saved for this installation.");
 }
 async function navigate(page){
+  state.forgetRoot=null;state.diskReview=null;state.disk=null;
   state.page=page;state.registerView=false;state.message=null;state.storage=null;selectFlow(page);
   if(state.catalog&&["install","maintenance"].includes(page))inferProfile();
   render();
@@ -826,6 +905,13 @@ document.addEventListener("click",async event=>{
   const action=el.dataset.action;
   try{
     if(action==="navigate")await navigate(el.dataset.page);
+    else if(action==="forget"){state.diskReview=null;state.forgetRoot=el.dataset.root;render();}
+    else if(action==="cancel-forget"){state.forgetRoot=null;render();}
+    else if(action==="confirm-forget")await forgetInstallation(el.dataset.root);
+    else if(action==="scan-storage")await scanStorage();
+    else if(action==="review-storage"){state.forgetRoot=null;state.diskReview=el.dataset.category;render();}
+    else if(action==="cancel-storage"){state.diskReview=null;render();}
+    else if(action==="clean-storage"&&state.diskReview===el.dataset.category)await scanStorage(el.dataset.category);
     else if(action==="toggle-theme"){
       const theme=document.documentElement.dataset.theme==="dark"?"light":"dark";
       state.savingPreferences=true;
@@ -958,7 +1044,7 @@ await listen("manager:job",({payload:{id,action,event}})=>{
 });
 await listen("manager:registry",({payload})=>{
   if(payload.selected!==state.preferences.selected){state.inspection=null;state.versions=[];state.retention=null;}
-  state.preferences=payload;state.storage=null;render();
+  state.preferences=payload;state.storage=null;state.disk=null;state.diskReview=null;state.forgetRoot=null;render();
 });
 await listen("manager:close-requested",()=>document.querySelector("#close-dialog").showModal());
 systemDark?.addEventListener("change",()=>{

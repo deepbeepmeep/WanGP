@@ -16,7 +16,12 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Action { Hardware, CondaEnvironments, DetectInstallation, ManagerUpdate, LatestVersions, Catalog, Sources, Register, Inspect, Preview, Apply, Recover, Versions, SetRetention, EnvironmentUsage, RemoveVersion, Launch, Demo }
+enum Action { Hardware, CondaEnvironments, DetectInstallation, ManagerUpdate, LatestVersions, Catalog, Sources, Register, Inspect, Preview, Apply, Recover, Versions, SetRetention, EnvironmentUsage, ManagerStorage, RemoveVersion, Launch, Demo }
+
+fn uses_storage(action: &Action) -> bool {
+    matches!(action, Action::Register | Action::Preview | Action::Apply | Action::Recover | Action::SetRetention
+        | Action::EnvironmentUsage | Action::ManagerStorage | Action::RemoveVersion)
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -427,6 +432,14 @@ fn start_job(window: WebviewWindow, app: tauri::AppHandle, state: tauri::State<A
     }
     let mut jobs = state.jobs.lock().unwrap();
     if jobs.values().filter(|job| !job.snapshot.lock().unwrap().done).count() >= 8 { return Err("Wait for another operation to finish".into()); }
+    if jobs.values().any(|job| {
+        let other = job.snapshot.lock().unwrap();
+        !other.done && ((matches!(action, Action::ManagerStorage) && uses_storage(&other.action))
+            || (matches!(other.action, Action::ManagerStorage) && uses_storage(&action))
+            || (matches!(action, Action::Preview | Action::Apply) && matches!(other.action, Action::Preview | Action::Apply)))
+    }) {
+        return Err("Wait for the current storage or installation operation to finish.".into());
+    }
     // Worker cleanup reads the registered roots from preferences. An in-flight
     // registration or activation publishes its new environment in finish().
     let changes_registry = |action: &Action| matches!(action, Action::Register | Action::Apply | Action::Recover);
@@ -481,6 +494,36 @@ fn select_installation(window: WebviewWindow, state: tauri::State<AppState>, roo
     let mut next = preferences.clone(); next.selected = Some(root);
     save_preferences(&state, &next)?; *preferences = next; Ok(())
 }
+fn without_installation(current: &Preferences, root: &str) -> Result<Preferences, String> {
+    // A disconnected drive cannot be canonicalized. Match the exact registered name without probing the disk.
+    let mut next = current.clone();
+    next.installations.retain(|entry| entry["root"] != root);
+    if next.installations.len() == current.installations.len() { return Err("Unknown installation".into()); }
+    if next.selected.as_deref() == Some(root) || next.selected.is_none() {
+        next.selected = next.installations.first().and_then(|item| item["root"].as_str()).map(str::to_owned);
+    }
+    Ok(next)
+}
+
+#[tauri::command]
+fn forget_installation(window: WebviewWindow, state: tauri::State<AppState>, root: String) -> Result<Value, String> {
+    authorize(&window)?;
+    require_verified(&state.runtime_check)?;
+    // Hold the same guard as start_job through the atomic preferences write.
+    let jobs = state.jobs.lock().unwrap();
+    if jobs.values().any(|job| {
+        let s = job.snapshot.lock().unwrap();
+        !s.done && (uses_storage(&s.action) || (matches!(s.action, Action::Launch) && s.args["root"] == root))
+    }) {
+        return Err("Stop this installation and wait for maintenance to finish before forgetting it.".into());
+    }
+    let mut preferences = state.preferences.lock().unwrap();
+    let next = without_installation(&preferences, &root)?;
+    save_preferences(&state, &next)?;
+    *preferences = next;
+    Ok(preferences_view(&preferences))
+}
+
 #[tauri::command]
 fn set_port(window: WebviewWindow, state: tauri::State<AppState>, port: u16) -> Result<(), String> {
     authorize(&window)?;
@@ -746,6 +789,24 @@ mod tests {
     }
 
     #[test]
+    fn forgetting_unreachable_installations_preserves_other_settings() {
+        let mut prefs = Preferences::default();
+        prefs.installations = vec![json!({"root":"missing"}), json!({"root":"other","name":"Dev"})];
+        prefs.selected = Some("missing".into());
+        prefs.authentication_secret = Some(vec![1, 2]);
+        assert!(without_installation(&prefs, "miss").is_err());
+        let other = without_installation(&prefs, "other").unwrap();
+        assert_eq!(other.selected.as_deref(), Some("missing"));
+        let kept = without_installation(&prefs, "missing").unwrap();
+        assert_eq!(kept.selected.as_deref(), Some("other"));
+        assert_eq!(kept.installations, vec![prefs.installations[1].clone()]);
+        assert_eq!(kept.authentication_secret, prefs.authentication_secret);
+        assert!(preferences_view(&kept).get("authentication_secret").is_none());
+        let empty = without_installation(&kept, "other").unwrap();
+        assert!(empty.selected.is_none() && empty.installations.is_empty());
+    }
+
+    #[test]
     fn appearance_and_update_defaults_survive_upgrades() {
         let legacy = json!({"schema_version":1,"installations":[],"selected":null,"port":7865});
         for mut prefs in [Preferences::default(), serde_json::from_value(legacy).unwrap()] {
@@ -972,6 +1033,6 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_state, wait_for_runtime, start_job, cancel_job, pick_path, select_installation, set_port, set_launch_options, set_manager_theme, open_server, open_manager_download, open_wangp_notes, github_star, set_console_fullscreen, console_text, export_diagnostics, stop_and_exit])
+        .invoke_handler(tauri::generate_handler![get_state, wait_for_runtime, start_job, cancel_job, pick_path, select_installation, forget_installation, set_port, set_launch_options, set_manager_theme, open_server, open_manager_download, open_wangp_notes, github_star, set_console_fullscreen, console_text, export_diagnostics, stop_and_exit])
         .run(context).expect("Unable to start WanGP Manager");
 }

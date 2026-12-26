@@ -132,3 +132,9 @@ dialog{border:1px solid var(--line);border-radius:17px;padding:29px;width:460px;
 .version-options[open] > summary { margin-bottom:20px; }
 .detected-environment { margin-top:18px; }
 .manager-new{display:block;margin-top:6px;font-size:11px}
+.storage-item{border-top:1px solid var(--line);padding:14px 0}
+.storage-line{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:13px}
+.storage-line>div{flex:1 1 270px;min-width:0;overflow-wrap:anywhere}
+.storage-line .path{margin-top:5px;overflow-wrap:anywhere;white-space:normal}
+.storage-size{font-variant-numeric:tabular-nums;font-weight:600;white-space:nowrap}
+.storage-item .notice{margin:12px 0 0}.storage-item .actions{margin-top:12px}

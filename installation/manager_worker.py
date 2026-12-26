@@ -21,20 +21,21 @@ from .execute import Cancelled, ProcessRunner
 from .hardware import detect_hardware, select_device
 from .launch import application_command, launch_managed, manager_arguments, combined_arguments, launch_context
 from .manager_demo import create_demo
+from .manager_storage import discard_preview, load_preview, manager_storage, save_preview, start_preview
 from .plan import build_plan
 from .releases import create_release, load_release, source_path
 from .resolution import resolve_dependencies
 from .runtime import EnvironmentService, ensure_pip
 from .server_probe import require_free_port, wait_for_server
 from .sources import OFFICIAL_REPOSITORY, VERSION_FILE, cached_download_release, list_versions, remote_catalog, version_metadata
-from .state import InstallError, InstallationLock, atomic_json, inside, plain_path, read_json
+from .state import InstallError, InstallationLock, inside, plain_path, read_json
 from .transactions import TransactionEngine, active_operation, identifier, prepare_transaction, read_installation, version_history
 from .uv import UvRuntime
 from .version import local_version
 
 
 PROTOCOL = 1
-ACTIONS = {"hardware", "conda_environments", "detect_installation", "catalog", "sources", "register", "inspect", "preview", "apply", "recover", "versions", "set_retention", "environment_usage", "remove_version", "launch", "demo", "manager_update", "latest_versions"}
+ACTIONS = {"hardware", "conda_environments", "detect_installation", "catalog", "sources", "register", "inspect", "preview", "apply", "recover", "versions", "set_retention", "environment_usage", "manager_storage", "remove_version", "launch", "demo", "manager_update", "latest_versions"}
 
 
 def application_root(root):
@@ -144,12 +145,39 @@ def snapshot_checkout(source, destination, release_id, runner, emit):
 
 
 def run_action(action, args, data, runtime, cancelled, emit, request_id):
+    preview = plan = None
+    if action == "preview":
+        if args["operation"] not in ("install", "update", "repair", "switch-version", "rollback"):
+            raise InstallError("invalid_operation", "Unknown installation action")
+        if sys.platform == "linux" and args["operation"] == "install" and args["profile"] != "Demo":
+            check_linux_install_tools(runtime)
+        preview = start_preview(data, args["root"], request_id, args.get("protected", []), emit)
+    elif action == "apply":
+        preview, plan = load_preview(data, args["preview_id"])
+    try:
+        if preview is not None:
+            root = plan["installation_root"] if plan else args["root"]
+            runtime = UvRuntime(runtime.executable, runtime.data_directory, runtime.offline, runtime.base_python,
+                                cache_directory=inside(root, ".manager/cache/uv"))
+        result = _run_action(action, args, data, runtime, cancelled, emit, request_id, preview, plan)
+    except Exception:
+        if action == "preview":
+            discard_preview(data, preview, emit)
+        raise
+    if action == "apply" and result["status"] == "succeeded":
+        discard_preview(data, preview, emit)
+    return result
+
+
+def _run_action(action, args, data, runtime, cancelled, emit, request_id, preview, plan):
     runner = ProcessRunner(data / "logs" / (request_id + ".log"), cancelled=cancelled.is_set, events=emit)
     preferences = data / "preferences.json"
-    settings = read_json(preferences) if action in ("preview", "apply", "environment_usage", "remove_version") and preferences.exists() else {}
+    settings = read_json(preferences) if action in ("preview", "apply", "environment_usage", "manager_storage", "remove_version") and preferences.exists() else {}
     kernel_options = {"kernel_updates": settings.get("update_kernel_wheels", True), "registrations": settings.get("installations", [])}
     engine = TransactionEngine(runtime, events=emit, cancelled=cancelled.is_set, **kernel_options)
     conda_engine = conda_transactions.CondaTransactionEngine(runtime, events=emit, cancelled=cancelled.is_set, **kernel_options)
+    if action == "manager_storage":
+        return manager_storage(data, kernel_options["registrations"], args, runtime, runner, emit)
     if action == "hardware":
         return detect_hardware()
     if action == "conda_environments":
@@ -215,12 +243,6 @@ def run_action(action, args, data, runtime, cancelled, emit, request_id):
         return create_demo(target)
     if action == "preview":
         operation = args["operation"]
-        if operation not in ("install", "update", "repair", "switch-version", "rollback"):
-            raise InstallError("invalid_operation", "Unknown installation action")
-        if sys.platform == "linux" and operation == "install" and args["profile"] != "Demo":
-            check_linux_install_tools(runtime)
-        preview = data / "previews" / request_id
-        preview.mkdir(parents=True, exist_ok=False)
         existing = installation_info(args["root"], args.get("python"), data) if operation != "install" else None
         is_conda = existing and existing.get("maintenance") in ("conda", "venv")
         if is_conda:
@@ -271,11 +293,9 @@ def run_action(action, args, data, runtime, cancelled, emit, request_id):
                 plan = conda_engine.prepare(args["root"], python=existing["python"], release=release, resolution=preview / "resolution", repository=repository, commit=commit, operation=operation, environment_policy=policy)
             else:
                 plan = prepare_transaction(args["root"], release, preview / "resolution", operation=operation, environment_policy=policy, emit=emit, check_cancelled=runner.check_cancelled, environment_service=service, **kernel_options)
-        atomic_json(preview / "transaction.json", plan)
+        save_preview(data, preview, plan)
         return {"preview_id": request_id, "plan": plan}
     if action == "apply":
-        path = inside(data, f"previews/{identifier(args['preview_id'])}/transaction.json")
-        plan = read_json(path)
         outcome = conda_engine.apply(plan) if plan.get("backend") == "conda" else engine.apply(plan)
         if outcome["status"] == "succeeded":
             # Activation and its validation are committed. A cleanup problem
