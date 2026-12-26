@@ -3,6 +3,12 @@ import os, sys
 p = os.path.dirname(os.path.abspath(__file__))
 if p not in sys.path:
     sys.path.insert(0, p)  # before any local import: an embedded Python with a ._pth file does not add the script's folder
+# Windows ROCm wheels (TheRock) keep their runtime DLLs (amdhip64_<major>.dll and its dependencies) in _rocm_sdk_core/bin: register the folder for DLL dependency resolution
+_rocm_dll_directory = None
+if os.name == "nt" and hasattr(os, "add_dll_directory"):
+    _rocm_bin = os.path.join(sys.prefix, "Lib", "site-packages", "_rocm_sdk_core", "bin")
+    if os.path.isdir(_rocm_bin):
+        _rocm_dll_directory = os.add_dll_directory(_rocm_bin)
 from installation.restart import request_restart, supervise
 _restart_launch = supervise() if __name__ == "__main__" else False
 # A pipe or a file defaults to the ANSI code page with strict errors: any other character in a print would raise
