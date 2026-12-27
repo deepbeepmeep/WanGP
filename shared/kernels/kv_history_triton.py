@@ -13,7 +13,7 @@ from .triton_tuner import LaunchTuner
 from .bf16_bits import bits_view, to_float, convert
 from .kv_format_triton import raw, READER_ID, load_tile
 from shared.llm_engines.lmgp.layers.kv_formats import record_format
-from .kv_join_triton import BLOCK, SAGEGP, SAGE1, THREAD, _reduce, _round, _store_fp8, _store_key
+from .kv_join_triton import BLOCK, SAGEGP, SAGE1, THREAD, WARP, _reduce, _round, _store_fp8, _store_key
 from .token_mean import MIN_BYTES as MEAN_MIN_BYTES, _round_to_odd_fp32
 
 _TUNER = LaunchTuner("wan2gp_kv_history", 7, "Attention", graph_timing=True)
@@ -96,8 +96,21 @@ def _rotate(x, ROPE, row, LO, HI, D: tl.constexpr, R: tl.constexpr, PAIRS: tl.co
         return tl.where(mask, tl.where(first[None, :], a - b, a + b), x)
 
 
+@triton.jit
+def _physical(r, P, A, B, O0, O1, O2, ORIGIN):
+    if ORIGIN is None:
+        return r + tl.where(r < A, O0, tl.where(r < B, O1, O2))
+    elif A is None:
+        pos = r + tl.load(ORIGIN).to(tl.int32)
+        return tl.where(pos >= P, pos - P, pos)
+    else:
+        # In a dynamic full-bank read A is the fixed prefix length.
+        pos = r + tl.load(ORIGIN).to(tl.int32) - A
+        return tl.where(r < A, r, tl.where(pos >= P, pos - P + A, pos))
+
+
 @triton.jit(do_not_specialize=_RUNTIME, do_not_specialize_on_alignment=_RUNTIME + ["SCALE", "EXTRA_SCALE", "MINIMUM", "SIDE_MINIMUM"])
-def _join(DATA, SCALE, X, EXTRA, EXTRA_SCALE, ROPE, OUT, P, T, H, A, B, O0, O1, O2, S, INSERT, DT, ST, XT, XH, LO, HI, COUNTER, STEP,
+def _join(DATA, SCALE, X, EXTRA, EXTRA_SCALE, ROPE, OUT, P, T, H, A, B, O0, O1, O2, S, INSERT, DT, ST, XT, XH, LO, HI, COUNTER, STEP, ORIGIN,
           D: tl.constexpr, R: tl.constexpr, PAIRS: tl.constexpr, INTERLEAVED: tl.constexpr,
           MINIMUM, SIDE_MINIMUM, LOAD: tl.constexpr, SIDE_LOAD: tl.constexpr):
     h = tl.program_id(0)
@@ -105,7 +118,7 @@ def _join(DATA, SCALE, X, EXTRA, EXTRA_SCALE, ROPE, OUT, P, T, H, A, B, O0, O1, 
     c = tl.arange(0, D)
     if i < tl.cdiv(P, R):
         r = i * R + tl.arange(0, R)
-        physical = r + tl.where(r < A, O0, tl.where(r < B, O1, O2))
+        physical = _physical(r, P, A, B, O0, O1, O2, ORIGIN)
         valid = r < P
         x = _bank(DATA, SCALE, MINIMUM, physical * DT + source_head, valid, D, R, X.dtype.element_ty, LOAD)
         row = r + tl.where(INSERT == 0, S, 0)
@@ -135,16 +148,25 @@ _EARLY_RETURN = tl.constexpr(hasattr(tl, "gather"))
 # (tile entirely in the ring) uniform, including across a wrap. Selecting pointers per
 # lane for every tile loses the vector loads. All offsets are in rows, independent of D.
 @triton.jit
-def _ordered(DATA, SCALE, X, EXTRA, EXTRA_SCALE, row, h, head, P, T, A, B, O0, O1, O2, S, INSERT,
+def _ordered(DATA, SCALE, X, EXTRA, EXTRA_SCALE, row, h, head, P, T, A, B, O0, O1, O2, S, INSERT, ORIGIN,
              DT, ST, XT, XH, D: tl.constexpr, R: tl.constexpr, MINIMUM, SIDE_MINIMUM, LOAD: tl.constexpr, SIDE_LOAD: tl.constexpr):
     start = tl.where(INSERT == 0, S, 0)
     r = row - start
-    physical = r + tl.where(r < A, O0, tl.where(r < B, O1, O2))
+    physical = _physical(r, P, A, B, O0, O1, O2, ORIGIN)
     tile = (tl.program_id(0) * R // 64) * 64
     full = (tile >= start) & (tile + 64 <= start + P)
     if _EARLY_RETURN:
         if full:
             return _bank(DATA, SCALE, MINIMUM, physical * DT + head, tl.full((R,), True, tl.int1), D, R, X.dtype.element_ty, LOAD)
+        if ORIGIN is not None:
+            # The fixed reference and the live suffix also occupy whole tiles.
+            # Only tiles crossing a boundary need all three masked readers.
+            if (tile >= INSERT) & (tile + 64 <= INSERT + S):
+                return _bank(EXTRA, EXTRA_SCALE, SIDE_MINIMUM, (row - INSERT) * ST + head,
+                             tl.full((R,), True, tl.int1), D, R, X.dtype.element_ty, SIDE_LOAD)
+            if (tile >= P + S) & (tile >= INSERT + S) & (tile + 64 <= P + S + T):
+                live = row - P - S
+                return to_float(tl.load(X + live[:, None] * XT + h * XH + tl.arange(0, D)[None, :]))
     if not _EARLY_RETURN and full:
         result = _bank(DATA, SCALE, MINIMUM, physical * DT + head, tl.full((R,), True, tl.int1), D, R, X.dtype.element_ty, LOAD)
     else:
@@ -161,9 +183,10 @@ def _ordered(DATA, SCALE, X, EXTRA, EXTRA_SCALE, row, h, head, P, T, A, B, O0, O
 
 @triton.jit(do_not_specialize=_RUNTIME, do_not_specialize_on_alignment=_RUNTIME + ["SCALE", "EXTRA_SCALE", "MINIMUM", "SIDE_MINIMUM"])
 def _pack(DATA, SCALE, X, EXTRA, EXTRA_SCALE, ROPE, BIAS, STAT, OUT, FACTOR,
-          P, T, H, A, B, O0, O1, O2, S, INSERT, DT, ST, XT, XH, LO, HI, COUNTER, STEP,
+          P, T, H, A, B, O0, O1, O2, S, INSERT, DT, ST, XT, XH, LO, HI, COUNTER, STEP, ORIGIN,
           D: tl.constexpr, R: tl.constexpr, PAIRS: tl.constexpr, INTERLEAVED: tl.constexpr,
-          KEY: tl.constexpr, LAYOUT: tl.constexpr, MINIMUM, SIDE_MINIMUM, LOAD: tl.constexpr, SIDE_LOAD: tl.constexpr):
+          KEY: tl.constexpr, LAYOUT: tl.constexpr, MINIMUM, SIDE_MINIMUM, LOAD: tl.constexpr, SIDE_LOAD: tl.constexpr,
+          SKIP_PREFIX: tl.constexpr):
     i, h = tl.program_id(0), tl.program_id(1)
     head = h if COUNTER is None else h + tl.load(COUNTER).to(tl.int32) * STEP
     n = P + T + S
@@ -176,10 +199,16 @@ def _pack(DATA, SCALE, X, EXTRA, EXTRA_SCALE, ROPE, BIAS, STAT, OUT, FACTOR,
         src = row // 16 * 16 + row % 4 // 2 * 8 + row % 16 // 4 * 2 + row % 2
     else:
         src = row
-    x = _ordered(DATA, SCALE, X, EXTRA, EXTRA_SCALE, src, h, head, P, T, A, B, O0, O1, O2, S, INSERT,
+    x = _ordered(DATA, SCALE, X, EXTRA, EXTRA_SCALE, src, h, head, P, T, A, B, O0, O1, O2, S, INSERT, ORIGIN,
                  DT, ST, XT, XH, D, R, MINIMUM, SIDE_MINIMUM, LOAD, SIDE_LOAD)
     if ROPE is not None:
-        x = _rotate(x, ROPE, src, LO, HI, D, R, PAIRS, INTERLEAVED)
+        if SKIP_PREFIX and _EARLY_RETURN:
+            # Per-warp K and its statistics both read contiguous tiles. The
+            # fixed prefix already has its rotation. Mask just the mixed tile.
+            if (i + 1) * R > LO:
+                x = _rotate(x, ROPE, src, LO, HI, D, R, PAIRS, INTERLEAVED)
+        else:
+            x = _rotate(x, ROPE, src, LO, HI, D, R, PAIRS, INTERLEAVED)
         # Match the 16-bit intermediate before adding the optional identity embedding.
         x = _round(x, X.dtype.element_ty)
         if BIAS is not None:
@@ -214,7 +243,7 @@ def _center(PART, OUT, N, COUNT, D: tl.constexpr, TYPE: tl.constexpr):
     tl.store(OUT + h * D + c, value)
 
 
-def _packed(sources, bias, args, shape, variant, formats, shared_mean, key, layout):
+def _packed(sources, bias, args, shape, variant, formats, shared_mean, key, layout, skip_prefix):
     _, _, x, _, _, rope = sources
     n, h, d, pairs, interleaved = shape
     # The tile selection is independent of T and the split head count.
@@ -233,10 +262,16 @@ def _packed(sources, bias, args, shape, variant, formats, shared_mean, key, layo
             size = triton.cdiv(blocks, r) if not key and stats is not None else blocks
             if limit:
                 size = min(size, 4096 // r)
-            _pack[(size, h)](*sources, bias, stats, out, scales, *args, d, r, pairs, interleaved, key, which, *formats,
+            _pack[(size, h)](*sources, bias, stats, out, scales, *args, d, r, pairs, interleaved, key, which, *formats, skip_prefix,
                              num_warps=warps, enable_fp_fusion=False)
 
-        cfg = _TUNER.config(label, variant + f"|{which}", x.device, configs, lambda: lambda config: launch(True, config), True)
+        tuning_key = variant + f"|{which}"
+        if label == "stats" and key and interleaved and d == 128:
+            # With 32 rows, two warps keep more of the rotary reduction
+            # within each thread. Keep the same tile and split-sum order.
+            configs = (*configs, (rows, 2))
+            tuning_key += "|two_warp_stats"
+        cfg = _TUNER.config(label, tuning_key, x.device, configs, lambda: lambda config: launch(True, config), True)
         launch(False, cfg)
 
     run("stats", -1, count, ((rows, 4), (rows, 8)), None, partial, None)
@@ -300,7 +335,7 @@ def _runs(reads, capacity):
     return length, *(stops + [length])[:2], *(offsets + [0, 0])[:3]
 
 
-def join(x, heads, record, reads, rope, rotate, interleaved, extra, insert, at=None, out=None, *, pack=None, bias=None, bits=False, shared_mean=False, v_bits_limit=0):
+def join(x, heads, record, reads, rope, rotate, interleaved, extra, insert, at=None, out=None, *, pack=None, bias=None, bits=False, shared_mean=False, v_bits_limit=0, origin=None, fixed=0):
     """One head group. A graph loop advances both banks, and reuses the turn-local current projection and output."""
     if x.ndim != 4 or x.size(0) != 1 or x.stride(-1) != 1 or x.size(3) not in (64, 128):
         return None
@@ -316,6 +351,11 @@ def join(x, heads, record, reads, rope, rotate, interleaved, extra, insert, at=N
     if plan is None:
         return None
     p, a, b, o0, o1, o2 = plan
+    if origin is not None and (origin.device != x.device or origin.numel() != 1 or origin.dtype not in (torch.int32, torch.int64)
+                               or p != data.size(0) or len(reads) != 1 or o0 != 0 or not 0 <= fixed < p):
+        return None
+    if origin is not None:
+        a = fixed or None
     # A dummy borrowed address for the zero-length extra range. No metadata upload or device-side table.
     side_load = load if extra is None else _reader(extra, x, heads)
     if extra is not None and (side_load is None or not (insert == 0 or p <= insert <= p + t)):
@@ -352,14 +392,20 @@ def join(x, heads, record, reads, rope, rotate, interleaved, extra, insert, at=N
                None if rope is None else bits_view(rope, bits))
     variant = (f"{src.dtype}|{load.__name__}|{side_load.__name__}|{d}|{getattr(rope, 'dtype', None)}|{pairs}|"
                f"{int(interleaved)}|{int(counter is not None)}|{int(formats[0] is not None)}|{int(formats[1] is not None)}")
-    args = (p, t, h, a, b, o0, o1, o2, s, insert, data.size(1), side.size(1), x.stride(1), x.stride(2), lo, hi, counter, step)
+    if origin is not None:
+        variant += "|ring_fixed" if fixed else "|ring"
+    args = (p, t, h, a, b, o0, o1, o2, s, insert, data.size(1), side.size(1), x.stride(1), x.stride(2), lo, hi, counter, step, origin)
     half_value = pack is not None and not pack[0] and pack[1] in (SAGE1, BLOCK)
     if pack is not None and not half_value:
         # Small joins use PyTorch's own mean. Keep its reduction order at BF16 ties.
         if pack[0] and n * h * d * x.element_size() < MEAN_MIN_BYTES:
             return None
+        skip_prefix = (pack[0] and pack[1] == WARP and origin is not None and interleaved and lo >= 64
+                       and d == 128 and src.dtype == data.dtype == torch.bfloat16)
+        if skip_prefix:
+            variant += "|rotated_prefix"
         return _packed(sources, None if bias is None else bits_view(bias, bits), args, (n, h, d, pairs, interleaved),
-                       variant, formats, shared_mean, *pack)
+                       variant, formats, shared_mean, *pack, skip_prefix)
     owned = out is None
     if owned:
         fp16 = half_value and not (bits and pack[1] == SAGE1 and n <= v_bits_limit)

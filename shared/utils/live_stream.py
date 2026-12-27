@@ -30,6 +30,7 @@ import time
 import uuid
 import weakref
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from fractions import Fraction
 from itertools import islice
@@ -39,6 +40,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from shared.tinyvae.media import VideoPreview
+from shared.utils import camera_controls
 
 ROUTE = "/gradio_api/wangp_stream"
 CAMERA_PREFIX = "camera://"
@@ -90,14 +92,13 @@ def list_cameras():
     """(label, address) of the cameras of this machine (DirectShow on Windows, AVFoundation on macOS, Video4Linux elsewhere)."""
     if sys.platform.startswith("linux"):
         return [(f"Camera: {path}", CAMERA_PREFIX + path) for path in sorted(glob.glob("/dev/video*"))]
+    if sys.platform != "darwin":
+        return [(f"Camera: {name}", CAMERA_PREFIX + name) for name in camera_controls.dshow_cameras()]
     from shared.utils.video_decode import resolve_media_binary
     ffmpeg = resolve_media_binary("ffmpeg") or "ffmpeg"
-    if sys.platform == "darwin":
-        output = subprocess.run([ffmpeg, "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""], capture_output=True, text=True, errors="replace").stderr
-        video = output.split("video devices:")[-1].split("audio devices:")[0]
-        return [(f"Camera: {name}", CAMERA_PREFIX + index) for index, name in re.findall(r"\[(\d+)\] (.+)", video)]
-    output = subprocess.run([ffmpeg, "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"], capture_output=True, text=True, errors="replace").stderr
-    return [(f"Camera: {name}", CAMERA_PREFIX + name) for name in re.findall(r'"([^"]+)" \(video\)', output)]
+    output = subprocess.run([ffmpeg, "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""], capture_output=True, text=True, errors="replace").stderr
+    video = output.split("video devices:")[-1].split("audio devices:")[0]
+    return [(f"Camera: {name}", CAMERA_PREFIX + index) for index, name in re.findall(r"\[(\d+)\] (.+)", video)]
 
 
 def _camera_card(label, address):
@@ -183,6 +184,21 @@ def _device_input(device):
             options = {**_capture_mode(name), **options}
         return f"video={name}", "dshow", {"rtbufsize": "64M", **options}
     return name, "avfoundation" if sys.platform == "darwin" else "v4l2", options
+
+
+@contextlib.contextmanager
+def _open_input(path=None, device=None):
+    """One camera lifetime for preview, first-frame capture and realtime editing."""
+    import av
+    if device is None:
+        with contextlib.closing(av.open(path)) as container:
+            yield container, None
+        return
+    url, demuxer, options = _device_input(device)
+    name = device.partition("?")[0]
+    camera_controls.prepare(name)
+    with contextlib.closing(av.open(url, format=demuxer, options=options)) as container, camera_controls.capture(name):
+        yield container, options
 
 
 @functools.cache
@@ -509,6 +525,8 @@ class LiveFeed(LiveMicrophone):
         self.chunks_measured = 0
         self._speech_open = False
         self._whole_line = self._pending_line = self._reading_line = None
+        self._before_cue = None
+        self.jpeg_filter = None
         self._first_in_line = False
         self.batch_start = 0  # read index starting the current GPU turn
         self.joint_reads = False  # producer hint for the next turn, set by models that can share a weight load
@@ -528,12 +546,15 @@ class LiveFeed(LiveMicrophone):
             self._speech_open = False
             self._condition.notify_all()
 
-    def push(self, audio, *, line=None, whole_line=False):
+    def push(self, audio, *, line=None, whole_line=False, new_cue=False):
         """Use the same opaque line token on successive pushes to allow nonblocking read-ahead.
-        Untagged or mixed input keeps the normal single-read behaviour."""
+        Untagged or mixed input keeps the normal single-read behaviour. A new cue needs
+        its own model turn on the first read starting inside that part of the line."""
         audio = np.asarray(audio, dtype=np.float32)
         audio = np.repeat(audio[None], self.channels, 0) if audio.ndim == 1 else audio
         with self._condition:
+            if new_cue:
+                self._before_cue = sum(piece.shape[1] for piece in self._pending)
             self._whole_line = object() if whole_line and not self._pending else None
             token = self._whole_line if whole_line else line
             if not self._pending or self._pending_line is not token:
@@ -545,6 +566,7 @@ class LiveFeed(LiveMicrophone):
         """Drops the audio not read yet (the speaker interrupted): returns its length in seconds."""
         with self._condition:
             dropped, self._pending = sum(piece.shape[1] for piece in self._pending), []
+            self._before_cue = None
             self._whole_line = self._pending_line = self._reading_line = None
         return dropped / self.rate
 
@@ -559,6 +581,8 @@ class LiveFeed(LiveMicrophone):
             return sum(piece.shape[1] for piece in self._pending) / self.rate
 
     def attach(self, stream):
+        if self.jpeg_filter is not None:
+            stream.jpeg_filter = self.jpeg_filter
         self.stream = stream
         with self._condition:
             self._condition.notify_all()
@@ -609,7 +633,7 @@ class LiveFeed(LiveMicrophone):
         if (0 < self.reads < self.opening_silence and self.reads == self._silent and not self._closed
                 and not self._pending and not self._speech_open and not self._rest and self.lead is None):
             return True
-        if self._closed or self._reading_line is None or self._pending_line is not self._reading_line:
+        if self._closed or self._before_cue == 0 or self._reading_line is None or self._pending_line is not self._reading_line:
             return False
         if self._whole_line is not None:
             return bool(self._pending)
@@ -676,6 +700,8 @@ class LiveFeed(LiveMicrophone):
     def _take(self, samples):
         audio = self._pending[0] if len(self._pending) == 1 else np.concatenate(self._pending, axis=1) if self._pending else np.zeros((self.channels, 0), np.float32)
         taken, rest = np.ascontiguousarray(audio[:, :samples]), audio[:, samples:]
+        if self._before_cue is not None:
+            self._before_cue = max(0, self._before_cue - taken.shape[1]) if self._before_cue else None
         self._pending = [rest] if rest.shape[1] else []
         line = self._pending_line if taken.shape[1] else None
         self._first_in_line = line is not self._reading_line
@@ -840,18 +866,27 @@ class ClockedSource:
     KEEP_SECONDS = 1.0
 
     def __init__(self, fps, max_frames=None, path=None, device=None, audio=False, unlocked=False):
-        import av
         self.path, self.device = path, device
-        if device is not None:
-            url, demuxer, options = _device_input(device)
-            self.container = av.open(url, format=demuxer, options=options)
-        else:
-            self.container = av.open(path)
+        self._inputs = contextlib.ExitStack()
+        try:
+            self.container, options = self._inputs.enter_context(_open_input(path, device))
+            self._start_reader(fps, max_frames, audio, unlocked, options)
+        except BaseException:
+            self._inputs.close()
+            raise
+
+    def _start_reader(self, fps, max_frames, audio, unlocked, options):
+        device = self.device
         self.stream = self.container.streams.video[0]
-        self.stream.thread_type = "AUTO"
+        # Frame threading can buffer several camera frames before the first decode.
+        self.stream.thread_type = "SLICE" if device is not None else "AUTO"
         self.source_size = (self.stream.codec_context.width, self.stream.codec_context.height)
         source_fps = float(_capture_rate(self.stream, options if device is not None and fps is None else None))
         self.period = 1.0 / source_fps
+        # Control Video fps follows the physical camera. An explicit FPS
+        # override retains the requested sampling grid even on a slow sensor.
+        self.negotiated_period = self.period
+        self.follow_camera = device is not None and fps is None
         if fps is None:
             # A native-rate camera uses the same clock for pacing, frame limit,
             # progress and the recording, including when slower than the model.
@@ -873,7 +908,9 @@ class ClockedSource:
                 self.frame_count = max(1, int(duration * fps)) if max_frames is None else min(max_frames, max(1, int(duration * fps)))
         self.size, self._start, self._previous, self._reads, self._ended, self._error, self._stop = None, None, None, 0, False, None, False
         self._frames = deque()  # (wall time on time.perf_counter's clock, (height, width, 3) RGB uint8)
+        self._converting = None
         self._condition = threading.Condition()
+        self._release_on_return = False
         self._thread = threading.Thread(target=self._run, name="Live Camera" if device is not None else "Live Clocked Video", daemon=True)
         self._thread.start()
 
@@ -905,12 +942,15 @@ class ClockedSource:
                     if self._stop:
                         return
                     size = self.size
+                    if self.device is not None:
+                        self._converting = when
                 pixels = frame.to_ndarray(width=size[0], height=size[1], format="rgb24")
                 with self._condition:
                     while not self._stop and time.perf_counter() < when:
                         self._condition.wait(when - time.perf_counter())
                     if self._stop:
                         return
+                    self._converting = None
                     self._frames.append((when, pixels))
                     while self._frames[0][0] < when - self.KEEP_SECONDS:
                         self._frames.popleft()
@@ -920,20 +960,63 @@ class ClockedSource:
         with self._condition:
             self._ended = True
             self._condition.notify_all()
+            release = self._release_on_return
+        if release:
+            self._inputs.close()
 
-    def read_timed(self, count, *, finish_at_limit=False):
+    def _follow_delivery(self):
+        """Fit camera cadence to wall-clock arrivals. Some drivers stamp
+        every frame at the advertised rate even when delivery is slower."""
+        n = min(13, len(self._frames))
+        if n < 9:
+            return
+        times = [self._frames[i][0] for i in range(-n, 0)]
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        typical = sorted(gaps)[len(gaps) // 2]
+        # Ignore one missing frame. A sustained change should count.
+        if sum(gap > 1.6 * typical for gap in gaps) == 1:
+            gaps[gaps.index(max(gaps))] = typical
+        # Least-squares slope of arrival time against frame index, expressed
+        # in intervals so a delayed packet and its early neighbour cancel.
+        period = 6 * sum(i * (n - i) * gap for i, gap in enumerate(gaps, 1)) / (n * (n * n - 1))
+        if period <= 0:
+            return
+        # Keep the native grid through ordinary jitter. Follow fractional
+        # sensor rates below it without changing the requested duration.
+        if period < self.negotiated_period * 1.04:
+            period = self.negotiated_period
+        elif abs(period / self.period - 1) < .04:
+            period = (3 * self.period + period) / 4
+        self.period = period
+        self.min_step = max(1 / self.rate, self.period)
+
+    def read_timed(self, count, *, finish_at_limit=False, crop=None):
         """count frames (count, height, width, 3) uint8 and their times in seconds on the source's clock; None once the source is over
         or the maximum duration reached. With finish_at_limit the last read can be shorter, even if the edit is late."""
         with self._condition:
+            if self.follow_camera:
+                self._follow_delivery()
             if finish_at_limit and self.max_time is not None:
-                remaining = int((self.max_time - (self._previous or 0.)) * self.rate + 1e-5) + int(self._previous is None)
+                remaining = int((self.max_time - (self._previous or 0.)) / self.min_step + 1e-5) + int(self._previous is None)
                 count = min(count, remaining)
                 if count <= 0:
                     return None
             now = time.perf_counter()
+            native = abs(self.min_step - self.period) < 1e-6 * self.period
             if self._start is None:
                 self._first_span = (count - 1) * self.min_step
                 self._start = now - self._first_span
+                if self.device is not None and count > 1 and self.min_step >= self.period:
+                    # The device may still be starting. Wait for one complete
+                    # group rather than filling the past with the first frame.
+                    deadline = now + self._first_span + CAMERA_SILENCE_SECONDS
+                    while (not self._ended and self._first_span <= self.KEEP_SECONDS and
+                           (len(self._frames) < count or not native and self._frames[-1][0] - self._frames[0][0] < self._first_span - self.period / 2)):
+                        if time.perf_counter() >= deadline:
+                            raise RuntimeError(f"The camera did not supply {count} startup frames")
+                        self._condition.wait(0.1)
+                    if self._frames:
+                        self._start = self._frames[-1][0] - self._first_span
             elif self._reads == 1:
                 # Preserve the single-frame startup used by Vidu. With a longer
                 # first chunk, resume at its end without rushing a fast camera.
@@ -947,6 +1030,7 @@ class ClockedSource:
             # the chunk's frames spread evenly over the time since the previous chunk's last one (the source resampled at the pace the edit
             # keeps), never closer than min_step (the edit then waits for new frames)
             now_time = now - self._start
+            step = self.min_step
             if finish_at_limit and self.max_time is not None:
                 # Sample the last interval up to the requested end, even when
                 # the previous chunk finished after that time.
@@ -955,28 +1039,75 @@ class ClockedSource:
                 times = [index * self.min_step for index in range(count)]
             else:
                 step = max(self.min_step, (now_time - self._previous) / count)
+                # Keep the source grid through scheduling jitter. Accumulating tiny
+                # overruns eventually shifts the whole group by a source frame.
+                # USB capture may have used its extra half-period of jitter
+                # allowance below. Give the next read that same room to catch
+                # up. A sustained overrun still resamples up to the wall clock.
+                tolerance = self.period if self.device is not None else self.period / 2
+                if native and (step - self.min_step) * count < tolerance:
+                    step = self.min_step
                 times = [self._previous + step * (index + 1) for index in range(count)]
             if self.max_time is not None and times[-1] > self.max_time + 1e-6:
                 return None
             due, silence = self._start + times[-1], now + CAMERA_SILENCE_SECONDS
-            # When waiting for a future frame, a full period of tolerance can
-            # repeat the penultimate frame. When behind, take the newest immediately.
+            # A device may deliver less than its negotiated rate. Once more
+            # than one frame is missing across the recent samples, sample at
+            # the deadline instead of waiting for a frame that is never due.
+            slow_sensor = (native and self.device is not None and len(self._frames) >= 8
+                           and self._frames[-1][0] - self._frames[-8][0] > 8 * self.period)
             file_boundary = self.device is None and (self._reads == 1 or now_time == self.max_time)
-            tolerance = self.period / 2 if file_boundary or due - now > self.period / 2 else self.period
+            tolerance = self.period / 2 if native or file_boundary or due - now > self.period / 2 else self.period
+            if slow_sensor:
+                # Keep the requested output cadence even if an input must
+                # be reused. StreamStats reports each such repeat.
+                tolerance = 2 * self.period
+                while not self._ended and time.perf_counter() < due:
+                    self._condition.wait(due - time.perf_counter())
             while not self._ended and (not self._frames or self._frames[-1][0] < due - tolerance):
                 if time.perf_counter() > max(silence, due + CAMERA_SILENCE_SECONDS):
                     raise RuntimeError(f"The camera sent no frame for {CAMERA_SILENCE_SECONDS} s")
                 self._condition.wait(0.1)
             if self._error is not None:
                 raise self._error
-            if not self._frames or self._frames[-1][0] < due - self.period:
+            if not self._frames or self._frames[-1][0] < due - max(tolerance, self.period):
                 return None  # the video ended before
             picked = []
-            for t in times:  # the frame shown at each time: the newest one at or before it (half a source frame of tolerance)
-                wall = self._start + t + 0.5 * self.period
-                picked.append(next(((when, pixels) for when, pixels in reversed(self._frames) if when <= wall), self._frames[0]))
+            if native and self.device is not None and step == self.min_step:
+                last = self.last_captures[-1] if self._previous is not None else -float("inf")
+                # USB delivery jitter can move two consecutive frames into the
+                # same half-period. Allow a short wait for a missing fresh one.
+                # Startup and a slow update can leave the sampling grid just
+                # ahead of the sensor. A fixed cutoff then repeats the last
+                # sample and discards a fresh one on the following read. Allow
+                # the measured phase offset, bounded to half a frame. Keep the
+                # media clock and the slower-sensor deadline unchanged.
+                phase = 0. if slow_sensor else min(self.period / 2, max(0., last + count * self.period - due))
+                limit = due + self.period / 2 + phase
+                while not slow_sensor and not self._ended and (len(self._frames) < count or self._frames[-count][0] <= last):
+                    # The timestamp precedes RGB conversion. A frame already
+                    # on time can finish resizing within the same one-frame
+                    # jitter budget. Don't admit a later capture in its place.
+                    converting = self._converting is not None and self._converting <= limit
+                    remaining = (due + self.period if converting else limit) - time.perf_counter()
+                    if remaining <= 0:
+                        break
+                    self._condition.wait(remaining)
+                fresh = [frame for frame in self._frames if last < frame[0] <= limit]
+                if len(fresh) >= count:
+                    picked = fresh[-count:]
+                elif fresh and slow_sensor:
+                    # Preserve every fresh sample. Spread unavoidable repeats
+                    # over the group without carrying stale frames into it.
+                    picked = [fresh[round(i * (len(fresh) - 1) / (count - 1))] for i in range(count)]
+            if not picked:
+                for t in times:  # the frame shown at each time: the newest one at or before it (half a source frame of tolerance)
+                    wall = self._start + t + 0.5 * self.period
+                    picked.append(next(((when, pixels) for when, pixels in reversed(self._frames) if when <= wall), self._frames[0]))
             self._previous = times[-1]
             self.last_captures = [when for when, _ in picked]  # when each frame came from the camera (time.perf_counter): the stream's latency
+        if crop is not None:
+            return np.stack([pixels[crop] for _, pixels in picked]), times
         return np.stack([pixels for _, pixels in picked]), times
 
     def newest_image(self):
@@ -1003,8 +1134,11 @@ class ClockedSource:
             self._stop = True
             self._condition.notify_all()
         self._thread.join(timeout=2 * CAMERA_SILENCE_SECONDS)
-        if not self._thread.is_alive():  # a camera still blocked in its driver keeps its container
-            self.container.close()
+        with self._condition:
+            # A blocked reader must keep the container until the driver returns.
+            self._release_on_return = self._thread.is_alive() and not self._ended
+        if not self._release_on_return:
+            self._inputs.close()
         if self.microphone is not None:
             self.microphone.discard()
         _cameras_in_use.pop(self.device, None)  # its own preview resumes
@@ -1035,9 +1169,10 @@ class ReadAhead:
             self.error = error
             self.queue.put(None)
 
-    def read(self):
+    def read(self, *, crop=None):
         if self.thread is None:
-            read, self.count = self.source.read_timed(self.count, finish_at_limit=True), self.step
+            options = {} if crop is None else {"crop": crop}
+            read, self.count = self.source.read_timed(self.count, finish_at_limit=True, **options), self.step
             return read
         read = self.queue.get()
         if self.error is not None:
@@ -1070,10 +1205,8 @@ class CameraPreview:
         self.thread.start()
 
     def _run(self):
-        import av
         try:
-            url, demuxer, options = _device_input(self.device)
-            with av.open(url, format=demuxer, options=options) as container:
+            with _open_input(device=self.device) as (container, _):
                 stream, last = container.streams.video[0], 0.0
                 for frame in container.decode(stream):
                     now = time.perf_counter()
@@ -1201,11 +1334,11 @@ def first_frame(value):
         preview = _previews.get(target)
         if preview is not None and preview.jpeg is not None:
             return Image.open(io.BytesIO(preview.jpeg)).convert("RGB")
-        url, demuxer, options = _device_input(target)
+        camera = _open_input(device=target)
     else:
-        url, demuxer, options = (value if target is None else target[len(SIMULATED_CAMERA):]), None, None
+        camera = _open_input(path=value if target is None else target[len(SIMULATED_CAMERA):])
     try:
-        with av.open(url, format=demuxer, options=options) as container:
+        with camera as (container, _):
             return next(container.decode(video=0)).to_image()
     except (av.FFmpegError, StopIteration, OSError):
         return None
@@ -1271,7 +1404,10 @@ class _Recorder:
             encoding += ["-bf", "0"]
         if self.file_timing and self.file_timing.frames and self.file_timing.duration:
             encoding += ["-bsf:v", f"setts=duration='if(eq(N,{timed.frames - 1}),round({timed.duration}/TB)-PTS,DURATION)'"]
-        command = [self.ffmpeg, "-y", "-loglevel", "error", *source, *encoding, "-movflags", "+faststart", self.video_path]
+        # Raw RGB needs only one reader. Bound the concurrent RGB-to-YUV
+        # conversion so the recorder leaves CPU time for live motion guides.
+        threads = ["-filter_threads", "3", "-threads", "1"] if timed and not self.file_timing else []
+        command = [self.ffmpeg, "-y", "-loglevel", "error", *threads, *source, *encoding, "-movflags", "+faststart", self.video_path]
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         self.frames, self.duration, self.muxer, self.origin = 0, 0.0, None, 0.0
         if timed:
@@ -1290,9 +1426,13 @@ class _Recorder:
                 self.origin = times[0]
             times = [t - self.origin for t in times]
             for pixels, t in zip(frames, times):
-                frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(pixels), format="rgb24")
-                frame.pts, frame.time_base = round(t / self.time_base), self.time_base
-                self.muxer.mux(self.track.encode(frame))
+                # The track is raw RGB24. Mux the packed pixels directly instead
+                # of copying a full image into a VideoFrame and back per packet.
+                packet = av.Packet(np.ascontiguousarray(pixels))
+                packet.stream, packet.time_base = self.track, self.time_base
+                packet.pts = packet.dts = round(t / self.time_base)
+                packet.is_keyframe = True
+                self.muxer.mux(packet)
         self.frames += len(frames)
         self.duration = times[-1] + 1 / self.fps
         if self.file_timing and self.file_timing.duration and self.frames == self.file_timing.frames:
@@ -1300,7 +1440,6 @@ class _Recorder:
 
     def close(self, keep):
         if self.muxer is not None:
-            self.muxer.mux(self.track.encode(None))
             self.muxer.close()
         self.process.stdin.close()
         error = self.process.stderr.read().decode(errors="replace").strip()
@@ -1336,7 +1475,9 @@ class StreamStats:
     def __init__(self, fps):
         self.fps, self.publishes, self.chunks, self.frames, self.skipped, self.last_time = fps, deque(), 0, 0, 0, None
         self.source_fps, self.chunk = fps, None
+        self._inputs, self.target_fps = deque(), fps
         self.count_skips = True
+        self.last_capture, self.reused = None, 0
         self.latencies = deque()  # (when sent, seconds from the camera to the viewer) of the frames sent over the last WINDOW seconds
 
     def sent(self, captured):
@@ -1352,15 +1493,31 @@ class StreamStats:
         self.chunk = times, count
         self.source_fps = source_fps
 
-    def publish(self, times):
+    def camera_input(self, captures, rate, requested):
+        # One entry per outstanding edit. The interpolated frames share
+        # capture stamps, so count actual repeats before interpolation.
+        self._inputs.append((captures, rate, requested))
+
+    def publish(self, times, captures=None):
         count = len(times)
+        fresh = 0
         if self.chunk is not None:
             if not self.chunk:
                 return  # another piece of the same chunk
             times, count = self.chunk
-            self.chunk = ()
+            self.chunk, captures = (), None
+        if self._inputs:
+            captures, self.source_fps, requested = self._inputs.popleft()
+            self.target_fps = self.fps * self.source_fps / requested
+        if captures is not None:
+            for captured in captures:
+                if captured == self.last_capture:
+                    self.reused += 1
+                else:
+                    fresh += 1
+                self.last_capture = captured
         now = time.perf_counter()
-        self.publishes.append((now, count, times[-1]))
+        self.publishes.append((now, count, fresh))
         while len(self.publishes) > 2 and now - self.publishes[1][0] > self.WINDOW:
             self.publishes.popleft()
         previous = self.last_time
@@ -1379,7 +1536,10 @@ class StreamStats:
             shown = sum(count for _, count, _ in list(self.publishes)[1:])
             # the edit's speed: frames made per second against the source's (a camera's other frames are skipped)
             lines += [f"{shown / wall:.1f} fps output ({self.source_fps:g} fps source)", f"{1000 * wall / chunks:.0f} ms per chunk",
-                      f"{shown / wall / self.fps:.2f}x real time"]
+                      f"{shown / wall / self.target_fps:.2f}x real time"]
+            if self.reused:
+                unique = sum(fresh for _, _, fresh in list(self.publishes)[1:])
+                lines.append(f"{unique / wall:.1f} fps distinct input, {self.reused} repeats")
         lines.append(f"{self.skipped} frames skipped" if self.skipped else f"{self.frames} frames")
         latencies = sorted(latency for _, latency in list(self.latencies))
         if latencies:
@@ -1402,6 +1562,24 @@ class StreamStats:
         image.paste(box, place, box)
 
 
+def _camera_jpeg(rgb, quality, box):
+    """Only the small stats area needs PIL during live camera editing.
+    Work on the encoder's BGR copy, since the recorder still owns the RGB frame."""
+    import cv2
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    if box is not None:
+        overlay, (x, y) = box
+        area = bgr[y:y + overlay.height, x:x + overlay.width]
+        if area.size:
+            patch = Image.fromarray(area[..., ::-1])
+            patch.paste(overlay, (0, 0), overlay)
+            area[:] = np.asarray(patch)[..., ::-1]
+    ok, jpeg = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        raise RuntimeError("Could not encode the live preview")
+    return jpeg.tobytes()
+
+
 class LiveStream:
     """Frames published by a model, shown live (MJPEG) and recorded. publish() returns at once: JPEG encoding and recording run on a worker
     thread, which keeps only the last seconds of JPEG frames for the viewers. timed: the frames come with their own times (a camera, frame
@@ -1421,8 +1599,10 @@ class LiveStream:
         self.on_take = None  # on_take(batches): called as the model takes instructions (after its read of the chunk they start at)
         self.on_publish = None  # on_publish(times): called as the model publishes frames (their times)
         self.on_pixels = None  # optional observer of borrowed CPU frames and their times, before JPEG encoding
+        self.jpeg_filter = None  # optional CPU transformation of a borrowed frame on the JPEG worker
         self.viewer_paces = False  # a timestamped client can own its audio and video playout clock
-        self._batch_start = None
+        self._chunk_left = self._encoded_chunks = 0
+        self._next_frame, self._frame_interval, self._chunk_interval = 0., None, None
         self.camera_preview = None  # optional per-update playout ("smooth") or newest frame only ("latest")
         # listen: (audio file, its first sample's time on the frames' clock) the live view plays with the frames it shows
         self.listen = listen
@@ -1442,36 +1622,67 @@ class LiveStream:
             _streams[self.id] = self
 
     def _run(self):
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="Camera Recorder") as recorder:
+            self._encode(recorder)
+
+    def _encode(self, recorder):
+        recording = None
+        box = None
         while True:
             work = self._work.get()
-            if work is None:
-                return
-            frames, times, captures, lines = work
             try:
+                if work is None:
+                    if recording is not None:
+                        recording.result()
+                    return
+                if self._error is not None:
+                    continue
+                frames, times, captures, lines, remaining, interval = work
+                complete = remaining == 0
                 camera = captures is not None
                 if self.record and not camera:
                     self._record(frames, times)
                 encoded = []
-                first = len(frames) - 1 if camera and self.camera_preview == "latest" else 0
-                box = None if lines is None else self.stats.box(lines, frames.shape[1])
+                first = 0
+                if camera and self.camera_preview == "latest":
+                    first = len(frames) - 1 if complete else len(frames)
+                if lines is not None and box is None and first < len(frames):
+                    box = self.stats.box(lines, frames.shape[1])
                 for index, frame in enumerate(frames[first:], first):
-                    buffer = io.BytesIO()
-                    image = Image.fromarray(frame)
-                    if box is not None:
-                        image.paste(box[0], box[1], box[0])
-                    image.save(buffer, format="JPEG", quality=self.quality)
-                    encoded.append(buffer.getvalue())
+                    pixels = self.jpeg_filter(frame) if self.jpeg_filter is not None else frame
+                    if camera and self.camera_preview is not None:
+                        encoded.append(_camera_jpeg(pixels, self.quality, box))
+                    else:
+                        buffer = io.BytesIO()
+                        image = Image.fromarray(pixels)
+                        if box is not None:
+                            image.paste(box[0], box[1], box[0])
+                        image.save(buffer, format="JPEG", quality=self.quality)
+                        encoded.append(buffer.getvalue())
+                    if camera and self.camera_preview == "smooth" and self._frame_interval is None:
+                        # Recover a late start over the update, retaining up to
+                        # half a frame of natural slack for scheduling jitter.
+                        # No wait is added to the first frame of the stream.
+                        ahead = max(0., self._next_frame - time.perf_counter() - interval / 2)
+                        self._frame_interval = interval - min(CATCH_UP * interval, ahead / (len(frames) + remaining))
                     if index == 0 and (camera or self.viewer_paces) and len(frames) > 1:
                         # Start playout while the rest of the batch is encoded.
                         self._queue_jpegs(encoded, times[:1], captures[:1] if camera else None, complete=False)
                         first, encoded = 1, []
-                self._queue_jpegs(encoded, times[first:], captures[first:] if camera else None)
+                if encoded:
+                    self._queue_jpegs(encoded, times[first:], captures[first:] if camera else None, complete=complete)
+                if complete:
+                    box = None
                 if self.record and camera:
-                    # The recorder can block on FFmpeg. Make the camera preview
-                    # available first, then write the original batch in order.
-                    self._record(frames, times)
+                    # Encode the next preview while FFmpeg consumes this one.
+                    # Keep at most one write in flight, in the original order.
+                    if recording is not None:
+                        recording.result()
+                    recording = recorder.submit(self._record, frames, times)
             except Exception as error:  # reported to the model at its next publish or at close
                 self._error = error
+                if work is None:
+                    return
 
     def _record(self, frames, times):
         if self._recorder is None:
@@ -1481,15 +1692,16 @@ class LiveStream:
     def _queue_jpegs(self, encoded, times, captures, complete=True):
         with self._condition:
             ready = time.perf_counter()
-            # The first JPEG of a batch starts its own playout clock. A slow
-            # warmup or graph capture cannot delay the following batches.
-            paced = captures is not None and self.camera_preview == "smooth" and complete and self._batch_start is not None
-            for index, (jpeg, t, captured) in enumerate(zip(encoded, times, captures or [None] * len(encoded))):
-                due = self._batch_start + (index + 1) / self.fps if paced else ready
+            for jpeg, t, captured in zip(encoded, times, captures or [None] * len(encoded)):
+                due = ready
+                if self._frame_interval is not None:
+                    due = max(ready, self._next_frame)
+                    self._next_frame = due + self._frame_interval
                 self._jpegs.append((t, jpeg, captured, due))
                 self._bytes += len(jpeg)
-            self._batch_start = None if complete else ready
             if complete:
+                self._frame_interval = None
+                self._encoded_chunks += 1
                 self._bursts.append((ready, times[-1] + 1.0 / self.fps))
                 while ready - self._bursts[0][0] > PACE_SECONDS:
                     self._bursts.popleft()
@@ -1501,6 +1713,27 @@ class LiveStream:
     @property
     def frames_published(self):
         return self._published
+
+    def start_chunk(self, times, count, source_fps):
+        """One camera update can arrive as many single frames or interpolated pairs."""
+        self._chunk_left = count
+        self._chunk_interval = self._camera_interval(times, source_fps)
+        if self.stats is not None:
+            self.stats.start_chunk(times, count, source_fps)
+
+    def _camera_interval(self, times, source_fps):
+        # A slower sensor or edit already widened the sample spacing. Spread
+        # the generated frames over that time too, even for one-frame emits.
+        # Do not replay a long stall or startup pause at the viewer.
+        stretch = (times[-1] - times[0]) * source_fps / (len(times) - 1) if len(times) > 1 else 1.
+        return min(2., max(1., stretch)) / self.fps
+
+    def wait_for_chunk(self, count):
+        """Check periodically for cancellation and upstream errors while the preview catches up."""
+        with self._condition:
+            if self._error is not None:
+                raise self._error
+            return self._condition.wait_for(lambda: self._encoded_chunks >= count, timeout=0.05)
 
     def publish(self, frames, times=None, captures=None):
         """frames: (count, height, width, 3) uint8 in RAM; times: their times in seconds (by default, fps apart after the previous ones);
@@ -1520,9 +1753,15 @@ class LiveStream:
             self.on_pixels(frames, times)
         lines = None
         if self.stats is not None:
-            self.stats.publish(list(times))
+            self.stats.publish(list(times), captures)
             lines = self.stats.lines((frames.shape[2], frames.shape[1]))
-        self._work.put((frames, list(times), captures, lines))
+        interval = None
+        if self._chunk_left:
+            interval = self._chunk_interval
+            self._chunk_left -= len(frames)
+        elif captures is not None:
+            interval = self._camera_interval(times, self.fps)
+        self._work.put((frames, list(times), captures, lines, self._chunk_left, interval))
 
     def publish_still(self, jpeg, times):
         """A picture already encoded, shown at each of these times (a stream that is not recorded)."""

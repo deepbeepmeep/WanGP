@@ -16,7 +16,7 @@ import torch
 from torch import nn
 
 from mmgp import cuda_graphs, offload, runtime, transfer
-from shared import attention_kit
+from shared import attention_kit, kv_history
 from shared.kernels import ops
 
 from .editing_backbone import CaptionEmbedding, GatedMLP, ModulationTable, RMSNorm, attend, modulate, modulated, table_rows
@@ -103,13 +103,7 @@ class StepSet:
 
 def cache_layout(rows, shape, precision):
     """One K or V record. The ring moves whole rows, including their scales."""
-    heads, dim = shape
-    if precision == "bf16":
-        return [((rows, heads, dim), torch.bfloat16)]
-    if precision not in ("int8", "q4") or dim % attention_kit.GROUP:
-        raise ValueError(f"Unsupported Avatar KV cache {precision} with head dimension {dim}")
-    width, dtype = (dim // 2, torch.uint8) if precision == "q4" else (dim, torch.int8)
-    return [((rows, heads, width), dtype), ((rows, heads, dim // attention_kit.GROUP), torch.float16)]
+    return kv_history.record_shapes(rows, *shape, torch.bfloat16, precision)
 
 
 class SavedKV:
@@ -322,28 +316,18 @@ class AvatarAttention(nn.Module):
         # caption and of the reference images, the shared buffers (the cached frames' own: VideoCache, a block argument)
         self.state = SimpleNamespace(shared=None, audio_cache=None, audio_kv=None, next_audio=None, caption_kv=None, reference_kv=None)
 
-    def _heads(self, projection, x):
-        return projection(x).view(-1, self.heads, self.head_dim)
-
     def _project(self, x_list, projections):
         """Share a prepared input across a stream's projections, including KV-only final layers."""
-        if offload.linear_rows_supported(projections, x_list[0]):
-            prepared = offload.prepare_linear_input(x_list, projections)
-            return tuple(offload.linear_rows(layer, prepared, 0, self.heads * self.head_dim).view(-1, self.heads, self.head_dim)
-                         for layer in projections)
-        x = x_list.pop()
-        if isinstance(x, offload.RowSource):
-            x = x.materialize()
-        return tuple(self._heads(layer, x) for layer in projections)
+        return tuple(y.view(-1, self.heads, self.head_dim) for y in attention_kit.project_many(x_list, projections))
 
     def reference(self, r, table, ids):
         """r: the modulated reference tokens (the video stream's weights at t = 0), rotated at frame 0 and marked by their identity
         embeddings (ids: the reference of each token, 1..3) -> (output, keys and values)."""
-        rq, rk = rotate(self.q_layernorm(self._heads(self.q_proj, r)), table), rotate(self.k_layernorm(self._heads(self.k_proj, r)), table)
+        rq, rk, rv = self._project([r], (self.q_proj, self.k_proj, self.v_proj))
+        rq, rk = rotate(self.q_layernorm(rq), table), rotate(self.k_layernorm(rk), table)
         if self.r_embed is not None:
             identity = self.r_embed(ids)[:, None]
             rq, rk = rq + identity, rk + identity
-        rv = self._heads(self.v_proj, r)
         return self.x_proj(attend(rq, rk, rv).flatten(1)), KV(rk, rv)
 
     def forward(self, x_list, references, history, audio_tokens, captions, cache, delta=None, scale=1.):
@@ -440,14 +424,18 @@ class AvatarBlock(nn.Module):
         state = self.self_attention.state
         return (*state.audio_kv, *state.caption_kv, *state.reference_kv)
 
-    def cuda_graph_replay_key(self, x, references, history, audio_tokens, captions, cache, adapter_scale=0.):
+    def cuda_graph_replay_key(self, x, references=0, history=0, audio_tokens=0, captions=0, cache=None, adapter_scale=0., *, reference_inputs=None):
         attn = self.self_attention
-        if type(self) is not AvatarBlock or type(attn) is not AvatarAttention or adapter_scale:
+        if reference_inputs is not None or type(self) is not AvatarBlock or type(attn) is not AvatarAttention:
             return None
+        # PDD deltas are ordinary per-layer parameters. Their gain is a
+        # launch scalar, so the base, motion and portrait passes stay distinct.
         return (attn.heads, attn.head_dim, attn.r_embed is not None, attn.q_layernorm.eps, attn.k_layernorm.eps,
-                PADDED_CAPTION, bool(attn.state.shared.packed))
+                PADDED_CAPTION, bool(attn.state.shared.packed), adapter_scale)
 
-    def forward(self, x, references, history, audio_tokens, captions, cache, adapter_scale=0.):
+    def forward(self, x, references=0, history=0, audio_tokens=0, captions=0, cache=None, adapter_scale=0., *, reference_inputs=None):
+        if reference_inputs is not None:
+            return self.reference(x, *reference_inputs)
         shared = self.self_attention.state.shared
         table = tuple(rows.index_select(0, shared.active.step_rows) for rows in self.x_modulation_offset.rows(flat=True))
         if adapter_scale:
@@ -477,7 +465,6 @@ class ConditioningBlock(nn.Module):
                     setattr(self, name, child)
                     delattr(parent, name)
 
-    _heads = AvatarAttention._heads
     _project = AvatarAttention._project
 
 
@@ -528,6 +515,14 @@ class AudioBlock(ConditioningBlock):
 
 
 class CaptionBlock(ConditioningBlock):
+    def cuda_graph_replay_state(self):
+        return tuple(self.state.caption_kv)
+
+    def cuda_graph_replay_key(self, caption):
+        if type(self) is not CaptionBlock or self.c_mlp is None:
+            return None
+        return (self.heads, self.head_dim, self.c_q_layernorm.eps, self.c_k_layernorm.eps)
+
     def forward(self, caption):
         AvatarBlock._stream(caption, self.c_modulation_offset.rows(), self.attend, self.c_mlp)
         return caption
@@ -627,7 +622,9 @@ class ViduS3AvatarBackbone(nn.Module):
         last.a_mlp = last.a_q_proj = last.a_q_layernorm = last.a_proj = None
         last = self.caption_blocks[-1]
         last.c_q_proj = last.c_q_layernorm = None
-        runtime.prefer_towers(self, "vidu_blocks", "audio_blocks", "caption_blocks")
+        # The portrait needs audio before video. Start placement there, while
+        # the video tower retains first claim on the preload budget.
+        runtime.prefer_towers(self, "vidu_blocks", "audio_blocks", "caption_blocks", startup="audio_blocks")
         runtime.next_block(self.a_embed[0], self.audio_blocks[0])
         runtime.next_block(self.audio_blocks[-1], self.patch_embed[0])
         runtime.next_block(self.patch_embed[0], self.vidu_blocks[0])
@@ -791,7 +788,9 @@ class ViduS3AvatarBackbone(nn.Module):
         table = video_table(grids, 0, self.head_dim, device, pinned=True)
         ids = torch.cat([torch.full((math.prod(grid),), index, device=device, dtype=torch.long) for index, grid in enumerate(grids, 1)])
         for block in self.vidu_blocks:
-            tokens, kv = block.reference(tokens, table, ids)
+            # The first reference can precede every video step. Enter the managed block
+            # before reading its modulation rows, including with dynamic preload.
+            tokens, kv = block(tokens, reference_inputs=(table, ids))
             block.self_attention.state.reference_kv[0][:len(tokens)], block.self_attention.state.reference_kv[1][:len(tokens)] = kv
             if self._interrupted():
                 return None

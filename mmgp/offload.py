@@ -6118,18 +6118,29 @@ class offload:
         # preload
         return builtins.sum(ring.vram_bytes for ring in self.state_rings if ring.model_id == model_id)
 
+    def state_commitment(self, model_id):
+        # Admission between planning passes must also account for promotions that have yet to run.
+        total = 0
+        for ring in self.state_rings:
+            if ring.model_id != model_id:
+                continue
+            used = ring.vram_bytes
+            if ring.dynamic and ring.wanted is not None and ring.stored:
+                slots = ring.slots is not None or len(ring.wanted) * ring.count < ring.blocks
+                used = max(used, len(ring.wanted) * ring.group_bytes + (ring.slot_bytes if slots else 0))
+            total += used
+        return total
+
     def state_changed(self, model_id):
         # the state the model's rings keep in VRAM changed: the dynamic preload's cycle running does not measure the activations
         if self.auto_preload is not None:
             self.auto_preload.on_state_change(model_id)
 
-    def state_pressure(self, model_id, released, dynamic=False):
-        # the state the model's rings kept in VRAM was released under VRAM pressure: the room of the next plans shrinks by as much (the
-        # dynamic preload's state penalty of the workload, or its penalty for a dynamic ring, planned with the weights; a budget's room,
-        # until the model is profiled again), not the weights' room
+    def state_pressure(self, model_id, released):
+        # A cache spill reduces the cache allowance only, until clean cycles earn it back.
         plan = self.auto_preload.plans.get(model_id) if self.auto_preload is not None else None
         if plan is not None:
-            self.auto_preload.on_state_pressure(plan, released, dynamic)
+            self.auto_preload.on_state_pressure(plan, released)
         else:
             self.state_rooms[model_id] = max(0, self.state_rooms.get(model_id, 0) - released)
 

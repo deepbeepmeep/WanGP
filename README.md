@@ -99,6 +99,32 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 
 
 ## 🔥 Latest Updates
+## 27th of December 2026: WanGP v24.10 - Leftovers...
+
+### New Models
+
+- **Loxi-Edit 1.3B**: replace a performer in a video or live camera feed with the character in a reference photo. Keep one person's head, shoulders and upper body in view. **Tiny VAE** is the default for faster input and output; choose the original **Wan 2.1** codecs for more faithful motion and detail. Available in **BF16, INT8 ConvRot and Q4**, with a **Realtime Tiny VAE** preset and a Q4 **Close-Up Camera (W4A8)** preset for tight framing that leaves the original face visible.
+
+- **LiveVAE for H3 and Wan 2.2**: choose **LiveVAE INT8 ConvRot** in **Video VAE** for faster encoding and decoding on supported **MiniMax H3** models and **Wan 2.2 5B, Lucy Edit and Kiwi Edit**. The Wan models also offer the original encoder with the LiveVAE decoder to preserve reference conditioning. Fine textures and motion can differ from the original VAE.
+
+### Soulmancer
+
+- **Direct the Performance**: ask a character to wave while speaking, bow before answering, or perform a short silent sequence. Deepy can direct up to **six movements per line**, lasting up to **15 seconds** in total. Live conversations stay in close-up, and characters keep their outfits and settings until you or the story changes them. You can interrupt actions just like speech. [Actions and appearance](docs/SOULMANCER.md#showing-things-to-the-characters).
+
+### Quality of Life
+
+- **Q4 Autoselect**: **Loxi-Edit, WearAct, Vidu S3 Editing Mini and Vidu S3 Avatar Mini** now offer a single **Q4** model choice. **Configuration > Performance > Q4 Transformer Preference** selects the format: **Auto** prefers **W4A4** on Turing GPUs with Tensor Cores, Ampere and Ada, or **NVFP4** on Blackwell. Choose **W4A8** for more accurate quantization at a slight speed cost. Soulmancer's Q4 choices follow the same preference within their available formats. Install **WGPKernels 1.9.0** for W4A4 acceleration. [Q4 settings](docs/SETTINGS.md#choosing-q4-transformer-weights).
+
+- **Online / Offline Switch**: enable **Configuration > General > Show Online / Offline Switch** to control new model and asset downloads from the app bar. The switch applies to every window of the running server until restart. Starting with **`--offline`** locks it to Offline. [Offline mode](docs/CLI.md#offline-mode).
+
+- **Postprocessor Filters**: choose which interpolation, upscaling, visual refinement, audio and 3D tools appear under **Configuration > Models > Selectable Postprocessors**. Their menus and Extension settings follow your selection; leave a category empty to show all compatible tools. Click **i** to compare processors. Saved settings can still restore a hidden processor for that form. [Model and processor selection](docs/MODELS.md#model-switching-and-custom-models).
+
+- **Check Disk Space Before Downloading**: WanGP checks the combined size of missing model files on each destination drive before starting a download batch. If space is short, it reports how much to free. Servers that do not report every file size get a warning and a check of the known sizes.
+
+### Deepy
+
+- **Control Deepy's Downloads**: **Ask Deepy > Settings > Templates Settings used by Tools > Allow Model Downloads** offers **All Models**, **My Selection and Default Templates**, or **No Downloads**. Installed models remain available in every mode. The policy covers Prime, Zero and Showrunner generation jobs; manual generation keeps its own behavior. Offline mode temporarily enforces No Downloads. Prime also prefers an installed model when other selection criteria tie. [Download policy](docs/DEEPY.md#allow-model-downloads).
+
 ## 24th of December 2026: WanGP v24.00 - Goodies Time !
 
 - **Christmas Theme**: snow settles on buttons and menus while WanGP is idle; click to shake it loose. Trees and a snowman join the app bar, and snowfall pauses during generation. Hover over the trees to switch the snow off, or choose **Off / Always** in **Configuration > General > Christmas Decorations**. 

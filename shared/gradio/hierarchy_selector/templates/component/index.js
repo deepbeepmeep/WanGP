@@ -1,1281 +1,1594 @@
 const {
-  SvelteComponent: Ll,
-  append: T,
-  attr: v,
-  check_outros: Zt,
-  create_component: Bl,
-  destroy_block: Dl,
-  destroy_component: Vl,
-  detach: re,
-  element: ue,
-  empty: qt,
-  ensure_array_like: je,
-  flush: J,
-  group_outros: jt,
-  init: Cl,
-  insert: ne,
-  listen: Se,
-  mount_component: El,
-  noop: Nl,
-  outro_and_destroy_block: Pl,
-  run_all: xe,
-  safe_not_equal: Tl,
-  set_data: Ot,
-  set_style: Qe,
-  space: le,
-  stop_propagation: bt,
-  svg_element: ee,
-  text: Gt,
-  toggle_class: R,
-  transition_in: Ee,
-  transition_out: We,
-  update_keyed_each: gt
+  SvelteComponent: Ul,
+  append: Mt,
+  attr: he,
+  bubble: Xl,
+  detach: Yl,
+  element: Pt,
+  flush: ut,
+  init: $l,
+  insert: xl,
+  listen: Ht,
+  noop: Bt,
+  run_all: en,
+  safe_not_equal: tn,
+  stop_propagation: Lt,
+  text: ln
 } = window.__gradio__svelte__internal;
-function pt(l, e, t) {
-  const r = l.slice();
-  r[18] = e[t];
-  const n = (
+function nn(l) {
+  let e, t, n, i, o, f, a;
+  return {
+    c() {
+      e = Pt("span"), t = Pt("button"), n = ln("i"), he(t, "type", "button"), he(t, "class", "wangp-context-tool wangp-context-tool-info"), he(
+        t,
+        "data-wangp-model-info-open",
+        /*popup*/
+        l[0]
+      ), he(t, "aria-label", i = `About ${/*name*/
+      l[1]}`), he(t, "title", o = `About ${/*name*/
+      l[1]}`), he(e, "class", "item-help svelte-1dlwb7a");
+    },
+    m(r, c) {
+      xl(r, e, c), Mt(e, t), Mt(t, n), f || (a = [
+        Ht(t, "keydown", Lt(
+          /*keydown_handler*/
+          l[4]
+        )),
+        Ht(t, "click", Lt(
+          /*showHelp*/
+          l[2]
+        ))
+      ], f = !0);
+    },
+    p(r, [c]) {
+      c & /*popup*/
+      1 && he(
+        t,
+        "data-wangp-model-info-open",
+        /*popup*/
+        r[0]
+      ), c & /*name*/
+      2 && i !== (i = `About ${/*name*/
+      r[1]}`) && he(t, "aria-label", i), c & /*name*/
+      2 && o !== (o = `About ${/*name*/
+      r[1]}`) && he(t, "title", o);
+    },
+    i: Bt,
+    o: Bt,
+    d(r) {
+      r && Yl(e), f = !1, en(a);
+    }
+  };
+}
+function rn(l, e, t) {
+  let { popup: n } = e, { name: i } = e, { closePanel: o } = e;
+  function f(r) {
+    o(), window.wangpModelInfo.open(r.currentTarget);
+  }
+  function a(r) {
+    Xl.call(this, l, r);
+  }
+  return l.$$set = (r) => {
+    "popup" in r && t(0, n = r.popup), "name" in r && t(1, i = r.name), "closePanel" in r && t(3, o = r.closePanel);
+  }, [n, i, f, o, a];
+}
+class lt extends Ul {
+  constructor(e) {
+    super(), $l(this, e, rn, nn, tn, { popup: 0, name: 1, closePanel: 3 });
+  }
+  get popup() {
+    return this.$$.ctx[0];
+  }
+  set popup(e) {
+    this.$$set({ popup: e }), ut();
+  }
+  get name() {
+    return this.$$.ctx[1];
+  }
+  set name(e) {
+    this.$$set({ name: e }), ut();
+  }
+  get closePanel() {
+    return this.$$.ctx[3];
+  }
+  set closePanel(e) {
+    this.$$set({ closePanel: e }), ut();
+  }
+}
+const {
+  SvelteComponent: sn,
+  append: O,
+  attr: k,
+  check_outros: $e,
+  create_component: ol,
+  destroy_component: al,
+  detach: ne,
+  element: de,
+  empty: cl,
+  ensure_array_like: Je,
+  flush: Y,
+  group_outros: xe,
+  init: on,
+  insert: ie,
+  listen: Ce,
+  mount_component: ul,
+  noop: an,
+  outro_and_destroy_block: Ct,
+  run_all: dt,
+  safe_not_equal: cn,
+  set_data: fl,
+  set_style: et,
+  space: se,
+  stop_propagation: Dt,
+  svg_element: oe,
+  text: hl,
+  toggle_class: R,
+  transition_in: ae,
+  transition_out: ge,
+  update_keyed_each: Vt
+} = window.__gradio__svelte__internal;
+function Et(l, e, t) {
+  const n = l.slice();
+  n[19] = e[t];
+  const i = (
     /*value*/
-    r[4].includes(
+    n[5].includes(
       /*valueForItem*/
-      r[10](
+      n[11](
         /*item*/
-        r[18]
+        n[19]
       )
     )
   );
-  return r[19] = n, r;
+  return n[20] = i, n;
 }
-function vt(l, e, t) {
-  const r = l.slice();
-  r[22] = e[t];
-  const n = Kt(
+function At(l, e, t) {
+  const n = l.slice();
+  n[23] = e[t];
+  const i = dl(
     /*folder*/
-    r[22]
+    n[23]
   );
-  r[23] = n;
-  const s = (
-    /*valueForFolder*/
-    r[11](
-      /*folder*/
-      r[22]
-    )
-  );
-  r[24] = s;
+  n[24] = i;
   const o = (
-    /*folderValue*/
-    r[24] !== "" && /*value*/
-    r[4].includes(
-      /*folderValue*/
-      r[24]
+    /*valueForFolder*/
+    n[12](
+      /*folder*/
+      n[23]
     )
   );
-  return r[19] = o, r;
+  n[25] = o;
+  const f = (
+    /*folderValue*/
+    n[25] !== "" && /*value*/
+    n[5].includes(
+      /*folderValue*/
+      n[25]
+    )
+  );
+  return n[20] = f, n;
 }
-function Al(l) {
-  let e, t, r, n, s, o, a, d, k;
-  function w() {
+function Nt(l) {
+  let e, t, n, i;
+  function o(r, c) {
+    if (
+      /*checkboxes*/
+      r[7] && /*folderValue*/
+      r[25] === ""
+    ) return fn;
+    if (
+      /*checkboxes*/
+      r[7]
+    ) return un;
+  }
+  let f = o(l), a = f && f(l);
+  return {
+    c() {
+      a && a.c(), e = se(), t = oe("svg"), n = oe("path"), i = oe("path"), k(n, "d", "M2.75 6.25h5.4l1.55 1.7h7.55c.55 0 1 .45 1 1v6.3c0 .55-.45 1-1 1H2.75c-.55 0-1-.45-1-1v-8c0-.55.45-1 1-1Z"), k(i, "d", "M2.25 7.95V5.6c0-.55.45-1 1-1h4.5l1.35 1.65"), k(t, "class", "hierarchy-icon hierarchy-folder-icon svelte-1hg3lp1"), k(t, "viewBox", "0 0 20 20"), k(t, "aria-hidden", "true");
+    },
+    m(r, c) {
+      a && a.m(r, c), ie(r, e, c), ie(r, t, c), O(t, n), O(t, i);
+    },
+    p(r, c) {
+      f === (f = o(r)) && a ? a.p(r, c) : (a && a.d(1), a = f && f(r), a && (a.c(), a.m(e.parentNode, e)));
+    },
+    d(r) {
+      r && (ne(e), ne(t)), a && a.d(r);
+    }
+  };
+}
+function un(l) {
+  let e, t, n, i, o, f, a, r, c;
+  function p() {
     return (
       /*click_handler*/
-      l[13](
+      l[14](
         /*folder*/
-        l[22]
+        l[23]
       )
     );
   }
   return {
     c() {
-      e = ue("button"), t = ee("svg"), r = ee("path"), v(r, "d", "M3.5 8.3l3 3 6-6.6"), v(t, "viewBox", "0 0 16 16"), v(t, "aria-hidden", "true"), v(e, "type", "button"), v(e, "class", "hierarchy-check"), v(e, "aria-pressed", n = /*selected*/
-      l[19]), v(e, "aria-disabled", s = /*covered*/
-      l[5] && !/*selected*/
-      l[19]), v(e, "aria-label", o = `Select all of ${he(
+      e = de("button"), t = oe("svg"), n = oe("path"), k(n, "d", "M3.5 8.3l3 3 6-6.6"), k(t, "viewBox", "0 0 16 16"), k(t, "aria-hidden", "true"), k(e, "type", "button"), k(e, "class", "hierarchy-check"), k(e, "aria-pressed", i = /*selected*/
+      l[20]), k(e, "aria-disabled", o = /*covered*/
+      l[6] && !/*selected*/
+      l[20]), k(e, "aria-label", f = `Select all of ${be(
         /*folder*/
-        l[22]
-      )}`), v(e, "title", a = /*covered*/
-      l[5] && !/*selected*/
-      l[19] ? "Included by a selected folder" : `Select all of ${he(
+        l[23]
+      )}`), k(e, "title", a = /*covered*/
+      l[6] && !/*selected*/
+      l[20] ? "Included by a selected folder" : `Select all of ${be(
         /*folder*/
-        l[22]
+        l[23]
       )}`), R(
         e,
         "hierarchy-check-on",
         /*selected*/
-        l[19]
+        l[20]
       ), R(
         e,
         "hierarchy-check-covered",
         /*covered*/
-        l[5] && !/*selected*/
-        l[19]
+        l[6] && !/*selected*/
+        l[20]
       );
     },
-    m(_, c) {
-      ne(_, e, c), T(e, t), T(t, r), d || (k = [
-        Se(e, "click", bt(w)),
-        Se(e, "keydown", bt(Zl))
-      ], d = !0);
+    m(g, h) {
+      ie(g, e, h), O(e, t), O(t, n), r || (c = [
+        Ce(e, "click", Dt(p)),
+        Ce(e, "keydown", Dt(dn))
+      ], r = !0);
     },
-    p(_, c) {
-      l = _, c & /*valueForFolder, folders, value*/
-      2065 && n !== (n = /*selected*/
-      l[19]) && v(e, "aria-pressed", n), c & /*covered, valueForFolder, folders, value*/
-      2097 && s !== (s = /*covered*/
-      l[5] && !/*selected*/
-      l[19]) && v(e, "aria-disabled", s), c & /*folders*/
-      1 && o !== (o = `Select all of ${he(
+    p(g, h) {
+      l = g, h & /*valueForFolder, folders, value*/
+      4130 && i !== (i = /*selected*/
+      l[20]) && k(e, "aria-pressed", i), h & /*covered, valueForFolder, folders, value*/
+      4194 && o !== (o = /*covered*/
+      l[6] && !/*selected*/
+      l[20]) && k(e, "aria-disabled", o), h & /*folders*/
+      2 && f !== (f = `Select all of ${be(
         /*folder*/
-        l[22]
-      )}`) && v(e, "aria-label", o), c & /*covered, valueForFolder, folders, value*/
-      2097 && a !== (a = /*covered*/
-      l[5] && !/*selected*/
-      l[19] ? "Included by a selected folder" : `Select all of ${he(
+        l[23]
+      )}`) && k(e, "aria-label", f), h & /*covered, valueForFolder, folders, value*/
+      4194 && a !== (a = /*covered*/
+      l[6] && !/*selected*/
+      l[20] ? "Included by a selected folder" : `Select all of ${be(
         /*folder*/
-        l[22]
-      )}`) && v(e, "title", a), c & /*valueForFolder, folders, value*/
-      2065 && R(
+        l[23]
+      )}`) && k(e, "title", a), h & /*valueForFolder, folders, value*/
+      4130 && R(
         e,
         "hierarchy-check-on",
         /*selected*/
-        l[19]
-      ), c & /*covered, valueForFolder, folders, value*/
-      2097 && R(
+        l[20]
+      ), h & /*covered, valueForFolder, folders, value*/
+      4194 && R(
         e,
         "hierarchy-check-covered",
         /*covered*/
-        l[5] && !/*selected*/
-        l[19]
+        l[6] && !/*selected*/
+        l[20]
       );
     },
-    d(_) {
-      _ && re(e), d = !1, xe(k);
+    d(g) {
+      g && ne(e), r = !1, dt(c);
     }
   };
 }
-function zl(l) {
+function fn(l) {
   let e;
   return {
     c() {
-      e = ue("span");
+      e = de("span");
     },
-    m(t, r) {
-      ne(t, e, r);
+    m(t, n) {
+      ie(t, e, n);
     },
-    p: Nl,
+    p: an,
     d(t) {
-      t && re(e);
+      t && ne(e);
     }
   };
 }
-function kt(l) {
+function Tt(l) {
   let e, t;
-  return e = new Qt({
+  return e = new _l({
     props: {
       folders: (
         /*folder*/
-        l[22].folders || []
+        l[23].folders || []
       ),
       items: (
         /*folder*/
-        l[22].items || []
+        l[23].items || []
       ),
       depth: (
         /*depth*/
-        l[2] + 1
+        l[3] + 1
       ),
       expanded: (
         /*expanded*/
-        l[3]
+        l[4]
       ),
       value: (
         /*value*/
-        l[4]
+        l[5]
       ),
       covered: (
         /*covered*/
-        l[5] || /*selected*/
-        l[19]
+        l[6] || /*selected*/
+        l[20]
       ),
       checkboxes: (
         /*checkboxes*/
-        l[6]
+        l[7]
       ),
       toggleItem: (
         /*toggleItem*/
-        l[7]
+        l[8]
       ),
       toggleFolder: (
         /*toggleFolder*/
-        l[8]
+        l[9]
       ),
       toggleFolderSelection: (
         /*toggleFolderSelection*/
-        l[9]
+        l[10]
       ),
       valueForItem: (
         /*valueForItem*/
-        l[10]
+        l[11]
       ),
       valueForFolder: (
         /*valueForFolder*/
-        l[11]
+        l[12]
       ),
       labelForItem: (
         /*labelForItem*/
-        l[12]
+        l[13]
+      ),
+      closePanel: (
+        /*closePanel*/
+        l[0]
       )
     }
   }), {
     c() {
-      Bl(e.$$.fragment);
+      ol(e.$$.fragment);
     },
-    m(r, n) {
-      El(e, r, n), t = !0;
+    m(n, i) {
+      ul(e, n, i), t = !0;
     },
-    p(r, n) {
-      const s = {};
-      n & /*folders*/
-      1 && (s.folders = /*folder*/
-      r[22].folders || []), n & /*folders*/
-      1 && (s.items = /*folder*/
-      r[22].items || []), n & /*depth*/
-      4 && (s.depth = /*depth*/
-      r[2] + 1), n & /*expanded*/
-      8 && (s.expanded = /*expanded*/
-      r[3]), n & /*value*/
-      16 && (s.value = /*value*/
-      r[4]), n & /*covered, valueForFolder, folders, value*/
-      2097 && (s.covered = /*covered*/
-      r[5] || /*selected*/
-      r[19]), n & /*checkboxes*/
-      64 && (s.checkboxes = /*checkboxes*/
-      r[6]), n & /*toggleItem*/
-      128 && (s.toggleItem = /*toggleItem*/
-      r[7]), n & /*toggleFolder*/
-      256 && (s.toggleFolder = /*toggleFolder*/
-      r[8]), n & /*toggleFolderSelection*/
-      512 && (s.toggleFolderSelection = /*toggleFolderSelection*/
-      r[9]), n & /*valueForItem*/
-      1024 && (s.valueForItem = /*valueForItem*/
-      r[10]), n & /*valueForFolder*/
-      2048 && (s.valueForFolder = /*valueForFolder*/
-      r[11]), n & /*labelForItem*/
-      4096 && (s.labelForItem = /*labelForItem*/
-      r[12]), e.$set(s);
+    p(n, i) {
+      const o = {};
+      i & /*folders*/
+      2 && (o.folders = /*folder*/
+      n[23].folders || []), i & /*folders*/
+      2 && (o.items = /*folder*/
+      n[23].items || []), i & /*depth*/
+      8 && (o.depth = /*depth*/
+      n[3] + 1), i & /*expanded*/
+      16 && (o.expanded = /*expanded*/
+      n[4]), i & /*value*/
+      32 && (o.value = /*value*/
+      n[5]), i & /*covered, valueForFolder, folders, value*/
+      4194 && (o.covered = /*covered*/
+      n[6] || /*selected*/
+      n[20]), i & /*checkboxes*/
+      128 && (o.checkboxes = /*checkboxes*/
+      n[7]), i & /*toggleItem*/
+      256 && (o.toggleItem = /*toggleItem*/
+      n[8]), i & /*toggleFolder*/
+      512 && (o.toggleFolder = /*toggleFolder*/
+      n[9]), i & /*toggleFolderSelection*/
+      1024 && (o.toggleFolderSelection = /*toggleFolderSelection*/
+      n[10]), i & /*valueForItem*/
+      2048 && (o.valueForItem = /*valueForItem*/
+      n[11]), i & /*valueForFolder*/
+      4096 && (o.valueForFolder = /*valueForFolder*/
+      n[12]), i & /*labelForItem*/
+      8192 && (o.labelForItem = /*labelForItem*/
+      n[13]), i & /*closePanel*/
+      1 && (o.closePanel = /*closePanel*/
+      n[0]), e.$set(o);
     },
-    i(r) {
-      t || (Ee(e.$$.fragment, r), t = !0);
+    i(n) {
+      t || (ae(e.$$.fragment, n), t = !0);
     },
-    o(r) {
-      We(e.$$.fragment, r), t = !1;
+    o(n) {
+      ge(e.$$.fragment, n), t = !1;
     },
-    d(r) {
-      Vl(e, r);
+    d(n) {
+      al(e, n);
     }
   };
 }
-function yt(l, e) {
-  let t, r, n, s, o, a, d, k, w, _, c = he(
+function qt(l, e) {
+  let t, n, i, o, f, a, r = be(
     /*folder*/
-    e[22]
-  ) + "", h, F, C, M = (
+    e[23]
+  ) + "", c, p, g, h, d = (
     /*expanded*/
-    e[3].has(
+    e[4].has(
       /*path*/
-      e[23]
+      e[24]
     )
-  ), I, S, E, N;
-  function m(y, L) {
-    if (
-      /*checkboxes*/
-      y[6] && /*folderValue*/
-      y[24] === ""
-    ) return zl;
-    if (
-      /*checkboxes*/
-      y[6]
-    ) return Al;
-  }
-  let b = m(e), p = b && b(e);
-  function P() {
+  ), b, C, T, w, L = !/*folder*/
+  e[23].section && Nt(e);
+  function I() {
     return (
       /*click_handler_1*/
-      e[14](
-        /*path*/
-        e[23]
-      )
-    );
-  }
-  function z(...y) {
-    return (
-      /*keydown_handler_1*/
       e[15](
         /*path*/
-        e[23],
-        ...y
+        e[24]
       )
     );
   }
-  let f = M && kt(e);
+  function F(...u) {
+    return (
+      /*keydown_handler_1*/
+      e[16](
+        /*path*/
+        e[24],
+        ...u
+      )
+    );
+  }
+  let M = d && Tt(e);
   return {
     key: l,
     first: null,
     c() {
-      t = ue("div"), r = ee("svg"), n = ee("path"), s = le(), p && p.c(), o = le(), a = ee("svg"), d = ee("path"), k = ee("path"), w = le(), _ = ue("span"), h = Gt(c), C = le(), f && f.c(), I = qt(), v(n, "d", "M6 4.5L10 8l-4 3.5"), v(r, "class", "hierarchy-twist svelte-t2420k"), v(r, "viewBox", "0 0 16 16"), v(r, "aria-hidden", "true"), R(
-        r,
+      t = de("div"), n = oe("svg"), i = oe("path"), o = se(), L && L.c(), f = se(), a = de("span"), c = hl(r), h = se(), M && M.c(), b = cl(), k(i, "d", "M6 4.5L10 8l-4 3.5"), k(n, "class", "hierarchy-twist svelte-1hg3lp1"), k(n, "viewBox", "0 0 16 16"), k(n, "aria-hidden", "true"), R(
+        n,
         "hierarchy-twist-open",
         /*expanded*/
-        e[3].has(
+        e[4].has(
           /*path*/
-          e[23]
+          e[24]
         )
-      ), v(d, "d", "M2.75 6.25h5.4l1.55 1.7h7.55c.55 0 1 .45 1 1v6.3c0 .55-.45 1-1 1H2.75c-.55 0-1-.45-1-1v-8c0-.55.45-1 1-1Z"), v(k, "d", "M2.25 7.95V5.6c0-.55.45-1 1-1h4.5l1.35 1.65"), v(a, "class", "hierarchy-icon hierarchy-folder-icon svelte-t2420k"), v(a, "viewBox", "0 0 20 20"), v(a, "aria-hidden", "true"), v(_, "class", "hierarchy-name svelte-t2420k"), v(t, "class", "hierarchy-row hierarchy-folder svelte-t2420k"), v(t, "role", "button"), v(t, "tabindex", "0"), v(t, "title", F = he(
+      ), k(a, "class", "hierarchy-name svelte-1hg3lp1"), k(t, "class", "hierarchy-row hierarchy-folder svelte-1hg3lp1"), k(t, "aria-expanded", p = /*expanded*/
+      e[4].has(
+        /*path*/
+        e[24]
+      )), k(t, "role", "button"), k(t, "tabindex", "0"), k(t, "title", g = be(
         /*folder*/
-        e[22]
+        e[23]
+      )), R(
+        t,
+        "hierarchy-section",
+        /*folder*/
+        e[23].section
+      ), R(
+        t,
+        "hierarchy-row-check",
+        /*checkboxes*/
+        e[7] && !/*folder*/
+        e[23].section
+      ), R(
+        t,
+        "hierarchy-folder-selected",
+        /*selected*/
+        e[20]
+      ), et(t, "padding-left", `${/*depth*/
+      e[3] * 18 + 6}px`), this.first = t;
+    },
+    m(u, v) {
+      ie(u, t, v), O(t, n), O(n, i), O(t, o), L && L.m(t, null), O(t, f), O(t, a), O(a, c), ie(u, h, v), M && M.m(u, v), ie(u, b, v), C = !0, T || (w = [
+        Ce(t, "click", I),
+        Ce(t, "keydown", F)
+      ], T = !0);
+    },
+    p(u, v) {
+      e = u, (!C || v & /*expanded, folderPath, folders*/
+      18) && R(
+        n,
+        "hierarchy-twist-open",
+        /*expanded*/
+        e[4].has(
+          /*path*/
+          e[24]
+        )
+      ), /*folder*/
+      e[23].section ? L && (L.d(1), L = null) : L ? L.p(e, v) : (L = Nt(e), L.c(), L.m(t, f)), (!C || v & /*folders*/
+      2) && r !== (r = be(
+        /*folder*/
+        e[23]
+      ) + "") && fl(c, r), (!C || v & /*expanded, folders*/
+      18 && p !== (p = /*expanded*/
+      e[4].has(
+        /*path*/
+        e[24]
+      ))) && k(t, "aria-expanded", p), (!C || v & /*folders*/
+      2 && g !== (g = be(
+        /*folder*/
+        e[23]
+      ))) && k(t, "title", g), (!C || v & /*folders*/
+      2) && R(
+        t,
+        "hierarchy-section",
+        /*folder*/
+        e[23].section
+      ), (!C || v & /*checkboxes, folders*/
+      130) && R(
+        t,
+        "hierarchy-row-check",
+        /*checkboxes*/
+        e[7] && !/*folder*/
+        e[23].section
+      ), (!C || v & /*valueForFolder, folders, value*/
+      4130) && R(
+        t,
+        "hierarchy-folder-selected",
+        /*selected*/
+        e[20]
+      ), v & /*depth*/
+      8 && et(t, "padding-left", `${/*depth*/
+      e[3] * 18 + 6}px`), v & /*expanded, folders*/
+      18 && (d = /*expanded*/
+      e[4].has(
+        /*path*/
+        e[24]
+      )), d ? M ? (M.p(e, v), v & /*expanded, folders*/
+      18 && ae(M, 1)) : (M = Tt(e), M.c(), ae(M, 1), M.m(b.parentNode, b)) : M && (xe(), ge(M, 1, 1, () => {
+        M = null;
+      }), $e());
+    },
+    i(u) {
+      C || (ae(M), C = !0);
+    },
+    o(u) {
+      ge(M), C = !1;
+    },
+    d(u) {
+      u && (ne(t), ne(h), ne(b)), L && L.d(), M && M.d(u), T = !1, dt(w);
+    }
+  };
+}
+function zt(l) {
+  let e;
+  return {
+    c() {
+      e = de("span"), e.innerHTML = '<svg viewBox="0 0 16 16"><path d="M3.5 8.3l3 3 6-6.6"></path></svg>', k(e, "class", "hierarchy-check"), k(e, "aria-hidden", "true"), R(
+        e,
+        "hierarchy-check-on",
+        /*selected*/
+        l[20]
+      ), R(
+        e,
+        "hierarchy-check-covered",
+        /*covered*/
+        l[6] && !/*selected*/
+        l[20]
+      );
+    },
+    m(t, n) {
+      ie(t, e, n);
+    },
+    p(t, n) {
+      n & /*value, valueForItem, items*/
+      2084 && R(
+        e,
+        "hierarchy-check-on",
+        /*selected*/
+        t[20]
+      ), n & /*covered, value, valueForItem, items*/
+      2148 && R(
+        e,
+        "hierarchy-check-covered",
+        /*covered*/
+        t[6] && !/*selected*/
+        t[20]
+      );
+    },
+    d(t) {
+      t && ne(e);
+    }
+  };
+}
+function jt(l) {
+  let e, t;
+  return e = new lt({
+    props: {
+      popup: (
+        /*item*/
+        l[19].help_id
+      ),
+      name: (
+        /*labelForItem*/
+        l[13](
+          /*item*/
+          l[19]
+        )
+      ),
+      closePanel: (
+        /*closePanel*/
+        l[0]
+      )
+    }
+  }), {
+    c() {
+      ol(e.$$.fragment);
+    },
+    m(n, i) {
+      ul(e, n, i), t = !0;
+    },
+    p(n, i) {
+      const o = {};
+      i & /*items*/
+      4 && (o.popup = /*item*/
+      n[19].help_id), i & /*labelForItem, items*/
+      8196 && (o.name = /*labelForItem*/
+      n[13](
+        /*item*/
+        n[19]
+      )), i & /*closePanel*/
+      1 && (o.closePanel = /*closePanel*/
+      n[0]), e.$set(o);
+    },
+    i(n) {
+      t || (ae(e.$$.fragment, n), t = !0);
+    },
+    o(n) {
+      ge(e.$$.fragment, n), t = !1;
+    },
+    d(n) {
+      al(e, n);
+    }
+  };
+}
+function Ot(l, e) {
+  let t, n, i, o, f, a, r, c, p, g, h = (
+    /*labelForItem*/
+    e[13](
+      /*item*/
+      e[19]
+    ) + ""
+  ), d, b, C, T, w, L, I, F, M, u = (
+    /*checkboxes*/
+    e[7] && zt(e)
+  ), v = (
+    /*item*/
+    e[19].help_id && jt(e)
+  );
+  function j() {
+    return (
+      /*click_handler_2*/
+      e[17](
+        /*item*/
+        e[19]
+      )
+    );
+  }
+  function A(...S) {
+    return (
+      /*keydown_handler_2*/
+      e[18](
+        /*item*/
+        e[19],
+        ...S
+      )
+    );
+  }
+  return {
+    key: l,
+    first: null,
+    c() {
+      t = de("div"), n = de("span"), i = se(), u && u.c(), o = se(), f = oe("svg"), a = oe("path"), r = oe("path"), c = se(), p = de("span"), g = de("span"), d = hl(h), b = se(), v && v.c(), C = se(), k(n, "class", "hierarchy-twist-spacer svelte-1hg3lp1"), k(a, "d", "M5.25 2.75h6.05L15.75 7.2v10.05H5.25V2.75Z"), k(r, "d", "M11.25 2.95V7.3h4.3"), k(f, "class", "hierarchy-icon hierarchy-item-icon svelte-1hg3lp1"), k(f, "viewBox", "0 0 20 20"), k(f, "aria-hidden", "true"), k(p, "class", "hierarchy-name svelte-1hg3lp1"), k(t, "class", "hierarchy-row hierarchy-item svelte-1hg3lp1"), k(t, "title", T = /*covered*/
+      e[6] && !/*selected*/
+      e[20] ? "Included by a selected folder" : (
+        /*labelForItem*/
+        e[13](
+          /*item*/
+          e[19]
+        )
+      )), k(t, "role", "button"), k(t, "tabindex", "0"), k(t, "aria-pressed", w = /*selected*/
+      e[20]), k(t, "aria-label", L = /*labelForItem*/
+      e[13](
+        /*item*/
+        e[19]
       )), R(
         t,
         "hierarchy-row-check",
         /*checkboxes*/
-        e[6]
-      ), R(
-        t,
-        "hierarchy-folder-selected",
-        /*selected*/
-        e[19]
-      ), Qe(t, "padding-left", `${/*depth*/
-      e[2] * 18 + 6}px`), this.first = t;
-    },
-    m(y, L) {
-      ne(y, t, L), T(t, r), T(r, n), T(t, s), p && p.m(t, null), T(t, o), T(t, a), T(a, d), T(a, k), T(t, w), T(t, _), T(_, h), ne(y, C, L), f && f.m(y, L), ne(y, I, L), S = !0, E || (N = [
-        Se(t, "click", P),
-        Se(t, "keydown", z)
-      ], E = !0);
-    },
-    p(y, L) {
-      e = y, (!S || L & /*expanded, folderPath, folders*/
-      9) && R(
-        r,
-        "hierarchy-twist-open",
-        /*expanded*/
-        e[3].has(
-          /*path*/
-          e[23]
-        )
-      ), b === (b = m(e)) && p ? p.p(e, L) : (p && p.d(1), p = b && b(e), p && (p.c(), p.m(t, o))), (!S || L & /*folders*/
-      1) && c !== (c = he(
-        /*folder*/
-        e[22]
-      ) + "") && Ot(h, c), (!S || L & /*folders*/
-      1 && F !== (F = he(
-        /*folder*/
-        e[22]
-      ))) && v(t, "title", F), (!S || L & /*checkboxes*/
-      64) && R(
-        t,
-        "hierarchy-row-check",
-        /*checkboxes*/
-        e[6]
-      ), (!S || L & /*valueForFolder, folders, value*/
-      2065) && R(
-        t,
-        "hierarchy-folder-selected",
-        /*selected*/
-        e[19]
-      ), L & /*depth*/
-      4 && Qe(t, "padding-left", `${/*depth*/
-      e[2] * 18 + 6}px`), L & /*expanded, folders*/
-      9 && (M = /*expanded*/
-      e[3].has(
-        /*path*/
-        e[23]
-      )), M ? f ? (f.p(e, L), L & /*expanded, folders*/
-      9 && Ee(f, 1)) : (f = kt(e), f.c(), Ee(f, 1), f.m(I.parentNode, I)) : f && (jt(), We(f, 1, 1, () => {
-        f = null;
-      }), Zt());
-    },
-    i(y) {
-      S || (Ee(f), S = !0);
-    },
-    o(y) {
-      We(f), S = !1;
-    },
-    d(y) {
-      y && (re(t), re(C), re(I)), p && p.d(), f && f.d(y), E = !1, xe(N);
-    }
-  };
-}
-function wt(l) {
-  let e;
-  return {
-    c() {
-      e = ue("span"), e.innerHTML = '<svg viewBox="0 0 16 16"><path d="M3.5 8.3l3 3 6-6.6"></path></svg>', v(e, "class", "hierarchy-check"), v(e, "aria-hidden", "true"), R(
-        e,
-        "hierarchy-check-on",
-        /*selected*/
-        l[19]
-      ), R(
-        e,
-        "hierarchy-check-covered",
-        /*covered*/
-        l[5] && !/*selected*/
-        l[19]
-      );
-    },
-    m(t, r) {
-      ne(t, e, r);
-    },
-    p(t, r) {
-      r & /*value, valueForItem, items*/
-      1042 && R(
-        e,
-        "hierarchy-check-on",
-        /*selected*/
-        t[19]
-      ), r & /*covered, value, valueForItem, items*/
-      1074 && R(
-        e,
-        "hierarchy-check-covered",
-        /*covered*/
-        t[5] && !/*selected*/
-        t[19]
-      );
-    },
-    d(t) {
-      t && re(e);
-    }
-  };
-}
-function Ft(l, e) {
-  let t, r, n, s, o, a, d, k, w, _ = (
-    /*labelForItem*/
-    e[12](
-      /*item*/
-      e[18]
-    ) + ""
-  ), c, h, F, C, M, I, S = (
-    /*checkboxes*/
-    e[6] && wt(e)
-  );
-  function E() {
-    return (
-      /*click_handler_2*/
-      e[16](
-        /*item*/
-        e[18]
-      )
-    );
-  }
-  function N(...m) {
-    return (
-      /*keydown_handler_2*/
-      e[17](
-        /*item*/
-        e[18],
-        ...m
-      )
-    );
-  }
-  return {
-    key: l,
-    first: null,
-    c() {
-      t = ue("div"), r = ue("span"), n = le(), S && S.c(), s = le(), o = ee("svg"), a = ee("path"), d = ee("path"), k = le(), w = ue("span"), c = Gt(_), h = le(), v(r, "class", "hierarchy-twist-spacer svelte-t2420k"), v(a, "d", "M5.25 2.75h6.05L15.75 7.2v10.05H5.25V2.75Z"), v(d, "d", "M11.25 2.95V7.3h4.3"), v(o, "class", "hierarchy-icon hierarchy-item-icon svelte-t2420k"), v(o, "viewBox", "0 0 20 20"), v(o, "aria-hidden", "true"), v(w, "class", "hierarchy-name svelte-t2420k"), v(t, "class", "hierarchy-row hierarchy-item svelte-t2420k"), v(t, "title", F = /*covered*/
-      e[5] && !/*selected*/
-      e[19] ? "Included by a selected folder" : (
-        /*labelForItem*/
-        e[12](
-          /*item*/
-          e[18]
-        )
-      )), v(t, "role", "button"), v(t, "tabindex", "0"), v(t, "aria-pressed", C = /*selected*/
-      e[19]), R(
-        t,
-        "hierarchy-row-check",
-        /*checkboxes*/
-        e[6]
+        e[7]
       ), R(
         t,
         "hierarchy-item-selected",
         /*selected*/
-        e[19]
+        e[20]
       ), R(
         t,
         "hierarchy-item-covered",
         /*covered*/
-        e[5] && !/*selected*/
-        e[19]
-      ), Qe(t, "padding-left", `${/*depth*/
-      e[2] * 18 + 6}px`), this.first = t;
+        e[6] && !/*selected*/
+        e[20]
+      ), et(t, "padding-left", `${/*depth*/
+      e[3] * 18 + 6}px`), this.first = t;
     },
-    m(m, b) {
-      ne(m, t, b), T(t, r), T(t, n), S && S.m(t, null), T(t, s), T(t, o), T(o, a), T(o, d), T(t, k), T(t, w), T(w, c), T(t, h), M || (I = [
-        Se(t, "click", E),
-        Se(t, "keydown", N)
-      ], M = !0);
+    m(S, _) {
+      ie(S, t, _), O(t, n), O(t, i), u && u.m(t, null), O(t, o), O(t, f), O(f, a), O(f, r), O(t, c), O(t, p), O(p, g), O(g, d), O(p, b), v && v.m(p, null), O(t, C), I = !0, F || (M = [
+        Ce(t, "click", j),
+        Ce(t, "keydown", A)
+      ], F = !0);
     },
-    p(m, b) {
-      e = m, /*checkboxes*/
-      e[6] ? S ? S.p(e, b) : (S = wt(e), S.c(), S.m(t, s)) : S && (S.d(1), S = null), b & /*labelForItem, items*/
-      4098 && _ !== (_ = /*labelForItem*/
-      e[12](
+    p(S, _) {
+      e = S, /*checkboxes*/
+      e[7] ? u ? u.p(e, _) : (u = zt(e), u.c(), u.m(t, o)) : u && (u.d(1), u = null), (!I || _ & /*labelForItem, items*/
+      8196) && h !== (h = /*labelForItem*/
+      e[13](
         /*item*/
-        e[18]
-      ) + "") && Ot(c, _), b & /*covered, value, valueForItem, items, labelForItem*/
-      5170 && F !== (F = /*covered*/
-      e[5] && !/*selected*/
-      e[19] ? "Included by a selected folder" : (
+        e[19]
+      ) + "") && fl(d, h), /*item*/
+      e[19].help_id ? v ? (v.p(e, _), _ & /*items*/
+      4 && ae(v, 1)) : (v = jt(e), v.c(), ae(v, 1), v.m(p, null)) : v && (xe(), ge(v, 1, 1, () => {
+        v = null;
+      }), $e()), (!I || _ & /*covered, value, valueForItem, items, labelForItem*/
+      10340 && T !== (T = /*covered*/
+      e[6] && !/*selected*/
+      e[20] ? "Included by a selected folder" : (
         /*labelForItem*/
-        e[12](
+        e[13](
           /*item*/
-          e[18]
+          e[19]
         )
-      )) && v(t, "title", F), b & /*value, valueForItem, items*/
-      1042 && C !== (C = /*selected*/
-      e[19]) && v(t, "aria-pressed", C), b & /*checkboxes*/
-      64 && R(
+      ))) && k(t, "title", T), (!I || _ & /*value, valueForItem, items*/
+      2084 && w !== (w = /*selected*/
+      e[20])) && k(t, "aria-pressed", w), (!I || _ & /*labelForItem, items*/
+      8196 && L !== (L = /*labelForItem*/
+      e[13](
+        /*item*/
+        e[19]
+      ))) && k(t, "aria-label", L), (!I || _ & /*checkboxes*/
+      128) && R(
         t,
         "hierarchy-row-check",
         /*checkboxes*/
-        e[6]
-      ), b & /*value, valueForItem, items*/
-      1042 && R(
+        e[7]
+      ), (!I || _ & /*value, valueForItem, items*/
+      2084) && R(
         t,
         "hierarchy-item-selected",
         /*selected*/
-        e[19]
-      ), b & /*covered, value, valueForItem, items*/
-      1074 && R(
+        e[20]
+      ), (!I || _ & /*covered, value, valueForItem, items*/
+      2148) && R(
         t,
         "hierarchy-item-covered",
         /*covered*/
-        e[5] && !/*selected*/
-        e[19]
-      ), b & /*depth*/
-      4 && Qe(t, "padding-left", `${/*depth*/
-      e[2] * 18 + 6}px`);
+        e[6] && !/*selected*/
+        e[20]
+      ), _ & /*depth*/
+      8 && et(t, "padding-left", `${/*depth*/
+      e[3] * 18 + 6}px`);
     },
-    d(m) {
-      m && re(t), S && S.d(), M = !1, xe(I);
+    i(S) {
+      I || (ae(v), I = !0);
+    },
+    o(S) {
+      ge(v), I = !1;
+    },
+    d(S) {
+      S && ne(t), u && u.d(), v && v.d(), F = !1, dt(M);
     }
   };
 }
-function Rl(l) {
-  let e = [], t = /* @__PURE__ */ new Map(), r, n = [], s = /* @__PURE__ */ new Map(), o, a, d = je(
+function hn(l) {
+  let e = [], t = /* @__PURE__ */ new Map(), n, i = [], o = /* @__PURE__ */ new Map(), f, a, r = Je(
     /*folders*/
-    l[0]
-  );
-  const k = (c) => Kt(
-    /*folder*/
-    c[22]
-  );
-  for (let c = 0; c < d.length; c += 1) {
-    let h = vt(l, d, c), F = k(h);
-    t.set(F, e[c] = yt(F, h));
-  }
-  let w = je(
-    /*items*/
     l[1]
   );
-  const _ = (c) => (
+  const c = (h) => dl(
+    /*folder*/
+    h[23]
+  );
+  for (let h = 0; h < r.length; h += 1) {
+    let d = At(l, r, h), b = c(d);
+    t.set(b, e[h] = qt(b, d));
+  }
+  let p = Je(
+    /*items*/
+    l[2]
+  );
+  const g = (h) => (
     /*valueForItem*/
-    c[10](
+    h[11](
       /*item*/
-      c[18]
+      h[19]
     )
   );
-  for (let c = 0; c < w.length; c += 1) {
-    let h = pt(l, w, c), F = _(h);
-    s.set(F, n[c] = Ft(F, h));
+  for (let h = 0; h < p.length; h += 1) {
+    let d = Et(l, p, h), b = g(d);
+    o.set(b, i[h] = Ot(b, d));
   }
   return {
     c() {
-      for (let c = 0; c < e.length; c += 1)
-        e[c].c();
-      r = le();
-      for (let c = 0; c < n.length; c += 1)
-        n[c].c();
-      o = qt();
+      for (let h = 0; h < e.length; h += 1)
+        e[h].c();
+      n = se();
+      for (let h = 0; h < i.length; h += 1)
+        i[h].c();
+      f = cl();
     },
-    m(c, h) {
-      for (let F = 0; F < e.length; F += 1)
-        e[F] && e[F].m(c, h);
-      ne(c, r, h);
-      for (let F = 0; F < n.length; F += 1)
-        n[F] && n[F].m(c, h);
-      ne(c, o, h), a = !0;
+    m(h, d) {
+      for (let b = 0; b < e.length; b += 1)
+        e[b] && e[b].m(h, d);
+      ie(h, n, d);
+      for (let b = 0; b < i.length; b += 1)
+        i[b] && i[b].m(h, d);
+      ie(h, f, d), a = !0;
     },
-    p(c, [h]) {
-      h & /*folders, depth, expanded, value, covered, valueForFolder, checkboxes, toggleItem, toggleFolder, toggleFolderSelection, valueForItem, labelForItem, folderPath, folderLabel*/
-      8189 && (d = je(
+    p(h, [d]) {
+      d & /*folders, depth, expanded, value, covered, valueForFolder, checkboxes, toggleItem, toggleFolder, toggleFolderSelection, valueForItem, labelForItem, closePanel, folderPath, folderLabel*/
+      16379 && (r = Je(
         /*folders*/
-        c[0]
-      ), jt(), e = gt(e, h, k, 1, c, d, t, r.parentNode, Pl, yt, r, vt), Zt()), h & /*covered, value, valueForItem, items, labelForItem, checkboxes, depth, toggleItem*/
-      5366 && (w = je(
+        h[1]
+      ), xe(), e = Vt(e, d, c, 1, h, r, t, n.parentNode, Ct, qt, n, At), $e()), d & /*covered, value, valueForItem, items, labelForItem, checkboxes, depth, toggleItem, closePanel*/
+      10733 && (p = Je(
         /*items*/
-        c[1]
-      ), n = gt(n, h, _, 1, c, w, s, o.parentNode, Dl, Ft, o, pt));
+        h[2]
+      ), xe(), i = Vt(i, d, g, 1, h, p, o, f.parentNode, Ct, Ot, f, Et), $e());
     },
-    i(c) {
+    i(h) {
       if (!a) {
-        for (let h = 0; h < d.length; h += 1)
-          Ee(e[h]);
+        for (let d = 0; d < r.length; d += 1)
+          ae(e[d]);
+        for (let d = 0; d < p.length; d += 1)
+          ae(i[d]);
         a = !0;
       }
     },
-    o(c) {
-      for (let h = 0; h < e.length; h += 1)
-        We(e[h]);
+    o(h) {
+      for (let d = 0; d < e.length; d += 1)
+        ge(e[d]);
+      for (let d = 0; d < i.length; d += 1)
+        ge(i[d]);
       a = !1;
     },
-    d(c) {
-      c && (re(r), re(o));
-      for (let h = 0; h < e.length; h += 1)
-        e[h].d(c);
-      for (let h = 0; h < n.length; h += 1)
-        n[h].d(c);
+    d(h) {
+      h && (ne(n), ne(f));
+      for (let d = 0; d < e.length; d += 1)
+        e[d].d(h);
+      for (let d = 0; d < i.length; d += 1)
+        i[d].d(h);
     }
   };
 }
-function he(l) {
+function be(l) {
   return String(l.name || l.path || "");
 }
-function Kt(l) {
+function dl(l) {
   return String(l.path || l.name || "");
 }
-const Zl = () => {
+const dn = () => {
 };
-function ql(l, e, t) {
-  let { folders: r = [] } = e, { items: n = [] } = e, { depth: s = 0 } = e, { expanded: o } = e, { value: a } = e, { covered: d = !1 } = e, { checkboxes: k = !1 } = e, { toggleItem: w } = e, { toggleFolder: _ } = e, { toggleFolderSelection: c } = e, { valueForItem: h } = e, { valueForFolder: F } = e, { labelForItem: C } = e;
-  const M = (m) => c(m, d), I = (m) => _(m), S = (m, b) => {
-    (b.key === "Enter" || b.key === " ") && (b.preventDefault(), _(m));
-  }, E = (m) => w(m, d), N = (m, b) => {
-    (b.key === "Enter" || b.key === " ") && (b.preventDefault(), w(m, d));
+function _n(l, e, t) {
+  let { closePanel: n } = e, { folders: i = [] } = e, { items: o = [] } = e, { depth: f = 0 } = e, { expanded: a } = e, { value: r } = e, { covered: c = !1 } = e, { checkboxes: p = !1 } = e, { toggleItem: g } = e, { toggleFolder: h } = e, { toggleFolderSelection: d } = e, { valueForItem: b } = e, { valueForFolder: C } = e, { labelForItem: T } = e;
+  const w = (u) => d(u, c), L = (u) => h(u), I = (u, v) => {
+    (v.key === "Enter" || v.key === " ") && (v.preventDefault(), h(u));
+  }, F = (u) => g(u, c), M = (u, v) => {
+    (v.key === "Enter" || v.key === " ") && (v.preventDefault(), g(u, c));
   };
-  return l.$$set = (m) => {
-    "folders" in m && t(0, r = m.folders), "items" in m && t(1, n = m.items), "depth" in m && t(2, s = m.depth), "expanded" in m && t(3, o = m.expanded), "value" in m && t(4, a = m.value), "covered" in m && t(5, d = m.covered), "checkboxes" in m && t(6, k = m.checkboxes), "toggleItem" in m && t(7, w = m.toggleItem), "toggleFolder" in m && t(8, _ = m.toggleFolder), "toggleFolderSelection" in m && t(9, c = m.toggleFolderSelection), "valueForItem" in m && t(10, h = m.valueForItem), "valueForFolder" in m && t(11, F = m.valueForFolder), "labelForItem" in m && t(12, C = m.labelForItem);
+  return l.$$set = (u) => {
+    "closePanel" in u && t(0, n = u.closePanel), "folders" in u && t(1, i = u.folders), "items" in u && t(2, o = u.items), "depth" in u && t(3, f = u.depth), "expanded" in u && t(4, a = u.expanded), "value" in u && t(5, r = u.value), "covered" in u && t(6, c = u.covered), "checkboxes" in u && t(7, p = u.checkboxes), "toggleItem" in u && t(8, g = u.toggleItem), "toggleFolder" in u && t(9, h = u.toggleFolder), "toggleFolderSelection" in u && t(10, d = u.toggleFolderSelection), "valueForItem" in u && t(11, b = u.valueForItem), "valueForFolder" in u && t(12, C = u.valueForFolder), "labelForItem" in u && t(13, T = u.labelForItem);
   }, [
-    r,
     n,
-    s,
+    i,
     o,
+    f,
     a,
-    d,
-    k,
-    w,
-    _,
+    r,
     c,
+    p,
+    g,
     h,
-    F,
+    d,
+    b,
     C,
-    M,
+    T,
+    w,
+    L,
     I,
-    S,
-    E,
-    N
+    F,
+    M
   ];
 }
-class Qt extends Ll {
+class _l extends sn {
   constructor(e) {
-    super(), Cl(this, e, ql, Rl, Tl, {
-      folders: 0,
-      items: 1,
-      depth: 2,
-      expanded: 3,
-      value: 4,
-      covered: 5,
-      checkboxes: 6,
-      toggleItem: 7,
-      toggleFolder: 8,
-      toggleFolderSelection: 9,
-      valueForItem: 10,
-      valueForFolder: 11,
-      labelForItem: 12
+    super(), on(this, e, _n, hn, cn, {
+      closePanel: 0,
+      folders: 1,
+      items: 2,
+      depth: 3,
+      expanded: 4,
+      value: 5,
+      covered: 6,
+      checkboxes: 7,
+      toggleItem: 8,
+      toggleFolder: 9,
+      toggleFolderSelection: 10,
+      valueForItem: 11,
+      valueForFolder: 12,
+      labelForItem: 13
     });
   }
-  get folders() {
+  get closePanel() {
     return this.$$.ctx[0];
   }
-  set folders(e) {
-    this.$$set({ folders: e }), J();
+  set closePanel(e) {
+    this.$$set({ closePanel: e }), Y();
   }
-  get items() {
+  get folders() {
     return this.$$.ctx[1];
   }
-  set items(e) {
-    this.$$set({ items: e }), J();
+  set folders(e) {
+    this.$$set({ folders: e }), Y();
   }
-  get depth() {
+  get items() {
     return this.$$.ctx[2];
   }
-  set depth(e) {
-    this.$$set({ depth: e }), J();
+  set items(e) {
+    this.$$set({ items: e }), Y();
   }
-  get expanded() {
+  get depth() {
     return this.$$.ctx[3];
   }
-  set expanded(e) {
-    this.$$set({ expanded: e }), J();
+  set depth(e) {
+    this.$$set({ depth: e }), Y();
   }
-  get value() {
+  get expanded() {
     return this.$$.ctx[4];
   }
-  set value(e) {
-    this.$$set({ value: e }), J();
+  set expanded(e) {
+    this.$$set({ expanded: e }), Y();
   }
-  get covered() {
+  get value() {
     return this.$$.ctx[5];
   }
-  set covered(e) {
-    this.$$set({ covered: e }), J();
+  set value(e) {
+    this.$$set({ value: e }), Y();
   }
-  get checkboxes() {
+  get covered() {
     return this.$$.ctx[6];
   }
-  set checkboxes(e) {
-    this.$$set({ checkboxes: e }), J();
+  set covered(e) {
+    this.$$set({ covered: e }), Y();
   }
-  get toggleItem() {
+  get checkboxes() {
     return this.$$.ctx[7];
   }
-  set toggleItem(e) {
-    this.$$set({ toggleItem: e }), J();
+  set checkboxes(e) {
+    this.$$set({ checkboxes: e }), Y();
   }
-  get toggleFolder() {
+  get toggleItem() {
     return this.$$.ctx[8];
   }
-  set toggleFolder(e) {
-    this.$$set({ toggleFolder: e }), J();
+  set toggleItem(e) {
+    this.$$set({ toggleItem: e }), Y();
   }
-  get toggleFolderSelection() {
+  get toggleFolder() {
     return this.$$.ctx[9];
   }
-  set toggleFolderSelection(e) {
-    this.$$set({ toggleFolderSelection: e }), J();
+  set toggleFolder(e) {
+    this.$$set({ toggleFolder: e }), Y();
   }
-  get valueForItem() {
+  get toggleFolderSelection() {
     return this.$$.ctx[10];
   }
-  set valueForItem(e) {
-    this.$$set({ valueForItem: e }), J();
+  set toggleFolderSelection(e) {
+    this.$$set({ toggleFolderSelection: e }), Y();
   }
-  get valueForFolder() {
+  get valueForItem() {
     return this.$$.ctx[11];
   }
-  set valueForFolder(e) {
-    this.$$set({ valueForFolder: e }), J();
+  set valueForItem(e) {
+    this.$$set({ valueForItem: e }), Y();
   }
-  get labelForItem() {
+  get valueForFolder() {
     return this.$$.ctx[12];
   }
+  set valueForFolder(e) {
+    this.$$set({ valueForFolder: e }), Y();
+  }
+  get labelForItem() {
+    return this.$$.ctx[13];
+  }
   set labelForItem(e) {
-    this.$$set({ labelForItem: e }), J();
+    this.$$set({ labelForItem: e }), Y();
   }
 }
 const {
-  SvelteComponent: jl,
-  action_destroyer: Ol,
+  SvelteComponent: mn,
+  action_destroyer: pn,
   append: B,
-  attr: u,
-  binding_callbacks: De,
-  check_outros: et,
-  create_component: Gl,
-  destroy_block: Kl,
-  destroy_component: Ql,
-  destroy_each: Wl,
-  detach: Z,
-  element: A,
-  empty: tt,
-  ensure_array_like: Je,
-  flush: j,
-  group_outros: lt,
-  init: Jl,
-  insert: q,
-  listen: W,
-  mount_component: Ul,
-  noop: $e,
-  null_to_empty: It,
-  run_all: rt,
-  safe_not_equal: Xl,
-  set_data: ve,
-  set_input_value: St,
-  space: U,
-  stop_propagation: nt,
-  svg_element: ge,
-  text: ie,
-  toggle_class: K,
-  transition_in: se,
-  transition_out: pe,
-  update_keyed_each: Yl
-} = window.__gradio__svelte__internal, { onDestroy: $l, onMount: xl, tick: Oe } = window.__gradio__svelte__internal;
-function Mt(l, e, t) {
-  const r = l.slice();
-  r[92] = e[t];
-  const n = (
+  attr: m,
+  binding_callbacks: Ne,
+  check_outros: ce,
+  create_component: nt,
+  destroy_component: it,
+  destroy_each: bn,
+  detach: G,
+  element: Z,
+  empty: _t,
+  ensure_array_like: tt,
+  flush: Q,
+  globals: gn,
+  group_outros: ue,
+  init: vn,
+  insert: K,
+  listen: U,
+  mount_component: rt,
+  noop: ht,
+  null_to_empty: Rt,
+  outro_and_destroy_block: kn,
+  run_all: mt,
+  safe_not_equal: yn,
+  set_data: Me,
+  set_input_value: Zt,
+  space: X,
+  stop_propagation: pt,
+  svg_element: Se,
+  text: _e,
+  toggle_class: J,
+  transition_in: D,
+  transition_out: z,
+  update_keyed_each: wn
+} = window.__gradio__svelte__internal, { Boolean: Fn } = gn, { onDestroy: In, onMount: Sn, tick: Ue } = window.__gradio__svelte__internal;
+function Gt(l, e, t) {
+  const n = l.slice();
+  n[93] = e[t];
+  const i = (
     /*selectedValue*/
-    r[14].includes(
+    n[14].includes(
       /*item*/
-      r[92].search_folder ? be(
+      n[93].search_folder ? Ie(
         /*item*/
-        r[92]
-      ) : Ie(
+        n[93]
+      ) : Fe(
         /*item*/
-        r[92]
+        n[93]
       )
     )
   );
-  r[93] = n;
-  const s = Xt(
+  n[94] = i;
+  const o = gl(
     /*item*/
-    r[92],
+    n[93],
     /*selectedValue*/
-    r[14]
+    n[14]
   );
-  return r[94] = s, r;
+  return n[95] = o, n;
 }
-function Ht(l, e, t) {
-  const r = l.slice();
-  return r[93] = e[t], r[98] = t, r;
+function Kt(l, e, t) {
+  const n = l.slice();
+  return n[94] = e[t], n[99] = t, n;
 }
-function Lt(l) {
-  let e, t, r, n, s, o, a, d, k, w, _, c, h, F, C, M, I, S, E, N = (
+function Qt(l) {
+  let e, t, n, i, o, f, a, r, c, p, g, h, d, b, C, T, w, L, I, F = (
     /*show_label*/
     l[6] && /*label*/
-    l[4] && Bt(l)
-  ), m = Je(
+    l[4] && Wt(l)
+  ), M = tt(
     /*selectedValue*/
     l[14]
-  ), b = [];
-  for (let f = 0; f < m.length; f += 1)
-    b[f] = Vt(Ht(l, m, f));
-  let p = (
+  ), u = [];
+  for (let _ = 0; _ < M.length; _ += 1)
+    u[_] = Xt(Kt(l, M, _));
+  const v = (_) => z(u[_], 1, 1, () => {
+    u[_] = null;
+  });
+  let j = (
     /*selectedValue*/
-    l[14].length > 0 && Ct(l)
-  ), P = (
+    l[14].length > 0 && Yt(l)
+  ), A = (
     /*open*/
-    l[8] && Et(l)
-  ), z = (
+    l[8] && $t(l)
+  ), S = (
     /*info*/
-    l[5] && At(l)
+    l[5] && il(l)
   );
   return {
     c() {
-      e = A("div"), t = A("div"), N && N.c(), r = U(), n = A("div"), s = A("div");
-      for (let f = 0; f < b.length; f += 1)
-        b[f].c();
-      o = U(), a = A("input"), _ = U(), p && p.c(), F = U(), P && P.c(), C = U(), z && z.c(), u(a, "class", "hierarchy-selector-search-input svelte-8x1vbd"), u(a, "type", "text"), u(a, "autocomplete", "off"), u(a, "spellcheck", "false"), a.disabled = d = !/*interactive*/
-      l[7], u(a, "tabindex", k = /*interactive*/
-      l[7] ? 0 : -1), u(a, "placeholder", w = /*show_placeholder*/
+      e = Z("div"), t = Z("div"), F && F.c(), n = X(), i = Z("div"), o = Z("div");
+      for (let _ = 0; _ < u.length; _ += 1)
+        u[_].c();
+      f = X(), a = Z("input"), g = X(), j && j.c(), b = X(), A && A.c(), C = X(), S && S.c(), m(a, "class", "hierarchy-selector-search-input svelte-8x1vbd"), m(a, "type", "text"), m(a, "autocomplete", "off"), m(a, "spellcheck", "false"), a.disabled = r = !/*interactive*/
+      l[7], m(a, "tabindex", c = /*interactive*/
+      l[7] ? 0 : -1), m(a, "placeholder", p = /*show_placeholder*/
       l[3] && /*selectedValue*/
       l[14].length === 0 ? (
         /*label*/
         l[4]
-      ) : ""), u(
+      ) : ""), m(
         a,
         "aria-label",
         /*label*/
         l[4]
-      ), u(s, "class", "hierarchy-selector-chips svelte-8x1vbd"), u(n, "class", "hierarchy-selector-input svelte-8x1vbd"), u(n, "role", "combobox"), u(n, "tabindex", c = /*interactive*/
-      l[7] ? 0 : -1), u(n, "aria-haspopup", "tree"), u(n, "aria-expanded", h = /*open*/
-      l[8] ? "true" : "false"), u(
-        n,
+      ), m(o, "class", "hierarchy-selector-chips svelte-8x1vbd"), m(i, "class", "hierarchy-selector-input svelte-8x1vbd"), m(i, "role", "combobox"), m(i, "tabindex", h = /*interactive*/
+      l[7] ? 0 : -1), m(i, "aria-haspopup", "tree"), m(i, "aria-expanded", d = /*open*/
+      l[8] ? "true" : "false"), m(
+        i,
         "aria-controls",
         /*panelId*/
-        l[27]
-      ), K(n, "hierarchy-selector-disabled", !/*interactive*/
-      l[7]), u(t, "class", "hierarchy-selector-field svelte-8x1vbd"), u(
+        l[28]
+      ), J(i, "hierarchy-selector-disabled", !/*interactive*/
+      l[7]), m(t, "class", "hierarchy-selector-field svelte-8x1vbd"), m(
         e,
         "id",
         /*elem_id*/
         l[0]
-      ), u(e, "class", M = It(
+      ), m(e, "class", T = Rt(
         /*classes*/
-        l[26]
-      ) + " svelte-8x1vbd"), u(
+        l[27]
+      ) + " svelte-8x1vbd"), m(
         e,
         "style",
         /*style*/
-        l[25]
+        l[26]
       );
     },
-    m(f, y) {
-      q(f, e, y), B(e, t), N && N.m(t, null), B(t, r), B(t, n), B(n, s);
-      for (let L = 0; L < b.length; L += 1)
-        b[L] && b[L].m(s, null);
-      B(s, o), B(s, a), l[68](a), St(
+    m(_, H) {
+      K(_, e, H), B(e, t), F && F.m(t, null), B(t, n), B(t, i), B(i, o);
+      for (let q = 0; q < u.length; q += 1)
+        u[q] && u[q].m(o, null);
+      B(o, f), B(o, a), l[70](a), Zt(
         a,
         /*searchQuery*/
         l[10]
-      ), B(n, _), p && p.m(n, null), l[70](n), B(t, F), P && P.m(t, null), B(e, C), z && z.m(e, null), l[75](e), I = !0, S || (E = [
-        W(
+      ), B(i, g), j && j.m(i, null), l[72](i), B(t, b), A && A.m(t, null), B(e, C), S && S.m(e, null), l[77](e), w = !0, L || (I = [
+        U(
           a,
           "input",
           /*input_input_handler*/
-          l[69]
+          l[71]
         ),
-        W(
+        U(
           a,
           "focus",
           /*onSearchFocus*/
-          l[37]
+          l[39]
         ),
-        W(
+        U(
           a,
           "input",
           /*onSearchInput*/
-          l[38]
+          l[40]
         ),
-        W(a, "keydown", nt(
+        U(a, "keydown", pt(
           /*onInputKeydown*/
-          l[43]
+          l[45]
         )),
-        W(
-          n,
+        U(
+          i,
           "mousedown",
           /*onInputPointerDown*/
-          l[39]
+          l[41]
         ),
-        W(
-          n,
+        U(
+          i,
           "keydown",
           /*onInputKeydown*/
-          l[43]
+          l[45]
         )
-      ], S = !0);
+      ], L = !0);
     },
-    p(f, y) {
+    p(_, H) {
       if (/*show_label*/
-      f[6] && /*label*/
-      f[4] ? N ? N.p(f, y) : (N = Bt(f), N.c(), N.m(t, r)) : N && (N.d(1), N = null), y[0] & /*interactive, draggedIndex, dragOverIndex, displayValue, selectedValue, folderValues*/
-      1086343296 | y[1] & /*onDragStart, onDragEnd, onDrop, removeValue*/
-      3592) {
-        m = Je(
+      _[6] && /*label*/
+      _[4] ? F ? F.p(_, H) : (F = Wt(_), F.c(), F.m(t, n)) : F && (F.d(1), F = null), H[0] & /*interactive, draggedIndex, dragOverIndex, itemHelp, selectedValue, folderValues*/
+      29378688 | H[1] & /*onDragStart, onDragEnd, onDrop, removeValue, displayValue, closePanel*/
+      14481) {
+        M = tt(
           /*selectedValue*/
-          f[14]
+          _[14]
         );
-        let L;
-        for (L = 0; L < m.length; L += 1) {
-          const Me = Ht(f, m, L);
-          b[L] ? b[L].p(Me, y) : (b[L] = Vt(Me), b[L].c(), b[L].m(s, o));
+        let q;
+        for (q = 0; q < M.length; q += 1) {
+          const De = Kt(_, M, q);
+          u[q] ? (u[q].p(De, H), D(u[q], 1)) : (u[q] = Xt(De), u[q].c(), D(u[q], 1), u[q].m(o, f));
         }
-        for (; L < b.length; L += 1)
-          b[L].d(1);
-        b.length = m.length;
+        for (ue(), q = M.length; q < u.length; q += 1)
+          v(q);
+        ce();
       }
-      (!I || y[0] & /*interactive*/
-      128 && d !== (d = !/*interactive*/
-      f[7])) && (a.disabled = d), (!I || y[0] & /*interactive*/
-      128 && k !== (k = /*interactive*/
-      f[7] ? 0 : -1)) && u(a, "tabindex", k), (!I || y[0] & /*show_placeholder, selectedValue, label*/
-      16408 && w !== (w = /*show_placeholder*/
-      f[3] && /*selectedValue*/
-      f[14].length === 0 ? (
+      (!w || H[0] & /*interactive*/
+      128 && r !== (r = !/*interactive*/
+      _[7])) && (a.disabled = r), (!w || H[0] & /*interactive*/
+      128 && c !== (c = /*interactive*/
+      _[7] ? 0 : -1)) && m(a, "tabindex", c), (!w || H[0] & /*show_placeholder, selectedValue, label*/
+      16408 && p !== (p = /*show_placeholder*/
+      _[3] && /*selectedValue*/
+      _[14].length === 0 ? (
         /*label*/
-        f[4]
-      ) : "")) && u(a, "placeholder", w), (!I || y[0] & /*label*/
-      16) && u(
+        _[4]
+      ) : "")) && m(a, "placeholder", p), (!w || H[0] & /*label*/
+      16) && m(
         a,
         "aria-label",
         /*label*/
-        f[4]
-      ), y[0] & /*searchQuery*/
+        _[4]
+      ), H[0] & /*searchQuery*/
       1024 && a.value !== /*searchQuery*/
-      f[10] && St(
+      _[10] && Zt(
         a,
         /*searchQuery*/
-        f[10]
+        _[10]
       ), /*selectedValue*/
-      f[14].length > 0 ? p ? p.p(f, y) : (p = Ct(f), p.c(), p.m(n, null)) : p && (p.d(1), p = null), (!I || y[0] & /*interactive*/
-      128 && c !== (c = /*interactive*/
-      f[7] ? 0 : -1)) && u(n, "tabindex", c), (!I || y[0] & /*open*/
-      256 && h !== (h = /*open*/
-      f[8] ? "true" : "false")) && u(n, "aria-expanded", h), (!I || y[0] & /*panelId*/
-      134217728) && u(
-        n,
+      _[14].length > 0 ? j ? j.p(_, H) : (j = Yt(_), j.c(), j.m(i, null)) : j && (j.d(1), j = null), (!w || H[0] & /*interactive*/
+      128 && h !== (h = /*interactive*/
+      _[7] ? 0 : -1)) && m(i, "tabindex", h), (!w || H[0] & /*open*/
+      256 && d !== (d = /*open*/
+      _[8] ? "true" : "false")) && m(i, "aria-expanded", d), (!w || H[0] & /*panelId*/
+      268435456) && m(
+        i,
         "aria-controls",
         /*panelId*/
-        f[27]
-      ), (!I || y[0] & /*interactive*/
-      128) && K(n, "hierarchy-selector-disabled", !/*interactive*/
-      f[7]), /*open*/
-      f[8] ? P ? (P.p(f, y), y[0] & /*open*/
-      256 && se(P, 1)) : (P = Et(f), P.c(), se(P, 1), P.m(t, null)) : P && (lt(), pe(P, 1, 1, () => {
-        P = null;
-      }), et()), /*info*/
-      f[5] ? z ? z.p(f, y) : (z = At(f), z.c(), z.m(e, null)) : z && (z.d(1), z = null), (!I || y[0] & /*elem_id*/
-      1) && u(
+        _[28]
+      ), (!w || H[0] & /*interactive*/
+      128) && J(i, "hierarchy-selector-disabled", !/*interactive*/
+      _[7]), /*open*/
+      _[8] ? A ? (A.p(_, H), H[0] & /*open*/
+      256 && D(A, 1)) : (A = $t(_), A.c(), D(A, 1), A.m(t, null)) : A && (ue(), z(A, 1, 1, () => {
+        A = null;
+      }), ce()), /*info*/
+      _[5] ? S ? S.p(_, H) : (S = il(_), S.c(), S.m(e, null)) : S && (S.d(1), S = null), (!w || H[0] & /*elem_id*/
+      1) && m(
         e,
         "id",
         /*elem_id*/
-        f[0]
-      ), (!I || y[0] & /*classes*/
-      67108864 && M !== (M = It(
+        _[0]
+      ), (!w || H[0] & /*classes*/
+      134217728 && T !== (T = Rt(
         /*classes*/
-        f[26]
-      ) + " svelte-8x1vbd")) && u(e, "class", M), (!I || y[0] & /*style*/
-      33554432) && u(
+        _[27]
+      ) + " svelte-8x1vbd")) && m(e, "class", T), (!w || H[0] & /*style*/
+      67108864) && m(
         e,
         "style",
         /*style*/
-        f[25]
+        _[26]
       );
     },
-    i(f) {
-      I || (se(P), I = !0);
+    i(_) {
+      if (!w) {
+        for (let H = 0; H < M.length; H += 1)
+          D(u[H]);
+        D(A), w = !0;
+      }
     },
-    o(f) {
-      pe(P), I = !1;
+    o(_) {
+      u = u.filter(Fn);
+      for (let H = 0; H < u.length; H += 1)
+        z(u[H]);
+      z(A), w = !1;
     },
-    d(f) {
-      f && Z(e), N && N.d(), Wl(b, f), l[68](null), p && p.d(), l[70](null), P && P.d(), z && z.d(), l[75](null), S = !1, rt(E);
+    d(_) {
+      _ && G(e), F && F.d(), bn(u, _), l[70](null), j && j.d(), l[72](null), A && A.d(), S && S.d(), l[77](null), L = !1, mt(I);
     }
   };
 }
-function Bt(l) {
+function Wt(l) {
   let e, t;
   return {
     c() {
-      e = A("span"), t = ie(
+      e = Z("span"), t = _e(
         /*label*/
         l[4]
-      ), u(e, "class", "hierarchy-selector-label svelte-8x1vbd");
+      ), m(e, "class", "hierarchy-selector-label svelte-8x1vbd"), m(e, "data-testid", "block-info");
     },
-    m(r, n) {
-      q(r, e, n), B(e, t);
+    m(n, i) {
+      K(n, e, i), B(e, t);
     },
-    p(r, n) {
-      n[0] & /*label*/
-      16 && ve(
+    p(n, i) {
+      i[0] & /*label*/
+      16 && Me(
         t,
         /*label*/
-        r[4]
+        n[4]
       );
     },
-    d(r) {
-      r && Z(e);
+    d(n) {
+      n && G(e);
     }
   };
 }
-function Dt(l) {
+function Jt(l) {
   let e, t;
   return {
     c() {
-      e = ge("svg"), t = ge("path"), u(t, "d", "M2.75 6.25h5.4l1.55 1.7h7.55c.55 0 1 .45 1 1v6.3c0 .55-.45 1-1 1H2.75c-.55 0-1-.45-1-1v-8c0-.55.45-1 1-1Z"), u(e, "class", "hierarchy-selector-chip-folder svelte-8x1vbd"), u(e, "viewBox", "0 0 20 20"), u(e, "aria-hidden", "true");
+      e = Se("svg"), t = Se("path"), m(t, "d", "M2.75 6.25h5.4l1.55 1.7h7.55c.55 0 1 .45 1 1v6.3c0 .55-.45 1-1 1H2.75c-.55 0-1-.45-1-1v-8c0-.55.45-1 1-1Z"), m(e, "class", "hierarchy-selector-chip-folder svelte-8x1vbd"), m(e, "viewBox", "0 0 20 20"), m(e, "aria-hidden", "true");
     },
-    m(r, n) {
-      q(r, e, n), B(e, t);
+    m(n, i) {
+      K(n, e, i), B(e, t);
     },
-    d(r) {
-      r && Z(e);
+    d(n) {
+      n && G(e);
     }
   };
 }
-function Vt(l) {
+function Ut(l) {
+  let e, t;
+  return e = new lt({
+    props: {
+      popup: (
+        /*itemHelp*/
+        l[24][
+          /*selected*/
+          l[94]
+        ]
+      ),
+      name: (
+        /*displayValue*/
+        l[31](
+          /*selected*/
+          l[94]
+        )
+      ),
+      closePanel: (
+        /*closePanel*/
+        l[38]
+      )
+    }
+  }), {
+    c() {
+      nt(e.$$.fragment);
+    },
+    m(n, i) {
+      rt(e, n, i), t = !0;
+    },
+    p(n, i) {
+      const o = {};
+      i[0] & /*itemHelp, selectedValue*/
+      16793600 && (o.popup = /*itemHelp*/
+      n[24][
+        /*selected*/
+        n[94]
+      ]), i[0] & /*selectedValue*/
+      16384 && (o.name = /*displayValue*/
+      n[31](
+        /*selected*/
+        n[94]
+      )), e.$set(o);
+    },
+    i(n) {
+      t || (D(e.$$.fragment, n), t = !0);
+    },
+    o(n) {
+      z(e.$$.fragment, n), t = !1;
+    },
+    d(n) {
+      it(e, n);
+    }
+  };
+}
+function Xt(l) {
   let e, t = (
     /*folderValues*/
     l[11].has(
       /*selected*/
-      l[93]
+      l[94]
     )
-  ), r, n, s = (
+  ), n, i, o = (
     /*displayValue*/
-    l[30](
+    l[31](
       /*selected*/
-      l[93]
+      l[94]
     ) + ""
-  ), o, a, d, k, w, _ = t && Dt();
-  function c() {
+  ), f, a, r, c, p, g, h, d = t && Jt(), b = (
+    /*itemHelp*/
+    l[24][
+      /*selected*/
+      l[94]
+    ] && Ut(l)
+  );
+  function C() {
     return (
       /*click_handler*/
-      l[63](
-        /*index*/
-        l[98]
-      )
-    );
-  }
-  function h(...M) {
-    return (
-      /*dragstart_handler*/
-      l[64](
-        /*index*/
-        l[98],
-        ...M
-      )
-    );
-  }
-  function F(...M) {
-    return (
-      /*dragover_handler*/
       l[65](
         /*index*/
-        l[98],
-        ...M
+        l[99]
       )
     );
   }
-  function C(...M) {
+  function T(...I) {
     return (
-      /*drop_handler*/
+      /*dragstart_handler*/
+      l[66](
+        /*index*/
+        l[99],
+        ...I
+      )
+    );
+  }
+  function w(...I) {
+    return (
+      /*dragover_handler*/
       l[67](
         /*index*/
-        l[98],
-        ...M
+        l[99],
+        ...I
+      )
+    );
+  }
+  function L(...I) {
+    return (
+      /*drop_handler*/
+      l[69](
+        /*index*/
+        l[99],
+        ...I
       )
     );
   }
   return {
     c() {
-      e = A("span"), _ && _.c(), r = U(), n = A("span"), o = ie(s), a = U(), d = A("button"), d.textContent = "x", u(n, "class", "hierarchy-selector-chip-text svelte-8x1vbd"), u(d, "type", "button"), u(d, "class", "hierarchy-selector-remove svelte-8x1vbd"), u(d, "aria-label", "Remove"), u(e, "class", "hierarchy-selector-chip svelte-8x1vbd"), u(e, "role", "listitem"), u(
+      e = Z("span"), d && d.c(), n = X(), i = Z("span"), f = _e(o), a = X(), b && b.c(), r = X(), c = Z("button"), c.textContent = "x", m(i, "class", "hierarchy-selector-chip-text svelte-8x1vbd"), m(c, "type", "button"), m(c, "class", "hierarchy-selector-remove svelte-8x1vbd"), m(c, "aria-label", "Remove"), m(e, "class", "hierarchy-selector-chip svelte-8x1vbd"), m(e, "role", "listitem"), m(
         e,
         "draggable",
         /*interactive*/
         l[7]
-      ), K(
+      ), J(
         e,
         "hierarchy-selector-chip-dragging",
         /*draggedIndex*/
         l[22] === /*index*/
-        l[98]
-      ), K(
+        l[99]
+      ), J(
         e,
         "hierarchy-selector-chip-over",
         /*dragOverIndex*/
         l[23] === /*index*/
-        l[98]
+        l[99]
       );
     },
-    m(M, I) {
-      q(M, e, I), _ && _.m(e, null), B(e, r), B(e, n), B(n, o), B(e, a), B(e, d), k || (w = [
-        W(d, "click", nt(c)),
-        W(e, "dragstart", h),
-        W(
+    m(I, F) {
+      K(I, e, F), d && d.m(e, null), B(e, n), B(e, i), B(i, f), B(e, a), b && b.m(e, null), B(e, r), B(e, c), p = !0, g || (h = [
+        U(c, "click", pt(C)),
+        U(e, "dragstart", T),
+        U(
           e,
           "dragend",
           /*onDragEnd*/
-          l[41]
+          l[43]
         ),
-        W(e, "dragover", F),
-        W(
+        U(e, "dragover", w),
+        U(
           e,
           "dragleave",
           /*dragleave_handler*/
-          l[66]
+          l[68]
         ),
-        W(e, "drop", C)
-      ], k = !0);
+        U(e, "drop", L)
+      ], g = !0);
     },
-    p(M, I) {
-      l = M, I[0] & /*folderValues, selectedValue*/
+    p(I, F) {
+      l = I, F[0] & /*folderValues, selectedValue*/
       18432 && (t = /*folderValues*/
       l[11].has(
         /*selected*/
-        l[93]
-      )), t ? _ || (_ = Dt(), _.c(), _.m(e, r)) : _ && (_.d(1), _ = null), I[0] & /*selectedValue*/
-      16384 && s !== (s = /*displayValue*/
-      l[30](
+        l[94]
+      )), t ? d || (d = Jt(), d.c(), d.m(e, n)) : d && (d.d(1), d = null), (!p || F[0] & /*selectedValue*/
+      16384) && o !== (o = /*displayValue*/
+      l[31](
         /*selected*/
-        l[93]
-      ) + "") && ve(o, s), I[0] & /*interactive*/
-      128 && u(
+        l[94]
+      ) + "") && Me(f, o), /*itemHelp*/
+      l[24][
+        /*selected*/
+        l[94]
+      ] ? b ? (b.p(l, F), F[0] & /*itemHelp, selectedValue*/
+      16793600 && D(b, 1)) : (b = Ut(l), b.c(), D(b, 1), b.m(e, r)) : b && (ue(), z(b, 1, 1, () => {
+        b = null;
+      }), ce()), (!p || F[0] & /*interactive*/
+      128) && m(
         e,
         "draggable",
         /*interactive*/
         l[7]
-      ), I[0] & /*draggedIndex*/
-      4194304 && K(
+      ), (!p || F[0] & /*draggedIndex*/
+      4194304) && J(
         e,
         "hierarchy-selector-chip-dragging",
         /*draggedIndex*/
         l[22] === /*index*/
-        l[98]
-      ), I[0] & /*dragOverIndex*/
-      8388608 && K(
+        l[99]
+      ), (!p || F[0] & /*dragOverIndex*/
+      8388608) && J(
         e,
         "hierarchy-selector-chip-over",
         /*dragOverIndex*/
         l[23] === /*index*/
-        l[98]
+        l[99]
       );
     },
-    d(M) {
-      M && Z(e), _ && _.d(), k = !1, rt(w);
+    i(I) {
+      p || (D(b), p = !0);
+    },
+    o(I) {
+      z(b), p = !1;
+    },
+    d(I) {
+      I && G(e), d && d.d(), b && b.d(), g = !1, mt(h);
     }
   };
 }
-function Ct(l) {
-  let e, t, r;
+function Yt(l) {
+  let e, t, n;
   return {
     c() {
-      e = A("button"), e.textContent = "x", u(e, "type", "button"), u(e, "class", "hierarchy-selector-clear svelte-8x1vbd"), u(e, "aria-label", "Clear selection");
+      e = Z("button"), e.textContent = "x", m(e, "type", "button"), m(e, "class", "hierarchy-selector-clear svelte-8x1vbd"), m(e, "aria-label", "Clear selection");
     },
-    m(n, s) {
-      q(n, e, s), t || (r = W(e, "click", nt(
+    m(i, o) {
+      K(i, e, o), t || (n = U(e, "click", pt(
         /*clearValues*/
-        l[35]
+        l[36]
       )), t = !0);
     },
-    p: $e,
-    d(n) {
-      n && Z(e), t = !1, r();
+    p: ht,
+    d(i) {
+      i && G(e), t = !1, n();
     }
   };
 }
-function Et(l) {
-  let e, t, r, n, s, o, a;
-  const d = [tr, er], k = [];
-  function w(_, c) {
+function $t(l) {
+  let e, t, n, i, o, f, a;
+  const r = [Pn, Mn], c = [];
+  function p(g, h) {
     return (
       /*searchMode*/
-      _[15] ? 0 : 1
+      g[15] ? 0 : 1
     );
   }
-  return r = w(l), n = k[r] = d[r](l), {
+  return n = p(l), i = c[n] = r[n](l), {
     c() {
-      e = A("div"), t = A("div"), n.c(), u(t, "class", "hierarchy-selector-panel-content svelte-8x1vbd"), u(
+      e = Z("div"), t = Z("div"), i.c(), m(t, "class", "hierarchy-selector-panel-content svelte-8x1vbd"), m(
         e,
         "id",
         /*panelId*/
-        l[27]
-      ), u(e, "class", "hierarchy-selector-panel svelte-8x1vbd"), u(
+        l[28]
+      ), m(e, "class", "hierarchy-selector-panel svelte-8x1vbd"), m(
         e,
         "style",
         /*panelStyle*/
-        l[24]
+        l[25]
       );
     },
-    m(_, c) {
-      q(_, e, c), B(e, t), k[r].m(t, null), l[73](t), l[74](e), s = !0, o || (a = Ol(_r.call(null, e)), o = !0);
+    m(g, h) {
+      K(g, e, h), B(e, t), c[n].m(t, null), l[75](t), l[76](e), o = !0, f || (a = pn(jn.call(null, e)), f = !0);
     },
-    p(_, c) {
-      let h = r;
-      r = w(_), r === h ? k[r].p(_, c) : (lt(), pe(k[h], 1, 1, () => {
-        k[h] = null;
-      }), et(), n = k[r], n ? n.p(_, c) : (n = k[r] = d[r](_), n.c()), se(n, 1), n.m(t, null)), (!s || c[0] & /*panelId*/
-      134217728) && u(
+    p(g, h) {
+      let d = n;
+      n = p(g), n === d ? c[n].p(g, h) : (ue(), z(c[d], 1, 1, () => {
+        c[d] = null;
+      }), ce(), i = c[n], i ? i.p(g, h) : (i = c[n] = r[n](g), i.c()), D(i, 1), i.m(t, null)), (!o || h[0] & /*panelId*/
+      268435456) && m(
         e,
         "id",
         /*panelId*/
-        _[27]
-      ), (!s || c[0] & /*panelStyle*/
-      16777216) && u(
+        g[28]
+      ), (!o || h[0] & /*panelStyle*/
+      33554432) && m(
         e,
         "style",
         /*panelStyle*/
-        _[24]
+        g[25]
       );
     },
-    i(_) {
-      s || (se(n), s = !0);
+    i(g) {
+      o || (D(i), o = !0);
     },
-    o(_) {
-      pe(n), s = !1;
+    o(g) {
+      z(i), o = !1;
     },
-    d(_) {
-      _ && Z(e), k[r].d(), l[73](null), l[74](null), o = !1, a();
+    d(g) {
+      g && G(e), c[n].d(), l[75](null), l[76](null), f = !1, a();
     }
   };
 }
-function er(l) {
+function Mn(l) {
   let e, t;
-  return e = new Qt({
+  return e = new _l({
     props: {
       folders: (
         /*normalizedHierarchy*/
@@ -1296,326 +1609,468 @@ function er(l) {
       ),
       checkboxes: (
         /*checkboxes*/
-        l[28]
+        l[29]
       ),
       toggleItem: (
         /*toggleItem*/
-        l[31]
+        l[32]
       ),
       toggleFolder: (
         /*toggleFolder*/
-        l[36]
+        l[37]
       ),
       toggleFolderSelection: (
         /*toggleFolderSelection*/
-        l[32]
+        l[33]
       ),
-      valueForItem: Ie,
-      valueForFolder: be,
-      labelForItem: oe
+      valueForItem: Fe,
+      valueForFolder: Ie,
+      labelForItem: x,
+      closePanel: (
+        /*closePanel*/
+        l[38]
+      )
     }
   }), {
     c() {
-      Gl(e.$$.fragment);
+      nt(e.$$.fragment);
     },
-    m(r, n) {
-      Ul(e, r, n), t = !0;
+    m(n, i) {
+      rt(e, n, i), t = !0;
     },
-    p(r, n) {
-      const s = {};
-      n[0] & /*normalizedHierarchy*/
-      8192 && (s.folders = /*normalizedHierarchy*/
-      r[13].folders || []), n[0] & /*normalizedHierarchy*/
-      8192 && (s.items = /*normalizedHierarchy*/
-      r[13].items || []), n[0] & /*expanded*/
-      512 && (s.expanded = /*expanded*/
-      r[9]), n[0] & /*selectedValue*/
-      16384 && (s.value = /*selectedValue*/
-      r[14]), n[0] & /*checkboxes*/
-      268435456 && (s.checkboxes = /*checkboxes*/
-      r[28]), e.$set(s);
+    p(n, i) {
+      const o = {};
+      i[0] & /*normalizedHierarchy*/
+      8192 && (o.folders = /*normalizedHierarchy*/
+      n[13].folders || []), i[0] & /*normalizedHierarchy*/
+      8192 && (o.items = /*normalizedHierarchy*/
+      n[13].items || []), i[0] & /*expanded*/
+      512 && (o.expanded = /*expanded*/
+      n[9]), i[0] & /*selectedValue*/
+      16384 && (o.value = /*selectedValue*/
+      n[14]), i[0] & /*checkboxes*/
+      536870912 && (o.checkboxes = /*checkboxes*/
+      n[29]), e.$set(o);
     },
-    i(r) {
-      t || (se(e.$$.fragment, r), t = !0);
+    i(n) {
+      t || (D(e.$$.fragment, n), t = !0);
     },
-    o(r) {
-      pe(e.$$.fragment, r), t = !1;
+    o(n) {
+      z(e.$$.fragment, n), t = !1;
     },
-    d(r) {
-      Ql(e, r);
+    d(n) {
+      it(e, n);
     }
   };
 }
-function tr(l) {
-  let e;
-  function t(s, o) {
+function Pn(l) {
+  let e, t, n, i;
+  const o = [Bn, Hn], f = [];
+  function a(r, c) {
     return (
       /*searchResults*/
-      s[12].length ? rr : lr
+      r[12].length ? 0 : 1
     );
   }
-  let r = t(l), n = r(l);
-  return {
+  return e = a(l), t = f[e] = o[e](l), {
     c() {
-      n.c(), e = tt();
+      t.c(), n = _t();
     },
-    m(s, o) {
-      n.m(s, o), q(s, e, o);
+    m(r, c) {
+      f[e].m(r, c), K(r, n, c), i = !0;
     },
-    p(s, o) {
-      r === (r = t(s)) && n ? n.p(s, o) : (n.d(1), n = r(s), n && (n.c(), n.m(e.parentNode, e)));
+    p(r, c) {
+      let p = e;
+      e = a(r), e === p ? f[e].p(r, c) : (ue(), z(f[p], 1, 1, () => {
+        f[p] = null;
+      }), ce(), t = f[e], t ? t.p(r, c) : (t = f[e] = o[e](r), t.c()), D(t, 1), t.m(n.parentNode, n));
     },
-    i: $e,
-    o: $e,
-    d(s) {
-      s && Z(e), n.d(s);
+    i(r) {
+      i || (D(t), i = !0);
+    },
+    o(r) {
+      z(t), i = !1;
+    },
+    d(r) {
+      r && G(n), f[e].d(r);
     }
   };
 }
-function lr(l) {
+function Hn(l) {
   let e, t;
   return {
     c() {
-      e = A("div"), t = ie(
+      e = Z("div"), t = _e(
         /*search_empty_label*/
         l[2]
-      ), u(e, "class", "hierarchy-search-empty svelte-8x1vbd");
+      ), m(e, "class", "hierarchy-search-empty svelte-8x1vbd");
     },
-    m(r, n) {
-      q(r, e, n), B(e, t);
+    m(n, i) {
+      K(n, e, i), B(e, t);
     },
-    p(r, n) {
-      n[0] & /*search_empty_label*/
-      4 && ve(
+    p(n, i) {
+      i[0] & /*search_empty_label*/
+      4 && Me(
         t,
         /*search_empty_label*/
-        r[2]
+        n[2]
       );
     },
-    d(r) {
-      r && Z(e);
+    i: ht,
+    o: ht,
+    d(n) {
+      n && G(e);
     }
   };
 }
-function rr(l) {
-  let e = [], t = /* @__PURE__ */ new Map(), r, n = Je(
+function Bn(l) {
+  let e = [], t = /* @__PURE__ */ new Map(), n, i, o = tt(
     /*searchResults*/
     l[12]
   );
-  const s = (o) => (
+  const f = (a) => (
     /*item*/
-    o[92].search_key
+    a[93].search_key
   );
-  for (let o = 0; o < n.length; o += 1) {
-    let a = Mt(l, n, o), d = s(a);
-    t.set(d, e[o] = Tt(d, a));
+  for (let a = 0; a < o.length; a += 1) {
+    let r = Gt(l, o, a), c = f(r);
+    t.set(c, e[a] = nl(c, r));
   }
   return {
     c() {
-      for (let o = 0; o < e.length; o += 1)
-        e[o].c();
-      r = tt();
-    },
-    m(o, a) {
-      for (let d = 0; d < e.length; d += 1)
-        e[d] && e[d].m(o, a);
-      q(o, r, a);
-    },
-    p(o, a) {
-      a[0] & /*searchResults, selectedValue, selectedLabelForItem, checkboxes, breadcrumbMode*/
-      805392384 | a[1] & /*toggleEntry*/
-      4 && (n = Je(
-        /*searchResults*/
-        o[12]
-      ), e = Yl(e, a, s, 1, o, n, t, r.parentNode, Kl, Tt, r, Mt));
-    },
-    d(o) {
-      o && Z(r);
       for (let a = 0; a < e.length; a += 1)
-        e[a].d(o);
+        e[a].c();
+      n = _t();
+    },
+    m(a, r) {
+      for (let c = 0; c < e.length; c += 1)
+        e[c] && e[c].m(a, r);
+      K(a, n, r), i = !0;
+    },
+    p(a, r) {
+      r[0] & /*searchResults, selectedValue, selectedLabelForItem, checkboxes, breadcrumbMode*/
+      1610698752 | r[1] & /*toggleEntry, closePanel*/
+      136 && (o = tt(
+        /*searchResults*/
+        a[12]
+      ), ue(), e = wn(e, r, f, 1, a, o, t, n.parentNode, kn, nl, n, Gt), ce());
+    },
+    i(a) {
+      if (!i) {
+        for (let r = 0; r < o.length; r += 1)
+          D(e[r]);
+        i = !0;
+      }
+    },
+    o(a) {
+      for (let r = 0; r < e.length; r += 1)
+        z(e[r]);
+      i = !1;
+    },
+    d(a) {
+      a && G(n);
+      for (let r = 0; r < e.length; r += 1)
+        e[r].d(a);
     }
   };
 }
-function Nt(l) {
+function xt(l) {
   let e;
   return {
     c() {
-      e = A("span"), e.innerHTML = '<svg viewBox="0 0 16 16"><path d="M3.5 8.3l3 3 6-6.6"></path></svg>', u(e, "class", "hierarchy-check"), u(e, "aria-hidden", "true"), K(
+      e = Z("span"), e.innerHTML = '<svg viewBox="0 0 16 16"><path d="M3.5 8.3l3 3 6-6.6"></path></svg>', m(e, "class", "hierarchy-check"), m(e, "aria-hidden", "true"), J(
         e,
         "hierarchy-check-on",
         /*selected*/
-        l[93]
-      ), K(
+        l[94]
+      ), J(
         e,
         "hierarchy-check-covered",
         /*covered*/
-        l[94] && !/*selected*/
-        l[93]
+        l[95] && !/*selected*/
+        l[94]
       );
     },
-    m(t, r) {
-      q(t, e, r);
+    m(t, n) {
+      K(t, e, n);
     },
-    p(t, r) {
-      r[0] & /*selectedValue, searchResults*/
-      20480 && K(
+    p(t, n) {
+      n[0] & /*selectedValue, searchResults*/
+      20480 && J(
         e,
         "hierarchy-check-on",
         /*selected*/
-        t[93]
-      ), r[0] & /*searchResults, selectedValue*/
-      20480 && K(
+        t[94]
+      ), n[0] & /*searchResults, selectedValue*/
+      20480 && J(
         e,
         "hierarchy-check-covered",
         /*covered*/
-        t[94] && !/*selected*/
-        t[93]
+        t[95] && !/*selected*/
+        t[94]
       );
     },
     d(t) {
-      t && Z(e);
+      t && G(e);
     }
   };
 }
-function nr(l) {
+function Ln(l) {
   let e, t;
   return {
     c() {
-      e = ge("path"), t = ge("path"), u(e, "d", "M5.25 2.75h6.05L15.75 7.2v10.05H5.25V2.75Z"), u(t, "d", "M11.25 2.95V7.3h4.3");
+      e = Se("path"), t = Se("path"), m(e, "d", "M5.25 2.75h6.05L15.75 7.2v10.05H5.25V2.75Z"), m(t, "d", "M11.25 2.95V7.3h4.3");
     },
-    m(r, n) {
-      q(r, e, n), q(r, t, n);
-    },
-    d(r) {
-      r && (Z(e), Z(t));
-    }
-  };
-}
-function ir(l) {
-  let e, t;
-  return {
-    c() {
-      e = ge("path"), t = ge("path"), u(e, "d", "M2.75 6.25h5.4l1.55 1.7h7.55c.55 0 1 .45 1 1v6.3c0 .55-.45 1-1 1H2.75c-.55 0-1-.45-1-1v-8c0-.55.45-1 1-1Z"), u(t, "d", "M2.25 7.95V5.6c0-.55.45-1 1-1h4.5l1.35 1.65");
-    },
-    m(r, n) {
-      q(r, e, n), q(r, t, n);
-    },
-    d(r) {
-      r && (Z(e), Z(t));
-    }
-  };
-}
-function sr(l) {
-  let e, t, r = oe(
-    /*item*/
-    l[92]
-  ) + "", n, s, o = (
-    /*item*/
-    l[92].search_path && Pt(l)
-  );
-  return {
-    c() {
-      e = A("span"), t = A("span"), n = ie(r), s = U(), o && o.c(), u(t, "class", "hierarchy-search-name svelte-8x1vbd"), u(e, "class", "hierarchy-search-label svelte-8x1vbd");
-    },
-    m(a, d) {
-      q(a, e, d), B(e, t), B(t, n), B(e, s), o && o.m(e, null);
-    },
-    p(a, d) {
-      d[0] & /*searchResults*/
-      4096 && r !== (r = oe(
-        /*item*/
-        a[92]
-      ) + "") && ve(n, r), /*item*/
-      a[92].search_path ? o ? o.p(a, d) : (o = Pt(a), o.c(), o.m(e, null)) : o && (o.d(1), o = null);
-    },
-    d(a) {
-      a && Z(e), o && o.d();
-    }
-  };
-}
-function or(l) {
-  let e, t = (
-    /*item*/
-    l[92].search_display + ""
-  ), r;
-  return {
-    c() {
-      e = A("span"), r = ie(t), u(e, "class", "hierarchy-search-label hierarchy-search-name svelte-8x1vbd");
-    },
-    m(n, s) {
-      q(n, e, s), B(e, r);
-    },
-    p(n, s) {
-      s[0] & /*searchResults*/
-      4096 && t !== (t = /*item*/
-      n[92].search_display + "") && ve(r, t);
+    m(n, i) {
+      K(n, e, i), K(n, t, i);
     },
     d(n) {
-      n && Z(e);
+      n && (G(e), G(t));
     }
   };
 }
-function Pt(l) {
-  let e, t, r = (
-    /*item*/
-    l[92].search_path + ""
-  ), n, s;
+function Cn(l) {
+  let e, t;
   return {
     c() {
-      e = A("span"), t = ie("["), n = ie(r), s = ie("]"), u(e, "class", "hierarchy-search-path svelte-8x1vbd");
+      e = Se("path"), t = Se("path"), m(e, "d", "M2.75 6.25h5.4l1.55 1.7h7.55c.55 0 1 .45 1 1v6.3c0 .55-.45 1-1 1H2.75c-.55 0-1-.45-1-1v-8c0-.55.45-1 1-1Z"), m(t, "d", "M2.25 7.95V5.6c0-.55.45-1 1-1h4.5l1.35 1.65");
     },
-    m(o, a) {
-      q(o, e, a), B(e, t), B(e, n), B(e, s);
+    m(n, i) {
+      K(n, e, i), K(n, t, i);
     },
-    p(o, a) {
-      a[0] & /*searchResults*/
-      4096 && r !== (r = /*item*/
-      o[92].search_path + "") && ve(n, r);
-    },
-    d(o) {
-      o && Z(e);
+    d(n) {
+      n && (G(e), G(t));
     }
   };
 }
-function Tt(l, e) {
-  let t, r, n, s, o, a, d, k, w, _, c, h = (
-    /*checkboxes*/
-    e[28] && Nt(e)
+function Dn(l) {
+  let e, t, n = x(
+    /*item*/
+    l[93]
+  ) + "", i, o, f, a, r = (
+    /*item*/
+    l[93].help_id && el(l)
+  ), c = (
+    /*item*/
+    l[93].search_path && tl(l)
   );
-  function F(b, p) {
+  return {
+    c() {
+      e = Z("span"), t = Z("span"), i = _e(n), o = X(), r && r.c(), f = X(), c && c.c(), m(t, "class", "hierarchy-search-name svelte-8x1vbd"), m(e, "class", "hierarchy-search-label svelte-8x1vbd");
+    },
+    m(p, g) {
+      K(p, e, g), B(e, t), B(t, i), B(e, o), r && r.m(e, null), B(e, f), c && c.m(e, null), a = !0;
+    },
+    p(p, g) {
+      (!a || g[0] & /*searchResults*/
+      4096) && n !== (n = x(
+        /*item*/
+        p[93]
+      ) + "") && Me(i, n), /*item*/
+      p[93].help_id ? r ? (r.p(p, g), g[0] & /*searchResults*/
+      4096 && D(r, 1)) : (r = el(p), r.c(), D(r, 1), r.m(e, f)) : r && (ue(), z(r, 1, 1, () => {
+        r = null;
+      }), ce()), /*item*/
+      p[93].search_path ? c ? c.p(p, g) : (c = tl(p), c.c(), c.m(e, null)) : c && (c.d(1), c = null);
+    },
+    i(p) {
+      a || (D(r), a = !0);
+    },
+    o(p) {
+      z(r), a = !1;
+    },
+    d(p) {
+      p && G(e), r && r.d(), c && c.d();
+    }
+  };
+}
+function Vn(l) {
+  let e, t, n = (
+    /*item*/
+    l[93].search_display + ""
+  ), i, o, f, a = (
+    /*item*/
+    l[93].help_id && ll(l)
+  );
+  return {
+    c() {
+      e = Z("span"), t = Z("span"), i = _e(n), o = X(), a && a.c(), m(e, "class", "hierarchy-search-label hierarchy-search-name svelte-8x1vbd");
+    },
+    m(r, c) {
+      K(r, e, c), B(e, t), B(t, i), B(e, o), a && a.m(e, null), f = !0;
+    },
+    p(r, c) {
+      (!f || c[0] & /*searchResults*/
+      4096) && n !== (n = /*item*/
+      r[93].search_display + "") && Me(i, n), /*item*/
+      r[93].help_id ? a ? (a.p(r, c), c[0] & /*searchResults*/
+      4096 && D(a, 1)) : (a = ll(r), a.c(), D(a, 1), a.m(e, null)) : a && (ue(), z(a, 1, 1, () => {
+        a = null;
+      }), ce());
+    },
+    i(r) {
+      f || (D(a), f = !0);
+    },
+    o(r) {
+      z(a), f = !1;
+    },
+    d(r) {
+      r && G(e), a && a.d();
+    }
+  };
+}
+function el(l) {
+  let e, t;
+  return e = new lt({
+    props: {
+      popup: (
+        /*item*/
+        l[93].help_id
+      ),
+      name: x(
+        /*item*/
+        l[93]
+      ),
+      closePanel: (
+        /*closePanel*/
+        l[38]
+      )
+    }
+  }), {
+    c() {
+      nt(e.$$.fragment);
+    },
+    m(n, i) {
+      rt(e, n, i), t = !0;
+    },
+    p(n, i) {
+      const o = {};
+      i[0] & /*searchResults*/
+      4096 && (o.popup = /*item*/
+      n[93].help_id), i[0] & /*searchResults*/
+      4096 && (o.name = x(
+        /*item*/
+        n[93]
+      )), e.$set(o);
+    },
+    i(n) {
+      t || (D(e.$$.fragment, n), t = !0);
+    },
+    o(n) {
+      z(e.$$.fragment, n), t = !1;
+    },
+    d(n) {
+      it(e, n);
+    }
+  };
+}
+function tl(l) {
+  let e, t, n = (
+    /*item*/
+    l[93].search_path + ""
+  ), i, o;
+  return {
+    c() {
+      e = Z("span"), t = _e("["), i = _e(n), o = _e("]"), m(e, "class", "hierarchy-search-path svelte-8x1vbd");
+    },
+    m(f, a) {
+      K(f, e, a), B(e, t), B(e, i), B(e, o);
+    },
+    p(f, a) {
+      a[0] & /*searchResults*/
+      4096 && n !== (n = /*item*/
+      f[93].search_path + "") && Me(i, n);
+    },
+    d(f) {
+      f && G(e);
+    }
+  };
+}
+function ll(l) {
+  let e, t;
+  return e = new lt({
+    props: {
+      popup: (
+        /*item*/
+        l[93].help_id
+      ),
+      name: x(
+        /*item*/
+        l[93]
+      ),
+      closePanel: (
+        /*closePanel*/
+        l[38]
+      )
+    }
+  }), {
+    c() {
+      nt(e.$$.fragment);
+    },
+    m(n, i) {
+      rt(e, n, i), t = !0;
+    },
+    p(n, i) {
+      const o = {};
+      i[0] & /*searchResults*/
+      4096 && (o.popup = /*item*/
+      n[93].help_id), i[0] & /*searchResults*/
+      4096 && (o.name = x(
+        /*item*/
+        n[93]
+      )), e.$set(o);
+    },
+    i(n) {
+      t || (D(e.$$.fragment, n), t = !0);
+    },
+    o(n) {
+      z(e.$$.fragment, n), t = !1;
+    },
+    d(n) {
+      it(e, n);
+    }
+  };
+}
+function nl(l, e) {
+  let t, n, i, o, f, a, r, c, p, g, h, d, b, C, T, w = (
+    /*checkboxes*/
+    e[29] && xt(e)
+  );
+  function L(S, _) {
     return (
       /*item*/
-      b[92].search_folder ? ir : nr
+      S[93].search_folder ? Cn : Ln
     );
   }
-  let C = F(e), M = C(e);
-  function I(b, p) {
+  let I = L(e), F = I(e);
+  const M = [Vn, Dn], u = [];
+  function v(S, _) {
     return (
       /*breadcrumbMode*/
-      b[16] ? or : sr
+      S[16] ? 0 : 1
     );
   }
-  let S = I(e), E = S(e);
-  function N() {
+  r = v(e), c = u[r] = M[r](e);
+  function j() {
     return (
       /*click_handler_1*/
-      e[71](
+      e[73](
         /*item*/
-        e[92],
+        e[93],
         /*covered*/
-        e[94]
+        e[95]
       )
     );
   }
-  function m(...b) {
+  function A(...S) {
     return (
       /*keydown_handler*/
-      e[72](
+      e[74](
         /*item*/
-        e[92],
+        e[93],
         /*covered*/
-        e[94],
-        ...b
+        e[95],
+        ...S
       )
     );
   }
@@ -1623,569 +2078,592 @@ function Tt(l, e) {
     key: l,
     first: null,
     c() {
-      t = A("div"), r = A("span"), n = U(), h && h.c(), s = U(), o = ge("svg"), M.c(), a = U(), E.c(), d = U(), u(r, "class", "hierarchy-search-spacer svelte-8x1vbd"), u(o, "class", "hierarchy-search-icon svelte-8x1vbd"), u(o, "viewBox", "0 0 20 20"), u(o, "aria-hidden", "true"), u(t, "class", "hierarchy-search-row svelte-8x1vbd"), u(t, "title", k = /*covered*/
-      e[94] && !/*selected*/
-      e[93] ? "Included by a selected folder" : (
+      t = Z("div"), n = Z("span"), i = X(), w && w.c(), o = X(), f = Se("svg"), F.c(), a = X(), c.c(), p = X(), m(n, "class", "hierarchy-search-spacer svelte-8x1vbd"), m(f, "class", "hierarchy-search-icon svelte-8x1vbd"), m(f, "viewBox", "0 0 20 20"), m(f, "aria-hidden", "true"), m(t, "class", "hierarchy-search-row svelte-8x1vbd"), m(t, "title", g = /*covered*/
+      e[95] && !/*selected*/
+      e[94] ? "Included by a selected folder" : (
         /*item*/
-        e[92].search_display || /*selectedLabelForItem*/
-        e[29](
+        e[93].search_display || /*selectedLabelForItem*/
+        e[30](
           /*item*/
-          e[92]
+          e[93]
         )
-      )), u(t, "role", "button"), u(t, "tabindex", "0"), u(t, "aria-pressed", w = /*selected*/
-      e[93]), K(
+      )), m(t, "role", "button"), m(t, "tabindex", "0"), m(t, "aria-pressed", h = /*selected*/
+      e[94]), m(t, "aria-label", d = /*item*/
+      e[93].help_id ? (
+        /*item*/
+        e[93].search_display
+      ) : void 0), J(
         t,
         "hierarchy-search-row-check",
         /*checkboxes*/
-        e[28]
-      ), K(
+        e[29]
+      ), J(
         t,
         "hierarchy-search-row-selected",
         /*selected*/
-        e[93]
-      ), K(
+        e[94]
+      ), J(
         t,
         "hierarchy-search-row-covered",
         /*covered*/
-        e[94] && !/*selected*/
-        e[93]
+        e[95] && !/*selected*/
+        e[94]
       ), this.first = t;
     },
-    m(b, p) {
-      q(b, t, p), B(t, r), B(t, n), h && h.m(t, null), B(t, s), B(t, o), M.m(o, null), B(t, a), E.m(t, null), B(t, d), _ || (c = [
-        W(t, "click", N),
-        W(t, "keydown", m)
-      ], _ = !0);
+    m(S, _) {
+      K(S, t, _), B(t, n), B(t, i), w && w.m(t, null), B(t, o), B(t, f), F.m(f, null), B(t, a), u[r].m(t, null), B(t, p), b = !0, C || (T = [
+        U(t, "click", j),
+        U(t, "keydown", A)
+      ], C = !0);
     },
-    p(b, p) {
-      e = b, /*checkboxes*/
-      e[28] ? h ? h.p(e, p) : (h = Nt(e), h.c(), h.m(t, s)) : h && (h.d(1), h = null), C !== (C = F(e)) && (M.d(1), M = C(e), M && (M.c(), M.m(o, null))), S === (S = I(e)) && E ? E.p(e, p) : (E.d(1), E = S(e), E && (E.c(), E.m(t, d))), p[0] & /*searchResults, selectedValue*/
-      20480 && k !== (k = /*covered*/
-      e[94] && !/*selected*/
-      e[93] ? "Included by a selected folder" : (
+    p(S, _) {
+      e = S, /*checkboxes*/
+      e[29] ? w ? w.p(e, _) : (w = xt(e), w.c(), w.m(t, o)) : w && (w.d(1), w = null), I !== (I = L(e)) && (F.d(1), F = I(e), F && (F.c(), F.m(f, null)));
+      let H = r;
+      r = v(e), r === H ? u[r].p(e, _) : (ue(), z(u[H], 1, 1, () => {
+        u[H] = null;
+      }), ce(), c = u[r], c ? c.p(e, _) : (c = u[r] = M[r](e), c.c()), D(c, 1), c.m(t, p)), (!b || _[0] & /*searchResults, selectedValue*/
+      20480 && g !== (g = /*covered*/
+      e[95] && !/*selected*/
+      e[94] ? "Included by a selected folder" : (
         /*item*/
-        e[92].search_display || /*selectedLabelForItem*/
-        e[29](
+        e[93].search_display || /*selectedLabelForItem*/
+        e[30](
           /*item*/
-          e[92]
+          e[93]
         )
-      )) && u(t, "title", k), p[0] & /*selectedValue, searchResults*/
-      20480 && w !== (w = /*selected*/
-      e[93]) && u(t, "aria-pressed", w), p[0] & /*checkboxes*/
-      268435456 && K(
+      ))) && m(t, "title", g), (!b || _[0] & /*selectedValue, searchResults*/
+      20480 && h !== (h = /*selected*/
+      e[94])) && m(t, "aria-pressed", h), (!b || _[0] & /*searchResults*/
+      4096 && d !== (d = /*item*/
+      e[93].help_id ? (
+        /*item*/
+        e[93].search_display
+      ) : void 0)) && m(t, "aria-label", d), (!b || _[0] & /*checkboxes*/
+      536870912) && J(
         t,
         "hierarchy-search-row-check",
         /*checkboxes*/
-        e[28]
-      ), p[0] & /*selectedValue, searchResults*/
-      20480 && K(
+        e[29]
+      ), (!b || _[0] & /*selectedValue, searchResults*/
+      20480) && J(
         t,
         "hierarchy-search-row-selected",
         /*selected*/
-        e[93]
-      ), p[0] & /*searchResults, selectedValue*/
-      20480 && K(
+        e[94]
+      ), (!b || _[0] & /*searchResults, selectedValue*/
+      20480) && J(
         t,
         "hierarchy-search-row-covered",
         /*covered*/
-        e[94] && !/*selected*/
-        e[93]
+        e[95] && !/*selected*/
+        e[94]
       );
     },
-    d(b) {
-      b && Z(t), h && h.d(), M.d(), E.d(), _ = !1, rt(c);
+    i(S) {
+      b || (D(c), b = !0);
+    },
+    o(S) {
+      z(c), b = !1;
+    },
+    d(S) {
+      S && G(t), w && w.d(), F.d(), u[r].d(), C = !1, mt(T);
     }
   };
 }
-function At(l) {
+function il(l) {
   let e, t;
   return {
     c() {
-      e = A("div"), t = ie(
+      e = Z("div"), t = _e(
         /*info*/
         l[5]
-      ), u(e, "class", "hierarchy-selector-info svelte-8x1vbd");
+      ), m(e, "class", "hierarchy-selector-info svelte-8x1vbd");
     },
-    m(r, n) {
-      q(r, e, n), B(e, t);
+    m(n, i) {
+      K(n, e, i), B(e, t);
     },
-    p(r, n) {
-      n[0] & /*info*/
-      32 && ve(
+    p(n, i) {
+      i[0] & /*info*/
+      32 && Me(
         t,
         /*info*/
-        r[5]
+        n[5]
       );
     },
-    d(r) {
-      r && Z(e);
+    d(n) {
+      n && G(e);
     }
   };
 }
-function ar(l) {
-  let e, t, r = (
+function En(l) {
+  let e, t, n = (
     /*visible*/
-    l[1] && Lt(l)
+    l[1] && Qt(l)
   );
   return {
     c() {
-      r && r.c(), e = tt();
+      n && n.c(), e = _t();
     },
-    m(n, s) {
-      r && r.m(n, s), q(n, e, s), t = !0;
+    m(i, o) {
+      n && n.m(i, o), K(i, e, o), t = !0;
     },
-    p(n, s) {
+    p(i, o) {
       /*visible*/
-      n[1] ? r ? (r.p(n, s), s[0] & /*visible*/
-      2 && se(r, 1)) : (r = Lt(n), r.c(), se(r, 1), r.m(e.parentNode, e)) : r && (lt(), pe(r, 1, 1, () => {
-        r = null;
-      }), et());
+      i[1] ? n ? (n.p(i, o), o[0] & /*visible*/
+      2 && D(n, 1)) : (n = Qt(i), n.c(), D(n, 1), n.m(e.parentNode, e)) : n && (ue(), z(n, 1, 1, () => {
+        n = null;
+      }), ce());
     },
-    i(n) {
-      t || (se(r), t = !0);
+    i(i) {
+      t || (D(n), t = !0);
     },
-    o(n) {
-      pe(r), t = !1;
+    o(i) {
+      z(n), t = !1;
     },
-    d(n) {
-      n && Z(e), r && r.d(n);
+    d(i) {
+      i && G(e), n && n.d(i);
     }
   };
 }
-const Ge = 28, Ve = 8, Ke = 6, Ce = 8;
-function Ye(l) {
+const Xe = 28, Te = 8, Ye = 6, qe = 8;
+function ft(l) {
   return Array.isArray(l) ? l.map((e) => String(e)) : l == null || l === "" ? [] : [String(l)];
 }
-function cr(l, e) {
+function An(l, e) {
   const t = {
     folders: (l == null ? void 0 : l.folders) || [],
     items: (l == null ? void 0 : l.items) || []
   };
   return e ? {
-    folders: Jt(t.folders),
-    items: Ut(t.items)
-  } : Wt(t);
+    folders: pl(t.folders),
+    items: bl(t.items)
+  } : ml(t);
 }
-function Wt(l) {
+function ml(l) {
   return {
     ...l,
-    folders: (l.folders || []).map((e) => Wt(e)),
+    folders: (l.folders || []).map((e) => ml(e)),
     items: (l.items || []).map((e) => ({ ...e }))
   };
 }
-function Jt(l) {
+function pl(l) {
   return l.map((e) => ({
     ...e,
-    folders: Jt(e.folders || []),
-    items: Ut(e.items || [])
-  })).sort((e, t) => Ne(e).localeCompare(Ne(t), void 0, { sensitivity: "base" }));
+    folders: pl(e.folders || []),
+    items: bl(e.items || [])
+  })).sort((e, t) => ze(e).localeCompare(ze(t), void 0, { sensitivity: "base" }));
 }
-function Ut(l) {
-  return l.map((e) => ({ ...e })).sort((e, t) => oe(e).localeCompare(oe(t), void 0, { sensitivity: "base" }));
+function bl(l) {
+  return l.map((e) => ({ ...e })).sort((e, t) => x(e).localeCompare(x(t), void 0, { sensitivity: "base" }));
 }
-function Ne(l) {
+function ze(l) {
   return String(l.name || l.path || "");
 }
-function oe(l) {
+function x(l) {
   return String(l.name || l.path || l.value || "");
 }
-function Ie(l) {
+function Fe(l) {
   return String(l.value || l.path || l.name || "");
 }
-function be(l) {
+function Ie(l) {
   return l.value === void 0 || l.value === null ? "" : String(l.value);
 }
-function hr(l) {
+function Nn(l) {
   const e = {}, t = /* @__PURE__ */ new Set();
-  function r(s, o) {
-    e[s] || (e[s] = []), e[s].push(o);
+  function n(o, f) {
+    e[o] || (e[o] = []), e[o].push(f);
   }
-  function n(s, o) {
-    for (const a of s.items || []) r(Ie(a), o);
-    for (const a of s.folders || []) {
-      const d = be(a);
-      d && (r(d, o), t.add(d)), n(a, d ? [...o, d] : o);
+  function i(o, f) {
+    for (const a of o.items || []) n(Fe(a), f);
+    for (const a of o.folders || []) {
+      const r = Ie(a);
+      r && (n(r, f), t.add(r)), i(a, r ? [...f, r] : f);
     }
   }
-  return n(l, []), {
+  return i(l, []), {
     ancestorsByValue: e,
     folderValues: t
   };
 }
-function Xt(l, e) {
+function gl(l, e) {
   return l.search_ancestors.some((t) => e.includes(t));
 }
-function zt(l, e = "") {
+function rl(l, e = "") {
   const t = String(l.path || "");
   if (t) return t;
-  const r = Ne(l);
-  return e && r ? `${e}/${r}` : r;
+  const n = ze(l);
+  return e && n ? `${e}/${n}` : n;
 }
-function Rt(l, e = "") {
+function sl(l, e = "") {
   const t = String(l.path || "");
   if (t) return t;
-  const r = oe(l);
-  return e && r ? `${e}/${r}` : r;
+  const n = x(l);
+  return e && n ? `${e}/${n}` : n;
 }
-function ur(l) {
+function Tn(l) {
   return String(l || "").split("/").map((e) => e.trim()).filter(Boolean);
 }
-function fr(l, e) {
+function qn(l, e) {
   return l.map((t) => {
-    const r = String(t.search_name || oe(t)), n = String(t.search_path || ""), s = String(t.search_text || r), o = String(t.search_display || r);
+    const n = String(t.search_name || x(t)), i = String(t.search_path || ""), o = String(t.search_text || n), f = String(t.search_display || n);
     return {
       item: t,
-      index: s.toLowerCase().indexOf(e),
-      name: o,
-      path: n
+      index: o.toLowerCase().indexOf(e),
+      name: f,
+      path: i
     };
-  }).filter((t) => t.index > -1).sort((t, r) => t.index - r.index || t.name.localeCompare(r.name, void 0, { sensitivity: "base" }) || t.path.localeCompare(r.path, void 0, { sensitivity: "base" })).map((t) => t.item);
+  }).filter((t) => t.index > -1).sort((t, n) => t.index - n.index || t.name.localeCompare(n.name, void 0, { sensitivity: "base" }) || t.path.localeCompare(n.path, void 0, { sensitivity: "base" })).map((t) => t.item);
 }
-function dr(l) {
+function zn(l) {
   return l.replace(/\\/g, "/").replace(/\.[^/.]+$/, "");
 }
-function _r(l) {
+function jn(l) {
   return document.body.appendChild(l), {
     destroy() {
       l.remove();
     }
   };
 }
-function mr(l, e, t) {
-  let r, n, s, o, a, d, k, w, _, c, h, F, C, M, I, { elem_id: S = "" } = e, { elem_classes: E = [] } = e, { visible: N = !0 } = e, { value: m = [] } = e, { hierarchy: b = { folders: [], items: [] } } = e, { height: p = 10 } = e, { display_mode: P = "file" } = e, { breadcrumb_separator: z = " " } = e, { sort_hierarchy: f = !0 } = e, { search_empty_label: y = "No matches" } = e, { show_placeholder: L = !1 } = e, { label: Me = "Hierarchy Selector" } = e, { info: it = void 0 } = e, { show_label: st = !0 } = e, { container: Ue = !0 } = e, { scale: Pe = null } = e, { min_width: Te = void 0 } = e, { interactive: te = !0 } = e, { gradio: D } = e, ke, He, fe, ye, Le, we = !1, Fe = !1, de = /* @__PURE__ */ new Set(), X = "", _e = null, Be = null, ot = {}, at = {}, Ae = /* @__PURE__ */ new Set(), ct = "";
-  const Yt = `hierarchy-selector-${Math.random().toString(36).slice(2)}`;
-  function $t(i) {
-    return Re(i);
+function On(l, e, t) {
+  let n, i, o, f, a, r, c, p, g, h, d, b, C, T, w, { elem_id: L = "" } = e, { elem_classes: I = [] } = e, { visible: F = !0 } = e, { value: M = [] } = e, { hierarchy: u = { folders: [], items: [] } } = e, { height: v = 10 } = e, { display_mode: j = "file" } = e, { breadcrumb_separator: A = " " } = e, { sort_hierarchy: S = !0 } = e, { search_empty_label: _ = "No matches" } = e, { show_placeholder: H = !1 } = e, { label: q = "Hierarchy Selector" } = e, { info: De = void 0 } = e, { show_label: bt = !0 } = e, { container: st = !0 } = e, { scale: je = null } = e, { min_width: Oe = void 0 } = e, { interactive: fe = !0 } = e, { gradio: V } = e, Pe, Ve, ve, He, Ee, Be = !1, Le = !1, ke = /* @__PURE__ */ new Set(), ee = "", ye = null, Ae = null, gt = {}, ot = {}, vt = {}, Re = /* @__PURE__ */ new Set(), kt = "";
+  const vl = `hierarchy-selector-${Math.random().toString(36).slice(2)}`;
+  function kl(s) {
+    return Ge(s);
   }
-  function xt(i, g, H) {
-    const V = {};
-    function G(Y, $ = "") {
-      for (const Q of Y.items || []) V[Ie(Q)] = Re(Q, $);
-      for (const Q of Y.folders || []) {
-        const O = zt(Q, $);
-        be(Q) && (V[be(Q)] = ze(O)), G(Q, O);
+  function yl(s, y, P) {
+    const E = /* @__PURE__ */ Object.create(null), W = /* @__PURE__ */ Object.create(null);
+    function te(le, re = "") {
+      for (const N of le.items || [])
+        E[Fe(N)] = Ge(N, re), N.help_id && (W[Fe(N)] = N.help_id);
+      for (const N of le.folders || []) {
+        const $ = rl(N, re);
+        Ie(N) && (E[Ie(N)] = Ze($)), te(N, $);
       }
     }
-    return G(i), V;
+    return te(s), { itemLabels: E, itemHelp: W };
   }
-  function el(i, g) {
-    const H = at[i];
-    return !!H && H.every((V) => V.some((G) => g.has(G)));
+  function wl(s, y) {
+    const P = vt[s];
+    return !!P && P.every((E) => E.some((W) => y.has(W)));
   }
-  function tl(i) {
-    const g = new Set(i);
-    return i.filter((H) => !el(H, g));
+  function Fl(s) {
+    const y = new Set(s);
+    return s.filter((P) => !wl(P, y));
   }
-  function ll(i) {
-    const g = ur(i);
-    return g.length ? g.join(z) : String(i || "");
+  function Il(s) {
+    const y = Tn(s);
+    return y.length ? y.join(A) : String(s || "");
   }
-  function ze(i) {
-    return s ? ll(i) : i;
+  function Ze(s) {
+    return o ? Il(s) : s;
   }
-  function Re(i, g = "") {
-    return ze(Rt(i, g) || String(i.value || ""));
+  function Ge(s, y = "") {
+    return Ze(sl(s, y) || String(s.value || ""));
   }
-  function rl(i, g = "") {
-    return s ? Re(i, g) : oe(i);
+  function Sl(s, y = "") {
+    return o ? Ge(s, y) : x(s);
   }
-  function nl(i, g, H) {
-    const V = [];
-    function G(Y, $ = "", Q = []) {
-      for (const O of Y.items || []) {
-        const x = Rt(O, $), ce = x.lastIndexOf("/"), Hl = ce > -1 ? x.slice(0, ce) : $;
-        V.push({
-          ...O,
-          search_key: `i:${Ie(O)}`,
-          search_ancestors: Q,
-          search_name: oe(O),
-          search_path: Hl,
-          search_text: rl(O, $),
-          search_display: Re(O, $)
+  function Ml(s, y, P) {
+    const E = [];
+    function W(te, le = "", re = []) {
+      for (const N of te.items || []) {
+        const $ = sl(N, le), pe = $.lastIndexOf("/"), We = pe > -1 ? $.slice(0, pe) : le;
+        E.push({
+          ...N,
+          search_key: `i:${Fe(N)}`,
+          search_ancestors: re,
+          search_name: x(N),
+          search_path: We,
+          search_text: Sl(N, le),
+          search_display: Ge(N, le)
         });
       }
-      for (const O of Y.folders || []) {
-        const x = zt(O, $), ce = be(O);
-        ce && V.push({
-          ...O,
+      for (const N of te.folders || []) {
+        const $ = rl(N, le), pe = Ie(N);
+        pe && E.push({
+          ...N,
           search_folder: !0,
-          search_key: `f:${x}`,
-          search_ancestors: Q,
-          search_name: Ne(O),
-          search_path: $,
-          search_text: s ? ze(x) : Ne(O),
-          search_display: ze(x)
-        }), G(O, x, ce ? [...Q, ce] : Q);
+          search_key: `f:${$}`,
+          search_ancestors: re,
+          search_name: ze(N),
+          search_path: le,
+          search_text: o ? Ze($) : ze(N),
+          search_display: Ze($)
+        }), W(N, $, pe ? [...re, pe] : re);
       }
     }
-    return G(i), V;
+    return W(s), E;
   }
-  function il(i) {
-    return ot[i] || dr(i);
+  function Pl(s) {
+    return gt[s] || zn(s);
   }
-  function me(i, g = "change", H = void 0) {
-    var V, G, Y;
-    t(44, m = Ye(i)), (V = D == null ? void 0 : D.dispatch) == null || V.call(D, "input"), g === "select" && ((G = D == null ? void 0 : D.dispatch) == null || G.call(D, "select", H)), (Y = D == null ? void 0 : D.dispatch) == null || Y.call(D, "change"), Oe().then(ae);
+  function we(s, y = "change", P = void 0) {
+    var E, W, te;
+    t(46, M = ft(s)), (E = V == null ? void 0 : V.dispatch) == null || E.call(V, "input"), y === "select" && ((W = V == null ? void 0 : V.dispatch) == null || W.call(V, "select", P)), (te = V == null ? void 0 : V.dispatch) == null || te.call(V, "change"), Ue().then(me);
   }
-  function ht(i, g = !1) {
-    if (!te) return;
-    const H = Ie(i);
-    r.includes(H) ? me(r.filter((V) => V !== H), "select", { value: H, selected: !1 }) : g || me([...r, H], "select", { value: H, selected: !0 });
+  function yt(s, y = !1) {
+    if (!fe) return;
+    const P = Fe(s);
+    n.includes(P) ? we(n.filter((E) => E !== P), "select", { value: P, selected: !1 }) : y || we([...n, P], "select", { value: P, selected: !0 });
   }
-  function ut(i, g = !1) {
-    if (!te) return;
-    const H = be(i);
-    r.includes(H) ? me(r.filter((V) => V !== H), "select", { value: H, selected: !1 }) : g || me(tl([...r, H]), "select", { value: H, selected: !0 });
+  function wt(s, y = !1) {
+    if (!fe) return;
+    const P = Ie(s);
+    n.includes(P) ? we(n.filter((E) => E !== P), "select", { value: P, selected: !1 }) : y || we(Fl([...n, P]), "select", { value: P, selected: !0 });
   }
-  function Ze(i, g) {
-    i.search_folder ? ut(i, g) : ht(i, g);
+  function Ke(s, y) {
+    s.search_folder ? wt(s, y) : yt(s, y);
   }
-  function Xe(i) {
-    if (!te) return;
-    const g = r.filter((H, V) => V !== i);
-    me(g, "select", {
-      value: r[i],
+  function at(s) {
+    if (!fe) return;
+    const y = n.filter((P, E) => E !== s);
+    we(y, "select", {
+      value: n[s],
       selected: !1
     });
   }
-  function sl() {
-    if (!te || r.length === 0) return;
-    const i = r;
-    t(10, X = ""), me([], "select", { value: i, selected: !1 });
+  function Hl() {
+    if (!fe || n.length === 0) return;
+    const s = n;
+    t(10, ee = ""), we([], "select", { value: s, selected: !1 });
   }
-  function ol(i) {
-    de.has(i) ? de.delete(i) : de.add(i), t(9, de = new Set(de)), Oe().then(ae);
+  function Bl(s) {
+    ke.has(s) ? ke.delete(s) : ke.add(s), t(9, ke = new Set(ke)), Ue().then(me);
   }
-  function ae() {
-    if (!He || !we) return;
-    const i = He.getBoundingClientRect(), g = Math.max(Ge + Ve, Le ? Math.ceil(Le.scrollHeight + Ve) : Ge + Ve), H = h ? g : C, V = i.top - Ce - Ke, G = window.innerHeight - i.bottom - Ce - Ke, Y = V < H && G > V, $ = Math.max(Ge + Ve, Y ? G : V), Q = Math.min(H, $), O = Y ? i.bottom + Ke : Math.max(Ce, i.top - Q - Ke), x = Math.max(Ce, i.left), ce = Math.max(240, Math.min(i.width, window.innerWidth - x - Ce));
-    t(24, ct = `top:${Math.round(O)}px;left:${Math.round(x)}px;width:${Math.round(ce)}px;height:${Math.round(Q)}px;`);
+  function me() {
+    var We;
+    if (!Ve || !Be) return;
+    const s = Ve.getBoundingClientRect(), y = Math.max(Xe + Te, Ee ? Math.ceil(Ee.scrollHeight + Te) : Xe + Te), P = d ? y : C, E = s.top - qe - Ye, W = window.innerHeight - s.bottom - qe - Ye, te = W > E && (((We = i.folders[0]) == null ? void 0 : We.section) || E < P), le = Math.max(Xe + Te, te ? W : E), re = Math.min(P, le), N = te ? s.bottom + Ye : Math.max(qe, s.top - re - Ye), $ = Math.max(qe, s.left), pe = Math.max(240, Math.min(s.width, window.innerWidth - $ - qe));
+    t(25, kt = `top:${Math.round(N)}px;left:${Math.round($)}px;width:${Math.round(pe)}px;height:${Math.round(re)}px;`);
   }
-  function qe() {
-    var g;
-    if (!te) return;
-    const i = Fe;
-    t(8, we = !0), t(56, Fe = !0), i || (g = D == null ? void 0 : D.dispatch) == null || g.call(D, "focus"), Oe().then(() => {
-      fe == null || fe.focus(), ae();
+  function Qe() {
+    var y;
+    if (!fe) return;
+    const s = Le;
+    t(8, Be = !0), t(58, Le = !0), s || (y = V == null ? void 0 : V.dispatch) == null || y.call(V, "focus"), Ue().then(() => {
+      ve == null || ve.focus(), me();
     });
   }
-  function ft() {
-    var i;
-    !we && !Fe || (t(8, we = !1), t(56, Fe = !1), t(10, X = ""), (i = D == null ? void 0 : D.dispatch) == null || i.call(D, "blur"));
+  function ct() {
+    var s;
+    !Be && !Le || (t(8, Be = !1), t(58, Le = !1), t(10, ee = ""), (s = V == null ? void 0 : V.dispatch) == null || s.call(V, "blur"));
   }
-  function al() {
-    qe();
+  function Ll() {
+    Qe();
   }
-  function cl(i) {
-    t(10, X = i.currentTarget.value), qe();
+  function Cl(s) {
+    t(10, ee = s.currentTarget.value), Qe();
   }
-  function hl(i) {
-    var g, H, V, G;
-    !te || i.target === fe || (H = (g = i.target).closest) != null && H.call(g, "button") || (G = (V = i.target).closest) != null && G.call(V, ".hierarchy-selector-chip") || (i.preventDefault(), qe());
+  function Dl(s) {
+    var y, P, E, W;
+    !fe || s.target === ve || (P = (y = s.target).closest) != null && P.call(y, "button") || (W = (E = s.target).closest) != null && W.call(E, ".hierarchy-selector-chip") || (s.preventDefault(), Qe());
   }
-  function dt(i) {
-    ke != null && ke.contains(i.target) || ye != null && ye.contains(i.target) || ft();
+  function Ft(s) {
+    Pe != null && Pe.contains(s.target) || He != null && He.contains(s.target) || ct();
   }
-  function _t(i, g) {
-    var H;
-    te && (t(22, _e = i), (H = g.dataTransfer) == null || H.setData("text/plain", String(i)), g.dataTransfer && (g.dataTransfer.effectAllowed = "move"));
+  function It(s, y) {
+    var P;
+    fe && (t(22, ye = s), (P = y.dataTransfer) == null || P.setData("text/plain", String(s)), y.dataTransfer && (y.dataTransfer.effectAllowed = "move"));
   }
-  function ul() {
-    t(22, _e = null), t(23, Be = null);
+  function Vl() {
+    t(22, ye = null), t(23, Ae = null);
   }
-  function mt(i, g) {
-    if (g.preventDefault(), _e === null || _e === i) return;
-    const H = [...r], [V] = H.splice(_e, 1);
-    H.splice(i, 0, V), t(22, _e = null), t(23, Be = null), me(H);
+  function St(s, y) {
+    if (y.preventDefault(), ye === null || ye === s) return;
+    const P = [...n], [E] = P.splice(ye, 1);
+    P.splice(s, 0, E), t(22, ye = null), t(23, Ae = null), we(P);
   }
-  function fl(i) {
-    i.key === "Escape" ? (i.preventDefault(), X ? t(10, X = "") : ft()) : i.key === "Enter" && k && w.length ? (i.preventDefault(), Ze(w[0], Xt(w[0], r))) : i.key === "ArrowDown" ? (i.preventDefault(), qe()) : i.key === "Backspace" && !X && r.length && Xe(r.length - 1);
+  function El(s) {
+    s.key === "Escape" ? (s.preventDefault(), ee ? t(10, ee = "") : ct()) : s.key === "Enter" && c && p.length ? (s.preventDefault(), Ke(p[0], gl(p[0], n))) : s.key === "ArrowDown" ? (s.preventDefault(), Qe()) : s.key === "Backspace" && !ee && n.length && at(n.length - 1);
   }
-  function dl() {
-    return Ye(m);
+  function Al() {
+    return ft(M);
   }
-  xl(() => {
-    document.addEventListener("pointerdown", dt, !0), window.addEventListener("resize", ae), window.addEventListener("scroll", ae, !0);
-  }), $l(() => {
-    document.removeEventListener("pointerdown", dt, !0), window.removeEventListener("resize", ae), window.removeEventListener("scroll", ae, !0);
+  Sn(() => {
+    document.addEventListener("pointerdown", Ft, !0), window.addEventListener("resize", me), window.addEventListener("scroll", me, !0);
+  }), In(() => {
+    document.removeEventListener("pointerdown", Ft, !0), window.removeEventListener("resize", me), window.removeEventListener("scroll", me, !0);
   });
-  const _l = (i) => Xe(i), ml = (i, g) => _t(i, g), bl = (i, g) => {
-    g.preventDefault(), t(23, Be = i);
-  }, gl = () => t(23, Be = null), pl = (i, g) => mt(i, g);
-  function vl(i) {
-    De[i ? "unshift" : "push"](() => {
-      fe = i, t(19, fe);
+  const Nl = (s) => at(s), Tl = (s, y) => It(s, y), ql = (s, y) => {
+    y.preventDefault(), t(23, Ae = s);
+  }, zl = () => t(23, Ae = null), jl = (s, y) => St(s, y);
+  function Ol(s) {
+    Ne[s ? "unshift" : "push"](() => {
+      ve = s, t(19, ve);
     });
   }
-  function kl() {
-    X = this.value, t(10, X);
+  function Rl() {
+    ee = this.value, t(10, ee);
   }
-  function yl(i) {
-    De[i ? "unshift" : "push"](() => {
-      He = i, t(18, He);
+  function Zl(s) {
+    Ne[s ? "unshift" : "push"](() => {
+      Ve = s, t(18, Ve);
     });
   }
-  const wl = (i, g) => Ze(i, g), Fl = (i, g, H) => {
-    (H.key === "Enter" || H.key === " ") && (H.preventDefault(), Ze(i, g));
+  const Gl = (s, y) => Ke(s, y), Kl = (s, y, P) => {
+    (P.key === "Enter" || P.key === " ") && (P.preventDefault(), Ke(s, y));
   };
-  function Il(i) {
-    De[i ? "unshift" : "push"](() => {
-      Le = i, t(21, Le);
+  function Ql(s) {
+    Ne[s ? "unshift" : "push"](() => {
+      Ee = s, t(21, Ee);
     });
   }
-  function Sl(i) {
-    De[i ? "unshift" : "push"](() => {
-      ye = i, t(20, ye);
+  function Wl(s) {
+    Ne[s ? "unshift" : "push"](() => {
+      He = s, t(20, He);
     });
   }
-  function Ml(i) {
-    De[i ? "unshift" : "push"](() => {
-      ke = i, t(17, ke);
+  function Jl(s) {
+    Ne[s ? "unshift" : "push"](() => {
+      Pe = s, t(17, Pe);
     });
   }
-  return l.$$set = (i) => {
-    "elem_id" in i && t(0, S = i.elem_id), "elem_classes" in i && t(45, E = i.elem_classes), "visible" in i && t(1, N = i.visible), "value" in i && t(44, m = i.value), "hierarchy" in i && t(46, b = i.hierarchy), "height" in i && t(47, p = i.height), "display_mode" in i && t(48, P = i.display_mode), "breadcrumb_separator" in i && t(49, z = i.breadcrumb_separator), "sort_hierarchy" in i && t(50, f = i.sort_hierarchy), "search_empty_label" in i && t(2, y = i.search_empty_label), "show_placeholder" in i && t(3, L = i.show_placeholder), "label" in i && t(4, Me = i.label), "info" in i && t(5, it = i.info), "show_label" in i && t(6, st = i.show_label), "container" in i && t(51, Ue = i.container), "scale" in i && t(52, Pe = i.scale), "min_width" in i && t(53, Te = i.min_width), "interactive" in i && t(7, te = i.interactive), "gradio" in i && t(54, D = i.gradio);
+  return l.$$set = (s) => {
+    "elem_id" in s && t(0, L = s.elem_id), "elem_classes" in s && t(47, I = s.elem_classes), "visible" in s && t(1, F = s.visible), "value" in s && t(46, M = s.value), "hierarchy" in s && t(48, u = s.hierarchy), "height" in s && t(49, v = s.height), "display_mode" in s && t(50, j = s.display_mode), "breadcrumb_separator" in s && t(51, A = s.breadcrumb_separator), "sort_hierarchy" in s && t(52, S = s.sort_hierarchy), "search_empty_label" in s && t(2, _ = s.search_empty_label), "show_placeholder" in s && t(3, H = s.show_placeholder), "label" in s && t(4, q = s.label), "info" in s && t(5, De = s.info), "show_label" in s && t(6, bt = s.show_label), "container" in s && t(53, st = s.container), "scale" in s && t(54, je = s.scale), "min_width" in s && t(55, Oe = s.min_width), "interactive" in s && t(7, fe = s.interactive), "gradio" in s && t(56, V = s.gradio);
   }, l.$$.update = () => {
     l.$$.dirty[1] & /*value*/
-    8192 && t(14, r = Ye(m)), l.$$.dirty[1] & /*hierarchy, sort_hierarchy*/
-    557056 && t(13, n = cr(b, f)), l.$$.dirty[1] & /*display_mode*/
-    131072 && t(16, s = P === "breadcrumb"), l.$$.dirty[0] & /*normalizedHierarchy, breadcrumbMode*/
+    32768 && t(14, n = ft(M)), l.$$.dirty[1] & /*hierarchy, sort_hierarchy*/
+    2228224 && t(13, i = An(u, S)), l.$$.dirty[1] & /*display_mode*/
+    524288 && t(16, o = j === "breadcrumb"), l.$$.dirty[0] & /*normalizedHierarchy, breadcrumbMode*/
     73728 | l.$$.dirty[1] & /*breadcrumb_separator*/
-    262144 && (ot = xt(n)), l.$$.dirty[0] & /*normalizedHierarchy, breadcrumbMode*/
+    1048576 && t(24, { itemLabels: gt, itemHelp: ot } = yl(i), ot), l.$$.dirty[0] & /*normalizedHierarchy, breadcrumbMode*/
     73728 | l.$$.dirty[1] & /*breadcrumb_separator*/
-    262144 && t(62, o = nl(n)), l.$$.dirty[0] & /*normalizedHierarchy*/
-    8192 && t(11, { ancestorsByValue: at, folderValues: Ae } = hr(n), Ae), l.$$.dirty[0] & /*folderValues*/
-    2048 && t(28, a = Ae.size > 0), l.$$.dirty[0] & /*searchQuery*/
-    1024 && t(61, d = X.trim().toLowerCase()), l.$$.dirty[1] & /*searchTerm*/
-    1073741824 && t(15, k = d.length > 0), l.$$.dirty[0] & /*searchMode*/
-    32768 | l.$$.dirty[1] & /*searchTerm*/
-    1073741824 | l.$$.dirty[2] & /*flatItems*/
-    1 && t(12, w = k ? fr(o, d) : []), l.$$.dirty[0] & /*elem_id*/
-    1 && t(27, _ = S ? `${S}-panel` : `${Yt}-panel`), l.$$.dirty[1] & /*height*/
-    65536 && t(60, c = Number(p)), l.$$.dirty[1] & /*heightRows*/
-    536870912 && t(58, h = c === 0), l.$$.dirty[1] & /*autoPanelHeight, heightRows*/
-    671088640 && t(59, F = h ? 0 : Math.max(10, c || 10)), l.$$.dirty[1] & /*panelRows*/
-    268435456 && t(57, C = F * Ge + Ve), l.$$.dirty[1] & /*container, focused, elem_classes*/
-    34619392 && t(26, M = [
+    1048576 && t(64, f = Ml(i)), l.$$.dirty[0] & /*normalizedHierarchy*/
+    8192 && t(11, { ancestorsByValue: vt, folderValues: Re } = Nn(i), Re), l.$$.dirty[0] & /*folderValues*/
+    2048 && t(29, a = Re.size > 0), l.$$.dirty[0] & /*searchQuery*/
+    1024 && t(63, r = ee.trim().toLowerCase()), l.$$.dirty[2] & /*searchTerm*/
+    2 && t(15, c = r.length > 0), l.$$.dirty[0] & /*searchMode*/
+    32768 | l.$$.dirty[2] & /*flatItems, searchTerm*/
+    6 && t(12, p = c ? qn(f, r) : []), l.$$.dirty[0] & /*elem_id*/
+    1 && t(28, g = L ? `${L}-panel` : `${vl}-panel`), l.$$.dirty[1] & /*height*/
+    262144 && t(62, h = Number(v)), l.$$.dirty[2] & /*heightRows*/
+    1 && t(60, d = h === 0), l.$$.dirty[1] & /*autoPanelHeight*/
+    536870912 | l.$$.dirty[2] & /*heightRows*/
+    1 && t(61, b = d ? 0 : Math.max(10, h || 10)), l.$$.dirty[1] & /*panelRows*/
+    1073741824 && t(59, C = b * Xe + Te), l.$$.dirty[1] & /*container, focused, elem_classes*/
+    138477568 && t(27, T = [
       "hierarchy-selector",
-      Ue ? "hierarchy-selector-container" : "",
-      Fe ? "hierarchy-selector-focused" : "",
-      ...Array.isArray(E) ? E : []
+      st ? "hierarchy-selector-container" : "",
+      Le ? "hierarchy-selector-focused" : "",
+      ...Array.isArray(I) ? I : []
     ].filter(Boolean).join(" ")), l.$$.dirty[1] & /*scale, min_width*/
-    6291456 && t(25, I = [
-      Pe !== null ? `flex-grow:${Pe};` : "",
-      Te !== void 0 ? `min-width:${Te}px;` : ""
+    25165824 && t(26, w = [
+      je !== null ? `flex-grow:${je};` : "",
+      Oe !== void 0 ? `min-width:${Oe}px;` : ""
     ].join("")), l.$$.dirty[0] & /*open, selectedValue, searchQuery, expanded, normalizedHierarchy, searchResults*/
     30464 | l.$$.dirty[1] & /*autoPanelHeight, panelHeight*/
-    201326592 && we && (r || X || de || n || w || h || C) && Oe().then(ae);
+    805306368 && Be && (n || ee || ke || i || p || d || C) && Ue().then(me);
   }, [
-    S,
-    N,
-    y,
     L,
-    Me,
-    it,
-    st,
-    te,
-    we,
-    de,
-    X,
-    Ae,
-    w,
-    n,
-    r,
-    k,
-    s,
-    ke,
-    He,
-    fe,
-    ye,
-    Le,
-    _e,
-    Be,
-    ct,
-    I,
-    M,
-    _,
-    a,
-    $t,
-    il,
-    ht,
-    ut,
-    Ze,
-    Xe,
-    sl,
-    ol,
-    al,
-    cl,
-    hl,
-    _t,
-    ul,
-    mt,
-    fl,
-    m,
-    E,
-    b,
-    p,
-    P,
-    z,
-    f,
-    Ue,
-    Pe,
-    Te,
-    D,
-    dl,
-    Fe,
-    C,
-    h,
     F,
+    _,
+    H,
+    q,
+    De,
+    bt,
+    fe,
+    Be,
+    ke,
+    ee,
+    Re,
+    p,
+    i,
+    n,
     c,
-    d,
     o,
-    _l,
-    ml,
-    bl,
-    gl,
-    pl,
-    vl,
+    Pe,
+    Ve,
+    ve,
+    He,
+    Ee,
+    ye,
+    Ae,
+    ot,
+    kt,
+    w,
+    T,
+    g,
+    a,
     kl,
-    yl,
-    wl,
-    Fl,
-    Il,
-    Sl,
-    Ml
+    Pl,
+    yt,
+    wt,
+    Ke,
+    at,
+    Hl,
+    Bl,
+    ct,
+    Ll,
+    Cl,
+    Dl,
+    It,
+    Vl,
+    St,
+    El,
+    M,
+    I,
+    u,
+    v,
+    j,
+    A,
+    S,
+    st,
+    je,
+    Oe,
+    V,
+    Al,
+    Le,
+    C,
+    d,
+    b,
+    h,
+    r,
+    f,
+    Nl,
+    Tl,
+    ql,
+    zl,
+    jl,
+    Ol,
+    Rl,
+    Zl,
+    Gl,
+    Kl,
+    Ql,
+    Wl,
+    Jl
   ];
 }
-class br extends jl {
+class Rn extends mn {
   constructor(e) {
-    super(), Jl(
+    super(), vn(
       this,
       e,
-      mr,
-      ar,
-      Xl,
+      On,
+      En,
+      yn,
       {
         elem_id: 0,
-        elem_classes: 45,
+        elem_classes: 47,
         visible: 1,
-        value: 44,
-        hierarchy: 46,
-        height: 47,
-        display_mode: 48,
-        breadcrumb_separator: 49,
-        sort_hierarchy: 50,
+        value: 46,
+        hierarchy: 48,
+        height: 49,
+        display_mode: 50,
+        breadcrumb_separator: 51,
+        sort_hierarchy: 52,
         search_empty_label: 2,
         show_placeholder: 3,
         label: 4,
         info: 5,
         show_label: 6,
-        container: 51,
-        scale: 52,
-        min_width: 53,
+        container: 53,
+        scale: 54,
+        min_width: 55,
         interactive: 7,
-        gradio: 54,
-        get_value: 55
+        gradio: 56,
+        get_value: 57
       },
       null,
       [-1, -1, -1, -1]
@@ -2195,120 +2673,120 @@ class br extends jl {
     return this.$$.ctx[0];
   }
   set elem_id(e) {
-    this.$$set({ elem_id: e }), j();
+    this.$$set({ elem_id: e }), Q();
   }
   get elem_classes() {
-    return this.$$.ctx[45];
+    return this.$$.ctx[47];
   }
   set elem_classes(e) {
-    this.$$set({ elem_classes: e }), j();
+    this.$$set({ elem_classes: e }), Q();
   }
   get visible() {
     return this.$$.ctx[1];
   }
   set visible(e) {
-    this.$$set({ visible: e }), j();
+    this.$$set({ visible: e }), Q();
   }
   get value() {
-    return this.$$.ctx[44];
-  }
-  set value(e) {
-    this.$$set({ value: e }), j();
-  }
-  get hierarchy() {
     return this.$$.ctx[46];
   }
-  set hierarchy(e) {
-    this.$$set({ hierarchy: e }), j();
+  set value(e) {
+    this.$$set({ value: e }), Q();
   }
-  get height() {
-    return this.$$.ctx[47];
-  }
-  set height(e) {
-    this.$$set({ height: e }), j();
-  }
-  get display_mode() {
+  get hierarchy() {
     return this.$$.ctx[48];
   }
-  set display_mode(e) {
-    this.$$set({ display_mode: e }), j();
+  set hierarchy(e) {
+    this.$$set({ hierarchy: e }), Q();
   }
-  get breadcrumb_separator() {
+  get height() {
     return this.$$.ctx[49];
   }
-  set breadcrumb_separator(e) {
-    this.$$set({ breadcrumb_separator: e }), j();
+  set height(e) {
+    this.$$set({ height: e }), Q();
   }
-  get sort_hierarchy() {
+  get display_mode() {
     return this.$$.ctx[50];
   }
+  set display_mode(e) {
+    this.$$set({ display_mode: e }), Q();
+  }
+  get breadcrumb_separator() {
+    return this.$$.ctx[51];
+  }
+  set breadcrumb_separator(e) {
+    this.$$set({ breadcrumb_separator: e }), Q();
+  }
+  get sort_hierarchy() {
+    return this.$$.ctx[52];
+  }
   set sort_hierarchy(e) {
-    this.$$set({ sort_hierarchy: e }), j();
+    this.$$set({ sort_hierarchy: e }), Q();
   }
   get search_empty_label() {
     return this.$$.ctx[2];
   }
   set search_empty_label(e) {
-    this.$$set({ search_empty_label: e }), j();
+    this.$$set({ search_empty_label: e }), Q();
   }
   get show_placeholder() {
     return this.$$.ctx[3];
   }
   set show_placeholder(e) {
-    this.$$set({ show_placeholder: e }), j();
+    this.$$set({ show_placeholder: e }), Q();
   }
   get label() {
     return this.$$.ctx[4];
   }
   set label(e) {
-    this.$$set({ label: e }), j();
+    this.$$set({ label: e }), Q();
   }
   get info() {
     return this.$$.ctx[5];
   }
   set info(e) {
-    this.$$set({ info: e }), j();
+    this.$$set({ info: e }), Q();
   }
   get show_label() {
     return this.$$.ctx[6];
   }
   set show_label(e) {
-    this.$$set({ show_label: e }), j();
+    this.$$set({ show_label: e }), Q();
   }
   get container() {
-    return this.$$.ctx[51];
-  }
-  set container(e) {
-    this.$$set({ container: e }), j();
-  }
-  get scale() {
-    return this.$$.ctx[52];
-  }
-  set scale(e) {
-    this.$$set({ scale: e }), j();
-  }
-  get min_width() {
     return this.$$.ctx[53];
   }
+  set container(e) {
+    this.$$set({ container: e }), Q();
+  }
+  get scale() {
+    return this.$$.ctx[54];
+  }
+  set scale(e) {
+    this.$$set({ scale: e }), Q();
+  }
+  get min_width() {
+    return this.$$.ctx[55];
+  }
   set min_width(e) {
-    this.$$set({ min_width: e }), j();
+    this.$$set({ min_width: e }), Q();
   }
   get interactive() {
     return this.$$.ctx[7];
   }
   set interactive(e) {
-    this.$$set({ interactive: e }), j();
+    this.$$set({ interactive: e }), Q();
   }
   get gradio() {
-    return this.$$.ctx[54];
+    return this.$$.ctx[56];
   }
   set gradio(e) {
-    this.$$set({ gradio: e }), j();
+    this.$$set({ gradio: e }), Q();
   }
   get get_value() {
-    return this.$$.ctx[55];
+    return this.$$.ctx[57];
   }
 }
 export {
-  br as default
+  Rn as default
 };

@@ -112,6 +112,8 @@ class DeepyPrimeTools:
         self._not_permitted = {name for kind, names in PERMISSION_TOOLS.items() if not permitted(kind) for name in names}
         chat = not assistant_session.plugin_agent_id and not assistant_session.plugin_text_only and assistant_session.plugin_deferred_tools is None
         self._api_session = WanGPSession(webui_state=state, console_output=False, console_isatty=False, webui_concurrent=allow_async or chat)
+        self._api_session._deepy_download_settings = lambda: assistant_session.tool_ui_settings
+        self._api_session._deepy_required_models = lambda: assistant_session.plugin_required_models
         if chat:
             from shared.deepy.prime_queue import PrimeQueue
             self._prime_queue = self._api_session._prime_queue = PrimeQueue(self._api_session, assistant_session, event_service, self._finished_job)
@@ -698,15 +700,29 @@ class DeepyPrimeTools:
                 "Before your final answer, wait for the jobs whose results you still need and report the rest as running.")
 
     def get_runtime_context(self) -> str:
-        from shared.deepy.ui_settings import normalize_assistant_tool_ui_settings
+        from shared.deepy.model_downloads import online_required_models
+        from shared.deepy.ui_settings import effective_model_downloads, normalize_assistant_tool_ui_settings
 
         settings = normalize_assistant_tool_ui_settings(**self.assistant_session.tool_ui_settings)
-        signature = f"{settings['model_speed']}:{settings['model_size']}"
+        downloads = effective_model_downloads(settings)
+        signature = f"{settings['model_speed']}:{settings['model_size']}:{downloads}"
+        required = ", ".join(sorted(online_required_models(self.assistant_session.plugin_required_models))) if downloads != "all" else ""
+        if required:
+            signature += ":" + required
         note = clock.note(self.assistant_session)
         if signature == self.assistant_session.model_selection_runtime_signature:
             return note
         self.assistant_session.model_selection_runtime_signature = signature
-        return f"{note}\n" * bool(note) + f"Current model selection preferences: speed={settings['model_speed']}, size={settings['model_size']}. These replace earlier standing preferences. Model search applies them automatically; explicit user choices still win and configured templates remain the normal choice."
+        limits = {"all": "", "none": " Only installed models are available.",
+                  "selected": " Downloads are limited to the user's model selection and default template models."}
+        if required:
+            choices = "the user's selection, default template models and " if downloads == "selected" else ""
+            limits[downloads] = f" Downloads are limited to {choices}the app's required models ({required})."
+        recovery = " If a default is unavailable, search wangp_models for a compatible alternative. Tell the user if a requested model cannot be used."
+        return (f"{note}\n" * bool(note) + f"Current model selection preferences: speed={settings['model_speed']}, size={settings['model_size']}. "
+                "These replace earlier standing preferences. Model search applies them automatically. Prefer configured templates unless the user specifies another choice. "
+                "Break ties in favor of installed models, especially in Fast mode."
+                + limits[downloads] + (recovery if downloads != "all" else ""))
 
     def get_system_context(self) -> str:
         return "" if self.generation_skill else self._generation_defaults()

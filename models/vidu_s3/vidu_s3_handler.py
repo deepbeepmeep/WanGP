@@ -4,7 +4,8 @@ import torch
 from models.help_shared import merge_help
 from shared.config_groups import is_legacy_selection
 from shared.utils.hf import build_hf_url
-from shared.utils.live_edit import edit_co_tenants, editing_options, kv_cache_setting, prepare_fps, vae_files, video_decoder_configs
+from shared.utils.live_edit import (DBM_LIGHT_DECODER, edit_co_tenants, editing_options, kv_cache_setting, prepare_fps,
+                                    restore_control_fps, vae_files, video_decoder_configs, with_tiny_vae_graphs)
 from .enhancer import VIDU_S3_AVATAR_ENHANCER_PROMPT, VIDU_S3_AVATAR_VISION_PROMPT, VIDU_S3_ENHANCER_PROMPT, VIDU_S3_VISION_PROMPT
 from .infos import VIDU_S3_AVATAR_HELP, VIDU_S3_EDITING_HELP, VIDU_S3_TEXT_ENCODER_INFOS
 
@@ -47,6 +48,16 @@ def video_configs(*, avatar=False):
 
 class family_handler:
     @staticmethod
+    def query_retired_model_types():
+        from shared.utils.checkpoint_quantization import retired_types
+        return retired_types(EDITING_MINI, AVATAR_MINI)
+
+    @staticmethod
+    def convert_retired_settings(model_type, settings):
+        from shared.utils.checkpoint_quantization import migrate_settings
+        return migrate_settings(model_type, settings)
+
+    @staticmethod
     def query_supported_types():
         return [EDITING_MINI, AVATAR_MINI]
 
@@ -55,6 +66,9 @@ class family_handler:
         if model_type == AVATAR_MINI:
             return ["vidu_s3_avatar_mini_refiner_light.safetensors", "vidu_s3_avatar_mini_steps_v3.safetensors",
                     "vidu_s3_avatar_mini_steps_v6.safetensors"]
+        if model_type == AVATAR_MINI + "_q4":
+            return [path for fmt in ("w4a8", "nvfp4")
+                    for path in family_handler.query_retired_files(AVATAR_MINI + "_" + fmt)]
         if model_type not in ("vidu_s3_avatar_mini_nvfp4", "vidu_s3_avatar_mini_w4a8"):
             return []
         precision = model_type.rsplit("_", 1)[-1]
@@ -91,6 +105,7 @@ class family_handler:
             "latent_size": 1,
             "frames_selection_maximum": 24 * 600 + 1,
             "sliding_window": False,
+            "device_explicit": True,
             "cuda_graphs": ["transformer", "transformer2"],
             "guidance_max_phases": 0,
             "lock_inference_steps": True,
@@ -141,8 +156,9 @@ class family_handler:
             "live_controls": {"instructions": {"label": "Directions", "placeholder": "What the person does next (gestures, expressions, camera)",
                                                "help": "Tell the avatar what to do next, part by part, while the video is made",
                                                "seconds": {"min": 0.5, "max": 20, "step": 0.5, "default": 3}, "max_references": 3}},
-            # the backbone's blocks once the cache is full (its 25 audio tokens and small video chunks are launch-bound eager: 3x faster at 480p);
-            # the refiner's at small sizes only (avatar_model.REFINER_GRAPH_FRAME_TOKENS)
+            "device_explicit": True,
+            # Dynamic rings share graphs from the opening portrait. The refiner
+            # stays under avatar_model.REFINER_GRAPH_FRAME_TOKENS.
             "cuda_graphs": ["transformer", "transformer2", "dac_encoder", "audio_encoder"],
             "streaming_output": True,  # each 0.5 s chunk is shown live (a video gallery item playing the stream), the recording is the output
             # Applied as each chunk is made, for both live view and the recording.
@@ -173,7 +189,7 @@ class family_handler:
             "text_encoder_folder": TEXT_ENCODER_FOLDER,
             "text_encoder_URLs": [text_encoder_url(suffix) for suffix in ("bf16", "int8_convrot")],
             **video_configs(avatar=True),
-            "light_decoder_file": "vidu_s3_lightvae_decoder_dbm_bf16.safetensors",
+            "light_decoder_file": DBM_LIGHT_DECODER,
         }
         extra_model_def.update(model_def)
         return merge_help(extra_model_def, VIDU_S3_AVATAR_HELP)
@@ -181,7 +197,7 @@ class family_handler:
     @staticmethod
     def resolve_runtime_model_def(model_def, server_config):
         from .avatar_options import resolve_files
-        return resolve_files(model_def)
+        return with_tiny_vae_graphs(resolve_files(model_def))
 
     @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
@@ -225,6 +241,7 @@ class family_handler:
             co_tenants = {name: [other for other in chunk_models if other != name] for name in chunk_models}
         else:
             co_tenants = edit_co_tenants(pipe, not model.full_decoder, kwargs.get("profile"), kwargs.get("vram_preload"))
+        model.vae.stream_graphs = "vae" in co_tenants
         return model, {"pipe": pipe, "coTenantsMap": co_tenants}
 
     @staticmethod
@@ -238,13 +255,10 @@ class family_handler:
                 video, decoder = "", video
             ui_defaults["config"] = ",".join((text, video, decoder, user)).rstrip(",")
         if base_model_type == EDITING_MINI:
+            restore_control_fps(ui_defaults)
             settings = ui_defaults.get("custom_settings") or {}
-            # Imported jobs can inherit the current version before this hook runs.
-            if settings_version < 2.87 or "frame_skipping" in settings:
-                if "frame_skipping" in settings:
-                    ui_defaults["custom_settings"] = {key: value for key, value in settings.items() if key != "frame_skipping"}
-                if ui_defaults.get("force_fps") in (None, "", "auto"):
-                    ui_defaults["force_fps"] = "control"
+            if "frame_skipping" in settings:
+                ui_defaults["custom_settings"] = {key: value for key, value in settings.items() if key != "frame_skipping"}
 
     @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):
@@ -266,5 +280,5 @@ class family_handler:
             "video_length": 241,
             "resolution": "1920x1088",
             "force_fps": "control",
-            "custom_settings": {"live_stats": "off", "kv_cache": "bf16"},
+            "custom_settings": {entry["id"]: entry["default"] for entry in editing_options()["custom_settings"]},
         })

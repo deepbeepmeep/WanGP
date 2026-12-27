@@ -592,7 +592,7 @@ def _compact_model_metadata(records: list[dict[str, Any]]) -> list[dict[str, Any
 def _compact_deepy_model_metadata(record: dict[str, Any]) -> dict[str, Any]:
     compact = {key: copy.deepcopy(record[key]) for key in ("model_type", "name", "family", "family_label", "base_model_type", "finetune", "main_output", "outputs", "inputs") if record.get(key) not in (None, "", [], {})}
     compact["capabilities"] = [key for key, enabled in record.get("capabilities", {}).items() if enabled]
-    compact.update({key: copy.deepcopy(record[key]) for key in ("accelerated", "size", "specialities", "video_edit", "matched_specialities", "unmatched_specialities", "word_matches", "substring_matches", "resolution_budget", "resolution_budget_tiled", "resolution_min", "max_width", "max_height", "lock_resolutions", "allowed_resolutions", "vae_block_size", "resolution_assessment") if key in record})
+    compact.update({key: copy.deepcopy(record[key]) for key in ("installed", "accelerated", "size", "specialities", "video_edit", "matched_specialities", "unmatched_specialities", "word_matches", "substring_matches", "resolution_budget", "resolution_budget_tiled", "resolution_min", "max_width", "max_height", "lock_resolutions", "allowed_resolutions", "vae_block_size", "resolution_assessment") if key in record})
     if record.get("sliding_window") and "sliding_window" not in compact["capabilities"]:
         compact["capabilities"].append("sliding_window")
     compact["media_inputs"] = {kind: copy.deepcopy(values) if kind == "custom_file" else [key for key, enabled in values.items() if enabled] for kind, values in record.get("media_inputs", {}).items() if isinstance(values, dict) and any(values.values())}
@@ -647,7 +647,8 @@ def _deepy_ui_settings(session) -> dict[str, Any]:
     from shared.deepy import ui_settings as deepy_ui_settings
 
     assistant_session = session._state.get("assistant_session")
-    live_settings = getattr(assistant_session, "tool_ui_settings", None)
+    provider = getattr(session, "_deepy_download_settings", None)
+    live_settings = provider() if provider else getattr(assistant_session, "tool_ui_settings", None)
     return deepy_ui_settings.normalize_assistant_tool_ui_settings(**live_settings) if isinstance(live_settings, dict) and live_settings else deepy_ui_settings.get_persisted_assistant_tool_ui_settings()
 
 
@@ -660,11 +661,13 @@ def _deepy_template_defaults(session) -> dict[str, str]:
 
 def _deepy_template_catalog(session, tool_id: str | None = None) -> list[dict[str, Any]]:
     from shared.deepy import tool_settings as deepy_tool_settings
+    from shared.deepy.model_downloads import for_session
 
     requested_tool = str(tool_id or "").strip()
     if requested_tool and requested_tool not in deepy_tool_settings.GENERATION_TOOL_IDS:
         raise ValueError(f"tool_id must be one of: {', '.join(deepy_tool_settings.GENERATION_TOOL_IDS)}")
     defaults = _deepy_template_defaults(session)
+    access = for_session(session)
     tool_ids = [requested_tool] if requested_tool else list(deepy_tool_settings.GENERATION_TOOL_IDS)
     catalog = []
     for one_tool_id in tool_ids:
@@ -672,7 +675,10 @@ def _deepy_template_catalog(session, tool_id: str | None = None) -> list[dict[st
         templates = [
             {"template": variant, "label": label, "default": variant == default_template}
             for label, variant in deepy_tool_settings.list_tool_variant_choices(one_tool_id, current_variant=default_template)
+            if access is None or access.visible(deepy_tool_settings.load_tool_preset(one_tool_id, variant)["model_type"])
         ]
+        if access is not None and not any(item["default"] for item in templates):
+            default_template = None
         catalog.append({"tool_id": one_tool_id, "label": deepy_tool_settings.TOOL_DISPLAY_NAMES[one_tool_id], "default_template": default_template, "templates": templates})
     return catalog
 
@@ -746,14 +752,24 @@ def _relevant_deepy_general_properties(tool_id: str, general_properties: dict[st
 
 def _deepy_template_settings(session, tool_id: str, template: str) -> dict[str, Any]:
     from shared.deepy import tool_settings as deepy_tool_settings
+    from shared.deepy.model_downloads import for_session
 
-    catalog = _deepy_template_catalog(session, tool_id=tool_id)[0]
+    defaults = _deepy_template_defaults(session)
+    if tool_id not in defaults:
+        raise ValueError(f"tool_id must be one of: {', '.join(defaults)}")
+    default_template = defaults[tool_id]
     requested_template = str(template or "").strip()
-    resolved_template = catalog["default_template"] if requested_template.casefold() == "default" else deepy_tool_settings.find_tool_variant(tool_id, requested_template, current_variant=catalog["default_template"])
+    resolved_template = default_template if requested_template.casefold() == "default" else deepy_tool_settings.find_tool_variant(tool_id, requested_template, current_variant=default_template)
     if resolved_template is None:
         owners = [tool for tool in deepy_tool_settings.GENERATION_TOOL_IDS if deepy_tool_settings.find_tool_variant(tool, requested_template)]
         raise ValueError(f"Unknown Deepy template '{template}' for tool '{tool_id}'." + (f" It belongs to {owners[0]}: write '{owners[0]}/{requested_template}'." if owners else ""))
-    template_settings = session.merge_settings_with_defaults(deepy_tool_settings.clone_tool_preset(tool_id, resolved_template))
+    preset = deepy_tool_settings.clone_tool_preset(tool_id, resolved_template)
+    access = for_session(session)
+    if access is not None:
+        access.require(preset["model_type"], template=f"{tool_id}/{resolved_template}")
+        if resolved_template != default_template and not access.visible(deepy_tool_settings.load_tool_preset(tool_id, default_template)["model_type"]):
+            default_template = None
+    template_settings = session.merge_settings_with_defaults(preset)
     general_properties = _deepy_general_properties(session)
     effective_settings = session.prepare_settings_for_export(template_settings)
     if not general_properties["use_template_properties"]:
@@ -762,8 +778,8 @@ def _deepy_template_settings(session, tool_id: str, template: str) -> dict[str, 
     result = {
         "tool_id": tool_id,
         "template": resolved_template,
-        "default": resolved_template == catalog["default_template"],
-        "default_template": catalog["default_template"],
+        "default": resolved_template == default_template,
+        "default_template": default_template,
         "general_properties_active": not general_properties["use_template_properties"] and tool_id in _DEEPY_VISUAL_TOOL_IDS | _DEEPY_AUDIO_TOOL_IDS,
         "settings": _json_safe(effective_settings),
     }

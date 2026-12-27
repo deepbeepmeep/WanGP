@@ -119,7 +119,10 @@ def chunk_audio(audio, chunks):
 
 
 def _wav2vec_hidden(model, values):
-    return model(values).last_hidden_state
+    # Transformers draws LayerDrop samples even during evaluation.
+    # Preserve the CUDA RNG stream without a default in the video loop.
+    with torch.device(values.device):
+        return model(values).last_hidden_state
 
 
 def _live_stage(model, values, method="forward"):
@@ -157,7 +160,7 @@ class AvatarAudio:
         values = self.extractor([row.cpu().numpy() for row in audio], sampling_rate=SPEECH_RATE, return_tensors="pt").input_values
         weight = next(self.wav2vec.parameters())
         values = values.to(self.device, weight.dtype)
-        hidden = _live_stage(self.wav2vec, values, _wav2vec_hidden) if live else self.wav2vec(values).last_hidden_state
+        hidden = _live_stage(self.wav2vec, values, _wav2vec_hidden) if live else _wav2vec_hidden(self.wav2vec, values)
         return hidden[:, :target]
 
     @torch.inference_mode()

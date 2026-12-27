@@ -78,7 +78,14 @@ def accept_copies(runner, seq, logits, drafts, sample_params):
         sampling = (None if seq.top_k is None else min(seq.top_k, vocab), seq.top_p, seq.min_p, seq.temperature)
         uniforms = torch.rand(drafts.numel(), device=device, generator=runner._sampling_generator)
         noise = torch.empty(vocab, dtype=torch.float32, device=device).exponential_(1, generator=runner._sampling_generator).clamp_min_(1e-10)
-    count, accepted, visited, fallback, *tokens = accept_point_drafts(logits, drafts, arguments, _mask(stop_ids, vocab, device), sampling, uniforms, noise).tolist()
+    from .speculative_sampling import _block_error, _recover_block
+    values = accept_point_drafts(logits, drafts, arguments, _mask(stop_ids, vocab, device), sampling, uniforms, noise).tolist()
+    n = drafts.numel()
+    values.insert(4, n)  # A copy window always verifies the full draft.
+    error = _block_error(values, n, vocab, runner.speculative_stats)
+    if error:
+        return _recover_block(runner, seq, logits, sample_params, error, "copy", values[:5], n)
+    count, accepted, visited, fallback, _, *tokens = values
     if fallback:
         runner._copy_acceptance_fallbacks = getattr(runner, "_copy_acceptance_fallbacks", 0) + 1
         return runner._sample_verified_block_reference(seq, logits, drafts, None if sampling is None else PointDrafts(drafts, vocab), sample_params)

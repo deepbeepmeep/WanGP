@@ -524,6 +524,7 @@ class WAN2GPPlugin:
         self._custom_js_snippets: List[str] = []
         self._workspace_providers: Dict[str, WorkspaceProvider] = {}
         self._deepy_plugin_id = ""
+        self._plugin_manager: PluginManager | None = None
         self._deepy_prime_instructions = ""
         self._deepy_prime_tools: List[PluginDeepyTool] = []
         self._deepy_zero_tools: List[PluginDeepyTool] = []
@@ -574,6 +575,16 @@ class WAN2GPPlugin:
         from shared.deepy.plugin_jobs import DeepyClient
         return DeepyClient(self.name, workspace_icon=self.deepy_workspace_icon, chat_name=self.deepy_chat_name,
                            plugin_id=self._deepy_plugin_id, instructions=self._deepy_prime_instructions)
+
+    def app_api(self, app_id: str):
+        """What another app offers to plugins, such as "showrunner" (its plugin folder), or None when it is disabled or offers nothing. Every
+        plugin is loaded from post_ui_setup on: do not ask in setup_ui."""
+        app = self._plugin_manager.plugins.get(app_id)
+        return app.plugin_api(self) if app is not None else None
+
+    def plugin_api(self, plugin):
+        """Override it to offer an API to other plugins: the object app_api gives to plugin, the one asking."""
+        return None
 
     def sync_form(self, name, components, **kwargs):
         """Register a plugin form; request the shared 'state' component in setup_ui."""
@@ -1982,6 +1993,7 @@ class PluginManager:
                 for name, obj in inspect.getmembers(module, inspect.isclass):
                     if issubclass(obj, WAN2GPPlugin) and obj != WAN2GPPlugin:
                         plugin = obj()
+                        plugin._plugin_manager = self
                         self._apply_metadata_to_plugin(plugin, metadata, plugin_dir_name in SYSTEM_PLUGINS)
                         if is_bundled:
                             plugin.uninstallable = False

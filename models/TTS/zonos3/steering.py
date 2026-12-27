@@ -52,7 +52,7 @@ def parse_controls(text, cue=False):
     are separated by commas: styles with an optional strength (`happy`, `sad 1.5`), control values (`happy=3, pace=-1,
     accent:irish=1.5`) and, in Voice Controls, the options `conditioning=embedding`, `normalize=off`. Named styles share a strength
     limit where their effects overlap. Exact values add in native units before clipping to the supported range.
-    Cues take only the controls that can change within a take. Raises ValueError for anything else."""
+    Cues take controls that can change within a take and an optional lead=1 to start one extra text token early."""
     where = f"Cue [{text}]" if cue else "Voice Controls"
     if cue and not text.strip():
         raise ValueError("Empty cue []: write a style such as [happy], or [neutral] to go back to the Voice Controls.")
@@ -63,6 +63,9 @@ def parse_controls(text, cue=False):
             continue
         key, equal, value = item.partition("=")
         key, value = key.strip().lower(), value.strip().lower()
+        if cue and key == "lead" and value == "1":
+            options["lead"] = 1
+            continue
         if equal and key in OPTIONS and not cue:
             if value not in OPTIONS[key]:
                 raise ValueError(f"Voice Controls: {key} must be {' or '.join(OPTIONS[key])}")

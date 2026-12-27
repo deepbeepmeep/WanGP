@@ -639,7 +639,7 @@ def _kernels_eligible(out):
             and dispatch.cuda_inference(out, dtypes=(torch.bfloat16, torch.float16), capability_floor=(7, 5)))
 
 
-def store_cache_run(x, data, scales, rows, staging):
+def store_cache_run(x, data, scales, rows, staging=None):
     """Pack a contiguous run of [tokens, heads, dim] into a symmetric cache.
     rows is an ascending unit-stride range that fits, or starts at capacity to discard.
     Both paths use the device-side offset, including on CUDA graph replay."""
@@ -647,6 +647,8 @@ def store_cache_run(x, data, scales, rows, staging):
     start = rows[:1]
     if fmt.try_store_run(x[None], data[None], scales[None], start, use_triton=_kv_triton is not None):
         return
+    if staging is None:
+        staging = (torch.empty_like(data[:len(x)]), torch.empty_like(scales[:len(x)]))
     temp, factors = (t[:len(x)] for t in staging)
     fmt.quantize_into(x[None], temp[None], factors[None], use_triton=_kv_triton is not None)
     # No spare capacity or host-side decision. A discarded run copies the
@@ -677,7 +679,13 @@ def quantize_q8(x):
 _q8 = quantize_q8
 
 
-def quantize_q8_into(x, data, scales):
+def quantize_q8_into(x, data, scales, *, whole_fallback=False):
+    """Use whole_fallback for archives already budgeted for a full temporary projection."""
+    if whole_fallback and (not _kernels_eligible(x) or x.stride(-1) != 1):
+        packed, factors, _ = kv_formats.quantize_heads(x, kv_formats.Q8)
+        data.copy_(packed)
+        scales.copy_(factors)
+        return
     return kv_formats.Q8.quantize_into(x, data, scales, use_triton=_kv_triton is not None)
 
 
@@ -700,7 +708,7 @@ def rolling_prefix(callback):
 _PackedHistory = namedtuple("_PackedHistory", "projection mean")
 
 
-def _pack_history(pack, current, heads, record, reads, rope, rotate, interleaved, extra, insert, at, bias=None, *, shared_mean=False):
+def _pack_history(pack, current, heads, record, reads, rope, rotate, interleaved, extra, insert, at, bias=None, *, shared_mean=False, origin=None, fixed=0):
     """Both passes read the borrowed bank before any overlapping write by the caller."""
     if (_history is None or _join is None or not reads or not kernel_policy.allow_approximate()
             or not _kernels_eligible(current)):
@@ -723,7 +731,7 @@ def _pack_history(pack, current, heads, record, reads, rope, rotate, interleaved
         return None
     result = _history.join(current, heads, record, reads, rope, rotate, interleaved and rope is not None,
                            extra, insert, at, pack=(key, layout), bias=bias, bits=bits,
-                           shared_mean=shared_mean, v_bits_limit=core._V_BITS_MAX_TOKENS if bits else 0)
+                           shared_mean=shared_mean, v_bits_limit=core._V_BITS_MAX_TOKENS if bits else 0, origin=origin, fixed=fixed)
     if result is None:
         return None
     dispatch.choose("Packed Rolling Keys" if key else "Packed Rolling Values", owned_triton=True)
@@ -737,9 +745,11 @@ def _pack_history(pack, current, heads, record, reads, rope, rotate, interleaved
     return _PackedHistory((data, scale), mean)
 
 
-def join_history(current, heads, record, reads, *, rope=None, rotate=slice(None), interleaved=False, extra=None, insert=0, at=None, out=None, pack=None):
+def join_history(current, heads, record, reads, *, rope=None, rotate=slice(None), interleaved=False, extra=None, insert=0, at=None, out=None, pack=None, origin=None, fixed=0):
     """Gather a rolling history and the current rows, optionally inserting another record at a logical row.
     Records are (data, scale or None), plus a third minimum plane for asymmetric formats, in full-head storage. Read before committing any overlapping slots.
+    For a single full-bank read, origin can be a device scalar holding the oldest rolling row in
+    [fixed, capacity). Keep the first fixed rows stationary and rotate the remaining rows.
     In a CUDA graph loop, at=(counter, head_step, turns) addresses the banks at the current turn. current and the
     optional non-aliasing out are scratch for one turn. Only equal-sized groups share a loop.
     Direct packing needs a loop with allocations enabled for its statistics and packed outputs.
@@ -747,13 +757,13 @@ def join_history(current, heads, record, reads, *, rope=None, rotate=slice(None)
     of the 16-bit join. Return it unchanged. None keeps the caller's ordinary join.
     """
     if pack is not None and out is None:
-        result = _pack_history(pack, current, heads, record, reads, rope, rotate, interleaved, extra, insert, at)
+        result = _pack_history(pack, current, heads, record, reads, rope, rotate, interleaved, extra, insert, at, origin=origin, fixed=fixed)
         if result is not None:
             return result
     if _history is None or not reads or not _kernels_eligible(current):
         return None
     joined = _history.join(current, heads, record, reads, rope, rotate, interleaved and rope is not None, extra, insert, at, out,
-                           bits=_kv_triton._bits(current))
+                           bits=_kv_triton._bits(current), origin=origin, fixed=fixed)
     if joined is not None:
         dispatch.choose("Rolling KV History", owned_triton=True)
     return joined
@@ -981,6 +991,115 @@ def _merge_lse_(out, lse, other, other_lse):
     return out
 
 
+def query_prefix_rows(x, count, layers, head_dim):
+    """Keep whole query tiles when only a prefix reaches the prediction head.
+
+    Every affected projection must permit changing its row count. Changing
+    that count can select a different accumulation or residual epilogue.
+    """
+    from shared import attention
+    total = x.shape[1]
+    staged = sage_staged(x.device, head_dim, dtype=x.dtype)
+    if (staged is None or staged[0] is not attention.sage2_core
+            or staged[1].get("qk_quant_gran") != "per_warp"):
+        return total
+    rows = 128  # Sage2's four query warp scales share this tile.
+    for layer in layers:
+        alignment = getattr(layer.weight, "prefix_row_alignment", None)
+        if not alignment or rows % alignment or offload.lora_active(layer):
+            return total
+    return min(total, -(-count // rows) * rows)
+
+
+def projection_input(x_list, modules):
+    """Consume one activation for projections sharing the same rows, or materialize the ordinary fallback."""
+    if offload.linear_rows_supported(modules, x_list[0]):
+        return offload.prepare_linear_input(x_list, modules)
+    x = dispatch.take(x_list)
+    return x.materialize() if isinstance(x, offload.RowSource) else x
+
+
+def project_many(x_list, modules):
+    """Project one activation into several full outputs, prepared once per supported format.
+
+    Consume the results in order. Use qkv_attention for ordinary self-attention
+    so head splitting and staged quantization can still discard each group.
+    """
+    x = projection_input(x_list, modules)
+    for layer in modules:
+        yield layer(x) if isinstance(x, torch.Tensor) else offload.linear_rows(layer, x, 0, layer.out_features)
+
+
+def fixed_kv(layer, context, k_proj, v_proj, norm_k, heads, dim):
+    """Prepare a fixed cross-attention bank once in an unquantized PrefixCache layer.
+
+    Only fixed_attention may read the resulting planes. Use a separate cache
+    for each conditioning sequence, adapter configuration and attention mode.
+    """
+    if not layer.quantize and not layer.empty():
+        return layer.kv_prefix()
+    if layer.quantize or context is None or context.size(0) != 1:
+        raise ValueError("Fixed attention requires a dedicated pair of 16-bit planes for one sequence.")
+    k, v = project_many([context], (k_proj, v_proj))
+    shape = (1, context.shape[1], heads, dim)
+    ring = layer.owner.ring
+    if ring is None:
+        keys, values = k.new_empty(shape), v.new_empty(shape)
+    else:
+        # Write into the same addresses a parked graph read on the previous run.
+        keys, values = ring.reserve(layer.index, [(shape, k.dtype), (shape, v.dtype)])
+    fixed_attention(None, keys, values, [norm_k(k).view(shape), v.view(shape)])
+    layer.store(keys, values)
+    return layer.kv_prefix()
+
+
+def fixed_attention(query, keys, values, kv_list=None):
+    """Cross attention over fixed K/V in two borrowed (1, tokens, heads, dim) state planes.
+
+    The first call supplies the projections. A compatible staged core packs once
+    into those same planes, including its scales, so MMGP can page the layer as
+    usual. Subsequent calls consume only the query. Refresh on each new context
+    or attention mode. Pass query=None for a write-only conditioning pass.
+    Keep the 16-bit layout for all other implementations.
+    """
+    from shared import attention
+    b, tokens, heads, dim = keys.shape
+    if query is None and kv_list is None:
+        raise ValueError("A write-only fixed attention call needs keys and values.")
+    source = keys if query is None else query
+    staged = sage_staged(source.device, dim, dtype=source.dtype)
+    if (staged is not None and staged[0] is attention.sage2_core and b == 1
+            and dim in (64, 128) and tokens >= 64 and tokens % 64 == 0
+            and staged[1].get("qk_quant_gran") == "per_warp" and not staged[1].get("smooth_v")
+            and keys.dtype == values.dtype == source.dtype and source.dtype in (torch.float16, torch.bfloat16)
+            and keys.is_contiguous() and values.is_contiguous() and staged[0].cuda_kernels_capturable(source.device)):
+        core, settings = staged
+        # Codes occupy half the original plane. Its second half holds
+        # FP32 scales per 64 keys and per value channel respectively.
+        n = keys.numel()
+        k = keys.view(torch.int8).flatten()[:n].view_as(keys)
+        ks = keys.view(torch.float32).flatten()[n // 4:][:heads * (tokens // 64)].view(b, heads, -1)
+        v = values.view(torch.float8_e4m3fn).flatten()[:n].view(b, dim, heads, tokens)
+        vs = values.view(torch.float32).flatten()[n // 4:][:heads * dim].view(b, heads, dim)
+        if kv_list is not None:
+            src_k, src_v = kv_list
+            kv_list.clear()
+            codes, scales = core.staged_quantize_k([src_k], settings)
+            k.copy_(codes)
+            ks.copy_(scales)
+            codes, scales, _ = core.staged_quantize_v([src_v], settings)
+            v.copy_(codes)
+            vs.copy_(scales)
+        if query is None:
+            return None
+        return core.staged_attention(query, [core.staged_quantize_q(query, settings), (k, ks), (v, vs, None)], settings)
+    if kv_list is not None:
+        keys.copy_(kv_list[0])
+        values.copy_(kv_list[1])
+        kv_list.clear()
+    return None if query is None else pay_attention([query, keys, values], recycle_q=True)
+
+
 def cache_prefix(kv_list, native=True, bits=8):
     """A cached prefix (KVPrefix) for joint_qkv_attention's kv_prefix, of keys and values (batch, tokens, kv_heads, head_dim) normalized
     and rotated, handed off in kv_list ([key, value], cleared; both are consumed). native: in the quantized layout of the staged
@@ -1077,6 +1196,11 @@ class PrefixLayer:  # a dataclass: CUDA graphs take its tensors as block argumen
     def empty(self):
         return self.k is None and self.prefix is None and self.stored is None
 
+    def borrowed(self):
+        """Read-only block argument without the layer index or owner. Preserve the ring's rebindable list."""
+        return PrefixLayer(k=self.k, v=self.v, prefix=self.prefix, stored=self.stored, present=self.present,
+                           quantize=self.quantize, native=self.native, bits=self.bits)
+
     def kv_prefix(self):
         """The kv_prefix of joint_qkv_attention."""
         if self.empty():
@@ -1111,7 +1235,7 @@ class PrefixCache:
     - ram: kept in RAM and streamed to the GPU block by block with the weights (mmgp.runtime.state_ring, locked RAM as far as the reserved
       RAM allows): the VRAM of two layers. blocks: the model's blocks (a ModuleList called one by one), whose forward then fetches the
       layer's cache; without ram, blocks may be a number of layers.
-    - dynamic (without ram): kept in VRAM as far as the model's VRAM allows, planned with its weights by its dynamic preload, the layers that
+    - dynamic (without ram): automatic preload gives weights priority over resident groups. Layers that
       do not stay there kept in RAM and streamed as with ram (a state ring with resident="dynamic"), where mmgp.runtime.dynamic_state(blocks);
       otherwise kept on the GPU.
     clear() at the end of the generation (clear(keep_ring=True) to store the layers again, e.g. when step-dependent LoRAs change them)."""
@@ -1137,6 +1261,13 @@ class PrefixCache:
 
     def empty(self):
         return self.layers[0].empty()
+
+    def park(self):
+        """End a sequence and return its memory, keeping graph bindings for the next fill."""
+        for layer in self.layers:
+            layer.clear()
+        if self.ring is not None:
+            self.ring.park()
 
     def clear(self, keep_ring=False):
         for layer in self.layers:

@@ -140,6 +140,9 @@ def _http_get(url, temp_file, *, proxies=None, resume_size=0, headers=None, expe
                     completed = progress.initial = 0
                 content_length = hf._get_file_length_from_http_response(response)
                 total = expected_size if expected_size is not None else content_length
+                if expected_size is None and content_length and isinstance(getattr(temp_file, "name", None), str):
+                    from shared.utils.download_space import check_transfer
+                    check_transfer(temp_file.name, content_length)
                 progress.update(completed, total, force=True)
                 with hf._get_progress_bar_context(desc=displayed_filename or progress.filename or "Downloading", log_level=hf.logger.getEffectiveLevel(), total=total, initial=completed, name="huggingface_hub.http_get", _tqdm_bar=_tqdm_bar) as bar:
                     for chunk in response.iter_content(chunk_size=256 * 1024):
@@ -244,6 +247,10 @@ def install_hf_download_patch():
         context = nullcontext() if _current_download.get() is not None else download_context(None, kwargs.get("filename") or destination_path.name)
         with context:
             check_download_cancelled(_current_download.get().gen)
+            if kwargs.get("force_download") or not destination_path.exists():
+                from shared.utils.download_space import check_transfer
+                partial = None if kwargs.get("force_download") else incomplete_path
+                check_transfer(destination_path, kwargs.get("expected_size"), partial)
             try:
                 return original_download(incomplete_path, destination_path, *args, **kwargs)
             except (DownloadCancelled, KeyboardInterrupt):

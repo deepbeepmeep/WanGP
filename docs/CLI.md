@@ -390,6 +390,10 @@ JSON entries take precedence over `--loras`. Unlisted keys use the root from `--
 --verbose LEVEL              # Default 1. Level 2 also shows WGPKernels autotuning searches and results.
 ```
 
+### Offline mode
+
+Enable **Configuration → General → Show Online / Offline Switch** to put a switch beside the system buttons. It controls new model and asset downloads in every window of this WanGP server. The mode lasts until you change it or restart. Hiding the switch preserves the current mode. Starting with `--offline` or `HF_HUB_OFFLINE=1` locks the switch to Offline for that run.
+
 With `--offline`, WanGP and the libraries it uses never download anything: models, text encoders, LoRAs from links and processing tools must already be in your checkpoints folders. A missing file stops the job with an error naming it, instead of starting a download. Useful on a computer without internet access, on a metered connection, or to make sure a test or a batch runs only with the files you already have.
 
 ## Examples

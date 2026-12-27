@@ -19,6 +19,7 @@ _DEFAULT_KIND_PRIORITIES = {
     "nunchaku": 2,
     "nunchaku_int4": 2,
     "nunchaku_fp4": 2,
+    "w4a4_convrot": 3,
     "fp8": 10,
     "scaled_fp8": 10,
     "scaled_float8_e4m3fn": 10,

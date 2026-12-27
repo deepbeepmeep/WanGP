@@ -8,7 +8,7 @@ parsing, validation helpers, config nesting, downloads and dispatch.
 
 ## Real-time video
 
-Vidu S3 Avatar, Vidu S3 Edit and WearAct use `"model_upsamplers": {"spatial": "realtime", "temporal": "realtime"}`.
+Vidu S3 Avatar, Vidu S3 Edit, Loxi-Edit and WearAct use `"model_upsamplers": {"spatial": "realtime", "temporal": "realtime"}`.
 The live menus and generation validation resolve these slots from the registered handlers. Late Post Processing keeps the full list.
 A slot can still specify an explicit list of method IDs. A 3D model that runs the 3D Refiner and the Texturer on its mesh itself, such as
 ActionMesh V2 before it animates the mesh, uses `{"spatial": "3d", "temporal": "3d"}`: WanGP then does not run them after the generation.

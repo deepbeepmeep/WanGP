@@ -632,16 +632,21 @@ class WanGPSession:
         if name_patterns:
             records = [record for record in records if any(fnmatch.fnmatchcase(str(record.get("name", "") or "").casefold(), pattern) for pattern in name_patterns)]
         if query_text:
-            records = [
-                record for record in records
-                if query_text in " ".join(
-                    str(value or "").casefold()
-                    for value in (
-                        record.get("model_type"), record.get("name"), record.get("description"),
-                        record.get("metadata", {}).get("family"), record.get("metadata", {}).get("family_label"), record.get("metadata", {}).get("base_model_type"),
-                    )
-                )
-            ]
+            # A user may write H3-Image as H3 Image or h3_image. Keep version dots and literal description searches.
+            separators = re.compile(r"[\s_-]+")
+            name_query = separators.sub("", query_text)
+
+            def matches(record):
+                metadata = record.get("metadata", {})
+                names = (record.get("model_type"), record.get("name"), metadata.get("family"), metadata.get("family_label"), metadata.get("base_model_type"))
+                if query_text in str(record.get("description") or "").casefold():
+                    return True
+                folded = (str(name).casefold() for name in names if name)
+                if not name_query:  # a search for a literal "-" or "_"
+                    return any(query_text in name for name in folded)
+                return any(name_query in separators.sub("", name) for name in folded)
+
+            records = [record for record in records if matches(record)]
         if resolution is not None:
             selected = []
             for record in records:
@@ -652,6 +657,11 @@ class WanGPSession:
                     record["metadata"]["resolution_assessment"] = assessment
                     selected.append(record)
             records = selected
+        if hasattr(self, "_deepy_download_settings"):
+            from shared.deepy.model_downloads import for_session
+            access = for_session(self)
+            if access is not None:
+                records = [record for record in records if access.visible(record["model_type"])]
         offset = max(0, int(offset or 0))
         if limit is None:
             return records[offset:]
@@ -1027,6 +1037,12 @@ class WanGPSession:
             job = SessionJob(self)
             self._bind_callbacks_to_job(job, callbacks)
             prepared_tasks = copy.deepcopy(tasks)
+            if hasattr(self, "_deepy_download_settings"):
+                from shared.deepy.model_downloads import for_session, prepare_task
+                access = for_session(self)
+                if access is not None:
+                    for task in prepared_tasks:
+                        prepare_task(task, access)
             from shared.utils.workspace_storage import capture_task
             for task in prepared_tasks:
                 if getattr(self, '_workspace_id', None):

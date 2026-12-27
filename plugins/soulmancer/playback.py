@@ -13,6 +13,9 @@ SPEECH_RATE = 14.0  # characters per second until the voice has been measured
 
 def _heard(line, played, seconds):
     """Prefer Zonos token positions. Screen text can lead the audio, especially during a pause."""
+    seconds = line["entry"].get("speech_seconds", seconds)
+    if seconds == 0:
+        return ""
     for at, text, chars in reversed(line["readings"]):
         if at <= played:
             return " ".join(text[:chars].split())
@@ -74,7 +77,12 @@ class Playback:
         readings = []
         # Keep offsets, never JPEGs or a linked history of earlier turns. For several queued
         # lines by one speaker the first discarded line identifies the exact rollback point.
-        photo = dict(entry=entry, run=run.run_id, references=refs, look=self.session.looks.get(aid))
+        photo = dict(entry=entry, run=run.run_id, references=refs, look=self.session.looks.get(aid),
+                     body=getattr(run, "avatar", {}).get("framing") == "body")
+        if getattr(run, "avatar", {}).get("setup"):
+            photo["setup"] = True
+        if getattr(run, "reframe", False) and run.initial_look == photo["look"]:
+            photo["settled"] = run.present_from - 1 / run.recorder.fps
         self.lines[entry["id"]] = dict(**photo, readings=readings, stream=run.stream_id, rate=rate,
                                        photo=photo, previous=self.latest.get(aid))
         self.latest[aid] = photo
@@ -170,6 +178,30 @@ class Playback:
     def take_restart(self, avatar):
         with self.lock:
             return self.restarts.pop(avatar, None)
+
+    def matching_frame(self, avatar, look):
+        """Return to the latest completed picture at this distance, only within the current look."""
+        body = avatar.get("framing") == "body"
+        with self.lock:
+            for line in reversed(self.lines.values()):
+                if line["entry"]["avatar"] != avatar["id"] or "cut" in line:
+                    continue
+                photo = line["photo"]
+                if (photo["look"] or {}) != look:
+                    return None
+                if photo["body"] != body or "stamp" not in photo or photo.get("setup"):
+                    continue
+                # A wink, turn or costume transition can end mid-pose. Prefer the
+                # quiet picture from setup or an ordinary reply in the same look.
+                if "settled" in photo:
+                    stamp = photo["settled"]
+                    break
+                if not photo["entry"].get("animation") and (line.get("previous") or {}).get("look") == photo["look"]:
+                    stamp = photo["stamp"]
+                    break
+            else:
+                return None
+        return recorded_frame(self.session.session_dir / "recordings" / photo["run"], stamp)
 
     def interrupt(self, cursor):
         """The page supplies offsets only. Text, directions, recording paths and references come from this session."""

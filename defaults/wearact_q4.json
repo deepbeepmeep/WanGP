@@ -1,9 +1,12 @@
 {
     "model": {
-        "name": "WearAct 480p 5B W4A8",
+        "name": "WearAct 480p 5B Q4",
         "architecture": "wearact",
-        "description": "Try on a garment from a photo in a video or live camera feed. This 4-bit W4A8 version targets RTX 30 and 40 series GPUs and reduces the transformer from 10 GB to about 3 GB, with some potential loss of fine detail. For best Realtime Performance, it is recommended to use Memory Profile 1 or 3 to load all the (small) weights in VRAM.",
+        "description": "Try on a garment from a photo in a video or live camera feed. Q4 selects W4A4, NVFP4 or W4A8 using your Performance settings. Fine detail and motion can change.",
+        "q4": true,
         "URLs": [
+            "https://huggingface.co/DeepBeepMeep/Wan2.2/resolve/main/wan2.2_wearact_480p_w4a4_convrot.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Wan2.2/resolve/main/wan2.2_wearact_480p_nvfp4.safetensors",
             "https://huggingface.co/DeepBeepMeep/Wan2.2/resolve/main/wan2.2_wearact_480p_w4a8.safetensors"
         ],
         "group": "wan2_2"

@@ -18,7 +18,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from mmgp import transfer
+from mmgp import cuda_graphs, transfer
 
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.attention import AttentionMixin
@@ -424,7 +424,7 @@ class MiniMaxH3VideoAttnProcessor:
         del hidden_states
         if residual is not None:
             projected_list, projected = [projected], None
-            return kernels.linear(attn.to_out, projected_list, residual=residual, residual_scale=residual_scale)
+            return kernels.linear(attn.to_out, projected_list, residual=residual, residual_scale=residual_scale, out=residual)
         return attn.to_out(projected)
 
     @staticmethod
@@ -445,7 +445,7 @@ class MiniMaxH3VideoAttnProcessor:
                                                 fused_quant=lambda query, key, group, core, settings: kernels.split_half_norm_rope_quant_(query, key, table, unit, unit, core, settings))
         projected_list, attention = [attention.flatten(2, 3)], None
         if residual is not None:
-            return kernels.linear(attn.to_out, projected_list, residual=residual, residual_scale=residual_scale)
+            return kernels.linear(attn.to_out, projected_list, residual=residual, residual_scale=residual_scale, out=residual)
         return attn.to_out(_take(projected_list))
 
 
@@ -494,7 +494,12 @@ class MiniMaxH3VideoFeedForward(nn.Module):
         # chunks of whole rows of the flattened tokens (contiguous: no input or residual copies, linears with their bias fused), each
         # expanded projection about as large as the input; the output overwrites its own rows
         rows = hidden_states.view(-1, hidden_states.shape[-1])
-        chunk_rows = max(1, rows.numel() // self.w1.out_features)
+        if pre_norm is not None and cuda_graphs.is_enabled(self):
+            # Whole GEMM tiles, bounded by the expansion room of a full decoder call.
+            limit = AutoencoderKLMiniMaxH3.MAX_CALL_ROWS * rows.shape[-1] // self.w1.out_features
+            chunk_rows = min(limit, kernels.mlp_chunk_rows(rows.shape[0], self.w1.out_features * rows.element_size(), rows.device))
+        else:
+            chunk_rows = max(1, rows.numel() // self.w1.out_features)
         for start in range(0, rows.shape[0], chunk_rows):
             x = rows[start:start + chunk_rows]
             if pre_norm is None:
@@ -524,10 +529,16 @@ class MiniMaxH3VideoTransformerBlock(nn.Module):
         self.ff = MiniMaxH3VideoFeedForward(dim, ffn_mult, bias=bias)
         self.scale2 = nn.Parameter(torch.zeros(dim))
 
+    def cuda_graph_replay_key(self, hidden_states, rotary_emb=None):
+        attn = self.attn
+        if type(self) is not MiniMaxH3VideoTransformerBlock or type(attn.processor) is not MiniMaxH3VideoAttnProcessor:
+            return None
+        return (attn.heads, attn.dim_head, hasattr(attn, "to_q"), attn.use_bias,
+                self.norm1.eps, self.norm2.eps, attn.norm_q.eps, attn.norm_k.eps, self.ff.w1.out_features)
+
     def forward(
-        self, hidden_states: list[torch.Tensor], rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None
+        self, hidden_states: torch.Tensor, rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None
     ) -> torch.Tensor:
-        hidden_states = _take(hidden_states)
         # split q / k / v projections (attention kit) take the normalized input; a fused one gets the norm fused into its kernel
         fused_qkv = (self.attn.to_qkv,) if hasattr(self.attn, 'to_qkv') else ()
         if (all(kernels.can_linear(layer, hidden_states, dtypes=_FUSED_DTYPES)
@@ -540,16 +551,12 @@ class MiniMaxH3VideoTransformerBlock(nn.Module):
         normalized_list, norm_hidden_states = [norm_hidden_states], None
         branch = self.attn(normalized_list, rotary_emb)
         branch_list, branch = [branch], None
-        branch = vae_ops.scaled_residual(branch_list, self.scale1, hidden_states)
-        del hidden_states
-        hidden_states = branch
+        vae_ops.scaled_residual(branch_list, self.scale1, hidden_states, write_residual=True)
         norm_hidden_states = self.norm2(hidden_states.to(self.norm2.weight.dtype)).to(hidden_states.dtype)
         normalized_list, norm_hidden_states = [norm_hidden_states], None
         branch = self.ff(normalized_list)
         branch_list, branch = [branch], None
-        branch = vae_ops.scaled_residual(branch_list, self.scale2, hidden_states)
-        del hidden_states
-        return branch
+        return vae_ops.scaled_residual(branch_list, self.scale2, hidden_states, write_residual=True)
 
 
 class MiniMaxH3VideoViTDecoder3d(nn.Module):
@@ -633,10 +640,11 @@ class MiniMaxH3VideoViTDecoder3d(nn.Module):
         position_ids = torch.cat([position_ids, suffix_ids], dim=1)
         rotary_emb = self.rope(position_ids)
 
-        for block in self.transformer_blocks:
-            if getattr(self, "_interrupt", False):
-                raise GenerationInterrupted
-            hidden_states = block([hidden_states], rotary_emb)
+        with cuda_graphs.scope():
+            for block in self.transformer_blocks:
+                if getattr(self, "_interrupt", False):
+                    raise GenerationInterrupted
+                hidden_states = block(hidden_states, rotary_emb)
 
         hidden_states = self.norm_out(hidden_states)
         if tokens:

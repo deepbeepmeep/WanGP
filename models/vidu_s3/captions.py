@@ -46,7 +46,20 @@ def frame_avatar_outfit(direction):
     return f"The camera pulls back to a waist-up medium shot of <Subject1>, revealing both shoulders and the chest. {direction}"
 
 
-def build_avatar_caption(prompt, reference_count=0, seconds=None, continuing=False, references=None, listening=False, outfit="", backdrop="", portrait_clothes="", background=""):
+def _close_up_direction(direction):
+    """Keep live actions visible within the portrait while preserving the original gesture."""
+    # A close-only character has no wide identity reference. Keep the gesture,
+    # discard camera commands that would contradict the session's framing.
+    direction = re.sub(r"\b(?:the )?camera (?:slowly |smoothly )?(?:widens|pulls back|zooms out|moves back)"
+                       r"(?: in close as| to (?:show|reveal))?\b[,.: ]*", "", direction, flags=re.I)
+    direction = re.sub(r"\b(?:(?:in |to )?(?:a )?(?:full[- ](?:body|length)|wide|waist[- ]up)(?: view| shot)|"
+                       r"(?:from )?head[- ]to[- ](?:toe|feet|shoes)|(?:whole|full)[- ]body(?=[,.:]|$|\s+from\b))\b[,.: ]*", "", direction, flags=re.I)
+    direction = re.sub(r"<Subject1> steps back as ", "", direction, flags=re.I)
+    direction = re.sub(r"<Subject1> steps back and ", "<Subject1> ", direction, flags=re.I)
+    return direction
+
+
+def build_avatar_caption(prompt, reference_count=0, seconds=None, continuing=False, references=None, listening=False, outfit="", backdrop="", portrait_clothes="", background="", motion="", full_body=False, identity="", close_up=False):
     """An Avatar segment's seven-section caption: its sections restored as headings (written bare in WanGP prompts, whose # lines are
     comments), or a plain direction placed in a generic caption of the seven sections: the person and setting of the first frame, or for a
     part that continues the video (continuing: a live instruction) as they are now (a "first frame" caption brings back a setting changed since).
@@ -55,12 +68,16 @@ def build_avatar_caption(prompt, reference_count=0, seconds=None, continuing=Fal
     portrait_clothes and background: separate continuity hints for a live character, without reframing the portrait.
     backdrop: optional plain portrait background to retain while there is no replacement scene.
     listening: the person is silent (listening, idle): the caption
-    says it does not speak instead of describing speech."""
+    says it does not speak instead of describing speech. motion: a timed performance, silent or with speech."""
     lines = prompt.replace("\r", "").strip().split("\n")
     if any(_AVATAR_HEADING.match(line) for line in lines):
         canonical = {name.lower(): name for name in AVATAR_HEADINGS}
         return "\n".join(f"# {canonical[match.group(1).lower()]}" if (match := _AVATAR_HEADING.match(line)) else line for line in lines)
     direction = " ".join(line.strip() for line in lines if line.strip())
+    if full_body and listening:
+        direction = direction.replace("listens silently to the person in front of the camera", "listens silently, alone in frame")
+    if close_up and not full_body:
+        direction = _close_up_direction(direction)
     timing = f"At 0.0-{seconds:.1f} seconds, " if seconds else ""
     source = "the video so far" if continuing else "the first frame"
     subjects, scenes = [f"<Subject1>: The person {'in' if continuing else 'from'} {source}, with the same identity, face, hair and clothing as now."], [f"<Scene1>: The current setting of {source}, which stays in place."]
@@ -117,18 +134,45 @@ def build_avatar_caption(prompt, reference_count=0, seconds=None, continuing=Fal
         clothing = " and ".join(clothes) or outfit
         subjects[0] = f"<Subject1>: The same speaker from {source}, wearing {clothing}."
         retention.insert(0, f"<Subject1>: Preserve the original face, hair and identity from {source}.")
-        if not _AVATAR_FRAMING.search(direction):
+        if not full_body and not _AVATAR_FRAMING.search(direction):
             camera = "a steady waist-up medium shot shows the speaker's face, shoulders and chest clearly."
         else:
             camera = "follow the directed framing."
+    overview = f"In {setting}, <Subject1> {'listens silently without speaking' if listening else 'speaks to the camera'}. {direction}".strip()
+    mouth = ("<Subject1> does not speak: the lips stay closed and still and the jaw relaxed, while the head, eyes and body move naturally."
+             if listening else "While speaking, <Subject1>'s mouth and jaw articulate naturally and fluidly with the speech; when silent, the lips relax closed, while the body and hands stay free to move.")
+    if motion:
+        overview = f"In {setting}, <Subject1> performs a continuous movement. {direction.split(' At ', 1)[0]}"
+        camera = ("the movement continues in one shot." if _AVATAR_FRAMING.search(direction)
+                  else "a medium shot keeps the moving arms, hands and torso of <Subject1> in view.")
+        # Movement changes the pose. Keep the wardrobe, setting and any reference bindings.
+        if not (outfit or clothes or portrait_clothes):
+            subjects[0] = f"<Subject1>: The same person from {source}, with unchanged hair, clothing, sleeves and accessories."
+            if close_up and continuing:
+                retention.append("<Subject1>: Preserve the face and the exact colors, fabric and neckline of the current clothing throughout the motion.")
+        if outfit or clothes:
+            retention.append("<Subject1>: Keep the described clothing, its layers and colors throughout the movement.")
+        if motion == "silent":
+            mouth = "<Subject1> remains silent with relaxed, closed lips throughout the movement."
+        else:
+            mouth = "The lips articulate only the audible words, closing softly as the voice falls silent. The movement continues through the silence."
+    if full_body:
+        camera = "a steady full-length shot keeps <Subject1> fully visible from head to feet, filling the height of the frame."
+    elif close_up and motion:
+        camera = "a steady medium close-up keeps the head, moving arms, hands and upper torso of <Subject1> in view."
+    elif close_up:
+        camera = "the camera stays fixed in a close-up of <Subject1>'s face and shoulders throughout."
+    if identity:
+        clothing = " and ".join(clothes) or outfit or portrait_clothes
+        attire = f"wearing {clothing}" if clothing else "with the same appearance except for directed changes"
+        subjects[0] = f"<Subject1>: {identity.capitalize()} from {source}, {attire}."
+        retention = [item.replace("face, hair and identity", "face, features and identity") if item.startswith("<Subject1>:") else item for item in retention]
     return "\n".join(["# Multimodal Input Description", *images, "",
                       "# Visual Style", f"A photorealistic video keeping the look, lighting and atmosphere of {source}.", "",
                       "# Static Description", *subjects, *scenes, "",
                       "# Retention Analysis", *(retention or ["None"]), "",
-                      "# Shot Overview", f"In {setting}, <Subject1> {'listens silently without speaking' if listening else 'speaks to the camera'}. {direction}".strip(), "",
-                      "# Dynamic Description", (f"{timing}{camera} {direction} " + ("<Subject1> does not speak: the lips stay closed and still "
-                      "and the jaw relaxed, while the head, eyes and body move naturally." if listening else "While speaking, <Subject1>'s mouth and jaw articulate naturally "
-                      "and fluidly with the speech; when silent, the lips relax closed, while the body and hands stay free to move.")).replace("  ", " "), "",
+                      "# Shot Overview", overview, "",
+                      "# Dynamic Description", f"{timing}{camera} {direction} {mouth}".replace("  ", " "), "",
                       "# Frame Overlays", "The frame is clean, with no subtitles, watermarks or graphic overlays."])
 
 

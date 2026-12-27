@@ -428,7 +428,11 @@ class DeepyController:
     def _unload_weights(self) -> None:
         enhancer_offloadobj = self._deps.get_enhancer_offloadobj()
         if enhancer_offloadobj is not None:
-            enhancer_offloadobj.suspend()  # the VRAM of unload_all(), the CUDA graphs kept for its next load
+            from shared.prompt_enhancer.qwen35_text import frequent_handoff
+            if frequent_handoff.get():
+                enhancer_offloadobj.suspend(collect=False)
+            else:
+                enhancer_offloadobj.suspend()  # the VRAM of unload_all(), the CUDA graphs kept for its next load
 
     def answer_visual_query(self, state, media_record, question: str, frame_no: int | None = None, max_image_edge: int | None = None) -> dict[str, Any]:
         """The prompt enhancer's Qwen VL model answers an external agent's visual question directly from the images, as Deepy's inspection does.
@@ -556,7 +560,7 @@ class DeepyController:
                 force_release_on_acquire=True,
             )
 
-    def update_tool_ui_settings(self, state, *, auto_cancel_queue_tasks=None, separate_requests_with_empty_line=None, use_template_properties=None, model_speed=None, model_size=None, width=None, height=None, num_frames=None, audio_duration=None, seed=None, persist=False, **variants):
+    def update_tool_ui_settings(self, state, *, auto_cancel_queue_tasks=None, separate_requests_with_empty_line=None, use_template_properties=None, model_speed=None, model_size=None, model_downloads=None, width=None, height=None, num_frames=None, audio_duration=None, seed=None, persist=False, **variants):
         """variants: the template of each task, given as its ui_key (ui_settings.TEMPLATE_TOOL_UI_KEY)."""
         session = get_or_create_assistant_session(state)
         normalized = set_assistant_tool_ui_settings(
@@ -566,6 +570,7 @@ class DeepyController:
             use_template_properties=use_template_properties,
             model_speed=model_speed,
             model_size=model_size,
+            model_downloads=model_downloads,
             width=width,
             height=height,
             num_frames=num_frames,

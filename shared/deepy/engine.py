@@ -305,6 +305,7 @@ def assistant_tool(
     # and running fast in Deepy's thread, e.g. a transcription, a mask) and "vision" (an inspection by the vision tower) keep the GPU and
     # Deepy's models, parked: the tool takes only the VRAM it needs from them, whatever the VRAM mode; "light_job" (such a tool run as a
     # WanGP job, e.g. a vocal removal) hands the GPU to the job and keeps the models loaded, parked, whatever the VRAM mode.
+    # "stream" hands off like "tool" on frequent live calls, deferring forced cyclic collection until a normal release.
     # enabled: a tool that the user turns on in the configuration is listed only while enabled() is true.
     def decorator(func):
         func._assistant_tool = {
@@ -570,6 +571,7 @@ class AssistantSessionState:
     gallery_workspace_id: str = ""
     plugin_agent_id: str = ""  # the plugin session's background queue owner, never the user's conversation
     plugin_owner_id: str = ""  # installed plugin id for private tools, set only while its job is active
+    plugin_required_models: frozenset[str] = frozenset()  # online download exceptions for this job only
     plugin_generation_skill: bool = False
     plugin_toolboxes: bool = True
     plugin_chat_name: str = ""  # label on assistant cards, independent of the model's persona
@@ -2943,13 +2945,31 @@ class DeepyZeroTools:
         task["priority"] = True
         from shared.utils.workspace_storage import host_for_gen
         host = host_for_gen(gen)
+        entry = {'id': 0, 'params': task}
+        if self.session and self.client_id_prefix == "ai":
+            from shared.deepy import model_downloads
+            api = getattr(getattr(self.session, "prime_toolbox", None), "_api_session", None)
+            access = model_downloads.for_session(api)
+            if api is None:
+                settings = self._get_tool_ui_settings()
+                mode = model_downloads.effective_model_downloads(settings)
+                get_deps = _get_main_attribute("_get_dropdown_deps")
+                if mode != "all" and get_deps is not None:
+                    access = model_downloads.ModelAccess(settings, get_deps(), sys.modules.get(get_deps.__module__),
+                                                         required_models=self.session.plugin_required_models)
+                elif mode != "all" and task.get("model_type") not in model_downloads.online_required_models(self.session.plugin_required_models):
+                    if mode == "none" or task.get("model_type") not in model_downloads.default_models(settings):
+                        entry["plugin_data"] = {"deepy_no_model_downloads": True}
+            if access is not None:
+                try:
+                    model_downloads.prepare_task(entry, access)
+                except ValueError as exc:
+                    return {"status": "error", "error": str(exc)}
         if host:
-            entry = {'id': 0, 'params': task, 'workspace_id': getattr(self, 'workspace_id', None) or host.deepy_workspace_id()}
+            entry["workspace_id"] = getattr(self, 'workspace_id', None) or host.deepy_workspace_id()
             if self._plugin_agent_id:
                 entry['mcp_agent_id'] = self._plugin_agent_id
-            manifest = [entry]
-        else:
-            manifest = task
+        manifest = [entry] if host or "plugin_data" in entry else task
         if self.session and self.session.active_summon:
             self.session.active_summon.register(manifest, "next" if after_summon else None)
         gen["inline_queue"] = manifest
@@ -9988,7 +10008,17 @@ class AssistantEngine:
                 if tool_policy.get("pause_reason") == "light_job" and not self._gpu_acquired:
                     self._acquire_runtime()  # written with an earlier call that sent Deepy out of VRAM: back first, then parked while the job runs, as
                     # when the calls come one by one (Deepy loaded to write the second one): the next request finds it in VRAM
-                self._pause_runtime(pause_reason=tool_policy.get("pause_reason", "tool"))
+                reason = tool_policy.get("pause_reason", "tool")
+                if reason == "stream":
+                    # A live speaker repeatedly suspends the same runtime and weights. Keep the
+                    # ordinary VRAM release, leave cyclic collection to Python and the next full release.
+                    token = qwen35_text.frequent_handoff.set(True)
+                    try:
+                        self._pause_runtime(pause_reason="tool")
+                    finally:
+                        qwen35_text.frequent_handoff.reset(token)
+                else:
+                    self._pause_runtime(pause_reason=reason)
             self._active_tool_context = (message_id, tool_id)
             result = self.tool_box.call(tool_name, arguments)
         except Exception as exc:

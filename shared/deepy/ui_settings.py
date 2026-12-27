@@ -6,6 +6,7 @@ from typing import Any
 from shared.deepy.config import (
     DEEPY_MODEL_SPEED_KEY,
     DEEPY_MODEL_SIZE_KEY,
+    DEEPY_MODEL_DOWNLOADS_KEY,
     DEEPY_TYPE_KEY,
     DEEPY_AUTO_CANCEL_QUEUE_TASKS_DEFAULT,
     DEEPY_AUTO_CANCEL_QUEUE_TASKS_KEY,
@@ -59,7 +60,15 @@ TEMPLATE_TOOL_UI_KEY = deepy_tool_settings.TOOL_UI_KEYS
 MODEL_SELECTION_FIELDS = [
     {"key": "model_speed", "label": "Speed", "choices": [("Fast", "fast"), ("Standard", "standard"), ("No preference", "any")]},
     {"key": "model_size", "label": "Model Size", "choices": [("Smaller", "smaller"), ("Larger", "larger"), ("No preference", "any")]},
+    {"key": "model_downloads", "label": "Allow Model Downloads",
+     "choices": [("All Models", "all"), ("My Selection and Default Templates", "selected"), ("No Downloads", "none")],
+     "info": "Installed models are always available. My Selection includes selected families, models and default Deepy templates. While online, apps can also download models they explicitly require, even with No Downloads."},
 ]
+
+
+def effective_model_downloads(settings):
+    from shared.utils.download import is_offline
+    return "none" if is_offline() else settings["model_downloads"]
 
 
 def normalize_model_preference(value, key):
@@ -85,7 +94,7 @@ GENERATION_PROPERTY_FIELDS = [
 def get_simplified_settings_form(settings, *, prime=None):
     if prime is None:
         prime = get_deepy_config_value(DEEPY_TYPE_KEY, "zero") == "prime"
-    preferences = MODEL_SELECTION_FIELDS if prime else []
+    preferences = [field for field in MODEL_SELECTION_FIELDS if prime or field["key"] == "model_downloads"]
     templates = [{"key": TEMPLATE_TOOL_UI_KEY[tool], "label": deepy_tool_settings.TOOL_DISPLAY_NAMES[tool], "choices": deepy_tool_settings.list_tool_variant_choices(tool, current_variant=settings[TEMPLATE_TOOL_UI_KEY[tool]])}
                  for row in TEMPLATE_TOOL_LAYOUT for tool in row if prime or tool not in deepy_tool_settings.AGENT_TOOL_IDS]
     keys = [*(field["key"] for field in preferences), "use_template_properties", *(field["key"] for field in GENERATION_PROPERTY_FIELDS), *(field["key"] for field in templates)]
@@ -165,6 +174,7 @@ def get_persisted_assistant_tool_ui_settings(server_config: dict[str, Any] | Non
         auto_cancel_queue_tasks=source.get(DEEPY_AUTO_CANCEL_QUEUE_TASKS_KEY, get_deepy_config_value(DEEPY_AUTO_CANCEL_QUEUE_TASKS_KEY, DEEPY_AUTO_CANCEL_QUEUE_TASKS_DEFAULT)),
         separate_requests_with_empty_line=source.get(DEEPY_SEPARATE_REQUESTS_WITH_EMPTY_LINE_KEY, get_deepy_config_value(DEEPY_SEPARATE_REQUESTS_WITH_EMPTY_LINE_KEY, DEEPY_SEPARATE_REQUESTS_WITH_EMPTY_LINE_DEFAULT)),
         model_speed=source.get(DEEPY_MODEL_SPEED_KEY, get_deepy_config_value(DEEPY_MODEL_SPEED_KEY, "fast")),
+        model_downloads=source.get(DEEPY_MODEL_DOWNLOADS_KEY, get_deepy_config_value(DEEPY_MODEL_DOWNLOADS_KEY, "all")),
         model_size=source.get(DEEPY_MODEL_SIZE_KEY, get_deepy_config_value(DEEPY_MODEL_SIZE_KEY, "smaller")),
         use_template_properties=source.get(ASSISTANT_USE_TEMPLATE_PROPERTIES_KEY, get_deepy_config_value(ASSISTANT_USE_TEMPLATE_PROPERTIES_KEY, True)),
         width=source.get(ASSISTANT_OVERRIDE_WIDTH_KEY, get_deepy_config_value(ASSISTANT_OVERRIDE_WIDTH_KEY, ASSISTANT_OVERRIDE_WIDTH_DEFAULT)),
@@ -184,6 +194,7 @@ def store_assistant_tool_ui_settings(server_config: dict[str, Any] | None, setti
         DEEPY_AUTO_CANCEL_QUEUE_TASKS_KEY: normalized["auto_cancel_queue_tasks"],
         DEEPY_SEPARATE_REQUESTS_WITH_EMPTY_LINE_KEY: normalized["separate_requests_with_empty_line"],
         DEEPY_MODEL_SPEED_KEY: normalized["model_speed"],
+        DEEPY_MODEL_DOWNLOADS_KEY: normalized["model_downloads"],
         DEEPY_MODEL_SIZE_KEY: normalized["model_size"],
         ASSISTANT_USE_TEMPLATE_PROPERTIES_KEY: normalized["use_template_properties"],
         ASSISTANT_OVERRIDE_WIDTH_KEY: normalized["width"],
@@ -238,6 +249,7 @@ def normalize_assistant_tool_ui_settings(
     priority: Any = None,
     model_speed: Any = None,
     model_size: Any = None,
+    model_downloads: Any = None,
     width: Any = None,
     height: Any = None,
     num_frames: Any = None,
@@ -253,6 +265,7 @@ def normalize_assistant_tool_ui_settings(
         "auto_cancel_queue_tasks": normalize_deepy_auto_cancel_queue_tasks(get_deepy_config_value(DEEPY_AUTO_CANCEL_QUEUE_TASKS_KEY, DEEPY_AUTO_CANCEL_QUEUE_TASKS_DEFAULT) if auto_cancel_queue_tasks is None else auto_cancel_queue_tasks),
         "separate_requests_with_empty_line": normalize_assistant_separate_requests_with_empty_line(get_deepy_config_value(DEEPY_SEPARATE_REQUESTS_WITH_EMPTY_LINE_KEY, DEEPY_SEPARATE_REQUESTS_WITH_EMPTY_LINE_DEFAULT) if separate_requests_with_empty_line is None else separate_requests_with_empty_line),
         "model_speed": normalize_model_preference(get_deepy_config_value(DEEPY_MODEL_SPEED_KEY, "fast") if model_speed is None else model_speed, "model_speed"),
+        "model_downloads": normalize_model_preference(get_deepy_config_value(DEEPY_MODEL_DOWNLOADS_KEY, "all") if model_downloads is None else model_downloads, "model_downloads"),
         "model_size": normalize_model_preference(get_deepy_config_value(DEEPY_MODEL_SIZE_KEY, "smaller") if model_size is None else model_size, "model_size"),
         "use_template_properties": normalize_assistant_use_template_properties(get_deepy_config_value(ASSISTANT_USE_TEMPLATE_PROPERTIES_KEY, True) if use_template_properties is None else use_template_properties),
         "width": normalize_assistant_override_width(get_deepy_config_value(ASSISTANT_OVERRIDE_WIDTH_KEY, ASSISTANT_OVERRIDE_WIDTH_DEFAULT) if width is None else width),

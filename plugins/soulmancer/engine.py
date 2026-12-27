@@ -28,12 +28,15 @@ import numpy as np
 from tqdm import tqdm
 
 from shared.deepy.assets import TRANSCRIBER_REGISTRY_NAMES
+from shared.deepy.model_downloads import template_models
 
+from . import presets
 from .activity import Activity
 from .checkpoints import Checkpoints, playback_state
-from .face import GUEST_PROFILE, REGISTRY_NAME as FACE_REGISTRY, Face, GpuHolds, dlss_intensity
+from .face import FULL_BODY_CANVAS, GUEST_PROFILE, REGISTRY_NAME as FACE_REGISTRY, Face, GpuHolds, dlss_intensity
 from .presets import CAST_VIDEO_GUIDANCE, GROUP_BATCH, INSTRUCTIONS, LISTENING, LISTENING_BLINK, LISTENING_POSES, LISTENING_SILENT, LISTENING_STILL, MEMORY_RULES, REPLY_LENGTHS, SPEAKING, UNHEARD, UNHEARD_NOTE, USER_VOICES, VIDEO_DURATION_GUIDANCE, VIDEO_OFF, VIDEO_ON, VOICE_GROUP_BATCH, VOICE_INSTRUCTIONS, VOICE_TOOLS, VOICES, cast_brief, cast_persona
 from .recorder import Recorder
+from .presets import PORTRAIT_FEATURES
 from .residency import VideoResidency
 from .playback import Playback, SPEECH_RATE
 from .store import DEEPY_ENGINES, MAX_GROUP, PDD_WEIGHTS, RENDER_MODES, RESOLUTIONS, TEXT_ENCODERS, UPSCALERS, VOICE_WEIGHTS, WEIGHTS, require_portrait, saved_upscaling, saved_weights
@@ -103,13 +106,19 @@ def reply_brief(run, preferences="", avatars=(), video=True):
         if len(avatars) == 1:
             length = REPLY_LENGTHS.get(avatars[0].get("reply_length"), length)
         instruction = f"For casual conversation, prefer {length}."
-    speak = (GROUP_BATCH if video else VOICE_GROUP_BATCH) if len(avatars) > 1 else "Call soulmancer_say with your reply in speech before calling soulmancer_listen."
+    if len(avatars) > 1:
+        speak = GROUP_BATCH if video else VOICE_GROUP_BATCH
+    elif video:
+        speak = 'Call soulmancer_say once, then soulmancer_listen. Use speech for words, animation for performances and speech="" for silence.'
+    else:
+        speak = "Call soulmancer_say with your reply in speech before calling soulmancer_listen."
     return (f"{speak} Plain text is silent. {instruction} "
             "Give the full requested reply for stories, explanations, exact wording or a requested length.")
 
 
-SAID = "Speech generated. Visual changes are unverified. Playback may still be in progress. Do announced work now, then speak again when it is done. Otherwise call soulmancer_listen. If interrupted, rely on the playback report for what reached the user."
+SAID = "Visual changes are unverified. Playback may continue. Do announced work now and speak the result, otherwise call soulmancer_listen."
 VOICE_SAID = SAID.replace("Visual changes are unverified. ", "")
+SILENT_ACTION_DONE = "The silent performance is the reply. Playback may continue. Stay silent and call soulmancer_listen now."
 PLAYBACK_CUT = ("Playback overrides the script for every speaker. Only 'heard' reached the user on the partial line. "
                 "Treat its remaining words and all discarded lines as unwritten, even for jokes or reactions.")
 INTERRUPTED = PLAYBACK_CUT + " Answer the new request first. If the user addresses one speaker, only that speaker replies."
@@ -117,7 +126,7 @@ STOPPED = {"status": "stopped", "note": "The session is over: end your turn with
 
 
 SPEECH_KEYS = ("speech", "message", "text")
-VISUAL_KEYS = ("action", "outfit", "background", "props", "new_look")
+VISUAL_KEYS = ("action", "outfit", "background", "props", "new_look", "animation")
 TABLE_ITEMS = 3  # the media a character keeps on its table (the oldest leave)
 EMOJI = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]")  # not spoken
 DEEPY_LOADING = re.compile(r"(Please Wait While )?Loading|Starting Deepy|Preloading|Moving Weights", re.IGNORECASE)  # Deepy's model loading: the avatar wakes up
@@ -156,10 +165,16 @@ def written_calls(text):
         if isinstance(images, list) and (images or ("images" in value and value.get("action"))):
             shows.append({"images": images, "action": value.get("action", ""), "speaker": value.get("speaker", "")})
         scene = {key: value[key] for key in ("background", "outfit", "props") if value.get(key)}
+        if "speech_timing" in value:
+            scene["speech_timing"] = value["speech_timing"]
         if isinstance(value.get("lines"), list):
             lines.extend({**scene, **line} if isinstance(line, dict) else {**scene, "speech": str(line)} for line in value["lines"] if isinstance(line, (dict, str)))
-        elif speech := next((value[key] for key in SPEECH_KEYS if isinstance(value.get(key), str)), None):
-            lines.append({**scene, "speaker": value.get("speaker", ""), "speech": speech, "action": value.get("action", ""), "new_look": value.get("new_look", False)})
+        else:
+            speech = next((value[key] for key in SPEECH_KEYS if isinstance(value.get(key), str)), "")
+            if value.get("animation"):
+                scene["animation"] = value["animation"]
+            if speech or "animation" in scene:
+                lines.append({**scene, "speaker": value.get("speaker", ""), "speech": speech, "action": value.get("action", ""), "new_look": value.get("new_look", False)})
 
     # Skip JSON nested inside a Python call already recovered above.
     for start, end, value in python_calls(text):
@@ -175,7 +190,13 @@ def written_calls(text):
             value = value["arguments"]
         if isinstance(value, dict):
             collect(value)
-    return [line for line in lines if str(line.get("speech", "")).strip()], shows
+    for line in lines:
+        if line.get("animation"):
+            try:
+                animation_segments(line)
+            except ValueError:
+                del line["animation"]  # recover any real words even if the written timeline was incomplete
+    return [line for line in lines if str(line.get("speech", "")).strip() or line.get("animation")], shows
 
 
 def merge_lines(lines):
@@ -184,7 +205,8 @@ def merge_lines(lines):
     merged = []
     for line in lines:
         previous = merged[-1] if merged else None
-        if previous is not None and str(previous.get("speaker", "")).strip().lower() == str(line.get("speaker", "")).strip().lower():
+        if (previous is not None and not (previous.get("animation") or line.get("animation"))
+                and str(previous.get("speaker", "")).strip().lower() == str(line.get("speaker", "")).strip().lower()):
             previous["speech"] = f"{str(previous.get('speech', '')).strip()} {str(line.get('speech', '')).strip()}"
             actions = [str(action).strip().rstrip(".") for action in (previous.get("action"), line.get("action")) if str(action or "").strip()]
             previous["action"] = ". Then ".join(actions) + "." if actions else ""
@@ -195,7 +217,18 @@ def merge_lines(lines):
                     previous[key] = line[key]
         else:
             merged.append(dict(line))
-    return merged
+    # Keep both parts of an ordered request in the same encoder pass. Each
+    # gets its own audio clock, playback cursor and interruption boundary.
+    scheduled = []
+    for line in merged:
+        timing = line.get("speech_timing", "during")
+        if line.get("animation") and str(line.get("speech") or "").strip() and timing in ("before", "after"):
+            movement = dict(line, speech="")
+            words = dict(speaker=line.get("speaker", ""), speech=line["speech"])
+            scheduled.extend((words, movement) if timing == "before" else (movement, words))
+        else:
+            scheduled.append(line)
+    return scheduled
 
 
 def spoken_fallback(text, limit=1200):
@@ -206,8 +239,9 @@ def spoken_fallback(text, limit=1200):
     if not text.strip() or any(mark in text for mark in ("{", "}", "<tool", "```", "soulmancer_say")):
         return ""
     text = re.sub(r"^\s*(?:#+|[-*•]|\d+[.)])\s+", "", text, flags=re.MULTILINE)
-    lines = [line.strip() for line in re.sub(r"[*_`#>]", "", text).splitlines() if line.strip()]
-    text = " ".join(line if line[-1] in ".!?:;," else line + "." for line in lines).lstrip(" .,;:!?-")
+    # Keep starred words until voice_cues can apply the same emphasis as in a say call.
+    lines = [line.strip() for line in re.sub(r"[_`#>]", "", text).splitlines() if line.strip().strip("*\\ ")]
+    text = " ".join(line if line.rstrip("*\\")[-1] in ".!?:;," else line + "." for line in lines).lstrip(" .,;:!?-")
     if len(text) > limit:
         cut = max(text.rfind(mark, 0, limit) for mark in (". ", "! ", "? "))
         text = text[:cut + 1] if cut > 0 else text[:limit]
@@ -500,7 +534,7 @@ class SoulmancerService:
             self._voice_release = None
             self.voice.release()
 
-    def start(self, mode, cast_ids, conversation=None, rewind=None, replay=None, performance=False, theater=None):
+    def start(self, mode, cast_ids, conversation=None, rewind=None, replay=None, performance=False, theater=None, *, framing=None):
         """Starts a conversation of the cast: conversation an id of its own, "new", or None for its latest one (a new one when it has none).
         A running session ends first; its models stay loaded for this one (switching avatars or conversations is quick)."""
         if theater and self.session and self.session.alive:
@@ -520,10 +554,17 @@ class SoulmancerService:
                 raise RuntimeError("A different conversation is running.")
         # A failed cast switch must leave the current conversation and its history alone.
         archive = theater and theater.archive and theater.archive == conversation
-        available = self.store.play_cast(conversation) if archive else {actor["id"]: actor for actor in self.store.avatars()}
+        if theater or performance or not presets.DISTANT_VIEWS:
+            framing = None
+        available = self.store.play_cast(conversation) if archive else {actor["id"]: actor for actor in self.store.avatars(framing=framing)}
         for key in cast_ids:
             if (actor := available.get(key)) and actor.get("portrait"):
                 require_portrait(actor)
+                if not archive and actor.get("framing") == "body":
+                    # The full-body view still needs the close-up for identity.
+                    require_portrait(actor, self.store._portrait_path(actor))
+                elif not archive and actor.get("framing") == "auto" and (body := self.store._body_path(actor)):
+                    require_portrait(actor, body)
         self.end(wait=60, keep_models=True)
         self._keep_voice()
         with self._lock:
@@ -573,6 +614,7 @@ class SoulmancerService:
                 if self.export and self.export["conversation"] == conversation:
                     self.export = None
             session = LiveSession(self, mode, avatars, conversation, replay=request, video=bool(theater or performance) or config["video"])
+            session.framing = framing
             session.theater = theater
             if performance:
                 from .performance import Performance
@@ -732,31 +774,29 @@ def w4_kernels():
 
 
 def auto_weights(server_config):
-    """Full NVFP4 and W4A8 have similar weight sizes, so only GPU support determines the format."""
-    return "nvfp4" if gpu_class()[1] else "w4a8"
+    from shared.utils.checkpoint_quantization import select_q4
+    return select_q4(server_config)
 
 
 def avatar_weights(config, server_config):
-    """Keep manual choices. Auto uses PDD below the same performance tier as automatic rendering."""
+    """Choose the schedule independently of the Q4 checkpoint format."""
     key = saved_weights(config.get("weights", "auto"))
-    if key in WEIGHTS and gpu_class()[1] in WEIGHTS[key][2]:
+    if key in WEIGHTS:
         return key
-    if auto_weights(server_config) == "w4a8":
-        return "dbm_slim_w4a8"
-    return "nvfp4" if fast_gpu() else "dbm_pdd_nvfp4"
+    return "q4" if fast_gpu() else "dbm_pdd_q4"
 
 
 def voice_weights(config, server_config):
-    """ZONOS Auto follows Avatar Weights' hardware rule, even when testing a manual avatar format."""
-    choice = config["voice_weights"]
-    return auto_weights(server_config) if choice == "auto" else choice
+    from shared.utils.checkpoint_quantization import select_q4
+    if config["voice_weights"] == "bf16":
+        return "bf16"
+    return select_q4(server_config, set(VOICE_WEIGHTS) - {"bf16"})
 
 
 def voice_choices(server_config):
-    selected = voice_weights({"voice_weights": "auto"}, server_config)
-    detail = "Follows the Auto choice for Avatar Weights, even when you select avatar weights manually."
-    return [{"value": "auto", "label": f"Auto: {VOICE_WEIGHTS[selected]}", "detail": detail},
-            *({"value": key, "label": title} for key, title in VOICE_WEIGHTS.items())]
+    return [{"value": "auto", "label": "Auto (Q4)", "detail": "Follows the WanGP Q4 preference for the available voice formats."},
+            {"value": "bf16", "label": VOICE_WEIGHTS["bf16"]},
+            {"value": "q4", "label": "Q4 + Q4 Residual", "detail": "Uses the Q4 preference from WanGP Performance."}]
 
 
 def w4_kernels_advice(config, server_config):
@@ -766,7 +806,7 @@ def w4_kernels_advice(config, server_config):
         return ""
     weights = avatar_weights(config, server_config)
     text_encoder = config["text_encoder"] if config["text_encoder"] in TEXT_ENCODER_RAM_GB else auto_text_encoder(config, server_config)
-    if not weights.endswith("w4a8") and text_encoder != "w4a8":
+    if (weights == "int8" or auto_weights(server_config) != "w4a8") and text_encoder != "w4a8":
         return ""
     return ("The avatar's 4-bit weights run here without their fast kernels: update WGPKernels to 1.8.0 (choose Upgrade in WanGP's update script, "
             "see the Installation guide) and the avatar runs several times faster.")
@@ -892,7 +932,7 @@ def weights_choices(server_config):
     auto = WEIGHTS[key]
     where = f"this {gigabytes:.0f} GB GPU"
     return [{"value": "auto", "label": f"Auto: {auto[0]}", "detail": f"{auto[0]} on {where}. {auto[1]}"},
-            *({"value": key, "label": label, "detail": detail + ("" if not key.endswith("w4a8") or w4_kernels() else " It needs WGPKernels with its W4 kernels: without them it runs several times slower.")}
+            *({"value": key, "label": label, "detail": detail}
               for key, (label, detail, models) in WEIGHTS.items()
               if rtx50 in models)]
 
@@ -913,7 +953,7 @@ def upscaling_choices(config, server_config=None):
 
 
 # Conservative estimates for the total Reserved RAM plan in GiB. MMGP checks actual bytes including promised pins at placement.
-AVATAR_RAM_GB = {"int8": 24.1, "nvfp4": 13.6, "w4a8": 13.7, **dict.fromkeys(PDD_WEIGHTS, 10.7)}
+AVATAR_RAM_GB = {"int8": 24.1, "q4": 13.7, **dict.fromkeys(PDD_WEIGHTS, 10.7)}
 TEXT_ENCODER_RAM_GB = {"int8": 8.3, "w4a8": 4.7}
 AVATAR_EXTRA_RAM_GB = 4.0  # quantized voice, audio encoders, VAE and avatar cache records
 DEEPY_BASE_RAM_GB, DEEPY_ALL_RAM_GB = 4, 22
@@ -1073,8 +1113,11 @@ def face_spec(config, server_config):
     mode = render_mode(config, server_config)
     options = {"refinement": mode.refinement}
     weights = avatar_weights(config, server_config)
+    if weights != "int8":
+        # Include the resolved format in the load key even when the model type stays the same.
+        options["q4_format"] = auto_weights(server_config)
     if weights in PDD_WEIGHTS:
-        options.update(slim=PDD_WEIGHTS[weights], pdd=True)
+        options.update(slim=options["q4_format"], pdd=True)
     profile = config["memory_profile"]
     if profile == "auto":
         plan = profile_plan(config, server_config)
@@ -1098,13 +1141,130 @@ _LOOK_CHANGE = re.compile(
     r"(?:background|setting|scenery|outfit|clothing|costume)\s+(?:changes?|shifts?|transforms?))\b", re.I)
 
 
+def animation_segments(line, name=""):
+    """Keep the director's timed directions on Vidu's half-second audio clock."""
+    parts = line.get("animation") or []
+    if not isinstance(parts, list) or len(parts) > 6:
+        raise ValueError("Give animation as a list of one to six movements with seconds and action.")
+    if parts and line.get("speech_timing", "during") not in ("before", "during", "after"):
+        raise ValueError('Use speech_timing="before", "during" or "after" the animation.')
+    result = []
+    for part in parts:
+        seconds = part.get("seconds") if isinstance(part, dict) else None
+        if (type(seconds) not in (int, float) or not CHUNK_SECONDS <= seconds <= 5 or seconds % CHUNK_SECONDS
+                or not isinstance(part.get("action"), str) or not part["action"].strip()):
+            raise ValueError('Each animation item needs an action and 0.5 to 5 seconds in half-second steps, e.g. {"seconds":4,"action":"<Subject1> dances."}.')
+        direction = _direction(" ".join(part["action"].split()))
+        if name and "<Subject1>" not in direction:
+            # A director may address the performer by name. Vidu knows the portrait by its label.
+            direction = re.sub(rf"^{re.escape(name)}(?=\s|['’]s\b)", "<Subject1>", direction, flags=re.I)
+        result.append((direction, seconds))
+    if sum(seconds for _, seconds in result) > 15:
+        raise ValueError("Keep the total animation within 15 seconds per line.")
+    return result
+
+
+def _needs_full_body(line):
+    """Choose one shot for the entire performance. Only read direction text, never the dialogue."""
+    parts = line.get("animation", ())
+    for part in parts:
+        if "full_body" in part:
+            return str(part["full_body"]).lower() == "true"
+    # Older directors and recovered calls may omit the shot choice.
+    direction = " ".join(part["action"] for part in parts)
+    if re.search(r"\b(?:close[- ]?up|waist[- ]up)\b", direction, re.I):
+        return False
+    if re.search(r"\b(?:sit(?:s|ting)? down|reclin\w*|stands? up|mounts?|rides?|riding|pedal(?:s|ing|ling)?)\b", direction, re.I):
+        return True
+    if _performance_setup(parts):
+        return True
+    if re.search(r"\b(?:seated|chair|sitting)\b", direction, re.I):
+        return False
+    return bool(re.search(r"\b(?:full[- ]body|head[- ]to[- ]toe|footwork|danc(?:e[sd]?|ing)|jump(?:s|ing)?|"
+                          r"squat(?:s|ting)?|cartwheels?|kick(?:s|ing)?|sidestep(?:s|ping)?|lunges?|kneels?|"
+                          r"march(?:es|ing)?|walk(?:s|ing)?|ballet|on one foot|deep bow)\b", direction, re.I))
+
+
+def _performance_setup(parts):
+    """The first pose of a wide performance. Never carry the temporary set into the saved look."""
+    if not parts:
+        return ""
+    setup = parts[0].get("setup")
+    setup = _direction(" ".join(setup.split())[:240]).rstrip(".") if isinstance(setup, str) else ""
+    direction = f'{setup} {parts[0]["action"]}'
+    bike = re.search(r"\b(?:a |the |one )((?:[\w-]+ ){0,3}(?:bicycle|bike))\b|\b(bicycle|bike)\b", direction, re.I)
+    if bike and re.search(r"\b(?:ride[rs]?|riding|cycl\w*|pedal\w*|handlebars)\b", direction, re.I):
+        return (f"<Subject1> rides a {bike[1] or bike[2]} in side view. Hips rest on the saddle, both hands grip the handlebars, "
+                "feet press opposite pedals in circles, both wheels roll along the ground")
+    seat = re.search(r"\b(sofa|couch|armchair|bench|chair|stool)\b", direction, re.I)
+    if seat:
+        # A seat beside the subject tends to remain empty while a second one appears.
+        # Preserve its description and position it where the movement actually starts.
+        detail = re.search(rf"\b(?:a|an|the|one) ((?:[\w-]+ ){{0,3}}{seat[1]})\b", direction, re.I)
+        furniture = detail[1] if detail else seat[1]
+        if re.search(r"\b(?:sits? down|sitting down|lower\w*|settle\w*)\b", direction, re.I):
+            return f"<Subject1> stands with a single {furniture} behind <Subject1>'s knees, seat facing the camera"
+        if setup:
+            return re.sub(r"\b(?:directly )?in front of <Subject1>(?!\w)", "behind <Subject1>'s knees", setup, flags=re.I)
+        if re.search(r"\b(?:sit(?:s|ting)?|reclin\w*|lies?|lying)\b", direction, re.I):
+            return f"a single {furniture} appears just behind <Subject1>'s knees"
+    return setup
+
+
+def _switching_view(run, avatar):
+    if run is None or avatar.get("framing") not in ("auto", "body"):
+        return False
+    if (run.avatar.get("framing") == "body") != (avatar["framing"] == "body"):
+        return True
+    return "setup" in avatar and avatar["setup"] != run.avatar.get("setup", "")
+
+
+class _Animation(NamedTuple):
+    segments: tuple
+    continuation: str
+
+    @property
+    def silent(self):
+        return not self.continuation
+
+    @property
+    def seconds(self):
+        return sum(seconds for _, seconds in self.segments)
+
+
+def _directions(action):
+    """Pre-encoding and live playback must construct exactly the same captions."""
+    if isinstance(action, _Animation):
+        for text, seconds in action.segments:
+            if action.silent:
+                # The director may have included a vocal reaction in a physical cue.
+                text = re.sub(r"\b(?:laugh|giggle|chuckle|talk|speak)(s|ing)?\b(?: breathlessly)?",
+                              lambda m: ("smiling" if m[1] == "ing" else "smiles") + " with closed lips", text, flags=re.I)
+            yield text, seconds, "silent" if action.silent else "speaking"
+        if not action.silent:
+            # Vidu holds the final direction indefinitely. Let any remaining words play naturally.
+            yield action.continuation, DIRECTION_SECONDS, ""
+    else:
+        yield action, DIRECTION_SECONDS, ""
+
+
 class _SpeechLine(NamedTuple):
     avatar: dict
     voiced: str
     speech: str
-    action: str
+    action: str | _Animation
     look: dict
     new_look: bool
+
+
+def _continues_performance(lines, index):
+    """Consecutive parts by the same actor share one final listening loop."""
+    if index + 1 >= len(lines):
+        return False
+    current, following = lines[index:index + 2]
+    return (current.avatar["id"] == following.avatar["id"]
+            and current.avatar.get("framing") == following.avatar.get("framing")
+            and (isinstance(current.action, _Animation) or isinstance(following.action, _Animation)))
 
 
 def _new_look(line):
@@ -1130,8 +1290,8 @@ def _outfit(action, change=False):
 
 
 @functools.lru_cache(maxsize=64)
-def _dark_backdrop(path, updated):
-    """Recognize plain dark portraits from both upper margins. Cache only the description."""
+def _plain_backdrop(path, updated):
+    """Recognize plain studio portraits from both upper margins. Cache only the description."""
     from PIL import Image
     try:
         with Image.open(path) as image:
@@ -1140,6 +1300,8 @@ def _dark_backdrop(path, updated):
         return ""
     margins = np.concatenate((rgb[1:28, 1:7], rgb[1:28, -7:-1]), axis=1).reshape(-1, 3)
     low, high = np.percentile(margins, (10, 90), axis=0)
+    if low.min() >= 246:
+        return "a seamless white studio backdrop"
     if high.max() > 54 or (high - low).max() > 24:
         return ""
     if high.max() <= 10:
@@ -1156,7 +1318,7 @@ def _backdrop(avatar, look):
         return ""
     if look and any(img[2] == "background" for img in look.get("images", ())):
         return ""
-    return _dark_backdrop(avatar["portrait"], avatar.get("updated"))
+    return _plain_backdrop(avatar["portrait"], avatar.get("updated"))
 
 
 def _scene_appearance(look):
@@ -1178,7 +1340,18 @@ def _continuity(avatar, look):
         if match:
             clothes = re.split(r"\s+(?:against|in front of|with (?:a |the )?(?:background|backdrop)\b)|,\s+(?:in|on|at|standing|sitting)\b",
                                match[1], maxsplit=1, flags=re.I)[0].strip(" ,")
-    return dict(outfit=look.get("outfit"), portrait_clothes=clothes, backdrop=_backdrop(avatar, look),
+    source = avatar.get("id") if avatar.get("builtin") else avatar.get("portrait_source")
+    identity = PORTRAIT_FEATURES.get(source, "")
+    if source in ("zoe", "jack"):
+        outfit = look.get("outfit") or ""
+        if avatar.get("framing") != "body" or re.search(r"\b(?:hair|wig|beard|ponytail)\b", outfit, re.I):
+            identity = ""
+        elif source == "zoe" and not re.search(r"\bheadphones\b", outfit, re.I):
+            # A wardrobe note about an accessory must not turn off hair continuity.
+            identity += " and black headphones around her neck"
+    return dict(outfit=look.get("outfit"), portrait_clothes=clothes, backdrop=_backdrop(avatar, look), full_body=avatar.get("framing") == "body",
+                close_up=avatar.get("framing") == "close",
+                identity=identity,
                 background=look.get("background") if "background" not in uses else None)
 
 
@@ -1369,6 +1542,37 @@ class _LoopAppearance:
         return bool((changed[:-1] & changed[1:] & (delta[-1].max(-1) > 30)).any())
 
 
+class _ListeningSamples:
+    """Join speech pauses to the CPU pictures before JPEG encoding. A viewer may be seconds
+    behind this thread. Only that viewer can choose a loop matching the actual cut."""
+    def __init__(self):
+        self.quiet = {}
+
+    def audio(self, index, mono):
+        # A partial final frame and the padding at the end of a read aren't evidence of a pause.
+        size = AVATAR_RATE // FPS
+        rows = mono[:len(mono) // size * size].reshape(-1, size)
+        energy = np.einsum("ij,ij->i", rows, rows)
+        self.quiet[index] = (energy < size * .005 ** 2).tolist()
+        if len(self.quiet) > 32:  # bound the audio lead even if no pictures arrive
+            del self.quiet[next(iter(self.quiet))]
+
+    def pictures(self, frames, times):
+        # One RGB sample per cell. Never keep a view of the borrowed full-size frames.
+        h, w = frames.shape[1:3]
+        if min(h, w) < 16:
+            return []
+        y, x = h // 16, w // 16
+        samples = frames[:, y//2::y, x//2::x, :][:, :16, :16]
+        result = []
+        for sample, stamp in zip(samples, times):
+            number = round(stamp * FPS)
+            index, offset = divmod(number - 1, CHUNK_FRAMES)  # frame zero is the portrait
+            quiet = self.quiet.get(index, ())
+            result.append((number, offset < len(quiet) and quiet[offset], base64.b64encode(sample.tobytes()).decode("ascii")))
+        return result
+
+
 def _stage_reference(image):
     _, description, use = image
     return {"description": description, "use": "prop" if use == "kept_prop" else use}
@@ -1385,9 +1589,27 @@ def _staged_video(session):
     return bool(stage and not getattr(stage, "plain_stage", False))
 
 
-def _opening_caption(session, avatar, look, images, resume=False):
+def _opening_caption(session, avatar, look, images, resume=False, reframe=False):
     from models.vidu_s3.captions import build_avatar_caption
+    look = look or {}
     opening = f"{LISTENING_STILL} {_image_direction(images)}" if images else LISTENING_STILL
+    if reframe and not resume:
+        setting = next((f"<Image{i}>" for i, (_, _, use) in enumerate(images, 1) if use == "background"), look.get("background"))
+        outfit = next((f"the garment from <Image{i}>" for i, (_, _, use) in enumerate(images, 1) if use == "garment"), look.get("outfit"))
+        if avatar.get("setup"):
+            opening = f"{avatar['setup']}. The entire subject and the object fill the frame. "
+            if outfit:
+                opening += f"<Subject1> immediately puts on {outfit}. Keep all other clothes and footwear unchanged. "
+            if setting:
+                opening += f"The background immediately becomes {setting}. "
+            opening += _image_direction(images) if images else ""
+        else:
+            if outfit:
+                opening = f"Immediately <Subject1> changes into {outfit}. Keep all other garments and their colors unchanged. {opening}"
+            if setting:
+                opening = f"The old background dissolves immediately into {setting}, filling the scene behind <Subject1>. {opening}"
+            if avatar.get("framing") == "body":
+                opening = f"Hold a full-length view with <Subject1> filling the frame from head to feet. {opening}"
     if _staged_video(session):
         setting = next((f"<Image{i}>" for i, (_, _, use) in enumerate(images, 1) if use == "background"),
                        (look or {}).get("background"))
@@ -1400,7 +1622,7 @@ def _opening_caption(session, avatar, look, images, resume=False):
         opening = f"{opening} {session.theater.solo}"
     return build_avatar_caption(f"{opening} {_appearance(look)}".strip(), len(images),
                                 references=[_stage_reference(image) for image in images] or None,
-                                listening=True, **_continuity(avatar, look))
+                                listening=True, motion="silent" if avatar.get("setup") else "", **_continuity(avatar, look))
 
 
 class AvatarRun:
@@ -1411,8 +1633,9 @@ class AvatarRun:
     needs no warmup and takes no direction."""
 
     stage_idle = False
+    _silent_motion = None
 
-    def __init__(self, session, avatar, shape, resolution, look=(), resume=None):
+    def __init__(self, session, avatar, shape, resolution, look=(), resume=None, *, reframe=False):
         from shared.utils import live_stream
         # shape: its video's (height, width), KV cache and spatial upsampling, which the runs made in turns share (the model's caches); resolution:
         # the size it is made at ('WxH', the Video Quality's or a share of it); look: the character's garments and background [(path, description,
@@ -1428,10 +1651,18 @@ class AvatarRun:
         # The first four silent reads let the portrait acquire the set. Keep the final
         # three for the idle loop, with original stream times for speech and retakes.
         self.present_from = HEAD_SECONDS + 4 * CHUNK_SECONDS if self.stage_idle and not resume else 0
+        self.reframe = reframe
+        self.zoom = None
+        if reframe:
+            # Keep the old view on screen while the other portrait acquires the current scene.
+            needs_setup = avatar.get("setup") or look or any((session.looks.get(avatar["id"]) or {}).values())
+            self.warmup = 1 if resume or not needs_setup else 4
+            self.present_from = HEAD_SECONDS + self.warmup * CHUNK_SECONDS
         self.drained = threading.Event()
-        self.refresh_loop = bool(resume) and session.video
+        self.refresh_loop = (bool(resume) or reframe) and session.video
         self.idle_pose = 0
         self.appearance = _LoopAppearance(spare=not resume)
+        self.listening_samples = None
         self.initial_look = session.looks.get(avatar["id"])
         self.reference_files = dict(enumerate(look, 1))
         self.feed, self.placeholder = live_stream.create_feed(rate=AVATAR_RATE, channels=2, lead=None, turn=self.turn if session.video else None, idle_reads=self.warmup, on_idle=self._on_idle)
@@ -1450,6 +1681,7 @@ class AvatarRun:
         self.direction = None  # (text, refs) waiting for the stream (the run starting)
         self.idle_sent = False  # IDLE_PLAN directs the silence after the last line (sent, not replaced since)
         self.pending_idle = None  # listening instructions for the first silent read after the last words
+        self._continuing_performance = False
         self.idle_start = None  # the read at whose chunk the model took it
         self.listen_start = 0  # the read from which the avatar listens (its direction a listening one; None: it speaks): the run starts listening
         self.references = {position: _stage_reference(image) for position, image in enumerate(look, 1)}
@@ -1489,7 +1721,7 @@ class AvatarRun:
                 # in them would flutter), the loop of the silence that follows its lines takes over (a blink placed by IDLE_PLAN)
                 # a character with a look (garments, a background) puts it on from its first chunk: its video starts from its portrait
                 from PIL import Image
-                caption = _opening_caption(session, self.avatar, self.initial_look, self.look, self.resume)
+                caption = _opening_caption(session, self.avatar, self.initial_look, self.look, self.resume, self.reframe)
                 self.seed = random.randint(0, 2**31 - 1)
                 first = self.resume or session.rewind_frames.pop(self.avatar["id"], None)
                 portrait = io.BytesIO(first) if first else self.avatar["portrait"]
@@ -1501,6 +1733,10 @@ class AvatarRun:
                               size=size, references=[Image.open(path).convert("RGB") for path, _, _ in self.look],
                               spatial_handoff=self.spatial_handoff, dlss_stabilize=stabilize,
                               identity_portrait=self.avatar["portrait"] if self.resume else None,
+                              full_body=self.avatar.get("framing") == "body",
+                              close_portrait=session.store._portrait_path(self.avatar) if self.avatar.get("framing") == "body" and (not first or self.resume) else None,
+                              preview_feed=self.feed,
+                              replace_background=bool((self.initial_look or {}).get("background") or any(use == "background" for _, _, use in self.look)),
                               prepare_during_opening=True)
         except Exception as error:
             fatal = _fatal_cuda_error(error)
@@ -1528,14 +1764,34 @@ class AvatarRun:
 
     def _opened(self):
         self.stream_id = self.feed.stream.id
+        # A performance can be interrupted before its first pause. Keep the final silent
+        # half-second in the new view, unless it is already acting with furniture or a vehicle.
+        setup_idle = bool(self.reframe and not self.avatar.get("setup") and self.session.idle_animation)
+        keep_from = self.present_from
+        if self.reframe:
+            keep_from -= CHUNK_SECONDS if setup_idle else HEAD_SECONDS
         self.recorder = Recorder(self.session.session_dir / "recordings" / self.run_id, self.feed.stream, AVATAR_RATE, seed=self.seed,
-                                 keep=(self.present_from, HEAD_SECONDS + self.warmup * CHUNK_SECONDS))  # (its warmup's listening, as the page's spare loop)
+                                 keep=(keep_from, HEAD_SECONDS + self.warmup * CHUNK_SECONDS))
         self.feed.stream.on_publish = self._on_publish
-        self.feed.stream.on_pixels = self.appearance.observe
+        self._sync_listening_samples()
+        self.feed.stream.on_pixels = self._on_pixels
         self.feed.stream.viewer_paces = True  # AvatarPlayer schedules timestamps with its own audio clock
         if self.direction is not None:
             self.instruct(*self.direction)
-        self.session.service.publish({"type": "stream", "avatar": self.avatar["id"], "stream": self.stream_id, "head": HEAD_SECONDS, "present_from": self.present_from})
+        self.session.service.publish({"type": "stream", "avatar": self.avatar["id"], "stream": self.stream_id, "head": HEAD_SECONDS,
+                                      "present_from": self.present_from, "zoom": self.zoom, "setup_idle": setup_idle})
+
+    def _sync_listening_samples(self):
+        enabled = not self.session.theater and self.session.performance is None and self.session.idle_animation
+        if enabled != (self.listening_samples is not None):
+            self.listening_samples = _ListeningSamples() if enabled else None
+
+    def _on_pixels(self, frames, times):
+        self.appearance.observe(frames, times)
+        samples = self.listening_samples
+        if samples is not None and len(times):
+            self.session.service.publish({"type": "listening_samples", "avatar": self.avatar["id"], "stream": self.stream_id,
+                                          "frames": samples.pictures(frames, times)})
 
     def _on_resume(self):
         self.idle = False
@@ -1552,6 +1808,11 @@ class AvatarRun:
         self.idle = True
         self.session.gpu.free(self)
         self.end_line(spoken=True)
+        if self.reframe and last < self.warmup:
+            # The player never received these setup frames. The first visible
+            # line must still supply a listening loop for this camera distance.
+            self.drained.set()
+            return
         animate = self.session.idle_animation  # (without a loop of its own, the page replays the avatar's last one)
         event = {"type": "idle", "avatar": self.avatar["id"], "stream": self.stream_id, "from": HEAD_SECONDS + max(first, last - LOOP_READS + 1) * CHUNK_SECONDS,
                  "to": HEAD_SECONDS + (last + 1) * CHUNK_SECONDS, "loop": False, "animate": animate}
@@ -1579,7 +1840,7 @@ class AvatarRun:
         if not speech and idle is not None:
             animate, refs, optional = idle
             self.pending_idle = None
-            if not animate and self.line_from is not None:
+            if not animate and not self._continuing_performance and self.line_from is not None:
                 start = round((self.line_from - HEAD_SECONDS) / CHUNK_SECONDS)
                 if self.appearance.changed(start, index) and self.session.idle_animation and not self.session._interrupted():
                     self.refresh_loop = animate = True
@@ -1603,13 +1864,15 @@ class AvatarRun:
                                                   "to": HEAD_SECONDS + (index + IDLE_READS) * CHUNK_SECONDS})
             else:
                 self.instruct(LISTENING, refs)
-        if index + 1 == self.warmup and not self.resume:
+        if index + 1 == self.warmup and not self.resume and not self.reframe:
             self.feed.forget_chunks()  # its pace from now on (the warmup's chunks captured graphs)
             # its reads 1-5 listened (the last one takes the line's direction): the page keeps them as its idle loop until a pause makes one
             if self.session.video:
                 self.session.service.publish({"type": "spare", "avatar": self.avatar["id"], "stream": self.stream_id, "from": max(self.present_from, HEAD_SECONDS + CHUNK_SECONDS),
                                               "to": HEAD_SECONDS + (WARMUP_READS - 1) * CHUNK_SECONDS})
         if speech:
+            if self._silent_motion and self.line and 0 < self.line.get("speech_seconds", 0) <= self.spoken + 1e-6:
+                self._continue_silently()
             marks = self.line_marks
             if (self.line_from is None and marks is self.session.marks and marks and "voiced" in marks
                     and "input" in marks and "chunk_timing" not in marks and "first_chunk" not in marks):
@@ -1632,6 +1895,9 @@ class AvatarRun:
             self._update_lead(speech / AVATAR_RATE)
             self._track_end()
             mono = np.clip(audio[0, :speech] if audio.shape[0] else audio[:speech], -1, 1)
+            samples = self.listening_samples
+            if samples is not None and not (self.line and self.line.get("animation")):
+                samples.audio(index, mono)
             pcm = (mono * 32767).astype(np.int16).tobytes()
             self.session.service.publish({"type": "audio", "avatar": self.avatar["id"], "stream": self.stream_id, "t": HEAD_SECONDS + index * CHUNK_SECONDS,
                                           "rate": AVATAR_RATE, "pcm": base64.b64encode(pcm).decode("ascii"), "line": self.line["id"] if self.line else None})
@@ -1666,6 +1932,7 @@ class AvatarRun:
                         self._speech_chunks.extend([sum(self.line_chunks[-size:]) / size] * size)
                 else:
                     self._first_publish = now
+                    self._first_publish_stamp = stamp
                 self._last_publish = now, stamp
                 probe = self.line_marks and self.line_marks.get("diagnostic")
                 if probe and probe.status == "running":
@@ -1760,7 +2027,7 @@ class AvatarRun:
                 # The cold rate models continuous speech. Allow for internal pauses until
                 # the voice has a measured rate (which already includes its pauses).
                 duration += .3 * len(re.findall(r"[.,!?;:…—]+\s+", line["text"]))
-            duration = max(duration + CHUNK_SECONDS, self.spoken + self.feed.pending_seconds)
+            duration = max(duration + CHUNK_SECONDS, self.spoken + self.feed.pending_seconds, line.get("animation", 0))
         remaining = duration - media - CHUNK_SECONDS
         intervals = max(0, math.ceil(duration / CHUNK_SECONDS - 1e-8) - 1)
         drift = max(0., chunk - CHUNK_SECONDS) * max(0, math.ceil(remaining / CHUNK_SECONDS - 1e-8))
@@ -1815,6 +2082,7 @@ class AvatarRun:
         self.end_line()
         if self.pace_revision != self.session.pace_revision:
             self.pace_revision = self.session.pace_revision
+            self._sync_listening_samples()
             self._warm_chunks.clear()
             self._speech_chunks.clear()
         self.voice_seed = None
@@ -1842,6 +2110,19 @@ class AvatarRun:
             clip = {"id": entry["id"], "avatar": self.avatar["id"], "run": self.run_id, "from": window[0], "to": window[1], "text": entry["text"], "time": entry["time"]}
             if not self.session.video:
                 clip["video"] = False  # the page replays it with its voice's ring
+            elif self.avatar.get("framing") == "body":
+                clip["full_body"] = True
+            if self.session.video and len(self.line_chunks) >= 3:
+                # First picture of the first published chunk to first picture of
+                # the last. Count media time, not callbacks (upscaling and batching).
+                last, stamp = self._last_publish
+                frames = round((stamp - self._first_publish_stamp) * FPS)
+                elapsed = last - self._first_publish
+                if frames > 0 and elapsed > 0:
+                    rate = round(frames / elapsed, 1)
+                    clip["video_generation"] = {"frames": frames, "seconds": round(elapsed, 4), "fps": rate}
+                    tqdm.write(f"[Soulmancer] Avatar video generation between chunks: {rate:.1f} fps "
+                               f"({frames} frames in {elapsed:.2f} s, playback {FPS} fps)")
             if self.avatar.get("voice") and self.avatar["voice"] != "sample" and not entry.get("recorded"):
                 clip["voice_preset"] = self.avatar["voice"]
             if (seed := getattr(self, "voice_seed", None)) is not None:
@@ -1853,12 +2134,13 @@ class AvatarRun:
                     clip["direction_io"] = timing["direction_io"]
             self.session.add_clip(clip)
             self.session.playback.generated(entry["id"], self.recorder, window[1])
-            if current and self.spoken > 1.0 and not entry.get("recorded") and not self.session.playback.cancelled(entry["id"]):
+            if current and self.spoken > 1.0 and not entry.get("recorded") and not entry.get("animation") and not self.session.playback.cancelled(entry["id"]):
                 rates, voice = self.session.speech_rates, self.voice_key
                 rates[voice] = 0.5 * rates.get(voice, SPEECH_RATE) + 0.5 * len(entry["text"]) / self.spoken
 
-    def prepare_idle(self, last_speaker, refs):
-        animate = self.session.idle_animation
+    def prepare_idle(self, last_speaker, refs, *, continuing=False):
+        self._continuing_performance = continuing
+        animate = self.session.idle_animation and not continuing
         required = animate and self.refresh_loop
         optional = animate and last_speaker and not required
         self.feed.idle_reads = (STAGE_IDLE_READS if self.stage_idle else IDLE_READS) if required else 1
@@ -1873,9 +2155,9 @@ class AvatarRun:
         ahead = self.spoken - (time.perf_counter() - self._first_publish)
         return ahead >= IDLE_READS * max(gaps) + .25
 
-    def _idle_captions(self, refs, look=None, pose_index=None):
+    def _idle_captions(self, refs, look=None, pose_index=None, *, avatar=None):
         pose = LISTENING_POSES[self.idle_pose if pose_index is None else pose_index]
-        return [(self._caption(pose if text == LISTENING_STILL else text, refs, seconds, listening=True, look=look), seconds)
+        return [(self._caption(pose if text == LISTENING_STILL else text, refs, seconds, listening=True, look=look, avatar=avatar), seconds)
                 for text, seconds in IDLE_PLAN]
 
     def instruct_idle(self, refs=()):
@@ -1884,14 +2166,15 @@ class AvatarRun:
         if stream is None or self.ended.is_set():
             return False
         self.direction = (LISTENING, tuple(refs))
+        self._silent_motion = None
         self.idle_sent, self.idle_start = True, None
         stream.on_take = self._taken
         captions = self._idle_captions(refs)
         self.idle_pose = (self.idle_pose + 1) % len(LISTENING_POSES)
-        changed = self._opening_changed()
+        changes = self._opening_changes()
         stream.instruct([{"text": caption,
                           "seconds": seconds, "refs": list(refs), "clear_refs": not refs, "idle": True, "listening": True,
-                          "opening_changed": changed} for caption, seconds in captions])
+                          **changes} for caption, seconds in captions])
         return True
 
     def _taken(self, batches):
@@ -1908,17 +2191,45 @@ class AvatarRun:
         self.pending_idle = None
         self.idle_sent = False
         self.direction = (text, tuple(refs))
+        self._silent_motion = None
         stream = self.feed.stream
         if self.session.video and stream is not None and not self.ended.is_set():
             stream.on_take = self._taken
             listening = text in (LISTENING, LISTENING_SILENT, LISTENING_STILL)
-            stream.instruct([{"text": self._caption(text, refs, DIRECTION_SECONDS, listening), "seconds": DIRECTION_SECONDS,
-                              "refs": list(refs), "clear_refs": not refs, "listening": listening, "opening_changed": self._opening_changed()}])
+            changes = self._opening_changes()
+            def batch(action):
+                return [{"text": self._caption(part, refs, seconds, listening, motion=motion), "seconds": seconds,
+                         "refs": list(refs), "clear_refs": not refs, "listening": listening, **changes}
+                        for part, seconds, motion in _directions(action)]
 
-    def _opening_changed(self):
-        return _scene_appearance(self.session.looks.get(self.avatar["id"])) != _scene_appearance(self.initial_look)
+            instructions = batch(text)
+            if isinstance(text, _Animation):
+                instructions[0]["motion_seconds"] = text.seconds
+                if not text.silent:
+                    self._silent_motion = batch(text._replace(continuation=""))
+            stream.instruct(instructions)
 
-    def _caption(self, text, refs, seconds, listening=False, look=None):
+    def _continue_silently(self):
+        """First entirely unvoiced read. Keep the original phase boundaries and the pre-encoded captions."""
+        remaining, self._silent_motion = self._silent_motion, None
+        elapsed = self.spoken
+        while remaining and remaining[0]["seconds"] <= elapsed:
+            elapsed -= remaining.pop(0)["seconds"]
+        if remaining:
+            remaining[0]["seconds"] -= elapsed
+            remaining[0]["motion_seconds"] = sum(part["seconds"] for part in remaining)
+            self.feed.stream.instruct(remaining)
+
+    def _opening_changes(self):
+        """A new backdrop can compete with the original portrait even during idle reads."""
+        now = _scene_appearance(self.session.looks.get(self.avatar["id"]))
+        opening = _scene_appearance(self.initial_look)
+        def background(scene):
+            return scene[1], tuple(path for path, use in scene[2] if use == "background")
+        return {"opening_changed": now != opening,
+                "portrait_background_changed": self.avatar.get("framing") == "close" and background(now) != background(opening)}
+
+    def _caption(self, text, refs, seconds, listening=False, look=None, motion="", *, avatar=None):
         """Use the same wardrobe when encoding directions in advance, speaking and listening."""
         from models.vidu_s3.captions import build_avatar_caption
         if look is None:
@@ -1929,7 +2240,7 @@ class AvatarRun:
                 text = f"{self.session.theater.solo} {text}"
         references = [self.references.get(ref) for ref in refs]
         return build_avatar_caption(text, len(refs), seconds, continuing=True, references=references if None not in references else None,
-                                    listening=listening, **_continuity(self.avatar, look))
+                                    listening=listening, motion=motion, **_continuity(avatar or self.avatar, look))
 
     def end(self):
         self.closing = True
@@ -1939,6 +2250,7 @@ class AvatarRun:
 class LiveSession:
     performance = None
     theater = None
+    framing = None
     residency = None
 
     video = True  # off, the conversation is voice only: Vidu S3 is not loaded, the voice and the ears stay in VRAM beside Deepy and each
@@ -2003,6 +2315,7 @@ class LiveSession:
         self.failures = 0
         self.marks = {}
         self.user_turn = 0
+        self._last_animation = None
         self.refs = {}  # avatar id -> reference positions of its current run (show)
         self._after_say = False  # Deepy goes on after lines said (its turn ends, or it does what they announced): the status stays "listening"
         self._answered = self._listen_reminded = False  # scoped to one user request within a held job
@@ -2033,8 +2346,9 @@ class LiveSession:
                 self.rewind_history = playback_state(rows, self.playback.last_number, limit=16000)
             self.checkpoints.sync(history)
             self.playback.last_completed = self.rewind_history["last_completed_line"]
-            for aid in self.cast_ids:
-                frame = self.playback.photos.restored_frame(aid)
+            for avatar in self.avatars:
+                aid = avatar["id"]
+                frame = self.playback.photos.restored_frame(aid, full_body=avatar.get("framing") == "body")
                 if frame:
                     self.rewind_frames[aid] = frame
         self._job_lock = threading.RLock()  # a turn ending drains the inbox under this same lock
@@ -2056,7 +2370,8 @@ class LiveSession:
 
     def _speech_pause(self):
         # A settings change replaces the plan while this Deepy job stays open.
-        return self.residency.pause_reason()
+        reason = self.residency.pause_reason()
+        return "stream" if reason == "tool" and self.residency.enabled else reason
 
     def _make_room(self):
         # An interrupted batch may have stopped before its final line could park the voice.
@@ -2077,11 +2392,11 @@ class LiveSession:
         return not self.theater and self.performance is None and self.service.ears.live
 
     def describe(self):
-        return {"mode": self.mode, "cast": self.cast_ids, "video": self.video, "alive": self.alive, "ready": self.ready, "resumed": self.resumed, "conversation": self.conversation_id, "clips": self.clips[-200:],
+        return {"mode": self.mode, "cast": self.cast_ids, "video": self.video, "framing": self.framing, "alive": self.alive, "ready": self.ready, "resumed": self.resumed, "conversation": self.conversation_id, "clips": self.clips[-200:],
                 "performance": self.performance is not None, "activity": self.activity, "stats": self.live_stats, "live_words": self.live_words,
                 **({"theater": self.theater.describe()} if self.theater else {}),
                 "streams": {avatar: run.stream_id for avatar, run in list(self.runs.items()) if run.stream_id is not None and not run.ended.is_set()},
-                "present_from": {run.stream_id: run.present_from for run in list(self.runs.values()) if run.stream_id and run.present_from} if self.theater else {},
+                "present_from": {run.stream_id: run.present_from for run in list(self.runs.values()) if run.stream_id and run.present_from},
                 "speaking": self.speaking_avatar, "transcript": list(self.transcript), "table": self.table_view(), "line_seconds": dict(self.line_seconds), **self.pause_state()}
 
     def table_view(self):
@@ -2109,9 +2424,13 @@ class LiveSession:
             phase, text = "paused", ""
         self.service.publish({"type": "status", "phase": phase, "text": text})
 
-    def say_line(self, role, name, text, avatar=None, recording=None, media=(), take=None, line_number=None, story_change=None, visible=None):
+    def say_line(self, role, name, text, avatar=None, recording=None, media=(), take=None, line_number=None, story_change=None, visible=None, animation=None):
         """recording: the audio file of the user's spoken words, kept with the conversation (voices/<entry id>.<suffix>) for its export."""
         entry = {"id": uuid.uuid4().hex[:10], "role": role, "name": name, "text": text, "avatar": avatar, "time": time.time()}
+        if animation:
+            entry["animation"] = animation.seconds
+            if animation.silent:
+                entry["speech_seconds"] = 0
         if story_change:
             entry["story_change"] = story_change
         if line_number is not None:
@@ -2328,7 +2647,7 @@ class LiveSession:
             tools = {"soulmancer_say": {"pause_reason": self._speech_pause}}
         with self._job_lock:
             self.job = self.plugin.deepy.run(request, media=references, session_dir=self.deepy_dir, workspace=workspace, title=title[:120],
-                                             generation_skill=True, plugin_toolboxes=False,
+                                             generation_skill=True, plugin_toolboxes=False, required_models=template_models("edit_image", "gen_video_with_refs"),
                                              instructions=(INSTRUCTIONS if self.video else VOICE_INSTRUCTIONS) + (MEMORY_RULES if shared_memory else ""),
                                              tool_overrides=tools, assistant=assistant, thinking=THINKING,
                                              beside_generation=True, shared_memory=shared_memory, hold=True, engine=self.engine, yield_on_request=True,
@@ -2615,13 +2934,16 @@ class LiveSession:
         return spec
 
     def _shape(self, avatar, config):
-        """(the shape of avatar's run, the size it is made at) for config. A group's characters share one size, the narrowest fitted portrait's
+        """A solo performance uses the body photo. A group's characters share one size, the narrowest fitted portrait's
         (with a roughly 3:4 minimum aspect). Runs of one size share the model's caches, so they all warm up at launch and keep their
         runs between turns, where characters of different sizes would end each other's runs at every change of speaker."""
         server_config = self.service.render_config
         resolution, upscale = render_plan(config, server_config)
         face, model_type = self.service.face, face_model(config, server_config)[0]
-        size = min((face.size(other["portrait"], resolution, model_type) for other in self.avatars), key=lambda size: size[1] / size[0])
+        if FULL_BODY_CANVAS and avatar.get("framing") == "body" and len(self.avatars) == 1 and self.video:
+            size = face.size(avatar["portrait"], resolution, model_type, full_body=True)
+        else:
+            size = min((face.size(other["portrait"], resolution, model_type) for other in self.avatars), key=lambda size: size[1] / size[0])
         stabilize = dlss_intensity(upscale) is not None and config.get("dlss_stabilize", True)
         idle = idle_cache_modes(config, server_config)
         if _staged_video(self) and len(self.avatars) > 1:
@@ -2755,21 +3077,35 @@ class LiveSession:
         if run is not None and not run.ended.is_set() and not self.remote:
             run.feed.rest()
 
-    def _start_run(self, avatar, *, backstage=None):
+    def _start_run(self, avatar, *, backstage=None, original=False):
         """The run of avatar's character, made the current one: the run kept since its last line (its video goes on where it was, without a
         warmup), or a new one (its warmup first). The character who spoke before rests (its run gives the GPU back at its next read and
         idles). The model makes videos in turns only of one size and KV cache (they share its caches): the runs of another end first."""
         with self.service.run_lock:
             if backstage is not None and (avatar["id"] in self.runs or self._interrupted()):
                 return None
-            return self._start_run_locked(avatar, backstage=backstage)
+            return self._start_run_locked(avatar, backstage=backstage, original=original)
 
-    def _start_run_locked(self, avatar, *, backstage=None):
+    def _start_run_locked(self, avatar, *, backstage=None, original=False):
         if self.stopping.is_set():
             return None
         previous, run = self.run, self.runs.get(avatar["id"])
         # Close stale causal state under Soulmancer's GPU ownership, never on a browser request while Deepy is using it.
         restart = self.playback.take_restart(avatar["id"])
+        switching = _switching_view(run, avatar)
+        if original:
+            # A caption can restore the clothing but leave the last scene in the rolling history.
+            # Use the same one-read restart as an interruption, seeded from the portrait.
+            restart = {"frame": Path(avatar["portrait"]).read_bytes(), "references": ()}
+        elif switching:
+            current = self.looks.get(avatar["id"], {})
+            frame = None
+            if not avatar.get("setup"):
+                frame = self.playback.matching_frame(avatar, current)
+                # With no saved frame, use the actual portrait path. Passing the photo
+                # as a resume frame bypasses matching and encodes the same photo twice.
+            refs = restart["references"] if restart else [run.reference_files[i] for i in self.refs.get(avatar["id"], ()) if i in run.reference_files]
+            restart = {"frame": frame, "references": refs}
         if previous is not None and previous is not run and not previous.ended.is_set():
             previous.feed.rest()
         if not restart and run is not None and not run.ended.is_set():
@@ -2795,8 +3131,12 @@ class LiveSession:
         look = _opening_images(opening)
         if restart:
             look = restart["references"]
-        replacement = AvatarRun(self, avatar, shape, resolution, look, restart and restart["frame"])
-        if backstage is not None:
+        replacement = AvatarRun(self, avatar, shape, resolution, look, restart and restart["frame"], reframe=switching)
+        if switching and run.avatar.get("framing") != avatar.get("framing"):
+            replacement.zoom = "out" if avatar["framing"] == "body" else "in"
+        if original:
+            replacement.initial_look = {}
+        elif backstage is not None:
             replacement.initial_look = backstage
         if restart and run is not None and not run.ended.is_set():
             run.spatial_handoff.successor = replacement.spatial_handoff
@@ -2936,7 +3276,7 @@ class LiveSession:
         if self.video and re.search(r"\b(?:can(?:not|['’]?t) see|(?:not|isn['’]?t|aren['’]?t|still barely) (?:visible|showing|wearing)|"
                      r"nothing (?:changed|happened)|still missing|no change)\b", text, re.I):
             note += (" If the live change failed, trust the user. Acknowledge it and retry with soulmancer_say only. For clothing, set outfit again, "
-                     "include visible details at the collar and shoulders, and step back. Do not generate or fetch a substitute image. "
+                     "include visible details at the collar and shoulders. Do not generate or fetch a substitute image. "
                      "Never claim the result is visible. You can check the current appearance with inspect_media.")
         if self.video and re.search(r"\b(?:background|scenery|setting|(?:go|travel|move|fly|take us|let's go) to)\b", text, re.I):
             note += " For a live location change, set soulmancer_say background to the scenery behind the faces."
@@ -3089,7 +3429,16 @@ class LiveSession:
             return {"status": "stopped", "note": "The session is over: end your turn without calling any tool."}
         if self._batched() and self._unread_reply:  # written before Deepy read the user's words that an earlier call of the answer returned
             return {"status": "cancelled", "note": "Discard this entire call. It was queued before the interruption. Answer the user first."}
-        return self._deliver(lines, cancelled)
+        # Deepy can repeat the identical timed tool call while the first one
+        # is still playing. A new user request (including "again") always wins.
+        motion = (self.user_turn, lines) if len(lines) == 1 and lines[0].get("animation") else None
+        if motion and self._after_say and motion == self._last_animation and self.inbox.empty():
+            return {"status": "said", "turn": self.user_turn, "note": "Already performed. Call soulmancer_listen now."}
+        self._last_animation = None
+        result = self._deliver(lines, cancelled)
+        if result.get("status") == "said":
+            self._last_animation = motion
+        return result
 
     def _deliver(self, lines, cancelled):
         # A failed render is reported by the tool. A later listen must not
@@ -3111,7 +3460,10 @@ class LiveSession:
         else:
             self._after_say = True
             self.status("thinking", "")  # (listening once Deepy listens: it may first do what the lines announced)
-            result = {"status": "said", "turn": self.user_turn, "note": SAID if self.video else VOICE_SAID}
+            note = SAID if self.video else VOICE_SAID
+            if self.video and lines and all(line.get("animation") and not str(line.get("speech") or "").strip() for line in lines):
+                note = SILENT_ACTION_DONE
+            result = {"status": "said", "turn": self.user_turn, "note": note}
         if numbers:
             result["line_numbers"] = numbers
         received = bool(result.get("user") or result.get("media"))
@@ -3201,10 +3553,20 @@ class LiveSession:
             if (self.performance or self.theater) and line.get("recorded"):
                 voiced, speech = "", line["speech"] or "Recorded audio"
             else:
-                voiced, speech = voice_cues(" ".join(EMOJI.sub("", str(line.get("speech", ""))).split()))
-            if not speech:
+                text = " ".join(EMOJI.sub("", str(line.get("speech", ""))).split())
+                voiced, speech = voice_cues(text, emphasize=self.performance is None)
+            parts = animation_segments(line, avatar["name"]) if self.video and not (self.performance or self.theater) else []
+            if parts and avatar.get("framing") == "auto" and _needs_full_body(line):
+                body = self.store._body_path(avatar)
+                if body:
+                    avatar = dict(avatar, framing="body", portrait=str(body))
+            if parts and avatar.get("framing") == "body":
+                avatar = dict(avatar, setup=_performance_setup(line["animation"]))
+            if not speech and not parts:
                 continue
             action = _direction(line.get("action"))
+            if parts:
+                action = f"{action} {parts[0][0]}".strip()
             shown = "" if avatar["id"] in shown_to else self.showing.get(avatar["id"], "")
             shown_to.add(avatar["id"])
             if shown and "<Image" not in action:
@@ -3215,8 +3577,16 @@ class LiveSession:
             look = dict(looks.get(aid) or {})
             background = " ".join(str(line.get("background") or "").split()).rstrip(".")
             change = _new_look(line)
-            outfit = " ".join(str(line.get("outfit") or _outfit(action, change)).split()).rstrip(".")
+            # Only the legacy single direction can imply a wardrobe change. Choreography
+            # may mention other clothes or mime trying them on without changing the look.
+            outfit = " ".join(str(line.get("outfit") or ("" if parts else _outfit(action, change))).split()).rstrip(".")
             props = " ".join(str(line.get("props") or "").split()).rstrip(".")
+            # A director can describe a temporary prop alongside the choreography.
+            # Use it in this performance only, without displacing an existing prop
+            # or bringing it back in the next listening pose.
+            temporary = ""
+            if parts and props and not change and props.lower() not in ("none", "original"):
+                temporary, props = props, ""
             if props:
                 if props.lower() in ("none", "original"):
                     look.pop("props", None)
@@ -3224,29 +3594,55 @@ class LiveSession:
                         look["images"] = [image for image in look["images"] if image[2] != "kept_prop"]
                 else:
                     look["props"] = props
+            restoring = (outfit.lower() == background.lower() == "original" and not (self.theater or self.performance or look.get("props"))
+                         and all(image[2] in ("garment", "background") for image in look.get("images", ())))
+            costume_change = outfit and outfit != look.get("outfit") and outfit.lower() != "original"
+            scene_change = background and background != look.get("background") and background.lower() != "original"
             for key, value, use in (("outfit", outfit, "garment"), ("background", background, "background")):
                 if not value:
                     continue
                 if value.lower() == "original":
                     look.pop(key, None)
-                    action = f"{action} The original {key} returns.".strip()
+                    if not restoring:
+                        action = f"{action} The original {key} returns.".strip()
                 else:
                     look[key] = value
                 if "images" in look:
                     look["images"] = [image for image in look["images"] if image[2] != use]
             looks[aid] = look
             new_look = bool(background or outfit or props or shown or change or _LOOK_CHANGE.search(action))
-            description = _appearance(look)
-            if background and look.get("background"):
-                description = _appearance({**look, "background": None})
+            # A change needs an explicit transition once. A repeated description
+            # should only preserve the look, including on the next spoken line.
+            appearance = dict(look)
+            if scene_change:
+                appearance.pop("background")
+                subject = "<Subject1>" if avatar.get("framing") == "body" else "<Subject1>'s head and shoulders"
                 action = (f"The old background dissolves completely into {background}. "
-                          f"The new setting fills the frame behind <Subject1>'s head and shoulders. {action}").strip()
+                          f"The new setting fills the frame behind {subject}. {action}").strip()
+            if avatar.get("framing") in ("body", "close") and costume_change:
+                action = f"The previous clothes transform completely. <Subject1> now wears {outfit}. {action}"
+                appearance.pop("outfit")
+            # The timed captions already put clothing and background in Static Description.
+            # Repeating them in each movement competes with the physical direction.
+            if parts:
+                description = _appearance({"props": look.get("props")})
+                if temporary and temporary != look.get("props"):
+                    description = f"{description} {temporary}.".strip()
+            else:
+                description = _appearance(appearance)
             action = f"{action or SPEAKING} {description}".strip()
             if _staged_video(self):
                 action = f"{self.theater.solo} {action}"
-            elif (outfit and look.get("outfit")) or (shown and any(image[2] == "garment" for image in look.get("images", ()))):
+            elif avatar.get("framing") not in ("body", "close") and ((outfit and look.get("outfit")) or (shown and any(image[2] == "garment" for image in look.get("images", ())))):
                 from models.vidu_s3.captions import frame_avatar_outfit
                 action = frame_avatar_outfit(action)
+            if parts:
+                # Only the first phase introduces a new look. Subsequent phases inherit the result.
+                rest = [(f"{text} {description}".strip(), seconds) for text, seconds in parts[1:]]
+                continuation = f"{SPEAKING} {_appearance(look)}".strip() if speech else ""
+                action = _Animation(((action, parts[0][1]), *rest), continuation)
+                speech = speech or "[Silent action]"
+                new_look = True  # settle into a fresh listening pose in the final framing
             planned.append(_SpeechLine(avatar, voiced, speech, action, look, new_look))
             if stage_lines is not None:
                 # Keep staging aligned with spoken lines even if a cue-only row was skipped.
@@ -3269,6 +3665,7 @@ class LiveSession:
         face = self.service.face
         captions, optional = [], []
         listening, poses = set(), {}
+        deferred = None
         staged = _staged_video(self)
         animate = not staged and self.store.config()["idle_animation"]
         for index, (avatar, _, _, action, look, changed) in enumerate(lines):
@@ -3276,11 +3673,15 @@ class LiveSession:
             run = self.runs.get(aid)
             active = run is not None and not run.ended.is_set()
             refs = self._line_refs(run, look) if active else ()
-            if refs:
-                captions.append(run._caption(action, refs, DIRECTION_SECONDS, look=look))
-            else:
-                captions.append(build_avatar_caption(action, seconds=DIRECTION_SECONDS, continuing=True,
-                                                     **_continuity(avatar, look)))
+            directions = list(_directions(action))
+            if isinstance(action, _Animation) and not action.silent:
+                directions.extend(_directions(action._replace(continuation="")))
+            for part, seconds, motion in directions:
+                if refs:
+                    captions.append(run._caption(part, refs, seconds, look=look, motion=motion, avatar=avatar))
+                else:
+                    captions.append(build_avatar_caption(part, seconds=seconds, continuing=True, motion=motion,
+                                                         **_continuity(avatar, look)))
             if not active:
                 continue
             if staged:
@@ -3290,13 +3691,17 @@ class LiveSession:
                 continue
             # Mirror prepare_idle without changing the live pose. Only the first
             # silent read can tell whether there's time for an optional loop.
-            required = animate and (changed or (aid not in poses and run.refresh_loop))
+            switching = _switching_view(run, avatar)
+            required = animate and (changed or switching or deferred == aid or (aid not in poses and run.refresh_loop))
+            continuing = _continues_performance(lines, index)
+            deferred = aid if required and continuing else None
+            required = required and not continuing
             if not required:
-                captions.append(run._caption(LISTENING, refs, DIRECTION_SECONDS, listening=True, look=look))
+                captions.append(run._caption(LISTENING, refs, DIRECTION_SECONDS, listening=True, look=look, avatar=avatar))
             if required or (animate and index == len(lines) - 1):
-                pose = poses.get(aid, run.idle_pose)
+                pose = 0 if switching else poses.get(aid, run.idle_pose)
                 target = captions if required else optional
-                target.extend(text for text, _ in run._idle_captions(refs, look, pose))
+                target.extend(text for text, _ in run._idle_captions(refs, look, pose, avatar=avatar))
                 poses[aid] = (pose + 1) % len(LISTENING_POSES)
         with self.turn.hold():  # between the runs' chunks
             if marks is not None:
@@ -3338,8 +3743,9 @@ class LiveSession:
         with self._warming:  # (the cast warming up at launch)
             pass
         takes = lines if self.performance or (self.theater and lines and "recorded" in lines[0]) else None
-        stage_lines = [] if self.theater else None
-        lines = self._planned_lines(lines, stage_lines=stage_lines)
+        sources = []
+        lines = self._planned_lines(lines, stage_lines=sources)
+        stage_lines = sources if self.theater else None
         with self.playback.lock:
             if not self.theater:
                 self._interrupt.clear()
@@ -3375,7 +3781,15 @@ class LiveSession:
                     marks["line_number"] = numbers[index]
                     marks["following_lines"] = stage_lines[index].get("following_lines", 0)
                     marks["continuation"] = "heard" not in marks
-                run = self._start_run(avatar)
+                original = (self.video and not (self.theater or self.performance) and not any(look.values())
+                            and all(str(sources[index].get(key, "")).strip().lower() == "original" for key in ("outfit", "background")))
+                if _switching_view(self.runs.get(avatar["id"]), avatar):
+                    # Connecting a new stream discards the old player's queued frames and audio.
+                    while self.playback.viewers and not self._interrupted() and not self.stopping.is_set() and not cancelled():
+                        time.sleep(.025)
+                    if self._interrupted() or self.stopping.is_set() or cancelled():
+                        return self._cut_off(lines, index)
+                run = self._start_run(avatar, original=True) if original else self._start_run(avatar)
                 if run is None:
                     break
                 deadline = time.monotonic() + WARMUP_SECONDS  # the avatar's first chunks (graph capture, weights pinned) run on silence, not on speech
@@ -3407,10 +3821,11 @@ class LiveSession:
                         if not self.theater or self.theater.preview is None:
                             self.store.save_looks(self.conversation_id, self.looks)
                     self._instruct(run, action)
+                    animation = action if isinstance(action, _Animation) else None
                     stage_line = stage_lines[index] if stage_lines else None
                     entry = self.say_line("avatar", avatar["name"], speech, avatar["id"], take=takes[index] if takes else None,
                                           line_number=numbers[index], story_change=stage_line and stage_line.get("story_change"),
-                                          visible=stage_line and stage_line.get("visible"))
+                                          visible=stage_line and stage_line.get("visible"), animation=animation)
                     run.begin_line(entry, marks)
                     on_reading = self.playback.register(run, entry, self.speech_rates.get(run.voice_key, SPEECH_RATE))
                 self.status("speaking", avatar["name"])
@@ -3428,24 +3843,40 @@ class LiveSession:
                 run.drained.clear()
                 run.feed.begin_speech()
                 try:
-                    if recording is None:
+                    if animation and animation.silent:
+                        seconds = 0
+                    elif recording is None:
+                        following = lines[index + 1].action if index + 1 < len(lines) else None
+                        rest_voice = following is None or (isinstance(following, _Animation) and following.silent)
                         seconds = self.service.voice.speak(voiced, avatar.get("voice"), sink, turn=turn, sample=avatar.get("voice_sample") if avatar.get("voice") == "sample" else None,
                                                            cancelled=lambda: run.closing or self._interrupted() or self.stopping.is_set() or cancelled(),
                                                            ahead=lambda run=run: run.feed.pending_seconds if run.feed.joint_reads else None,
-                                                           rest=index + 1 == len(lines), on_reading=on_reading,
+                                                           rest=rest_voice, on_reading=on_reading,
                                                            on_seed=lambda seed: setattr(run, "voice_seed", seed))
                     else:
                         run.line_duration = seconds = len(recording) / AVATAR_RATE
                         sink(recording)
                     trace("voice end")
+                    if animation:
+                        entry["speech_seconds"] = seconds
+                        # Only real samples advance Vidu. Keep the line open and the same token until the
+                        # movement ends. These silent samples are part of playback and the saved clip.
+                        tail = round((animation.seconds - seconds) * AVATAR_RATE)
+                        if tail > 0 and not (run.closing or self._interrupted() or self.stopping.is_set() or cancelled()):
+                            run.line_duration = animation.seconds
+                            marks.setdefault("voiced", time.perf_counter())
+                            run.feed.push(np.zeros(tail, dtype=np.float32), line=token, new_cue=not animation.silent)
+                            seconds = animation.seconds
                     run.finish_speech(seconds)
                     with self.playback.lock:
                         if not self.playback.cancelled(entry["id"]):
                             self.line_seconds[entry["id"]] = round(seconds, 3)
                             if not seconds:
                                 self.playback.silent(entry["id"])
-                            self.service.publish({"type": "line_audio", "id": entry["id"], "avatar": avatar["id"], "seconds": self.line_seconds[entry["id"]]})
-                    run.prepare_idle(index + 1 == len(lines), self.refs.get(avatar["id"], ()))
+                            self.service.publish({"type": "line_audio", "id": entry["id"], "avatar": avatar["id"], "seconds": self.line_seconds[entry["id"]],
+                                                  **({"speech_seconds": entry["speech_seconds"]} if animation else {})})
+                    run.prepare_idle(index + 1 == len(lines), self.refs.get(avatar["id"], ()),
+                                     continuing=_continues_performance(lines, index))
                 except Exception:
                     # No duration will arrive. Do not leave an unfinished line blocking the next speaker.
                     run.feed.clear()
@@ -3590,6 +4021,12 @@ class LiveSession:
         avatar = self.by_name.get(str(speaker or "").strip().lower()) or self._addressed()
         with self._warming:  # (the cast warming up at launch)
             pass
+        if avatar.get("framing") == "auto":
+            # The next say call decides the shot. Attaching an image must not
+            # interrupt a wide performance or open an unnecessary close-up.
+            active = self.runs.get(avatar["id"])
+            if active is not None:
+                avatar = active.avatar
         run = self._start_run(avatar)
         if run is None or run.feed.stream is None:
             deadline = time.monotonic() + 20
@@ -3604,7 +4041,12 @@ class LiveSession:
                     if img[2] not in kinds and os.path.isfile(img[0])] if images else []
         refs = self._take_images(run, avatar, (images + retained)[:3], action)
         if not images:
-            self.looks.pop(avatar["id"], None)
+            saved = dict(self.looks.get(avatar["id"], {}))
+            saved.pop("images", None)
+            if saved:
+                self.looks[avatar["id"]] = saved
+            else:
+                self.looks.pop(avatar["id"], None)
             self.store.save_looks(self.conversation_id, self.looks)
             return {"status": "done", "references": 0, "note": "The scene direction is ready without image references. Continue with soulmancer_say."}
         # Only explicitly persistent objects, clothing and settings carry over to future runs.

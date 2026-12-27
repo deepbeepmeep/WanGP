@@ -446,8 +446,11 @@ class MiniMaxH3Pipeline:
         if video_vae.upsampling:
             # Masked refiners require a decoder that preserves the input dimensions.
             self.refinement_api = None
-        self.video_encoder = torch.nn.ModuleDict({"encoder": video_vae.encoder, "quant_conv": video_vae.quant_conv})
-        self.video_decoder = torch.nn.ModuleDict({"post_quant_conv": video_vae.post_quant_conv, "decoder": video_vae.decoder})
+        if hasattr(video_vae, "quant_conv"):
+            self.video_encoder = torch.nn.ModuleDict({"encoder": video_vae.encoder, "quant_conv": video_vae.quant_conv})
+            self.video_decoder = torch.nn.ModuleDict({"post_quant_conv": video_vae.post_quant_conv, "decoder": video_vae.decoder})
+        else:
+            self.video_encoder, self.video_decoder = video_vae.encoder, video_vae.decoder
         # These are profiled as separate MMGP models. Preserve the dtype selected
         # while loading the VAE instead of applying the transformer's global dtype.
         self.video_encoder._convertWeightsFloatTo = None
@@ -618,7 +621,8 @@ class MiniMaxH3Pipeline:
         return self.text_encoder_cache.encode(encode_fn, prompt, device=self.device, cache_keys=cache_key)[0]
 
     def _configure_tiling(self, _tile_size):
-        self.vae.enable_tiling(tile_sample_min_height=256, tile_sample_min_width=256)
+        if hasattr(self.vae, "enable_tiling"):
+            self.vae.enable_tiling(tile_sample_min_height=256, tile_sample_min_width=256)
 
     def _encode_video(self, video, keep_all_latents=False):
         self._check_abort()

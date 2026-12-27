@@ -36,6 +36,7 @@
       else if (message.type === 'gallery') gallery(message.data);
       else if (message.type === 'workspaces') workspaces.render(message.data);
       else if (message.type === 'display_settings') WAC.applyDisplaySettings(message.data);
+      else if (message.type === 'download_mode') $('#offline-warning').hidden = !message.data.offline;
       else if (message.type === 'voice_config') WAC.setVoiceMode?.(message.data.mode);
       else if (message.type === 'restoration') { WAC.setRestoration(message.data?.pending ? message.data : null); progress(generationProgress); }
       else if (message.type === 'progress') progress(message.data);
@@ -197,6 +198,7 @@
       let input = container.querySelector('[name="'+def.key+'"]');
       if (!input) {
         const label = document.createElement('label'); label.textContent = def.label;
+        if (def.info) label.title = def.info;
         input = document.createElement(def.choices ? 'select' : 'input'); input.name = def.key;
         label.append(input); container.append(label);
       }
@@ -361,6 +363,7 @@
     }
   }
   function snapshot(state, notify = false) {
+    $('#offline-warning').hidden = !state.download_mode.offline;
     workspaces.render(state.workspaces, true);
     WAC.applyDisplaySettings(state.display_settings);
     WAC.setRestoration(state.restoration?.pending ? state.restoration : null);

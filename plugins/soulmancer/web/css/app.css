@@ -217,7 +217,14 @@ svg { width: 16px; height: 16px; flex: none; }
 .cast-faces { display: flex; justify-content: center; gap: 10px; margin: 8px 0 18px; }
 .cast-faces img { width: 84px; height: 112px; object-fit: cover; border-radius: 14px; border: 1px solid var(--line-strong); box-shadow: var(--shadow); }
 .start-actions { display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; }
-.start-audio { display: flex; justify-content: center; margin: 0 0 16px; }
+.start-audio { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin: 0 0 16px; }
+#session-framing button { white-space: nowrap; }
+@media (max-width: 430px) {
+  .start-audio { column-gap: 6px; }
+  .start-audio .audio-switch { gap: 5px; padding: 0 6px; }
+  .start-audio .audio-switch svg { display: none; }
+  #session-framing button { padding: 0 6px; }
+}
 /* Audio Only: on the start card, then in the stage's corner while talking */
 .audio-switch { display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px 0 11px; border-radius: 99px; border: 1px solid var(--line-strong);
   background: var(--surface-2); color: var(--text-2); font-size: 12.5px; font-weight: 600; cursor: pointer; }
@@ -468,6 +475,7 @@ a.btn { color: inherit; text-decoration: none; }
 .portrait-picks img, .portrait-picks label { width: 100%; aspect-ratio: 3 / 4; object-fit: cover; border-radius: 8px; border: 2px solid transparent; cursor: pointer; }
 .portrait-picks img.on { border-color: var(--accent); }
 .portrait-picks label { display: grid; place-items: center; background: var(--surface-3); color: var(--muted); border: 1px dashed var(--line-strong); }
+.editor #body-label { flex: 1; min-width: 0; height: auto; min-height: 34px; padding: 5px 8px; white-space: normal; text-align: center; text-wrap: balance; }
 .voice-row { display: flex; gap: 6px; flex-wrap: wrap; }
 .voice-row button { height: 32px; padding: 0 12px; border-radius: 99px; border: 1px solid var(--line-strong); background: var(--surface-2); cursor: pointer; display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; }
 .voice-row button.on { background: var(--grad-soft); border-color: rgba(255, 61, 129, .5); }

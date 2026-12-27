@@ -904,6 +904,12 @@ class _NVFP4RowProjection:
         weight = module.weight
         backend = _nvfp4_select_backend(weight, weight) if _nvfp4_can_use_kernel(weight, weight) else None
         scale = weight._input_global_scale if backend != _NVFP4_BACKEND_COMFY or weight._layout == _NVFP4_LAYOUT_TENSORCORE else None
+        # A tensorcore checkpoint without activation calibration has the same
+        # unit input scale for all projections. MMGP gives each scalar its own
+        # storage. Use the load-time default to share one prepared activation
+        # without reading or comparing CUDA scalars during graph capture.
+        if weight._layout == _NVFP4_LAYOUT_TENSORCORE and getattr(module, "_nvfp4_unit_input", False):
+            scale = "unit"
         return "nvfp4_rows", backend, weight._layout, weight.dtype, scale, weight._pre_quant_scale
 
     @staticmethod
@@ -988,7 +994,9 @@ class _NVFP4RowProjection:
                                                   qs, scales, bias=None if bias is None else bias.to(dtype), out_dtype=dtype,
                                                   alpha=(alpha * input_scale).float())
             elif _lx_v2:
-                alpha = alpha.float() * input_scale.float() if weight._layout == _NVFP4_LAYOUT_TENSORCORE else alpha.float()
+                alpha = alpha.float()
+                if weight._layout == _NVFP4_LAYOUT_TENSORCORE and not getattr(module, "_nvfp4_unit_input", False):
+                    alpha = alpha * input_scale.float()
                 into = out is not None and offset == 0 and rows == q.shape[0] and first == start and last == stop and out.dtype == dtype
                 out = out if into else torch.empty((q.shape[0], data.shape[0]), dtype=dtype, device=q.device)
                 _lx_mm_v2(out, q.contiguous(), data.contiguous(), qs.contiguous(), scales.contiguous(), alpha, None if bias is None else bias.to(dtype).contiguous())
@@ -1054,6 +1062,12 @@ def _nvfp4_qfallback(callable, *args, **kwargs):
 
 
 class NVFP4WeightTensor(QTensor):
+    @property
+    def prefix_row_alignment(self):
+        # Native GEMMs preserve a prefix ending on a complete tile of
+        # activation scales. Other backends keep their original row count.
+        return 128 if self.batch_mlp_segments and _lx_v2 else None
+
     @property
     def batch_mlp_segments(self):
         # Both projections use per-row activation blocks with the checkpoint's fixed scale.
@@ -1449,6 +1463,7 @@ class QLinearNVFP4(QModuleMixin, torch.nn.Linear):
             missing_keys.append(scale_key)
         layout = _NVFP4_LAYOUT_LEGACY
         allow_kernel = True
+        self._nvfp4_unit_input = input_scale is None and weight_scale_2 is not None
         if weight_scale_2 is not None or input_scale is not None:
             layout = _NVFP4_LAYOUT_TENSORCORE
             if weight_scale_2 is None:

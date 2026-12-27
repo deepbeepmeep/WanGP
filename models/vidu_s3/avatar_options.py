@@ -10,6 +10,11 @@ SLIM_ADAPTER = "vidu_s3_avatar_mini_steps_dbm_slim.safetensors"
 
 def slim_files(precision, *, pdd=False):
     """Two-pass profiles reuse the standard transformer and the compact refiner."""
+    if precision == "w4a4":
+        # Both published v5 adapter files have identical tensors. Reuse an existing file.
+        return ("vidu_s3_avatar_mini_w4a4_convrot.safetensors",
+                "vidu_s3_avatar_mini_refiner_dbm_slim_w4a4_convrot_mixed.safetensors",
+                "vidu_s3_avatar_mini_steps_dbm_pdd_v5_w4a8.safetensors")
     if precision not in ("nvfp4", "w4a8"):
         raise ValueError(f"Unknown Avatar Slim format {precision}")
     adapter = f"vidu_s3_avatar_mini_steps_dbm_pdd_v5_{precision}.safetensors" if pdd or precision == "w4a8" else SLIM_ADAPTER

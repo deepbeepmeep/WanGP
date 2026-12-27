@@ -40,6 +40,7 @@ from typing import Any, Callable
 
 from shared.utils import offload_registry
 from . import memory as processor_memory
+from . import selection
 from .processor_status import PROCESSOR_STATUS_DISABLED, PROCESSOR_STATUS_ENABLED, PROCESSOR_STATUS_UNKNOWN, handler_reason_disabled, handler_status, handler_method_available, handler_method_in_choices
 
 
@@ -86,6 +87,7 @@ class AudioProcessorConfigBinding:
     handler: Any | None
     config_key: str
     controls: list[tuple[str, Any]]
+    tab: Any = None
 
 
 CONTROL_AUDIO_METHOD = "control"
@@ -469,10 +471,10 @@ def create_generation_audio_ui(gr, ui_get, ui_defaults, *, any_control_video: bo
         def refresh_voice(method):
             choices = voice_replacement_choices(selected_method=normalize_method(method))
             value = _choice_value(choices, method)
-            return gr.update(choices=choices, value=value), *voice_replacement_refresh_updates(value)
+            return gr.update(choices=choices, value=value), gr.update(visible=len(choices) > 1), *voice_replacement_refresh_updates(value)
 
         postprocess_audio.input(fn=refresh_soundtrack, inputs=[postprocess_audio], outputs=[postprocess_audio, postprocess_audio_prompt_col, postprocess_audio_control_col, postprocess_audio_source_col])
-        replace_voice_method.input(fn=refresh_voice, inputs=[replace_voice_method], outputs=[replace_voice_method, replace_voice_sample_row, replace_voice_sample2_row])
+        replace_voice_method.input(fn=refresh_voice, inputs=[replace_voice_method], outputs=[replace_voice_method, replace_voice_col, replace_voice_sample_row, replace_voice_sample2_row])
 
     return {
         "postprocess_audio": postprocess_audio,
@@ -492,27 +494,40 @@ def create_generation_audio_ui(gr, ui_get, ui_defaults, *, any_control_video: bo
 
 
 def late_audio_edit_menu(selected=None):
-    choices = audio_edit_choices(selected_method=normalize_method(selected))
+    choices = audio_edit_choices()
     return choices, _choice_value(choices, selected, choices[0][1] if choices else None)
 
 
 def late_remux_menu(selected=None):
-    choices = soundtrack_choices(include_none=False, include_control=False, include_voice=True, voice_label_context=AUDIO_PROCESSOR_LABEL_CONTEXT_LATE_POSTPROCESSING, selected_method=normalize_method(selected))
+    choices = soundtrack_choices(include_none=False, include_control=False, include_voice=True, voice_label_context=AUDIO_PROCESSOR_LABEL_CONTEXT_LATE_POSTPROCESSING)
     default = CUSTOM_SOUNDTRACK_METHOD if CUSTOM_SOUNDTRACK_METHOD in {method for _, method in choices} else (choices[0][1] if choices else None)
     return choices, _choice_value(choices, selected, default)
 
 
+def _bind_late_audio(gr, dropdown, value, refresh, rows):
+    # A second settings sync can arrive with the old browser selection after the
+    # allowed choices have changed. Read the current method from session state.
+    selected = gr.State(value)
+
+    def select(method):
+        return method, *refresh(method)
+
+    dropdown.input(fn=select, inputs=[dropdown], outputs=[selected, *rows], show_progress="hidden", queue=False)
+    return selected
+
+
+# The late menus belong to the selected media. A generation form refresh has no access to their
+# current values. Only processor_menus.refresh replaces their choices and values together.
 def create_late_audio_edit_ui(gr, *, default_visibility_false: dict[str, Any], update_form: bool = False):
     choices, value = late_audio_edit_menu()
     metadata = method_metadata(value)
-    postprocess_audio = gr.Dropdown(choices=choices, visible=True, scale=1, label="Audio Action", show_label=False, elem_classes="postprocess", **({} if update_form else {"value": value}))
+    postprocess_audio = gr.skip() if update_form else gr.Dropdown(choices=choices, value=value, scale=1, label="Audio Action", show_label=False, elem_classes="postprocess")
     with gr.Row(**({} if update_form else {"visible": metadata["needs_voice_sample"]})) as replace_voice_sample_row:
         replace_voice_sample = gr.Audio(label="Voice Sample #1", type="filepath", show_download_button=True)
     with gr.Row(**({} if update_form else {"visible": metadata["needs_voice_sample2"]})) as replace_voice_sample2_row:
         replace_voice_sample2 = gr.Audio(label="Voice Sample #2", type="filepath", show_download_button=True)
-    if not update_form:
-        postprocess_audio.change(fn=audio_edit_refresh_updates, inputs=[postprocess_audio], outputs=[replace_voice_sample_row, replace_voice_sample2_row])
     return {
+        "selected_method": None if update_form else _bind_late_audio(gr, postprocess_audio, value, audio_edit_refresh_updates, [replace_voice_sample_row, replace_voice_sample2_row]),
         "postprocess_audio": postprocess_audio,
         "replace_voice_sample_row": replace_voice_sample_row,
         "replace_voice_sample": replace_voice_sample,
@@ -522,12 +537,11 @@ def create_late_audio_edit_ui(gr, *, default_visibility_false: dict[str, Any], u
 
 
 def create_late_remux_ui(gr, *, update_form: bool = False, default_visibility_false: dict[str, Any]):
-    choices, default_value = late_remux_menu()
-    value = "" if update_form else default_value
+    choices, value = late_remux_menu()
     metadata = method_metadata(value)
     with gr.Column(visible=True) as postprocess_audio_col:
         with gr.Row():
-            postprocess_audio = gr.Dropdown(choices=choices, visible=True, scale=1, label="Audio Action", show_label=False, elem_classes="postprocess", **({} if update_form else {"value": value}))
+            postprocess_audio = gr.skip() if update_form else gr.Dropdown(choices=choices, value=value, scale=1, label="Audio Action", show_label=False, elem_classes="postprocess")
         with gr.Column(**({} if update_form else {"visible": metadata["needs_prompt"] or metadata["needs_negative_prompt"]})) as postprocess_audio_prompt_row:
             with gr.Row():
                 postprocess_audio_prompt = gr.Text("", label="Prompt", elem_classes="postprocess")
@@ -540,9 +554,8 @@ def create_late_remux_ui(gr, *, update_form: bool = False, default_visibility_fa
         replace_voice_sample = gr.Audio(label="Voice Sample #1", type="filepath", show_download_button=True)
     with gr.Row(**({} if update_form else {"visible": metadata["needs_voice_sample2"]})) as replace_voice_sample2_row:
         replace_voice_sample2 = gr.Audio(label="Voice Sample #2", type="filepath", show_download_button=True)
-    if not update_form:
-        postprocess_audio.change(fn=late_remux_refresh_updates, inputs=[postprocess_audio], outputs=[postprocess_audio_prompt_row, audio_source_row, replace_voice_sample_row, replace_voice_sample2_row])
     return {
+        "selected_method": None if update_form else _bind_late_audio(gr, postprocess_audio, value, late_remux_refresh_updates, [postprocess_audio_prompt_row, audio_source_row, replace_voice_sample_row, replace_voice_sample2_row]),
         "postprocess_audio_col": postprocess_audio_col,
         "postprocess_audio": postprocess_audio,
         "postprocess_audio_prompt_row": postprocess_audio_prompt_row,
@@ -563,8 +576,9 @@ def query_method_choices(processor_type: str, *, include_none: bool = True, enab
     choices = [("None", "")] if include_none else []
     for handler in processor_handlers(processor_type, enabled_only=enabled_only):
         handler_def = handler.query_audio_processor_def()
+        listed = selection.listed(_audio_processor_server_config, selection.AUDIO, config_key_for_handler(handler))
         for label, method in _method_choices(handler_def):
-            if _method_has_type(handler_def, method, processor_type) and handler_method_in_choices(handler, method, selected_method=normalize_method(selected_method), include_hidden=include_hidden):
+            if _method_has_type(handler_def, method, processor_type) and handler_method_in_choices(handler, method, selected_method=normalize_method(selected_method), include_hidden=include_hidden, listed=listed):
                 choice_label = _method_label(handler_def, method, label_context)
                 if hasattr(handler, "format_choice_label"):
                     choice_label = handler.format_choice_label(choice_label, method)
@@ -737,11 +751,12 @@ def create_config_ui(gr, server_config: dict[str, Any], *, lock_config: bool = F
     with gr.Tabs():
         for handler in handlers:
             config = write_config_section(server_config, handler, read_config_section(server_config, handler))
-            with gr.Tab(_handler_name(handler)) as tab:
+            key = config_key_for_handler(handler)
+            with gr.Tab(_handler_name(handler), id=key) as tab:
                 controls = handler.create_config_ui(gr, config, lock_config=lock_config)
             tab.visible = bool(controls)
             if controls:
-                bindings.append(AudioProcessorConfigBinding(handler, config_key_for_handler(handler), list(controls)))
+                bindings.append(AudioProcessorConfigBinding(handler, key, list(controls), tab))
     return bindings
 
 

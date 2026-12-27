@@ -1,0 +1,12 @@
+{
+    "settings_version": 2.88,
+    "config": "",
+    "overrides": "memory_profile=3, compilation='cudagraph', transformer_quantization='w4a8'",
+    "custom_settings": {
+        "kv_cache": "int8",
+        "edit_history": "4",
+        "live_preview": "smooth",
+        "live_stats": "on"
+    },
+    "help": "Use this if a close-up keeps the original face. Selects W4A8 for this model and both Tiny codecs. Keeps the selected resolution. Try 480 × 832 for detail or 400 × 704 for faster updates. At 320 × 560 the original face can show through. Keep the performer's shoulders in view."
+}

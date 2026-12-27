@@ -44,6 +44,7 @@ from shared.attention import attention_shared_state
 from shared.utils import offload_registry
 from . import memory as processor_memory
 from . import parameter_ui
+from . import selection
 from .processor_status import PROCESSOR_STATUS_DISABLED, PROCESSOR_STATUS_ENABLED, PROCESSOR_STATUS_UNKNOWN, handler_reason_disabled, handler_status, handler_method_available, handler_method_in_choices
 from .model_context import compatible_loaded_model
 
@@ -78,6 +79,7 @@ class TemporalUpsamplerConfigBinding:
     handler: Any
     config_key: str
     controls: list[tuple[str, Any]]
+    tab: Any = None
 
 
 def format_multiplier(scale: float) -> str:
@@ -355,7 +357,8 @@ def query_method_choices(enabled_only: bool = False, *, selected_method: str = "
         handler_def = handler.query_temporal_upsampler_def()
         if media_kind not in handler_media(handler):
             continue
-        choices += [(_method_pos(handler_def, method), str(label or "").casefold(), str(method or ""), label, method) for label, method in _method_choices(handler_def) if handler_method_in_choices(handler, method, selected_method=selected_method, include_hidden=include_hidden)]
+        listed = selection.listed(_temporal_upsampler_server_config, selection.group(selection.TEMPORAL, media_kind), config_key_for_handler(handler))
+        choices += [(_method_pos(handler_def, method), str(label or "").casefold(), str(method or ""), label, method) for label, method in _method_choices(handler_def) if handler_method_in_choices(handler, method, selected_method=selected_method, include_hidden=include_hidden, listed=listed)]
     return [(label, method) for _, _, _, label, method in sorted(choices)]
 
 
@@ -620,11 +623,12 @@ def create_config_ui(gr, server_config: dict[str, Any], *, lock_config: bool = F
     with gr.Tabs():
         for handler in handlers:
             config = write_config_section(server_config, handler, read_config_section(server_config, handler))
-            with gr.Tab(handler.query_temporal_upsampler_def()["name"]) as tab:
+            key = config_key_for_handler(handler)
+            with gr.Tab(handler.query_temporal_upsampler_def()["name"], id=key) as tab:
                 controls = handler.create_config_ui(gr, config, lock_config=lock_config)
             tab.visible = bool(controls)
             if controls:
-                bindings.append(TemporalUpsamplerConfigBinding(handler, config_key_for_handler(handler), list(controls)))
+                bindings.append(TemporalUpsamplerConfigBinding(handler, key, list(controls), tab))
     return bindings
 
 

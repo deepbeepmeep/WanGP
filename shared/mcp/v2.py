@@ -356,20 +356,42 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         return settings
 
     def collection(query, records, args, key="items", metadata=None):
+        if query[0] in ("models", "templates", "deepy_templates") and hasattr(session, "_deepy_download_settings"):
+            from shared.deepy.model_downloads import for_session
+            access = for_session(session)
+            if access is not None:  # an old page must not reintroduce models after a policy change
+                query = [*query, access.mode, sorted(access.selected), access.key]
         return pages.page(query, records, key=key, limit=args.get("limit", PAGE_SIZE), cursor=args.get("cursor"), metadata=metadata, summary_only=args.get("summary_only", False))
+
+    def installation_status(records, installed=None):
+        """Annotate only matching candidates. Keep the installation filter inside the permitted catalog."""
+        if not records:
+            return records
+        from shared.deepy.model_downloads import for_session
+        access = for_session(session, include_all=True)
+        if access is not None:
+            records = [dict(record, installed=access.installed(record["model_type"])) for record in records]
+        if installed is not None:
+            records = [record for record in records if record.get("installed") is installed]
+        return records
 
     def known_model(model_type):
         if session.get_model_metadata(model_type) is None:
             raise ValueError(f"Unknown model_type: {model_type}")
+        from shared.deepy.model_downloads import for_session
+        access = for_session(session)
+        if access is not None:
+            access.require(model_type)
 
     model_filters = {name: {"type": "string"} for name in ("family", "base_model_type", "finetune", "model_type", "main_output", "inputs", "name")}
+    model_filters["installed"] = {"type": "boolean", "description": "True for models installed at the current precision, false for models needing a download. Omit for all permitted models."}
     model_filters["inputs"]["description"] = ("Accepted media kind (image, video, audio, 3d: an input mesh to texture, refine or animate, given as custom_guide; world). For broad image-conditioned video "
                                               "discovery combine inputs='image' with main_output='video'; wangp_model capabilities gives media_inputs: the supported image roles, and custom_file with the model_mode that takes the mesh.")
     model_filters["resolution"] = {"type": "string", "pattern": "^[1-9][0-9]*x[1-9][0-9]*$", "description": "Exact target canvas WIDTHxHEIGHT, e.g. 2048x2048. Require a recommended pixel budget in an available phase mode and respect max_width/max_height hard limits; unknown budgets are counted separately. Results include any phase setting to apply and block-aligned dimensions. This quality recommendation does not guarantee final dimensions after input fitting/upscaling. Use the same resolution string for generation; preset membership is unnecessary."}
     model_filters["capabilities"] = {"type": "array", "items": {"type": "string"}, "description": "Require every named capability. image_to_video means opening-frame support; reference_images means image reference conditioning; reference_videos means video reference conditioning, distinct from continuation or spatial control. Other examples: audio_output, video_continuation. Never relaxed by speciality matching."}
     filter_schema = {"type": "object", "properties": model_filters, "additionalProperties": False}
-    search_def = paginated(action_def("Find models by name, strict capabilities or specialities, ranked by speed/size preferences. query is a literal case-insensitive substring of name, ID, family or description; filters stay strict. specialities matches all named strengths or aliases, ignoring plural forms; only when no exact matches exist, returns partial matches with missing, word-match or substring evidence. Results sort by speciality relevance, then models dedicated to the filtered main_output, then matching speed/size preferences (both, one, neither). Without query or specialities, results are compact rows; read details with wangp_model. Prime inherits its live preferences; standalone MCP is neutral. Override preferences for this request only, using 'any' for no preference. accelerated='native' uses defaults; 'profiles' offers accelerator profiles; 'none' has none. size='lighter'/'large' is relative, not GB or a quality score. templates names the ready-made recipes built on a model as 'task/template', the form a generation's template setting takes (readable with the templates tool).", {"query": {"type": "string", "default": ""}, "filters": filter_schema, "specialities": {"type": "array", "items": {"type": "string", "minLength": 1}}, "preferences": {"type": "object", "properties": {"speed": {"type": "string", "enum": ["fast", "standard", "any"]}, "size": {"type": "string", "enum": ["smaller", "larger", "any"]}}, "additionalProperties": False}}))
-    lookup_def = paginated(action_def("Light lookup of model types: model_type, name and main output media (image, video, audio, 3d, world) of the models whose type, name or family hold every word of query (case, spaces and dashes ignored: 'wan 2.2 text to video' finds Wan2.2 Text2video). Use it to turn a model the user names into its model_type; search gives capabilities, specialities and resolutions.", {"query": {"type": "string", "default": ""}, "output": {"type": "string", "enum": ["image", "video", "audio", "3d", "world"], "description": "Only models whose main output is this media (world: interactive world models, whose worlds are also videos)."}}))
+    search_def = paginated(action_def("Find models by name, capabilities or specialities (filters.installed=true for installed models only). query matches substrings without regard to case. Names, IDs and families ignore spaces, hyphens and underscores. Descriptions match literally. Set filters.main_output to the requested media kind. specialities matches all named strengths or aliases, ignoring plural forms; only when no exact matches exist, returns partial matches with missing, word-match or substring evidence. Results sort by speciality relevance, then models dedicated to the filtered main_output, then matching speed/size preferences (both, one, neither), then installed models first. Without query or specialities, results are compact rows; read details with wangp_model. Prime inherits its live preferences; standalone MCP is neutral. Override preferences for this request only, using 'any' for no preference. accelerated='native' uses defaults; 'profiles' offers accelerator profiles; 'none' has none. size='lighter'/'large' is relative, not GB or a quality score. templates names the ready-made recipes built on a model as 'task/template', the form a generation's template setting takes (readable with the templates tool).", {"query": {"type": "string", "default": ""}, "filters": filter_schema, "specialities": {"type": "array", "items": {"type": "string", "minLength": 1}}, "preferences": {"type": "object", "properties": {"speed": {"type": "string", "enum": ["fast", "standard", "any"]}, "size": {"type": "string", "enum": ["smaller", "larger", "any"]}}, "additionalProperties": False}}))
+    lookup_def = paginated(action_def("Light lookup of model types: model_type, name, installed and main output media (image, video, audio, 3d, world) of the models whose type, name or family hold every word of query (case, spaces and dashes ignored: 'wan 2.2 text to video' finds Wan2.2 Text2video). Use it to turn a model the user names into its model_type; search gives capabilities, specialities and resolutions.", {"query": {"type": "string", "default": ""}, "output": {"type": "string", "enum": ["image", "video", "audio", "3d", "world"], "description": "Only models whose main output is this media (world: interactive world models, whose worlds are also videos)."}}))
     specialities_def = paginated(action_def("List declared model specialities and aliases, optionally filtered by model capabilities. Use returned names in search.specialities. Search directly first: plurals and aliases already match, so list the catalog only if a search finds nothing.", {"filters": filter_schema}))
     specialities_def["_summary"] = "List declared model specialities and aliases, only when a search by specialities finds nothing: search already matches plurals and aliases."
 
@@ -386,7 +408,7 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
 
     @mcp.tool()
     def wangp_models(action: str | None = None, arguments: dict[str, Any] | None = None, query: str | None = None) -> dict[str, Any]:
-        """Find models for a need, by name (query) or by output, inputs, capabilities, specialities and speed/size preferences, and identify the ones to examine."""
+        """Find models by name, output, inputs, capabilities, specialities and speed/size preferences. For a named model and known output use action='search' with query and filters.main_output inside arguments."""
         if query is not None:
             if action is not None or arguments is not None:
                 raise ValueError("Pass query alone, or use action='search' with query inside arguments alongside advanced filters.")
@@ -401,7 +423,7 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
             if not arguments.get("cursor"):
                 records = [record for record in session.list_model_metadata() if not output or output in (record.get("main_output") or [])]
                 found, complete = match_models(query, records)
-                rows = [lookup_row(record) for record in found]
+                rows = installation_status([lookup_row(record) for record in found])
                 if query and not complete:
                     metadata = {"match": "partial", "note": "No model holds every word of the query: these hold the most. Use fewer or other words." if rows else "No model matches: use fewer words, or search with filters."}
             result = collection(["models", "lookup", query, output], rows, arguments, "models", metadata=metadata)
@@ -410,6 +432,7 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
             return result
         filters = dict(arguments.get("filters", {}))
         required = filters.pop("capabilities", [])
+        installed = filters.pop("installed", None)
         filters["query"] = arguments.get("query", "") or None
         specialities = arguments.get("specialities", [])
         preferences = {}
@@ -421,6 +444,8 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         records, metadata = None, None
         if not arguments.get("cursor"):
             records = session.list_model_metadata(include_selection=True, **({"include_resolution_unknown": True} if filters.get("resolution") else {}), **filters)
+            if installed is not None:
+                records = installation_status(records, installed)
             unknown_count = 0
             if filters.get("resolution"):
                 unknown_count = sum(record["resolution_assessment"]["status"] == "unknown" for record in records)
@@ -431,7 +456,10 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
             else:
                 # Required capabilities stay strict: without a full match, return the nearest models and what each lacks.
                 fewest = min(map(len, missing.values()), default=0)
-                records, match = rank_models([record for record in records if len(missing[record["model_type"]]) == fewest], specialities, preferences, filters.get("main_output"))
+                candidates = [record for record in records if len(missing[record["model_type"]]) == fewest]
+                if installed is None:
+                    candidates = installation_status(candidates)
+                records, match = rank_models(candidates, specialities, preferences, filters.get("main_output"))
                 metadata = {"match": match, "preferences": preferences}
                 if fewest:
                     metadata["note"] = "No model has every required capability; these nearest models lack the capabilities in missing_capabilities."
@@ -442,10 +470,10 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
                 records = [{**core._compact_deepy_model_metadata(item), **({"specialities": [entry["name"] for entry in item["specialities"]]} if item.get("specialities") else {}),
                             **({"templates": templates[item["model_type"]]} if item["model_type"] in templates else {}), **({"missing_capabilities": missing[item["model_type"]]} if fewest else {})} for item in records]
                 if not filters["query"] and not specialities:  # browsing: identify models compactly
-                    records = [{key: item[key] for key in ("model_type", "name", "accelerated", "size", "specialities", "templates", "missing_capabilities", "resolution_budget", "resolution_budget_tiled", "resolution_min", "max_width", "max_height", "lock_resolutions", "allowed_resolutions", "vae_block_size", "resolution_assessment") if key in item} for item in records]
+                    records = [{key: item[key] for key in ("model_type", "name", "installed", "accelerated", "size", "specialities", "templates", "missing_capabilities", "resolution_budget", "resolution_budget_tiled", "resolution_min", "max_width", "max_height", "lock_resolutions", "allowed_resolutions", "vae_block_size", "resolution_assessment") if key in item} for item in records]
             if filters.get("resolution"):
                 metadata = {**(metadata or {}), "resolution_unknown_count": unknown_count}
-        result = collection(["models", action, filters, required, specialities, arguments.get("preferences", {})], records, arguments, "specialities" if action == "specialities" else "models", metadata=metadata)
+        result = collection(["models", action, filters, installed, required, specialities, arguments.get("preferences", {})], records, arguments, "specialities" if action == "specialities" else "models", metadata=metadata)
         if result["has_more"]:
             result["next_call"] = {"action": action, "arguments": {**arguments, "cursor": result["next_cursor"]}}
         return result
@@ -505,6 +533,7 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
             result = operations["wangp_model"](model_type, view="schema" if action == "capabilities" else action)
             if action == "capabilities":
                 result["metadata"].update(session.get_model_selection_metadata(model_type))
+                result["metadata"] = installation_status([result["metadata"]])[0]
                 model_def = session.get_model_def(model_type)
                 for property_name, route in (("infos", "input_guidance"), ("prompt_infos", "prompt_guidance")):
                     help_text = model_def.get(f"deepy_{property_name}", model_def.get(property_name)) if agent_help else model_def.get(property_name)
@@ -564,9 +593,10 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
             settings["custom_settings"] = {key: value for key, value in settings["custom_settings"].items() if key in visible}
             if not settings["custom_settings"]:
                 del settings["custom_settings"]
-        metadata = core._compact_deepy_model_metadata(session.get_model_metadata(result["settings"]["model_type"]))
+        model = session.get_model_metadata(result["settings"]["model_type"])
+        metadata = core._compact_deepy_model_metadata(installation_status([model])[0])
         # model information, kept apart so that it is not copied into settings
-        result["model"] = {key: metadata[key] for key in ("accelerated", "video_edit", "media_inputs", "resolution_budget", "resolution_budget_tiled", "resolution_min", "max_width", "max_height", "lock_resolutions", "allowed_resolutions", "vae_block_size") if key in metadata}
+        result["model"] = {key: metadata[key] for key in ("installed", "accelerated", "video_edit", "media_inputs", "resolution_budget", "resolution_budget_tiled", "resolution_min", "max_width", "max_height", "lock_resolutions", "allowed_resolutions", "vae_block_size") if key in metadata}
         if result["general_properties_active"]:
             result["notes"] = "These settings already include the active general_properties; apply the user's explicit values last."
         model_type, model_def = result["settings"]["model_type"], session.get_model_def(result["settings"]["model_type"])
@@ -634,6 +664,7 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
                         row["specialities"] = [entry["name"] for entry in model["specialities"]]
                     row["input_modes"] = {key: settings[key] for key in ("image_prompt_type", "video_prompt_type", "audio_prompt_type") if settings.get(key)}
                     records.append(row)
+                records = installation_status(records)
                 metadata = {"task": task, "default_template": group["default_template"], "notes": TEMPLATE_ROWS_NOTE}
             result = collection(["templates", task], records, {"limit": limit, "cursor": cursor}, "templates", metadata)
             if result["has_more"]:

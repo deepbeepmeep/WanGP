@@ -65,6 +65,20 @@ def test_alpha(base_model_type):
 def test_wan_5B(base_model_type):
     return base_model_type in ["ti2v_2_2", "lucy_edit", "kiwi_edit"]
 
+
+def _video_vae_configs(graphs=()):
+    encoder = "wan2.2/wan2.2_livevae_encoder_int8_convrot.safetensors"
+    decoder = "wan2.2/wan2.2_livevae_decoder_int8_convrot.safetensors"
+    return {
+        "_id": "video_vae", "_name": "Video VAE", "_default_label": "Wan 2.2 (Original)",
+        "_infos": "LiveVAE speeds up decoding and can soften fine detail. Choose the original encoder for single-image conditioning "
+                  "or to preserve the original reference latents. LiveVAE INT8 ConvRot replaces both stages.",
+        "livevae_int8": {"name": "LiveVAE INT8 ConvRot", "livevae_files": [encoder, decoder],
+                         "cuda_graphs": [*graphs, "vae", "video_encoder"]},
+        "livevae_decoder_int8": {"name": "Wan Encoder + LiveVAE INT8 ConvRot Decoder",
+                                 "livevae_files": ["Wan2.2_VAE.safetensors", decoder], "cuda_graphs": [*graphs, "vae"]},
+    }
+
 def test_i2v_2_2(base_model_type):
     return base_model_type in ["i2v_2_2", "i2v_2_2_multitalk", "i2v_2_2_svi2pro"]
 
@@ -77,8 +91,18 @@ def test_bernini(base_model_type):
 
 class family_handler():
     @staticmethod
+    def query_retired_model_types():
+        from shared.utils.checkpoint_quantization import retired_types
+        return retired_types("loxi_edit", "wearact")
+
+    @staticmethod
+    def convert_retired_settings(model_type, settings):
+        from shared.utils.checkpoint_quantization import migrate_settings
+        return migrate_settings(model_type, settings)
+
+    @staticmethod
     def query_supported_types():
-        return ["wearact", "multitalk", "infinitetalk", "fantasy", "vace_14B", "vace_14B_2_2", "vace_multitalk_14B", "vace_standin_14B", "vace_lynx_14B",
+        return ["wearact", "loxi_edit", "multitalk", "infinitetalk", "fantasy", "vace_14B", "vace_14B_2_2", "vace_multitalk_14B", "vace_standin_14B", "vace_lynx_14B",
                     "t2v_1.3B", "standin", "lynx_lite", "lynx", "t2v", "t2v_2_2", "vace_1.3B", "vace_ditto_14B", "phantom_1.3B", "phantom_14B",
                     "recam_1.3B", "animate", "animate2", "alpha", "alpha2", "alpha_lynx", "chrono_edit", "shotplan_t2v", "shotplan_t2v_2_2",
                     "i2v", "i2v_2_2", "i2v_2_2_multitalk", "ti2v_2_2", "lucy_edit", "kiwi_edit", "flf2v_720p", "fun_inp_1.3B", "fun_inp", "mocha", "steadydancer", "wanmove", "scail", "scail2_14B", "scail2_1.3B", "vista4d", "i2v_2_2_svi2pro", "bernini", "bernini_1.3B", "fun_camera_1.3B", "uni3c"]
@@ -122,7 +146,7 @@ class family_handler():
 
     @staticmethod
     def get_lora_dir(base_model_type):
-        if base_model_type == "wearact":
+        if base_model_type in ("wearact", "loxi_edit"):
             return base_model_type
         if test_shotplan(base_model_type):
             return "wan_shotplan_2_2" if base_model_type == "shotplan_t2v_2_2" else "wan_shotplan"
@@ -189,6 +213,9 @@ class family_handler():
 
     @staticmethod
     def query_model_def(base_model_type, model_def):
+        if base_model_type == "loxi_edit":
+            from .loxi_edit import definition
+            return definition(model_def)
         if base_model_type == "wearact":
             from .wearact import definition
             return definition(model_def)
@@ -217,6 +244,8 @@ class family_handler():
         if alpha:
             extra_model_def["specialities"] = [{"name": "alpha output", "aliases": ["RGBA", "transparent video", "transparent background"], "description": "Generate foreground RGB and alpha together. Video saves a checkerboard preview plus RGBA PNG ZIP or ProRes 4444; image mode saves RGBA."}]
         extra_model_def["wan_5B_class"] = wan_5B = test_wan_5B(base_model_type)
+        if wan_5B and not model_def.get("VAE_URLs"):
+            extra_model_def["system_configs"] = _video_vae_configs(extra_model_def.get("cuda_graphs", ()))
         extra_model_def["tiny_vae_architecture"] = "ti2v_2_2" if wan_5B else "t2v"
         extra_model_def["vace_class"] = vace_class = test_vace(base_model_type)
         # control videos and masks in uint8 (VACE / Animate 2: WanGP's preprocessing, SCAIL-2 / SteadyDancer: their own preprocessors)
@@ -992,6 +1021,8 @@ class family_handler():
         if base_model_type in ("vace_ditto_14B", "bernini_1.3B", "vace_standin_14B", "vace_lynx_14B", "vace_multitalk_14B"):
             extra_model_def["infos"] = guidance["infos"]
         result = merge_help(extra_model_def, guidance)
+        if wan_5B and not model_def.get("VAE_URLs"):
+            result["deepy_infos"] += " Set config to `video_vae=livevae_int8` for LiveVAE INT8 ConvRot or `video_vae=livevae_decoder_int8` to keep the Wan encoder for single-image conditioning. Both speed up decoding and can soften detail."
         result["infos"] += "\n\n**Custom Sigmas:** leave empty for the normal schedule. Separate values with commas and phase slots with `;`, using two semicolons for three phases. Blank phases keep normal schedule points within their switches. Each explicit later phase sets its switch from its first sigma. The complete schedule must descend across all phases. Supported schedulers: Euler, UniPC and DPM++. See the **i** beside the field for examples."
         result["deepy_infos"] += " `custom_sigmas` defaults to empty. Commas separate positive descending values below 1; use exactly `guidance_phases - 1` semicolons. Blank slots retain default schedule points in their phase range; trailing zero is ignored. This is one continuous schedule: explicit phase 2/3 sets `switch_threshold`/`switch_threshold2` to its first sigma times 1000, and every phase must stay within its boundaries. `num_inference_steps` builds the automatic schedule; explicit slots replace those points and change the actual total. Compatible schedulers: `euler`, `unipc`, `dpm++` and default."
         return result
@@ -1000,6 +1031,7 @@ class family_handler():
     @staticmethod
     def get_rgb_factors(base_model_type ):
         from shared.RGB_factors import get_rgb_factors
+        if base_model_type == "loxi_edit": base_model_type = "t2v"
         if test_wan_5B(base_model_type) or base_model_type == "wearact": base_model_type = "ti2v_2_2"
         if base_model_type == "animate2": base_model_type = "i2v"
         latent_rgb_factors, latent_rgb_factors_bias = get_rgb_factors("wan", base_model_type)
@@ -1015,7 +1047,17 @@ class family_handler():
         }.get(model_type, [])
 
     @staticmethod
+    def resolve_runtime_model_def(model_def, server_config):
+        if model_def.get("architecture") == "loxi_edit":
+            from shared.utils.live_edit import with_tiny_vae_graphs
+            return with_tiny_vae_graphs(model_def)
+        return model_def
+
+    @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
+        if base_model_type == "loxi_edit":
+            from .loxi_edit import files
+            return files(model_def or {})
         download_def = []
         if base_model_type == "kiwi_edit":
             kiwi_mllm_repo_id = model_def.get("kiwi_mllm_repo_id", "DeepBeepMeep/Wan2.2")
@@ -1034,7 +1076,13 @@ class family_handler():
         if base_model_type == "wearact":
             from .wearact import vae_files
             download_def.extend(vae_files(model_def or {}))
-        if test_wan_5B(base_model_type) or base_model_type == "wearact":
+        if test_wan_5B(base_model_type) and (model_def or {}).get("livevae_files"):
+            folders = {}
+            for path in model_def["livevae_files"]:
+                folder, _, name = path.rpartition("/")
+                folders.setdefault(folder, []).append(name)
+            download_def.append({"repoId": "DeepBeepMeep/Wan2.2", "sourceFolderList": list(folders), "fileList": list(folders.values())})
+        elif test_wan_5B(base_model_type) or base_model_type == "wearact":
             download_def += [    {
                 "repoId" : "DeepBeepMeep/Wan2.2", 
                 "sourceFolderList" :  [""],
@@ -1124,6 +1172,9 @@ class family_handler():
 
     @staticmethod
     def load_model(model_filename, model_type, base_model_type, model_def, quantizeTransformer = False, text_encoder_quantization = None, dtype = torch.bfloat16, VAE_dtype = torch.float32, mixed_precision_transformer = False, save_quantized= False, submodel_no_list = None, text_encoder_filename = None, VAE_upsampling = None, **kwargs):
+        if base_model_type == "loxi_edit":
+            from .loxi_edit.pipeline import load
+            return load(model_filename, model_type, model_def, save_quantized, kwargs["profile"], kwargs["vram_preload"])
         if base_model_type == "wearact":
             from .wearact.pipeline import load
             return load(model_filename, model_type, model_def, text_encoder_filename, VAE_dtype, save_quantized,
@@ -1153,6 +1204,8 @@ class family_handler():
         )
 
         pipe = {"transformer": wan_model.model, "vae": wan_model.vae.model}
+        if model_def.get("livevae_files"):
+            pipe["video_encoder"] = wan_model.vae.encoder
         if base_model_type == "kiwi_edit":
             if getattr(wan_model, "kiwi_mllm", None) is None:
                 raise RuntimeError("Kiwi MLLM encoder is required but not initialized.")
@@ -1172,6 +1225,13 @@ class family_handler():
 
     @staticmethod
     def fix_settings(base_model_type, settings_version, model_def, ui_defaults):
+        if base_model_type in ("loxi_edit", "wearact"):
+            from shared.utils.live_edit import restore_control_fps
+            restore_control_fps(ui_defaults)
+        if base_model_type == "loxi_edit":
+            from .loxi_edit import migrate_video_config
+            migrate_video_config(model_def, ui_defaults)
+            return
         if base_model_type == "wearact":
             # Only "full" in the first slot unambiguously identifies the old decoder-first order.
             selection = str(ui_defaults.get("config", ""))
@@ -1271,6 +1331,10 @@ class family_handler():
 
     @staticmethod
     def update_default_settings(base_model_type, model_def, ui_defaults):
+        if base_model_type == "loxi_edit":
+            ui_defaults.update(prompt="Character Replacement", video_prompt_type="UVI", num_inference_steps=4, guidance_scale=1, multi_prompts_gen_type="FG",
+                               force_fps="control", custom_settings={entry["id"]: entry["default"] for entry in model_def["custom_settings"]})
+            return
         if base_model_type == "wearact":
             ui_defaults.update(video_prompt_type="UVI", num_inference_steps=2, guidance_scale=1, multi_prompts_gen_type="FG", force_fps="control",
                                custom_settings={entry["id"]: entry["default"] for entry in model_def["custom_settings"]})
@@ -1484,17 +1548,20 @@ class family_handler():
     
     @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):
-        if base_model_type == "wearact":
+        if base_model_type in ("wearact", "loxi_edit"):
+            loxi = base_model_type == "loxi_edit"
             flags = inputs.get("video_prompt_type") or ""
             if not all(letter in flags for letter in "UVI"):
+                if loxi:
+                    return "Loxi-Edit needs a video or camera and one character reference image."
                 return "WearAct needs a video or camera and one garment reference image."
             settings = inputs.get("custom_settings") or {}
             for entry in model_def["custom_settings"]:
                 if settings.get(entry["id"], entry["default"]) not in {value for _, value in entry["choices"]}:
-                    return f"Invalid WearAct setting for {entry['name']}."
+                    return f"Invalid {'Loxi-Edit' if loxi else 'WearAct'} setting for {entry['name']}."
             from shared.utils.live_edit import prepare_fps
             prepare_fps(inputs)
-            inputs.update(num_inference_steps=2, guidance_scale=1)
+            inputs.update(num_inference_steps=4 if loxi else 2, guidance_scale=1)
             return
         if base_model_type == "animate2":
             image_prompt_type = inputs.get("image_prompt_type", "") or ""

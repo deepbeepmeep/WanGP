@@ -39,7 +39,7 @@ class SoulmancerPlugin(WAN2GPPlugin):
         self._lock = threading.Lock()
 
     def query_checkpoint_inventory(self):
-        from .store import PDD_WEIGHTS, VOICE_WEIGHTS, WEIGHTS, voice_checkpoint
+        from .store import PDD_WEIGHTS, TEXT_ENCODERS, VOICE_WEIGHTS, WEIGHTS, voice_checkpoint
         from .tts import MODEL_TYPE
         for key, label in VOICE_WEIGHTS.items():
             filename = voice_checkpoint(key)
@@ -50,10 +50,29 @@ class SoulmancerPlugin(WAN2GPPlugin):
                 yield {"name": "Soulmancer · ZONOS3 Mini", "variant": f"{label} (Compact)", "files": [compact]}
                 yield {"name": "Soulmancer · ZONOS3 Mini", "variant": f"{label} (Pruned)", "files": [voice_checkpoint(key, pruned=True)]}
         from models.vidu_s3.avatar_options import slim_files
+        from models.vidu_s3.vidu_s3_handler import AVATAR_MINI, family_handler
+        from shared.config_groups import CONFIG_KEYS, selected_model_configs
+        from shared.utils.checkpoint_quantization import Q4_FORMATS, format_of
+
+        name = "Soulmancer · Vidu S3"
         for key, (label, _, models) in WEIGHTS.items():
-            source = ({"files": list(slim_files(PDD_WEIGHTS[key], pdd=True))} if key in PDD_WEIGHTS else
-                      {"model_types": list(dict.fromkeys(models.values()))})
-            yield {"name": "Soulmancer · Vidu S3", "variant": label, **source}
+            for fmt in (key,) if key == "int8" else Q4_FORMATS:
+                variant = label if key == "int8" else f"{label} ({fmt.upper()})"
+                if key in PDD_WEIGHTS:
+                    yield {"name": name, "variant": variant, "files": list(slim_files(fmt, pdd=True))}
+                else:
+                    yield {"name": name, "variant": variant, "model_transformers": dict.fromkeys(models.values(), fmt)}
+
+        # Text encoder choice is independent of the avatar's precision and pass count.
+        definition = family_handler.query_model_def(AVATAR_MINI, {})
+        groups = [definition.get(key, {}) for key in CONFIG_KEYS]
+        for fmt, (label, _, config) in TEXT_ENCODERS.items():
+            urls = definition["text_encoder_URLs"]
+            for _, _, choice in selected_model_configs(groups, config):
+                urls = choice.get("text_encoder_URLs", urls)
+            url = next(url for url in urls if format_of(url) == fmt)
+            yield {"name": name, "variant": f"Text Encoder · {label}", "files": [f"{definition['text_encoder_folder']}/{os.path.basename(url)}"]}
+        yield {"name": name, "variant": "Audio, Video and Tokenizer", "download_defs": family_handler.query_model_files(None, AVATAR_MINI, definition)}
 
     def setup_ui(self):
         self.register_workspace_provider(self.owns_avatar_workspace, self.prepare_workspace_delete, group="avatar", label="Avatar",
@@ -174,30 +193,38 @@ class SoulmancerPlugin(WAN2GPPlugin):
 
     # ---------------------------------------------------------------------------------------------------------------- Deepy's tools
 
-    def soulmancer_say(self, speech: str = "", action: str = "", speaker: str = "", lines: list[dict] | None = None, new_look: bool = False, background: str = "", outfit: str = "", props: str = "") -> dict:
-        """Soulmancer sessions only (started from the Soulmancer page): speak aloud through the live avatar. Returns when generated, while playback may continue
-        ({"status": "said"}: do what they announced, or call soulmancer_listen to hear the user), with the user's words if they
-        spoke as the lines ended ("user", and "media" they shared), "interrupted" when they cut the speaker off, or a status "stopped" when the
-        session ended. speech: the words the character says (natural spoken language, no markdown); action: a short live scene in the present tense,
-        naming the speaker <Subject1>. Let Vidu create costumes, scenery, props and effects directly from action. Save image generation for
-        specific assets or separate files. speaker: the character's name. Batch all ready speakers and actions in one call.
-        For a group use lines with speaker, speech, action and optional background, outfit, props, new_look per item.
-        Omit top-level speaker and speech with lines. Set new_look to true on a line changing the character's
-        appearance or surroundings beyond that line, so the listening animation keeps the change. Omit for ordinary gestures.
-        For each wardrobe change or retry set outfit to the final clothing per speaker. Include visible collar and shoulder details.
-        line_numbers identifies generated lines across calls in playback order. A playback report overrides "said".
-        Never insist a visual change succeeded when the user reports it missing.
-        props: a short sentence describing all objects that stay with this speaker and where they are. Set "none" to clear.
-        Omit props, outfit and background to keep them across turns. Use "original" to reset either one.
-        For different locations give each line its own background in the same call. Only set background alongside lines
-        for a shared scene. Describe the scenery behind the speakers' heads and shoulders. This implies new_look."""
+    def soulmancer_say(self, speech: str = "", action: str = "", speaker: str = "", lines: list[dict] | None = None, new_look: bool = False, background: str = "", outfit: str = "", props: str = "", animation: list[dict] | None = None, speech_timing: str = "during") -> dict:
+        """Speak or perform in a Soulmancer session. speech is spoken aloud. Use action for appearance transitions.
+        For requested movements use animation=[{"seconds":4,"action":"<Subject1> ..."}] with up to six consecutive phases,
+        0.5–5 seconds each, 15 seconds total. Combine speech and animation. Place speech "before", "during" or "after" the movement
+        with speech_timing on that line. Leave speech empty for silence. Keep movements in the available framing.
+        For complex motion give successive visible poses in separate phases. Put the final pose only in the last one.
+        Set new_look for persistent changes. Omit unchanged outfit, background and props.
+        In groups use one lines array with speaker, speech and optional visual fields per line.
+        Returns said with line_numbers while playback may continue, user and media for new input,
+        interrupted with a playback report, or stopped at session end."""
         session = self.service.session
         theater = getattr(session, "theater", None)
         if session is None or not session.alive or theater and theater.turn is None:
             return {"status": "stopped", "note": "No avatar session is running: end your turn without calling any tool."}
-        items = [line for line in (lines or []) if isinstance(line, dict) and str(line.get("speech", "")).strip()]
-        if not items and str(speech).strip():
+        items = [line for line in (lines or []) if isinstance(line, dict) and (str(line.get("speech", "")).strip() or line.get("animation"))]
+        if not items and (str(speech).strip() or animation):
             items = [{"speaker": speaker, "speech": speech, "action": action, "new_look": new_look}]
+            if animation:
+                items[0]["animation"] = animation
+        elif animation:
+            return {"status": "error", "error": "Put animation inside the relevant speaker's line."}
+        if any(item.get("animation") for item in items):
+            if speech_timing != "during":
+                items = [{"speech_timing": speech_timing, **item} if item.get("animation") else item for item in items]
+            if theater or not session.video or session.performance:
+                return {"status": "error", "error": "Timed movements require live video chat. Use speech for this session."}
+            from .engine import animation_segments
+            try:
+                for item in items:
+                    animation_segments(item)
+            except ValueError as error:
+                return {"status": "error", "error": str(error)}
         if not items:
             return {"status": "error", "error": "Give the words to say in speech (or lines for several characters)."}
         try:
@@ -286,6 +313,12 @@ class SoulmancerPlugin(WAN2GPPlugin):
         if any(not str(entry.get("description") or "").strip() or entry.get("use") not in ("prop", "subject", "picture", "garment", "background") for entry in entries):
             return {"status": "error", "error": 'Give each image a description and a use of "prop", "subject", "picture", "garment" or "background".'}
         # Do this before show() attaches the image to the live stream and saves it across sessions.
+        # A made-up prop description can otherwise bind a cast portrait to every subsequent caption.
+        playback = getattr(session, "playback", None)
+        if playback is not None and any(entry["use"] == "prop" and key not in session.media and playback.photos.is_original(path)
+                                        for entry, key, path in zip(entries, ids, paths)):
+            return {"status": "error", "error": "That image is a cast portrait. For an ordinary object use soulmancer_say "
+                     "with animation directly. To display the portrait itself use picture."}
         if any(entry["use"] == "garment" and key not in session.media and entry.get("requested_design") is not True
                for key, entry in zip(ids, entries)):
             avatar = session.by_name.get(str(speaker or "").strip().lower()) or session._addressed()

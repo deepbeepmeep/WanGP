@@ -1,0 +1,26 @@
+{
+    "model": {
+        "name": "Vidu S3 Editing Mini 13B Q4",
+        "architecture": "vidu_s3_editing_mini",
+        "description": "Edits a prerecorded video, or what a camera films live, from a text instruction and optional reference images. Q4 selects W4A4, NVFP4 or W4A8 using your Performance settings. Fine detail and motion can change. For better prompt adherence, use Prompt Enhancer with a live session or a control video.",
+        "q4": true,
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_editing_mini_w4a4_convrot.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_editing_mini_nvfp4_mixed.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_editing_mini_w4a8.safetensors"
+        ],
+        "URLs2": [
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_editing_mini_refiner_w4a4_convrot.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_editing_mini_refiner_nvfp4.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_editing_mini_refiner_w4a8.safetensors"
+        ],
+        "group": "vidu_s3"
+    },
+    "prompt": "Change the person's clothes into a red leather jacket, keep everything else unchanged.",
+    "video_prompt_type": "UV",
+    "video_length": 241,
+    "resolution": "1920x1088",
+    "num_inference_steps": 2,
+    "guidance_scale": 1,
+    "multi_prompts_gen_type": "FG"
+}

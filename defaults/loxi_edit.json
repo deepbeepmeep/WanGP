@@ -1,0 +1,31 @@
+{
+    "model": {
+        "name": "Loxi-Edit 1.3B",
+        "architecture": "loxi_edit",
+        "description": "Replace one performer with the character in a photo. Show the upper body in the video or camera feed. Tiny VAE is the default for realtime editing. Try 320 × 560 for faster updates. For a garment photo, use WearAct.",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/Loxi-Edit/resolve/main/loxi_edit_high_noise_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Loxi-Edit/resolve/main/loxi_edit_high_noise_int8_convrot.safetensors"
+        ],
+        "URLs2": [
+            "https://huggingface.co/DeepBeepMeep/Loxi-Edit/resolve/main/loxi_edit_low_noise_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Loxi-Edit/resolve/main/loxi_edit_low_noise_int8_convrot.safetensors"
+        ],
+        "group": "wan",
+        "resolutions": [
+            ["480 × 832 Portrait", "480x832"], ["832 × 480 Landscape", "832x480"],
+            ["400 × 704 Portrait", "400x704"], ["704 × 400 Landscape", "704x400"],
+            ["320 × 560 Portrait", "320x560"], ["560 × 320 Landscape", "560x320"]
+        ],
+        "lock_resolutions": false
+    },
+    "prompt": "Character Replacement",
+    "video_prompt_type": "UVI",
+    "video_length": 360,
+    "resolution": "480x832",
+    "num_inference_steps": 4,
+    "guidance_scale": 1,
+    "force_fps": "control",
+    "prompt_enhancer": "",
+    "multi_prompts_gen_type": "FG"
+}

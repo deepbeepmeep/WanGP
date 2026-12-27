@@ -379,15 +379,18 @@ def migrate_extension_defaults(server_config, server_config_filename="", *, work
     changed = _migrate_audio_processors_config(server_config, version) or changed
     changed = _migrate_temporal_upsamplers_config(server_config) or changed
     from postprocessing.memory import migrate_config as migrate_postprocessor_memory
+    from postprocessing.selection import migrate_config as migrate_postprocessor_selection
     changed = migrate_postprocessor_memory(server_config) or changed
+    changed = migrate_postprocessor_selection(server_config) or changed
     for path in family_handlers:
         migrate_config = getattr(importlib.import_module(path).family_handler, "migrate_config", None)
         if migrate_config is not None:
             changed = migrate_config(server_config, version) or changed
 
-    if "smart_memory_pinning" in server_config:
-        del server_config["smart_memory_pinning"]
-        changed = True
+    for obsolete in ("smart_memory_pinning", "preload_model_policy"):
+        if obsolete in server_config:
+            del server_config[obsolete]
+            changed = True
     if server_config.pop(LEGACY_EXTENSIONS_DEFAULTS_MIGRATED_KEY, None) is not None:
         changed = True
     if server_config.get(EXTENSIONS_DEFAULTS_VERSION_KEY) != EXTENSIONS_DEFAULTS_TARGET_VERSION_TEXT:

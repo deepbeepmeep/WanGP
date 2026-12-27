@@ -5,7 +5,7 @@ from contextlib import ExitStack
 import torch
 from mmgp import runtime
 
-from shared import attention_kit
+from shared import attention_kit, kv_history
 
 PREFIX = 8
 WINDOW = 64
@@ -55,11 +55,7 @@ def patch_ranges(start, patches):
         yield slice(0, prefix * patches)
     first = max(PREFIX, start - WINDOW + 1)
     if first < start:
-        slot = (first - PREFIX) % PAST_WINDOW
-        before_wrap = min(start - first, PAST_WINDOW - slot)
-        yield slice((PREFIX + slot) * patches, (PREFIX + slot + before_wrap) * patches)
-        if first + before_wrap < start:
-            yield slice(PREFIX * patches, (PREFIX + start - first - before_wrap) * patches)
+        yield from kv_history.spans(first - PREFIX, start - first, PAST_WINDOW, PREFIX * patches, patches)
 
 
 class StreamHistory:
@@ -76,7 +72,7 @@ class StreamHistory:
             return
         model, device, capacity, patches = self.model, self.device, self.capacity, self.patches
         def shapes(rows):
-            return [((rows, 16, 64), torch.int8), ((rows, 16, 64 // attention_kit.GROUP), torch.float16)] * 2
+            return kv_history.plane_shapes(rows, 16, 64, torch.bfloat16, "int8")
         blocks = model.aggregator.global_blocks
         with ExitStack() as setup:
             # A streamed block reads the large patch bank once for the whole group of arrivals.

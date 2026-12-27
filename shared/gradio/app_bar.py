@@ -9,6 +9,7 @@ import gradio as gr
 from shared.deepy import publications
 from shared.deepy.config import DEEPY_ENABLED_KEY, DEEPY_TYPE_DEFAULT, DEEPY_TYPE_KEY, DEEPY_TYPE_PRIME, deepy_mode_from_config
 from shared.gradio.app_icons import icon
+from shared.utils import download
 from shared.utils.bundled_apps import FEATURED_APPS, VISITED_KEY, review_featured_app, visit_featured_app
 from shared.utils.plugins import plugin_navigation
 
@@ -31,6 +32,7 @@ class AppBar:
             self.route = gr.Textbox(elem_id="wangp_app_route")
             self.review = gr.Textbox(elem_id="wangp_app_review")
             self.refresh = gr.Textbox(elem_id="wangp_app_refresh")
+            self.offline = gr.Textbox(elem_id="wangp_app_offline")
             self.visited = gr.Textbox(value="[]")
         controls.parent.children.remove(controls)
         controls.parent = tabs.parent
@@ -62,11 +64,18 @@ class AppBar:
         self.root.head += f'<script>{ASSETS.joinpath("app_bar_christmas.js").read_text(encoding="utf-8")}</script>'
         self.root.head += f'<script>{ASSETS.joinpath("app_bar.js").read_text(encoding="utf-8")}</script>'
         self.root.load(fn=None, js="() => {" + ASSETS.joinpath("app_navigation.js").read_text(encoding="utf-8") + "window.WanGPAppBar.refresh(); }")
+        self.offline.change(fn=self._set_offline, inputs=[self.offline], queue=False, show_progress="hidden", api_name=False)
         self.route.change(fn=None, inputs=[self.route], js="(value) => window.WanGPAppBar.commitRoute(value)")
         self.visited.change(fn=None, inputs=[self.visited], js="(value) => window.WanGPAppBar.visited(value)")
         manager = self.app.plugin_manager.plugins["plugin_manager"]
         self.review.change(fn=self._review, inputs=[self.review], outputs=manager.on_tab_outputs, show_progress="hidden").then(fn=None, inputs=[self.review], js="(value) => window.WanGPAppBar.reviewed(value)")
         self.refresh.change(fn=lambda _: manager.refresh_html(), inputs=[self.refresh], outputs=manager.on_tab_outputs, queue=False, show_progress="hidden").then(fn=None, js="() => window.WanGPAppBar?.refresh()")
+
+    def _set_offline(self, value):
+        offline = json.loads(value)["offline"]
+        if self.config.get("show_offline_switch") and type(offline) is bool:
+            download.set_offline(offline)
+        self.state.value.service.publish("download_mode", download.download_mode(self.config))
 
     def _review(self, value):
         action = json.loads(value)
@@ -130,6 +139,9 @@ class AppBar:
         return self.stylesheet() + f'''<nav class="app-bar" aria-label="WanGP Apps" data-removed-apps="{escape(json.dumps(removed), quote=True)}">
             <div class="app-bar-viewport"><wangp-app-links class="app-bar-apps">{''.join(apps)}</wangp-app-links></div>
             <div class="app-bar-overflow" hidden><button type="button" class="app-bar-more" aria-label="More Apps" title="More Apps" aria-expanded="false">{icon('more')}</button><div class="app-bar-menu" hidden>{''.join(apps)}</div></div>
-            <div class="app-bar-utilities">{''.join(utilities)}</div></nav>
+            <div class="app-bar-utilities">{''.join(utilities)}</div>
+            <button type="button" class="app-bar-offline" role="switch" aria-label="Offline mode" aria-checked="false" hidden>
+                <span>Online</span><i aria-hidden="true"></i>
+            </button></nav>
             <div class="wangp-addon-route-status" role="status" hidden></div>
             <div class="app-welcome-backdrop" hidden><section class="app-welcome" role="dialog" aria-modal="true" aria-label="Plugin Details"><button type="button" class="app-welcome-close" aria-label="Close Introduction" title="Close">&times;</button>{intros}</section></div>'''

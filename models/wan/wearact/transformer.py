@@ -8,11 +8,12 @@ import torch
 from torch import nn
 from mmgp import cuda_graphs, offload, runtime
 
-from ..modules.model import (Head, WanAttentionBlock, frame_modulation, frame_segments,
+from ..modules.causal import CausalBlock, normalize_qk, normalize_rows
+from ..modules.model import (Head, frame_modulation, frame_segments,
                              modulate_frames, modulate_frames_rows)
 from ..modules.posemb_layers import get_nd_rotary_pos_embed
-from shared import attention_kit
-from shared.attention import pay_attention
+from shared import attention_kit, kv_history
+from shared.streaming_graphs import BlockInputs
 from shared.kernels import ops
 from shared.utils.lora_mapping import convert_lora_keys
 from shared.utils.phase_progress import check_abort
@@ -56,166 +57,62 @@ class _PairedValues:
                 source.copy_(mixed)
 
 
-def write_rows(chunk, frames, patches):
-    """Range changed by a write. Once full, slide the four most recent
-    latents in place. Every subsequent block call then has the same layout."""
-    if chunk <= 0:
-        return 0, frames * patches
-    end = 2 + chunk * frames
-    if end > 6:
-        return 2 * patches, 6 * patches
-    return (end - frames) * patches, end * patches
-
-
-def append_history(garment, history, current, heads, length, patches):
-    """Assemble [garment, anchor, rolling history, noisy, source] in temporal order.
-    Unpack only this head group's visible video rows, straight into the attention input.
-    """
-    if not length:
-        return torch.cat((garment, current), 1)
-    if len(history) == 1:
-        return torch.cat((garment, history[0][None, :length, heads], current), 1)
-    data, scales = history
-    joined = current.new_empty(1, patches + length + current.shape[1], *current.shape[2:])
-    joined[:, :patches].copy_(garment)
-    attention_kit.dequantize_prefix_into(joined[:, patches:patches + length], data[None, :length, heads],
-                                        scales[None, :length, heads])
-    joined[:, patches + length:].copy_(current)
-    return joined
-
-
-def store_video(record, current, heads, write):
-    start, end = write
-    count = current.shape[1]
-    # Non-overlapping copies, oldest first. Move compressed rows and their
-    # scales directly so the retained frames are never quantized again.
-    for pos in range(start, end - count, count):
-        for tensor in record:
-            tensor[pos:pos+count, heads].copy_(tensor[pos+count:pos+2*count, heads])
-    rows = slice(end - count, end)
-    if len(record) == 1:
-        record[0][None, rows, heads].copy_(current)
-    else:
-        data, scales = record
-        quantize = attention_kit.quantize_q4_into if data.dtype == torch.uint8 else attention_kit.quantize_q8_into
-        quantize(current, data[None, rows, heads], scales[None, rows, heads])
-
-
-class History:
-    """One bounded pair of K/V records per layer. MMGP streams them with their blocks."""
-    def __init__(self, blocks, name, rows, heads, dtype, precision="bf16"):
-        self.name, self.rows = name, rows
-        if precision == "bf16":
-            self.shapes = [((rows, heads, 128), dtype)] * 2
-        else:
-            width, storage = (64, torch.uint8) if precision == "q4" else (128, torch.int8)
-            self.shapes = [((rows, heads, width), storage), ((rows, heads, 128 // attention_kit.GROUP), torch.float16)] * 2
-        self.handles = []
-        self.ring = runtime.state_ring(blocks, name, resident="dynamic") if runtime.dynamic_state(blocks) else None
-
-    def open(self, owner, device):
-        depth, size = len(owner.blocks), len(self.shapes)
-        self.written = 0
-        if self.ring is None:
-            data = cuda_graphs.state_tensors(owner, self.name, self.shapes * depth, device)
-            self.handles = [data[i:i+size] for i in range(0, len(data), size)]
-        else:
-            self.handles = [None] * depth
-
-    def layer(self, index):
-        if self.handles[index] is None:
-            self.handles[index] = self.ring.reserve(index, self.shapes)
-        return self.handles[index]
-
-    def commit(self, index, start, end, initial):
-        if self.ring is None:
-            return
-        self.written = max(self.written, end)
-        skip = slice(self.written, self.rows) if self.written < self.rows else None
-        if initial:
-            self.ring.store(index, self.handles[index], current=True, rows=slice(0, end), skip=skip)
-        else:
-            self.ring.update(index, slice(start, end), skip=skip)
-
-    def close(self, owner):
-        if not self.handles:
-            return
-        self.handles = []
-        if self.ring is not None:
-            self.ring.park()
-        else:
-            cuda_graphs.park_state(owner, self.name)
-
-
-def normalize_rows(rows, norm):
-    """Wan RMSNorm spans all heads. Keep its FP32 reduction and both
-    roundings, applying the inverse RMS and the weight in one pass."""
-    if rows.dtype == torch.float32 or not rows.is_contiguous() or rows.numel() > (16 << 20):
-        return norm(rows)
-    return ops.mean_square_scale_(rows, None, norm.eps, norm.weight)
-
-
-class WearActBlock(WanAttentionBlock):
+class WearActBlock(CausalBlock):
     last_block = False
+    cache_planes = (), ()
 
-    def _store_text(self, context, bank, text_len):
-        cross = self.cross_attn
-        bank[0][:text_len].copy_(cross.norm_k(cross.k(context)).view(text_len, self.num_heads, 128))
-        bank[1][:text_len].copy_(cross.v(context).view(text_len, self.num_heads, 128))
+    # Reference, denoise and clean for six history lengths (0, 2..6),
+    # and a paired pass when streaming weights.
+    _mm_graph_keys = 1 + 2 * 6 + 1
+    cuda_graph_cache_inputs = slice(2, None)
 
-    def forward(self, x, modulation, context, bank, video, rope, text_len, patches, write, previous=None):
+    def cuda_graph_replay_key(self, x, modulation, context, bank, video, rope, text_len, window, write, previous=None):
+        # The four noisy layers with paired heads each have unique kernels.
+        # Their clean writes can still share the ordinary template.
+        if type(self) is not WearActBlock or previous is not None or (not write and self.block_no in _PAIRED_HEADS):
+            return None
+        return (self.dim, self.ffn_dim, self.num_heads, self.eps, text_len, write, context is not None,
+                self._cache_only(x.size(1), write), self.cache_planes)
+
+    def _cache_only(self, tokens, write):
+        return self.last_block and write and tokens < attention_kit.MIN_SPLIT_TOKENS
+
+    def forward(self, x, modulation, context, bank, video, rope, text_len, window, write, previous=None):
+        bank = kv_history.History.unpack(bank, self.cache_planes[0])
+        video = kv_history.History.unpack(video, self.cache_planes[1])
         if previous is None:
-            return self._run(x, modulation, context, bank, video, rope, text_len, patches, write)
+            return self._run(x, modulation, context, bank, video, rope, text_len, window, write)
         # A clean write only attends to its own tokens. Finish this layer of
         # the previous chunk before the new chunk reads it, on the same weights.
-        clean, mod, positions, slot = previous
-        clean = self._run(clean, mod, None, bank, video, positions, text_len, patches, slot)
+        clean, mod, positions, previous_window = previous
+        clean = self._run(clean, mod, None, bank, video, positions, text_len, previous_window, True)
         check_abort()
-        return self._run(x, modulation, context, bank, video, rope, text_len, patches, None), clean
+        return self._run(x, modulation, context, bank, video, rope, text_len, window, False), clean
 
-    def _run(self, x, modulation, context, bank, video, rope, text_len, patches, write):
+    def _run(self, x, modulation, context, bank, video, rope, text_len, window, write):
         attn = self.self_attn
         shift, scale, gate, ff_shift, ff_scale, ff_gate = frame_modulation(self.modulation, modulation)
         tokens = x.shape[1]
-        paired = _PAIRED_HEADS.get(self.block_no) if write is None else None
+        paired = _PAIRED_HEADS.get(self.block_no) if not write else None
         # A clean pass ends at the final K/V write. Let the kit handle any layout that can split heads.
-        cache_only = self.last_block and write is not None and tokens < attention_kit.MIN_SPLIT_TOKENS
+        cache_only = self._cache_only(tokens, write)
 
         def normalize(query, key, group):
-            for i, (value, norm, heads) in enumerate(((query, attn.norm_q, group.q), (key, attn.norm_k, group.kv))):
-                if value is None:
-                    continue
-                rows = value.flatten(2)
-                if group.mean_squares is None:
-                    normalized = normalize_rows(rows, norm)
-                    if normalized is not rows:
-                        rows.copy_(normalized)
-                else:
-                    channels = slice(heads.start * 128, heads.stop * 128)
-                    ops.mean_square_scale_(rows, group.mean_squares[i], norm.eps, norm.weight[channels])
-            if query is not None:
-                ops.rounded_norm_rope_(query, rope[:, -tokens:], interleaved=True)
+            normalize_qk(query, key, group, attn, rope)
 
         @attention_kit.rolling_prefix
         def prefix(which, current, heads, *, pack=None):
-            selected = slice(heads.start, heads.stop)
-            record = video[:len(video)//2] if which == 1 else video[len(video)//2:]
-            garment = bank[which - 1][None, text_len:, selected]
-            if write is None:
-                length = rope.shape[1] - tokens - patches
-                if length:  # The first window has a garment but no video bank yet.
-                    joined = attention_kit.join_history(current, heads, (record[0], record[1] if len(record) > 1 else None),
-                                                         [slice(0, length)], extra=(bank[which - 1][text_len:], None),
-                                                         rope=rope if which == 1 else None, interleaved=True, pack=pack)
-                    if joined is not None:
-                        return joined
-                current = append_history(garment, record, current, selected, length, patches)
-            elif context is not None:
-                garment.copy_(current)
+            record = kv_history.plane(video, which)
+            garment = bank[which - 1][text_len:]
+            if not write:
+                return kv_history.join(record, current, heads, window, prefix=garment,
+                                       rope=rope if which == 1 else None, interleaved=True, pack=pack)
+            if context is not None:
+                garment[:, heads.start:heads.stop].copy_(current[0])
             else:
                 # A clean commit attends only to itself. Store normalized, unrotated
                 # keys so each later window can assign its own temporal positions.
-                store_video(record, current, selected, write)
+                kv_history.store(record, current, heads, window)
             if which == 1 and not cache_only:
                 ops.rounded_norm_rope_(current, rope, interleaved=True)
             return current
@@ -223,15 +120,13 @@ class WearActBlock(WanAttentionBlock):
         inputs = [modulate_frames(x, self.norm1, shift, scale, x.dtype)]
         if cache_only:
             projections = (attn.k, attn.v)
-            prepared = offload.prepare_linear_input(inputs, projections) if offload.linear_rows_supported(projections, inputs[0]) else None
-            for which, layer in enumerate(projections, 1):
-                rows = layer(inputs[0]) if prepared is None else offload.linear_rows(layer, prepared, 0, self.dim)
+            for which, rows in enumerate(attention_kit.project_many(inputs, projections), 1):
                 if which == 1:
                     rows = normalize_rows(rows, attn.norm_k)
                 prefix(which, rows.view(1, tokens, self.num_heads, 128), range(self.num_heads))
                 del rows
             if context is not None:
-                self._store_text(context, bank, text_len)
+                self.text_attention(None, context, bank, text_len)
             return x
 
         attention_kit.qkv_attention(
@@ -241,11 +136,10 @@ class WearActBlock(WanAttentionBlock):
             residual=x.view(-1, self.dim), gate=gate[0], segments=frame_segments(1, tokens, gate.shape[1]))
 
         cross = self.cross_attn
-        if context is not None:
-            self._store_text(context, bank, text_len)
-        qkv = [normalize_rows(cross.q(self.norm3(x).to(x.dtype)), cross.norm_q).view(1, tokens, self.num_heads, 128),
-               bank[0][None, :text_len], bank[1][None, :text_len]]
-        x.add_(cross.o(pay_attention(qkv, recycle_q=True).flatten(2)))
+        q = normalize_rows(cross.q(self.norm3(x).to(x.dtype)), cross.norm_q).view(1, tokens, self.num_heads, 128)
+        q = self.text_attention(q, context, bank, text_len)
+        x.add_(cross.o(q.flatten(2)))
+        del q
         # Noisy and source rows share the FFN weights but have separate residual gates.
         ops.frame_mlp([modulate_frames_rows(x, self.norm2, ff_shift, ff_scale, x.dtype)],
                       self.ffn[0], self.ffn[2], "gelu", x, ff_gate)
@@ -265,6 +159,8 @@ class WearActTransformer(nn.Module):
         self.blocks[-1].last_block = True
         self.head = Head(dim, 48, (1, 2, 2), eps)
         self.conditioning = self.history = self.layout = None
+        self.inputs = BlockInputs("WearAct Residual")
+        self.clean_inputs = BlockInputs("WearAct Clean Residual")
 
     def preprocess_loras(self, model_type, state_dict):
         modules = dict(self.named_modules())
@@ -278,13 +174,18 @@ class WearActTransformer(nn.Module):
             raise ValueError("WearAct needs one or two latents per update.")
         h, w = height // 32, width // 32
         patches = h * w
-        layout = (patches, dtype, device, precision, runtime.dynamic_state(self.blocks))
+        dynamic = runtime.dynamic_state(self.blocks)
+        layout = (patches, dtype, device, precision, dynamic, latents_per_update)
         if self.layout != layout:
-            for cache in (self.conditioning, self.history):
-                if cache is not None and cache.ring is not None:
-                    cache.ring.release()
-            self.conditioning = History(self.blocks, "WearAct Reference", self.text_len + patches, self.num_heads, dtype)
-            self.history = History(self.blocks, "WearAct Video", 6 * patches, self.num_heads, dtype, precision)
+            self.release_cache()
+            # Bind one address per ring instead of patching K, V and their
+            # scales separately on each replay. Only layout metadata is shared.
+            self.conditioning = kv_history.History(self.blocks, "WearAct Reference", self.text_len + patches,
+                                                   self.num_heads, dtype, whole=dynamic)
+            self.history = kv_history.History(self.blocks, "WearAct Video", 6 * patches, self.num_heads, dtype,
+                                              precision, fixed=2 * patches, whole=dynamic)
+            for block in self.blocks:
+                block.cache_planes = self.conditioning.planes, self.history.planes
             self.layout = layout
         self.conditioning.open(self, device)
         self.history.open(self, device)
@@ -310,10 +211,20 @@ class WearActTransformer(nn.Module):
         self.times = torch.cat((phase.cos(), phase.sin()), dim=1).to(dtype)
         self.step_embeddings = None
 
+    def release_cache(self):
+        self.inputs.release(self)
+        self.clean_inputs.release(self)
+        for cache in (self.conditioning, self.history):
+            if cache is not None:
+                cache.release()
+        self.conditioning = self.history = self.layout = None
+
     def close_cache(self):
         for cache in (self.conditioning, self.history):
             if cache is not None:
                 cache.close(self)
+        self.inputs.park(self)
+        self.clean_inputs.park(self)
         cuda_graphs.park_state(self, "WearAct Positions")
         self.rope = self.windows = self.single = self.times = self.step_embeddings = None
 
@@ -333,9 +244,20 @@ class WearActTransformer(nn.Module):
             self.step_embeddings = cuda_graphs.pooled(self, self._timing, range(len(self.times)))
         return self.step_embeddings[step]
 
-    def _embed(self, latent, source):
+    def _embed(self, latent, source, out=None):
         x = self.patch_embedding(latent if source is None else torch.cat((latent, source), 2))
-        return x.flatten(2).transpose(1, 2).contiguous()
+        x = x.flatten(2).transpose(1, 2)
+        return x.contiguous() if out is None else out.copy_(x)
+
+    def _prepare(self, latent, source, modulation, buffers, stable):
+        residual = None
+        if stable:
+            rows = latent.size(2) * (latent.size(3) // 2) * (latent.size(4) // 2)
+            shape = (1, rows if source is None else 2 * rows, self.dim)
+            residual, modulation = buffers.prepare(self, shape, latent.dtype, modulation)
+        if residual is None:
+            return cuda_graphs.pooled(self, self._embed, latent, source), modulation
+        return self._embed(latent, source, residual), modulation
 
     def _output(self, x, e, frames, h, w):
         shift, scale = (self.head.modulation + e[:1, None]).unbind(1)
@@ -347,36 +269,49 @@ class WearActTransformer(nn.Module):
         """step indexes the shifted time table. Zero commits the reference or clean latents."""
         frames, h, w = latent.shape[2], latent.shape[3] // 2, latent.shape[4] // 2
         patches = h * w
-        write = write_rows(chunk, frames, patches) if step == 0 else None
+        # The first update contributes two stationary latents. Later updates
+        # rotate only the remaining four, in groups of one or two.
+        committed = (2 + (chunk - 1) * frames) * patches if chunk > 0 else 0
+        count = frames * patches
+        window = self.history.window(committed) if chunk >= 0 else None
+        if previous is not None:
+            previous_window = self.history.window(committed - count, stable=False)
+            changed = self.history.changed(committed - count, count)
+        elif not step and chunk >= 0:
+            changed = self.history.changed(committed, count)
         full = chunk >= len(self.windows) - 1
         if step == 0:
             rope = self.rope if frames == 2 else self.rope[:, :patches]
         else:
             rope = self.single if chunk == 0 and frames == 1 else self.windows[min(chunk, len(self.windows) - 1)]
         context = self.text_embedding(text) if text is not None else None
-        # Share the first four denoising steps. Skip one-off cache writes.
-        graph = (step != 0 and frames == 2 or full) if previous is None else chunk >= len(self.windows)
+        # Dynamic history permits first-call sharing even on the reference
+        # and clean writes. A paired pass needs both windows to be full.
+        if previous is None:
+            graph = self.history.ring is not None or full or (step != 0 and frames == 2)
+        else:
+            graph = chunk >= len(self.windows)
         with cuda_graphs.scope(enabled=graph):
             e, modulation = self._step_embedding(step)
-            x = cuda_graphs.pooled(self, self._embed, latent, source if step else None)
+            x, modulation = self._prepare(latent, source if step else None, modulation,
+                                          self.inputs if step else self.clean_inputs, chunk > 0)
             if previous is not None:
-                clean = cuda_graphs.pooled(self, self._embed, previous, None)
                 _, clean_mod = self._step_embedding(0)
                 clean_rope = self.rope if frames == 2 else self.rope[:, :patches]
-                previous_write = write_rows(chunk - 1, frames, patches)
+                clean, clean_mod = self._prepare(previous, None, clean_mod, self.clean_inputs, True)
             for index, block in enumerate(self.blocks):
                 conditioning = self.conditioning.layer(index)
                 video = self.history.layer(index) if chunk > 0 or (chunk == 0 and not step) else ()
                 if previous is not None:
-                    x, clean = block(x, modulation, None, conditioning, video, rope, self.text_len, patches, None,
-                                     (clean, clean_mod, clean_rope, previous_write))
-                    self.history.commit(index, *previous_write, False)
+                    x, clean = block(x, modulation, None, conditioning, video, rope, self.text_len, window, False,
+                                     (clean, clean_mod, clean_rope, previous_window))
+                    self.history.commit(index, *changed, False)
                 else:
-                    x = block(x, modulation, context, conditioning, video, rope, self.text_len, patches, write)
+                    x = block(x, modulation, context, conditioning, video, rope, self.text_len, window, not step)
                 if chunk < 0:
                     self.conditioning.commit(index, 0, self.text_len + patches, True)
-                elif write is not None:
-                    self.history.commit(index, *write, chunk == 0)
+                elif not step:
+                    self.history.commit(index, *changed, chunk == 0)
                 check_abort()
             if step:
                 return cuda_graphs.pooled(self, self._output, x, e, frames, h, w)

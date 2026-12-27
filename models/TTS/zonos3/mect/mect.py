@@ -20,6 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .moe import HybridMoE
+from shared.kv_buffers import AppendCache
 
 class StreamingCache:
     def __init__(self):
@@ -45,7 +46,15 @@ class StreamingCache:
         self.pos_cache[name] = cache
 
     def get_kv_cache(self, layer_idx: int):
-        return self.kv_cache.get(layer_idx, None)
+        history = self.kv_cache.get(layer_idx)
+        return history.views() if isinstance(history, AppendCache) else history
+
+    def attention_cache(self, name):
+        if torch.is_grad_enabled():
+            return self.get_kv_cache(name)
+        if name not in self.kv_cache:
+            self.kv_cache[name] = AppendCache()
+        return self.kv_cache[name]
     
     def set_kv_cache(self, layer_idx: int, k_cache: torch.Tensor, v_cache: torch.Tensor):
         self.kv_cache[layer_idx] = (k_cache, v_cache)
@@ -123,7 +132,7 @@ class MultiHeadAttention(nn.Module):
         self.out_proj = nn.Linear(embed_dim, embed_dim, bias= bias)
 
     def _shape(self, tensor: torch.Tensor, seq_len: int, bsz: int):
-        return tensor.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
+        return tensor.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
     
     def forward(self, hidden_states: torch.Tensor, use_cache=False, kv_cache=None, causal=False):
         """Input shape: Batch x Time x Channel"""
@@ -135,29 +144,28 @@ class MultiHeadAttention(nn.Module):
         key_states = self._shape(self.k_proj(hidden_states), -1, bsz)
         value_states = self._shape(self.v_proj(hidden_states), -1, bsz)
 
-        if use_cache and kv_cache is not None:
-            k_cache, v_cache = kv_cache
-            key_states = torch.cat([k_cache, key_states], dim=2)   # [bsz, num_heads, cache_len+tgt_len, head_dim]
-            value_states = torch.cat([v_cache, value_states], dim=2)
-        
-        new_kv_cache = None
-        if use_cache:
-            new_kv_cache = (key_states.detach(), value_states.detach())
+        if use_cache and isinstance(kv_cache, AppendCache):
+            key_states, value_states = kv_cache.append(key_states, value_states)
+            new_kv_cache = (key_states, value_states)
+        else:
+            key_states, value_states = key_states.contiguous(), value_states.contiguous()
+            if use_cache and kv_cache is not None:
+                k_cache, v_cache = kv_cache
+                key_states = torch.cat([k_cache, key_states], dim=2)
+                value_states = torch.cat([v_cache, value_states], dim=2)
+            new_kv_cache = (key_states.detach(), value_states.detach()) if use_cache else None
 
         proj_shape = (bsz* self.num_heads, -1, self.head_dim)
-        query_states = self._shape(query_states, tgt_len, bsz).view(*proj_shape)
+        query_states = self._shape(query_states, tgt_len, bsz).contiguous().view(*proj_shape)
         key_states = key_states.view(*proj_shape)
         value_states = value_states.view(*proj_shape)
 
-        src_len = key_states.size(1)
         attn_weights = torch.bmm(query_states, key_states.transpose(1, 2))
 
-        if causal:
-            mask = torch.triu(torch.ones(tgt_len, tgt_len, device=attn_weights.device, dtype=torch.bool), diagonal=1)  # [tgt_len, tgt_len] 上三角=True
-            if src_len > tgt_len:
-                prefix = torch.zeros(tgt_len, src_len - tgt_len, device=attn_weights.device, dtype=torch.bool)  # 历史KV全可见
-                mask = torch.cat([prefix, mask], dim=1)  # [tgt_len, src_len]
-            attn_weights = attn_weights.masked_fill(mask.unsqueeze(0).expand(bsz * self.num_heads, -1, -1), float('-inf'))
+        if causal and tgt_len > 1:
+            # Only the current chunk has future tokens. The full prefix stays visible.
+            mask = torch.ones(tgt_len, tgt_len, device=attn_weights.device, dtype=torch.bool).triu_(1)
+            attn_weights[..., -tgt_len:].masked_fill_(mask, float('-inf'))
 
         attn_weights = F.softmax(attn_weights, dim=-1)
 
@@ -507,9 +515,11 @@ class MECT_block(nn.Module):
         out = out + self.pos_conv(out_padded)[:,:,-out_t:] # cache 后截断当前chunk该有的长度
 
         # Transformer KV Cache
-        prev_kv_cache = cache.get_kv_cache(f"{layer_name}_kv")
+        key = f"{layer_name}_kv"
+        prev_kv_cache = cache.attention_cache(key)
         out, new_kv_cache = self.transformer(out, use_cache=True, kv_cache=prev_kv_cache, causal=True)
-        cache.set_kv_cache(f"{layer_name}_kv", new_kv_cache[0], new_kv_cache[1])
+        if not isinstance(prev_kv_cache, AppendCache):
+            cache.set_kv_cache(key, *new_kv_cache)
 
         out = self.expansion_project(out)
         out = out + x2

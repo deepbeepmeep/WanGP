@@ -1,0 +1,12 @@
+{
+    "settings_version": 2.88,
+    "config": "",
+    "overrides": "memory_profile=3, compilation='cudagraph'",
+    "custom_settings": {
+        "kv_cache": "int8",
+        "edit_history": "4",
+        "live_preview": "smooth",
+        "live_stats": "on"
+    },
+    "help": "Uses both Tiny codecs, INT8 history, dynamic preload and CUDA graphs. Keeps the selected resolution and four updates of history. Tiny VAE can change motion and facial details. Show the upper body. If a close-up keeps the original face in Q4, try Close-Up Camera (W4A8)."
+}

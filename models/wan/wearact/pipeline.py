@@ -1,8 +1,8 @@
 # Copyright (c) 2026-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Streaming virtual try-on for a single video or live camera and one garment image."""
 import json
-from contextlib import closing, contextmanager
-from time import monotonic
+import weakref
+from contextlib import closing
 
 import numpy as np
 import torch
@@ -13,11 +13,12 @@ from tqdm import tqdm
 
 from shared.tinyvae.encoder import EncoderStream
 from shared.utils import files_locator as fl, live_edit, live_stream
+from shared.utils.live_edit import chunks, chunks_for, tiny_chunks
 from shared.utils.media_control import checkpoint_modules
-from shared.utils.phase_progress import PhaseProgress, check_abort, generation_progress, set_phase_status
+from shared.utils.phase_progress import check_abort, generation_progress, set_phase_status
 from shared.utils.text_encoder_cache import TextEncoderCache
 from ..modules.t5 import T5EncoderModel
-from ..modules.streaming_vae import StreamingVAE
+from ..modules.streaming_vae import StreamingVAE, decode_chunk, encode_chunk
 from .transformer import WearActTransformer
 
 # Shift 5 on the released 1000, 750, 500, 250 grid. Keep the FP32 scheduler
@@ -43,91 +44,13 @@ def load(filename, model_type, model_def, text_filename, vae_dtype, save_quantiz
     return WearAct(transformer, text, vae, light, "vae" in co_tenants), {"pipe": pipe, "coTenantsMap": co_tenants}
 
 
-def chunks_for(count, step=8):
-    return 1 + (max(0, count - 5) + step - 1) // step
-
-
-def chunks(source, width, height, step=8):
-    """Read ahead on disk. A clocked source resumes after the whole first
-    update. Keep timestamps only for real frames."""
-    w, h = source.source_size
-    scale = max(width / w, height / h)
-    w, h = round(w * scale), round(h * scale)
-    source.set_size(w, h)
-    x, y = (w - width) // 2, (h - height) // 2
-    initial = (5,) if source.live else (1, 4)
-    reads = (step,) if source.live else (4,) * (step // 4)
-    with closing(live_stream.ReadAhead(source, initial[0], reads[0])) as reader:
-        first = True
-        while True:
-            frames, times = [], []
-            captures = [] if source.live else None
-            for count in (initial if first else reads):
-                check_abort()
-                batch = reader.read()
-                if batch is None:
-                    break
-                data, timestamps = batch
-                frames.append(data[:, y:y+height, x:x+width])
-                times.extend(timestamps)
-                if source.live:
-                    captures.extend(source.last_captures)
-                if len(data) < count:
-                    break
-            if not frames:
-                return
-            pixels = np.concatenate(frames)
-            if first and len(times) == 1:
-                yield pixels, times, captures
-                return
-            missing = (5 if first else step) - len(times)
-            if missing:
-                pixels = np.pad(pixels, ((0, missing), (0, 0), (0, 0), (0, 0)), mode="edge")
-            yield pixels, times, captures
-            if missing:
-                return
-            first = False
-
-
-def tiny_chunks(reader):
-    """TAE groups start at frame zero. Supply three future frames without shifting output timestamps."""
-    first = True
-    current = next(reader, None)
-    while current is not None:
-        pixels, times, captures = current
-        following = next(reader, None)
-        future = following[0][:3] if following is not None else pixels[-1:].repeat(3, axis=0)
-        yield np.concatenate((pixels if first else pixels[3:], future)), times, captures
-        first = False
-        current = following
-
-
-@contextmanager
-def stream_tiles(net, stream, count, title):
-    """Keep the chunk counter visible for fast calls. Give slow VAE passes
-    tile progress without holding up live playback for a terminal update."""
-    exact = stream.exact
-    total = count * (sum(len(tiles) for _, _, _, tiles in exact.work) if exact is not None else 1)
-    phase = PhaseProgress(total, title=title)
-    show_at = monotonic() + 1 / 3
-    with tqdm(total=total, desc=title, unit="tiles", leave=False, delay=1 / 3, mininterval=1 / 3) as bar:
-        def completed(*_):
-            check_abort()
-            bar.update()
-            if monotonic() >= show_at:
-                phase.advance(bar.n - phase.completed)
-
-        with net.register_forward_hook(completed):
-            yield
-    if phase.started:
-        set_phase_status("Virtual Try-On")
-
-
 class WearAct:
     def __init__(self, transformer, text_encoder, vae, light, vae_co_tenant=False):
         self.transformer, self.text_encoder, self.vae = transformer, text_encoder, vae
+        weakref.finalize(self, transformer.release_cache).atexit = False
         self.light = light
         self.vae_co_tenant = vae_co_tenant
+        self.vae.stream_graphs = vae_co_tenant
         self.text_cache = TextEncoderCache()
         self._interrupt = self._early_stop = False
 
@@ -164,34 +87,10 @@ class WearAct:
         return clean
 
     def _encode(self, pixels, encoder, device):
-        if isinstance(encoder, EncoderStream):
-            net = self.vae.model.tiny_encoder
-            count = encoder.tile_count(pixels.shape)
-            with stream_tiles(net.progress_layer(count), encoder, count, "VAE Encoding"):
-                latent = self.vae.encode_input(pixels, encoder)
-            check_abort()
-            return latent[None].to(device, torch.bfloat16)
-        frames = live_edit.video_tensor(pixels, self.vae.device)
-        parts = (frames,) if len(pixels) <= 4 else (frames[:, :-4], frames[:, -4:])
-        with stream_tiles(self.vae.model.encoder, encoder, len(parts), "VAE Encoding"):
-            latents = [self.vae.stream_encode(part, encoder) for part in parts]
-        check_abort()
-        return torch.cat(latents, 1)[None].to(device, torch.bfloat16)
+        return encode_chunk(self.vae, encoder, pixels, device, "Virtual Try-On")
 
     def _decode(self, clean, decoder, count):
-        pixels = torch.empty((count, clean.shape[-2] * 16, clean.shape[-1] * 16, 3), dtype=torch.uint8, device=self.vae.device)
-        offset = 0
-        with stream_tiles(self.vae.model.decoder, decoder, clean.shape[1], "VAE Decoding"):
-            for latent in clean.split(1, dim=1):
-                decoded = self.vae.stream_decode(latent, decoder)[:, :count - offset]
-                check_abort()
-                rgb = decoded.float().add_(1).mul_(127.5).round_().clamp_(0, 255)
-                pixels[offset:offset + rgb.shape[1]].copy_(rgb.permute(1, 2, 3, 0))
-                offset += rgb.shape[1]
-                del rgb, decoded
-        if offset != count:
-            raise RuntimeError(f"WearAct decoded {offset} of {count} requested frames.")
-        return pixels
+        return decode_chunk(self.vae, decoder, clean, count, 16, "Virtual Try-On")
 
     @torch.no_grad()
     @generation_progress
@@ -223,7 +122,7 @@ class WearAct:
         try:
             self._condition(input_prompt, refs[0], (width, height), tile, device, settings.get("kv_cache", "bf16"), step)
             if hasattr(self.vae.model, "tiny_encoder"):
-                encoder = EncoderStream(tile, provisional=camera is not None, graphs=self.vae_co_tenant)
+                encoder = self.vae.tiny_encode_stream(tile, provisional=camera is not None)
             else:
                 encoder = self.vae.encode_stream((height, width), tile_size=tile)
             decoder = self.vae.decode_stream((height, width), tile_size=0 if self.light else tile)
@@ -241,10 +140,7 @@ class WearAct:
         total = chunks_for(source.frame_count or 1, step)
         tokens = (width // 32) * (height // 32) * (step // 4)
         previous = None
-        stats = settings.get("live_stats") == "on"
-        with closing(live_edit.EditOutput(source, width, height, upsampling, stats, callback, total)) as output:
-            if source.live:
-                output.stream.camera_preview = settings.get("live_preview", "smooth")
+        with closing(live_edit.EditOutput(source, width, height, upsampling, settings, callback, total)) as output:
             with closing(chunks(source, width, height, step)) as reader, tqdm(total=total, desc="Virtual Try-On", unit="chunks") as bar:
                 batches = tiny_chunks(reader) if isinstance(encoder, EncoderStream) and not encoder.provisional else reader
                 for chunk, (pixels, times, captures) in enumerate(batches):

@@ -1,0 +1,56 @@
+{
+    "model": {
+        "name": "Loxi-Edit 1.3B Q4",
+        "architecture": "loxi_edit",
+        "description": "Replace one performer with the character in a photo. Show the upper body in the video or camera feed. If a tight crop keeps the original face, try the Close-Up Camera (W4A8) preset. For a garment photo, use WearAct.",
+        "q4": true,
+        "preset_profiles_dir": ["loxi_edit_presets", "loxi_edit_q4_presets"],
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/Loxi-Edit/resolve/main/loxi_edit_high_noise_w4a4_convrot.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Loxi-Edit/resolve/main/loxi_edit_high_noise_nvfp4.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Loxi-Edit/resolve/main/loxi_edit_high_noise_w4a8.safetensors"
+        ],
+        "URLs2": [
+            "https://huggingface.co/DeepBeepMeep/Loxi-Edit/resolve/main/loxi_edit_low_noise_w4a4_convrot.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Loxi-Edit/resolve/main/loxi_edit_low_noise_nvfp4.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Loxi-Edit/resolve/main/loxi_edit_low_noise_w4a8.safetensors"
+        ],
+        "group": "wan",
+        "resolutions": [
+            [
+                "480 × 832 Portrait",
+                "480x832"
+            ],
+            [
+                "832 × 480 Landscape",
+                "832x480"
+            ],
+            [
+                "400 × 704 Portrait",
+                "400x704"
+            ],
+            [
+                "704 × 400 Landscape",
+                "704x400"
+            ],
+            [
+                "320 × 560 Portrait",
+                "320x560"
+            ],
+            [
+                "560 × 320 Landscape",
+                "560x320"
+            ]
+        ],
+        "lock_resolutions": false
+    },
+    "prompt": "Character Replacement",
+    "video_prompt_type": "UVI",
+    "video_length": 360,
+    "resolution": "480x832",
+    "num_inference_steps": 4,
+    "guidance_scale": 1,
+    "force_fps": "control",
+    "prompt_enhancer": "",
+    "multi_prompts_gen_type": "FG"
+}

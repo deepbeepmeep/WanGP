@@ -32,6 +32,26 @@ def pack_rgb(x):
     return out
 
 
+@triton.jit
+def _relu_pairs(X, Y, N, STRIDE, C: tl.constexpr, BLOCK: tl.constexpr):
+    pair = tl.program_id(1)
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = i < 2 * STRIDE
+    # Read adjacent frames as the two halves of each output pixel. The
+    # incomplete pair at the end of a camera batch repeats its only frame.
+    frame = tl.minimum(2 * pair + (i // C) % 2, N - 1)
+    offset = (i // (2 * C)) * C + i % C
+    v = tl.load(X + frame * STRIDE + offset, valid, 0)
+    tl.store(Y + pair * (2 * STRIDE) + i, tl.where(v <= 0, 0., v), valid)
+
+
+def relu_pairs(x):
+    n, c, h, w = x.shape
+    out = torch.empty(((n + 1) // 2, 2 * c, h, w), device=x.device, dtype=x.dtype, memory_format=torch.channels_last)
+    _relu_pairs[(triton.cdiv(2 * c * h * w, 1024), len(out))](x, out, n, c * h * w, c, 1024)
+    return out
+
+
 @triton.jit(do_not_specialize=['ROWS', 'TOKENS', 'HEADS', 'SB', 'ST', 'SH', 'CB', 'CT'], do_not_specialize_on_alignment=['ROWS', 'TOKENS', 'HEADS', 'SB', 'ST', 'SH', 'CB', 'CT'])
 def _cast_rope(X, OUT, C, S, ROWS, TOKENS, HEADS,
              SB, ST, SH, CB, CT,
@@ -84,7 +104,7 @@ def _swiglu(X, ROWS, D, R: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=_ROW_INTS, do_not_specialize_on_alignment=["ROWS"])
-def _residual(X, SCALE, RESIDUAL, ROWS, D, R: tl.constexpr, BLOCK: tl.constexpr):
+def _residual(X, SCALE, RESIDUAL, OUT, ROWS, D, R: tl.constexpr, BLOCK: tl.constexpr):
     """branch * scale + residual with the two roundings of branch.mul_(scale).add_(residual): bit-identical."""
     row, col, valid = _row_tile(ROWS, D, R, BLOCK)
     i = row * D + col
@@ -92,7 +112,7 @@ def _residual(X, SCALE, RESIDUAL, ROWS, D, R: tl.constexpr, BLOCK: tl.constexpr)
     scale = tl.load(SCALE + col, valid, 0).to(tl.float32)
     residual = tl.load(RESIDUAL + i, valid, 0).to(tl.float32)
     scaled = (x * scale).to(X.dtype.element_ty).to(tl.float32)
-    tl.store(X + i, scaled + residual, valid)
+    tl.store(OUT + i, scaled + residual, valid)
 
 
 def row_tiles(rows, width):
@@ -124,13 +144,13 @@ def swiglu_(expanded):
     return expanded[..., :dim]
 
 
-def residual_(branch, scale, residual):
-    width = branch.shape[-1]
+def residual_(branch, scale, residual, *, write_residual=False):
+    width, out = branch.shape[-1], residual if write_residual else branch
     rows = branch.numel() // width
     grid, tile_rows, block = row_tiles(rows, width)
-    _residual[grid](branch, scale, residual, rows, width, tile_rows, block, enable_fp_fusion=False)
-    torch.autograd.graph.increment_version(branch)
-    return branch
+    _residual[grid](branch, scale, residual, out, rows, width, tile_rows, block, enable_fp_fusion=False)
+    torch.autograd.graph.increment_version(out)
+    return out
 
 
 @triton.jit(do_not_specialize=_ROW_INTS, do_not_specialize_on_alignment=["ROWS"])

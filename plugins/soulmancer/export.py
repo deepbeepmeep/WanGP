@@ -223,6 +223,32 @@ class _Run:
         character's loop when it has no tail of its own, as the page replays it."""
         return list(range(bisect.bisect_left(self.times, first_line - 1e-3)))
 
+    def interrupted_idle(self, line):
+        """Only reuse quiet setup frames from this run if the scene still matches the cut."""
+        import cv2
+        if line["from"] != self.first_line:
+            return []
+        frames = self.spare(self.first_line)[-round(self.meta["fps"] / 2):]
+        if len(frames) < MIN_TAIL:
+            return []
+
+        def sample(i):
+            image = cv2.imdecode(np.frombuffer(self.jpeg(i), np.uint8), cv2.IMREAD_REDUCED_COLOR_8)
+            return cv2.resize(image, (16, 16), interpolation=cv2.INTER_AREA).astype(np.int16)
+
+        current = sample(self.frame_at(min(line["last_frame"], line["end"])))
+        previous, kept = None, []
+        for i in reversed(frames):
+            picture = sample(i)
+            delta = np.abs(picture - current)
+            if delta.mean() > 20 or delta.reshape(4, -1).mean(1).max() > 30 or max(delta[:, :3].mean(), delta[:, -3:].mean()) > 30:
+                break
+            if previous is not None and np.abs(picture - previous).mean() > 8:
+                break
+            kept.append(i)
+            previous = picture
+        return kept[::-1]
+
     def speech(self, start, end):
         """The speech between stream times start and end: [(time, int16 samples)]."""
         out = []
@@ -452,7 +478,8 @@ def plan(store, conversation_id):
                     runs[clip["run"]] = _Run(run_folder)
                 run = runs[clip["run"]]
                 if run.frames:
-                    segments.append({"kind": "line", "entry": entry, "avatar": entry["avatar"], "run": run, "from": clip["from"], "to": clip["to"], "interrupted": clip.get("interrupted", False), "last_frame": clip.get("last_frame", math.inf)})
+                    segments.append({"kind": "line", "entry": entry, "avatar": entry["avatar"], "run": run, "from": clip["from"], "to": clip["to"], "interrupted": clip.get("interrupted", False), "last_frame": clip.get("last_frame", math.inf),
+                                     "full_body": clip.get("full_body", False)})
                     continue
             segments.append({"kind": "still", "entry": entry, "avatar": entry["avatar"]})
         elif entry["role"] == "user":
@@ -529,6 +556,47 @@ def _fit(image, width, height):
     if not dx and not dy:
         return resized
     return cv2.copyMakeBorder(resized, dy // 2, dy - dy // 2, dx // 2, dx - dx // 2, cv2.BORDER_CONSTANT, value=BGR(COLORS["bg"]))
+
+
+def _portrait_crop(close, wide):
+    """Match the head and shoulders on small CPU images, once per change of distance."""
+    import cv2
+    w, h = 88, 120
+    sample = cv2.resize(close, (w, h), interpolation=cv2.INTER_AREA)[12:93, 20:69]
+    scene = cv2.resize(wide, (w, h), interpolation=cv2.INTER_AREA)
+    best, crop = math.inf, None
+    for size in range(14, 63, 2):
+        scale = size / w
+        head = cv2.resize(sample, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        error = cv2.matchTemplate(scene, head, cv2.TM_SQDIFF) / head.size
+        y, x = np.ogrid[:error.shape[0], :error.shape[1]]
+        x, y = x + 24 * scale, y + 36 * scale
+        score = error + 3*(x-44)**2 + (y-28)**2 + .6*(size-27)**2
+        score[(x < size/2) | (x > w-size/2) | (y < 48*scale) | (y > h-72*scale)] = np.inf
+        loss, _, (left, top), _ = cv2.minMaxLoc(score)
+        if loss < best:
+            best, crop = loss, ((left - 20*scale)/w, (top - 12*scale)/h, scale)
+    return crop
+
+
+def _zoom_frame(close, wide, crop, p):
+    """As in the live player, vary magnification smoothly and blend only at the close end."""
+    import cv2
+    if p <= 0:
+        return close
+    if p >= 1:
+        return wide
+    h, w = wide.shape[:2]
+    left, top, size = crop
+    scale = size ** (1 - p*p*(3 - 2*p))
+    offset = (1 - scale) / (1 - size)
+    matrix = np.array([[scale, 0, left*w*offset], [0, scale, top*h*offset]], dtype=np.float32)
+    frame = cv2.warpAffine(wide, matrix, (w, h), flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    if p < .2:
+        q = p / .2
+        alpha = q*q*(3 - 2*q)
+        return cv2.addWeighted(close, 1 - alpha, frame, alpha, 0)
+    return frame
 
 
 def _move_card(frame, progress, mode, side):
@@ -673,7 +741,7 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
                 if math.isfinite(segment["last_frame"]):
                     segment["duration"] = max(segment["duration"], segment["last_frame"] - segment["from"] + 1 / fps)
                 segment["speaking"] = max(0.1, min(segment["end"], speech_end) - segment["from"])
-                tail = [] if segment["interrupted"] else segment["run"].tail(speech_end, segment["next"])
+                tail = segment["run"].interrupted_idle(segment) if segment["interrupted"] else segment["run"].tail(speech_end, segment["next"])
                 segment["tail"] = tail if len(tail) >= MIN_TAIL else None
             elif segment["kind"] == "user":
                 segment["speaking"] = len(segment["audio"]) / RATE if segment.get("audio") is not None else 1.0
@@ -712,6 +780,14 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
         motion = (store.play_request(conversation_id) or {}).get("card_motion", "off") if entrances and not clean else "off"
         arriving = {}
         lines = {avatar_id: [segment for segment in segments if segment["kind"] == "line" and segment["avatar"] == avatar_id] for avatar_id in cast}
+        # Use the gap before the line. Never consume part of a performance or move the soundtrack.
+        zooms = {aid: [] for aid in cast}
+        for aid, turns in lines.items():
+            for previous, turn in zip(turns, turns[1:]):
+                if turn["full_body"] != previous["full_body"]:
+                    start = max(previous["start"] + previous["duration"], turn["start"] - .5)
+                    if turn["start"] - start >= 2 / fps:
+                        zooms[aid].append((start, turn))
         # its loops: each line's tail (from the line's end), and its warmup's listening (a run's spare: for a character without a tail)
         loops = {avatar_id: [{"key": ("tail", segment["entry"]["id"]), "run": segment["run"], "frames": segment["tail"], "line": segment} for segment in lines[avatar_id] if segment["tail"]]
                  for avatar_id in cast}
@@ -807,13 +883,26 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
                 for tile_index, avatar_id in enumerate(visible):
                     state = states[avatar_id]
                     line = next((segment for segment in lines[avatar_id] if segment["start"] <= now < segment["start"] + segment["duration"]), None)
-                    if line is not None:  # speaking: its line's recording
+                    zoom = next(((start, turn) for start, turn in zooms[avatar_id] if start <= now < turn["start"]), None)
+                    if zoom and state["shown"] is not None:
+                        start, turn = zoom
+                        source = ("zoom", turn["entry"]["id"])
+                        if source != state["source"]:
+                            run = turn["run"]
+                            target_frame = picture(run, run.frame_at(turn["from"] - 1 / fps), tile_index)
+                            close, wide = (state["shown"], target_frame) if turn["full_body"] else (target_frame, state["shown"])
+                            state["zoom"] = close, wide, _portrait_crop(close, wide)
+                        progress_zoom = (now - start) / (turn["start"] - start)
+                        frame = _zoom_frame(*state["zoom"], progress_zoom if turn["full_body"] else 1 - progress_zoom)
+                    elif line is not None:  # speaking: its line's recording
                         speaker, run = tile_index, line["run"]
                         source, frame_index = ("line", line["entry"]["id"]), run.frame_at(min(line["last_frame"], line["from"] + now - line["start"]))
                     else:  # listening: the latest tail it made back and forth, else its warmup's, else its first tail; else its line's end held
                         done = [loop for loop in loops[avatar_id] if loop["line"]["start"] + loop["line"]["duration"] <= now]
                         loop = done[-1] if done else spares.get(avatar_id) or next(iter(loops[avatar_id]), None)
                         past = [segment for segment in lines[avatar_id] if segment["start"] + segment["duration"] <= now]
+                        if past and loop and loop["run"] is not past[-1]["run"]:
+                            loop = None  # never jump to a stale pose, setting or camera distance
                         if loop is not None:
                             source, run, frames = loop["key"], loop["run"], loop["frames"]
                             if state["anchor"] is None or state["anchor"][0] != source:
@@ -834,12 +923,16 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
                             source = ("still",)
                     if source != state["source"]:
                         continuous = source[0] in ("tail", "hold") and state["source"] == ("line", source[1])
-                        if state["shown"] is not None and not continuous:
+                        if source[0] == "zoom" or "zoom" in state:
+                            state["fade"], state["from"] = 0, None
+                        elif state["shown"] is not None and not continuous:
                             state["fade"], state["from"] = FADE, state["shown"]
                         if source[0] != "tail":
                             state["anchor"] = None
                         state["source"] = source
-                    frame = stills.get(avatar_id) if source == ("still",) else picture(run, frame_index, tile_index)
+                    if source[0] != "zoom":
+                        state.pop("zoom", None)
+                        frame = stills.get(avatar_id) if source == ("still",) else picture(run, frame_index, tile_index)
                     if frame is None:
                         continue
                     if state["fade"]:

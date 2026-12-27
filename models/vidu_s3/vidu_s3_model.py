@@ -20,10 +20,9 @@ from transformers import AutoTokenizer
 from transformers.models.t5gemma import T5GemmaEncoderModel
 
 from models.wan.modules.streaming_vae import StreamingVAE
-from shared.tinyvae.encoder import EncoderStream
 from shared.utils.cancellation import interrupt_checker
 from shared.utils import files_locator as fl
-from shared.kernels import row_statistics
+from shared.kernels import row_statistics, vae_ops
 from shared.utils import live_edit, live_stream
 from shared.utils.layerwise_encoding import encode_together
 from shared.utils.phase_progress import generation_progress, set_phase_status
@@ -54,6 +53,7 @@ def backbone_preset(width, height):
 
 class ViduS3TextEncoder:
     stream_directions = False
+    pack_directions = True  # False for the original per-prompt computations within each streamed block
 
     def __init__(self, checkpoint_path, tokenizer_path, dtype):
         self.dtype = dtype
@@ -66,9 +66,17 @@ class ViduS3TextEncoder:
 
     @torch.inference_mode()
     def encode(self, prompts):
-        inputs = [self.tokenizer([prompt], truncation=True, max_length=4096, return_tensors="pt") for prompt in prompts]
         try:
-            outputs = encode_together([partial(self.model, **values) for values in inputs], self.model.encoder.layers)
+            # Transformers creates both token IDs and T5Gemma's normalizer
+            # without a device. Limit its default to text encoding.
+            with torch.device(runtime.execution_device(self.model)):
+                inputs = [self.tokenizer([prompt], truncation=True, max_length=4096, return_tensors="pt") for prompt in prompts]
+                if self.stream_directions and self.pack_directions and len(inputs) > 1:
+                    from .t5gemma_packed import encode_packed
+                    packed = encode_packed(self.model, inputs)
+                    if packed is not None:
+                        return [x.to(self.dtype) for x in packed]
+                outputs = encode_together([partial(self.model, **values) for values in inputs], self.model.encoder.layers)
             return [output.last_hidden_state[0].to(self.dtype) for output in outputs]
         finally:
             if self.stream_directions:
@@ -221,15 +229,16 @@ class ViduS3EditingModel:
         """The backbone's edited latent (1, channels, 1, h, w) of a source latent (channels, 1, h, w). With the next chunk's source latent,
         when a joint pass saves the transfers of the blocks MMGP streams (mmgp.runtime.joint_pass_useful): the chunk's last step and the
         next chunk's first step in one pass over the blocks, the next chunk then started (its other step done with the following chunk);
-        the same steps in the same order as one after the other (identical outputs). The blocks are CUDA graphed (when the mode is on)
-        once the cache is full: their shapes then repeat at every chunk."""
+        the same steps in the same order as one after the other (identical outputs). With dynamic state, each history length
+        can share its first recordings across the layers before the window fills."""
+        share = self.backbone.cache.rings[0] is not None
         LAST, FIRST = 1, len(TIMESTEPS) - 1
         dt = lambda step: TIMESTEPS[step - 1] - TIMESTEPS[step]
         current = state.pop("started", None)
         if current is None:  # the chunk's first step alone (the first chunk, or after a chunk run alone)
             current = self._start(state["chunk"], source, state["generator"])
             chunk = current["chunk"]
-            with cuda_graphs.scope(enabled=chunk.frames == 1 + WINDOW_FRAMES):
+            with cuda_graphs.scope(enabled=share or chunk.frames == 1 + WINDOW_FRAMES):
                 velocity = self.backbone(current["video"], current["source"], FIRST, chunk)
             if velocity is None:
                 return None
@@ -239,7 +248,7 @@ class ViduS3EditingModel:
         if next_source is not None and runtime.joint_pass_useful(self.backbone, current["video"].shape[0], self.backbone.num_heads * self.backbone.head_dim):
             following = self._start(state["chunk"] + 1, next_source, state["generator"], 1 - current["parity"])
             items.append((following["video"], following["source"], FIRST, following["chunk"], following["write"]))
-        with cuda_graphs.scope(enabled=all(item[3].frames == 1 + WINDOW_FRAMES for item in items)):
+        with cuda_graphs.scope(enabled=share or all(item[3].frames == 1 + WINDOW_FRAMES for item in items)):
             velocities = self.backbone.forward_items(items)
         if velocities is None:
             return None
@@ -262,11 +271,13 @@ class ViduS3EditingModel:
         source = live_edit.open_source(video_guide, fps, frame_num, custom_settings)
         try:
             return self._edit(source, input_prompt, input_ref_images or [], preset, seed, callback, VAE_tile_size or 0,
-                              (custom_settings or {}).get("live_stats", "off") == "on", (custom_settings or {}).get("kv_cache", "bf16") == "int8", model_upsampling)
+                              custom_settings, model_upsampling)
         finally:
             source.close()
 
-    def _edit(self, source, prompt, ref_images, preset, seed, callback, tile_size, live_stats=False, q8=False, upsampling=None):
+    def _edit(self, source, prompt, ref_images, preset, seed, callback, tile_size, settings=None, upsampling=None):
+        settings = settings or {}
+        q8 = settings.get("kv_cache") == "int8"
         lr_height, lr_width = model_resolution(*source.source_size, preset)
         source.set_size(lr_width, lr_height)
         set_phase_status("Encoding Text Prompt")
@@ -274,12 +285,12 @@ class ViduS3EditingModel:
         if self._interrupt:
             return None
         total_chunks = 1 + ((source.frame_count or 1) + 2) // 4
-        edit = live_edit.EditOutput(source, 2 * lr_width, 2 * lr_height, upsampling, live_stats, callback, total_chunks)
+        edit = live_edit.EditOutput(source, 2 * lr_width, 2 * lr_height, upsampling, settings, callback, total_chunks)
         reader, self._tables = None, {}
         try:
             set_phase_status("Encoding References")
             references = [self._reference_latent(image, preset) for image in ref_images[:2]]
-            encode_stream = (EncoderStream(tile_size, provisional=True) if self.vae.tiny_source
+            encode_stream = (self.vae.tiny_encode_stream(tile_size, provisional=True) if self.vae.tiny_source
                              else self.vae.encode_stream((lr_height, lr_width)))
             decode_tile = tile_size if self.full_decoder or self.vae.tiny_decoder else 0
             decode_stream = self.vae.decode_stream((2 * lr_height, 2 * lr_width), decode_tile)
@@ -324,13 +335,21 @@ class ViduS3EditingModel:
                     edit.mark_edited(self.device)
                 output = self.vae.stream_decode(refined[0], decode_stream)  # (3, T, H, W) in [-1, 1]
                 output = output[:, :len(times)]
-                state["reference"] = self._feedback(output[:, -1], tile_size)
                 if chunk < warmup and source.max_time is not None and times[-1] + source.min_step > source.max_time + 1e-6:
                     warmup = chunk  # a slow edit reached the session limit during warmup
+                # Tiny feedback already needs FP32 before rounding. Take that
+                # frame now so the encoder can reuse the decoder's graph pool.
+                # Feedback rounds ties to even, while the published RGB rounds up.
+                feedback = output[:, -1].float() if self.vae.tiny_feedback else output[:, -1]
                 if chunk >= warmup:
-                    pixels = output.float().add_(1).mul_(127.5).add_(0.5).clamp_(0, 255).to(torch.uint8).permute(1, 2, 3, 0).contiguous()
+                    batch, output = [output], None
+                    pixels = vae_ops.pack_rgb(batch)
+                output = None
+                state["reference"] = self._feedback(feedback, tile_size)
+                feedback = None
+                if chunk >= warmup:
                     edit.write(pixels, times, captures)
-                output = pixels = None
+                    pixels = None
                 chunk += 1
                 index = (round(times[-1] * source.fps) + 3) // 4 if source.live else chunk - 1
                 edit.progress(min(index, total_chunks - 1))

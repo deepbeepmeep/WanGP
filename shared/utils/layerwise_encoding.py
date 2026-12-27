@@ -74,10 +74,11 @@ def _run_once(vision):
             del vision.forward
 
 
-def encode_together(calls, layers, hidden_states=(-1,), vision=None, **progress):
+def encode_together(calls, layers, hidden_states=(-1,), vision=None, layer_context=None, **progress):
     """The results of calls, each a call of one encoder whose forward only chains its layers (the transformers encoders), in one pass over
     them. hidden_states: the indexes of the output's hidden_states that the caller reads (the last one, normed, by default); the others are
     not kept and the layers after the last one needed do not run. vision: the encoder's vision tower, which runs once per distinct input.
+    layer_context(number): optional context for a call's real layer computations, e.g. its original sequence lengths.
     progress: arguments of text_encoding_progress."""
     layers = list(layers)
     total = len(layers)
@@ -86,7 +87,8 @@ def encode_together(calls, layers, hidden_states=(-1,), vision=None, **progress)
     hidden_of = lambda output: output[0] if isinstance(output, tuple) else output
     like = lambda output, hidden: (hidden, *output[1:]) if isinstance(output, tuple) else hidden
     hidden_in = lambda args, kwargs: args[0] if args else kwargs["hidden_states"]
-    with _run_once(vision) if vision is not None else nullcontext(), text_encoding_progress(layers[:last], prompt_count=len(calls), calls=len(calls), **progress):
+    progress.setdefault("prompt_count", len(calls))
+    with _run_once(vision) if vision is not None else nullcontext(), text_encoding_progress(layers[:last], calls=len(calls), **progress):
         inputs = []
 
         def reached(*args, **kwargs):
@@ -99,7 +101,10 @@ def encode_together(calls, layers, hidden_states=(-1,), vision=None, **progress)
                     call()
             except _Reached:
                 pass
-        first = [layers[0](*args, **kwargs) for args, kwargs in inputs]  # its output gives the format of the others'
+        first = []  # its output gives the format of the others'
+        for number, (args, kwargs) in enumerate(inputs):
+            with layer_context(number) if layer_context else nullcontext():
+                first.append(layers[0](*args, **kwargs))
         inputs.clear()
 
         def dry(output, rest):
@@ -119,7 +124,8 @@ def encode_together(calls, layers, hidden_states=(-1,), vision=None, **progress)
             for number, rest in enumerate(arguments):
                 args, kwargs, positional = rest[index]
                 value, hidden[number] = hidden[number], None
-                output = layers[index](value, *args, **kwargs) if positional else layers[index](*args, hidden_states=value, **kwargs)
+                with layer_context(number) if layer_context else nullcontext():
+                    output = layers[index](value, *args, **kwargs) if positional else layers[index](*args, hidden_states=value, **kwargs)
                 hidden[number] = value = hidden_of(output)
                 if index + 1 in wanted:
                     kept[number][index + 1] = value

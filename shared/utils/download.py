@@ -1,14 +1,28 @@
 # Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 import inspect
+import threading
 import os, shutil, sys, time
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import quote
 from tqdm import tqdm
+from shared.utils import download_space
 from shared.utils.download_progress import DownloadCancelled, check_download_cancelled, download_context, download_operation, install_hf_download_patch, resolve_download_gen
 
 
 class DownloadError(Exception):
     """An asset transfer failed; stop the operation before trying to load it."""
+
+
+_revision = 0
+
+
+def download_revision():
+    return _revision
+
+
+def _download_completed():
+    global _revision
+    _revision += 1
 
 
 def generation_downloads(get_gen_info, get_offloadobj=lambda: None):
@@ -24,7 +38,13 @@ def generation_downloads(get_gen_info, get_offloadobj=lambda: None):
             gen = get_gen_info(arguments["state"])
             from mmgp import runtime
             from shared.utils.media_control import MediaControl, MediaProcessingAborted, inference_checkpoint
-            with download_operation(gen), MediaControl(gen, arguments["send_cmd"], get_offloadobj) as control, runtime.pace_blocks(inference_checkpoint):
+            plugin_data = (arguments.get("task") or {}).get("plugin_data") or arguments.get("plugin_data") or {}
+            blocked = plugin_data.get("deepy_no_model_downloads", False)
+            if blocked:
+                install_hf_download_patch()
+            plan = download_space.scope(blocked=blocked,
+                                        prepare=lambda: download_space.plan_model(inspect.getmodule(fn), arguments, gen))
+            with plan, download_operation(gen), MediaControl(gen, arguments["send_cmd"], get_offloadobj) as control, runtime.pace_blocks(inference_checkpoint):
                 arguments["send_cmd"] = control.send_cmd
                 try:
                     return fn(*bound.args, **bound.kwargs)
@@ -40,15 +60,42 @@ def generation_downloads(get_gen_info, get_offloadobj=lambda: None):
     return decorate
 
 
-def _offline():
-    # --offline sets HF_HUB_OFFLINE before Hugging Face libraries load, which then never download either
+# A launch restriction (--offline or the environment) takes priority over the
+# optional app-bar switch. Only undo a restriction set by the switch itself.
+_mode_lock = threading.Lock()
+_switched_offline = False
+
+
+def is_offline():
     from huggingface_hub import constants
     return constants.HF_HUB_OFFLINE
 
 
+def download_mode(config):
+    with _mode_lock:
+        offline = is_offline()
+        return {"offline": offline, "locked": offline and not _switched_offline, "visible": bool(config.get("show_offline_switch"))}
+
+
+def set_offline(offline):
+    from huggingface_hub import constants
+    from huggingface_hub.utils import reset_sessions
+
+    global _switched_offline
+    with _mode_lock:
+        if offline == is_offline() or (is_offline() and not _switched_offline):
+            return
+        constants.HF_HUB_OFFLINE = _switched_offline = offline
+        # The Hub installs its offline HTTP adapter when each session is created.
+        reset_sessions()
+
+
 def _ensure_online(name, url):
-    if _offline():
-        raise DownloadError(f"{name} is missing and WanGP runs offline (--offline): copy it into a checkpoints folder, or run once without --offline to download it\nDownload URL: {url}")
+    if download_space.blocked():
+        raise DownloadError(f"Allow Model Downloads prevents downloading {name}. Choose an installed model or disable the feature that needs it.")
+    if is_offline():
+        hint = "switch back to Online to download it" if _switched_offline else "run without --offline or HF_HUB_OFFLINE to download it"
+        raise DownloadError(f"{name} is missing and WanGP runs offline: copy it into a checkpoints folder, or {hint}\nDownload URL: {url}")
 
 
 def _hf_download(*, gen=None, show_filename=True, file_index=1, file_count=1, **kwargs):
@@ -60,8 +107,10 @@ def _hf_download(*, gen=None, show_filename=True, file_index=1, file_count=1, **
     install_hf_download_patch()
     try:
         with download_context(gen, kwargs["filename"], show_filename, file_index, file_count):
-            return hf_hub_download(**kwargs)
-    except DownloadCancelled:
+            path = hf_hub_download(**kwargs)
+            _download_completed()
+            return path
+    except (DownloadCancelled, DownloadError):
         raise
     except Exception as exc:
         from huggingface_hub import constants
@@ -182,13 +231,12 @@ def create_progress_hook(filename):
     return hook
 
 
-def process_files_def(repoId=None, sourceFolderList=None, fileList=None, targetFolderList=None, gen=None, show_filename=True):
-    from huggingface_hub import HfApi, constants, snapshot_download
+def _missing_downloads(repoId=None, sourceFolderList=None, fileList=None, targetFolderList=None, gen=None):
+    from huggingface_hub import HfApi, constants
     from shared.utils import files_locator as fl
 
     gen = resolve_download_gen(gen)
     check_download_cancelled(gen)
-    install_hf_download_patch()
     if targetFolderList is None:
         targetFolderList = [None] * len(sourceFolderList)
     downloads = []
@@ -199,11 +247,10 @@ def process_files_def(repoId=None, sourceFolderList=None, fileList=None, targetF
         targetRoot = fl.get_smart_download_root(explicit_target)
         local_dir = os.path.join(targetRoot, targetFolder) if targetFolder is not None else targetRoot
         if len(files) == 0:
-            if gen is None or _offline():  # offline: the remote listing is unreachable, a folder present locally is taken as complete
-                if fl.locate_folder(sourceFolder if targetFolder is None else os.path.join(targetFolder, sourceFolder), error_if_none=False) is None:
-                    _ensure_online(sourceFolder, f"{constants.ENDPOINT}/{repoId}/tree/main/{quote(sourceFolder)}")
-                    snapshot_download(repo_id=repoId, allow_patterns=sourceFolder + "/*", local_dir=local_dir)
+            if (gen is None or is_offline() or download_space.blocked()) and fl.locate_folder(
+                    sourceFolder if targetFolder is None else os.path.join(targetFolder, sourceFolder), error_if_none=False) is not None:
                 continue
+            _ensure_online(sourceFolder, f"{constants.ENDPOINT}/{repoId}/tree/main/{quote(sourceFolder)}")
             # Explicit iteration keeps the opt-in context in this thread, including folder downloads.
             prefix = sourceFolder.rstrip("/") + "/" if sourceFolder else ""
             files = [name[len(prefix):] for name in HfApi().list_repo_files(repoId) if name.startswith(prefix)]
@@ -211,7 +258,28 @@ def process_files_def(repoId=None, sourceFolderList=None, fileList=None, targetF
             check_download_cancelled(gen)
             if fl.locate_file(_download_relpath(sourceFolder, onefile, targetFolder), error_if_none=False) is None:
                 downloads.append(dict(repo_id=repoId, filename=onefile, local_dir=local_dir, subfolder=sourceFolder or None))
-    for index, download in enumerate(downloads, 1):
+    return downloads
+
+
+def process_files_def(repoId=None, sourceFolderList=None, fileList=None, targetFolderList=None, gen=None, show_filename=True):
+    definition = dict(repoId=repoId, sourceFolderList=sourceFolderList, fileList=fileList, targetFolderList=targetFolderList)
+    process_download_defs([definition], gen=gen, show_filename=show_filename)
+
+
+def process_download_defs(download_defs, gen=None, show_filename=True):
+    gen = resolve_download_gen(gen)
+    check_download_cancelled(gen)
+    if isinstance(download_defs, dict):
+        download_defs = [download_defs]
+    downloads = {}
+    for definition in download_defs or []:
+        if definition:
+            for item in _missing_downloads(**definition, gen=gen):
+                file = download_space.File.hub(**item)
+                downloads.setdefault(os.path.normcase(os.path.abspath(file.path)), (file, item))
+    if not downloads or (not is_offline() and not download_space.preflight([file for file, _ in downloads.values()], gen)):
+        return
+    for index, (_, download) in enumerate(downloads.values(), 1):
         _hf_download(**download, gen=gen, show_filename=show_filename, file_index=index, file_count=len(downloads))
 
 
@@ -265,8 +333,8 @@ def process_files_def_if_needed(download_def, send_cmd=None, status_text=None, g
         return False
     send_download_status(send_cmd, status_text)
     if process_files is None:
-        from functools import partial
-        process_files = partial(process_files_def, gen=gen, show_filename=show_filename)
+        process_download_defs(download_def, gen=gen, show_filename=show_filename)
+        return True
     if isinstance(download_def, list):
         for one_def in download_def:
             process_files(**one_def)
@@ -285,15 +353,6 @@ def download_audio_background_replacement(send_cmd=None, status_text="Downloadin
     return process_files_def_if_needed(query_audio_background_replacement_download_def(), send_cmd=send_cmd, status_text=status_text, gen=gen, process_files=process_files)
 
 
-def process_download_defs(download_defs, gen=None, show_filename=True):
-    if isinstance(download_defs, dict):
-        process_files_def(**download_defs, gen=gen, show_filename=show_filename)
-        return
-    for download_def in download_defs or []:
-        if download_def is not None:
-            process_files_def(**download_def, gen=gen, show_filename=show_filename)
-
-
 _download_compat_warnings = set()
 
 
@@ -301,6 +360,10 @@ def download_url(url, filename, gen=None, show_filename=True):
     """Call the active downloader, including older plugin replacements."""
     gen = resolve_download_gen(gen)
     downloader = download_file
+    if downloader is not _builtin_download_file:
+        _ensure_online(os.path.basename(filename), url)
+        if not download_space.preflight([download_space.File.source(url, filename)], gen):
+            return
     parameters = inspect.signature(downloader, follow_wrapped=False).parameters
     kwargs = {"gen": gen, "show_filename": show_filename}
     if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
@@ -317,6 +380,8 @@ def download_url(url, filename, gen=None, show_filename=True):
             print(f"[Downloads] Warning: Unable to Enable the Full Download Progress Bar as {owner} Does Not Support {missing}. Continuing Without These Arguments; Please Update the Plugin. Download Cancellation May Also Be Unavailable During the Transfer.")
     check_download_cancelled(gen)
     result = downloader(url, filename, **kwargs)
+    if downloader is not _builtin_download_file:
+        _download_completed()
     check_download_cancelled(gen)
     return result
 
@@ -328,6 +393,8 @@ def download_file(url, filename, gen=None, show_filename=True):
     check_download_cancelled(gen)
     url = url.split("|")[0]
     _ensure_online(os.path.basename(filename), url)
+    if not download_space.preflight([download_space.File.source(url, filename)], gen):
+        return
     if url.startswith("https://huggingface.co/") and "/resolve/main/" in url:
         base_dir = os.path.dirname(filename)
         url = url[len("https://huggingface.co/"):]
@@ -368,3 +435,7 @@ def download_file(url, filename, gen=None, show_filename=True):
         from urllib.request import urlretrieve
 
         urlretrieve(url, filename, create_progress_hook(filename))
+    _download_completed()
+
+
+_builtin_download_file = download_file

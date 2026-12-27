@@ -32,7 +32,7 @@ from .constants import (H3_AUDIO_REFINEMENT_SETTING, H3_CONTROL_LATENT_CONTINUAT
 from .dialogue import H3_DIALOGUE_GENERATION, H3_DIALOGUE_MAX_TOTAL_SECONDS, H3_DIALOGUE_PROMPT_INFOS
 from .constants import (AUDIO_VAE_FILE, LATENT_UPSCALER_FILE, LATENT_UPSCALER_FOLDER, REFVSR_ADAPTER, REFVSR_LORA_KEY, REFVSR_UPSAMPLER, refvsr_phase_2, TEXT_ENCODER_FOLDER,
                               VIDEO_VAE_FILE, VIDEO_VAE_FP8MIX_FILE, VIDEO_VAE_INT8_FILE, VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE,
-                              VIDEO_VAE_SOL_INT8_FILE)
+                              VIDEO_VAE_SOL_INT8_FILE, LIVEVAE_ENCODER_FILE, LIVEVAE_INT8_FILE)
 from .p_h3_image import (P_H3_IMAGE_ARCHITECTURE, P_H3_IMAGE_FOLDER, P_H3_IMAGE_MAX_IMAGES, P_H3_IMAGE_REPO_ID, P_H3_IMAGE_STEPS, P_H3_IMAGE_SWITCH_THRESHOLD,
                          P_H3_IMAGE_TEXT_ENCODER_BF16, P_H3_IMAGE_TEXT_ENCODER_FOLDER,
                          P_H3_IMAGE_TEXT_ENCODER_INT8, P_H3_IMAGE_VAE_FILE, P_H3_IMAGE_VAE_INT8_FILE, query_p_h3_image_def)
@@ -503,7 +503,7 @@ More aggressive quantization can slightly affect prompt interpretation.
 H3_VEDA_FULL_LAYERS = {"id": H3_VEDA_FULL_LAYERS_SETTING, "name": "Veda Full Attention Layers", "label": "Veda Full Attention Layers", "type": "dropdown",
                        "default": "none", "choices": H3_VEDA_FULL_LAYERS_CHOICES}
 
-H3_VIDEO_VAE_INFOS = """Choose the decoder used to turn generated video into frames.
+H3_VIDEO_VAE_INFOS = """Choose the video VAE used for generation.
 
 - **Auto:** follows Transformer Quantization: INT8 selects INT8 ConvRot Decoder, FP8 selects FP8 Mixed Precision, and other choices select BF16.
 - **BF16:** use the full H3 VAE in BF16.
@@ -511,8 +511,9 @@ H3_VIDEO_VAE_INFOS = """Choose the decoder used to turn generated video into fra
 - **INT8 ConvRot Decoder:** use the quantized full decoder.
 - **LightVAE Lite BF16** and **LightVAE Lite INT8 ConvRot:** use a smaller 12-layer decoder. Both keep the original H3 encoder for first/last frames and references. Decoded detail can differ from the full VAE.
 - **Sol VAE INT8 ConvRot:** a 24-layer decoder distilled from the full one, which decodes whole frames instead of small tiles: about four times faster than the full VAE and, from 720p, faster than LightVAE, with almost the full VAE's detail. It keeps the original H3 encoder. Its decoding memory grows with the resolution and length of the video: about 4.3 GB for 5 seconds at 1080p, 1 GB more than the INT8 ConvRot Decoder.
+- **LiveVAE INT8 ConvRot** replaces both the encoder and decoder. It processes one latent at a time and uses the encoder mean for references. Fine textures and motion can differ from the original H3 VAE.
 
-Selecting **MiniMax H3 VAE** spatial upsampling replaces the selected decoder, including LightVAE, with the X2 decoder.
+Selecting **MiniMax H3 VAE** spatial upsampling overrides the selected VAE with the X2 model.
 """
 
 H3_DENOISING_PRIORITY_INFOS = """Choose which memory limit matters most during denoising and video decoding.
@@ -1226,6 +1227,7 @@ class family_handler:
                 "lightvae": {"name": "LightVAE Lite BF16", "video_vae_file": VIDEO_VAE_LIGHT_FILE, "x2_vae_file": X2_VAE_FILE},
                 "lightvae_int8": {"name": "LightVAE Lite INT8 ConvRot", "video_vae_file": VIDEO_VAE_LIGHT_INT8_FILE, "x2_vae_file": X2_VAE_INT8_FILE},
                 "sol_int8": {"name": "Sol VAE INT8 ConvRot", "video_vae_file": VIDEO_VAE_SOL_INT8_FILE, "x2_vae_file": X2_VAE_INT8_FILE},
+                "livevae_int8": {"name": "LiveVAE INT8 ConvRot", "video_vae_file": LIVEVAE_INT8_FILE, "x2_vae_file": X2_VAE_INT8_FILE},
             },
             "system_configs3": {
                 "_id": "priority", "_name": "DiT Denoising Priority",
@@ -1234,6 +1236,7 @@ class family_handler:
                 "lower_ram": {"name": "Lower RAM", "qkv_splitting": False},
             },
         }
+        result["system_configs2"]["livevae_int8"]["cuda_graphs"] = [*result["cuda_graphs"], "vae", "video_encoder"]
         if pdd or hyperflow or dwd or dwd_two_phase:
             result["custom_settings"] = result["custom_settings"][:1]
         if dwd or dwd_two_phase:  # its pixel head replaces the VAE decoders: the VAE only encodes (the file with the FP16 encoder), the release takes its choice
@@ -1444,6 +1447,7 @@ class family_handler:
             result["infos"] += "\n\n**MiniMax H3 VAE:** " + X2_VAE_DESCRIPTION
             result["deepy_infos"] += " MiniMax H3 VAE replaces the default VAE and handles decoding and upsampling together. Choose `h3_vae*2` to double the output width and height, `h3_vae*1.5` to enlarge them by half, or `h3_vae*1` to keep the original size."
         if not dwd and not dwd_two_phase:  # no Video VAE choice there
+            result["deepy_infos"] += " Video VAE config `livevae_int8` selects LiveVAE INT8 ConvRot for faster video encoding and decoding. Texture and motion may change."
             result["deepy_infos"] += " Video VAE configs `lightvae` and `lightvae_int8` select LightVAE's 12-layer decoder with the original H3 encoder; decoding may change detail. `sol_int8` selects Sol-H3-VAE's 24-layer decoder distilled from the full one (whole frames, no tiles): about 4x faster than the full VAE, faster than LightVAE from 720p, much closer to the full VAE than LightVAE; decode VRAM grows with resolution and length (about 4.3 GB for 5 s at 1080p, 1 GB more than `int8_convrot`). VAE upsampling overrides this choice with the X2 decoder."
         result["prompt_infos"] += still_prompt_infos
         result["deepy_prompt_infos"] += still_prompt_infos
@@ -1960,6 +1964,9 @@ class family_handler:
             file_lists.append([PTD_HEAD_FILE])
         vae_files = []
         video_vae_file = model_def.get("video_vae_file", VIDEO_VAE_FILE)
+        if video_vae_file == LIVEVAE_INT8_FILE:
+            source_folders.append("minimax_h3")
+            file_lists.append([name.rsplit("/", 1)[-1] for name in (LIVEVAE_ENCODER_FILE, video_vae_file)])
         if video_vae_file in (VIDEO_VAE_FILE, VIDEO_VAE_FP8MIX_FILE):
             vae_files.append(video_vae_file)
         if video_vae_file in (VIDEO_VAE_INT8_FILE, VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE, VIDEO_VAE_SOL_INT8_FILE):

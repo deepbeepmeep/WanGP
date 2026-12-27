@@ -17,7 +17,9 @@ Use **Reference Image** for one clear photo of the garment. The person and their
 
 Use 480 × 832 for portrait, 640 × 640 for square or 832 × 480 for landscape. The 480p checkpoint can produce severe edge artifacts at larger native sizes. For larger output, try FSRCNN at 1.5× or DLSS 5 Neural Rendering on supported hardware in Post Processing.
 
-**Video Encoder** defaults to **Wan 2.2**. Choose **Tiny VAE** for faster camera and video edits. Cameras use the newest captured frame immediately. Files read three frames ahead to keep the edit aligned with the video. Fast motion and fine details can change. **VAE Tiling** limits the encoder's working memory. Both encoders work with all three **Video Decoder** choices and use Wan 2.2 for the garment photo.
+**Video Encoder** defaults to **Wan 2.2**. Choose **Tiny VAE** for faster camera and video edits. Cameras use the newest captured frame immediately. Files read three frames ahead to keep the edit aligned with the video. Fast motion and fine details can change. **VAE Tiling** limits the encoder's working memory. Both encoders use Wan 2.2 for the garment photo.
+
+**Video Decoder** defaults to **LightVAE**. Try **DBM LightVAE** to reduce a fine grid on fabric or backgrounds. It can soften facial texture. Choose **Tiny VAE** for speed or **Wan 2.2 VAE** for finer detail.
 
 ### Live editing
 
@@ -46,11 +48,6 @@ def definition(model_def):
         "id": "frames_per_update", "name": "Frames per Update", "label": "Frames per Update After the First Five",
         "type": "dropdown", "default": "auto",
         "choices": [("Auto (4 Live, 8 Offline)", "auto"), ("8 Frames (Standard)", "8"), ("4 Frames (Lower Latency, Experimental)", "4")],
-    })
-    editing["custom_settings"].append({
-        "id": "live_preview", "name": "Live Preview", "label": "Live Preview (Recording Keeps Every Generated Frame)",
-        "type": "dropdown", "default": "smooth",
-        "choices": [("Smooth Playback", "smooth"), ("Latest Frame per Update (Lowest Latency)", "latest")],
     })
     return {
         "group": "wan2_2", "device_explicit": True, "dtype": "bf16", "accelerated": "native",
@@ -83,7 +80,7 @@ def definition(model_def):
                             "tiny": {"name": "Tiny VAE (Faster)", "video_encoder": "tiny",
                                      "cuda_graphs": ["transformer", "vae"]}},
         "video_decoder": "light",
-        "system_configs2": video_decoder_configs(),
+        "system_configs2": video_decoder_configs(graph_stages=("transformer",)),
         "specialities": [{"name": "Virtual try-on", "aliases": ["garment transfer"],
                           "description": "Dress a person in a video or live camera feed using one garment photo."}],
         "infos": HELP, "prompt_infos": PROMPT, "deepy_prompt_infos": PROMPT,
@@ -91,7 +88,7 @@ def definition(model_def):
                        "Both framing modes use the full garment. `UVI` keeps `resolution` and center-crops the video. "
                        "`UVKI` fits the garment photo's aspect ratio unless global Output Resolution is fixed. "
                        "Prefer 480x832 or 832x480. Larger native sizes can cause severe edge artifacts. Use spatial upsampling for larger output. "
-                       "For faster camera and file edits, select `video_encoder=tiny` in `config`. Fine detail and motion may change. Garment photos use Wan 2.2. Set `video_decoder=tiny` for the fastest decoding or `video_decoder=full` for finer detail. "
+                       "For faster camera and file edits, select `video_encoder=tiny` in `config`. Fine detail and motion may change. Garment photos use Wan 2.2. LightVAE is the default. Set `video_decoder=dbm` to reduce grid artifacts, `video_decoder=tiny` for the fastest decoding or `video_decoder=full` for finer detail. "
                        "After five initial frames, `custom_settings.frames_per_update` selects `auto` (4 live, 8 offline), `8` (standard) or `4` (experimental lower latency, may change motion). "
                        "`custom_settings.live_preview` selects `smooth` or `latest` (one fresh preview per update, recording unchanged). "
                        "The default `force_fps=control` preserves each file frame or follows the webcam rate. "

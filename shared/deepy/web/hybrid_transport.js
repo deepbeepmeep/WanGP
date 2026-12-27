@@ -112,6 +112,7 @@
     function generationSnapshot(state) {
       window.WanGPGenerationState.receive(state.generation_state, true);
       window.WanGPAppBar?.publications(state.publications);
+      window.WanGPAppBar?.downloadMode(state.download_mode);
       WAC.showPending(state.pending);
     }
     const transport = new DeepyConnection(base, {
@@ -121,6 +122,7 @@
         else if (event.type === 'workspaces') {renderWorkspaces(event.data); viewer.invalidate();}
         else if (event.type === 'forms') window.WanGPFormSync.refresh(event.data);
         else if (event.type === 'display_settings') WAC.applyDisplaySettings(event.data);
+        else if (event.type === 'download_mode') window.WanGPAppBar?.downloadMode(event.data);
         else if (event.type === 'voice_config') WAC.setVoiceMode?.(event.data.mode);
         else if (event.type === 'restoration') restoring(event.data);
         else if (event.type === 'chat') WAC.consumePayload(event.data);

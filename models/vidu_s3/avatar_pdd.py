@@ -88,12 +88,18 @@ class TemporalJump:
             signals.append((bottom.amax() >= threshold_edge).float())
             signals.append((bottom.median() >= maximum * self.scene.body_share).float())
             signals.append((top_half[:, side:-side].amax() >= threshold_edge).float())
+            # With a mostly still backdrop, the prior-free jump can start a
+            # new scene in one chunk. Use the same opening motion threshold
+            # at half strength for quiet cells. Include the coverage in the
+            # existing readback, once per portrait.
+            quiet = field < floor * .5
+            signals.append(quiet[:max(1, height // 4)].float().mean())
         score, active, *edges = torch.stack(signals).tolist()
         moving = score > threshold
         limit = self.upper_motion[2] if len(self.upper_motion) == 3 else 1.
         upper = bool(active) and score <= limit * threshold
         if edges and (moving or upper):
-            left, right, peripheral, lower, body, centered = edges
+            left, right, peripheral, lower, body, centered, quiet_share = edges
             state["pdd_edges"] = ()
             if moving and (left or right):
                 state["pdd_edges"] = bool(left), bool(right)
@@ -108,7 +114,14 @@ class TemporalJump:
             elif moving and centered:
                 # Strong facial activity alone does not justify weakening
                 # the stationary setting. Retain the upper projection here.
-                return False, True
+                moving, upper = False, True
+            if quiet_share >= 2 / 3 and (state["pdd_edges"] or upper) and "pdd_outer_prior" not in state:
+                # Supply the existing temporal prior only above or beside
+                # the face. Keep moving cells, shoulders and clothing free.
+                quiet[height // 2:] = False
+                quiet[height // 8:, side:width - side] = False
+                state["pdd_prior_windows"] = 2 if state["pdd_edges"] else 1
+                state["pdd_outer_prior"] = quiet.view(1, height * width, 1).float().mul_((3 / 64) * self.strength)
         return moving, upper
 
     @staticmethod

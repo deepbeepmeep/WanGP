@@ -1,9 +1,10 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Streaming TAEHV video encoding. One history per video, independent of model residency."""
 import torch
-from mmgp import cuda_graphs, runtime
 from torch import nn
 from torch.nn import functional as F
+from shared import streaming_graphs
+from shared.kernels import vae_ops
 
 from .taehv import MemBlock, TAEHV, TPool
 
@@ -11,12 +12,21 @@ from .taehv import MemBlock, TAEHV, TPool
 class EncoderStream:
     exact = None
 
-    def __init__(self, tile_size=0, provisional=False, graphs=False):
+    def __init__(self, tile_size=0, provisional=False, graphs=False, *, independent=False):
         self.previous = {}
         self.pending = None
         self.tile_size = tile_size
-        self.provisional = provisional
+        self.independent = independent
+        self.provisional = provisional or independent
         self.graphs = graphs
+
+    def graph_state(self):
+        if self.tile_size:
+            return None
+        if self.independent:
+            return ()
+        if self.previous:
+            return self.provisional, self.pending, tuple(self.previous.items())
 
     def bands(self, height, width):
         # The two 3x3 convolutions before the first memory block see four input
@@ -36,20 +46,6 @@ class EncoderStream:
         return count * (t // 4)
 
 
-def _pairs(x, repeat=False):
-    # Interleave adjacent frames at each pixel. Only one trailing frame is
-    # available for the provisional pair, so fill its other half directly.
-    if not repeat:
-        return torch.cat((x[::2], x[1::2]), dim=1)
-    n, c, h, w = x.shape
-    out = torch.empty((n // 2 + 1, 2 * c, h, w), device=x.device, dtype=x.dtype,
-                      memory_format=torch.channels_last)
-    out[:, :c].copy_(x[::2])
-    out[:-1, c:].copy_(x[1::2])
-    out[-1:, c:].copy_(x[-1:])
-    return out
-
-
 class TinyVideoEncoder(nn.Module):
     def __init__(self, patch, channels):
         super().__init__()
@@ -57,29 +53,32 @@ class TinyVideoEncoder(nn.Module):
         self.encoder = net.encoder
         self.patch_size = patch
         self.stride = net.t_downscale
-        if self.stride != 4 or self.patch_size != 2:
-            raise ValueError("This streaming encoder requires the Wan 2.2 temporal and spatial strides.")
+        if self.stride != 4 or self.patch_size not in (1, 2):
+            raise ValueError("This streaming encoder requires the Wan 2.1 or 2.2 temporal and spatial strides.")
 
     def _stem(self, frames, repeat):
         x = frames.to(dtype=self.encoder[0].weight.dtype, copy=True).div_(255)
-        x = F.pixel_unshuffle(x, self.patch_size).contiguous(memory_format=torch.channels_last)
-        x = self.encoder[1](self.encoder[0](x))
-        # Reuse the last frame's features instead of convolving four copies.
-        x = _pairs(x, repeat)
+        if self.patch_size > 1:
+            x = F.pixel_unshuffle(x, self.patch_size)
+        x = x.contiguous(memory_format=torch.channels_last)
+        # Fuse encoder[1] (ReLU) with the first temporal pool's frame packing.
+        x = vae_ops.relu_pairs([self.encoder[0](x)])
         x = self.encoder[3](self.encoder[2].conv(x))
         return torch.cat((x, x[-1:])) if repeat else x
 
     def _spatial(self, frames, repeat, bands):
         if len(bands) == 1:
             return self._stem(frames, repeat)
+        # Pixel unshuffle followed by the first stride-two convolution.
+        stride = self.patch_size * 2
         out = None
         for start, end in bands:
             top = max(0, start - 4)
             part = self._stem(frames[:, :, top:end + 4], repeat)
             if out is None:
-                out = torch.empty((len(part), part.shape[1], frames.shape[2] // 4, part.shape[3]),
+                out = torch.empty((len(part), part.shape[1], frames.shape[2] // stride, part.shape[3]),
                                   device=part.device, dtype=part.dtype, memory_format=torch.channels_last)
-            out[:, :, start // 4:end // 4].copy_(part[:, :, (start - top) // 4:(end - top) // 4])
+            out[:, :, start // stride:end // stride].copy_(part[:, :, (start - top) // stride:(end - top) // stride])
             del part
         return out
 
@@ -100,7 +99,7 @@ class TinyVideoEncoder(nn.Module):
                 x = block(x, previous)
             elif isinstance(block, TPool):
                 if block.stride == 2:
-                    x = _pairs(x)
+                    x = torch.cat((x[::2], x[1::2]), dim=1)
                 x = block.conv(x)
             else:
                 x = block(x)
@@ -120,11 +119,14 @@ class TinyVideoEncoder(nn.Module):
             parts = frames.split(self.stride)
             result = torch.cat([self._group(part, stream, repeat and i == len(parts) - 1, bands)
                                 for i, part in enumerate(parts)])
-        if repeat:
+        if repeat and not stream.independent:
             stream.pending = frames[-1:].clone()
         return result[1:] if refresh else result
 
-    def _stage(self, frames, provisional, pending, history):
+    def _stage(self, frames, provisional=None, pending=None, history=()):
+        if provisional is None:
+            # A single feedback image starts from zero history on every replay.
+            return self._encode(frames, EncoderStream(independent=True))
         # Replay can't update a Python dict. Commit to the original buffers so
         # the same graph can run again without retaining its previous outputs.
         local = EncoderStream(provisional=provisional)
@@ -133,8 +135,7 @@ class TinyVideoEncoder(nn.Module):
         result = self._encode(frames, local)
         if provisional:
             pending.copy_(local.pending)
-        for index, state in history:
-            state.copy_(local.previous[index])
+        streaming_graphs.commit_history((state for _, state in history), (local.previous[i] for i, _ in history))
         return result
 
     def progress_layer(self, count):
@@ -143,12 +144,9 @@ class TinyVideoEncoder(nn.Module):
 
     def forward(self, frames, stream):
         """TCHW RGB bytes to TCHW latents. Camera calls consume only captured frames."""
-        if stream.graphs and stream.previous and not stream.tile_size:
-            with cuda_graphs.scope():
-                if cuda_graphs.is_enabled(self) and runtime.weights_resident(self):
-                    return cuda_graphs.run(
-                        self, frames, stream.provisional, stream.pending, tuple(stream.previous.items()), method="_stage")
-        return self._encode(frames, stream)
+        if stream.independent and len(frames) != 1:
+            raise ValueError("An independent Tiny VAE input must be a single image.")
+        return streaming_graphs.run_codec(self, frames, stream, self._encode)
 
 
 def load_video_encoder(name):

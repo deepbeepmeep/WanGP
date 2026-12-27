@@ -14,6 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from shared.attention import pay_attention
+from shared.kv_buffers import select_rows
 from shared.utils.phase_progress import check_abort
 
 PATCH, EMBED, DEPTH, HEADS, ALT_START, REGISTERS = 14, 1536, 40, 24, 13, 4
@@ -80,13 +81,11 @@ class Attention(nn.Module):
         keep = budget - anchors
         if tokens <= budget or keep <= 0:
             return k, v, None
-        anchor_k, candidate_k = k.split([anchors, tokens - anchors], dim=2)
-        anchor_v, candidate_v = v.split([anchors, tokens - anchors], dim=2)
-        normed = F.normalize(candidate_k, p=2, dim=-1)
-        scores = torch.sum(normed * normed.mean(dim=2, keepdim=True), dim=-1)
-        indices = torch.topk(-scores, k=keep, dim=-1).indices.sort(dim=-1).values.unsqueeze(-1).expand(*k.shape[:2], keep, k.shape[-1])
-        return (torch.cat([anchor_k, torch.gather(candidate_k, 2, indices)], dim=2), torch.cat([anchor_v, torch.gather(candidate_v, 2, indices)], dim=2),
-                scores.mean().item())
+        normed = F.normalize(k[:, :, anchors:], p=2, dim=-1)
+        scores = normed.mul_(normed.mean(dim=2, keepdim=True)).sum(dim=-1)
+        del normed
+        indices = torch.topk(-scores, k=keep, dim=-1).indices.sort(dim=-1).values
+        return *select_rows(k, v, indices, anchors), scores.mean()
 
     def forward(self, x, pos=None, cache=None, budget=None, tokens_per_frame=None):
         """x (B, N, C). Without cache (None) a plain self-attention; with cache ([] for the first window, else [(k, v)]) the window's
@@ -208,7 +207,7 @@ class DINOv2(nn.Module):
                                  caches[global_index] if streaming else None, budgets[global_index], tokens)
                 x = y.unflatten(1, (frames, tokens))
                 if streaming:
-                    scores.append(self.last_scores[global_index].item() if score is None else score)
+                    scores.append(self.last_scores[global_index] if score is None else score)
                 global_index += 1
             else:
                 y, _ = block(x.flatten(0, 1), None if block_pos is None else block_pos.flatten(0, 1))
@@ -217,7 +216,8 @@ class DINOv2(nn.Module):
                 outputs.append(x)
             check_abort()
         if streaming and scores:
-            self.last_scores.copy_(torch.tensor(scores, device=self.last_scores.device, dtype=self.last_scores.dtype))
+            # Budgets for the next window need one host read, not one per layer.
+            self.last_scores.copy_(torch.stack(scores))
         final = torch.cat(outputs, dim=-1)
         return torch.cat([self.norm(final[..., :EMBED]), self.norm(final[..., EMBED:])], dim=-1)
 

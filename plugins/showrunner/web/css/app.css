@@ -864,6 +864,10 @@ input[type=range].range::-webkit-slider-thumb { -webkit-appearance: none; width:
 @container (max-width: 470px) { .cast-body .lbl-1 { display: none; } }
 .cast-body > .row:last-child { flex-wrap: wrap; row-gap: 6px; }  /* the smallest cards: a second line rather than a cut button */
 
+.plugin-buttons { flex-wrap: wrap; }
+.plugin-buttons .btn { text-decoration: none; max-width: 100%; }
+.plugin-buttons .btn span { overflow: hidden; text-overflow: ellipsis; }
+
 /* The cast library's overview: who is in it, by their pictures */
 .copy-cast h3 { display: flex; align-items: center; gap: 8px; }
 .copy-cast h3 svg { width: 18px; height: 18px; }

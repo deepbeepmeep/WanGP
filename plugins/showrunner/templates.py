@@ -295,6 +295,21 @@ def shot_entry(doc: dict[str, Any], shot: dict[str, Any], catalog: list[dict[str
     return resolve(catalog, template == "gen_video" and template_for(doc, shot, catalog) or template)
 
 
+def required_models(doc: dict[str, Any], catalog: list[dict[str, Any]]) -> set[str]:
+    """Resolve the production's defaults and individual shot choices before the director starts."""
+    brief = doc["brief"]
+    kind = brief.get("kind")
+    moving = kind not in ("story", "remake")
+    names = [name for role, name in effective(doc, catalog).items()
+             if (kind == "remake" or role not in REMAKE_ROLES) and (moving or TASKS[role] not in MOVING_TASKS)
+             and (role != "staged_shots" or brief.get("screenplay_3d"))]
+    if moving and brief.get("voices_from_model") and not cut_on_the_song(doc):
+        names.extend(voicing_template(doc, catalog, shown) for shown in (False, True))
+    entries = [resolve(catalog, name) for name in names]
+    entries.extend(shot_entry(doc, shot, catalog) for shot in doc["shots"])
+    return {entry["model_type"] for entry in entries if entry and entry.get("model_type")}
+
+
 def rules_in_use(doc: dict[str, Any], catalog: list[dict[str, Any]], rules: dict[str, str]) -> dict[str, str]:
     """The user's prompt rules of the templates this production makes its shots and media with (a remake's editing templates only in a remake)."""
     if not rules:

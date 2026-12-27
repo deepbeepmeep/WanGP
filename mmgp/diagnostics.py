@@ -111,7 +111,8 @@ def _release_report():
 
 _graphs = collections.defaultdict(collections.Counter)
 _reasons = collections.defaultdict(collections.Counter)
-_COLUMNS = ("recorded", "copied", "early", "replayed", "relocated", "recaptured", "checked", "eager")
+_COLUMNS = ("recorded", "copied", "early", "replayed", "relocated", "recaptured", "checked", "eager",
+            "warmups", "late", "unscoped")
 
 
 def graph(model, module, event, reason=None):
@@ -173,6 +174,8 @@ def _graph_report():
         return []
     lines = ["## CUDA graph decisions", "",
              "Early replays count as copies and replays. Recaptures record a previously seen call again, including after eviction or a change in storage.",
+             "Warmups count eager preparations. Late copies ran a warmup before copying. Early copies used the recording immediately.",
+             "Eager counts fallbacks inside graph dispatch. Unscoped counts wrapped blocks called outside a graph scope.",
              "", "| Model | Block | " + " | ".join(_COLUMNS) + " |", "|---|---|" + "---:|" * len(_COLUMNS)]
     for row in rows:
         lines.append(f"| {row['model']} | {row['block']} | " + " | ".join(str(row[c]) for c in _COLUMNS) + " |")

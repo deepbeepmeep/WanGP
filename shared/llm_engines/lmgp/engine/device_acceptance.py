@@ -143,13 +143,14 @@ def accept(state, drafts, penalty, exempt):
     logits, parts = state["logits"], lm_parts.library(state["logits"].device)
     rows, vocab = logits.shape
     state["drafts32"].copy_(state["drafts"])
-    state["extent"].copy_(state["length"].reshape(1))
+    # Bound native memory accesses only. Pack the original length so the host rejects inconsistent blocks.
+    state["extent"].copy_(state["length"].reshape(1).clamp(0, rows - 1))
     _rules_rows[(rows, triton.cdiv(vocab, BLOCK))](logits, logits, state["drafts32"], state["history"], state["history"] if exempt is None else exempt, state["bias"], state["suppressed"], state["thinking_stops"],
                                                   state["thinking"], vocab, rows - 1, float(penalty), 1.0 / float(penalty), penalty != 1, exempt is not None, BLOCK, MAX_DRAFTS + 1, num_warps=4)
     torch.autograd.graph.increment_version(logits)
     parts.speculative_accept(logits, state["drafts32"], state["extent"], state["config"], state["position"], state["anchor"], state["licensed"], state["licensed_count"], state["accepted"],
                              state["workspace"], drafts.distributions, drafts.kind)
-    _pack[(1,)](state["licensed"], state["accepted"], state["stops"], state["extent"], state["packed"], rows - 1, MAX_DRAFTS + 1, num_warps=1)
+    _pack[(1,)](state["licensed"], state["accepted"], state["stops"], state["length"], state["packed"], rows - 1, MAX_DRAFTS + 1, num_warps=1)
     return state["packed"]
 
 
@@ -185,7 +186,7 @@ def accept_dense(state, penalty, exempt):
     logits, scores, parts = state["logits"], state["scores"], lm_parts.library(state["logits"].device)
     rows, vocab = logits.shape
     state["drafts32"].copy_(state["drafts"])
-    state["extent"].copy_(state["length"].reshape(1))
+    state["extent"].copy_(state["length"].reshape(1).clamp(0, rows - 1))
     _rules_rows[(rows, triton.cdiv(vocab, BLOCK))](logits, scores, state["drafts32"], state["history"], state["history"] if exempt is None else exempt, state["bias"], state["suppressed"],
                                                   state["thinking_stops"], state["thinking"], vocab, rows - 1, float(penalty), 1.0 / float(penalty), penalty != 1, exempt is not None, BLOCK, MAX_DRAFTS + 1, num_warps=4)
     torch.autograd.graph.increment_version(scores)
@@ -193,7 +194,7 @@ def accept_dense(state, penalty, exempt):
     _pack_q[(rows - 1, triton.cdiv(vocab, BLOCK))](state["q"], state["records"], vocab, BLOCK, SUPPORT, RECORD // 4, num_warps=4)
     parts.speculative_accept(scores, state["drafts32"], state["extent"], state["config"], state["position"], state["anchor"], state["licensed"], state["licensed_count"], state["accepted"],
                              state["workspace"], state["records"], state["kind"])
-    _pack[(1,)](state["licensed"], state["accepted"], state["stops"], state["extent"], state["packed"], rows - 1, MAX_DRAFTS + 1, num_warps=1)
+    _pack[(1,)](state["licensed"], state["accepted"], state["stops"], state["length"], state["packed"], rows - 1, MAX_DRAFTS + 1, num_warps=1)
     _fallback[(1,)](state["records"], state["packed"], rows - 1, SUPPORT, RECORD // 4, MAX_DRAFTS + 1, num_warps=1)
     return state["packed"]
 

@@ -90,6 +90,11 @@ class CastPhotos:
                                     break
             return [*self.originals.values(), *self.current.values(), *self.voices.values()]
 
+    def is_original(self, path):
+        """Identify a cast reference by its registered path, independent of gallery labels."""
+        with self.lock:
+            return any(Path(entry["path"]) == Path(path) for entry in self.originals.values())
+
     def _add_voice(self, avatar, clip=None, *, publish=False):
         """Use the selected source sample. A preset has no recording until it speaks."""
         import soundfile
@@ -118,7 +123,7 @@ class CastPhotos:
         except (OSError, KeyError, ValueError, RuntimeError) as error:
             tqdm.write(f"[Soulmancer] Could not add {avatar['name']}'s voice sample: {error}")
 
-    def restored_frame(self, aid):
+    def restored_frame(self, aid, *, full_body=None):
         # Match text-directed looks as well as clothing and scenery supplied as images.
         look = self.session.looks.get(aid, {})
         images = look.get("images", [])
@@ -128,7 +133,8 @@ class CastPhotos:
             saved = json.loads((self.session.session_dir / f"appearance-{aid}.json").read_text(encoding="utf-8"))
             if (saved.get("rewind") or any(look.values())) and saved["images"] == images and all(saved.get(key) == look.get(key) for key in ("outfit", "background", "props")):
                 clip = next((clip for clip in self.session.clips if clip["id"] == saved["line"] and clip["avatar"] == aid), None)
-                if clip:
+                # A photo for Deepy can use either view. A rewind seed must match the new shot.
+                if clip and (full_body is None or clip.get("full_body", False) == full_body):
                     jpeg = recorded_frame(self.session.session_dir / "recordings" / clip["run"], saved["time"])
                     if jpeg:
                         self.initial[aid] = (clip["run"], saved)

@@ -29,7 +29,7 @@ from .action_conditions import ActionConditions
 from .decoder_state import DecoderState, auto_mode
 from .history import IrisHistory
 from .iris_handler import CHUNK, CONTROLS, FPS, VAE_MODES, WINDOW, WINDOWS
-from .transformer import IrisTransformer, REF_ROWS
+from .transformer import IrisTransformer, REF_ROWS, WIDTH
 
 BODY_KEYS = {"jump": "Space", "crouch": "Ctrl", "sprint": "Shift", "attack": "MouseLeft", "aim": "MouseRight", "roll": "Alt"}
 SIGMAS = tuple(5 * s / (1 + 4 * s) for s in (1., .75, .5, .25))
@@ -113,12 +113,13 @@ class IrisWorld:
             self.contexts[pair] = torch.cat(self._texts([(description, 384), (local, 128)])).unsqueeze(0)
         return self.contexts[pair]
 
-    def _reset_history(self):
+    def _reset_history(self, new_blocks):
         m = self.manifest
-        self.history = IrisHistory(self.transformer.blocks, m["window"], (m["height"] // 32) * (m["width"] // 32), REF_ROWS)
+        total = None if new_blocks is None else len(m["blocks"]) + new_blocks
+        self.history = IrisHistory(self.transformer, m["window"], (m["height"] // 32) * (m["width"] // 32), REF_ROWS, total)
         self.decoder = None
 
-    def _new(self, image, refs, description, height, width, seed, window, vae_mode="auto"):
+    def _new(self, image, refs, description, height, width, seed, window, vae_mode="auto", new_blocks=None):
         self.close_session()
         self._configure_vae(vae_mode, height, width)
         self.vae.device = runtime.execution_device(self.vae.model)
@@ -136,7 +137,7 @@ class IrisWorld:
         self.manifest = {"format": "wgpworld", "version": 1, "world_id": uuid.uuid4().hex, "model_type": self.model_type,
                          "height": height, "width": width, "seed": seed, "fps": FPS, "steps": 4, "window": window, "iris_vae_mode": vae_mode,
                          "world": {"description": description, "segments": []}, "segments": [], "blocks": []}
-        self._reset_history()
+        self._reset_history(new_blocks)
 
     def _forward(self, latent, timestep, text, keys, write):
         first = self.history.frames == 0
@@ -144,10 +145,16 @@ class IrisWorld:
                                 self.mask.to(self.device) if first else None, self.history, write)
 
     def _decode(self, blocks, keep=True, *, park=True, replay=False):
+        # A VAE already in VRAM starts no new load to end the transformer's measurement.
+        runtime.finish_pass(self.transformer)
         if self.decoder is None and self.manifest["iris_vae_mode"] == "auto" and not self.vae_resolved:
             # The first transformer pass has now established the actual residency of the selected profile.
             self._configure_vae("auto", self.manifest["height"], self.manifest["width"], announce=True)
             self.vae_resolved = True
+        if self.history is None and self.decoder is None:
+            # A finite walk has finished all transformer work. Give its memory
+            # to the decoder. Interactive moves keep the transformer available.
+            runtime.unload(self.transformer, collect=False)
         self.vae.device = runtime.execution_device(self.vae.model)
         runtime.ensure_loaded(self.vae.model)
         if self.decoder is None:
@@ -207,14 +214,39 @@ class IrisWorld:
             if callback is not None:
                 callback(progress.n - 1, clean[0], False)
             check_abort()
-        self._forward(clean, 0, text, keys, True)
+        # A saved walk contains the clean latents. Reopening rebuilds the history,
+        # so only an interactive move or another block needs this last K/V pass.
+        if chunk + 1 != self.history.total:
+            self._forward(clean, 0, text, keys, True)
         self.latents.append(clean[0].cpu())
         self.manifest["blocks"].append({"keys": sorted(keys), "description": description, "local": local})
 
     def _move(self, description, keys, event, captions, instruction, callback, progress):
         first = len(self.manifest["blocks"]) == 0
-        for local in captions:
-            self._block(description, keys, local, callback, progress)
+        blocks = self.transformer.blocks
+        # The description and local caption are fixed through one clean write
+        # and its denoising passes. Keep the low-memory streamed path unchanged.
+        cache = None
+        eligible = self.history.dynamic
+        if eligible:
+            projections = [self.transformer.text_embedding[0], self.transformer.text_embedding[2]]
+            projections.extend(layer for block in blocks for layer in (block.cross_attn.k, block.cross_attn.v))
+            eligible = not any(offload.lora_active(layer) for layer in projections)
+        try:
+            for index, local in enumerate(captions):
+                if cache is not None and local != captions[index - 1]:
+                    cache.park()
+                    self.history.conditioning = cache = None
+                if eligible and cache is None:
+                    text = self.contexts[description, local]
+                    required = 2 * len(blocks) * text.shape[1] * WIDTH * torch.bfloat16.itemsize
+                    if runtime.state_room(blocks) >= required:
+                        self.history.conditioning = cache = self.history.text_cache()
+                self._block(description, keys, local, callback, progress)
+        finally:
+            self.history.conditioning = None
+            if cache is not None:
+                cache.park()
         self.manifest["segments"].append({"video_frames": len(captions) * CHUNK + int(first)})
         self.manifest["world"]["segments"].append({"visual_description_long": description, "description_change": event,
                                                   "instruction": instruction, "camera": {"keys": "+".join(keys)}})
@@ -234,7 +266,7 @@ class IrisWorld:
             archive.writestr("poster.jpg", jpeg(self.poster))
         return buffer.getvalue()
 
-    def _open(self, path, decode, vae_mode=None):
+    def _open(self, path, decode, vae_mode=None, new_blocks=None):
         self.close_session()
         with zipfile.ZipFile(path) as archive:
             m = json.loads(archive.read("manifest.json"))
@@ -251,7 +283,7 @@ class IrisWorld:
         self.contexts = {tuple(pair): tensors[f"text_{i}"] for i, pair in enumerate(m["contexts"])}
         latent = tensors["latents"]
         self.latents = [latent[:, :1], *latent[:, 1:].split(3, dim=1)]
-        self._reset_history()
+        self._reset_history(new_blocks)
         set_phase_status("Restoring World History")
         for i, block in enumerate(m["blocks"]):
             text = self.contexts[(block["description"], block["local"])].to(self.device)
@@ -308,7 +340,7 @@ class IrisWorld:
                          "steps": 4, "moves": moves, "peak_gb": round(torch.cuda.max_memory_allocated(self.device) / 2**30, 2),
                          "world": {"seconds": round(world_frames / FPS, 2)}, "explored": {"seconds": round(explored / FPS, 2)},
                          "explored_moves": {"seconds": round((explored - world_frames) / FPS, 2)},
-                         "memory_line": f"Visual memory: {visible} of {self.history.window} latent frames (Q8 in RAM) · VAE: {VAE_MODES[self.decoder_state.mode]}"}
+                         "memory_line": f"Visual memory: {visible} of {self.history.window} latent frames (Q8) · VAE: {VAE_MODES[self.decoder_state.mode]}"}
                 exploration.publish("clip", frames=frames, fps=FPS, stats=stats, seq=request.get("seq"))
         finally:
             exploration.publish("ended")
@@ -340,18 +372,19 @@ class IrisWorld:
         moves = [(item["keys"], item["event"], max(1, round((item["seconds"] or CHUNK/FPS) * FPS/CHUNK)), item["text"]) for item in instructions]
         if not moves:
             moves = [([], "", max(1, round((frame_num - 1) / CHUNK)), "")]
+        new_blocks = sum(move[2] for move in moves)
         try:
             if input_custom:
-                self._open(input_custom, False, vae_mode)
+                self._open(input_custom, False, vae_mode, new_blocks)
                 description = description or self.manifest["world"]["description"]
                 self.manifest["world"]["description"] = description
             else:
                 window = int((custom_settings or {}).get("iris_history_frames", WINDOW))
                 if window not in WINDOWS:
                     raise ValueError("Iris supports memory windows of 21 or 42 latent frames.")
-                self._new(image_start, original_input_ref_images or [], description, height, width, seed, window, vae_mode or "auto")
+                self._new(image_start, original_input_ref_images or [], description, height, width, seed, window, vae_mode or "auto", new_blocks)
             prepared = [(keys, event, self._prepare_move(description, keys, event, count), line) for keys, event, count, line in moves]
-            total = 4 * sum(move[2] for move in moves)
+            total = 4 * new_blocks
             if callback is not None:
                 callback(-1, None, True, override_num_inference_steps=total)
             first_output = len(self.latents) if input_custom else 0

@@ -149,10 +149,16 @@ def _spoken_signs(text):
     return " ".join(re.sub(r"[~*]", "", re.sub(r"~\s*(?=[$€£]?\d)", "about ", text)).split())
 
 
-def voice_cues(text):
+# Match whole words or phrases, leaving 2*3*4 and 2 * 3 * 4 to _spoken_signs. Keep punctuation before the next cue.
+_STARRED_WORDS = re.compile(r"(?<![\w*])(\*{1,3})(\w[^*]*?)(?<!\s)\1(?:\s*([.,!?;:…]+))?(?=\s|$)")
+_SHORT_WORD = re.compile(r"[^\W\d_]{1,4}[.,!?;:…]*")
+
+
+def voice_cues(text, *, emphasize=False):
     """Deepy's speech with ZONOS3 emotion cues -> (what the voice reads, what the transcript shows). Each part of a bracket that is a cue
     the voice takes stays (it refuses any other: the whole line would fail), a common emotion word becomes its nearest cue, anything else
-    goes; [pause] tags stay. The transcript has no brackets and keeps the signs the voice does not read; it is empty with nothing to say."""
+    goes; [pause] tags stay. For generated dialogue, emphasize turns starred words into voice cues. The transcript omits cues and
+    keeps other signs as written. It is empty with nothing to say."""
     from models.TTS.zonos3.prompt import BRACKET_RE, PAUSE_TAG_RE
     from models.TTS.zonos3.steering import parse_controls
 
@@ -170,8 +176,30 @@ def voice_cues(text):
         kept = [part if valid(part) else CUE_WORDS.get(part.lower()) for part in parts]
         kept = ", ".join(part for part in kept if part)
         return f"[{kept}] " if kept and valid(kept) else " "
-    pieces = re.split(r"(\[[^\[\]]*\])", BRACKET_RE.sub(cue, text))  # a bracket left open or closed alone goes too: the voice refuses it
-    voiced = " ".join("".join(piece if piece.startswith("[") else piece.replace("[", " ").replace("]", " ") for piece in pieces).split())
+
+    def emphasize_words(match):
+        words = match[2] + (match[3] or "")
+        if "emphasis" in style.lower():
+            return words
+        # Move both boundaries one token earlier so the ramp reaches a short word without stressing the next one.
+        lead = ", lead=1" if _SHORT_WORD.fullmatch(words) else ""
+        strong = "emphasis=2" if style == "neutral" else f"{style}, emphasis=2"
+        return f"[{strong}{lead}] {words} [{style}{lead}]"
+
+    if r"\*" in text:
+        text = re.sub(r"\\+\*", "*", text)  # Deepy may escape either or both stars in **word**.
+    pieces = re.split(r"(\[[^\[\]]*\])", BRACKET_RE.sub(cue, text))
+    style = "neutral"
+    for i, piece in enumerate(pieces):
+        if i % 2:  # Valid cues and pauses alternate with plain text.
+            if not PAUSE_TAG_RE.fullmatch(piece):
+                style = piece[1:-1]
+            continue
+        piece = piece.replace("[", " ").replace("]", " ")  # ZONOS refuses unmatched brackets.
+        if emphasize and "*" in piece:
+            piece = _STARRED_WORDS.sub(emphasize_words, piece)
+        pieces[i] = piece
+    voiced = " ".join("".join(pieces).split())
     said, shown = _spoken_signs(voiced), " ".join(re.sub(r"\[[^\[\]]*\]", " ", voiced).split())
     return said, shown if re.sub(r"\[[^\[\]]*\]", "", said).strip() else ""
 

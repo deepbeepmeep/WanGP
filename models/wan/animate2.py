@@ -76,8 +76,9 @@ def _pre_self_attention(block, x, e, freqs):
 
     b, s = x_mod.shape[:2]
     heads, head_dim = block.self_attn.num_heads, block.self_attn.head_dim
-    qkv_list = [block.self_attn.q(x_mod), block.self_attn.k(x_mod), block.self_attn.v(x_mod)]
-    x_mod = None
+    attn = block.self_attn
+    inputs, x_mod = [x_mod], None
+    qkv_list = list(attention_kit.project_many(inputs, (attn.q, attn.k, attn.v)))
     block.self_attn.norm_q(qkv_list[0])
     block.self_attn.norm_k(qkv_list[1])
     qkv_list = [tensor.view(b, s, heads, head_dim) for tensor in qkv_list]
@@ -91,9 +92,9 @@ def _reference_kv(block, x, e, freqs):
     x_mod, _, _ = _modulated_self_attention_input(block, x, e)
     b, s = x_mod.shape[:2]
     heads, head_dim = block.self_attn.num_heads, block.self_attn.head_dim
-    ref_k = block.self_attn.k(x_mod)
-    ref_v = block.self_attn.v(x_mod).view(b, s, heads, head_dim)
-    x_mod = None
+    inputs, x_mod = [x_mod], None
+    ref_k, ref_v = attention_kit.project_many(inputs, (block.self_attn.k, block.self_attn.v))
+    ref_v = ref_v.view(b, s, heads, head_dim)
     block.self_attn.norm_k(ref_k)
     ref_k = apply_rotary_emb_single([ref_k.view(b, s, heads, head_dim)], freqs, head_first=False)
     return [ref_k, ref_v]

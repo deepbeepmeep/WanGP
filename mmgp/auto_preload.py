@@ -27,9 +27,6 @@ FIRST_MEASURE_CLEARS_PENALTY = True  # comparison switch: a workload's first mea
 HELD_APART = True  # comparison switch: a measure leaves out the VRAM held beside the model, the plans add the VRAM held now (_planned)
 ONCE_PER_LOAD_ENCODERS = ("text_encoder", "text_encoder_2")  # they encode all the prompts in one pass per load: a block kept in VRAM for another pass would
 # not run again (unless _mm_pinned_pool is True: a language model that decodes token by token). Passes after the first of a load keep blocks
-STATE_FIRST = True  # comparison switch: the groups of the dynamic state rings of a model (a cache of its blocks) rank before the blocks of its
-# towers (False: after them). Every byte either streams once per pass, but a block streams in the shadow of its compute: its state kept in
-# VRAM leaves the transfer of its weights alone, rather than adding to it, and more blocks hide it
 OPTIMISTIC = os.environ.get("MMGP_OPTIMISTIC", "1") != "0"  # comparison switch: a workload not measured yet keeps blocks in VRAM from its first pass, OPTIMISTIC_ROOM left to its activations until
 # its first blocks show them (_correct), and what a cycle measures leaves the weights out (allocator.work_peak). False: the budget's preload until
 # that pass measured its activations, and no measure of a cycle that keeps blocks
@@ -157,6 +154,7 @@ class _Plan:
         self.identity = (model_class, model_id, len(self.sizes), sum(self.sizes.values()))  # another quantization or model is measured again
         self.follow_settings()
         self.first = towers[0][1][0][0]  # entering the first block of the first tower starts a cycle
+        self.startup = frozenset()  # optional secondary entry points for the first cycle after loading
         self.final = towers[-1][1][-1][0]  # once the last block of the last tower ran, the pass is over (done) until the next cycle starts
         if self.priority:
             primary = dict(towers)[self.priority[0]]
@@ -186,7 +184,8 @@ class _Plan:
         self.workload_of = workload  # or the model's _auto_preload_workload(args, kwargs): its own grouping of the inputs into workloads
         self.cap = None  # or the model's _auto_preload_max: the most VRAM its weights may hold (base, blocks kept, slots of the streamed ones)
         self.margin = MARGIN  # or the model's _auto_preload_margin: left free beyond its measured peaks (e.g. passes replayed by CUDA graphs vary less)
-        self.state_room = 0  # VRAM left to the state its rings keep in VRAM (mmgp.state_ring) once every block is kept, nothing otherwise
+        self.state_room = 0  # after all weights, shared by resident records and dynamic streaming slots
+        self.store_room = 0  # first pass only, for a complete required ring after every planned weight
         self.state_plan = {}  # its dynamic state rings -> the groups of blocks they keep in VRAM, planned with its blocks (_fit)
         self.state_short = False  # the state its rings kept in VRAM was released under pressure during the cycle
         self.optimistic = False  # the cycle running was planned without a measure of its activations
@@ -287,6 +286,9 @@ class AutoPreload:
         token_passes = not LM_AHEAD and (hasattr(model, "_mm_cpu_compute_reserve") or getattr(model, "_mm_pinned_pool", None) is True)
         ahead = OPTIMISTIC and not m.in_place and not token_passes  # (a shared-memory GPU uses the allocator's counter for its models' working memory)
         plan = _Plan(model_id, type(model).__name__, towers, m.blocks_of_modules_sizes.get(model_id, 0), others, ahead, getattr(model, "_preload_towers", ()))
+        startup = getattr(model, "_preload_startup_towers", ())
+        if startup and ahead and RECORD_FIRST_PASS and model_id in m.cuda_graphs:
+            plan.startup = frozenset(floors[0][0] for name, floors in towers if name in startup and floors[0][0] != plan.first)
         plan.workload_of = getattr(m.models[model_id], "_auto_preload_workload", None) or workload
         plan.cap = getattr(m.models[model_id], "_auto_preload_max", None)
         plan.margin = getattr(m.models[model_id], "_auto_preload_margin", MARGIN)
@@ -357,10 +359,8 @@ class AutoPreload:
 
     def _fit(self, plan, peak, work):
         """The longest prefix of the ranking, less the blocks that rarely run (unless every block fits), that fits beside a peak of activations,
-        with the base and the slots of the streamed blocks. The groups of the model's dynamic state rings are planned with the blocks (plan.state_plan), ranked before the blocks of its towers
-        (STATE_FIRST) or after them, with the slots of a ring while any of its groups streams. The state of its other rings gets what remains
-        once everything fits (plan.state_room), less its own penalty for the workload (_state_penalty): a shortage of that state shrinks only
-        its room."""
+        with the base and the slots of the streamed blocks. Only after every weight fits do dynamic rings share the remaining
+        state_room with the other rings. Their pressure penalty never shrinks the weights' budget."""
         stats = allocator.stats()
         target = stats["reserved"] + allocator.room() - peak - plan.margin - int(MARGIN_SHARE * peak)
         resuming = self.manager.graph_bytes_to_resume(plan.model_id)
@@ -370,29 +370,37 @@ class AutoPreload:
             target = min(target, plan.cap)
         whole = plan.base + sum(plan.sizes.values()) + sum(plan.loras.values())
         rings, units = self._state_units(plan)
-        state = sum(ring.group_bytes for ring, _ in units)
-        plan.state_room = max(0, target - whole - state - (self._state_penalty((*plan.structure, work)) or (0,))[0])
         plan.state_plan = {ring: set() for ring in rings}
-        if whole + state <= target:
-            for ring, group in units:
-                plan.state_plan[ring].add(group)
+        # _held leaves current expert copies out. They give way to ordinary weights, but not to optional KV.
+        experts = sum(residency.nbytes for residency in self.manager.expert_residency.values())
+        key = (*plan.structure, work)
+        penalty = (self._state_penalty(key) or (0,))[0]
+        plan.state_room = 0 if self.measures.get((*key, "unmeasured")) else max(0, target - whole - experts - penalty)
+        # Every dynamic ring needs at least one group's worth of memory even if nothing is resident.
+        slots = sum(ring.slot_bytes for ring in rings)
+        target -= slots
+        if whole <= target:
+            if rings:
+                classic = sum(ring.resident_bytes for ring in self.manager.state_rings
+                              if ring.model_id == plan.model_id and not ring.dynamic)
+                room = plan.state_room - classic - slots
+                for ring, group in units:
+                    # Only a complete ring can omit its slots. Keep existing slots bound to graphs.
+                    final = (len(plan.state_plan[ring]) + 1) * ring.count == ring.blocks
+                    cost = ring.group_bytes - (ring.slot_bytes if final and ring.slots is None else 0)
+                    if cost <= room:
+                        plan.state_plan[ring].add(group)
+                        room -= cost
             return list(plan.ranking)
+        # With streamed weights all rings stream. No cache group can displace a weight, even a rarely used one.
+        plan.state_room = 0
         ranking = [name for name in plan.ranking if name not in plan.rare] if plan.rare else plan.ranking
-        shuttles, used, count = self._shuttles(plan, ranking), plan.base, 0
-        left = {ring: ring.groups for ring in rings}
-        blocks = [(None, name) for name in ranking]
-        for owner, name in units + blocks if STATE_FIRST else blocks + units:
-            size = self._size(plan, name) if owner is None else owner.group_bytes
-            slots = sum(ring.slot_bytes for ring in rings if left[ring] - (ring is owner) > 0 or ring.slots is not None)
-            if used + size + shuttles[count + (owner is None)] + slots > target:
-                break
-            used += size
-            if owner is None:
-                count += 1
-            else:
-                left[owner] -= 1
-                plan.state_plan[owner].add(name)
-        return ranking[:count]
+        shuttles, used = self._shuttles(plan, ranking), plan.base
+        for index, name in enumerate(ranking):
+            used += self._size(plan, name)
+            if used + shuttles[index + 1] > target:
+                return ranking[:index]
+        return list(ranking)
 
     def _encoder(self, model_id):
         return single_pass_encoder(self.manager, model_id)
@@ -519,6 +527,13 @@ class AutoPreload:
         # the blocks it started with and that did not run yet (nor are on their way to a slot) may come back: what the first blocks of a tower took beside its graphs is theirs again
         allowed = before.union(name for name in plan.start.difference(plan.ran) if model_id + "/" + name not in m.inflight)
         wanted = self._keep_within(plan, self._fit_seen(plan, plan.ranking), allowed)
+        if plan.store_room and len(wanted) < len(plan.sizes):
+            # Early allocations of a required bank must give way before the first weight streams.
+            plan.store_room = 0
+            for ring in list(m.state_rings):
+                if ring.dynamic and ring.model_id == model_id and ring.stored:
+                    ring.plan(())
+            wanted = self._keep_within(plan, self._fit_seen(plan, plan.ranking), allowed)
         if before.issuperset(wanted) and len(wanted) == len(before):
             if block_name in plan.checks:
                 self._report(plan, len(wanted), f"{self._activations(plan) / ONE_MB:0.0f} MB of activations so far")
@@ -587,6 +602,8 @@ class AutoPreload:
         state = plan.state_plan, plan.state_room
         fit = plan.ranking[:plan.floor] if self._once(model_id) else self._fit(plan, peak, plan.last_work)
         plan.expected = frozenset(self._within(plan, self._bytes(plan, fit), plan.previous, fit))
+        # A required bank may reserve the first block before its hook opens the first cycle.
+        plan.store_room = max(0, plan.state_room - self._graph_room(plan)) if len(fit) == len(plan.sizes) and not self._once(model_id) else 0
         plan.state_plan, plan.state_room = state
 
     def planned(self, model_id):
@@ -665,7 +682,10 @@ class AutoPreload:
             return
         last, plan.last, plan.done = plan.last, block_name, False
         plan.ran.add(block_name)
-        if block_name != plan.first or last == block_name:
+        # A secondary tower may run first on load. Give it a real plan before its
+        # first graph call. Later audio/conditioning bursts do not split video passes.
+        opening = not plan.passed and block_name in plan.startup and not plan.stages
+        if (block_name != plan.first and not opening) or last == block_name:
             if plan.optimistic and last != block_name and block_name in plan.order and plan.workload is not None and len(plan.ran) > 2:  # two blocks ran: before each of the others
                 self._correct(plan, block_name)
             return
@@ -682,7 +702,8 @@ class AutoPreload:
                 plan.before_tower = early
                 if early and not plan.passed:
                     self._wrap(plan)
-            self._count_pass(plan)
+            if not opening:
+                self._count_pass(plan)
             plan.ran.add(block_name)
         plan.follow_settings()
         if plan.structure != structure:  # its passes before say nothing about this one
@@ -692,7 +713,9 @@ class AutoPreload:
         loaded = self.manager.loaded_blocks[model_id]
         if loaded is not None and self.keep(model_id, loaded):  # the last block streamed to grow a plan: no streamed block retires it any more
             self.manager.loaded_blocks[model_id] = None
-        work = plan.workload_of(args, kwargs)
+        # Secondary inputs are not the primary tower's workload. Never feed them
+        # to its custom estimator or use their peak as a bound for a video pass.
+        work = ("startup", block_name, workload(args, kwargs)) if opening else plan.workload_of(args, kwargs)
         if plan.ahead:
             self._lora_sizes(plan)
         held = plan.held = self._held(plan)  # (what the measures of this cycle leave out)
@@ -715,11 +738,9 @@ class AutoPreload:
                 torch.cuda.empty_cache()  # what the work before it left cached would count as taken (_fit_seen)
             plan.guess = self._first_guess(plan, work)
             peak = held + plan.guess
-        state_room = plan.state_room
+        plan.state_plan, plan.state_room = {}, 0
         plan.forgiving = plan.optimistic or guessed and previous == work
         wanted = plan.ranking[:plan.floor] if peak is None or once else self._fit(plan, peak + (0 if plan.optimistic else self._graph_room(plan)), work)
-        if plan.optimistic:
-            plan.state_room = min(state_room, plan.state_room)  # no more state in VRAM until its activations are measured
         current = self.manager.preloaded_blocks_per_model[model_id]
         if plan.forgiving and not plan.optimistic and peak is not None:  # its first pass just ran: its blocks stay where they are
             fit, held = self._fit_seen(plan, plan.ranking, ROOM_KEPT if RECORD_FIRST_PASS else None), (set(current) | plan.pending) - plan.rare
@@ -751,10 +772,23 @@ class AutoPreload:
         dropped = [name for name in current if name not in wanted]
         if dropped or plan.relink:
             self._drop(plan, dropped)
-        if peak is not None:  # the groups of the dynamic state rings planned with the blocks: those that leave go now, before blocks are kept
+        # A GPU producer can avoid a round trip on the first pass only for an entire bank beside
+        # the full weight plan and graph reserve. Optional caches still require measured room.
+        plan.store_room = 0
+        if estimated and peak is not None and not once and len(wanted) == len(plan.sizes):
+            plan.store_room = max(0, plan.state_room - (self._graph_room(plan) if plan.optimistic else 0))
+            plan.state_room = 0
+            # Keep existing placements within the estimate, without promoting from RAM yet.
             for ring, groups in plan.state_plan.items():
-                ring.plan(groups)
-            plan.state_plan = {}
+                groups.intersection_update(group for group in range(ring.groups)
+                                           if all(block in ring.resident for block in ring._group(group)))
+        elif peak is None or once or len(wanted) < len(plan.sizes):
+            plan.state_room = 0
+            plan.state_plan = {ring: () for ring in self.manager.state_rings
+                               if ring.dynamic and ring.model_id == model_id and ring.stored}
+        for ring, groups in plan.state_plan.items():
+            ring.plan(groups)
+        plan.state_plan = {}
         # small growths are skipped (variations of the free VRAM), not that of blocks not pinned (left out when the pressure callback stopped a
         # growth): each one streamed costs a copy through RAM at every step, nor those of the passes after an optimistic one (settling)
         plan.settling = 0 if model_id in self.manager.cuda_graphs else 3 if plan.optimistic else max(0, plan.settling - 1)
@@ -838,6 +872,7 @@ class AutoPreload:
                 if plan.ahead:
                     self._count_pass(plan)
                 plan.before_tower = frozenset()
+                plan.state_room, plan.store_room, plan.state_plan = 0, 0, {}
                 plan.last, plan.pending, plan.expected, plan.placed, plan.restored = None, set(), None, None, None
                 kept = set(self.manager.preloaded_blocks_per_model[model_id])
                 plan.previous = set() if self._once(model_id) else kept
@@ -848,23 +883,14 @@ class AutoPreload:
                 self.manager.preloaded_blocks_per_model[model_id] = dict(fixed.manual)  # the whole manual preload at the next load
                 self._link(fixed)
 
-    def on_state_pressure(self, plan, released, dynamic=False):
-        """The state the model's rings kept in VRAM was released under pressure: its room shrinks by as much for the workload (not the
-        weights' penalty), and the cycle does not measure the activations. dynamic: state planned with the blocks, whose penalty grows.
-        Between the model's passes, no penalty (_between_passes)."""
+    def on_state_pressure(self, plan, released):
+        """Reduce the workload's cache allowance after a spill. Its weights keep their budget."""
         if self._between_passes(plan):
             return
         work = plan.workload if plan.workload is not None else plan.last_work
-        if dynamic:
-            if work is not None:
-                key = (*plan.structure, work)
-                if key not in self.measures:  # measured from now on: not the budget's preload again
-                    self.measures[key], self.measures[(*key, "unmeasured")] = 0, True
-                self._penalty(key)[0] += released
-            plan.short = plan.grew = True
-            return
         if work is not None:
             self.measures.setdefault((*plan.structure, work, "state_penalty"), [0, 0])[0] += released
+        plan.store_room = 0
         plan.state_room, plan.state_short, plan.grew = max(0, plan.state_room - released), True, True
 
     def on_state_change(self, model_id):
@@ -909,6 +935,7 @@ class AutoPreload:
             first_pass = plan.forgiving and plan.workload is not None and not parked  # its plan was a guess: the blocks that fit stay, whichever arrived
             stay = self._shrink(plan, need - freed) if first_pass else ()
             plan.pending = {name for name in stay if name not in preloaded}
+            plan.store_room = plan.state_room = 0  # no new admissions while weights give way
             read = () if parked else cuda_graphs.recorded_blocks(m.models[model_id], [name for name in plan.ranking if name in preloaded])
             copying = getattr(m, "restore_loading", None)
             victims = [name for name in reversed(plan.ranking) if name in preloaded and name not in read and model_id + "/" + name != copying
@@ -942,6 +969,12 @@ class AutoPreload:
         if freed:
             tqdm.write(f"VRAM preload: VRAM short, {freed / ONE_MB:0.0f} MB of preloaded blocks released" + (" (parked models)" if parked else ""))
         return freed
+
+    def finish_pass(self, model_id):
+        """End this model's last measurement before a pipeline stage without its own preload cycle."""
+        plan = self.plans.get(model_id)
+        if plan is not None and plan.workload is not None:
+            self._end_cycle(plan)
 
     def on_park(self):
         """The offload object is parked (offload.park): the cycles of its models end here, measured; what other models take from them while

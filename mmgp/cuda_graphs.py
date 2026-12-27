@@ -364,7 +364,7 @@ def register_state(owner, name, tensors, holders=()):
             and len(previous_holders) == len(holders) and all(a is b for a, b in zip(previous_holders, holders))):
         return
     if previous is not None:
-        graphs.clear()
+        graphs.clear(f"registered state replaced ({name})")
     graphs.state[name], graphs.holders[name] = tensors, holders
     graphs.state_ids = {id(t) for state in graphs.state.values() for t in state}
     graphs.holder_ids = {id(h) for state in graphs.holders.values() for h in state}
@@ -385,7 +385,7 @@ def release_state(owner, name=None, drop_graphs=True):
     graphs.state_ids = {id(t) for state in graphs.state.values() for t in state}
     graphs.holder_ids = {id(h) for state in graphs.holders.values() for h in state}
     if drop_graphs:
-        graphs.clear()
+        graphs.clear(f"registered state released ({name})" if name is not None else "all registered state released")
 
 
 def held_like(shape, dtype, device):
@@ -985,11 +985,22 @@ def _adoptable(tensor, owner):
     # Another manager's static buffer (an output it returned) is never adopted: sharing its storage would keep that output retained,
     # and its graphs would be evicted and captured again at each of their calls.
     from . import allocator
-    static = _static_storages.get(_storage(tensor)) if tensor.is_cuda else None
-    return (type(tensor) is torch.Tensor and tensor.is_cuda and not tensor.requires_grad and tensor.storage_offset() == 0 and
-            torch._debug_has_internal_overlap(tensor) == 0 and tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size() and
-            (allocator.owns_tensor(tensor) or allocator.held_mapped(tensor) is not None)  # or a held buffer (its holder keeps it: never reused)
-            and (static is None or static._mm_graphs() is owner))
+    if type(tensor) is not torch.Tensor or not tensor.is_cuda or tensor.requires_grad:
+        return False
+    static = _static_storages.get(_storage(tensor))
+    if static is not None and static._mm_graphs() is not owner:
+        return False
+    # A dynamic StateRing packs disjoint planes (including scales) into a
+    # single held allocation. _buffer_alias preserves each plane's offset.
+    # The ring registers the allocation before parking and forget_storage
+    # evicts every alias before release. Ordinary views have no such owner.
+    if getattr(tensor, "_mm_state_ring", False) and tensor.is_contiguous() and tensor.numel():
+        mapped = allocator.held_mapped(tensor)
+        if mapped is not None:
+            return mapped
+    return (tensor.storage_offset() == 0 and torch._debug_has_internal_overlap(tensor) == 0
+            and tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
+            and (allocator.owns_tensor(tensor) or allocator.held_mapped(tensor) is not None))
 
 
 def _movable(leaf, static):
@@ -1906,13 +1917,13 @@ class BlockGraphs:
             from .allocator import debug
             debug.watch_graphs()
 
-    def clear(self):
+    def clear(self, reason="graph cache cleared"):
         if diagnostics.enabled:
             if getattr(self, "pool", None) is not None:
                 from .allocator import debug
                 debug.graph_pool(self.pool, self.name)
             for key in getattr(self, "entries", ()):
-                diagnostics.discarded(self, key, "graph cache cleared")
+                diagnostics.discarded(self, key, reason)
         # entries: key -> graph; keys: block -> its keys, least recently used first; static: buffers shared by the graphs
         self.entries, self.keys, self.static, self.pool = {}, {}, {}, None
         self.lora_plans, self.lora_host, self.lora_call = {}, set(), None
@@ -2145,6 +2156,8 @@ class BlockGraphs:
     def wrap(self, module, forward):
         def graphed_forward(*args, **kwargs):
             if _scope.depth == 0:
+                if diagnostics.enabled and not _recording_here():
+                    diagnostics.graph(self.name, module, "unscoped")
                 return forward(*args, **kwargs)
             return self.call(module, forward, args, kwargs)
         return graphed_forward
@@ -2347,6 +2360,8 @@ class BlockGraphs:
                                 probe = graph_launch.observe()
                             else:
                                 probe = _no_probe
+                            if diagnostics.enabled:
+                                diagnostics.graph(self.name, module, "warmups")
                             with probe as sample, blas if blas is not None else _no_probe:
                                 out, consumed = _execute_lifetimes(forward, args, kwargs, lifetimes, leaves)
                             if blas is not None:
@@ -2403,7 +2418,9 @@ class BlockGraphs:
                         if entry:
                             if diagnostics.enabled:
                                 diagnostics.created(self, module, key, keys, _KEY_PARTS, copied)
-                                if not copied:
+                                if copied:
+                                    diagnostics.graph(self.name, module, "late")
+                                else:
                                     self._explain_recording(module, key, entry, declaration, pattern, args, kwargs)
                             self.entries[key] = entry
                             entry.pass_key = _pass_of(module, leaves)
@@ -2703,7 +2720,13 @@ class BlockGraphs:
                         raise RuntimeError(f"{label}: output {i} must alias input {alias}")
             writable = {expected.positions[i] for i in expected.mutated}
             for index, (value, original) in enumerate(zip(copied, leaves)):
-                if index not in writable and isinstance(value, torch.Tensor) and not torch.equal(value, original):
+                if index in writable or not isinstance(value, torch.Tensor) or value is original:
+                    continue
+                # Packed cache bytes can represent NaNs in the enclosing
+                # floating dtype. Compare their exact bits, including padding.
+                if (value.shape != original.shape or value.dtype != original.dtype
+                        or not torch.equal(value.contiguous().reshape(-1).view(torch.uint8),
+                                           original.contiguous().reshape(-1).view(torch.uint8))):
                     raise RuntimeError(f"{label}: also mutated input {index}")
         outputs = [leaf.clone() if isinstance(leaf, torch.Tensor) else leaf for leaf in _flatten(out)[0]]
         state = []

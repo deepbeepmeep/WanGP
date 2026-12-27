@@ -15,7 +15,7 @@ from typing import Any
 
 from shared.mcp.plugin_toolbox import media_entries
 
-from . import media, production as model
+from . import media, production as model, templates
 
 TASKS = ("plan", "shoot", "continue", "message", "reshoot", "assemble", "review", "resume")
 KIND_SKILLS = {"music_video": "wangp://skills/music-video", "short_film": "wangp://skills/edited-film", "trailer": "wangp://skills/edited-film",
@@ -265,7 +265,9 @@ class Director:
             method = method_key(doc["brief"]["kind"])
             if doc["director"].get("method", "") != method and resumed:
                 prompt += "\n\nThe Showrunner method changed since your last task in this production: read wangp://skills/showrunner/directing" + (" and wangp://skills/showrunner/remaking" if doc["brief"]["kind"] == "remake" else "") + " again before you act."
-            job = self.host.run_director(prompt, session_dir=production.folder / "session", workspace=workspace, title=doc["title"], instructions=INSTRUCTIONS)
+            required = templates.required_models(doc, self.host.template_catalog(templates.named(doc)))
+            job = self.host.run_director(prompt, session_dir=production.folder / "session", workspace=workspace, title=doc["title"],
+                                         instructions=INSTRUCTIONS, required_models=required)
             self._jobs[production_id] = job
             self._pausing.pop(production_id, None)
             self._tools[production_id] = set()

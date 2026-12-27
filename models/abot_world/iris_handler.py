@@ -45,7 +45,7 @@ Use the keyboard to explore, or add movement and event instructions to the scene
 
 ### VAE decoding and visual memory
 
-The Wan 2.2 VAE turns each generated block into visible frames. Its decoder keeps a short history so motion continues smoothly across blocks. The **VAE Decoding Between Moves** setting controls where that history lives and whether to compress it. **New World Memory Window** controls how far back Iris can look when generating a move. That separate transformer cache uses Q8 in system RAM. Choose its default 21 latent frames or the experimental 42 when creating the world.
+The Wan 2.2 VAE turns each generated block into visible frames. Its decoder keeps a short history so motion continues smoothly across blocks. The **VAE Decoding Between Moves** setting controls where that history lives and whether to compress it. **New World Memory Window** controls how far back Iris can look when generating a move. That separate transformer cache uses Q8. With dynamic preload and the VMM allocator, MMGP keeps as much of it in VRAM as fits and streams the rest from system RAM. Other configurations stream the cache from system RAM. Choose its default 21 latent frames or the experimental 42 when creating the world.
 
 **Auto [Recommended]** checks the available GPU memory (VRAM), the memory profile and the decode tile size. It first tries exact history in VRAM, then Q8 in VRAM between moves, then Q8 in VRAM at every layer. When GPU history leaves too little room for decoding or the next move, Auto streams Q8 from system RAM if the decoding workspace fits. With tighter VRAM it streams exact history, which needs more system RAM but avoids the temporary Q8 buffers.
 
@@ -113,7 +113,7 @@ class family_handler:
     @staticmethod
     def query_model_def(base_model_type, model_def):
         return {
-            "device_explicit": True, "world_outputs": True, "accelerated": "native", "dtype": "bf16",
+            "device_explicit": True, "cuda_graphs": ["transformer"], "world_outputs": True, "accelerated": "native", "dtype": "bf16",
             "fps": FPS, "vae_block_size": 32, "frames_minimum": 13, "frames_steps": CHUNK,
             "frames_selection_maximum": 1441, "sliding_window": False, "image_prompt_types_allowed": "TS",
             "no_negative_prompt": True, "guidance_max_phases": 0, "inference_steps": False,
@@ -143,7 +143,7 @@ class family_handler:
         window = manifest["window"]
         return {"controls": CONTROLS, "queue_moves": True, "start_setting": VAE_SETTING,
                 "seconds": [(n * CHUNK / FPS, f"{n * CHUNK / FPS:g} s", n * CHUNK // LATENT_STRIDE) for n in (1, 2, 4)],
-                "steps": [(4, "4 Steps")], "memory": [(window, f"{window * LATENT_STRIDE / FPS:g}", "Q8 cache in RAM")],
+                "steps": [(4, "4 Steps")], "memory": [(window, f"{window * LATENT_STRIDE / FPS:g}", "Q8 visual memory")],
                 "memory_title": "How much recent video Iris remembers. The window is set when the world is created.",
                 "defaults": {"seconds": CHUNK / FPS, "steps": 4, "memory": window},
                 "task": {"image_prompt_type": "T", "video_length": 13, "num_inference_steps": 4,

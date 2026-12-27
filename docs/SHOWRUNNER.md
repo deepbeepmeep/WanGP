@@ -149,6 +149,9 @@ The **Cast** page holds the people, recurring things and places of the productio
   models this production uses and says how many of the member's shots can use it; the other shots are made without it. Shots already
   made do not change: **Render again** or **Fix…** uses it. Turned off in Settings, no shot uses a LoRA from its card.
 
+Plugins can add their own buttons to these cards, for example to open a place in a tool that builds sets and send views of it back. A
+plugin's button opens its page in a new browser tab.
+
 Every shot that shows a cast member is generated from that member's reference picture, so faces, hair and clothes stay the same over
 dozens of shots. Dropping a photo anywhere on the Cast page adds a new member.
 
@@ -382,6 +385,10 @@ spoken line.
   as Default models does, under their categories, and marks the brief's choice.
 - **Default models**, at the top of every page, sets what new productions start with. A production keeps its own choices once created;
   change them in its brief.
+
+While online, Showrunner can download the models for a production's templates and individual shot choices when needed, even if
+[Allow Model Downloads](DEEPY.md#allow-model-downloads) is set to **No Downloads**. This includes **Render now**.
+Offline, every required file must already be installed.
 
 ### Your prompt rules for a model
 

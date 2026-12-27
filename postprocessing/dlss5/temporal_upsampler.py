@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from postprocessing import spatial_upsamplers as spatial_api
 from postprocessing import temporal_upsamplers as api
-from .runtime import DLSSG_LINUX, FrameGenerationStream, dlssg_capabilities, frame_generate, is_rtx_50_series, release_flow_model, unavailable_reason
+from .runtime import DLSSG_LINUX, FrameGenerationStream, dlssg_capabilities, frame_generate, is_rtx_50_series, release_flow_model, stream_motion, unavailable_reason
 from .spatial_upsampler import DLSS5SpatialUpsampler
 
 
@@ -107,7 +107,7 @@ class DLSSGTemporalUpsampler(api.SimpleScaleSuffixMixin):
         error = self.validate_upsampling(temporal_upsampling)
         if error:
             raise RuntimeError(error)
-        return FrameGenerationStream(width, height, fps, int(self.split_value(temporal_upsampling)[1]), motion_vector=self.config()["motion_vector"])
+        return FrameGenerationStream(width, height, fps, int(self.split_value(temporal_upsampling)[1]), motion_vector=stream_motion(self.config(), parameter_values))
 
     def release_vram(self):
         release_flow_model()

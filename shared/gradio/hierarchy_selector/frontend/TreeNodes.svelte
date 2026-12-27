@@ -1,4 +1,7 @@
 <script>
+	import ItemHelp from "./ItemHelp.svelte";
+
+	export let closePanel;
 	export let folders = [];
 	export let items = [];
 	export let depth = 0;
@@ -28,7 +31,9 @@
 	{@const selected = folderValue !== "" && value.includes(folderValue)}
 	<div
 		class="hierarchy-row hierarchy-folder"
-		class:hierarchy-row-check={checkboxes}
+		class:hierarchy-section={folder.section}
+		class:hierarchy-row-check={checkboxes && !folder.section}
+		aria-expanded={expanded.has(path)}
 		class:hierarchy-folder-selected={selected}
 		style:padding-left={`${depth * 18 + 6}px`}
 		role="button"
@@ -45,28 +50,30 @@
 		<svg class="hierarchy-twist" class:hierarchy-twist-open={expanded.has(path)} viewBox="0 0 16 16" aria-hidden="true">
 			<path d="M6 4.5L10 8l-4 3.5" />
 		</svg>
-		{#if checkboxes && folderValue === ""}
-			<span></span>
-		{:else if checkboxes}
-			<button
-				type="button"
-				class="hierarchy-check"
-				class:hierarchy-check-on={selected}
-				class:hierarchy-check-covered={covered && !selected}
-				aria-pressed={selected}
-				aria-disabled={covered && !selected}
-				aria-label={`Select all of ${folderLabel(folder)}`}
-				title={covered && !selected ? "Included by a selected folder" : `Select all of ${folderLabel(folder)}`}
-				on:click|stopPropagation={() => toggleFolderSelection(folder, covered)}
-				on:keydown|stopPropagation={() => {}}
-			>
-				<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.3l3 3 6-6.6" /></svg>
-			</button>
+		{#if !folder.section}
+			{#if checkboxes && folderValue === ""}
+				<span></span>
+			{:else if checkboxes}
+				<button
+					type="button"
+					class="hierarchy-check"
+					class:hierarchy-check-on={selected}
+					class:hierarchy-check-covered={covered && !selected}
+					aria-pressed={selected}
+					aria-disabled={covered && !selected}
+					aria-label={`Select all of ${folderLabel(folder)}`}
+					title={covered && !selected ? "Included by a selected folder" : `Select all of ${folderLabel(folder)}`}
+					on:click|stopPropagation={() => toggleFolderSelection(folder, covered)}
+					on:keydown|stopPropagation={() => {}}
+				>
+					<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.3l3 3 6-6.6" /></svg>
+				</button>
+			{/if}
+			<svg class="hierarchy-icon hierarchy-folder-icon" viewBox="0 0 20 20" aria-hidden="true">
+				<path d="M2.75 6.25h5.4l1.55 1.7h7.55c.55 0 1 .45 1 1v6.3c0 .55-.45 1-1 1H2.75c-.55 0-1-.45-1-1v-8c0-.55.45-1 1-1Z" />
+				<path d="M2.25 7.95V5.6c0-.55.45-1 1-1h4.5l1.35 1.65" />
+			</svg>
 		{/if}
-		<svg class="hierarchy-icon hierarchy-folder-icon" viewBox="0 0 20 20" aria-hidden="true">
-			<path d="M2.75 6.25h5.4l1.55 1.7h7.55c.55 0 1 .45 1 1v6.3c0 .55-.45 1-1 1H2.75c-.55 0-1-.45-1-1v-8c0-.55.45-1 1-1Z" />
-			<path d="M2.25 7.95V5.6c0-.55.45-1 1-1h4.5l1.35 1.65" />
-		</svg>
 		<span class="hierarchy-name">{folderLabel(folder)}</span>
 	</div>
 	{#if expanded.has(path)}
@@ -84,6 +91,7 @@
 			{valueForItem}
 			{valueForFolder}
 			{labelForItem}
+			{closePanel}
 		/>
 	{/if}
 {/each}
@@ -100,6 +108,7 @@
 		role="button"
 		tabindex="0"
 		aria-pressed={selected}
+		aria-label={labelForItem(item)}
 		on:click={() => toggleItem(item, covered)}
 		on:keydown={(event) => {
 			if (event.key === "Enter" || event.key === " ") {
@@ -118,7 +127,10 @@
 			<path d="M5.25 2.75h6.05L15.75 7.2v10.05H5.25V2.75Z" />
 			<path d="M11.25 2.95V7.3h4.3" />
 		</svg>
-		<span class="hierarchy-name">{labelForItem(item)}</span>
+		<span class="hierarchy-name">
+			<span>{labelForItem(item)}</span>
+			{#if item.help_id}<ItemHelp popup={item.help_id} name={labelForItem(item)} {closePanel} />{/if}
+		</span>
 	</div>
 {/each}
 
@@ -151,6 +163,19 @@
 		cursor: pointer;
 		font-style: italic;
 		font-weight: 400;
+	}
+
+	.hierarchy-section {
+		grid-template-columns: 16px minmax(0, 1fr);
+		min-height: 34px;
+		font-style: normal;
+		font-weight: 600;
+		color: var(--studio-label, var(--body-text-color));
+		background: var(--background-fill-secondary);
+	}
+
+	.hierarchy-section:hover {
+		background: var(--studio-soft, var(--border-color-primary));
 	}
 
 	.hierarchy-twist {

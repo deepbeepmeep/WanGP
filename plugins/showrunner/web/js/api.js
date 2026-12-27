@@ -65,6 +65,7 @@ export const api = {
   settings: () => call('GET', 'settings'),
   conversation: (id, after) => call('GET', `productions/${id}/conversation?after=${after}`),
   saveSettings: settings => call('POST', 'settings', settings),
+  cardButtons: () => call('GET', 'card-buttons'),
   castLoras: id => call('GET', `productions/${id}/loras`),
   castSources: id => call('GET', `productions/${id}/cast-sources`),
   cleanupPreview: id => call('GET', `productions/${id}/cleanup`),

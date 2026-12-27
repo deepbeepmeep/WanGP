@@ -60,8 +60,9 @@ PRIME_SYSTEM_PROMPT = "".join(_sections).replace(_PRIME_ONLY, "")
 GENERATION_SKILL_URI = "wangp://skills/media-generation"
 PRIME_GENERATION_GUIDE = "\n\n".join(s.strip().replace(_PRIME_ONLY, "") for s in _sections[1::2])
 PRIME_CHAT_PROMPT = re.sub(r"\n{3,}", "\n\n", "".join(_sections[::2]).replace(_PRIME_ONLY, "")).strip() + (
-    f'\n\nBefore choosing a model or template, generating, editing or postprocessing media, call mcp_resource(uri="{GENERATION_SKILL_URI}") '
+    f'\n\nBefore writing or enhancing a media prompt, choosing a model or template, generating, editing or postprocessing media, call mcp_resource(uri="{GENERATION_SKILL_URI}") '
     'alone unless already in context. Wait for its result and follow next_call until complete. '
+    'For a prompt alone, read prompt_infos for the selected model before drafting. '
     'Call the listed functions such as wangp_templates and wangp_generate directly, never as wangp_toolbox actions. '
     "Ordinary chat and the plugin's own live controls need no skill."
 )

@@ -5,7 +5,7 @@
     const nativeTabs = () => root().querySelector('.wangp-native-app-tabs');
     const catalogKey = 'wangp.appDiscovery.catalog:' + (window.WanGPAppLaunch?.base || new URL(window.gradio_config?.root || '/', location.href).pathname.replace(/\/?$/, '/'));
     let current = 'media_gen', opener;
-    let christmasMode;
+    let christmasMode, downloadMode;
     function send(id, data) {
         const input = root().querySelector('#' + id + ' textarea, #' + id + ' input');
         if (!input) return; // A window focus can arrive before Gradio mounts the controls.
@@ -60,9 +60,21 @@
         if (hiddenTargets.has(current)) more.setAttribute('aria-current', 'page');
         else more.removeAttribute('aria-current');
     }
+    function renderDownloadMode() {
+        const toggle = host()?.querySelector('.app-bar-offline');
+        if (!toggle || !downloadMode) return;
+        const {visible, offline, locked} = downloadMode;
+        toggle.hidden = !visible;
+        toggle.disabled = locked;
+        toggle.setAttribute('aria-checked', String(offline));
+        toggle.querySelector('span').textContent = offline ? 'Offline' : 'Online';
+        toggle.title = locked ? 'WanGP started offline. Restart without --offline or HF_HUB_OFFLINE to allow downloads.'
+                              : (offline ? 'Allow downloads' : 'Block new downloads') + ' for all windows';
+    }
     function sync() {
         const shell = host(), native = nativeTabs();
         if (!shell?.querySelector('.app-bar')) return;
+        renderDownloadMode();
         const active = native?.querySelector(':scope > .tab-wrapper button[data-tab-id][aria-selected="true"]');
         if (!active) { layout(); return; }
         native.querySelector(':scope > .tab-wrapper').setAttribute('aria-hidden', 'true');
@@ -91,6 +103,12 @@
         root().querySelectorAll('.wangp-addon-web-view iframe[src*="/publications/"]').forEach(frame => frame.contentWindow?.postMessage(message, location.origin));
     }
     window.WanGPAppBar = {
+        downloadMode(mode) {
+            downloadMode = mode;
+            document.documentElement.classList.toggle('wangp-offline', mode.offline);
+            renderDownloadMode();
+            layout();
+        },
         christmas(mode) {
             if (christmasMode === mode) return;
             christmasMode = mode;
@@ -184,6 +202,10 @@
         if (button?.dataset.appInfo) { intro(button.dataset.appInfo, button, false); return; }
         const route = button?.dataset.appRoute;
         if (route) { window.WanGPAppBar.navigate(route); return; }
+        if (button?.classList.contains('app-bar-offline')) {
+            send('wangp_app_offline', {offline: !downloadMode.offline});
+            return;
+        }
         if (button?.classList.contains('app-bar-more')) {
             const menu = host().querySelector('.app-bar-menu');
             menu.hidden = !menu.hidden;

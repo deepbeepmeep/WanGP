@@ -189,7 +189,17 @@ Recorded videos do not contain the depth and motion information normally supplie
 Open **Config > Extensions > Spatial Upsamplers / Visual Refiners** to configure both DLSS 5 paths:
 
 - **DLSS 5 Depth Resolution Precision**: `Full Res`, `Half Res` (default), or `Quarter Res`. Lower resolutions reduce depth-estimation time and memory use, at a possible cost to fine depth detail. Models that run DLSS 5 on the video they stream live (Vidu S3, Soulmancer) estimate no depth: this keeps their video in real time and their VRAM free, and changes their pictures only along the edges of moving outlines.
-- **DLSS 5 Motion Vector**: `Original` (default, faster) or `RAFT` (slower, generally better quality). This choice applies to both Neural Rendering and Frame Generation.
+- **DLSS 5 Motion Vector** controls both Neural Rendering and Frame Generation. **Automatic** uses Fast DIS when both stages run on a live camera. The smaller motion grid preserves model and output resolution but can miss fine movement. Files, audio-led streams and single-stage camera edits keep the original estimator. Choose **Standard DIS** to use that estimator everywhere or **RAFT** to favor quality.
+
+### Camera edits
+
+**Configuration → General → Camera Anti-Flicker** applies to all realtime editors, including the camera preview. **Disabled** (the default) can help a 30 fps webcam that drops to 25 fps under indoor lighting. If you see flicker or horizontal bands, choose **50 Hz** or **60 Hz** to match the local power supply. **Device Default** leaves the camera's own setting in place. Saving applies the choice to open cameras. WanGP restores the previous value when it releases the camera. This control requires a compatible Windows or Linux camera and leaves auto exposure, low-light compensation and video files alone.
+
+WearAct, Loxi Edit and Vidu Edit share camera timing, preview and recording. **Misc. → Override Frames Per Second → Control Video fps** follows the camera's measured delivery rate. A camera that advertises 30 fps but supplies 25 can produce about 50 fps with 2× frame generation. Selecting **30** explicitly keeps a 30 fps sampling target and can repeat camera frames. Slower edits sample evenly across the time available.
+
+The editor estimates delivery from the last 9 to 13 arrivals and updates the sampling interval between edits without reopening the camera. The recording uses the resulting frame times. If the camera returns to its negotiated rate, the editor follows it back up.
+
+**Smooth Playback** spaces generated frames over each update. **Latest Frame per Update** shows only its newest preview frame. Both modes record every generated frame. **Live Stats** measures capture to server transmission. Network transit and display time come afterwards.
 
 The Postprocessing, Late Postprocessing, and Media Flow controls expose **DLSS 5 NR Intensity** from `0.0` through `2.0`, with a default of `1.0`.
 

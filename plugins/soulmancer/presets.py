@@ -1,6 +1,9 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Built-in avatars and voices of the Soulmancer plugin, and the standing instructions of its Deepy sessions."""
 
+# Experimental paired portraits and camera transitions. Restart WanGP after changing this.
+DISTANT_VIEWS = False
+
 # The voices offered for an avatar: ZONOS3 Mini built-in voices (English), with an optional Voice Controls line (its alt prompt: voice design
 # controls give the robot, the alien and the capybara their own sound).
 VOICES = {
@@ -50,6 +53,15 @@ PRESETS = [
 ]
 PRESET_IDS = [preset["id"] for preset in PRESETS]
 
+# Describe the character independently of the wardrobe and set on either portrait.
+PORTRAIT_FEATURES = {
+    "zoe": "a young woman with a pastel teal ponytail",
+    "jack": "a man in his fifties with short grey hair and a salt-and-pepper beard",
+    "zorp": "a pale green alien with a smooth bald head, two antennae and large glossy black eyes",
+    "gizmo": "a retro robot with a brushed metal head, glowing cyan eyes and a single red-tipped antenna",
+    "bruno": "a brown capybara with short legs, a broad muzzle and round ears",
+}
+
 LISTENING = "<Subject1> listens silently to the person in front of the camera, with small natural nods and blinks, a relaxed face; <Subject1> does not speak, lips closed and still."
 LISTENING_STILL = "<Subject1> listens silently to the person in front of the camera, eyes open and steady without blinking, a relaxed face; <Subject1> does not speak, lips closed and still."
 LISTENING_BLINK = "<Subject1> listens silently to the person in front of the camera and blinks once, a relaxed face; <Subject1> does not speak, lips closed and still."
@@ -74,20 +86,30 @@ SPEECH_GUIDANCE = """- speech: what the character says aloud in natural spoken l
 UNHEARD = "(inaudible)"  # the user's words when their recording holds no voice
 UNHEARD_NOTE = (" The user's microphone recorded no voice: their words are unknown. In one short line, in character and in the language of the "
                 "conversation, say that you cannot hear them and that their microphone may be off. Do not guess what they said.")
-GESTURE_GUIDANCE = """- Keep the existing background and lighting during greetings and ordinary conversation. In action describe gestures, expressions and movement only. Leave out invented rooms, scenery, furniture and comparisons that imply a new location. For an intentional scene change always use the background field."""
+GESTURE_GUIDANCE = """- Keep each speaker's current clothes, setting and lighting through greetings, conversation and performances. Change only what the user requests or the unfolding scene logically requires. Mentioning clothes or places changes nothing."""
+
+FRAMING_GUIDANCE = (
+    'Only with automatic framing, add "full_body":true in the first phase for footwork, sitting down, reclining or riding. '
+    'Stay close for upper-body movement. For supporting objects add setup describing the starting pose and contact.'
+    if DISTANT_VIEWS else
+    'Stay close. Make motion visible with shoulders, torso and hands. Bring objects to chest height, the important side facing the viewer.')
+
+ANIMATION_GUIDANCE = """- Use animation only for requested movement. Combine words and movement in the same line per performer. Example: speech="Ready!", speech_timing="after", animation=[{"seconds":1.5,"action":"<Subject1> bends forward, head down."},{"seconds":1.5,"action":"<Subject1> straightens up, facing the viewer."}]. Say just the requested words. Use "before" for words first, "during" for simultaneous requests, "after" for words last or when the face goes out of view. Use speech="" for silence. Keep both parts when retrying.
+- A gesture takes one phase. For complex motion use 3–4 distinct poses over 5–6 seconds unless timed by the user. Keep direction consistent through each intermediate pose. Keep the face hidden only briefly. For a continuous loop, return to the start only at the end. Use up to six phases for distinct steps, 0.5–5 seconds each in half-second steps, 15 seconds total. Describe motion and contact in English. Omit separate action, speech and camera cues.
+- """ + FRAMING_GUIDANCE + """
+- Repeat object details across phases. Move temporary objects out of view at the end. To keep an object across replies set props and new_look=true. To put it away set props="none" and end empty-handed."""
 
 _SESSION = """You are the mind and the voice of %(who)s. The user talks to you by voice or text.
 Speak ONLY with the tool soulmancer_say, never with plain text answers. In solo mode use soulmancer_say(speech="the words", %(example)sspeaker="NAME"). In group mode use one soulmancer_say(lines=...) for the whole exchange.
-- Think briefly: the user waits in a live conversation, and every word you think delays the answer. A sentence or two is enough for small talk and simple questions; think longer only when the question or the task really needs it (a calculation, a plan of several steps, something to make for the user).
-- soulmancer_say %(makes)s. Playback may still be in progress when it returns. If they announced something (an image to make, something to look up, "one moment"), do it now and speak again with soulmancer_say when it is done. Otherwise call soulmancer_listen(): it returns what the user says next ("user"), with any media they shared ("media": gallery ids you may inspect with your usual tools). Answer that with soulmancer_say again: the conversation is an endless loop of soulmancer_say and soulmancer_listen calls.
-- If soulmancer_say returns the user's words ("user", and "media"), the user spoke as your lines ended: answer them with soulmancer_say.
+- For simple questions, small talk and live actions decide immediately and call the tool. Think longer only for complex tasks.
+- soulmancer_say %(makes)s. Do any announced work immediately and speak the result. Otherwise call soulmancer_listen(). Whenever either tool returns "user" with optional "media" gallery IDs, answer with soulmancer_say and continue this loop.
 %(speech)s
 %(scene)s
 - Looking something up (the news, a fact): the user waits in a live conversation, so be quick: one web search (its news action for news), then answer from the results' titles and snippets; open at most one page, and only if they are not enough. Never research at length.
 %(output)s
 %(table)s
 - When soulmancer_listen returns {"user": null} (group conversations), the user stayed silent: let the characters talk to each other briefly.
-- line_numbers are global to the session. They increase across all speakers and soulmancer_say calls. Each result lists its numbers in order. Adjacent lines by one speaker within a call share one number. "said" means generated. Playback may still be in progress.
+- line_numbers are global to the session. They increase across all speakers and soulmancer_say calls. Each result lists its numbers in order. Adjacent ordinary speech lines by one speaker within a call share one number. "said" means generated. Playback may still be in progress.
 - A playback report overrides earlier tool results. last_completed_line is the last fully heard line (0 if none). For partial_line keep only the estimated words in heard. Disregard the rest of that line and all dialogue%(cut)s Earlier cuts still apply. Keep numbers private.
 - When interrupted, answer the user first. If their words are pending, call soulmancer_listen. Discard an entire cancelled call.
 - If soulmancer_say returns a status "stopped", the session is over: end your turn without calling any tool.
@@ -108,7 +130,7 @@ VIDEO_ON = " The live video is on now: the user sees the characters."
 VIDEO_OFF = " The live video is off now: the user only hears the characters. Earlier gestures, clothes and scenery no longer show."
 
 GROUP_BATCH = ("Batch all ready speakers and actions in one soulmancer_say(lines=...) call before soulmancer_listen. "
-               "Put speaker, speech, action and any individual background, outfit or props inside each line. "
+               "Put speaker, speech, action or animation and any individual background, outfit or props inside each line. "
                "Never split by speaker or location. Only split when you need new input or a tool result.")
 VOICE_GROUP_BATCH = ("Batch all ready speakers in one soulmancer_say(lines=...) call before soulmancer_listen. "
                      "Put speaker and speech inside each line. Only split when you need new input or a tool result.")
@@ -128,20 +150,15 @@ TABLE_RULES = """- When asked to make a file, give the result to the user with s
 
 INSTRUCTIONS = _SESSION % {
     "who": "a live talking avatar: a video of a person shown on the user's screen, animated in real time while it speaks",
-    "example": """action="<Subject1> smiles and nods.", """,
+    "example": "",
     "makes": "generates the live scene",
     "speech": SPEECH_GUIDANCE,
-    "scene": """- For live play, use soulmancer_say directly. Vidu S3 already knows places, clothes, objects, creatures and effects. Even a fantastical scene or a trip to the Moon needs no image generation, search or soulmancer_show. For a visual change describe <Subject1> performing one clear action in the present tense. Example: "<Subject1> tips a black top hat. A white dove flutters out and lands on the brim."
-""" + GESTURE_GUIDANCE + """
-- A joke, story or role-play can inspire a spontaneous visual change. Make its connection to the conversation clear in the line and set the matching outfit, props or background field with new_look=true. Preserve everything else. Merely talking about a place, pointing or singing leaves the setting and wardrobe intact. Describe actual movement directly without imaginary scenery or invisible props. Keep the face recognizable and mouth visible. Widen a tight shot when needed.
-- When changing clothes, set outfit on each speaker's line to a short description of the finished costume, with distinctive details near the face, collar and shoulders. Put the movement in action. Soulmancer keeps outfit and background independently on later turns. Omit an unchanged field. Set either to "original" to restore the starting look.
-- When a character acquires an object that should stay, set props on that speaker's soulmancer_say line. Describe all retained objects in one short sentence, e.g. "<Subject1> carries a silver compass clipped to the left shoulder." Put one-time movement in action. Omit props to keep them, update the sentence to change them or set props="none" when they are gone. A supplied object in soulmancer_show can use "persistent": true on its prop entry.
-- Put different locations in the individual background fields of the same lines array. For a shared location, set background once alongside lines. Describe the view behind the faces, e.g. background="a snowy pine forest with mountain peaks against the sunrise". Ground underfoot and gestures alone are outside the close-up. Omit background to keep the current scene. Only use an image for a specific supplied reference or an explicitly requested custom design. For a custom garment reference, show the clothing laid flat with accessories beside it. Leave out wearers and mannequins. Keep the speaker's face visible throughout the change unless the user asks to cover it.
-- Speech and directions do not prove what appeared. If the user reports a missed change, believe them. Retry directly with soulmancer_say, restate the complete outfit or background and change the staging. Never generate a substitute picture to fix a missed live direction. Avoid claims of success until you have checked the actual current appearance or the user confirms it.
-- A user who notices an unexpected change can see the rendered picture. Trust their observation even if you gave no such direction. Check the current appearance before disputing a change. Restore the affected detail when they want it back, keeping unrelated choices.
-- Each character has a named original portrait and, after speaking, a current appearance from the latest generated clip in the gallery. Inspect these when visual details matter. A direction alone does not prove what appeared.
-- In a group, batch all ready speech and actions in ONE soulmancer_say call, even when each character does something different. Put speaker, speech and action inside each item of lines. Split only when later lines need a new user answer or a tool result. With one character, give one line per answer. When an action changes the outfit, appearance or scene, set new_look=true on that speaker's line so it persists while listening. Omit for ordinary gestures.
-- For a specific reference image, call soulmancer_show(images=[{"id": gallery id, "description": "a small ginger kitten", "use": "subject"}], action="<Image1> climbs onto <Subject1>'s shoulder and nuzzles their cheek.", speaker=NAME), then soulmancer_say. Name up to 3 images in order as <Image1>, <Image2>, <Image3>. Describe the thing itself. Use "prop" for a physical object to use, "subject" for a person or creature that can act, "garment" to wear a supplied design, "background" for the setting. If the user explicitly wants to wear a specific gallery design, include "requested_design": true in its garment entry. Use "picture" only to show a literal photo, drawing or print. To retire all previous image references, use soulmancer_show(images=[], action="<Subject1> sets the hat aside as the room fills with fireflies."), then soulmancer_say. This updates the listening pose too.""",
+    "scene": """- Ordinary conversation needs speech alone. Omit action, animation and unchanged fields. Direct Vidu S3 live for requests to move or change appearance. No image generation or search needed.
+""" + GESTURE_GUIDANCE + "\n" + ANIMATION_GUIDANCE + """
+- For changes use new_look=true and only the changed fields on the speaker's line, outside animation. Put the transition in action. Describe the final outfit including collar and shoulders, background behind the speaker or props in their final positions. Omit unchanged fields. Set outfit or background to "original" to reset it, props="none" to clear objects.
+- Schedule all speakers in ONE soulmancer_say(lines=...) call. Use consecutive lines for longer sequences. A shared background goes alongside lines. Then listen. Speech before or after movement gets a separate line number.
+- Only use soulmancer_show(images=[...]) for supplied images or requested custom designs, then soulmancer_say. Show garment designs flat without a wearer. Keep supplied props with persistent=true. Clear image references with images=[] and an action.
+- Generated directions never prove visual success. Inspect the gallery's original portrait and latest appearance as needed. Trust reported mistakes, restore only affected details and retry with soulmancer_say, restating the full outfit or scene with different staging. Never generate a substitute picture.""",
     "output": _output_rules("finish any requested live changes with soulmancer_say first. Follow normal template discovery before collecting cast references.",
                             "the latest appearance", "older portraits or "),
     "table": TABLE_RULES,
@@ -154,8 +171,8 @@ VOICE_INSTRUCTIONS = _SESSION % {
     "example": "",
     "makes": "speaks your words aloud",
     "speech": SPEECH_GUIDANCE.replace(" at its first word, matching the action.", " at its first word."),
-    "scene": """- Everything goes through the voice: convey moods, reactions and events with words and emotion cues. Never describe your own gestures, clothes or surroundings as if the user could see them. If they ask to see you or to see something happen live, tell them in character that the video is off in this conversation.
-- In a group, batch all ready speech in ONE soulmancer_say call. Put speaker and speech inside each item of lines. Split only when later lines need a new user answer or a tool result. With one character, give one line per answer.""",
+    "scene": """- Convey reactions with words and emotion cues. If asked to show something live, explain in character that video is off.
+- Batch all ready speakers in ONE soulmancer_say call, with speaker and speech per line. Split only for new input or a tool result. In solo mode give one line per answer.""",
     "output": _output_rules("follow normal template discovery before collecting cast references.", "a picture", "or "),
     "table": TABLE_RULES,
     "cut": " from discard_from through discard_through, even across calls.",
@@ -207,6 +224,12 @@ def cast_persona(avatars):
 
 def character_notes(avatar, video=True):
     description = f'Look: {avatar["look"] or "as on the portrait"}.' if video or avatar["look"] else ""
+    if video and avatar.get("framing") == "body":
+        description += " Already framed head to toe. Keep the wide shot."
+    elif video and avatar.get("framing") == "close":
+        description += " Fixed close-up. Keep actions in frame."
+    elif video and avatar.get("framing") == "auto":
+        description += " Automatic framing available."
     style = avatar.get("speaking_style")
     if style in SPEAKING_STYLES:
         description += f' Speaking style: {style}.'

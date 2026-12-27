@@ -209,6 +209,10 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
     def set_prompt_rules(request: PromptRules):
         return showrunner.set_prompt_rules(request.template, request.text)
 
+    @app.get("/api/card-buttons")
+    def card_buttons():
+        return showrunner.host.card_buttons()
+
     @app.get("/api/settings")
     def settings():
         return showrunner.host.settings()

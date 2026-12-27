@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import gc
 import glob
 import json
@@ -1073,13 +1074,16 @@ def _generate_messages(
     raise RuntimeError("Qwen3.5 prompt enhancer text runtime is not configured with an available decode engine.")
 
 
+frequent_handoff = contextvars.ContextVar("frequent_handoff", default=False)
+
+
 def _suspend_prompt_enhancer_text_runtime(self):
     # model.unload: the engine stays with its graphs and gives its VRAM back (engine.suspend), resumed at the next request
     engine = getattr(self, "_prompt_enhancer_vllm_engine", None)
     if engine is not None:
         engine.suspend()
     _release_linear_state_staging(self)
-    _release_text_runtime_caches()
+    _release_text_runtime_caches(collect=not frequent_handoff.get())
 
 
 def _unload_prompt_enhancer_text_runtime(self):
@@ -1102,13 +1106,14 @@ def _release_linear_state_staging(model):
         staging.release()
 
 
-def _release_text_runtime_caches():
+def _release_text_runtime_caches(*, collect=True):
     try:
         clear_qwen35_runtime_caches()
     except Exception:
         pass
     reset_context()
-    gc.collect()
+    if collect:
+        gc.collect()
     if torch.cuda.is_available():
         try:
             torch.cuda.synchronize()

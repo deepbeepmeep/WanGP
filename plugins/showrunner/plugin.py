@@ -98,8 +98,9 @@ class WanGPHost:
         """The turn of renders made without the showrunner: after the showrunners at work in other productions, in order with them, never beside Deepy's model."""
         return self._client().turn(cancelled)
 
-    def run_director(self, prompt: str, *, session_dir: Path, workspace: str, title: str, instructions: str = ""):
-        return self._client().run(prompt, session_dir=session_dir, workspace=workspace, title=title[:120], instructions=instructions, chat_events=True)
+    def run_director(self, prompt: str, *, session_dir: Path, workspace: str, title: str, required_models, instructions: str = ""):
+        return self._client().run(prompt, session_dir=session_dir, workspace=workspace, title=title[:120], instructions=instructions,
+                                  required_models=required_models, chat_events=True)
 
     def forget_director_session(self, session_dir: Path, keep_in: Path) -> None:
         """The showrunner's next task starts a new conversation: Deepy lets go of the old one, which moves to keep_in."""
@@ -148,7 +149,9 @@ class WanGPHost:
         return [(word["word"], word["start"], word["end"]) for segment in payload["segments"] for word in segment.get("words", []) if word["start"] is not None and word["end"] is not None]
 
     def submit_generation(self, settings: dict, workspace: str, on_progress=None):
-        session = self._client().web_session(workspace)
+        from shared.deepy.model_downloads import template_models
+        required = template_models(settings["template"]) if settings.get("template") else {settings["model_type"]}
+        session = self._client().web_session(workspace, required_models=required)
         return session.submit_task(self.expand_template(settings, session), callbacks=_Progress(on_progress))
 
     def expand_template(self, settings: dict, session=None) -> dict:
@@ -286,6 +289,10 @@ class WanGPHost:
         from shared import resolutions
         return resolutions.align_resolution_value(resolution, (self.plugin.get_model_def(entry["model_type"]) or {}).get("vae_block_size", 16))
 
+    def card_buttons(self) -> list[dict]:
+        """The buttons other plugins add to the cast cards."""
+        return list(self.plugin.card_buttons.values())
+
     def settings(self) -> dict:
         """Showrunner's own settings (its Settings screen), for every production."""
         config = self.plugin.config()
@@ -338,6 +345,7 @@ class ShowrunnerPlugin(WAN2GPPlugin):
         self.description = "Productions directed by Deepy: music videos, films, ads and stories, defined and reviewed shot by shot."
         self._showrunner = None
         self._lock = threading.Lock()
+        self.card_buttons = {}  # other plugins' buttons on the cast cards, by plugin and label (plugin_api.py)
 
     def setup_ui(self):
         self.register_workspace_provider(self.owns_workspace, self.prepare_workspace_delete, legacy_title=self.legacy_workspace_title)
@@ -418,6 +426,10 @@ class ShowrunnerPlugin(WAN2GPPlugin):
                 root = Path(os.path.expanduser(self.config()["productions_root"]))
                 self._showrunner = Showrunner(ProductionStore(root), WanGPHost(self))
             return self._showrunner
+
+    def plugin_api(self, plugin):
+        from .plugin_api import ShowrunnerAPI
+        return ShowrunnerAPI(self, plugin)
 
     def create_web_app(self):
         from .api import create_app

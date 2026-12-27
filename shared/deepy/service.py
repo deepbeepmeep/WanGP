@@ -17,6 +17,7 @@ from shared.deepy.drivers import AppGallery
 from shared.deepy.errors import DeepyBusy, error_payload
 from shared.deepy.engine import get_or_create_assistant_session
 from shared.deepy.runtime import GenerationRuntime, _CliEvent
+from shared.utils.download import download_mode
 from shared.utils.downloads import registered_download_path
 from shared.utils.form_sync import FormRegistry, Saved
 from shared.utils.gallery_sources import VIDEO
@@ -119,7 +120,7 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
         with self._mutation_lock:
             gallery, workspaces = self.gallery_snapshot(), self.workspace_snapshot()
             conversation = self.chat_snapshot()
-        return {"cursor": cursor, "instance": self._instance_id, "display_settings": self.display_settings(), **conversation, "gallery": gallery, "workspaces": workspaces, "progress": progress, "busy": busy, "pending": self.pending_view(), "restoration": self._restoration, "deepy_type": self._deps.controller.get_deepy_type()}
+        return {"cursor": cursor, "instance": self._instance_id, "download_mode": download_mode(self._deps.get_server_config()), "display_settings": self.display_settings(), **conversation, "gallery": gallery, "workspaces": workspaces, "progress": progress, "busy": busy, "pending": self.pending_view(), "restoration": self._restoration, "deepy_type": self._deps.controller.get_deepy_type()}
 
     def events_after(self, cursor, timeout=15, instance=None):
         # Counter values can overlap after a restart. A cursor only belongs to

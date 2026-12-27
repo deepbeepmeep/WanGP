@@ -61,6 +61,24 @@ def pack_rgb(x_list):
     return x.permute(1, 2, 3, 0).contiguous()
 
 
+def relu_pairs(x_list):
+    """ReLU on TCHW features followed by pairing frames along channels, repeating an odd last frame."""
+    x = take(x_list)
+    n, c, h, w = x.shape
+    valid = (_video is not None and c == 64 and 0 < n <= 65535 and 0 < (n + n % 2) * c * h * w < 2**31
+             and x.is_contiguous(memory_format=torch.channels_last) and cuda_inference(x, dtypes=_DTYPES))
+    if choose("Video ReLU + Frame Pairs", owned_triton=valid):
+        return _video.relu_pairs(x)
+    x = F.relu(x, inplace=True)
+    if n % 2 == 0:
+        return torch.cat((x[::2], x[1::2]), dim=1)
+    out = torch.empty((n // 2 + 1, 2 * c, h, w), device=x.device, dtype=x.dtype, memory_format=torch.channels_last)
+    out[:, :c].copy_(x[::2])
+    out[:-1, c:].copy_(x[1::2])
+    out[-1:, c:].copy_(x[-1:])
+    return out
+
+
 def prepare_rotary(cos, sin):
     return _kitchen.prepare_rotary(cos, sin)
 
@@ -154,10 +172,13 @@ def swiglu(x_list):
     return _video.swiglu(x) if kernel_policy.allow_approximate() else _video.swiglu_(x)
 
 
-def scaled_residual(x_list, scale, residual):
+def scaled_residual(x_list, scale, residual, *, write_residual=False):
+    """Scale with a separate rounding before addition, optionally updating the residual in place."""
     x = take(x_list)
     if choose(owned_triton=_video is not None and cuda_inference(x, dtypes=_DTYPES)):
-        return _video.residual_(x, scale, residual)
+        return _video.residual_(x, scale, residual, write_residual=write_residual)
+    if write_residual:
+        return residual.add_(x.mul_(scale))
     return x.mul_(scale).add_(residual)
 
 

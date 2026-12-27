@@ -33,7 +33,7 @@ This is different from a **Deepy Prime session workspace**, which is a real fold
 
 In **Configuration > Outputs**, set **Default Storage for New Workspaces** to **Dedicated Folder per Workspace** to give new workspaces independent media folders. Images, videos, audio and 3D outputs go into that workspace's folder. Imports and copies from other workspaces create independent files, including known companion files. This uses more disk space but makes projects easier to back up independently. Existing workspaces keep their current mode.
 
-The **Shared Video/Image/Audio/3D Output Folder** fields remain visible: existing shared workspaces continue using them even when new workspaces use dedicated folders.
+Expand **Shared Workspace Output Folders** in **Configuration → Outputs** to edit the video, image, audio and 3D paths. This section starts collapsed. Existing shared workspaces keep using these paths even when new workspaces use dedicated folders.
 
 **Workspaces Root** contains the workspace definitions and the default dedicated folders. New folders use the workspace name, with a number such as **My Project (2)** only when necessary. Characters that cannot be used in filenames are replaced. Renaming a workspace updates its name and JSON filename while keeping its media folder stable. The workspace selector uses 🔗 for shared output folders and 📁 for a dedicated folder. Deepy, MCP and custom icons carry a small storage badge. Showrunner, Avatar and Studio always use dedicated folders and keep their app icons alone. Hover over the selector to see the storage mode.
 

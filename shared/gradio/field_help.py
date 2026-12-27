@@ -130,12 +130,12 @@ def render_marker(elem_id, help_id, *, title=None, markdown=None, helper_popup_i
     )
 
 
-def bind(component, help_id, *, title=None, markdown=None):
+def bind(component, help_id, *, title=None, markdown=None, item_popups=()):
     elem_id = _ensure_component_target(component)
     marker = render_marker(elem_id, help_id, title=title, markdown=markdown)
     if not marker:
         return gr.HTML("", visible=False)
-    return gr.HTML(marker, elem_classes=["wangp-field-help-inline-host"])
+    return gr.HTML(marker + "".join(item_popups), elem_classes=["wangp-field-help-inline-host"])
 
 
 def render_model_prompt_marker(elem_id, model_type, model_def, prompt_id, *, helper_popup_id=None, helper_title=None):
@@ -352,6 +352,8 @@ def get_javascript():
             // Only mount incoming markers; an old mounted marker must not discard its replacement popup.
             if (!label || inline.parentElement === label) return;
             movePopups(sourceRoot, inline.querySelectorAll("[data-wangp-model-info-open]"));
+            // Item buttons are mounted only when a selector opens. Move their dialogs out of the zero-size host too.
+            sourceRoot.querySelectorAll(":scope > [data-wangp-model-info-popup]").forEach(popup => document.body.appendChild(popup));
             label.querySelectorAll(".wangp-field-help-inline[data-wangp-field-help-for]").forEach((existing) => {
                 if (existing !== inline && existing.getAttribute("data-wangp-field-help-for") === targetId) existing.remove();
             });

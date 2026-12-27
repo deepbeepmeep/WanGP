@@ -25,7 +25,8 @@ import numpy as np
 import torch
 from mmgp import runtime
 
-from shared.llm_engines.lmgp.layers.kv_formats import GROUP, Q8, quantize_heads
+from shared import kv_history
+from shared.llm_engines.lmgp.layers.kv_formats import GROUP
 
 HISTORY_FRAMES, HISTORY_GAMMA = 18, 2.0  # past latent frames a segment sees (the release's single GPU preset)
 ARCHIVE_BYTES = 6 << 30  # RAM of the archive (about 66 latent frames, 11 s, at 832x480)
@@ -117,18 +118,16 @@ class WorldHistory:
     def write_from(self, frame_start, frames, image_tokens, tokens):
         """Opens the record of a finished segment: its first `tokens` keys and values (image tokens, then the text later segments see) are
         stored by the blocks of the next forward."""
-        shape, scale_shape = (self.blocks, tokens, self.heads, self.head_dim), (self.blocks, tokens, self.heads, self.head_dim // GROUP)
+        shapes = kv_history.plane_shapes(tokens, self.heads, self.head_dim, torch.bfloat16, "int8")
         self.writing = _Segment(list(range(frame_start, frame_start + frames)), image_tokens // frames, tokens - image_tokens,
-                                *(torch.empty(s, dtype=d, device="cpu") for s, d in ((shape, torch.int8), (scale_shape, torch.float16)) * 2))
+                                *(torch.empty((self.blocks, *shape), dtype=dtype, device="cpu") for shape, dtype in shapes))
 
     def store(self, block, part, heads, values=False):
         """Quantizes the keys (or values) of one block for the heads `heads` (part: (1, tokens, heads, head_dim))."""
         if self._written is None:
             self._written = tuple(torch.empty(tensor.shape[1:], dtype=tensor.dtype, device=self.device) for tensor in self.writing.tensors())
-        data, scales, _ = quantize_heads(part[0, :self.writing.image_tokens + self.writing.text_tokens], Q8)
-        target, target_scales = self._written[2:] if values else self._written[:2]
-        target[:, heads.start:heads.stop].copy_(data)
-        target_scales[:, heads.start:heads.stop].copy_(scales)
+        record = kv_history.plane(self._written, 2 if values else 1)
+        kv_history.store_rows(record, part[:, :record[0].size(0)], heads, slice(None), whole_fallback=True)
 
     def flush(self, block):
         """After the block's forward of a history write: its keys and values of the segment go to the segment's record (a blocking copy to

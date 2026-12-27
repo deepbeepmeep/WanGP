@@ -384,10 +384,10 @@ class Showrunner:
         production.apply([{"op": "update_shot", "shot": shot_id, "fields": {"generation": {"template": templates.entry_name(able)}}}])
         return able.get("label") or able["name"]
 
-    def upload(self, production_id: str, filename: str, data_path: Path, role: str = "bin", target: str | None = None) -> dict[str, Any]:
+    def upload(self, production_id: str, filename: str, data_path: Path, role: str = "bin", target: str | None = None, *, move: bool = True, main: bool = False) -> dict[str, Any]:
         """Import a dropped file into the production's media folder, then use it as: bin, song, reference, cast (target = cast id or new), start / end (target = shot id: the picture it starts or ends on), line (target = "shot:index": the user's recording of that dialogue line), audio (target = shot id: the user's own audio, which the shot follows as its soundtrack), take (target = shot id; a sound
         plays over the edit from that shot), shot (a video or a picture as a new shot, target = its position or the end), painted (target = "shot:frame",
-        a remake's painted frame), track (narration, score or effects over the edit, from shot target or 0 s) or subtitles (an SRT file)."""
+        a remake's painted frame), track (narration, score or effects over the edit, from shot target or 0 s) or subtitles (an SRT file). move=False copies the file; main: a cast picture becomes its card's."""
         production = self.store.get(production_id)
         suffix = Path(filename).suffix.lower()
         if role == "subtitles":
@@ -399,7 +399,7 @@ class Showrunner:
             return {"path": production.rel(stored), "role": role, "target": None, "kind": "subtitles"}
         if media.kind_of(f"x{suffix}") is None or role == "track" and media.kind_of(f"x{suffix}") == "image":
             raise ValueError(f"Unsupported file type: {suffix or filename}.")
-        stored = media.import_file(data_path, production.folder / "media" / "uploads", move=True, name=filename)
+        stored = media.import_file(data_path, production.folder / "media" / "uploads", move=move, name=filename)
         facts = self.take_facts(production, stored)
         relative = facts["path"]
         if role == "song":
@@ -421,7 +421,7 @@ class Showrunner:
             elif facts["kind"] == "audio":
                 production.apply([{"op": "update_cast", "cast": member["id"], "fields": {"voice": relative}}])
             else:
-                production.apply([{"op": "update_cast", "cast": member["id"], "fields": {"images": member["images"] + [relative], "master": member["master"] or relative}}])
+                production.apply([{"op": "update_cast", "cast": member["id"], "fields": {"images": member["images"] + [relative], "master": relative if main else member["master"] or relative}}])
         elif role == "track" or role == "take" and facts["kind"] == "audio":  # a sound dropped on a shot plays over the edit from that shot, never as its take
             doc = production.snapshot()
             start = next((part["start_s"] for part in model.timeline(doc) if part["shot"] == target), 0.0)

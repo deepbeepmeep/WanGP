@@ -415,9 +415,23 @@ At the top of **Templates Settings used by Tools**, Prime offers **Speed** and *
 - **Speed:** Fast (default) favors models with native acceleration or accelerator profiles. Standard favors ordinary generation without automatically adding an accelerator. No preference ignores speed.
 - **Model Size:** Smaller (default) favors declared lighter variants; Larger favors full variants. No preference ignores size. These labels compare variants, not absolute GB, VRAM use or quality.
 
-Prime first checks required inputs and the requested speciality, then prefers candidates matching both preferences over those matching only one. For example, an H3 request with a subject reference can select a compatible lighter Ref2VA variant and its recommended accelerator. An infographic request can find a model declaring that strength. If only some speciality terms match, Prime receives the missing terms and checks essential requirements before generating.
+Prime first checks required inputs and the requested speciality, then prefers candidates matching both preferences over those matching only one. When those criteria tie, Prime prefers an installed model to avoid a download. For example, an H3 request with a subject reference can select a compatible lighter Ref2VA variant and its recommended accelerator. An infographic request can find a model declaring that strength. If only some speciality terms match, Prime receives the missing terms and checks essential requirements before generating.
 
-Fast uses a model's recommended accelerator settings when available. Natively accelerated models already use accelerated defaults. Your configured templates keep their settings; these preferences do not replace them on ordinary requests. Changes reach Prime as a hidden runtime update on the next turn, including with a remote LLM; no conversation restart is needed. Deepy Zero has no model-preference controls or injection.
+Fast uses a model's recommended accelerator settings when available. Natively accelerated models already use accelerated defaults. Your configured templates keep their settings; these preferences do not replace them on ordinary requests. Changes reach Prime as a hidden runtime update on the next turn, including with a remote LLM; no conversation restart is needed. Speed and Model Size apply only to Prime.
+
+### Allow Model Downloads
+
+In **Ask Deepy > Settings > Templates Settings used by Tools**, choose which generation models Deepy can download. This permission applies to both Prime and Zero. Models installed for the current precision remain available in all three modes.
+
+- **All Models** is the default. Deepy can discover and download any compatible model.
+- **My Selection and Default Templates** also allows missing models from your WanGP model selection, including selected families, and the model behind each configured default tool template. Choosing a default does not change your WanGP selection or grant permission for every other template.
+- **No Downloads** limits discovery to installed models. A missing default returns an error to Deepy. Prime can then search for a compatible installed model. If the task requires a specific unavailable model, Deepy should tell you what is missing.
+
+While online, an app can [declare the models a job requires](PLUGINS.md#required-generation-models). Those models can download even under **No Downloads**. Showrunner uses this for production and shot templates, including **Render now**. Soulmancer uses it for cast pictures and videos, Studio previews and cutaways. The exception ends with the job or its direct generation session.
+
+While WanGP is offline, all downloads are blocked, including app requests. The setting still shows your saved choice, which takes effect when you go online again. A warning appears above the templates while offline. See [the Online / Offline switch](CLI.md#offline-mode).
+
+Deepy reuses the model selector’s file checks. Downloads refresh the results. Files copied or deleted outside WanGP may take up to a minute to appear in discovery. A submission checks the chosen model again. A job without download permission also stops if an optional feature needs an additional download. The setting does not restrict ordinary manual generation or installation of Deepy’s own language model.
 
 ### Generation defaults
 

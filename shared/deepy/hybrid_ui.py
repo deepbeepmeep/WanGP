@@ -149,8 +149,8 @@ def bind_gallery_sync(service, state, render_gallery, outputs, *, gallery, strip
 def bind_settings_sync(service, state, ui, dropdown_updates, catalog_event, preference_view):
     trigger = gr.Button(visible=False, elem_id='deepy_hybrid_settings_sync')
     revision = gr.State(-1)
-    props = [ui.compact_actions, ui.auto_cancel_queue_tasks, ui.separate_requests_with_empty_line, ui.use_template_properties, ui.model_speed, ui.model_size, ui.override_height, ui.override_width, ui.override_num_frames, ui.override_audio_duration, ui.override_seed]
-    keys = ['compact_actions', 'auto_cancel_queue_tasks', 'separate_requests_with_empty_line', 'use_template_properties', 'model_speed', 'model_size', 'height', 'width', 'num_frames', 'audio_duration', 'seed']
+    props = [ui.compact_actions, ui.auto_cancel_queue_tasks, ui.separate_requests_with_empty_line, ui.use_template_properties, ui.model_speed, ui.model_size, ui.model_downloads, ui.override_height, ui.override_width, ui.override_num_frames, ui.override_audio_duration, ui.override_seed]
+    keys = ['compact_actions', 'auto_cancel_queue_tasks', 'separate_requests_with_empty_line', 'use_template_properties', 'model_speed', 'model_size', 'model_downloads', 'height', 'width', 'num_frames', 'audio_duration', 'seed']
     tools = [control.dropdown for control in ui.template_controls]
     tool_keys = [ui_settings.TEMPLATE_TOOL_UI_KEY[control.tool_name] for control in ui.template_controls]
     preference_keys = ['multi_session', 'gallery_media_mode']

@@ -13,7 +13,7 @@ from ..utils.context import reset_context, set_context
 
 
 DRAFT_SAMPLE_ROWS = 64  # a sampled draft's law over the head's best rows: the filtered target law rarely holds more at 0.6 / 0.9
-AHEAD = "ahead" in lm_parts.PARTS  # (of a drafter on the LM decoding parts) the drafter's passes after a verification launched before the host reads its acceptance (_launch_ahead)
+AHEAD = "ahead" in lm_parts.PARTS  # Launch the drafter after validation, overlapping the target state commit.
 COPY = "copy" not in os.environ.get("WGP_LMGP_DISABLE", "").split(",")  # where the text repeats: the drafter's long chain (_text_repeats), drafts copied from the text out of its sight (_copied_drafts), for the models measured with them (those on the LM decoding parts: Qwen4-35B-A3B); the switch is the comparison
 COPY_MATCH = 6  # tokens of the text that must repeat (recorded Deepy sessions: what followed them then follows again 83 % of the time from 6 tokens, 93 % from 12, 98 % from 24; 57 % for 3 to 5)
 COPY_SIGHT = 64  # a repeated text this close to the edge of the drafter's attention window counts as out of its sight (the block it drafts and the match reach back)
@@ -23,32 +23,32 @@ class BlockDraftRunner(ModelRunner):
     _ahead_words = _ahead_gpu = _ahead_done = None  # the acceptance result in mapped RAM: the host's view, the device's, the event after its copy
     _ahead_side = _commit_stream = None  # a side stream for the commit of the target's states while the passes launched ahead run
 
-    def _launch_ahead(self, seq, packed):
-        """After the acceptance graph (speculative_sampling.sample_verified_block): the drafter's passes that only need what the device holds - the context rows of the
-        emitted tokens and the next block - are launched before the host reads the result, which a copy into mapped RAM and an event give it while they run. Returns the
-        result's values, or None when the round keeps its usual order (the drafter not on the LM decoding parts). The usual calls that follow find their work done
-        (block_draft_parts.confirm); a block the reference sampler decides again, or a sequence that ends, simply does not use it."""
+    def _read_verified_block(self, packed):
+        """One readback. The count must be checked before using it as a GPU index or appending any context."""
         drafter = self.model.mtp
         self._commit_stream = None
         if not (AHEAD and getattr(drafter, "_parts_on", False)) or self.model._draft_features is None:
             return None
-        if self._ahead_words is None:
-            from mmgp import mapped
-            host, gpu = mapped.empty(8 * 32, packed.device, "lm")
-            self._ahead_words, self._ahead_gpu, self._ahead_done = host.view(torch.int64).numpy(), gpu.view(torch.int64), torch.cuda.Event()
         size = packed.numel()
+        if self._ahead_words is None or size > len(self._ahead_words):
+            from mmgp import mapped
+            host, gpu = mapped.empty(8 * max(32, size), packed.device, "lm")
+            self._ahead_words, self._ahead_gpu, self._ahead_done = host.view(torch.int64).numpy(), gpu.view(torch.int64), torch.cuda.Event()
         self._ahead_gpu[:size].copy_(packed)
         self._ahead_done.record()
-        launched = block_draft_parts.launch_ahead(drafter, self.model._draft_features, packed)
+        self._ahead_done.synchronize()
+        return self._ahead_words[:size].tolist()
+
+    def _launch_ahead(self, count, anchor):
+        """Overlap the validated next block with the target state commit."""
+        drafter = self.model.mtp
+        launched = block_draft_parts.launch_ahead(drafter, self.model._draft_features, count, anchor)
         if launched and "side" in lm_parts.PARTS:  # the commit of the target's states beside the drafter's passes just launched
             if self._ahead_side is None:
-                self._ahead_side = torch.cuda.Stream(packed.device)
+                self._ahead_side = torch.cuda.Stream(self._ahead_gpu.device)
             self._commit_stream = self._ahead_side
-        self._ahead_done.synchronize()
-        values = self._ahead_words[:size].tolist()
-        if launched and not values[3]:
-            block_draft_parts.confirm(drafter, values[0], values[4 + values[0]])
-        return values
+        if launched:
+            block_draft_parts.confirm(drafter, count, anchor)
 
     def _device_sampling(self, seq):
         """Whether the drafter's own pass draws this sequence's drafts and the LM decoding parts verify them (device_acceptance): a sampled sequence, a drafter on the parts."""

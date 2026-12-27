@@ -24,6 +24,7 @@ DEEPY_RESERVED_RAM_KEY = "deepy_reserved_ram"  # Deepy's language model kept in 
 DEEPY_VOICE_LANGUAGE_KEY = "deepy_voice_language"
 DEEPY_MODEL_SPEED_KEY = "deepy_model_speed"
 DEEPY_MODEL_SIZE_KEY = "deepy_model_size"
+DEEPY_MODEL_DOWNLOADS_KEY = "deepy_model_downloads"
 DEEPY_TOOL_GEN_IMAGE_KEY = "deepy_tool_gen_image"
 DEEPY_TOOL_EDIT_IMAGE_KEY = "deepy_tool_edit_image"
 DEEPY_TOOL_GEN_VIDEO_KEY = "deepy_tool_gen_video"
@@ -818,6 +819,7 @@ def get_deepy_default_runtime_config() -> dict[str, Any]:
         DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY: DEEPY_PRIME_GUIDANCE_DEFAULT,
         DEEPY_MODEL_SPEED_KEY: "fast",
         DEEPY_MODEL_SIZE_KEY: "smaller",
+        DEEPY_MODEL_DOWNLOADS_KEY: "all",
         DEEPY_PRIME_MCP_SERVERS_KEY: {},
         DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY: DEEPY_MCP_AUTO_DISCOVER_PATHS_DEFAULT,
         DEEPY_ALLOW_READ_FILE_SYSTEM_KEY: DEEPY_ALLOW_READ_FILE_SYSTEM_DEFAULT,

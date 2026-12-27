@@ -55,6 +55,7 @@ export function audioContext() {
 
 const FPS = 24;
 const KEPT = 60;    // frames kept for the idle loop (a little over its two seconds)
+const MIN_PAUSE = 9;  // leave at least five pictures after trimming the edges of a speech pause
 const CHUNK = 12 / FPS;
 const LEAD = CHUNK;   // the playout delay before the engine's first estimate: one chunk of the model
 const LATE = 0.3;   // a frame due this long ago starts a new stretch (the model stalled), the delay waited again: its speech waits for it
@@ -63,6 +64,66 @@ const PASSES = [3, 3, 3, 3, 5, 5, 5, 7, 7, 9];  // passes over a stretch without
 
 const NO_PICTURE = { close() {} };  // audio only: the stream's times keep the clock, nothing is drawn
 const EPS = 0.25 / FPS;  // (video times compared across frames, speech and events)
+const ZOOM_SECONDS = 12 / FPS;
+
+// Find the close portrait inside the wide picture once per camera change. Use a small
+// colour template of the head and shoulders so the same search works for a robot or pet.
+// Measure and draw both distances in the close-up's coordinates. The body
+// stream can be much narrower, so its sides move into view as we pull back.
+function fitFrame(ctx, frame, w, h, aspect = w / h, scale = 1, x = 0, y = 0) {
+  const ratio = frame.width / frame.height / aspect;
+  const width = Math.min(1, ratio), height = Math.min(1, 1 / ratio);
+  ctx.drawImage(frame, ((1 - width) / 2 - x) * w / scale, ((1 - height) / 2 - y) * h / scale,
+                width * w / scale, height * h / scale);
+}
+
+function portraitCrop(close, wide) {
+  const w = 88, h = 120, sample = document.createElement('canvas');
+  sample.width = w;
+  sample.height = h;
+  const context = sample.getContext('2d', { willReadFrequently: true });
+  const pixels = frame => {
+    if (frame === wide) context.clearRect(0, 0, w, h);
+    fitFrame(context, frame, w, h, close.width / close.height);
+    return context.getImageData(0, 0, w, h).data;
+  };
+  const a = pixels(close), b = pixels(wide);
+  let best = Infinity, crop;
+  // The face is usually central in the portrait, but can move down when seated.
+  // Penalize unlikely matches in the scenery. Refine only around the best coarse match.
+  function search(left, right, top, bottom, small, large, step) {
+    for (let size = small; size <= large; size += step) {
+      const scale = size / w;
+      const xs = [], ys = [];
+      for (let x = -24; x <= 24; x += 4) xs.push(Math.round(x * scale));
+      for (let y = -36; y <= 44; y += 5) ys.push(Math.round(y * scale) * w);
+      for (let cy = top; cy <= bottom; cy += step) {
+        if (cy < 48 * scale || cy + 72 * scale > h) continue;
+        for (let cx = left; cx <= right; cx += step) {
+          if (cx < size / 2 || cx + size / 2 > w) continue;
+          let score = 9 * (cx - 44) ** 2 + 3 * (cy - 28) ** 2 + 2 * (size - 27) ** 2;
+          for (let j = 0; j < ys.length && score < best; j++) {
+            let i = ((12 + j * 5) * w + 20) * 4;
+            const offset = cy * w + cx + ys[j];
+            for (const x of xs) {
+              const k = (offset + x) * 4;
+              score += Math.abs(a[i] - b[k]) + Math.abs(a[i+1] - b[k+1]) + Math.abs(a[i+2] - b[k+2]);
+              i += 16;
+            }
+          }
+          if (score < best) {
+            best = score;
+            crop = { scale, x: (cx - size / 2) / w, y: (cy - 48 * scale) / h, cx, cy, size };
+          }
+        }
+      }
+    }
+  }
+  search(23, 65, 12, 66, 15, 60, 3);
+  const { cx, cy, size } = crop;
+  search(cx-2, cx+2, cy-2, cy+2, size-2, size+2, 1);
+  return crop;
+}
 
 // Estimate the first audible speech. Two adjacent 5 ms windows above -46 dBFS
 // ignore isolated clicks. Only the optional microphone timing readout uses this.
@@ -153,6 +214,54 @@ export class SpeechQueue {
   }
 }
 
+// Compare the margins and clothing separately. A new jacket can leave most of the picture unchanged.
+// The samples are tiny CPU buffers. Only scan them at the cut, never read pixels back from the canvas.
+function difference(a, b, checkLook = false) {
+  let total = 0, left = 0, right = 0;
+  for (let y = 0; y < 16; y += 4) {
+    let band = 0;
+    for (let i = y * 48; i < (y + 4) * 48; i++) {
+      const delta = Math.abs(a[i] - b[i]);
+      band += delta;
+      if (i % 48 < 9) left += delta;
+      if (i % 48 >= 39) right += delta;
+    }
+    if (checkLook && band > 30 * 4 * 48) return Infinity;
+    total += band;
+  }
+  if (checkLook && Math.max(left, right) > 30 * 16 * 9) return Infinity;
+  return total / a.length;
+}
+
+function listeningClip(kept, spare, lookFrom, time, pause) {
+  const shown = kept.findLastIndex(frame => frame.time === time);
+  const current = kept[shown];
+  if (!current?.sample) return null;
+  let best = null;
+  function search(source, speech) {
+    let end = source === kept ? shown + 1 : source.length;
+    for (let i = end - 1; i >= 0; --i) {
+      const frame = source[i];
+      if (!frame.sample || (speech && frame.time < lookFrom - EPS)) break;
+      const distance = difference(current.sample, frame.sample, true);
+      if (distance > 20) break; // don't search back across a change of scene
+      if (speech && !frame.quiet) { end = i; continue; }
+      if (i + 1 < end && (source[i+1].time - frame.time > 1.5 / FPS || difference(frame.sample, source[i+1].sample) > 8)) end = i + 1;
+      if (end - i < (speech ? MIN_PAUSE : 6)) continue;
+      // Vidu can start opening the mouth a few frames ahead of the next voiced sound.
+      const first = speech ? i + 1 : i, last = speech ? end - 3 : end;
+      // Favour a full second over an obvious rapid repeat. Break ties in favour of newer material.
+      const score = difference(current.sample, source[first].sample) + (speech ? (current.time - source[last-1].time) * 2 : 3)
+                    + Math.max(0, FPS - (last - first)) * .4;
+      if (!best || score < best.score) best = { source, first, last, score };
+    }
+  }
+  search(kept, true);
+  if (pause.length) search(pause, true);
+  if (spare) search(spare.frames, false);
+  return best;
+}
+
 export class AvatarPlayer {
   constructor(canvas, onFrame, order = null) {
     this.order = order;
@@ -186,8 +295,11 @@ export class AvatarPlayer {
     this.lead = LEAD;     // the playout delay of the next stretch (lead events)
     this.queue = [];      // {bitmap, time} decoded, drawn when the clock reaches them
     this.kept = [];       // {bitmap, time} of the last frames drawn (or passed over), the idle loop's
+    this.samples = new Map(); // stream frame number -> CPU colour grid and speech pause
+    this.pauseFrames = []; // one recent speech pause when a new look has no idle loop yet
+    this.cut = null;      // borrowed during a microphone check, owned after an interruption
     this.loop = null;     // {frames, first, last, blink, after, at, left, move, progress, position, clock, until}: the idle loop, moves between video times
-    this.fade = null;     // {canvas, left}: the loop's last picture, fading over the first new frames
+    this.fade = null;     // {canvas, left, length}: the loop's last picture, fading over the first new frames
     this.idles = []; // completed stretches waiting for their last picture to be drawn
     this.lookFrom = -Infinity; // first speech frame of the current look in this stream
     this.spare = null;    // {frames, first, last, blink, after}: the avatar's last idle loop (its own frames), replayed by pauses without one
@@ -205,20 +317,23 @@ export class AvatarPlayer {
     return context ? context.currentTime : performance.now() / 1000;
   }
 
-  connect(stream, presentFrom = 0) {
+  connect(stream, presentFrom = 0, zoom = null, setupIdle = false) {
     if (this.stream === stream) return;
     // a new run of the avatar (its task given back to the queue for another generation, then started again): its idle loop goes on until
     // the new stream's first frames, which cross-fade from it
     const loop = this.loop;
     this.loop = null;
-    this.close();
+    this.close(true);
     if (loop) {
       this.loop = { ...loop, until: -Infinity };
       this.run();
     }
     this.stream = stream;
+    if (setupIdle) this.setupIdle = { frames: [], until: presentFrom };
     this.lookFrom = -Infinity;
-    if (this.interrupted) { this.fadeFrom(); this.interrupted = false; }
+    if (this.interrupted && !this.cut) this.fadeFrom();
+    this.interrupted = false;
+    if (this.cut) this.run();
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
     const socket = new WebSocket(`${scheme}://${location.host}/gradio_api/wangp_stream_ws/${stream}?times=1${this.voice ? '&pictures=0' : ''}`);
     socket.binaryType = 'blob';
@@ -232,6 +347,14 @@ export class AvatarPlayer {
       // Theater stages the portrait on silence. Skip those JPEGs before decoding or starting
       // the playback clock. Speech and the retained listening loop keep their stream times.
       if (time == null || time >= presentFrom - EPS) this.receive(event.data, time);
+      else if (zoom && Math.abs(time - presentFrom + 1/FPS) < EPS && this.canvas.width &&
+               !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        // The last hidden setup frame is already in the stream. It must never enter
+        // the audio queue, line cursor, idle samples or recorded speech.
+        this.prepareZoom(event.data, zoom);
+      } else if (this.setupIdle && time >= presentFrom - CHUNK - EPS) {
+        this.keepSetup(event.data, time);
+      }
     };
     this.socket = socket;
   }
@@ -375,22 +498,131 @@ export class AvatarPlayer {
     if (!this.timer) this.timer = setInterval(() => this.tick(), 500 / FPS);
   }
 
+  async prepareZoom(blob, direction) {
+    const epoch = this.epoch;
+    let target;
+    try {
+      target = await createImageBitmap(blob);
+      if (this.epoch !== epoch || this.kept.length || this.cut?.pending || !this.canvas.width) return;
+      const source = document.createElement('canvas');
+      source.width = this.canvas.width;
+      source.height = this.canvas.height;
+      source.getContext('2d').drawImage(this.canvas, 0, 0);
+      const out = direction === 'out';
+      const crop = out ? portraitCrop(source, target) : portraitCrop(target, source);
+      // Retire the outgoing loop only once the destination has decoded successfully.
+      if (this.cut) this.endCut();
+      if (this.loop) this.endLoop(false);
+      this.dropSpare();
+      this.fade = this.displayed = null;
+      this.zoom = { source, target, out, crop, context: this.running(), start: this.clock(), frame: -1 };
+      target = null;
+      this.run();
+    } catch { /* Missing setup or unreadable canvas: use the normal stream handoff. */ }
+    finally { target?.close(); }
+  }
+
+  drawZoom(bitmap = null) {
+    const z = this.zoom;
+    if (bitmap) z.live = true;
+    else if (z.live) return;  // once pictures are playing, only advance with them
+    const now = this.clock(), context = this.running();
+    if (context !== z.context) {
+      // The first user gesture can replace the page clock with an unrelated audio clock.
+      z.start = now - Math.max(0, z.frame) / FPS;
+      z.context = context;
+    }
+    const t = Math.min(1, Math.max(0, (now - z.start) / ZOOM_SECONDS));
+    const frame = Math.floor(t * ZOOM_SECONDS * FPS);
+    if (!bitmap && frame === z.frame) return;
+    z.frame = frame;
+    const incoming = bitmap || z.target;
+    const wide = z.out ? incoming : z.source, close = z.out ? z.source : incoming;
+    const { width, height } = close;
+    if (this.canvas.width !== width || this.canvas.height !== height) {
+      this.canvas.width = width;
+      this.canvas.height = height;
+    }
+    const p = z.out ? t : 1 - t;
+    const scale = z.crop.scale ** (1 - p*p*(3 - 2*p));
+    const offset = (1 - scale) / (1 - z.crop.scale);
+    const ctx = this.context2d;
+    if (wide.width * height !== wide.height * width) ctx.clearRect(0, 0, width, height);
+    fitFrame(ctx, wide, width, height, width / height, scale, z.crop.x*offset, z.crop.y*offset);
+    // Exchange the two live pictures only at the close end, where their sizes match.
+    if (p < .2) {
+      const q = p / .2;
+      ctx.globalAlpha = 1 - q*q*(3 - 2*q);
+      ctx.drawImage(close, 0, 0, width, height);
+      ctx.globalAlpha = 1;
+    }
+    if (t >= 1) this.endZoom();
+  }
+
+  endZoom() {
+    this.zoom?.target.close();
+    this.zoom = null;
+  }
+
   draw(bitmap, time) {
     if (time != null) this.displayed = { stream: this.stream, time };
     if (bitmap === NO_PICTURE) { this.onFrame?.(); return; }
     const { canvas } = this;
-    if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) { canvas.width = bitmap.width; canvas.height = bitmap.height; }
-    this.context2d.drawImage(bitmap, 0, 0);
+    if (this.zoom) this.drawZoom(bitmap);
+    else {
+      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) { canvas.width = bitmap.width; canvas.height = bitmap.height; }
+      this.context2d.drawImage(bitmap, 0, 0);
+    }
     if (this.fade) {
-      this.context2d.globalAlpha = this.fade.left / (FADE + 1);
-      this.context2d.drawImage(this.fade.canvas, 0, 0, canvas.width, canvas.height);
+      this.context2d.globalAlpha = this.fade.left / (this.fade.length + 1);
+      fitFrame(this.context2d, this.fade.canvas, canvas.width, canvas.height);
       this.context2d.globalAlpha = 1;
       if (--this.fade.left <= 0) this.fade = null;
     }
     this.onFrame?.();
   }
 
+  listeningSamples(event) {
+    if (event.stream !== this.stream) return;
+    for (const [index, quiet, rgb] of event.frames) {
+      this.samples.set(index, { quiet, rgb });
+      if (this.samples.size > FPS * 90) this.samples.delete(this.samples.keys().next().value);
+    }
+  }
+
+  sampleFrame(frame) {
+    const index = Math.round(frame.time * FPS);
+    const sample = this.samples.get(index);
+    if (sample) {
+      this.samples.delete(index);
+      frame.quiet = sample.quiet;
+      const rgb = atob(sample.rgb);
+      frame.sample = new Uint8Array(rgb.length);
+      for (let i = 0; i < rgb.length; i++) frame.sample[i] = rgb.charCodeAt(i);
+    }
+  }
+
+  async keepSetup(blob, time) {
+    // At most one silent chunk. Never enqueue it as speech or as visible stream frames.
+    const idle = this.setupIdle;
+    if (idle.frames.length >= CHUNK * FPS) return;
+    const frame = { time };
+    idle.frames.push(frame);
+    try {
+      const bitmap = await createImageBitmap(blob);
+      if (idle !== this.setupIdle) bitmap.close();
+      else frame.bitmap = bitmap;
+    } catch { /* Skip this candidate. */ }
+  }
+
+  dropSetup() {
+    this.setupIdle?.frames.forEach(frame => frame.bitmap?.close());
+    this.setupIdle = null;
+  }
+
   keep(frame) {
+    this.sampleFrame(frame);
+    if (this.setupIdle && (this.lookFrom > this.setupIdle.until + EPS || frame.time > this.setupIdle.until + 8)) this.dropSetup();
     if (frame.drawn != null && frame.time != null) {
       const stats = this.frameTimes.get(Math.round(frame.time * FPS));
       if (stats) {
@@ -401,7 +633,25 @@ export class AvatarPlayer {
       if (this.speechEnds.length && frame.time >= this.speechEnds[0].to - 1.5 / FPS) this.reportMargins();
     }
     this.kept.push(frame);
-    while (this.kept.length > KEPT) this.kept.shift().bitmap.close();
+    if (this.pauseFrames.length && frame.time - this.pauseFrames.at(-1).time > 8) this.forgetPause();
+    if (this.kept.length > KEPT) {
+      // The microphone may confirm speech just as a pause rolls out of kept. Save only
+      // material that would otherwise be evicted, never copy or decode another picture.
+      const frames = this.kept;
+      let n = 0;
+      if (!this.spare && frames[0].time >= this.lookFrom - EPS) {
+        while (n < 20 && frames[n].quiet && (!n || frames[n].time - frames[n-1].time < 1.5 / FPS)) n++;
+      }
+      if (n >= MIN_PAUSE) {
+        this.forgetPause();
+        this.pauseFrames = frames.splice(0, n);
+      } else frames.shift().bitmap.close();
+    }
+  }
+
+  forgetPause() {
+    this.pauseFrames.forEach(frame => frame.bitmap.close());
+    this.pauseFrames = [];
   }
 
   speechFinished(event) {
@@ -501,6 +751,7 @@ export class AvatarPlayer {
   }
 
   tick() {
+    if (this.cut?.pending) { this.drawCut(); return; }
     if (audio.paused || audio.resuming) return;
     this.decodeAhead();
     const now = this.clock();
@@ -568,6 +819,7 @@ export class AvatarPlayer {
              && (!this.starts.length || queue[index + 1].time < this.starts[0].from - EPS)) index++;
       queue.splice(0, index).forEach(frame => this.keep(frame));
       const frame = queue.shift();
+      if (this.cut) this.endCut();
       // The next line already has its own start. Do not charge its buffer again to a late listening frame.
       if (!this.starts.length && frame.time != null && now - (this.base.clock + frame.time) > LATE) this.start(frame.time);
       if (this.loop) this.endLoop();
@@ -590,6 +842,8 @@ export class AvatarPlayer {
       this.finishIdles();
       return;
     }
+    if (this.zoom) { this.drawZoom(); return; }
+    if (this.cut) { this.drawCut(); return; }
     const loop = this.loop;
     if (loop) {
       // each move at the speed the frames were made, forward or backward (the passes back and forth make the pause's length)
@@ -623,31 +877,33 @@ export class AvatarPlayer {
     return at === last ? [last, after] : at === after ? [after, last] : at === first ? [first, blink] : [blink, first];
   }
 
-  fadeFrom() {
+  fadeFrom(length = FADE) {
     // the next frames cross-fade from the picture shown now (a copy)
     if (!this.canvas.width) return;
     const copy = document.createElement('canvas');
     copy.width = this.canvas.width;
     copy.height = this.canvas.height;
     copy.getContext('2d').drawImage(this.canvas, 0, 0);
-    this.fade = { canvas: copy, left: FADE };
+    this.fade = { canvas: copy, left: length, length };
   }
 
-  endLoop() {
+  endLoop(fade = true) {
     // the new frames cross-fade from the loop's last picture; the loop's frames become the spare (a replayed spare stays one)
-    this.fadeFrom();
+    if (fade) this.fadeFrom();
     const loop = this.loop;
     this.loop = null;
     if (!loop.reused) this.setSpare(loop);
   }
 
   setSpare(loop) {
+    this.forgetPause();
     const old = this.spare;
     this.spare = { frames: loop.frames, first: loop.first, last: loop.last, blink: loop.blink, after: loop.after };
     if (old && old.frames !== loop.frames) old.frames.forEach(frame => frame.bitmap.close());
   }
 
   dropSpare() {
+    this.forgetPause();
     const spare = this.spare;
     this.spare = null;
     if (spare && !(this.loop && this.loop.frames === spare.frames)) spare.frames.forEach(frame => frame.bitmap.close());
@@ -681,7 +937,7 @@ export class AvatarPlayer {
       if (!(this.kept.length && this.kept.at(-1).time >= event.to - 1.5 / FPS) && ++tries <= 100) { setTimeout(check, 50); return; }
       const frames = this.kept.filter(frame => frame.time != null && frame.time >= event.from - 1e-3 && frame.time < event.to);
       if (frames.length < 6) return;
-      const copies = (await Promise.all(frames.map(frame => createImageBitmap(frame.bitmap).then(bitmap => ({ bitmap, time: frame.time }), () => null)))).filter(Boolean);
+      const copies = (await Promise.all(frames.map(frame => createImageBitmap(frame.bitmap).then(bitmap => ({ bitmap, time: frame.time, sample: frame.sample }), () => null)))).filter(Boolean);
       if (stale() || copies.length < 6) { copies.forEach(frame => frame.bitmap.close()); return; }
       this.spare = { frames: copies, first: copies[0].time, last: copies.at(-1).time };
     };
@@ -704,6 +960,7 @@ export class AvatarPlayer {
   }
 
   finishIdles() {
+    if (this.cut?.pending) return; // the microphone check still borrows these frames
     while (this.idles.length) {
       const { event, deadline } = this.idles[0];
       if (event.to <= this.lookFrom + EPS) { this.idles.shift(); continue; }
@@ -725,6 +982,7 @@ export class AvatarPlayer {
       const first = frames[0].time, lastTime = frames.at(-1).time;
       let [blink, after] = event.blink || [];
       if (!(blink > first && after < lastTime)) blink = after = undefined;
+      this.dropSetup();
       this.loop = { frames, first, last: lastTime, blink, after, at: lastTime, left: PASSES[Math.floor(Math.random() * PASSES.length)] - 1, progress: 0, position: frames.length - 1, clock: this.clock(), until: event.to };
       this.loop.move = this.nextMove(this.loop);
       this.kept = this.kept.filter(frame => !frames.includes(frame));  // the loop owns them now
@@ -813,15 +1071,74 @@ export class AvatarPlayer {
     this.audible();
   }
 
-  discard() {
-    this.interrupted = Boolean(this.displayed);
-    this.silence();
-    this.close();
-    this.dropSpare();
-    this.lineAudio.clear();
+  previewCut() {
+    if (this.voice || this.cut || !this.displayed) return;
+    const loop = this.loop;
+    let clip = loop ? { source: loop.frames, first: 0, last: loop.frames.length }
+                      : listeningClip(this.kept, this.spare, this.lookFrom, this.displayed.time, this.pauseFrames);
+    if (!clip && this.setupIdle) {
+      // Check the actual colors at the cut. The first line can already have changed the scene.
+      for (const frame of this.setupIdle.frames) if (frame.bitmap && !frame.sample) this.sampleFrame(frame);
+      clip = listeningClip(this.kept, this.setupIdle, this.lookFrom, this.displayed.time, []);
+    }
+    if (!clip) return;
+    const { source, first, last } = clip;
+    // Slow short pauses down so a pass out and back takes at least a second.
+    const fps = Math.min(FPS, (last - first - 1) * 2);
+    this.fadeFrom(Math.round(FADE * fps / FPS));
+    this.cut = { source, first, frames: source.slice(first, last), pending: true, start: performance.now(), fps,
+                 position: -1, offset: loop?.position ?? 0 };
+    this.run();
   }
 
-  close() {
+  drawCut() {
+    // The audio clock is suspended while checking the microphone. Never move the real playback cursor.
+    const cut = this.cut, n = cut.frames.length - 1;
+    const step = Math.floor((performance.now() - cut.start) * cut.fps / 1000);
+    const position = n - Math.abs((cut.offset + step) % (2 * n) - n);
+    if (position === cut.position) return;
+    cut.position = position;
+    this.draw(cut.frames[position].bitmap, null);
+  }
+
+  endCut() {
+    if (this.cut.pending) {
+      // False alarm. The real queue, last picture and clock never advanced.
+      this.fade = null;
+      const frame = this.loop ? this.loop.frames[this.loop.position] : this.kept.findLast(f => f.time === this.displayed.time);
+      if (frame) this.draw(frame.bitmap, null);
+    } else {
+      this.fadeFrom();
+      this.cut.frames.forEach(frame => frame.bitmap.close());
+    }
+    this.cut = null;
+  }
+
+  discard(animate = false) {
+    if (animate) this.previewCut();
+    if (animate && this.cut?.pending) {
+      const cut = this.cut;
+      cut.source.splice(cut.first, cut.frames.length); // transfer the bitmaps before closing their stream
+      cut.source = null;
+      cut.pending = false;
+    }
+    this.interrupted = Boolean(this.displayed);
+    this.silence();
+    this.close(animate);
+    this.dropSpare();
+    this.lineAudio.clear();
+    if (this.cut) this.run();
+  }
+
+  close(keepCut = false) {
+    this.dropSetup();
+    this.endZoom();
+    if (this.cut && (!keepCut || this.cut.pending)) {
+      if (!this.cut.pending) this.cut.frames.forEach(frame => frame.bitmap.close());
+      this.cut = null;
+    }
+    this.samples.clear();
+    this.forgetPause();
     this.epoch++;
     this.idles.length = 0;
     this.compressed = [];
@@ -849,7 +1166,7 @@ export class AvatarPlayer {
     this.timer = null;
     if (this.loop && this.loop.frames !== this.spare?.frames) this.loop.frames.forEach(frame => frame.bitmap.close());
     this.loop = null;
-    this.fade = null;
+    if (!this.cut) this.fade = null;
     [...this.kept, ...this.queue].forEach(frame => frame.bitmap.close());
     this.kept = [];
     this.queue = [];

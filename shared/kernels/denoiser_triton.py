@@ -409,8 +409,8 @@ _RMS_TUNER = LaunchTuner("wan2gp_row_mean_square_scale", 1, "Row Mean-Square Sca
 
 
 @triton.jit
-def _row_mean_square_scale(X, WEIGHT, EPS, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
-    # Match the FP32 CUDA mean of a contiguous 3072-wide row. A single warp accumulates
+def _row_mean_square_scale(X, WEIGHT, EPS, ROPE, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    # Match the FP32 CUDA mean of contiguous 1536- and 3072-wide rows. A single warp accumulates
     # four adjacent channels per lane, in 128-channel strides, then reduces across lanes.
     # The single warp and the order of the four accumulators are part of the arithmetic.
     base = tl.program_id(0) * WIDTH
@@ -429,23 +429,65 @@ def _row_mean_square_scale(X, WEIGHT, EPS, WIDTH: tl.constexpr, BLOCK: tl.conste
         value = tl.load(X + base + offset).to(tl.float32)
         weight = tl.load(WEIGHT + offset).to(tl.float32)
         scaled = (value * inverse).to(X.dtype.element_ty).to(tl.float32)
-        tl.store(X + base + offset, scaled * weight)
+        scaled = scaled * weight
+        if ROPE is not None:
+            # Interleaved 128-wide heads share this token's phase. Round the
+            # weighted result before the four separate FP32 products.
+            value16 = scaled.to(X.dtype.element_ty).to(tl.float32)
+            a, b = tl.split(tl.reshape(value16, (BLOCK // 2, 2)))
+            angle = tl.load(ROPE + tl.program_id(0) * 128 + offset % 128)
+            co, si = tl.split(tl.reshape(angle, (BLOCK // 2, 2)))
+            left = libdevice.add_rn(libdevice.mul_rn(a, co), libdevice.mul_rn(-b, si))
+            right = libdevice.add_rn(libdevice.mul_rn(b, co), libdevice.mul_rn(a, si))
+            scaled = tl.reshape(tl.join(left, right), (BLOCK,))
+        tl.store(X + base + offset, scaled)
 
 
-def row_mean_square_scale_(rows, eps, weight):
+def row_mean_square_scale_(rows, eps, weight, rope=None):
     width = rows.shape[-1]
     count = rows.numel() // width
 
     def launch(x, config):
-        _row_mean_square_scale[(x.numel() // width,)](x, weight, eps, width, config[0], num_warps=1, enable_fp_fusion=False)
+        _row_mean_square_scale[(x.numel() // width,)](x, weight, eps, rope, width, config[0], num_warps=1, enable_fp_fusion=False)
 
     def scratch():
         sample = rows.view(-1, width)[:2048].clone()
         return lambda config: launch(sample, config)
 
     # Tune just the second pass. Changing the warp count would change the reduction order.
-    config = _RMS_TUNER.config("row_mean_square_scale", f"{rows.dtype}|{weight.dtype}|{width}", rows.device,
-                               ((1024,), (512,), (256,)), scratch, count >= 256)
+    choices = tuple((size,) for size in (1024, 512, 256) if width % size == 0)
+    variant = f"{rows.dtype}|{weight.dtype}|{width}" + ("|interleaved" if rope is not None else "")
+    config = _RMS_TUNER.config("row_mean_square_scale", variant, rows.device,
+                               choices, scratch, count >= 256)
     launch(rows, config)
     torch.autograd.graph.increment_version(rows)
     return rows
+
+
+@triton.jit
+def _frame_transform(X, M, N, X_ROW, X_HEAD, M_FRAME, M_ROW: tl.constexpr, M_COL: tl.constexpr,
+                     HEADS: tl.constexpr, GROUPS: tl.constexpr, BLOCK: tl.constexpr):
+    frame = tl.program_id(1)
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = (frame * N + i) // (GROUPS * HEADS)
+    src = X + row.to(tl.int64) * X_ROW + (i // GROUPS % HEADS) * X_HEAD + (i % GROUPS) * 4
+    a = tl.load(src, i < N, 0).to(tl.float32)
+    b = tl.load(src + 1, i < N, 0).to(tl.float32)
+    c = tl.load(src + 2, i < N, 0).to(tl.float32)
+    d = tl.load(src + 3, i < N, 0).to(tl.float32)
+    for col in tl.static_range(4):
+        m = M + frame * M_FRAME + col * M_COL
+        v = a * tl.load(m)
+        v = tl.fma(b, tl.load(m + M_ROW), v)
+        v = tl.fma(c, tl.load(m + 2 * M_ROW), v)
+        v = tl.fma(d, tl.load(m + 3 * M_ROW), v)
+        tl.store(src + col, v, i < N)
+
+
+def frame_transform_4x4_(x, matrices, frame_rows):
+    heads, groups = x.size(2), x.size(3) // 4
+    count = frame_rows * heads * groups
+    _frame_transform[(triton.cdiv(count, 128), len(matrices))](
+        x, matrices, count, x.stride(1), x.stride(2), *matrices.stride(), heads, groups, 128)
+    torch.autograd.graph.increment_version(x)
+    return x

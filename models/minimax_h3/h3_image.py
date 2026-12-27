@@ -135,7 +135,9 @@ For the same seed they give a different picture than 6 steps. Without the LoRA, 
 H3-Image shares the MiniMax H3 LoRA list. It is a heavily retrained H3, so style, realism or character LoRAs made for the video models can carry over, often with a weaker or different effect: try them at a few strengths. LoRAs for video motion, control or fewer steps do not suit it, except the pDMD accelerator of its profiles. The sampler and guidance are fixed.
 """
 
-H3_IMAGE_PROMPT_INFOS = """### Text to Image
+_H3_IMAGE_EDIT_EXAMPLE = "The man on the left in a dark sweater in <Picture 1> is <Subject 1>. The podcast studio in <Picture 1> is <Subject 2>. The target image shows <Subject 1> without his headphones in <Subject 2>. <Subject 1> is partially preserved; his face, sweater and pose remain, while the headphones are removed and his hair is filled in where the band flattened it. <Subject 2> is fully preserved. His short dark curls now cover the top of his head naturally, with no dent."
+
+H3_IMAGE_PROMPT_INFOS = f"""### Text to Image
 
 Write one detailed English paragraph that describes the whole image, the way a designer would brief it:
 
@@ -151,14 +153,26 @@ Write one detailed English paragraph that describes the whole image, the way a d
 
 Name the parts of the images to keep, then the change, then describe the result. MiniMax's own expander writes edits in this form, which the **Write** button reproduces:
 
-`The man on the left in a dark sweater in <Picture 1> is <Subject 1>. The podcast studio in <Picture 1> is <Subject 2>. The target image shows <Subject 1> without his headphones in <Subject 2>. <Subject 1> is partially preserved; his face, sweater and pose remain, while the headphones are removed and his hair is filled in where the band flattened it. <Subject 2> is fully preserved. His short dark curls now cover the top of his head naturally, with no dent.`
+`{_H3_IMAGE_EDIT_EXAMPLE}`
 
 A plain instruction also works: `Keep everything in <Picture 1> as it is, but remove the headphones and have the two hosts fist bump.` With several images, say what each one supplies: `the straw hat from <Picture 2>`. Quote new text exactly.
 """
 
 H3_IMAGE_DEEPY_INFOS = """Single images from `prompt`, or edits with 1 to 16 ordered `image_refs` (`<Picture 1>`, `<Picture 2>` in the prompt); no video or audio. `sample_solver` `euler` (default) or `lcm` (fresh noise after each step as in ComfyUI's LCM: same speed, a different picture for the seed, more surface texture, can drop small prompt details at 6 steps), no guidance, no negative prompt, one phase, no step skipping. `num_inference_steps` defaults to 6 (the checkpoint's own schedule); other counts use H3's shift-12 schedule and need the pDMD LoRA: accelerator profiles `pDMD 2 Steps` / `pDMD 4 Steps` add `minimax_h3_pdmd_2nfe_bf16.safetensors` to `activated_loras` (denoising more than 2x faster at 2 steps, a whole 4 MP image about 25 % faster; 4 steps is crisper; a different picture than 6 steps at the same seed; without the LoRA fewer than 6 steps is soft and unfinished). Profile `H3-Image 6 Steps (Reset)` clears accelerators (`loras_multipliers` `|`). Best near 16 MP (`4096x4096`, `4736x3552`, `3552x4736`, `5024x3360`, `3360x5024`, `5472x3072`, `3072x5472`, `6272x2688`, `2688x6272`); requests below 4 MP are generated at 4 MP and resized (no time saved). `video_prompt_type`: empty = text to image; `KI` = edit, the first image sets the output proportions within `resolution` (usual choice); `I` = edit on the exact `resolution`. References keep their own size (resized only when the short side is outside 1024-2048 px), so many large references cost much more memory and time. Long, complete English descriptions work much better than short requests; the prompt enhancer is off by default. `minimax_h3_image_pruned` is the lighter variant (40 GB BF16 vs 66 GB) with nearly identical images. Shares the MiniMax H3 LoRA folder: H3 video style, realism or character LoRAs may carry over with a weaker or different effect (heavily retrained H3; not validated); video motion, control and step LoRAs do not apply, except pDMD. `batch_size` up to 16: several images of one prompt denoised together (faster than one by one; image 0 has the composition of the single image of that seed, fine details differ slightly; more VRAM). VAE config `ostris` selects Ostris' fine-tune of the released decoder (its author's aims: softer over-sharp detail, better small text and faces): same time and VRAM, same composition, only fine detail differs; the default is the released decoder."""
 
-H3_IMAGE_DEEPY_PROMPT_INFOS = """Text to image: one detailed English paragraph describing the whole image, usually starting `The image is a/an <medium>...`: subject identity, pose, positions (center, left, upper right), materials, light source and direction, lens or medium; quote every visible word in double quotes with its position; for posters, pages, charts and UIs describe each region in reading order with its exact text. No hype words. Edit: name kept source elements first (`The <cues> in <Picture 1> is <Subject 1>.`), then `The target image shows ...`, then one clause per subject (`<Subject N> is fully preserved.` or `<Subject N> is partially preserved; <what stays>, while <what changes>.`), then a concrete description of only the changed or new content; quote edited text exactly in single quotes. A plain instruction naming what to keep and what to change also works."""
+H3_IMAGE_DEEPY_PROMPT_INFOS = f"""H3-Image takes one continuous English paragraph describing a finished still image. Use only the applicable format below. Omit headings, shots, sound and music. Keep requested wording in its original language.
+
+Text to image (no references). Start with "The image is" and the medium. Describe one moment in detail, usually 150 to 350 words, with subject count, pose, contact, positions, materials, viewpoint and light direction. Use concrete visual details. For designs, cover each region in reading order. Place every visible string in double quotes and say where it sits. Omit picture and subject labels.
+
+Edit or combine references. Follow this order in one paragraph.
+1. Number only source elements that remain visible or supply a property. Give each a short definition like "The [visible cues] in <Picture 1> is <Subject 1>." Number pictures in input order and subjects from 1. Reuse a subject's number across pictures. Never invent source details.
+2. Start the result sentence with "The target image" and use the subject tokens. Then give each subject one sentence in number order. For an unchanged subject write exactly "<Subject N> is fully preserved." End there, with a period. Never describe it again. For a changed subject write "<Subject N> is partially preserved;" followed by what stays and exactly what changes. For transfers, say which subject supplies which property to which target.
+3. Describe only new or changed details, including placement, scale, contact and light. Quote visible text exactly in single quotes. For a replacement, name the outgoing and newly invented objects in plain words here. Neither gets a subject number.
+
+Example edit. The man and studio stay, so they get numbers. The headphones disappear, so they have no number.
+{_H3_IMAGE_EDIT_EXAMPLE}
+
+When asked for the prompt alone, return only the paragraph, without any preface, Markdown or explanation."""
 
 H3_IMAGE_VAE_INFOS = """Choose the decoder that turns the generated image into pixels. Both take the same time and memory, and neither changes how the model reads the images to edit.
 

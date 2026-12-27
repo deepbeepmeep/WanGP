@@ -23,7 +23,15 @@ MODEL_OUTPUT_FILTER_IMAGE = "image"
 MODEL_OUTPUT_FILTER_AUDIO = "audio"
 MODEL_OUTPUT_FILTER_3D = "3d"
 MODEL_OUTPUT_FILTER_WORLD = "world"
-MODEL_OUTPUT_FILTERS = {MODEL_OUTPUT_FILTER_ALL, MODEL_OUTPUT_FILTER_VIDEO, MODEL_OUTPUT_FILTER_IMAGE, MODEL_OUTPUT_FILTER_AUDIO, MODEL_OUTPUT_FILTER_3D, MODEL_OUTPUT_FILTER_WORLD}
+# Display order shared by the toolbar and the model selection sections.
+MODEL_OUTPUT_SECTIONS = {
+    MODEL_OUTPUT_FILTER_VIDEO: "Video",
+    MODEL_OUTPUT_FILTER_IMAGE: "Image",
+    MODEL_OUTPUT_FILTER_AUDIO: "Audio",
+    MODEL_OUTPUT_FILTER_3D: "3D",
+    MODEL_OUTPUT_FILTER_WORLD: "World",
+}
+MODEL_OUTPUT_FILTERS = {MODEL_OUTPUT_FILTER_ALL, *MODEL_OUTPUT_SECTIONS}
 LAST_MODEL_PER_OUTPUT_FILTER_CONFIG_KEY = "last_model_per_output_filter"
 MODEL_SELECTOR_DEBUG = False
 _model_selector_debug_seq = 0
@@ -72,7 +80,7 @@ def compact_name(family_name, model_name):
         version = family_name.rsplit(" ", 1)[-1]
         if suffix.startswith(".") and version.isdigit():
             return version + suffix
-        return suffix.strip()
+        return suffix.strip() or model_name
     return model_name
 
 
@@ -184,6 +192,14 @@ def _get_model_defs_by_type(deps, dropdown_types):
     return records
 
 
+def _family_matches_output(family_outputs, model_filter):
+    if model_filter == MODEL_OUTPUT_FILTER_VIDEO:  # world models render videos but have their own filter
+        return any(MODEL_OUTPUT_FILTER_VIDEO in outputs and MODEL_OUTPUT_FILTER_WORLD not in outputs for outputs in family_outputs)
+    if model_filter == MODEL_OUTPUT_FILTER_WORLD:
+        return any(MODEL_OUTPUT_FILTER_WORLD in outputs for outputs in family_outputs)
+    return all(outputs == [model_filter] for outputs in family_outputs)
+
+
 def _get_model_types_for_output_filter(deps, model_filter, dropdown_types=None):
     model_filter = normalize_model_output_filter(model_filter)
     if model_filter == MODEL_OUTPUT_FILTER_ALL:
@@ -197,27 +213,21 @@ def _get_model_types_for_output_filter(deps, model_filter, dropdown_types=None):
     allowed_families = set()
     for family, model_types in family_model_types.items():
         family_outputs = [_record_main_outputs(records_by_type[model_type]) for model_type in model_types]
-        if model_filter == MODEL_OUTPUT_FILTER_VIDEO:  # world models render videos but have their own filter
-            if any(MODEL_OUTPUT_FILTER_VIDEO in outputs and MODEL_OUTPUT_FILTER_WORLD not in outputs for outputs in family_outputs):
-                allowed_families.add(family)
-        elif model_filter == MODEL_OUTPUT_FILTER_WORLD:
-            if any(MODEL_OUTPUT_FILTER_WORLD in outputs for outputs in family_outputs):
-                allowed_families.add(family)
-        elif all(outputs == [model_filter] for outputs in family_outputs):
+        if _family_matches_output(family_outputs, model_filter):
             allowed_families.add(family)
     return {model_type for model_type in dropdown_types if deps.get_model_family(model_type, for_ui=True) in allowed_families}
 
 
 def available_output_filters(deps):
     """Output filters offered in the model selector: the 3D and World filters only once such a model is available."""
-    filters = [MODEL_OUTPUT_FILTER_VIDEO, MODEL_OUTPUT_FILTER_IMAGE, MODEL_OUTPUT_FILTER_AUDIO]
+    filters = list(MODEL_OUTPUT_SECTIONS)
     if deps.server_config.get(SHOW_ALL_MODEL_FILTER_CONFIG_KEY, False):
         filters.insert(0, MODEL_OUTPUT_FILTER_ALL)
     outputs = [_record_main_outputs(record) for record in _get_model_defs_by_type(deps, get_dropdown_model_types(deps)).values()]
-    if any(output == [MODEL_OUTPUT_FILTER_3D] for output in outputs):
-        filters.append(MODEL_OUTPUT_FILTER_3D)
-    if any(MODEL_OUTPUT_FILTER_WORLD in output for output in outputs):
-        filters.append(MODEL_OUTPUT_FILTER_WORLD)
+    if not any(output == [MODEL_OUTPUT_FILTER_3D] for output in outputs):
+        filters.remove(MODEL_OUTPUT_FILTER_3D)
+    if not any(MODEL_OUTPUT_FILTER_WORLD in output for output in outputs):
+        filters.remove(MODEL_OUTPUT_FILTER_WORLD)
     return filters
 
 
@@ -317,8 +327,15 @@ def get_family_dropdown_model_types(deps, current_model_family, dropdown_types=N
 
 
 def _get_module_files_for_status(deps, model_type, quantization, dtype_policy):
+    files = resolve_module_files(deps, model_type, quantization, dtype_policy)
+    return None if files is None else [name for name, _ in files]
+
+
+def resolve_module_files(deps, model_type, quantization, dtype_policy, model_def=None):
+    """Return each module's filename and source slot, including paired denoisers."""
     transformer_dtype = deps.get_transformer_dtype(model_type, dtype_policy)
-    modules = deps.get_model_recursive_prop(model_type, "modules", return_list=True)
+    options = {} if model_def is None else {"model_def": model_def}
+    modules = deps.get_model_recursive_prop(model_type, "modules", return_list=True, **options)
     modules = [deps.get_model_recursive_prop(module, "modules", sub_prop_name="_list", return_list=True) if isinstance(module, str) else module for module in modules]
     module_files = []
     for module_type in modules:
@@ -326,13 +343,13 @@ def _get_module_files_for_status(deps, model_type, quantization, dtype_policy):
             URLs1 = module_type.get("URLs", None)
             if URLs1 is None:
                 return None
-            module_files.append(deps.get_model_filename(model_type, quantization, transformer_dtype, URLs=URLs1))
+            module_files.append((deps.get_model_filename(model_type, quantization, transformer_dtype, URLs=URLs1), 1))
             URLs2 = module_type.get("URLs2", None)
             if URLs2 is None:
                 return None
-            module_files.append(deps.get_model_filename(model_type, quantization, transformer_dtype, URLs=URLs2))
+            module_files.append((deps.get_model_filename(model_type, quantization, transformer_dtype, URLs=URLs2), 2))
         else:
-            module_files.append(deps.get_model_filename(model_type, quantization, transformer_dtype, module_type=module_type))
+            module_files.append((deps.get_model_filename(model_type, quantization, transformer_dtype, module_type=module_type), 0))
     return module_files
 
 
@@ -495,7 +512,7 @@ def has_secondary_model_files_for_status(deps, model_type, quantization, dtype_p
     return True
 
 
-def get_model_download_status(deps, model_type):
+def get_model_download_status(deps, model_type, *, expected_only=False):
     quantization, dtype_policy = _get_status_quantization_and_dtype(deps)
     model_def = deps.get_model_def(model_type)
     expected_filenames = []
@@ -516,6 +533,8 @@ def get_model_download_status(deps, model_type):
             return MODEL_FILE_STATUS_PARTIAL
         return MODEL_FILE_STATUS_EXPECTED
 
+    if expected_only:  # discovery needs only the configured precision, never probe alternate checkpoints
+        return MODEL_FILE_STATUS_MISSING
     if any(expected_exists):
         return MODEL_FILE_STATUS_PARTIAL
 
@@ -542,15 +561,50 @@ def get_model_download_status(deps, model_type):
     return MODEL_FILE_STATUS_MISSING
 
 
+# Deepy can reuse the presence checks the selector has already done. Keep one answer per model,
+# never a copy of the runtime, handler, session or checkpoint tree.
+_model_presence = {}
+
+
+def presence_key(deps):
+    from shared.utils import download, files_locator
+    return (id(deps.get_model_def), *_get_status_quantization_and_dtype(deps), deps.text_encoder_quantization,
+            deps.server_config.get("q4_preference"), tuple(files_locator._checkpoint_roots()), download.download_revision())
+
+
+def _remember_presence(deps, model_type, key, status):
+    available = status == MODEL_FILE_STATUS_EXPECTED
+    entry = (key, id(deps.get_model_def(model_type)), time.monotonic(), available, None)
+    _model_presence[model_type] = entry
+    return entry
+
+
+def model_files_available(deps, model_type, key=None, *, check_assets=None):
+    # The selector has already probed the large checkpoints. Only positive hits need the handler's
+    # supporting files (tokenizers, codecs, etc.). A submission omits the key to force both checks.
+    entry = _model_presence.get(model_type) if key is not None else None
+    if not entry or entry[0] != key or entry[1] != id(deps.get_model_def(model_type)) or time.monotonic() - entry[2] >= 60:
+        status = get_model_download_status(deps, model_type, expected_only=True)
+        entry = _remember_presence(deps, model_type, key or presence_key(deps), status)
+    if not entry[3] or check_assets is None:
+        return entry[3]
+    if entry[4] is None:
+        entry = (*entry[:4], check_assets(model_type))
+        _model_presence[model_type] = entry
+    return entry[4]
+
+
 def get_model_download_status_maps(deps, dropdown_types=None):
     direct_status_map = {}
     dropdown_types = get_dropdown_model_types(deps) if dropdown_types is None else dropdown_types
     parent_to_children = defaultdict(list)
+    key = presence_key(deps)
 
     for model_type in dropdown_types:
         if deps.get_model_def(model_type) is None:
             continue
         status = get_model_download_status(deps, model_type)
+        _remember_presence(deps, model_type, key, status)
         direct_status_map[model_type] = status
         parent_model_type = _selector_parent(deps, model_type)
         if parent_model_type is not None:
@@ -709,7 +763,7 @@ def create_models_hierarchy(rows):
     return parents_list, children_dict
 
 
-def create_models_selector_hierarchy(deps, dropdown_types=None):
+def create_models_selector_hierarchy(deps, dropdown_types=None, *, group_by_output=False):
     dropdown_types = get_filtered_dropdown_model_types(deps) if dropdown_types is None else list(dict.fromkeys(dropdown_types))
     family_model_types = defaultdict(list)
     for model_type in dropdown_types:
@@ -718,6 +772,7 @@ def create_models_selector_hierarchy(deps, dropdown_types=None):
             family_model_types[family].append(model_type)
 
     tree = {"folders": [], "items": []}
+    sections = defaultdict(list)
     sorted_families = sorted(family_model_types, key=lambda family: deps.families_infos[family][0])
     for family in sorted_families:
         family_name = deps.families_infos[family][1]
@@ -736,7 +791,19 @@ def create_models_selector_hierarchy(deps, dropdown_types=None):
                     child_name = child_name.rstrip() + " *"
                 parent_folder["items"].append({"name": child_name, "value": child_model_type})
             family_folder["folders"].append(parent_folder)
-        tree["folders"].append(family_folder)
+        if group_by_output:
+            # Keep each UI family intact and visible even when the saved selection hides its toolbar filter.
+            outputs = [_main_outputs_for_model_type(deps, model_type) for model_type in family_model_types[family]]
+            section = next((key for key in MODEL_OUTPUT_SECTIONS if _family_matches_output(outputs, key)), None)
+            sections[section or _model_output_filter_from_outputs(outputs[0])].append(family_folder)
+        else:
+            tree["folders"].append(family_folder)
+    if group_by_output:
+        # No value: the section is only an expander. Existing paths and selection IDs start at the family.
+        tree["folders"] = [
+            {"name": label, "path": f"output/{key}", "section": True, "folders": sections[key], "items": []}
+            for key, label in MODEL_OUTPUT_SECTIONS.items() if sections.get(key)
+        ]
     return tree
 
 

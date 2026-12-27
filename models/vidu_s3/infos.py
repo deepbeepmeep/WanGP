@@ -24,7 +24,9 @@ The **NVFP4** version (RTX 50 GPUs) keeps its feed-forward layers in 4-bit and t
 
 The **W4A8** version, optimized for RTX 30 and RTX 40 GPUs with 16 to 24 GB of VRAM, keeps its main layers in 4-bit: the smallest download (about 8 GB against 14.5 GB in INT8). Its edits are slightly less precise than the NVFP4 version's.
 
-**Video Encoder** selects Wan 2.2 or Tiny VAE for the video input and the last edited frame that guides the next update (feedback). Tiny VAE can speed up either step or both. Reference images always use Wan 2.2. **Video Decoder** selects LightVAE by default, Tiny VAE for speed or full Wan 2.2 for finer detail.
+**Video Encoder** selects Wan 2.2 or Tiny VAE for the video input and the last edited frame that guides the next update (feedback). Tiny VAE can speed up either step or both. Reference images always use Wan 2.2.
+
+**Video Decoder** defaults to **LightVAE**. Try **DBM LightVAE** to reduce a fine grid on skin or backgrounds. It can soften close-ups and influence later frames through feedback. Choose **Tiny VAE** for speed or **Wan 2.2 VAE** for finer detail.
 
 The first second of video is slower while the model prepares. Without VRAM preload, profiles 2 and 4 read the model's weights from RAM at every pass instead: several times slower (0.31x at 800x448 with the NVFP4 model), for cards or PCs that lack the memory.
 
@@ -55,6 +57,8 @@ Use **Misc. → Override Frames Per Second** for both videos and cameras.
 - **DLSS Frame Generation** applies afterwards. For example, a 30 fps file edited at 15 fps with 2× frame generation plays at 30 fps.
 
 A file starts at its first frame. Longer live sessions use the first few updates to warm up before the preview and recording begin.
+
+**Live Preview** plays camera updates smoothly by default. **Latest Frame per Update** shows only the newest frame to reduce preview delay. Both options record every generated frame.
 
 ### KV Cache
 

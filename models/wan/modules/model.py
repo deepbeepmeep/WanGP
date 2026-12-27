@@ -482,16 +482,19 @@ class WanT2VCrossAttention(WanSelfAttention):
 
     QUERY_CHUNK_BYTES = 64 << 20  # 16-bit queries of all heads per chunk of tokens (add_by_chunks_)
 
-    def add_by_chunks_(self, x, norm, context, attention_dtype):
+    def add_by_chunks_(self, x, norm, context, attention_dtype, *, fixed_layer=None):
         """x += cross_attn(norm(x)) by chunks of tokens: each chunk normed, projected, attended against the whole context, projected
         by o and added into its rows, so that neither norm(x) nor q nor the output of all tokens exists. Every step is row-wise: a
         chunk reads its own rows only, before its output is added to them."""
         b, tokens, dim = x.shape
         n, d = self.num_heads, self.head_dim
-        k = self.k(context)
-        self.norm_k(k)
-        k = k.view(context.shape[0], -1, n, d)
-        v = self.v(context).view(context.shape[0], -1, n, d)
+        if fixed_layer is None:
+            k = self.k(context)
+            self.norm_k(k)
+            k = k.view(context.shape[0], -1, n, d)
+            v = self.v(context).view(context.shape[0], -1, n, d)
+        else:
+            k, v = attention_kit.fixed_kv(fixed_layer, context, self.k, self.v, self.norm_k, n, d)
         chunk = max(128, self.QUERY_CHUNK_BYTES // (dim * 2) // 128 * 128)
         for item in range(b):
             item_k, item_v = (k[item:item + 1], v[item:item + 1]) if k.shape[0] > 1 else (k, v)
@@ -499,9 +502,13 @@ class WanT2VCrossAttention(WanSelfAttention):
                 rows = x[item:item + 1, start:start + chunk]
                 q = self.q(norm(rows).to(attention_dtype))
                 self.norm_q(q)
-                qkv_list = [q.view(1, -1, n, d), item_k, item_v]
-                q = None
-                attention = pay_attention(qkv_list, recycle_q=True).flatten(2, 3)
+                if fixed_layer is None:
+                    qkv_list = [q.view(1, -1, n, d), item_k, item_v]
+                    q = None
+                    attention = pay_attention(qkv_list, recycle_q=True).flatten(2, 3)
+                else:
+                    attention = attention_kit.fixed_attention(q.view(1, -1, n, d), item_k, item_v).flatten(2, 3)
+                    q = None
                 rows += self.o(attention).to(rows.dtype)
                 attention = None
         return x

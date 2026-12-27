@@ -164,6 +164,49 @@ def _wgp_aligned(x):
 
 CHUNK_SCRATCH_BYTES = 64 * 1024 * 1024  # INT8 activations of one launch inside chunked_rows(); 0: the kernels' own 16 MiB (comparison switch)
 _chunked_rows = contextvars.ContextVar("wan2gp_int8_chunked_rows", default=False)
+_packed_rows = contextvars.ContextVar("wan2gp_int8_packed_rows", default=None)
+
+
+@contextlib.contextmanager
+def independent_rows(lengths, plans=None):
+    """Keep the original activation precision when several independent sequences share a linear."""
+    token = _packed_rows.set((tuple(lengths), sum(lengths), {} if plans is None else plans))
+    try:
+        yield
+    finally:
+        _packed_rows.reset(token)
+
+
+def _packed_linear(pack, x, weight, scale, bias, group, precise):
+    # choose_path can switch between exact and block quantization as M grows.
+    # Decide from the original M once per shape, then join compatible neighbours
+    # for activation preparation. GEMM itself may change its split-K reduction
+    # with M, so give it exactly the rows it would see in an individual call.
+    lengths, total, plans = pack
+    shape = (weight.shape, type(weight), scale.ndim, group, precise, x.device, x.dtype)
+    if shape not in plans:
+        runs = []
+        start = 0
+        for rows in lengths:
+            end = start + rows
+            mode = _wgp.choose_path(x[start:end], weight, scale, bias, group, precise)
+            limit = _wgp_gemm_rows(x.shape[1], mode, _wgp.SCRATCH_BYTES)
+            if not runs or runs[-1][0] != mode or end - runs[-1][1][0] > limit:
+                runs.append((mode, [start]))
+            runs[-1][1].append(end)
+            start = end
+        plans[shape] = runs
+    out = torch.empty((total, weight.shape[0]), device=x.device, dtype=x.dtype)
+    for mode, bounds in plans[shape]:
+        begin, stop = bounds[0], bounds[-1]
+        if len(bounds) == 2:
+            _wgp.linear(x[begin:stop], weight, scale, bias, group, precise, mode=mode, out=out[begin:stop])
+            continue
+        prepared = _wgp.prepare(x[begin:stop], group, mode)
+        for start, end in zip(bounds, bounds[1:]):
+            _wgp.linear_prepared(prepared.rows(start - begin, end - begin), weight, scale, bias, out=out[start:end])
+        del prepared
+    return out
 
 
 @contextlib.contextmanager
@@ -186,6 +229,9 @@ def _wgp_gemm_rows(k, path, budget):
 
 def _wgp_linear(x, weight, scale, bias, group, precise, act=None, act_weight=None, eps=0.0, residual=None, residual_scale=None, out=None):
     x = _wgp_aligned(x)
+    pack = _packed_rows.get()
+    if pack is not None and x.shape[0] == pack[1] and act is None and residual is None and out is None:
+        return _packed_linear(pack, x, weight, scale, bias, group, precise)
     if not (_chunked_rows.get() and CHUNK_SCRATCH_BYTES):
         return _wgp.linear(x, weight, scale, bias, group, precise, act=act, act_weight=act_weight, eps=eps, residual=residual, residual_scale=residual_scale, out=out)
     path = _wgp.choose_path(x, weight, scale, bias, group, precise, act, act_weight, eps)

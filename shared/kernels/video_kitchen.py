@@ -1,6 +1,8 @@
 """Optional Kitchen VAE fusions. The Q/K RMSNorm + RoPE (bit-identical to WanGP's Triton kernel, used when Triton is unavailable) is
 more precise than the PyTorch path: both kernel precisions. Fast precision only: group_norm_silu_pad3d (more precise per layer, not
 in the encoded latents) and fp16_conv3d (FP16 accumulation)."""
+from dataclasses import dataclass
+
 import torch
 from shared.kernels import kernel_policy
 
@@ -36,20 +38,24 @@ _rms_rope_logged = _conv3d_logged = False
 KITCHEN_CAPABILITIES = ((12, 0), (12, 1))
 
 
-class RotaryEmbedding(tuple):
-    """Ordinary cos/sin pair with per-decode Kitchen operands; no persistent cache."""
-    pass
+@dataclass
+class RotaryEmbedding:
+    """Keep the per-decode operands visible to MMGP as tensor arguments."""
+    pair: tuple
+    kitchen_table: torch.Tensor
+    kitchen_scale: torch.Tensor
+
+    def __getitem__(self, index):
+        return self.pair[index]
 
 
 def prepare_rotary(cos, sin):
     if (not torch.compiler.is_compiling() and _rms_rope is not None and cos.is_cuda
             and torch.cuda.get_device_capability(cos.device) in KITCHEN_CAPABILITIES
             and torch.is_inference_mode_enabled()):
-        pair = RotaryEmbedding((cos, sin))
         c, s = cos[..., :cos.shape[-1] // 2], sin[..., :sin.shape[-1] // 2]
-        pair.kitchen_table = torch.stack((c, -s, s, c), dim=-1).reshape(*c.shape, 2, 2)
-        pair.kitchen_scale = torch.ones(64, device=cos.device, dtype=torch.float32)
-        return pair
+        table = torch.stack((c, -s, s, c), dim=-1).reshape(*c.shape, 2, 2)
+        return RotaryEmbedding((cos, sin), table, torch.ones(64, device=cos.device, dtype=torch.float32))
     return cos, sin
 
 

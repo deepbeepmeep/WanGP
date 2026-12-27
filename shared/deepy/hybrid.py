@@ -41,7 +41,7 @@ def service_for(state):
 
 
 class HybridService(DeepyService):
-    def __init__(self, deps, state, *, process_queue, finalize_queue, unload, gallery_lock=None, model_label=lambda: '', task_label=lambda task: ''):
+    def __init__(self, deps, state, *, process_queue, finalize_queue, gallery_lock=None, model_label=lambda: '', task_label=lambda task: ''):
         # Gradio historically initializes these lists on the first UI interaction.
         defaults = GenerationRuntime._build_state(SimpleNamespace(_deps=deps))['gen']
         defaults.pop('in_progress')
@@ -70,7 +70,6 @@ class HybridService(DeepyService):
         self.autoloaded_queue = False
         self._process_queue = process_queue
         self._finalize_queue = finalize_queue
-        self._unload = unload
         self._model_label = model_label
         self._task_label = task_label
         self._generation_view = None
@@ -155,10 +154,10 @@ class HybridService(DeepyService):
             active, aborting = bool(gen.get('status_display')), bool(gen.get('abort')) or self._generation_aborting
             task = gen.get('api_active_queue_task')
             model_name = self._task_label(task) if active and task is not None else self._model_label()
-            html = None if gen.get('model_preloading') else progress.render(active=active, aborting=aborting, hold_complete=True, model_name=model_name)
+            html = progress.render(active=active, aborting=aborting, hold_complete=True, model_name=model_name)
             if html is not None and gen.get('queue_stopped'):  # between two tasks, for a scheduled Deepy run
                 html += '<button type="button" class="wangp-stop-run" onclick="window.WanGPStopScheduledRun?.()">Stop This Run</button>'
-            busy = self.generation_running or active or bool(gen.get('model_preloading') or gen.get('process_status'))
+            busy = self.generation_running or active or bool(gen.get('process_status'))
             view = {'html': html, 'pending': pending, 'paused': paused, 'busy': busy}
             current = None if self._progress_event is None else {**self._progress_event, 'description': progress.description, 'aborting': aborting, 'html': progress.render(compact=True, aborting=aborting, hold_complete=True)}
             if current != self._progress:
@@ -336,7 +335,6 @@ class HybridService(DeepyService):
                 with self._mutation_lock:
                     if gallery is (self._plugin_gallery or self.gallery):
                         gallery.sync_latest_generated(before)
-                self._unload(self._state)
             finally:
                 with self._condition:
                     self._queue_worker = None

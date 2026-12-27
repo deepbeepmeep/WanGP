@@ -19,7 +19,7 @@ once the weights have theirs (offload.state_room minus the other resident rings 
 counts as the model's weights for the dynamic preload's measures; it is released first under VRAM pressure (the bytes really freed are
 reported, and they shrink the room of the next plans: offload.state_pressure), when the room shrinks (trimmed before the next pass; it grows
 back only when blocks are stored again), when the weights of its block leave the VRAM and when the model is unloaded, the block then
-streaming its record again. Resident tensors have a spare row, so that CUDA graphs never adopt them as their static storage (they copy them
+streaming its record again. Resident tensors have one spare element, so that CUDA graphs never adopt them as their static storage (they copy them
 into their own: dropping them frees their memory). Its caller reads the list store() returns at each pass (the ring rebinds its items: the
 block's slot, or its resident tensors).
 
@@ -40,10 +40,11 @@ frees the slots and the RAM; unlocking waits for the GPU (cudaHostUnregister), s
 A ring made with resident="dynamic" (a cache the model computes on the GPU: needs MMGP's VRAM allocator) keeps its state in VRAM first and
 in RAM only for the blocks that do not stay there. The blocks stored with current=True keep their state in VRAM, by groups of `count`
 consecutive blocks, while the VRAM left beside the peak of the pass that computes them allows it (the dynamic preload's margin), without
-any copy to RAM; the others go to RAM and stream as above. The dynamic preload of the model plans the groups kept in VRAM with its weights
-at each cycle (mmgp.auto_preload, plan()): a group that leaves the VRAM is written back to RAM first (once per store), one that comes back
-is filled when its blocks would have been streamed anyway (from their slot, or their record instead of their slot), whatever the blocks
-whose weights MMGP keeps in VRAM. VRAM pressure writes groups back and streams them (no plan: the groups stay where they are until then).
+any copy to RAM. Automatic preload accounts for all weights, active adapters, streaming slots and graph and activation reserves
+first. An unmeasured pass may store a complete bank if that plan covers it. Promotions wait for a measured allowance. Other groups
+stream from RAM. Automatic preload revisits groups at each cycle (mmgp.auto_preload, plan()). A group that leaves VRAM is written
+back to RAM first (once per store). A group that comes back is filled from the slot or record when its blocks would have streamed.
+VRAM pressure writes groups back and streams them. Without a plan the groups stay where they are until then.
 Its records are allocated when the first block is stored, unlocked (RAM only committed until written), and locked at the start of a pass
 once written, as far as the reserved RAM allows; its slots are allocated when a block first streams. They count with the state kept in VRAM
 as the model's weights. Its tensors in VRAM have their exact shapes: CUDA graphs adopt them as the static buffers of the blocks' arguments,
@@ -91,6 +92,7 @@ from . import allocator, auto_preload, cuda_graphs, memory_pressure, offload, pi
 
 SLOTS = 2  # GPU slots without a managed model: the block running and the next one (window + 1 with MMGP's prefetch window)
 STAGING = 2  # locked buffers of pageable records (window + 1 with MMGP), one per record transferred or being copied ahead
+STATE_PRIORITY = -1  # spill before individual expert copies (0) and preloaded blocks (1)
 RESIDENT = True  # rings made with resident=True keep state in VRAM where the preload leaves room; False streams every block (comparisons)
 LANE_BYTES = (192 << 20, 64 << 20)  # locked RAM of the lane: its ring towards the GPU, its ring towards RAM
 LANE_PIECE = 32 << 20  # bytes of a record moved at once through the lane
@@ -323,6 +325,7 @@ class StateRing:
         self.dynamic = self.allow_resident and resident == "dynamic"
         self.serial = next(_serials)
         self.written = set()  # dynamic: blocks whose record holds their state (the others are only in VRAM)
+        self.preload_plan = None
         self.wanted = None  # dynamic: the groups the dynamic preload keeps in VRAM (None: no plan, they stay where they are)
         self.promote = set()  # dynamic: blocks of wanted groups, filled in VRAM when they would be streamed
         self.deferred = set()  # dynamic: groups to leave the VRAM at the next pass (the block running was one of theirs)
@@ -380,7 +383,9 @@ class StateRing:
     @property
     def group_bytes(self):
         """VRAM of a group kept in VRAM (a dynamic ring's tensors have their exact shapes)."""
-        return self.count * _packed([((shape[0] + (not self.dynamic), *shape[1:]), dtype) for shape, dtype in self.capacity])[1]
+        if self.dynamic:
+            return self.count * self.record
+        return self.count * _packed([((torch.Size(shape).numel() + 1,), dtype) for shape, dtype in self.capacity])[1]
 
     @property
     def slot_bytes(self):
@@ -395,7 +400,7 @@ class StateRing:
 
     def _room(self):
         """The VRAM the model's preload leaves to the state this ring keeps in VRAM: its room, less the state the model's other rings keep."""
-        return self.manager.state_room(self.model_id) - (self.manager.state_bytes(self.model_id) - self.resident_bytes)
+        return self.manager.state_room(self.model_id) - (self.manager.state_commitment(self.model_id) - self.resident_bytes)
 
     def _stream(self):
         stream = getattr(self.manager, "transfer_stream", None)
@@ -621,7 +626,7 @@ class StateRing:
     def _plan_resident(self):
         """The blocks keeping their state in VRAM, decided when blocks are stored after a reset: whole groups of `count` consecutive blocks
         whose weights MMGP keeps in VRAM, spread over the tower, as many as the room the preload leaves to the state (offload.state_room)."""
-        per_group = self.count * _packed([((shape[0] + 1, *shape[1:]), dtype) for shape, dtype in self.capacity])[1]  # with their spare row
+        per_group = self.group_bytes
         groups = [range(start, start + self.count) for start in range(0, self.blocks - self.count + 1, self.count)]
         eligible = [group for group in groups if all(self._weights_resident(block) for block in group)]
         take = min(len(eligible), max(0, int(self._room() // per_group))) if RESIDENT else 0
@@ -633,14 +638,15 @@ class StateRing:
             for block in [block for block in self.resident if block not in chosen]:
                 self._drop(block)
                 changed = True
-            for block in sorted(chosen - set(self.resident)):  # a spare row: no CUDA graph adopts them as its static storage
-                self.resident[block] = [torch.empty((shape[0] + 1, *shape[1:]), dtype=dtype, device=self.device)[:shape[0]] for shape, dtype in self.capacity]
+            for block in sorted(chosen - set(self.resident)):  # one spare element: no CUDA graph adopts them as its static storage
+                self.resident[block] = [torch.empty(torch.Size(shape).numel() + 1, dtype=dtype, device=self.device)[:-1].view(shape)
+                                        for shape, dtype in self.capacity]
                 changed = True
         finally:
             self.planning = False
         if changed:
             self.manager.state_changed(self.model_id)
-            memory_pressure.register(self, 0) if self.resident else memory_pressure.unregister(self)  # released before the weights
+            memory_pressure.register(self, STATE_PRIORITY) if self.resident else memory_pressure.unregister(self)  # released before the weights
 
     def _drop(self, block):
         """The block's state leaves the VRAM: it streams its record again from now on."""
@@ -699,17 +705,39 @@ class StateRing:
                     self.handles.setdefault(block, [])[:] = self._resident_views(block)
         finally:
             self.planning = False
-        memory_pressure.register(self, 1.5 if auto_preload.STATE_FIRST else 0)  # after the preloaded blocks when the state ranks before them
+        memory_pressure.register(self, STATE_PRIORITY)  # spill before the preloaded weights
         if not self.storing:  # the cycle storing them measures them as its activations, as a cache the model would keep on the GPU
             self.manager.state_changed(self.model_id)
 
     def _admit(self, group):
         """Dynamic, a group stored by the pass computing its state: kept in VRAM if the peak of the pass so far, raised by the group, stays
         within the VRAM by the dynamic preload's margin (no VRAM pressure: the weights the preload keeps stay); otherwise stored in RAM."""
+        if self.preload_plan is not None and not (self.preload_plan.store_room or self.preload_plan.state_room):
+            self.refused.add(group)
+            return False
         if group in self.admitted:
             return True
         if group >= self.groups or group in self.refused:
             return False
+        # Under automatic preload the pass computing a new ring may spend only the slack
+        # after all the model's weights and the groups already promised to its other rings.
+        if self.preload_plan is not None:
+            if self.wanted is not None and group not in self.wanted:
+                return False
+            if self.wanted is None:
+                room = self.preload_plan.state_room
+                # If the rest will stream, leave room for their slots. A complete bank needs none.
+                cost = self.group_bytes
+                if self.slots is None and len(self.resident) + self.count < self.blocks:
+                    cost += self.slot_bytes
+                if not room and self.preload_plan.store_room:
+                    room = self.preload_plan.store_room
+                    cost = (self.blocks - len(self.resident)) * self.record
+                    if self.slots is None and self.blocks % self.count:
+                        cost += self.slot_bytes
+                if room < cost or room - cost < self.manager.state_commitment(self.model_id):
+                    self.refused.add(group)
+                    return False
         if allocator.mark_peak(self.device) + self.group_bytes + auto_preload.MARGIN > allocator.stats(self.device)["reserved"] + allocator.room(self.device):
             self.refused.add(group)
             return False
@@ -725,6 +753,11 @@ class StateRing:
         for view, tensor in zip(self._views(self.full[block][0]), self._resident_views(block)):
             transfer.ram_copy_(view, tensor)  # (from RAM at an unload: on this thread alone, not PyTorch's CPU threads, which then spin)
         self.written.add(block)
+
+    def _uncommitted(self, group):
+        # reserve() can precede the block's preload hook. There is no RAM record to fall back to
+        # until store() commits the write, and the caller already has these views.
+        return self.storing and any(block in self.resident and block not in self.stored for block in self._group(group))
 
     def _demote(self, group):
         """A group of a dynamic ring leaves the VRAM, written back to RAM first: its blocks stream their records from now on."""
@@ -743,10 +776,11 @@ class StateRing:
         others leave now (the group of the block running at the next pass); the groups planned come back as their blocks are streamed
         (fetch), without other transfers."""
         self.wanted = set(groups)
+        self.admitted.intersection_update(self.wanted)
         current = None if self.current is None else self.current // self.count
         changed = False
         for group in sorted({block // self.count for block in self.resident} - self.wanted):
-            if group == current:
+            if group == current or self._uncommitted(group):
                 self.deferred.add(group)
             else:
                 changed |= self._demote(group)
@@ -757,6 +791,8 @@ class StateRing:
     def _promote(self, block):
         """Dynamic, before a block planned in VRAM runs: its state fills tensors of its own from its slot (prefetched there) or its record,
         if the VRAM has room for them without pressure (otherwise it streams again at this pass)."""
+        if self.preload_plan is not None and not self.preload_plan.state_room:
+            return
         if cuda_graphs.recording() or torch.cuda.is_current_stream_capturing():
             return
         stats = allocator.stats(self.device)
@@ -904,7 +940,10 @@ class StateRing:
             for group in reversed(auto_preload.even_order(self.groups)):
                 if freed >= need:
                     break
-                if group != running and self._demote(group):
+                if group != running and not self._uncommitted(group) and self._demote(group):
+                    self.admitted.discard(group)
+                    self.refused.add(group)
+                    self.promote.difference_update(self._group(group))
                     if self.wanted is not None:
                         self.wanted.discard(group)  # not filled again before the next plan
                     freed = before - _allocated(self.device)
@@ -919,7 +958,7 @@ class StateRing:
         self.manager.state_changed(self.model_id)
         if freed > 0:
             if not parked:  # parked: what other models take does not count against its workload
-                self.manager.state_pressure(self.model_id, freed, dynamic=True) if self.dynamic else self.manager.state_pressure(self.model_id, freed)
+                self.manager.state_pressure(self.model_id, freed)
             tqdm.write(f"[mmgp] {self.name}: VRAM short, {freed / 2 ** 20:.0f} MB of state kept in VRAM released")
         return max(0, freed)
 
@@ -978,8 +1017,9 @@ class StateRing:
         own = block in self.handles and len(tensors) == len(self.handles[block]) and all(tensor is handle for tensor, handle in zip(tensors, self.handles[block]))
         self._prepare(block, shapes)
         ram, locked = self.full[block]
-        # a dynamic ring keeps a block computed by this pass in VRAM if its group is kept there, without any copy to RAM
-        in_vram = self.dynamic and (block in self.resident or current and self._admit(block // self.count))
+        # reserve() may precede the block hook that opens the preload cycle. Never change its destination
+        # at store(): these tensors were filled in place and the store has no independent copy to transfer.
+        in_vram = self.dynamic and (block in self.resident or current and not own and self._admit(block // self.count))
         if in_vram:
             self.written.discard(block)
         else:
@@ -1037,7 +1077,8 @@ class StateRing:
         measured from here (the cycles other models left open end first, as when a model loads)."""
         self.wanted, self.promote, self.deferred, self.refused, self.admitted, self.storing = None, set(), set(), set(), set(), True
         preload = getattr(self.manager, "auto_preload", None)
-        if preload is None or self.model_id not in preload.plans:
+        self.preload_plan = preload.plans.get(self.model_id) if preload is not None else None
+        if self.preload_plan is None:
             auto_preload.end_open_cycles(self.manager, self.model_id)
             allocator.mark_reset(self.device)
 
@@ -1403,6 +1444,7 @@ class StateRing:
         self.held, self.stored, self.prepared = [None] * self.count, set(), False
         self.generation += 1
         self.written, self.promote, self.deferred, self.skips = set(), set(), set(), {}  # the records are stale
+        self.wanted = None
 
     def _free(self):
         """Frees the slots, the state kept in VRAM and the RAM (waits for the GPU); the ring stays attached to the blocks."""

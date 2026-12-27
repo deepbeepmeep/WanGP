@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 from postprocessing import spatial_upsamplers as api
-from .runtime import DEPTH_RESOLUTION_DIVISORS, MOTION_VECTOR_METHODS, NR_MODES, USE_DEPTH_GUIDE, NeuralRenderStream, OpeningNeuralRenderStream, configure_depth_estimator, neural_render, release_flow_model, unavailable_reason, validate_nr_dimensions
+from .runtime import DEPTH_RESOLUTION_DIVISORS, MOTION_VECTOR_METHODS, NR_MODES, USE_DEPTH_GUIDE, NeuralRenderStream, OpeningNeuralRenderStream, configure_depth_estimator, neural_render, release_flow_model, stream_motion, unavailable_reason, validate_nr_dimensions
 
 
 class DLSS5SpatialUpsampler(api.SimpleScaleSuffixMixin):
     METHOD = "dlss5"
     DEPTH_RESOLUTION_CHOICES = [("Full Res", "full"), ("Half Res (default)", "half"), ("Quarter Res", "quarter")]
-    MOTION_VECTOR_CHOICES = [("Original (default, faster)", "original"), ("RAFT (better quality)", "raft")]
+    MOTION_VECTOR_CHOICES = [("Automatic (Default)", "original"), ("Standard DIS", "standard"), ("RAFT (Higher Quality)", "raft")]
     batch_image_inputs = True
 
     def __init__(self, server_config=None, files_locator=None):
@@ -65,7 +65,9 @@ class DLSS5SpatialUpsampler(api.SimpleScaleSuffixMixin):
         with gr.Group():
             with gr.Row():
                 depth_resolution = gr.Dropdown(choices=self.DEPTH_RESOLUTION_CHOICES, value=config["depth_resolution"], label="DLSS 5 Depth Resolution Precision", info="Run depth extraction at the render resolution, or resize each frame to half/quarter width and height for lower latency and memory use.", interactive=not lock_config)
-                motion_vector = gr.Dropdown(choices=self.MOTION_VECTOR_CHOICES, value=config["motion_vector"], label="DLSS 5 Motion Vector", info="Original uses the faster OpenCV DIS estimator. RAFT generally produces higher-quality motion vectors.", interactive=not lock_config)
+                motion_vector = gr.Dropdown(choices=self.MOTION_VECTOR_CHOICES, value=config["motion_vector"], label="DLSS 5 Motion Vector",
+                                            info="Automatic uses Fast DIS when both DLSS stages run on a live camera. The smaller motion grid can miss fine movement. Standard DIS keeps the original motion estimates. RAFT favors quality.",
+                                            interactive=not lock_config)
         return [("depth_resolution", depth_resolution), ("motion_vector", motion_vector)]
 
     @classmethod
@@ -127,9 +129,9 @@ class DLSS5SpatialUpsampler(api.SimpleScaleSuffixMixin):
         config = self.config()
         # (a live stream: no depth model beside the model making the frames, whose VRAM plan it would upset)
         parameters = parameter_values or {}
-        background = parameters.get("prepare_during_opening") and config["motion_vector"] == "original"
+        background = parameters.get("prepare_during_opening") and config["motion_vector"] != "raft"
         stream = OpeningNeuralRenderStream if background else NeuralRenderStream
-        return stream(width, height, scale, depth_resolution=config["depth_resolution"], motion_vector=config["motion_vector"],
+        return stream(width, height, scale, depth_resolution=config["depth_resolution"], motion_vector=stream_motion(config, parameters),
                       intensity=float(parameters.get("intensity", 1.0)), estimate_depth=False, stabilize=bool(parameters.get("stabilize", False)))
 
     def release_vram(self):

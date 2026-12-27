@@ -11,6 +11,7 @@ If you used the Avatar app, your conversations, productions, cast and settings c
 
 1. Use the tabs above the portraits on the start screen. Choose **Solo** for one character or **Group** for up to three. In Group, pick the characters in seating order.
 2. Turn on **Audio Only** to talk by voice alone, or leave it off to see the characters move (see **Audio Only** below).
+   Live video keeps each speaker in close-up, including during actions.
    Click **Start Conversation**. Soulmancer remembers the last Solo or Group session you launched and keeps a separate cast for each tab. For scripted lines, see **Studio** below.
    The first start of a WanGP session loads the voice, the transcriber, Deepy and the avatar model, which
    takes a minute or two; the character then greets you and introduces itself.
@@ -99,7 +100,8 @@ you speak, check that your browser is using the right microphone and that it is 
 - **Auto + Interrupt** keeps listening once the session is ready, including while Deepy reloads or prepares a reply.
   When your message is transcribed, Deepy can stop thinking and answer your updated request.
   If you speak over a character or a reply arrives while you speak,
-  playback pauses immediately when speech is detected. Your final words replace the rest of the reply.
+  playback pauses immediately when speech is detected. With **Idle Animation** on, the character can keep
+  moving while the microphone checks what you said. Your final words replace the rest of the reply.
   If the microphone picked up a noise and no words are recognized, playback continues where it paused
   without a warning.
   Use headphones if sound from the speakers triggers an interruption. Echo cancellation depends on your
@@ -138,6 +140,12 @@ Ending the session closes the microphone. Opening a page on an already running s
 speaking frame of the reply. **First chunk** ends earlier, when the server publishes the first video chunk containing speech.
 The gap includes delivery, decoding and playback buffering. Hover over the timing to see the server's breakdown.
 
+The console shows two different rates. **Generating Speech** counts ZONOS audio frames. **Avatar video generation
+between chunks** measures the server's video output during a line, including time spent waiting for speech.
+ZONOS can still be making the rest of the line while Vidu animates the first words. The two models take turns
+on the GPU. New movement directions also take time to process. The video rate appears after at least four
+updates and excludes the wait for the first picture. Playback runs at 24 fps.
+
 The avatar can render ahead of playback. Once the requested lines have been generated, Deepy can return to listening
 or work on the next task while you still hear the reply. In a group the voices play in order, and the silence timer
 starts when the last voice finishes.
@@ -146,7 +154,10 @@ Soulmancer numbers lines internally across all speakers, even when Deepy queues 
 Deepy gets the last completed line, the words you likely heard from the current speaker and the range to discard.
 If your words are still being transcribed, Deepy waits for them before answering again.
 It uses voice alignment when available, then estimates from playback time and line duration or speaking rate.
-The next video for an interrupted character starts with the last displayed frame available in the recording.
+With **Idle Animation** on, the player looks for a recent quiet moment in the same view. When no quiet frames match,
+the character can still hold a pose until the next reply.
+
+When the camera stays at the same distance, the next video for an interrupted character starts with the last displayed frame available in the recording.
 This discards the video cache for unseen motion. If that frame is unavailable the character restarts from its portrait.
 With matching DLSS settings and frame size the replacement stream reuses the worker and resets its motion history.
 There can be a small shift in framing when the model starts again.
@@ -395,10 +406,30 @@ Ask for an action and the character can perform it while speaking. Try “Balanc
 of your hat.” You can ask for a different setting or outfit, then continue the scene in the next reply. Short, clear actions work
 best. Fine movements and the exact positions of objects can vary.
 
-Vidu can create an outfit, prop or setting directly while the character speaks. In a game or story, the characters can
-also change their looks on their own initiative. A specific item, such as a jacket you designed, can use your photo or
+For a longer movement in live video chat, try “Dance for me” or “Turn around on your chair for four seconds without talking.”
+You can ask for a sequence too. Try “Say ‘Here goes!’ and sway from side to side for three seconds, then roll your shoulders
+for three seconds.” To control when the character speaks, try “Bow, then say ‘Hello’ when you’re upright again,”
+“Say ‘Hello’ while waving,” or “Say ‘Here goes!’ first, then bow in silence.” Each character in a group can do this
+in the same reply. Deepy can direct up to six consecutive movements per line, timed in half-second steps.
+Each movement lasts 0.5 to 5 seconds and the sequence can last up to 15 seconds. When speech ends first, the first fully silent half-second
+switches to a closed-lips direction for the remaining movement. You can interrupt it just like speech.
+The camera stays close. For a dance, ask for shoulder rolls, swaying or hand movements.
+When the start and end poses look alike, Deepy can describe intermediate poses so the movement is visible.
+If the character skips part of a movement, try describing the pose halfway through it.
+Use extra phases for distinct steps such as raising a hand, waving and lowering it. Dividing a turn into
+more phases can make the character pause or reverse direction. A face can look different as it comes back into view.
+
+For an object, say where it starts and where it should end up. Try “Silently lift a red mug, take a sip and lower it
+out of view. Spend two seconds on each step.” You can ask the character to keep an object for the next reply.
+Playing an instrument this way is a visual performance. It does not generate instrumental audio.
+
+Vidu can create an outfit, prop or setting directly while the character speaks. Each character keeps their clothes and setting
+through conversation and actions unless you request a change or the story calls for one. Mentioning Paris in conversation
+leaves the scene in place. Ask to change just the jacket to keep the current background, or ask to return to the original
+outfit and setting to start again from the selected portrait. Small visual details can drift during large movements.
+A specific item, such as a jacket you designed, can use your photo or
 a custom image made for that purpose. A portrait that shows the shoulders and upper chest gives clothes more room
-than a face filling the frame. For costumes, Soulmancer asks for a waist-up view unless the action specifies another shot.
+than a face filling the frame. For a jacket or shirt, describe visible details such as the collar, shoulders and sleeves.
 It uses a garment photo as a clothing reference for the speaker. If a change misses, describe what you can see.
 Deepy is prompted to retry the live direction and avoid claiming success from the spoken line alone.
 
@@ -415,6 +446,11 @@ and Soulmancer includes it in each speaker’s direction. In a close-up, describ
 Soulmancer keeps each speaker’s outfit, setting and persistent objects separately. Try “Gizmo, keep a gold compass
 clipped to your chest.” Move everyone to a different location and Gizmo keeps the compass. Ask to put the compass
 away or return to the original outfit or background to reset that part of the scene.
+
+While online, Soulmancer can download the models for its cast picture and video templates, Studio previews and cutaways
+even when Deepy's [Allow Model Downloads](DEEPY.md#allow-model-downloads) is set to **No Downloads**.
+Offline, these features require the model files to be installed already.
+
 For a video featuring the cast, Deepy is instructed to check your default video template with references first,
 including on Replay, unless you name a model or template. Once the model is selected, Deepy aims for 15 seconds
 within its limits. A duration you specify takes precedence.
@@ -491,12 +527,15 @@ Edit any of them, or click **New Avatar** to create your own:
   orientation, works best. Leave some room above the head and beside the shoulders. Soulmancer widens tall portraits to roughly
   3:4 at the selected pixel budget. A group shares one video size so characters can take turns without reloading. Wider
   portraits can still be cropped at the sides.
+- Live conversations use the main portrait. If you saved a second view in an earlier version, Soulmancer keeps that image
+  and your framing preference with the character. Editing its name, voice or personality leaves both intact.
+  Replacing the main portrait unpairs the old full-body upload.
 
 Editing a built-in character saves a copy and keeps the original. If the character is in the selected group,
 the copy takes its place in the same seat when you click **Done**. The original cast keeps its conversation history.
 Use different names for the characters in a group so Deepy can address each one.
 
-**Export** (in a character's form) saves the character as last saved, including portrait, voice sample, personality, speaking style, expressiveness, reply length and look, in a
+**Export** (in a character's form) saves the character as last saved, including the portrait, optional full-body image, framing, voice sample, personality, speaking style, expressiveness, reply length and look, in a
 .zip file. **Import Avatar** (in the Cast window) adds a character from such a file, as a new character of yours: a way to keep your
 characters, move them to another PC or share them.
 
@@ -519,7 +558,9 @@ The gear icon opens **Settings**. Switch tabs to review your choices, then selec
 
 - **Idle Animation** keeps the character moving while you talk. When the video runs far enough ahead of speech,
   the character occasionally refreshes its listening pose with a blink, a small nod or a head tilt. Otherwise it can
-  reuse a listening clip. Turn this off to hold the last picture.
+  reuse a listening clip. When you interrupt, Soulmancer looks for a recent quiet moment that matches the
+  character on screen. If the outfit or setting has changed and no matching clip is available yet, the picture
+  holds until fresh video arrives. Turn this off to hold the last picture whenever the character stops speaking.
 - **When You Speak While Deepy Works**: what your words do while Deepy is making something it announced (an image, a video).
   **Let It Finish** (the default) lets it finish, then Deepy answers you. **Cancel the Work** cancels it at once and Deepy answers you
   without waiting: quicker when you change your mind, but a remark while you wait cancels it too.
@@ -638,12 +679,11 @@ The gear icon opens **Settings**. Switch tabs to review your choices, then selec
     and the Reserved RAM budget has room. Pinning offers little benefit when both stay in VRAM.
   - The automatic memory profile and text encoder choices account for the extra RAM. If the combined models
     exceed the budget, Soulmancer suggests disabling pinning here. Your other Deepy sessions keep their own settings.
-- **ZONOS Voice Weights** defaults to **Auto** for new settings. It follows the automatic choice for **Avatar Weights**
-  even when you select a different avatar format manually. Auto selects **NVFP4 + Q4 Residual** on RTX 50 series GPUs
-  and newer, and **W4A8 + Q4 Residual** on earlier GPUs. The dropdown shows the resolved format.
-  Soulmancer downloads the selected voice weights on first use and reuses local files. Existing manual choices stay selected.
-  Choose **Original (BF16)** for the original voice weights.
-  **NVFP4 + Q4 Residual** and **W4A8 + Q4 Residual** compress the routed experts and include a second
+- **ZONOS Voice Weights** defaults to **Auto (Q4)**. Both Auto and **Q4 + Q4 Residual** follow WanGP's
+  **Q4 Transformer Preference** within the available voice formats. The voice supports NVFP4 and W4A8.
+  When W4A4 is requested, the voice falls back to NVFP4 on Blackwell or W4A8 on earlier GPUs.
+  Older manual 4-bit settings now use Q4. Choose **Original (BF16)** to keep the original voice weights.
+  Soulmancer downloads the selected weights on first use. Both 4-bit formats compress the routed experts and include a second
   4-bit approximation of their rounding error. They save about 630 and 614 MiB of weights respectively in RAM and
   when the voice is loaded in VRAM. Timing and pronunciation can change. Start or reopen a conversation to switch.
   For the selected Q4 voice, Soulmancer looks first for a local **Pruned** checkpoint, then **Compact**, then the standard file.
@@ -676,15 +716,16 @@ The gear icon opens **Settings**. Switch tabs to review your choices, then selec
     In a group, speakers share the active buffers. When they switch, the outgoing speaker's audio history goes to RAM
     and any caption or reference without a saved copy is encoded again when that speaker returns.
 - **Avatar Weights** controls model precision and the number of transformer passes.
-  **Auto** selects **NVFP4 · 3 Passes** on RTX 5090-class GPUs (at least 170 streaming multiprocessors and 28 GiB of VRAM).
-  Other RTX 50 series GPUs use **NVFP4 PDD · 2 Passes**. Earlier GPUs use **W4A8 PDD · 2 Passes**.
-  Changing the setting reloads the avatar at its next line.
-  - **INT8 · 3 Passes** gives the highest portrait fidelity (about 24 GB).
-  - **NVFP4 · 3 Passes** and **W4A8 · 3 Passes** use a 4-bit transformer and full refiner
-    (about 13.6 GB for NVFP4 and 13.7 GB for W4A8).
-  - **NVFP4 PDD · 2 Passes** and **W4A8 PDD · 2 Passes** use the standard transformer, a PDD adapter
-    and a smaller refiner (about 10.7 GB total). The opening chunk uses three passes, then each chunk uses two.
-    WanGP downloads the adapter and any required refiner on first use. Saved Slim choices open as PDD in the same format.
+  **Auto** selects three passes on RTX 5090-class GPUs (at least 170 streaming multiprocessors and 28 GiB of VRAM).
+  Other GPUs use Q4 PDD with two passes after the opening chunk. Both Q4 schedules follow
+  [WanGP's Q4 Transformer Preference](SETTINGS.md#choosing-q4-transformer-weights).
+  Changing the format reloads the avatar at its next line.
+  - **INT8 · 3 Passes** uses an 8-bit backbone and refiner (about 24 GB).
+  - **Q4 · 3 Passes** uses a 4-bit transformer and full refiner (about 13 GB).
+  - **Q4 PDD · 2 Passes** uses the standard transformer, a PDD adapter and a smaller refiner (about 10 GB total).
+    The opening chunk uses three passes, then each chunk uses two. The W4A4 slim refiner keeps 12 trained down
+    projections in W4A8. WanGP downloads the adapter and required refiner on first use.
+    Saved Slim and PDD choices open as Q4 PDD.
 
   All Avatar weight choices use **DBM LightVAE** by default. This decoder was trained against the full Wan 2.2 VAE
   to reduce the fine grid pattern and retain more detail.
@@ -816,7 +857,7 @@ Soulmancer’s settings start on **Auto**: they read your GPU, VRAM and RAM and 
    - If you selected Bonsai, use **Settings > Performance > Keep Bonsai in Reserved RAM**. You can leave pinning disabled for Qwen4 in WanGP.
    - If you use Qwen4, **Keep Deepy in Reserved RAM** in WanGP needs about 30 GB of Reserved RAM for **Base Model** and about 55 GB for **Base Model and All Experts** alongside the avatar. Use this on PCs with 96 GB of RAM or more. Without that room it slows the avatar badly, so leave it **Disabled**. It does nothing with a cloud agent.
 7. **480p answers fastest.** Higher video qualities can fall behind the voice even on fast GPUs.
-8. **Keep your kernels up to date.** Choose **Upgrade** in WanGP's update script. WGPKernels 1.8.0 and later speed up the 4-bit avatar. On supported CUDA 13 GPUs, [WGPKernels 1.8.1](INSTALLATION.md) also reduces the VRAM Deepy needs to process long prompts with NVFP4 or MXFP8 routed experts. Current **GGUF kernels** speed up Deepy.
+8. **Keep your kernels up to date.** Choose **Upgrade** in WanGP's update script. [WGPKernels 1.9.0](INSTALLATION.md) accelerates W4A4 and W4A8 on CUDA 12.8 and 13.0. On supported CUDA 13 GPUs, it also reduces the VRAM Deepy needs to process long prompts with NVFP4 or MXFP8 routed experts. Current **GGUF kernels** speed up Deepy.
 9. **Give Soulmancer the GPU.** A generation running in the background, a game or a browser playing video slows every reply. Leave the **Avatar Memory Profile** on Auto. Auto considers both VRAM capacity and whether the render uses a refiner.
 
 If **Directions and avatar setup** takes seconds on every change of action, check **Configuration > RAM/VRAM Management > Direct Checkpoint Reads**.

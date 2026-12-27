@@ -121,14 +121,21 @@ class Zonos3Pipeline:
         conditions = [(condition_start + table, table, bucket) for table, bucket in enumerate(buckets)]
         return rows, voice.get("embedding"), speaker_row, conditions, silence
 
-    def _stretches(self, spoken, cues, values):
+    def _stretches(self, spoken, cues, values, leads=()):
         """The steered stretches of a take: [(its first text token, (constant, released) deltas kept from the Voice Controls, those of
-        its cue)]: the Voice Controls from the start, then each inline cue from the first token of its words (0 is BOS). None when
-        nothing steers the hidden states."""
+        its cue)]: the Voice Controls from the start, then each inline cue from its first token minus its optional lead (0 is BOS).
+        None when nothing steers the hidden states."""
         parts = spoken.split(CUE_MARKER)
-        stretches = [(0 if index == 0 else len(self.text.spoken_ids(CUE_MARKER.join(parts[:index]))) - 1,
-                      *(self.steering.hidden(doses(controls)) for controls in ((values, {}) if index == 0 else cue_values(values, cues[index - 1]))))
-                     for index in range(len(parts))]
+        stretches = [(0, self.steering.hidden(doses(values)), (None, None))]
+        for index, cue in enumerate(cues):
+            anchor = len(self.text.spoken_ids(CUE_MARKER.join(parts[:index + 1]))) - 1
+            # A style immediately followed by a combined cue has no words of its own. Otherwise preserve
+            # at least one token of the preceding stretch, even for an emphasized word at the start.
+            if leads and leads[index]:
+                if index and not parts[index].strip():
+                    stretches.pop()
+                anchor = min(anchor, max(stretches[-1][0] + 1, anchor - leads[index]))
+            stretches.append((anchor, *(self.steering.hidden(doses(controls)) for controls in cue_values(values, cue))))
         if all(delta is None for _, kept, cue in stretches for delta in (*kept, *cue)):
             return None
         return stretches
@@ -384,7 +391,8 @@ class Zonos3Pipeline:
                     # the original text, cue timing, and all condition rows.
                     repeat_speaker = single_voice and speakers <= 1 and "embedding" in voices[speaker] and _internal_question(spoken)
                     rows, embedding, speaker_row, conditions, silence = self._prompt(spoken, voices[speaker], rate, immediate, repeat_speaker)
-                    stretches = self._stretches(spoken, [parse_controls(cue, cue=True)[0] for cue in cues], values)
+                    parsed = [parse_controls(cue, cue=True) for cue in cues]
+                    stretches = self._stretches(spoken, [controls for controls, _ in parsed], values, [options.get("lead", 0) for _, options in parsed])
                     length = len(self.text.spoken_ids(spoken))
                     stream = None if audio_stream is None else _TakeStream(
                         self, rows[len(rows) - silence:], audio_stream, on_audio_step,

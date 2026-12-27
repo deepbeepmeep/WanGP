@@ -34,7 +34,7 @@ from PIL import Image
 from safetensors.torch import load, save
 from tqdm import tqdm
 
-from shared import attention_kit
+from shared import attention_kit, kv_history
 from shared.kernels import ops as kernels
 from shared.utils.phase_progress import check_abort, set_phase_status
 from shared.utils.world_exploration import EXPLORE_PROMPT, exploration_for
@@ -192,10 +192,7 @@ def select_memory(latent_c2w, chunk):
 def _camera_(x, matrices, frame_rows):
     """In place on x (batch, tokens, heads, 128): channels 96:128 of the rows of each frame (frame_rows tokens) times its matrix, in FP32
     rounded once."""
-    suffix = x[..., PROPE_START:]
-    for frame, matrix in enumerate(matrices):
-        part = suffix[:, frame * frame_rows:(frame + 1) * frame_rows]
-        part.copy_((part.float().unflatten(-1, (-1, 4)) @ matrix).flatten(-2))
+    kernels.frame_transform_4x4_(x[..., PROPE_START:], matrices, frame_rows)
 
 
 def _rotate_(x, rope):
@@ -221,16 +218,20 @@ class SolarHistory:
     """The keys and values a pass attends besides its own rows (see the module), and the attention of the blocks during SolarWM's passes
     (set on each block's attention as `solar`: Attention.forward hands its input to it)."""
 
-    def __init__(self, transformer, condition_rows, prefix_rows, rows_per_frame, placement="auto", precision="q8"):
+    def __init__(self, transformer, condition_rows, prefix_rows, rows_per_frame, placement="auto", precision="q8",
+                 *, chunks=None, memory=True):
         self.blocks = [transformer.blocks[index] for index in transformer.kept_blocks]
         self.q8 = precision == "q8"
         attention = self.blocks[0].attn
         self.heads, self.head_dim = attention.heads, attention.head_dim
         self.condition_rows, self.prefix_rows, self.chunk_rows = condition_rows, prefix_rows, CHUNK * rows_per_frame
-        self.memory_start, self.slots_start = prefix_rows, prefix_rows + MEMORY_FRAMES * rows_per_frame
-        self.capacity = self.slots_start + WINDOW * self.chunk_rows
-        self.shapes = ([((self.capacity, self.heads, self.head_dim), torch.int8), ((self.capacity, self.heads, self.head_dim // attention_kit.GROUP), torch.float16)] * 2
-                       if self.q8 else [((self.capacity, self.heads, self.head_dim), transformer.dtype or torch.bfloat16)] * 2)
+        # A retrieved frame must be older than the entire rolling window.
+        retrieve = memory and (chunks is None or chunks > WINDOW + 1)
+        self.memory_start = prefix_rows
+        self.slots_start = prefix_rows + (MEMORY_FRAMES * rows_per_frame if retrieve else 0)
+        self.capacity = self.slots_start + kv_history.retained_steps(WINDOW, chunks) * self.chunk_rows
+        self.shapes = kv_history.plane_shapes(self.capacity, self.heads, self.head_dim, transformer.dtype or torch.bfloat16,
+                                              "int8" if self.q8 else "bf16")
         dynamic = placement == "auto" and runtime.dynamic_state(self.blocks)  # in VRAM as far as the dynamic preload leaves room, in RAM beyond
         self.ring = runtime.state_ring(self.blocks, "SolarWM History", resident="dynamic" if dynamic else False)
         self.handles, self.stored, self.written = [None] * len(self.blocks), set(), 0
@@ -332,6 +333,7 @@ class SolarWM:
         self.pipeline, self.transformer, self.memory = pipeline, pipeline.transformer, memory
         self.placement, self.precision = placement, precision
         self.history, self.latents = None, []
+        self.window_table = None
 
     @property
     def device(self):
@@ -374,9 +376,14 @@ class SolarWM:
     def _window_rope(self, chunk):
         """Rotary table of the window of chunk (its history, then itself): the positions SolarWM renumbers from the text's end."""
         frames = (chunk - max(0, chunk - WINDOW) + 1) * CHUNK
+        # All denoising steps and the clean write see the same local positions.
+        # Once the window fills, later chunks also reuse its renumbered rows.
+        if self.window_table is not None and self.window_table.shape[1] == frames * self.rows_per_frame:
+            return self.window_table
         with torch.device("cpu"):  # the packing helpers allocate on the default device, as in the model's _layout
             times = _video_t_grid(frames, float(self.text_len))
-        return self._rope(self._frame_positions(times))
+        self.window_table = self._rope(self._frame_positions(times))
+        return self.window_table
 
     def _time_rows(self, times):
         return self.transformer._time_embedding(torch.tensor(times, dtype=torch.float32, device=self.device))
@@ -388,10 +395,11 @@ class SolarWM:
             hidden = model.blocks[block_index]([hidden], temb, segments, None)
         return hidden
 
-    def begin(self, conditions):
-        """A new history for a world of these conditions (prepare()): its prefix passes. latents: the committed chunks, for the memory."""
+    def begin(self, conditions, chunks=None):
+        """Start the prefix passes. A bounded rollout counts restored and new chunks together."""
         model = self.transformer
         self.end()
+        self.chunks = chunks
         self.latent_h, self.latent_w = (int(size) for size in conditions["latent_size"])
         text_tags = conditions["text_tags"]
         self.text_len = text_tags.numel()
@@ -404,7 +412,8 @@ class SolarWM:
         condition_rows = self.text_len + self.rows_per_frame
         prefix_rows = layout.sequence_length - layout.video_indices.numel() + layout.num_condition_video_rows
         positions = layout.position_ids[:prefix_rows]
-        self.history, self.latents = SolarHistory(model, condition_rows, prefix_rows, self.rows_per_frame, self.placement, self.precision), []
+        self.history = SolarHistory(model, condition_rows, prefix_rows, self.rows_per_frame, self.placement, self.precision,
+                                    chunks=chunks, memory=self.memory)
         identity = prope_matrices(np.eye(4)[None], self.device)
         runtime.ensure_loaded(model)
         text = model.preprocess_text_embeds(conditions["prompt_embeds"].to(self.device, self.dtype))[0]
@@ -423,10 +432,15 @@ class SolarWM:
         self._run_blocks(audio, self._time_rows([float(conditions["audio_time"][0])]), [(0, audio.shape[0], MINIMAX_H3_AUDIO_TAG)])
         self.history.written = prefix_rows
 
-    def end(self):
+    def release_history(self):
+        self.window_table = None
         if self.history is not None:
             self.history.close()
-        self.history, self.latents = None, []
+            self.history = None
+
+    def end(self):
+        self.release_history()
+        self.latents = []
 
     def _memory_pass(self, chunk, ids, matrices):
         """The keys and values of the memory frames ids (latent indices) chunk sees, written once for its passes: rows that attend text,
@@ -489,7 +503,12 @@ class SolarWM:
                 current = clean * times[step + 1] + noise * (1.0 - times[step + 1])
             if step_callback is not None:
                 step_callback(clean)
-        self._chunk_pass(chunk, clean, CLEAN_TIME, cameras, memory_rows, True)
+        if self.chunks is not None and chunk + 1 == self.chunks:
+            # Only latents and poses go into the file. Reopening it reconstructs
+            # all K/V, including this chunk. Interactive moves always commit.
+            self.latents.append(clean.to("cpu", torch.bfloat16))
+        else:
+            self._chunk_pass(chunk, clean, CLEAN_TIME, cameras, memory_rows, True)
         return clean.cpu(), ids
 
     def replay(self, chunk, latents, latent_c2w):
@@ -559,7 +578,7 @@ class SolarWorld:
         self.engine.placement, self.engine.precision = history_choices(custom_settings)
         return {"solarwm_history": self.engine.placement, "solarwm_history_precision": self.engine.precision}
 
-    def _new(self, image, description, height, width, seed, custom_settings=None):
+    def _new(self, image, description, height, width, seed, custom_settings=None, chunks=None):
         self.close_session()
         history = self._history(custom_settings)
         set_phase_status("Preparing the World")
@@ -568,7 +587,7 @@ class SolarWorld:
                          "height": height, "width": width, "seed": seed, "fps": FPS, "steps": STEPS, "memory": self.engine.memory,
                          "world": {"description": description, "segments": []}, "segments": [], "chunks": [], "history": history}
         self.camera = KeyboardCamera()
-        self.engine.begin(self.conditions)
+        self.engine.begin(self.conditions, chunks)
 
     def _move(self, keys, count, event, text, callback, progress):
         """count chunks with the camera moved by keys (explorer key names)."""
@@ -611,7 +630,7 @@ class SolarWorld:
             archive.writestr("poster.jpg", _jpeg(self.poster))
         return buffer.getvalue()
 
-    def _open(self, path, custom_settings=None):
+    def _open(self, path, custom_settings=None, additional=None):
         self.close_session()
         with zipfile.ZipFile(path) as archive:
             manifest = json.loads(archive.read("manifest.json"))
@@ -625,8 +644,8 @@ class SolarWorld:
         self.camera, self.poses = KeyboardCamera(manifest["camera"]), list(poses.numpy())
         self.engine.memory = manifest.get("memory", True)
         set_phase_status("Restoring World History")
-        self.engine.begin(self.conditions)
         chunks = latents.shape[2] // CHUNK
+        self.engine.begin(self.conditions, None if additional is None else chunks + additional)
         for chunk in range(chunks):
             self.engine.replay(chunk, latents[:, :, CHUNK * chunk:CHUNK * chunk + CHUNK].float(), self._latent_c2w(chunk + 1))
             check_abort()
@@ -705,19 +724,22 @@ class SolarWorld:
             moves = [([], max(1, round(int(frame_num) / CHUNK_FRAMES)), "", "")]
         try:
             custom_settings = settings.get("custom_settings")
+            chunks = sum(count for _, count, _, _ in moves)
             if input_custom is not None:
-                self._open(input_custom, custom_settings)
+                self._open(input_custom, custom_settings, chunks)
                 description = description or self.manifest["world"]["description"]
             else:
-                self._new(image_start, description, height, width, seed, custom_settings)
+                self._new(image_start, description, height, width, seed, custom_settings, chunks)
             first = len(self.manifest["chunks"])
-            total = STEPS * sum(count for _, count, _, _ in moves)
+            total = STEPS * chunks
             if callback is not None:
                 callback(-1, None, True, override_num_inference_steps=total)
             with tqdm(total=total, desc="Generating World") as progress:
                 for keys, count, event, text in moves:
                     set_phase_status(f"Generating World - Chunk {len(self.manifest['chunks']) + 1}")
                     self._move(keys, count, event, text, callback, progress)
+            runtime.finish_pass(self.engine.transformer)
+            self.engine.release_history()
             set_phase_status("Decoding the World")
             frames = self._decode(first, len(self.manifest["chunks"]) - first)
             samples = {"x": torch.from_numpy(frames).permute(3, 0, 1, 2)}  # uint8 frames, as the other world models

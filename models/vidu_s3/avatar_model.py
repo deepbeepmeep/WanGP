@@ -34,6 +34,8 @@ from .vidu_s3_model import FPS, PROGRESS_SECONDS, ViduS3EditingModel, ViduS3Text
 DAC_ENCODER_FILE = "vidu_s3/vidu_s3_dac_encoder_fp32.safetensors"  # FP32: its latents drift in BF16
 MAX_REFERENCES = 3
 KEPT_CAPTIONS = 32  # directions of a live video kept encoded in VRAM (about 2 MB each) besides the ones in use
+PORTRAIT_FOCUS = 1.10
+PORTRAIT_BACKGROUND_SCALE = .82  # PDD v5's changed-scene strength for live portraits without a checkpoint scale
 # the refiner's blocks run as CUDA graphs up to this many tokens per output frame (480p: 1620, 25 % faster refiner; 1080p class: 4128, where
 # their graph pool, 2 GB, stays reserved while the backbone runs and pushes refiner blocks out of VRAM: 1.6x slower overall on 32 GB)
 REFINER_GRAPH_FRAME_TOKENS = 2048
@@ -186,8 +188,10 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         head_dim = self.refiner.head_dim
         rope = video_table([(frames, height, width)], 0, head_dim, self.device, mode="exp")
         audio_rope = audio_table(0, len(dac), head_dim, self.refiner.audio_interpolation, self.device, mode="exp")
-        # Only the first window has no DAC tail. Capturing its unique shape adds a warmup and a pool for one call.
-        with cuda_graphs.scope(enabled=not first and height * width <= REFINER_GRAPH_FRAME_TOKENS):
+        # The opening window has no DAC tail. Its shape occurs once per
+        # video but every compatible refiner layer can use it immediately.
+        share = state.get("share_startup", False) or not first
+        with cuda_graphs.scope(enabled=share and height * width <= REFINER_GRAPH_FRAME_TOKENS):
             velocity = self.refiner(upscaled, height * width, rope, dac, audio_rope)
         if velocity is None:
             return None
@@ -223,18 +227,31 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                 scene = state.get("pdd_scene")
                 if scene is not None and not state["pdd_edges"]:
                     scale = self.backbone.portrait_key_scale if state.get("pdd_body_motion") else 1.
-                if chunk_index >= SINK_CHUNKS and scale != 1.0:
-                    changed = state.get("opening_changed")
+                focus = state.get("portrait_focus")
+                if chunk_index < SINK_CHUNKS:
+                    scale = 1.
+                elif state.get("portrait_background_changed") and self.backbone.portrait_key_scale == 1.:
+                    # The normal three-step model has no changed-scene scale. Reuse
+                    # the same cached outer-region adjustment, keeping the face intact.
+                    scale = PORTRAIT_BACKGROUND_SCALE
+                if scale != 1.0 or focus is not None:
+                    changed = scale != 1.0 and state.get("opening_changed")
                     if changed and self.backbone.changed_key_scale is not None:
                         scale = self.backbone.changed_key_scale
                     for i in range(SINK_FRAMES if changed else 1):
-                        key = (i, scale)
+                        key = (i, scale, focus if i == 0 else None, PORTRAIT_FOCUS if i == 0 and focus is not None else None)
                         if key not in self._tables:
                             adjusted = table(i) * scale
                             # Preserve face detail in the portrait itself as well as in
                             # the opening frames when the surroundings change.
                             inner = (slice(height // 8, height - height // 4), slice(width // 4, width - width // 4))
                             adjusted[0].unflatten(0, (height, width))[inner].copy_(table(i)[0].unflatten(0, (height, width))[inner])
+                            # A small face occupies only a few tokens in a full-length shot.
+                            # Strengthen just the original portrait, never the opening pose
+                            # or the moving person. The normal history read uses this table.
+                            if i == 0 and focus is not None:
+                                x, y = focus
+                                adjusted[0].unflatten(0, (height, width))[max(0, y - 2):y + 2, max(0, x - 2):x + 2].mul_(PORTRAIT_FOCUS)
                             self._tables[key] = adjusted
                         physical[i] = (physical[i][0], self._tables[key])
                 torch.cat([item for _, item in sorted(physical)], dim=1, out=shared.history_table[:, :history * frame])
@@ -266,8 +283,9 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         # participate in the portrait's attention or advance the timeline twice.
         rows, entry = self._prepare(0, dict(state, cache=[]))
         self.backbone.prepare_step(0, entry["row"], entry["audio_row"], entry["frames"])
-        if self.backbone(portrait[0, :, 0].flatten(1).T, 0, rows, audio=audio) is None:
-            return False
+        with cuda_graphs.scope(enabled=state.get("share_startup", False)):
+            if self.backbone(portrait[0, :, 0].flatten(1).T, 0, rows, audio=audio) is None:
+                return False
         if not state["cache"]:
             self._remember(state, entry)
         return True
@@ -291,7 +309,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             tables = tuple(x.clone() for x in (active.audio_table, active.audio_history_table, active.audio_write))
             chunks.append((audio, rows, tables))
             self._remember(preview, entry)
-        with cuda_graphs.scope(enabled=len(state["cache"]) == SINK_CHUNKS + WINDOW_CHUNKS):
+        with cuda_graphs.scope(enabled=state.get("share_startup", False) or len(state["cache"]) == SINK_CHUNKS + WINDOW_CHUNKS):
             return self.backbone.project_audio(chunks)
 
     def _denoised_chunks(self, first, features, projected, state, joint_video, following, timing):
@@ -317,7 +335,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
 
     def _denoise(self, chunk_index, features, state, next_features=None, timing=None):
         """The backbone latents (frames tokens, channels, BF16) of a chunk after the head; its keys and values go to the cache, its audio
-        stream runs with its first step. The blocks run as CUDA graphs once the cache is full (its shapes then repeat). With the next chunk's
+        stream runs with its first step. With dynamic state the layers share graphs even as the history grows. With the next chunk's
         audio features, when a joint pass saves the transfers of the blocks MMGP streams (mmgp.runtime.joint_pass_useful): the chunk's last
         step and the next chunk's first step in one pass over the blocks (the next chunk then started, its other steps run with the following
         chunk), the same steps in the same order as one after the other (identical outputs)."""
@@ -328,7 +346,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         temporal = getattr(self.backbone, "temporal_jump", None)
         adaptive = temporal is not None and getattr(self.backbone, "motion_scale", None) is not None
         if adaptive and chunk_index >= SINK_CHUNKS:
-            state["pdd_motion"] = temporal.use_motion_head(state, chunk_index)
+            state["pdd_motion"] = temporal.use_motion_head(state, chunk_index) or chunk_index < state.get("motion_end", 0)
             if state["pdd_motion"]:
                 schedule = (MOTION_JUMP, MOTION_JUMP + 1)
             elif state.get("pdd_upper") and not state.get("live") and not state.get("opening_changed"):
@@ -352,7 +370,8 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             if step == last_step:
                 return -TIMESTEPS[1]
             return TIMESTEPS[step - 1] - TIMESTEPS[step]
-        full = lambda: len(state["cache"]) == SINK_CHUNKS + WINDOW_CHUNKS
+        def graph_ready():
+            return state.get("share_startup", False) or len(state["cache"]) == SINK_CHUNKS + WINDOW_CHUNKS
         # the noise rounded to BF16, then the Euler steps in FP32, the latent rounded to BF16 (as released); drawn in chunk order
         noise = lambda: torch.randn((BODY_FRAMES * height * width, self.backbone.channels), generator=state["generator"], device="cpu", dtype=torch.float32).to(self.device, non_blocking=True).to(torch.bfloat16).float()  # (rounded on the GPU: a CPU cast wakes PyTorch's CPU threads, which then spin)
         current = state.pop("started", None)
@@ -367,7 +386,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         if len(schedule) == 1:
             # One evaluation reads the chunk's audio and commits both histories. No clean
             # refresh or speculative next step: a joint video call permits only one writer.
-            with cuda_graphs.scope(enabled=full()):
+            with cuda_graphs.scope(enabled=graph_ready()):
                 self.backbone.prepare_step(first_step, entry["row"], entry["audio_row"], parity=parity)
                 velocity = self.backbone(video, first_step, rows, audio=features, parity=parity)
             if velocity is None:
@@ -379,7 +398,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             return video.to(torch.bfloat16)
         # the video cache rows are written by the chunk's last pass (the earlier ones still read an evicted chunk's rows): the last step, or
         # the clean pass of a sink chunk; the audio rows by the first step, the only one running the audio stream
-        with cuda_graphs.scope(enabled=full()):
+        with cuda_graphs.scope(enabled=graph_ready()):
             for step in steps:
                 if step == last_step and not clean_sink:
                     break
@@ -390,7 +409,10 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                 if use_prior:
                     previous = state["pdd_previous"].float()
                     conditioned = temporal.condition(video, previous)
-                elif first and state.get("pdd_scene") is not None and "pdd_outer_prior" in state:
+                elif (first and state.get("pdd_scene") is not None and "pdd_outer_prior" in state
+                      and chunk_index >= SINK_CHUNKS + state.get("pdd_prior_windows", 0) * WINDOW_CHUNKS):
+                    # The existing shoulder prior starts immediately. For a quiet
+                    # backdrop, let the window fill and an opening gesture clear.
                     weight = state["pdd_outer_prior"]
                     previous = state["pdd_previous"].float()
                     z = video.view(BODY_FRAMES, *previous.shape)
@@ -405,14 +427,14 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                     timing.mark(last_mark if step == last_step else "step3" if first else "step2")
         if not clean_sink:  # the last step, alone or with the next chunk's first step
             self.backbone.prepare_step(last_step, entry["row"], parity=parity)
-            items, following, enabled = [(video, last_step, rows, None, parity)], None, full()
+            items, following, enabled = [(video, last_step, rows, None, parity)], None, graph_ready()
             if next_features is not None:
                 self._remember(state, entry)  # its rows, written by this pass in each block before the next chunk's step reads them there
                 next_rows, next_entry = self._prepare(chunk_index + 1, state, 1 - parity)
                 following = {"rows": next_rows, "entry": next_entry, "video": noise(), "parity": 1 - parity}
                 self.backbone.prepare_step(first_step, None, next_entry["audio_row"], parity=1 - parity)
                 items.append((following["video"], first_step, next_rows, next_features, 1 - parity))
-                enabled = enabled and full()
+                enabled = enabled and graph_ready()
             with cuda_graphs.scope(enabled=enabled):
                 velocities = self.backbone.forward_items(items)
             if velocities is None:
@@ -432,8 +454,9 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         video = video.to(torch.bfloat16)
         # a sink chunk's keys and values are those of its clean frames
         self.backbone.prepare_step(0, entry["row"], parity=parity)
-        if self.backbone(video, 0, rows, parity=parity) is None:
-            return None
+        with cuda_graphs.scope(enabled=graph_ready()):
+            if self.backbone(video, 0, rows, parity=parity) is None:
+                return None
         if temporal is not None:
             state["pdd_previous"] = video[-height * width:].clone()
             if adaptive:
@@ -515,11 +538,13 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         idle_modes = (custom_settings or {}).get("idle_kv")
         identity = kwargs.get("identity_portrait")
         resume = {"identity_portrait": identity} if identity is not None and self.backbone.portrait_key_scale != 1.0 else {}
+        if kwargs.get("portrait_focus") is not None:
+            resume["portrait_focus"] = kwargs["portrait_focus"]
         return self._animate(portrait, audio, chunks, input_prompt, input_ref_images or [], preset, seed, callback, VAE_tile_size or 0,
                              listen, precision, model_upsampling, idle_modes, **resume)
 
     def _animate(self, portrait, audio, chunks, prompt, ref_images, preset, seed, callback, tile_size, listen=False, precision="bf16", model_upsampling=None, idle_modes=None,
-                 *, identity_portrait=None):
+                 *, identity_portrait=None, portrait_focus=None):
         lr_height, lr_width = model_resolution(portrait.width, portrait.height, preset)
         duration = chunks / 2
         segments = parse_timeline(prompt, duration)
@@ -588,6 +613,8 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         # persist across that change, so keep the original V3 path from the start.
         state = {"cache": [], "live": live, "generator": torch.Generator(device="cpu").manual_seed(seed), "grid": (lr_height // 16, lr_width // 16),
                  "previous_lr": None, "dac_tail": None, "latent_start": 0, "seed": seed}
+        if portrait_focus is not None:
+            state["portrait_focus"] = tuple(round(v * side) for v, side in zip(portrait_focus, reversed(state["grid"])))
         try:
             set_phase_status("Encoding References")
             latents = [self._reference_latent(image, preset) for image in ref_images]
@@ -599,6 +626,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             # does not make new caption buffers, which drops the blocks' CUDA graphs (reserve)
             caption_rows = max(max(len(embedding) for embedding in embeddings.values()), 2 * CAPTION_BUCKET if live else 0)
             self.backbone.open_cache(frame, caption_rows, max(sum(tokens[ref - 1] for ref in refs) for refs in segment_refs), self.device, precision, cache_key, idle_modes)
+            state["share_startup"] = self.backbone.video_cache.ring is not None
             state["reference_rows"] = 0
             if self.refiner is not None:
                 state["reference"] = self._portrait_latent(portrait, 2 * lr_height, 2 * lr_width)
@@ -642,6 +670,11 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                         break
                     segments, segment_refs, captions = plan
                     state["opening_changed"] = bool(batches[-1] and batches[-1][0].get("opening_changed"))
+                    state["portrait_background_changed"] = bool(batches[-1] and batches[-1][0].get("portrait_background_changed"))
+                    # A directed performance needs freedom to leave a held pose. Use PDD's existing
+                    # motion pair only during that interval. A new live batch supersedes it immediately.
+                    motion = batches[-1][0].get("motion_seconds", 0) if batches[-1] else 0
+                    state["motion_end"] = chunk + round(motion * 2)
                     if self.backbone.reserve(max(len(embeddings[caption]) for caption in captions), max(sum(latents[ref - 1].shape[-2] * latents[ref - 1].shape[-1] for ref in refs) for refs in segment_refs)):
                         active_refs, state["reference_rows"], state["caption_text"] = (), 0, None  # new buffers: the caption and references encoded again
                     segment = None
@@ -661,8 +694,12 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                         projected = self.backbone.projected_caption(embedding) if speaking else None
                         if projected is None:
                             caption = embedding.to(self.device, torch.bfloat16)
-                            encoded = self.backbone.encode_caption(caption, timing=timing) if timing is not None else self.backbone.encode_caption(caption)
-                            if speaking:
+                            # Replay the caption blocks at the exact token count. Each layer writes its own K/V.
+                            with cuda_graphs.scope(enabled=isinstance(audio, live_stream.LiveFeed) and state["share_startup"]):
+                                encoded = self.backbone.encode_caption(caption, timing=timing) if timing is not None else self.backbone.encode_caption(caption)
+                            # Timed movements normally run just once. Copying all layers to RAM between
+                            # phases stalls the next chunk and evicts the reusable conversation captions.
+                            if speaking and chunk >= state.get("motion_end", 0):
                                 remember = embedding
                         else:
                             encoded = self.backbone.encode_caption(None, timing=timing, projected=projected)
@@ -793,7 +830,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             for soundtrack_file in soundtracks:
                 if os.path.exists(soundtrack_file):
                     os.remove(soundtrack_file)
-        return None if path is None else {"x": torch.zeros((3, stream.frames_published, 1, 1)), "video_file": path}
+        return None if path is None else {"x": torch.zeros((3, stream.frames_published, 1, 1), device=self.device), "video_file": path}
 
 
 def _write_wav(path, audio):

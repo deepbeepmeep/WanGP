@@ -88,6 +88,14 @@ export function mountCast(container) {
   loadShelf();
   api.settings().then(settings => settings.cast_loras ? api.castLoras(state.pid) : null).then(found => { if (found) { loras = found; render(); } }).catch(error => toast(error.message, 'error', 6000));
 
+  let buttons = [];  // the ones other plugins add to the cards: each opens a page of its plugin
+  api.cardButtons().then(found => { if (found.length) { buttons = found; render(); } }).catch(() => {});
+  function pluginRow(member, place) {
+    const shown = buttons.filter(button => button.cards === 'all' || (button.cards === 'places') === place);
+    const page = button => new URL(`..${button.url.replaceAll('{production}', encodeURIComponent(state.pid)).replaceAll('{card}', encodeURIComponent(member.id))}`, location.href).href;
+    return shown.length ? `<div class="row plugin-buttons">${shown.map(button => `<a class="btn small" href="${esc(page(button))}" target="_blank" rel="noopener" title="${esc(button.title)}">${icon('expand')}<span>${esc(button.label)}</span></a>`).join('')}</div>` : '';
+  }
+
   // A member's LoRA, among those of the model families this production uses; the shots of other families are made without it.
   function loraRow(member) {
     if (!loras) return '';
@@ -153,6 +161,7 @@ export function mountCast(container) {
           ${place ? '' : `<textarea class="textarea" data-field="voice_description" rows="2" placeholder="Voice: age, timbre, accent, pace (the showrunner makes the voice sample from it; every line is spoken in it)">${esc(member.voice_description || '')}</textarea>
           <div class="voice">${icon('audio')}${member.voice ? `<audio controls src="${actions.file(member.voice)}" style="height:30px;flex:1"></audio>` : `<span class="muted grow">No voice sample · drop audio here</span>`}<button class="btn small" data-add-voice>${member.voice ? 'Replace' : 'Add'}</button>${member.voice ? `<button class="btn small ghost icon" data-drop-voice title="Remove the voice sample (the showrunner makes a new one from the description)">${icon('x')}</button>` : ''}</div>
           ${loraRow(member)}`}
+          ${pluginRow(member, place)}
           <div class="row"><span class="muted" style="font-size:12.5px">In ${uses} ${uses === 1 ? 'shot' : 'shots'}</span><span class="grow"></span>
             <button class="btn small" data-ideas ${availability(blocked, `Asks the showrunner for three other looks of ${place ? 'this place' : 'them'}, each with a picture. Nothing changes until you use one`)}>${icon('sparkles')}<span class="lbl-1">Ideas</span></button>
             <button class="btn small ${shelved.has((member.name || '').toLowerCase()) ? 'active' : ''}" data-shelve title="${shelved.has((member.name || '').toLowerCase()) ? 'In your cast library. Click to save the changes made here to it' : 'Save to your cast library: every production can then copy them, with their pictures, looks and voice'}">${icon('book')}<span class="lbl-2">${shelved.has((member.name || '').toLowerCase()) ? 'In library' : 'Save to library'}</span></button>

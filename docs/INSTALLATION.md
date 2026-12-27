@@ -107,7 +107,11 @@ This version also shortens the pauses between the small INT8 operations of a lan
 
 WGPKernels tunes silently at WanGP's default verbosity. Start WanGP with `--verbose 2` to see each tuning search and its selected configuration. Cache-write warnings appear at every level.
 
-WGPKernels 1.8.0 added accelerated W4A8 operations for 4-bit model weights. On CUDA 13, **WGPKernels 1.8.1** reduces temporary VRAM use when processing long prompts with NVFP4 or MXFP8 routed experts on GPUs with compute capability 12.0 or 12.1. CUDA 12.8 and ROCm 10 continue to use **1.8.0**.
+**WGPKernels 1.9.0** adds W4A4 ConvRot acceleration to the Windows and Linux wheels for CUDA 12.8 and 13.0. Turing GPUs with Tensor Cores, Ampere and Ada use signed INT4 instructions. On newer GPUs, including Blackwell, the kernel expands packed values in registers for INT8 Tensor Core operations. WanGP still prefers NVFP4 on Blackwell when available.
+
+Both CUDA wheels keep W4A8 acceleration. The CUDA 13 wheel also keeps the reduced temporary VRAM use for long prompts with NVFP4 or MXFP8 routed experts on GPUs with compute capability 12.0 or 12.1. ROCm 10 stays on **1.8.0**.
+
+If you installed the separate INT4 preview, run `python -m pip uninstall wgpkernels-int4-preview` in your WanGP environment before upgrading WGPKernels. The preview and the new wheels share files.
 
 Choose the wheel that matches your PyTorch build. WanGP checks which kernels your GPU supports before using them.
 
@@ -115,18 +119,18 @@ For **PyTorch 2.10 / CUDA 13** (NVIDIA R580+ driver):
 
 ```bash
 # Windows
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.1/wgpkernels-1.8.1%2Bcu130-py3-none-win_amd64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu130-py3-none-win_amd64.whl
 # Linux (glibc 2.34+)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.1/wgpkernels-1.8.1%2Bcu130-py3-none-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu130-py3-none-linux_x86_64.whl
 ```
 
 For **PyTorch 2.7.1 / CUDA 12.8** (NVIDIA R570+ driver):
 
 ```bash
 # Windows
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Bcu128-py3-none-win_amd64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu128-py3-none-win_amd64.whl
 # Linux (glibc 2.34+)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Bcu128-py3-none-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu128-py3-none-linux_x86_64.whl
 ```
 
 For **AMD RDNA4 (`gfx1200`, `gfx1201`) with PyTorch 2.13.0 / ROCm 10.0** (experimental):

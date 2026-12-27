@@ -28,6 +28,10 @@ def effective_settings(session, supplied):
     if session.get_model_def(model_type) is None:  # a model type merged into others (3D stage models + post-processors)
         model_type = session._ensure_runtime().module.convert_retired_model_type(supplied)
     model_def = session.get_model_def(model_type)
+    from shared.deepy.model_downloads import for_session
+    access = for_session(session)
+    if access is not None:
+        access.require(model_type)
     normalized = copy.deepcopy(supplied)
     apply_media_flag_defaults(normalized, model_def)
     apply_video_length_duration(normalized, model_def)
@@ -354,5 +358,5 @@ def preflight(session, prepare_generation, prepare_postprocess, settings=None, m
     report["queue"] = session.list_queue()
     if detail == "summary":
         report["queue"] = {key: value for key, value in report["queue"].items() if key.endswith("_count")}
-    report["runtime_config"] = {key: config[key] for key in ("transformer_quantization", "text_encoder_quantization", "mixed_precision", "vae_precision", "profile", "attention_mode") if key in config}
+    report["runtime_config"] = {key: config[key] for key in ("transformer_quantization", "q4_preference", "text_encoder_quantization", "mixed_precision", "vae_precision", "profile", "attention_mode") if key in config}
     return report

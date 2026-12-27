@@ -16,7 +16,13 @@ Media Flow and Showrunner have a **Full Screen** control. `/media-flow/` and `/s
 
 **Mask Generator** stays enabled when you upgrade WanGP. On a new installation, select **Enable** under **Available Locally** to use the [standalone video masking app](PROCESSING.md#mask-generator). Magic Mask remains available in Media Generator without the app.
 
-**Models Manager** is always installed. Open **Configuration → General → Manage Models & Disk Space**, beside **Selectable Generative Models**, or press **Alt+M**. Once disk usage is ready, **Models** lists generative models and finetunes, and **System** lists local Deepy and prompt enhancer variants, preprocessors, postprocessors, preview decoders and checkpoints reported by loaded plugins. Expand a family and select an entry to see its files. A file used by multiple models or variants stays **Shared** at every level and counts once per total. **Total Used** and the drive totals cover both tabs. **Delete Exclusive** removes only files that no entry outside the selected branch uses. The compact **Back to ...** link (or **Alt+M** again) returns to the screen you came from.
+**Models Manager** is always installed. Open **Configuration → Models → Manage Models & Disk Space**, beside **Selectable Generative Models**, or press **Alt+M**. Once disk usage is ready, **Models** lists generative models and finetunes, and **System** lists local Deepy and prompt enhancer variants, preprocessors, postprocessors, preview decoders and checkpoints reported by loaded plugins. Expand a family and select an entry to see its files. **Total Used** and the drive totals cover both tabs. The compact **Back to ...** link (or **Alt+M** again) returns to the screen you came from.
+
+**Show only Installed Models** is on by default for both tabs and finetune searches. It keeps complete entries visible even when all their files are shared. A partial installation stays visible if it owns at least one byte, even when the size rounds to **0.00 GB**. Clear the checkbox beside **Refresh** to see the full inventory. Filtering leaves disk totals unchanged.
+
+Each row counts a file as **Shared** if it has an owner outside that branch. A file used only by two variants of one model appears as **Shared** on both variants and counts once as **Unique** on the model. Models take priority over System tools. For example, when a 3D texturer reuses a model's weights, they appear as **Shared** under the texturer and **Unique** under the model unless another model also uses them.
+
+**Delete Exclusive** removes the files marked **Unique**. On the **System** tab, this keeps all model files. On the **Models** tab, the confirmation warns you when a System tool uses files you are about to remove. The tool may need to download them again. **Delete All** also removes shared files.
 
 Apps and plugins use the same Plugin system described below. Developer APIs, Plugin identifiers and installation folders keep their existing names.
 
@@ -33,6 +39,7 @@ Apps and plugins use the same Plugin system described below. Developer APIs, Plu
     *   [Plugin skills](#plugin-skills)
     *   [Running Deepy Jobs](#running-deepy-jobs)
     *   [Plugin Web Apps](#plugin-web-apps)
+    *   [Working with Showrunner](#working-with-showrunner)
 5.  [Examples](#examples)
     *   [Example 1: Creating a New Tab](#example-1-creating-a-new-tab)
     *   [Example 2: Injecting UI Elements](#example-2-injecting-ui-elements)
@@ -114,7 +121,7 @@ def query_checkpoint_inventory(self):
 
 A fixed-checkpoint extension can keep its existing `query_download_def()` or `query_download_defs()`. The manager calls it only if the inventory hook is absent or returns `None`; an empty inventory explicitly declares no checkpoints. Legacy queries receive `enabled_only=False` if supported. That flag does **not** enumerate other configuration values: an extension with variant-dependent downloads must implement the inventory hook. Processors registered by a plugin are discovered automatically; the plugin need not repeat their declarations.
 
-`name` defaults to the owner's name, and `family` defaults to the processor category or **Plugin Extensions**. Set `variant` to group entries as **family → model → variant**. Entries without a variant appear directly under their family. Use `files` for exact checkpoint-relative or absolute file paths, including the individual files of a folder snapshot without a file list. Use `model_types` for WanGP models the processor reuses and `model_lora_keys` to map a model ID to model-definition keys for required LoRAs. Report only model assets that the user may remove through Models Manager.
+`name` defaults to the owner's name, and `family` defaults to the processor category or **Plugin Extensions**. Set `variant` to group entries as **family → model → variant**. Entries without a variant appear directly under their family. Use `files` for exact checkpoint-relative or absolute file paths, including the individual files of a folder snapshot without a file list. Use `model_types` for whole WanGP models. To list only the transformer and its refiner at a specific precision, map the model ID to its format in `model_transformers`, for example `{"vidu_s3_avatar_mini": "int8"}`. List independently selectable encoders and common assets separately. Use `model_lora_keys` to map a model ID to model-definition keys for required LoRAs. Report only model assets that the user may remove through Models Manager.
 
 Reference Plugins:
 *   [Stable Diffusion 1.4 Model Plugin](https://github.com/deepbeepmeep/wan2gp-stable-diffusion-1-4): compact model Plugin template that adds Stable Diffusion 1.4 using MMGP-managed UNet, text encoder, and VAE components.
@@ -607,6 +614,38 @@ with deleting_workspace(project_media_folder):
 
 **Generating without Deepy.** `self.deepy.web_session(workspace=None)` returns a `WanGPSession` whose `submit_task(settings, callbacks=None)` adds tasks to the web UI's queue from any thread, for example from a Plugin web app. With a workspace id, its generations record in that workspace without changing the gallery the user is viewing.
 
+#### Required generation models
+
+Pass `required_models` to `self.deepy.run()` when your app has already chosen the models a job needs.
+Use exact WanGP `model_type` IDs from your app's settings. A private template can supply its ID directly.
+For Deepy templates, `template_models` resolves a task's configured default or a named `task/name` variant.
+
+```python
+from shared.deepy.model_downloads import template_models
+
+models = template_models("edit_image", "gen_video_with_refs")
+models.add(my_preset["model_type"])
+with self.deepy.run(prompt, required_models=models) as job:
+    result = job.result()
+```
+
+While online, Deepy can discover and download those models even under **No Downloads**. All other
+choices follow [Allow Model Downloads](DEEPY.md#allow-model-downloads). Only declare models your
+app requires. Keep this list in plugin code and never populate it from an assistant's tool arguments.
+The list is fixed when the job starts. Pass it again when resuming a saved conversation.
+
+For direct generation, use the same argument on a web session. Pass the expanded settings for a private preset.
+
+```python
+session = self.deepy.web_session(workspace, required_models=[my_preset["model_type"]])
+job = session.submit_task(my_preset)
+```
+
+The exception lasts for that session. Pass `required_models=[]` to apply Deepy's policy without
+exceptions. Omitting the argument on `web_session()` keeps ordinary web queue behavior.
+Declaring models starts no downloads. WanGP checks disk space when a generation needs files.
+**Offline mode always wins.** Installed models still work and missing files stay blocked.
+
 ### Sharing SAM 3.1 masks
 
 Use `preprocessing.sam3.masks` for the same SAM 3.1 predictor as Magic Mask, Mask Generator and WanDini. Request the assets before taking the GPU, then run inference inside the plugin's GPU turn. For example, given an RGB NumPy frame and a job with cancellation support, a plugin can request separate keyword instances and a click mask.
@@ -717,6 +756,52 @@ Once the iframe has loaded, your page drives it through `frame.contentWindow.Dee
 - `update(data)` applies one `chat` event of a running job.
 - `reset()` empties the window, `rejoin()` comes before `update` again after your page skipped some, and `shown()` puts the reader back in place when the iframe returns from being hidden.
 - `onGap` is called when an update could not be placed: read the saved conversation again. `onSubmit(text)` receives what the user typed in its input.
+
+### Working with Showrunner
+
+A Plugin can offer its own methods to the others: it overrides `plugin_api(self, plugin)` and returns an object, `plugin` being the one that asks. The others reach it with `self.app_api("<folder_id>")`, which returns `None` when that App or Plugin is disabled or offers nothing. Ask from `post_ui_setup` on, in your callbacks, your web app or your Deepy actions, but not in `setup_ui`: some Plugins are not loaded yet at that point.
+
+Showrunner offers such an API: your Plugin can read its productions, send pictures to them, and add a button to its cast cards. It needs a WanGP version newer than 24.01. For example, a Plugin that builds sets and renders views of them:
+
+```python
+def setup_ui(self):
+    self.register_web_app("/my_sets", self.create_web_app)
+
+def post_ui_setup(self, components):
+    if showrunner := self.app_api("showrunner"):
+        showrunner.add_card_button("Open in My Sets", "/my_sets/?production={production}&card={card}", cards="places")
+    return {}
+
+def send_view(self, production, card, picture):  # called by a button of the Plugin's page
+    self.app_api("showrunner").send_picture(production, picture, card=card)
+```
+
+Showrunner's page shows the button only while your Plugin is enabled. It opens your page in a new browser tab, with the ids of the production and of the card.
+
+| Call | What it does |
+| --- | --- |
+| `add_card_button(label, url, *, cards="all", title="")` | Adds a button to the cast cards. `url` is a page your Plugin serves with `register_web_app`; `{production}` and `{card}` in it become the ids. `cards` is `"places"`, `"others"` (people and things) or `"all"`. `title` is the tooltip. The same label again replaces the button. |
+| `productions()` | The user's productions, without the archived ones: a list of `id`, `title`, `kind` and `updated`. |
+| `production(id)` | One production as it is now (see below). |
+| `send_picture(production, picture, *, card=None, shot=None, at="start", main=False)` | Copies a picture file into the production, for a card or for a shot. Your file stays where it is. |
+
+`production(id)` returns `id`, `title`, `kind`, `size` (the size its pictures are made at, such as `"1280x720"`), and:
+
+- `cast`, its cards: `id`, `name`, `role`, `place` (`True` for a place), `description`, `picture` (the one its shots use), `pictures` (all of them) and `locked`.
+- `shots`, in the order of the edit: `id`, `title`, `description`, `cast` (the ids of its cards), `duration_s`, `start_picture`, `end_picture`, `take` (the file of the chosen take, a video or a picture) and `locked`.
+
+Files are absolute paths, or `None`. Read them, but do not change or delete them: they belong to the production. Later versions can add fields, so ignore the ones you do not know.
+
+`send_picture` works in two ways:
+
+- **To a card** (`card=`): the picture joins the card's pictures. A card's first picture is the one its shots use; pass `main=True` to use a later one instead. A card gives its shots one picture: for another side of the same set, use a second card.
+- **To a shot** (`shot=`): the shot starts on the picture, or ends on it with `at="end"`. It replaces the picture the shot had there. Not every video model can end on a picture: if the shot's model cannot, Showrunner says so when the shot is rendered.
+
+The user sees the change at once on an open page and can undo it. Showrunner treats it as the user's own change, so send a picture when they ask for it, not by yourself. Calls that cannot be done raise a `ValueError` whose message you can show, for example when the user locked the card or the shot. A missing or unreadable file raises an `OSError`.
+
+If your `app_url` is the same path as your web app, add `embedded=1` to the button's address (`/my_sets/?embedded=1&production={production}&card={card}`): without it, the address opens your tab in WanGP.
+
+A Deepy action of your Plugin can also be called by the showrunner while it works. Such an action must not start its own Deepy job with `self.deepy.run()`: that job would wait for the showrunner's to end. Call WanGP's tools with `ctx.call` instead (see [Plugin toolboxes for agents](#plugin-toolboxes-for-agents)).
 
 ## Examples
 

@@ -19,6 +19,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from shared.deepy.model_downloads import template_models
+
 from .activity import Activity, action
 from .playback import Playback
 from .performance import StageTake, VoiceScript
@@ -394,8 +396,8 @@ def play_workspace(client, store, conversation, title=""):
     return client.ensure_workspace(conversation, folder)
 
 
-def media_workshop(client, store, conversation):
-    return client.web_session(play_workspace(client, store, conversation))
+def media_workshop(client, store, conversation, required_models):
+    return client.web_session(play_workspace(client, store, conversation), required_models=required_models)
 
 
 def generate_media(workshop, settings, media, template, stopped, activity=None):
@@ -438,7 +440,6 @@ class Theater:
         self.direction_marks = None
         self.cutaway = None
         self.template = None
-        self.workshop = None
         self.templates = {}
         self.assets = {}
         self.missing = set()
@@ -842,6 +843,7 @@ The tool renders the requested previews. No written answer or code fence."""
         self.prepare_action = prepare
         try:
             with session.plugin.deepy.run(request, media=media, engine=session.engine,
+                    required_models=template_models("gen_image", "gen_speech_from_description"),
                     deferred_tools=("wangp_plugins:soulmancer:prepare",), instructions=instructions,
                     **session.writer_options()) as job:
                 result = wait(session, job)
@@ -1311,10 +1313,11 @@ Targeted requests: {json.dumps([c.model_dump() for c in changes if c.comment.str
         # Resolve live presets and Deepy's general properties exactly as for a template in wangp_generate.
         from shared.mcp.server import _deepy_template_settings
         ctx = self.render_context
-        if ctx is None and self.workshop is None:
-            self.workshop = media_workshop(session.plugin.deepy, session.store, session.conversation_id)
+        if ctx is None:
+            required = {self.templates[task]["settings"]["model_type"]} if task in self.templates else template_models(task)
+            workshop = media_workshop(session.plugin.deepy, session.store, session.conversation_id, required)
         if task not in self.templates:
-            self.templates[task] = _deepy_template_settings(ctx.session if ctx else self.workshop, task, "default")
+            self.templates[task] = _deepy_template_settings(ctx.session if ctx else workshop, task, "default")
         template = self.templates[task]
         settings = {k: v for k, v in template["settings"].items() if k not in ("prompt", "alt_prompt")}
         settings["prompt"] = prompt
@@ -1348,7 +1351,7 @@ Targeted requests: {json.dumps([c.model_dump() for c in changes if c.comment.str
         activity = Activity(session, action({"name": task}))
         session.deepy_status(activity.task)
         try:
-            return generate_media(self.workshop, settings, media, template["template"],
+            return generate_media(workshop, settings, media, template["template"],
                                   lambda: session.stopping.is_set() or (insert is not None and session._interrupted()), activity)
         finally:
             session.deepy_status()
@@ -1461,7 +1464,6 @@ Cast: {json.dumps([r.model_dump() for r in missing], ensure_ascii=False)}"""
         uploaded.difference_update(replace)
         self.assets, self.uploaded = assets, uploaded
         self.missing.clear()
-        self.workshop = None
         return True
 
     def _assign_cast(self, session, draft, reuse):
@@ -1561,7 +1563,6 @@ Cast: {json.dumps([r.model_dump() for r in missing], ensure_ascii=False)}"""
                 return
             session.store._store_sample(session.session_dir / f"actor-{index}.wav", path.read_bytes(), path.name)
             self.pending_voices.remove(index)
-        self.workshop = None
 
     def _save_play(self, session):
         session.store._write_json(session.session_dir / "play.json", {
@@ -1679,7 +1680,6 @@ Cast: {json.dumps([r.model_dump() for r in missing], ensure_ascii=False)}"""
                 # A custom avatar can change or disappear after the performance.
                 shutil.copyfile(actor["portrait"], session.session_dir / f"source-{i}")
         self._save_play(session)
-        self.workshop = None
         session.avatars = actors
         session.by_name = {a["name"].lower(): a for a in actors}
         self._cast(session)
@@ -1983,10 +1983,7 @@ Cast: {json.dumps([r.model_dump() for r in missing], ensure_ascii=False)}"""
         if len(title) > 76:
             title = title[:76].rsplit(" ", 1)[0] + "…"
         item = {"key": key, "kind": "audio" if shot.kind == "music" else shot.kind, "name": title}
-        try:
-            path = self._generate(session, task, shot.prompt, insert=item)
-        finally:
-            self.workshop = None
+        path = self._generate(session, task, shot.prompt, insert=item)
         if not path or session._interrupted() or session.stopping.is_set():
             return
         target = session.session_dir / "inserts" / (key + path.suffix)

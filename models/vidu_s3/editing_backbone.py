@@ -12,7 +12,7 @@ from torch.nn import functional as F
 
 from mmgp import cuda_graphs, offload, runtime
 
-from shared import attention_kit
+from shared import attention_kit, kv_history
 from shared.attention import pay_attention
 from shared.kernels import ops, row_statistics, sage2_sm120, token_mean
 from .rotary import ROPE_ORDER, RotaryPhases, _layout, apply_rotary, split_half_table, video_rotary
@@ -66,7 +66,8 @@ class EditCache:
         sizes = (("Keys", main if q8 else rows), ("Values", main if q8 else rows), ("Window Keys", WINDOW_FRAMES * frame)) + ((("Prefix", self.sink_rows + caption),) if q8 else ())
         dynamic = runtime.dynamic_state(blocks)
         self.rings = [runtime.state_ring(blocks, f"Vidu S3 Edit Cache {name}", resident="dynamic") if dynamic else None for name, _ in sizes]
-        record = lambda size: [((size, *shape), torch.int8), ((size, shape[0], shape[1] // attention_kit.GROUP), torch.float16)] if q8 else [((size, *shape), torch.bfloat16)]
+        def record(size):
+            return kv_history.record_shapes(size, *shape, torch.bfloat16, "int8" if q8 else "bf16")
         self.shapes = [record(size) for _, size in sizes[:3]] + [[((size, *shape), torch.bfloat16)] * 2 for _, size in sizes[3:]]
         # q8: the keys and values the attention reads, and a frame's rows quantized before they go to their window slot (set by the backbone:
         # graph state kept between videos)
@@ -283,16 +284,21 @@ class EditingAttention(nn.Module):
         return rows
 
     def _inputs(self, x, start, stop):
-        """The input of q, k and v for rows [start, stop) of x: prepared once for the three projections when x is a RowSource (made from the
-        normalized rows in one pass where the weight format can: editing_backbone.modulated), else the rows themselves."""
-        return x[start:stop] if isinstance(x, torch.Tensor) else offload.prepare_rows(x, start, stop, [self.q_proj, self.k_proj, self.v_proj])
+        """Prepare this stream's rows once, keeping the fused normalization path for a RowSource."""
+        projections = (self.q_proj, self.k_proj, self.v_proj)
+        if isinstance(x, torch.Tensor):
+            return attention_kit.projection_input([x[start:stop]], projections)
+        return offload.prepare_rows(x, start, stop, projections)
 
     def prefill(self, reference, caption, reference_rope, reference_segment, cache):
         (references, prefix, frame, caption_at, capacity), scratch = self.layout, cache[4]
         keys, values = scratch[:2] if scratch else (cache[0][0], cache[1][0])
+        reference = attention_kit.projection_input([reference], (self.k_proj, self.v_proj, self.q_proj))
         segment_(norm_rope_(self._heads(self.k_proj, reference), self.k_layernorm, reference_rope), reference_segment, keys[:references])
         values[:references] = self._heads(self.v_proj, reference)
         text = slice(caption_at, caption_at + len(caption))  # after the reference images, or after the window (padded)
+        projections = (self.c_k_proj, self.c_v_proj)
+        caption = attention_kit.projection_input([caption], projections if self.c_proj is None else (*projections, self.c_q_proj))
         keys[text] = self.c_k_layernorm(self._heads(self.c_k_proj, caption))
         values[text] = self._heads(self.c_v_proj, caption)
         if scratch:  # the prefix's own 16-bit record (with the padded caption after its source frame's rows)
@@ -370,8 +376,9 @@ class EditingAttention(nn.Module):
             count = chunk.window.shape[1]
             if scratch:
                 window = keys[None, window_rows:window_rows + count]
-                attention_kit.dequantize_q8_into(window, records[2][0][None, :count], records[2][1][None, :count])
-                ops.rounded_norm_rope_(window, chunk.window)
+                # Unpack and rotate with the same intermediate BF16 rounding,
+                # without writing and reading the whole window a second time.
+                attention_kit.rotated_prefix_into(window, records[2][0][None, :count], records[2][1][None, :count], chunk.window)
             else:
                 ops.rounded_norm_rope_(keys[None, window_rows:window_rows + count], chunk.window, source=raw[None, :count])
         if chunk.stale is not None and self.statistics is not None:  # a full cache: the statistics of the unchanged rows kept
@@ -402,6 +409,21 @@ class EditingAttention(nn.Module):
 
 
 class EditingBlock(nn.Module):
+    # Two steps per history length, including the empty history and a
+    # second set of full-window tables for paired file edits.
+    _mm_graph_keys = (len(TIMESTEPS) - 1) * (WINDOW_FRAMES + 3)
+    cuda_graph_cache_inputs = slice(1, None)
+
+    def cuda_graph_replay_state(self):
+        return self.self_attention.statistics or ()
+
+    def cuda_graph_replay_key(self, x, rows, step, chunk, cache):
+        attn = self.self_attention
+        if type(self) is not EditingBlock or type(attn) is not EditingAttention:
+            return None
+        return (attn.heads, attn.head_dim, attn.q_layernorm.eps, attn.k_layernorm.eps, attn.layout, PADDED_CAPTION,
+                rows, step, chunk.frames, chunk.rotate_step, bool(cache[4]), attn.statistics is not None)
+
     def __init__(self, hidden, heads, ffn, last, dtype=torch.bfloat16):
         super().__init__()
         self.self_attention = EditingAttention(hidden, heads, last, dtype)
@@ -506,6 +528,9 @@ class ViduS3EditingBackbone(nn.Module):
         shape = (self.num_heads, self.head_dim)
         cache = self._kept_cache
         if cache is not None and (cache.prefix, cache.frame, cache.q8, cache.caption) != (prefix, frame, q8, capacity):
+            # The full-window tables are created later. Replacing parked
+            # tables then would also drop this edit's opening recordings.
+            cuda_graphs.forget_state(self, "chunk tables")
             cache.release()  # another layout: its graphs go
             cache = None
         # kept from the previous edit otherwise (parked: the CUDA graphs reading it replay)

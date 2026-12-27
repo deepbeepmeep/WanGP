@@ -27,8 +27,8 @@ def handler_method_visible(handler: Any, method: str) -> bool:
     return not hasattr(handler, "method_visible") or handler.method_visible(method)
 
 
-def handler_method_in_choices(handler: Any, method: str, *, selected_method: str = "", include_hidden: bool = False) -> bool:
-    return handler_method_available(handler, method) and (include_hidden or method == selected_method or handler_method_visible(handler, method))
+def handler_method_in_choices(handler: Any, method: str, *, selected_method: str = "", include_hidden: bool = False, listed: bool = True) -> bool:
+    return handler_method_available(handler, method) and (include_hidden or method == selected_method or (listed and handler_method_visible(handler, method)))
 
 
 def handler_status(handler: Any) -> str:

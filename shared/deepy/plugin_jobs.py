@@ -20,7 +20,7 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 from zoneinfo import ZoneInfo
 
 from shared.api import ProgressUpdate, SessionEvent, WanGPSession, extract_status_phase_label
@@ -149,15 +149,27 @@ def _generation_task(arguments):
     return ""
 
 
+def _required_models(models: Iterable[str]) -> frozenset[str]:
+    if isinstance(models, str):
+        raise TypeError("Pass required_models as a collection of model IDs.")
+    ids = set()
+    for model in models:
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("Each required_models entry must be a non-empty model ID.")
+        ids.add(model.strip())
+    return frozenset(ids)
+
+
 class DeepyJob:
     """A plugin's Deepy request. Iterate events(), read result(), then close() it (or use it as a context manager)."""
 
     def __init__(self, service, owner, prompt, paths, *, media_mode, session_dir, workspace, title, instructions="", assistant=None, thinking=True, beside_generation=False, shared_memory=False, hold=False,
                  engine=None, yield_on_request=False, reference_titles=None, text_only=False, deferred_tools=None, turn_state=None, workspace_icon=None, chat_events=False, on_activity=None, chat_name=None,
                  checkpoint=False, checkpoint_interval=context_checkpoints.DEFAULT_INTERVAL, rewind=None, on_prompt_checkpoint=None, tool_overrides=None,
-                 local_time=False, at_once=False, publisher=None, permissions=None, documents=None, plugin_id="", generation_skill=False, plugin_toolboxes=True):
+                 local_time=False, at_once=False, publisher=None, permissions=None, documents=None, plugin_id="", generation_skill=False, plugin_toolboxes=True, required_models=()):
         self.owner, self.prompt, self.media_mode, self.workspace, self.title, self.hold = owner, prompt, media_mode, workspace, title, hold
         self.plugin_id = plugin_id
+        self.required_models = _required_models(required_models)
         self.generation_skill, self.plugin_toolboxes = generation_skill, plugin_toolboxes
         self.workspace_icon = workspace_icon
         self.chat_name = str(chat_name or "").strip() or owner
@@ -765,6 +777,7 @@ class PluginJobSupport:
             session.stage_timings = job._stages
             session.plugin_instructions = job.instructions  # Prime's system prompt carries them for this job only
             session.plugin_owner_id = job.plugin_id
+            session.plugin_required_models = job.required_models
             session.plugin_generation_skill = job.generation_skill
             session.plugin_toolboxes = job.plugin_toolboxes
             session.plugin_text_only = job.text_only
@@ -897,6 +910,7 @@ class PluginJobSupport:
         self._plugin_gallery = None
         self._session.plugin_agent_id = ""
         self._session.plugin_owner_id = ""
+        self._session.plugin_required_models = frozenset()
         self._session.plugin_generation_skill = False
         self._session.plugin_toolboxes = True
         self._session.plugin_chat_name = ""
@@ -1042,7 +1056,7 @@ class DeepyClient:
             instructions: str | None = None, assistant: dict | None = None, thinking: bool = True, beside_generation: bool = False, shared_memory: bool | str | os.PathLike = False,
             hold: bool = False, engine: LocalEngine | None = None, yield_on_request: bool = False, text_only: bool = False,
             deferred_tools: tuple[str, ...] | None = None, tool_overrides: dict[str, dict | None] | None = None, turn_state: dict | None = None,
-            generation_skill: bool = False, plugin_toolboxes: bool = True,
+            generation_skill: bool = False, plugin_toolboxes: bool = True, required_models: Iterable[str] = (),
             chat_events: bool | Callable[[dict], None] = False, on_activity: Callable[[SessionEvent], None] | None = None, chat_name: str | None = None,
             checkpoint: bool = False, checkpoint_interval: int = context_checkpoints.DEFAULT_INTERVAL,
             rewind: context_checkpoints.ContextCheckpoint | None = None,
@@ -1064,6 +1078,7 @@ class DeepyClient:
         deferred_tools limits Prime to the named tools and this job's own system instructions.
         generation_skill moves Prime's media instructions and local generation schemas to an on-demand skill.
         plugin_toolboxes=False omits wangp_plugins and its routing guidance. Standalone tools remain available.
+        required_models allows this job to download the given generation model IDs on demand while online, including under No Downloads.
         tool_overrides adapts the plugin's own Prime tools to this job: {name: {"description", "parameters": names to keep, "pause_reason"}}, or None to hide one.
         A pause_reason override may be a function of no arguments, evaluated on the worker just before each call.
         turn_state is JSON data for the current request, separate from the standing instructions and visible chat.
@@ -1115,7 +1130,7 @@ class DeepyClient:
                   if isinstance(item, dict) and item.get("reference_title")}
         instructions = "\n\n".join(filter(None, (self._instructions, str(instructions or "").strip())))
         return DeepyJob(self._service, self.owner, prompt, paths, media_mode=media_mode, session_dir=session_dir, workspace=workspace, title=title,
-                        plugin_id=self._plugin_id, instructions=instructions, generation_skill=bool(generation_skill), plugin_toolboxes=bool(plugin_toolboxes),
+                        plugin_id=self._plugin_id, instructions=instructions, generation_skill=bool(generation_skill), plugin_toolboxes=bool(plugin_toolboxes), required_models=required_models,
                         assistant=assistant, thinking=bool(thinking), beside_generation=bool(beside_generation), shared_memory=shared_memory,
                         hold=bool(hold), engine=engine, yield_on_request=yield_on_request, reference_titles=titles, text_only=text_only,
                         deferred_tools=tuple(deferred_tools) if deferred_tools is not None else None,
@@ -1220,13 +1235,19 @@ class DeepyClient:
         return self._service.plugin_folder_workspace(name, Path(folder).expanduser().resolve(), icon,
                                                      rename=rename, default_icon=self.workspace_icon, create=create)
 
-    def web_session(self, workspace: str | None = None):
+    def web_session(self, workspace: str | None = None, *, required_models: Iterable[str] | None = None):
         """A WanGPSession whose tasks join the web UI's queue from any thread. With a workspace id, its generations record in that
-        workspace without changing the gallery the user is viewing, as external agents' do."""
+        workspace without changing the gallery the user is viewing, as external agents' do. Passing required_models applies Deepy's
+        download policy plus those online exceptions to this session. Omit it for an ordinary web queue session."""
         from shared.api import WanGPSession
         service = self._service
         session = WanGPSession(webui_state=service._state, console_output=False, console_isatty=False, webui_append=True)
         session._gradio_webui_context = {"load_queue": service.load_inline_queue}
+        if required_models is not None:
+            from shared.deepy.ui_settings import get_persisted_assistant_tool_ui_settings
+            required = _required_models(required_models)
+            session._deepy_download_settings = lambda: get_persisted_assistant_tool_ui_settings(service._deps.get_server_config())
+            session._deepy_required_models = lambda: required
         if workspace is not None:
             service.workspaces.get(workspace)
             session._workspace_id, session._agent_context = workspace, f"plugin:{self.owner}"

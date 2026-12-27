@@ -66,6 +66,34 @@ def draft_probabilities(runner, seq, logits):
     return probabilities[0].clone()
 
 
+def _block_error(values, n, vocab, stats):
+    """The bonus token is emitted, never visited as a draft. Check the protocol independently of statistics storage."""
+    if len(values) < 5:
+        return "short readback"
+    count, accepted, visited, fallback, length = values[:5]
+    if not (0 <= accepted <= visited <= length <= n and visited == min(length, count) and fallback in (0, 1)
+            and 1 <= count <= min(length + 1, len(values) - 5) and accepted <= count <= accepted + 1):
+        return "invalid block counts"
+    if not fallback and any(token < 0 or token >= vocab for token in values[5:5 + count]):
+        return "invalid token"
+    # The reference sampler may visit and accept the entire prefix.
+    if ((length if fallback else visited) > len(stats["drafted_by_position"])
+            or (length if fallback else accepted) > len(stats["accepted_by_position"])):
+        return "insufficient statistics capacity"
+
+
+def _recover_block(runner, seq, logits, sample_params, error, method, header, n, profile=None):
+    from tqdm import tqdm
+    if getattr(runner, "_last_block_error", None) != error:
+        runner._last_block_error = error
+        stats = runner.speculative_stats
+        tqdm.write(f"[Deepy][{method}] {error} (count, accepted, visited, fallback, length={header}, drafts={n}, "
+                   f"counter sizes={len(stats['drafted_by_position'])}/{len(stats['accepted_by_position'])}). Using the target token.")
+    # Row zero was verified without conditioning on a draft. Commit just that row, even for device-only proposals.
+    token = runner._sample_speculative_target(seq, logits[0].clone(), sample_params, [], profile=profile)
+    return [token], 0
+
+
 def sample_verified_block(runner, seq, logits, draft_tokens, draft_distributions, sample_params, profile=None, *, valid_length=None, method="mtp"):
     """Accept on GPU; retain the reference sampler for ambiguous target support."""
     self = runner
@@ -196,14 +224,27 @@ def sample_verified_block(runner, seq, logits, draft_tokens, draft_distributions
     state["graph"].replay()
     # The sole D2H boundary: scheduling/streaming and GDN commit need the
     # completed block, never an intermediate draft or acceptance decision.
-    ahead = getattr(self, "_launch_ahead", None)  # a block drafter's passes that only need the device's count: launched while the host reads the result
-    values = None if ahead is None else ahead(seq, state["packed"])
-    count, accepted, visited, fallback, valid_length, *tokens = state["packed"].tolist() if values is None else values
+    read = getattr(self, "_read_verified_block", None)
+    packed = state["packed"]
+    values = None if read is None else read(packed)
+    mapped = values is not None
+    if not mapped:
+        values = packed.tolist()
+    error = _block_error(values, n, vocab, self.speculative_stats)
+    if error:
+        if mapped and packed.tolist() != values:
+            error = "inconsistent mapped readback"
+        recovered = _recover_block(self, seq, logits, sample_params, error, method, values[:5], n, profile)
+        self._mark_mtp_stage_profile(profile, 6, "sampling", started)
+        return recovered
+    count, accepted, visited, fallback, valid_length, *tokens = values
     if fallback:
         counter = f"_{method}_acceptance_fallbacks"
         setattr(self, counter, getattr(self, counter, 0) + 1)
         return self._sample_verified_block_reference(seq, logits[:valid_length + 1], draft_tokens[:valid_length],
             None if draft_distributions is None else draft_distributions[:valid_length], sample_params, profile)
+    if mapped:
+        self._launch_ahead(count, tokens[count - 1])
     counter = f"_{method}_gpu_acceptance_rounds"
     rounds = getattr(self, counter, 0) + 1
     setattr(self, counter, rounds)

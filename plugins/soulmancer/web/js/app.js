@@ -40,7 +40,7 @@ try {
 const state = {
   embedded: params.has('embedded'), config: null, avatars: [], voices: [], resolutions: [], kvCaches: [], memoryProfiles: [], weightsChoices: [], textEncoderChoices: [], upscalingChoices: [], upscalerChoices: [], memoryChoices: [], whileWorkingChoices: [], memory: { notes: [], deepy_shared: false }, maxGroup: 3, conversations: {}, groupConversations: [], status: { phase: 'idle', text: '' },
   session: null, transcript: [], streams: {}, speaking: null, audible: new Set(), revealing: new Map(), lineSeconds: {}, seenLines: new Set(), table: {}, tableSeen: null, lag: null, stats: '', deepy: { text: '', progress: null }, clips: [], menu: null,
-  recording: null, editing: null, castDraft: null, pendingCastMode: null, startAdvice: [], error: '', activity: savedActivity(),
+  recording: null, editing: null, castDraft: null, pendingCastMode: null, startFraming: null, startAdvice: [], error: '', activity: savedActivity(),
 };
 const players = {};  // avatar id -> AvatarPlayer
 let takes, takeDraft = {}, conversationPanel;
@@ -306,6 +306,7 @@ function applyState(data) {
     state.config = data.config;
   }
   if (data.avatars) state.avatars = data.avatars;
+  if ('distant_views' in data) state.distantViews = data.distant_views;
   if (data.voices) state.voices = data.voices;
   if (data.resolutions) state.resolutions = data.resolutions;
   if (data.kv_caches) state.kvCaches = data.kv_caches;
@@ -365,8 +366,11 @@ function applyState(data) {
     }
     if (data.session?.alive && data.session.paused && !state.session?.paused && !data.session.theater) microphone.pause();
     state.session = data.session;
+    if (data.session?.alive) state.startFraming = null;
     setPlaybackPaused(Boolean(data.session?.alive && (data.session.paused || microphone.turn?.playback)));
     if (!data.session?.alive) {
+      // When End Session disappears the live timing popup would land under the pointer, over the picker.
+      state.lag = null;
       state.revealing.clear();
       playback.lines.clear();
       discardedStreams.clear();
@@ -447,6 +451,8 @@ const READY_PHASES = ['speaking', 'listening', 'hearing', 'paused'];
 const stageIds = () => playback.lines.get(playback.first())?.stage || theater().visible;
 const selectedCast = selection => selection.mode === 'group' ? selection.group : [selection.solo];
 const castIds = () => live() ? (theater() ? stageIds() : state.session.cast) : selectedCast(state.config);
+// Both session overrides start from the close portrait, even for an avatar saved as Full Body.
+const sessionPortrait = avatar => ((live() ? state.session.framing : state.startFraming) && avatar.close_url) || avatar.portrait_url;
 
 // ------------------------------------------------------------------------------------------------------------------------------ render
 
@@ -546,7 +552,8 @@ function render() {
 const cardAspect = (avatar) => {
   const cast = castIds().map(avatarById).filter(Boolean);
   if (audioOnly()) return cast.length > 1 ? 1 : 1.35;
-  return cast.length > 1 ? Math.min(...cast.map(other => other.aspect || 0.5625)) : avatar.aspect || 0.5625;
+  const aspect = a => (state.session?.framing && a.close_aspect) || a.aspect || 0.5625;
+  return cast.length > 1 ? Math.min(...cast.map(aspect)) : aspect(avatar);
 };
 
 function seatHtml(avatar) {
@@ -732,7 +739,7 @@ function bindTables(stage) {
 
 function tileHtml(avatar) {
   const clips = state.clips.filter(clip => clip.avatar === avatar.id && !playback.lines.has(clip.id));
-  const picture = audioOnly() ? `<canvas class="spectrum" role="img" aria-label="The voice of ${esc(avatar.name)}"></canvas>` : `<img src="${esc(avatar.portrait_url)}" alt=""><canvas width="0"></canvas>`;
+  const picture = audioOnly() ? `<canvas class="spectrum" role="img" aria-label="The voice of ${esc(avatar.name)}"></canvas>` : `<img src="${esc(sessionPortrait(avatar))}" alt=""><canvas width="0"></canvas>`;
   return `<div class="tile ${audioOnly() ? 'voice' : ''} ${state.audible.has(avatar.id) ? 'speaking' : ''}" data-avatar="${esc(avatar.id)}" style="--ar: ${cardAspect(avatar)}">
       ${picture}
       <div class="name"><span class="live-dot"></span>${esc(avatar.name)}</div>
@@ -834,6 +841,27 @@ function audioSwitchHtml(on) {
     title="${on ? 'Turn off to see the avatars, animated live' : 'Talk by voice alone: the avatars become a ring that moves with their voice, and the video model is not loaded'}">${icon('wave')}<span>Audio Only</span><i></i></button>`;
 }
 
+function framingSwitchHtml(cast) {
+  if (!state.distantViews || !state.config.video) return '';
+  const paired = cast.filter(a => a.close_url && a.body_url);
+  const saved = new Set(paired.map(a => a.framing));
+  const choices = [
+    ['close', 'Close-Up', 'Keep everyone in close-up for this session, including during actions.'],
+    ['auto', 'Auto', paired.length ? 'Use full body for actions and return to close-up for conversation. Only avatars with both images can switch.'
+      : 'Add a full-body image in Manage Avatars to enable Auto.'],
+  ];
+  // A fixed wide shot or different choices in a group cannot be represented by either override.
+  const separateDefault = saved.size > 1 || saved.has('body');
+  if (separateDefault) {
+    choices.unshift(['', saved.size === 1 && paired.length === cast.length ? 'Full Body' : 'Saved', 'Use each avatar’s saved framing.']);
+  }
+  const current = !paired.length ? 'close' : state.startFraming ?? (separateDefault ? '' : paired[0].framing);
+  return `<div class="seg" id="session-framing" role="group" aria-label="Session framing">
+    ${choices.map(([value, name, hint]) => `<button type="button" data-framing="${value}" class="${current === value ? 'on' : ''}"
+      aria-pressed="${current === value}" title="${esc(hint)}" ${value === 'auto' && !paired.length ? 'disabled' : ''}>${name}</button>`).join('')}
+  </div>`;
+}
+
 function startCardHtml(cast, draft = null) {
   if (state.viewing?.play && !live()) return `<div class="start-card"><div class="start-inner"><h1>${esc(state.viewing.play.title || 'Studio')}</h1>
     <p>Replay or edit lines in the timeline, resume on stage or export the production.</p>
@@ -860,7 +888,7 @@ function startCardHtml(cast, draft = null) {
       ${draft ? 'id="live-picker" role="dialog" aria-modal="true" aria-label="Choose an avatar or group"' : ''}>
       ${loading ? '' : castTabsHtml(selection.mode, 'start')}
       <div ${loading ? '' : `id="start-choices" role="tabpanel" aria-labelledby="start-${selection.mode}"`}>
-      <div class="cast-faces">${cast.map(a => `<img src="${esc(a.portrait_url)}" alt="">`).join('')}</div>
+      <div class="cast-faces">${cast.map(a => `<img src="${esc(sessionPortrait(a))}" alt="">`).join('')}</div>
       <h1 title="${esc(title)}">${esc(title)}</h1>
 
       <p>${theater() ? '' : loading ? 'Getting everything ready: the first start loads the models, later ones are quick.' :
@@ -871,7 +899,7 @@ function startCardHtml(cast, draft = null) {
       ${theater()?.phase === 'review' ? '<button class="btn primary" id="play-review">Review story and cast</button>' : ''}
       ${live() ? `<div class="start-actions"><button class="btn lg ghost" id="cancel-start">${icon('x')} Cancel</button></div>` : ''}` : `
       ${pickerHtml(selection)}
-      ${draft ? '' : `<div class="start-audio">${audioSwitchHtml(!state.config.video)}</div>`}
+      ${draft ? '' : `<div class="start-audio">${audioSwitchHtml(!state.config.video)}${framingSwitchHtml(cast)}</div>`}
       <div class="start-actions">
         ${draft ? `
           <button class="btn primary lg" id="start">${icon('play')} ${switching ? 'Switch Cast' : 'Back to Avatar'}</button>
@@ -1008,7 +1036,7 @@ function revealLines() {
     const entry = state.transcript.find(item => item.id === line);
     const player = players[reveal.avatar];
     if (!entry || !player) { state.revealing.delete(line); continue; }
-    const played = player.linePlayed(line), seconds = state.lineSeconds[line], length = entry.text.length;
+    const played = player.linePlayed(line), seconds = entry.speech_seconds ?? state.lineSeconds[line], length = entry.text.length;
     const chars = seconds != null ? (played >= seconds - 0.03 ? length : Math.floor(length * played / seconds))
       : Math.min(Math.floor(played * SPEECH_CHARS_PER_SECOND), Math.floor(length * REVEAL_GUESS));
     if (chars <= reveal.chars) continue;
@@ -1394,9 +1422,9 @@ function preparePlayer(id, canvas = null) {
   return player;
 }
 
-function connectStream(id, stream) {
+function connectStream(id, stream, zoom, setupIdle) {
   const player = players[id], left = player.stream;
-  player.connect(stream, state.presentFrom?.[stream]);
+  player.connect(stream, state.presentFrom?.[stream], zoom, setupIdle);
   if (left && left !== stream) playback.leave(id, line => player.lineScheduled(line));
 }
 
@@ -1501,7 +1529,12 @@ function listen() {
         }
         refreshTranscript(); break;
       }
-      case 'line_audio': lineAudio(event.id, event.seconds); break;
+      case 'line_audio': {
+        const entry = event.speech_seconds == null ? null : state.transcript.find(e => e.id === event.id);
+        if (entry) entry.speech_seconds = event.speech_seconds;
+        lineAudio(event.id, event.seconds);
+        break;
+      }
       case 'speech_end': Object.values(players).find(p => p.stream === event.stream)?.speechFinished(event); break;
       case 'playback_cut':
         for (const [id, stream] of Object.entries(event.streams)) discardStream(id, stream);
@@ -1521,7 +1554,7 @@ function listen() {
       case 'stream':
         state.streams[event.avatar] = event.stream;
         (state.presentFrom ??= {})[event.stream] = event.present_from;
-        if (players[event.avatar]) connectStream(event.avatar, event.stream);
+        if (players[event.avatar]) connectStream(event.avatar, event.stream, event.zoom, event.setup_idle);
         break;
       case 'audio': players[event.avatar]?.play(event); break;
       case 'lead': {
@@ -1535,6 +1568,7 @@ function listen() {
         }
         break;
       }
+      case 'listening_samples': players[event.avatar]?.listeningSamples(event); return;
       case 'listening': players[event.avatar]?.listen(event); break;
       case 'idle': players[event.avatar]?.idle(event); break;
       case 'spare': players[event.avatar]?.captureSpare(event); break;
@@ -1654,6 +1688,11 @@ function bindConversationPanel() {
 
 function bindPicker(root, draft = null) {
   const selection = draft || state.config;
+  root.querySelectorAll('#session-framing button').forEach(button => button.onclick = () => {
+    state.startFraming = button.dataset.framing || null;
+    render();
+    document.querySelector('#session-framing .on')?.focus({preventScroll: true});
+  });
   bindCastTabs(root.querySelector('#start-mode'), mode => {
     if (draft) {
       draft.mode = mode;
@@ -1878,10 +1917,14 @@ function bind() {
   };
 }
 
+function animateCut() {
+  return state.config.idle_animation && !theater() && !performing() && !audioOnly();
+}
+
 function discardStream(id, stream) {
   if (!stream) return;
   discardedStreams.add(stream);
-  if (players[id]?.stream === stream) players[id].discard();
+  if (players[id]?.stream === stream) players[id].discard(animateCut());
   if (state.streams[id] === stream) delete state.streams[id];
 }
 
@@ -1964,10 +2007,13 @@ async function interruptNow() {
   }
   const turn = microphone.turn;
   if (turn && turn.key == null && microphone.mode === 'interrupt') {
-    // Freeze immediately, but keep the reply until we have words to replace it.
-    // A false start can then continue from the same frame, even before the first sound.
+    // Keep the reply intact while the microphone checks for words. Listening pictures
+    // can run on their own clock without changing what the user actually heard.
     turn.playback = playbackCursor();
-    if (turn.playback) setPlaybackPaused(true);
+    if (turn.playback) {
+      setPlaybackPaused(true);
+      if (animateCut()) for (const player of Object.values(players)) player.previewCut();
+    }
     return;
   }
   const cursor = interruptPlayback();
@@ -2069,7 +2115,8 @@ async function start(conversation, revisit = null, selection = state.config) {
   inputClock = null;
   try {
     microphone.close({ resetLevels: !sameConversation });
-    const data = await call('POST', 'api/session/start', { mode: selection.mode, cast: selectedCast(selection), conversation, ...revisit });
+    const framing = live() ? state.session.framing : state.startFraming;
+    const data = await call('POST', 'api/session/start', { mode: selection.mode, cast: selectedCast(selection), conversation, framing, ...revisit });
     if (revisit) applyState({ session: null });
     applyState(data);
     state.status = { phase: 'loading', text: 'Starting' };
@@ -2098,7 +2145,10 @@ const microphone = new Microphone({
   gate: microphoneGate, update: refreshMicrophone, interrupt: interruptNow, typing, begin: beginInput, send: sendVoice,
   reads: () => !!state.session?.live_words, live: rate => new LiveWords(state.session.conversation, rate, showSaying),
   recover: recoverVoice,
-  releasePlayback: () => { if (!changingPause && !state.session?.paused) setPlaybackPaused(false); },
+  releasePlayback: () => {
+    for (const player of Object.values(players)) if (player.cut?.pending) player.endCut();
+    if (!changingPause && !state.session?.paused) setPlaybackPaused(false);
+  },
   error: message => toast(message, 'error'),
 });
 
@@ -2692,7 +2742,16 @@ function renderAvatarForm(root) {
       <div><label class="portrait" for="portrait-file" title="Use an image of your own"><img id="portrait-preview" src="${esc(avatar.portrait_url)}" alt=""><span class="change">${icon('edit')}Change Image</span></label>
         <div class="portrait-picks">${builtins.map(b => `<img src="${esc(b.portrait_url)}" data-source="${esc(b.id)}" class="${avatar.portrait_source === b.id || (avatar.builtin && avatar.id === b.id && !avatar.portrait_source) ? 'on' : ''}" title="${esc(b.name)}'s portrait" alt="">`).join('')}
           <label title="Your own image">${icon('plus')}<input type="file" id="portrait-file" accept="image/*" class="hidden"></label></div>
-        <div class="muted" style="font-size:12px;margin-top:8px">A portrait facing the camera, head and shoulders, works best (portrait orientation).</div></div>
+        <div class="field ${state.distantViews ? '' : 'hidden'}" style="margin-top:14px"><label for="framing" class="label">Framing</label>
+          <select class="select" id="framing" aria-describedby="framing-hint"><option value="auto">Auto</option><option value="close">Close-Up</option><option value="body">Full Body</option></select>
+          <div class="muted" id="framing-hint" style="font-size:12px;margin-top:8px"></div>
+          <div style="display:flex;align-items:center;gap:6px;margin-top:8px">
+            <img id="body-preview" alt="Full-body reference" class="hidden" style="width:39px;height:52px;object-fit:contain;border-radius:4px">
+            <label class="btn ghost" for="body-file" id="body-label">Add Full-Body Image</label>
+            <input id="body-file" class="hidden" type="file" accept="image/*">
+            <button type="button" class="btn ghost icon" title="Remove uploaded full-body image" id="body-remove">${icon('x')}</button>
+          </div>
+        </div></div>
       <div style="display:flex;flex-direction:column;gap:14px">
         <div class="field"><div class="label">Name</div><input class="input" id="name" maxlength="40" value="${esc(avatar.name)}"></div>
         <div class="field"><div class="label">Personality</div><textarea class="textarea" id="personality" rows="7" aria-describedby="personality-count" placeholder="Who they are, how they talk, what they care about…">${esc(avatar.personality)}</textarea>
@@ -2719,6 +2778,48 @@ function renderAvatarForm(root) {
     <div class="modal-foot">${avatar.id && !avatar.builtin ? `<button class="btn danger" id="delete">Delete</button>` : ''}${avatar.id ? `<a class="btn ghost" href="api/avatars/${encodeURIComponent(avatar.id)}/export" download title="Saves this avatar as it was last saved (portrait, voice and personality) in a .zip file, to import it elsewhere">${icon('keep')}Export</a>` : ''}<div class="grow"></div><button class="btn ghost" id="cancel">Back</button><button class="btn primary" id="save">Save Avatar</button></div>
   </div></div>`;
   let portraitFile = null, sampleFile = null, removeSample = false;
+  const framing = root.querySelector('#framing'), preview = root.querySelector('#portrait-preview');
+  let closeURL = avatar.close_url || avatar.portrait_url, bodyFile = null, removeBody = false;
+  let bodyURL = avatar.body_url?.startsWith('api/') ? avatar.body_url : '';
+  framing.value = avatar.framing || 'auto';
+  const showFraming = () => {
+    const source = avatar.portrait_source || (avatar.builtin ? avatar.id : '');
+    const body = bodyURL || (!portraitFile && builtins.find(b => b.id === source)?.body_url);
+    for (const option of framing.options) option.disabled = !body && option.value !== 'close';
+    if (!body) framing.value = 'close';
+    const wide = framing.value === 'body';
+    preview.src = wide ? body : closeURL;
+    preview.style.objectFit = wide ? 'contain' : 'cover';
+    preview.closest('label').htmlFor = wide ? 'body-file' : 'portrait-file';
+    const bodyPreview = root.querySelector('#body-preview');
+    bodyPreview.classList.toggle('hidden', !body || wide);
+    if (body) bodyPreview.src = body;
+    else bodyPreview.removeAttribute('src');
+    root.querySelector('#body-remove').classList.toggle('hidden', !bodyURL);
+    root.querySelector('#body-label').textContent = body ? 'Change Full-Body Image' : 'Add Full-Body Image';
+    root.querySelector('#framing-hint').textContent = framing.value === 'auto' ? 'Use matching views of the same character. Deepy switches to full body for actions and back to close-up for conversation.' :
+      wide ? 'Show the entire figure with space above the head and below the feet.' :
+      'Use a front-facing portrait. Add a second image for full-body movement.';
+  };
+  framing.onchange = showFraming;
+  root.querySelector('#body-file').onchange = event => {
+    const file = event.target.files[0];
+    if (!file) return;
+    if (bodyFile) URL.revokeObjectURL(bodyURL);
+    bodyFile = file;
+    bodyURL = URL.createObjectURL(file);
+    removeBody = false;
+    framing.value = 'auto';
+    showFraming();
+  };
+  root.querySelector('#body-remove').onclick = () => {
+    if (bodyFile) URL.revokeObjectURL(bodyURL);
+    bodyFile = null; bodyURL = ''; removeBody = true;
+    root.querySelector('#body-file').value = '';
+    framing.value = 'close';
+    showFraming();
+  };
+  showFraming();
   const length = root.querySelector('#reply_length');
   length.setAttribute('aria-describedby', 'length-hint');
   const showLength = () => { root.querySelector('#length-hint').textContent = lengthHints[length.value]; };
@@ -2790,16 +2891,31 @@ function renderAvatarForm(root) {
   ownColor.value = '#ff3d81';
   ownColor.oninput = ownColor.onclick = () => pickColor(ownColor.value);
   pickColor(avatar.color || '');
-  const back = () => { takes?.releaseTake(); stopVoicePreview(); state.editing = null; renderEditor(); };
+  const back = () => {
+    if (bodyFile) URL.revokeObjectURL(bodyURL);
+    if (portraitFile) URL.revokeObjectURL(closeURL);
+    takes?.releaseTake(); stopVoicePreview(); state.editing = null; renderEditor();
+  };
   root.querySelector('#back').onclick = root.querySelector('#cancel').onclick = back;
+  const resetPair = () => {
+    if (bodyFile) URL.revokeObjectURL(bodyURL);
+    bodyURL = ''; bodyFile = null;
+    root.querySelector('#body-file').value = '';
+  };
   root.querySelectorAll('[data-source]').forEach(img => img.onclick = () => {
+    if (portraitFile || img.dataset.source !== (avatar.portrait_source || avatar.id)) resetPair();
+    if (portraitFile) URL.revokeObjectURL(closeURL);
     avatar.portrait_source = img.dataset.source; portraitFile = null;
-    root.querySelector('#portrait-preview').src = img.src;
+    closeURL = img.src; framing.value = 'auto'; showFraming();
     root.querySelectorAll('[data-source]').forEach(other => other.classList.toggle('on', other === img));
   });
   root.querySelector('#portrait-file').onchange = (event) => {
-    portraitFile = event.target.files[0] || null;
-    if (portraitFile) { root.querySelector('#portrait-preview').src = URL.createObjectURL(portraitFile); root.querySelectorAll('[data-source]').forEach(other => other.classList.remove('on')); }
+    if (!event.target.files[0]) return;
+    resetPair();
+    if (portraitFile) URL.revokeObjectURL(closeURL);
+    portraitFile = event.target.files[0];
+    closeURL = URL.createObjectURL(portraitFile); framing.value = 'close'; showFraming();
+    root.querySelectorAll('[data-source]').forEach(other => other.classList.remove('on'));
   };
   root.querySelectorAll('[data-voice]:not([data-voice="sample"])').forEach(button => button.onclick = () => {
     pickVoice(button.dataset.voice);
@@ -2824,8 +2940,13 @@ function renderAvatarForm(root) {
                    expression: root.querySelector('#expression').value, speaking_style: root.querySelector('#speaking_style').value, reply_length: root.querySelector('#reply_length').value,
                    voice: avatar.voice, color: avatar.color, portrait_source: portraitFile ? 'upload' : (avatar.portrait_source || (avatar.builtin ? avatar.id : '')), voice_sample: removeSample ? 'remove' : '' };
     const form = new FormData();
-    form.append('data', JSON.stringify(data));
     if (portraitFile) form.append('portrait', portraitFile);
+    if (state.distantViews) {
+      if (bodyFile) form.append('body', bodyFile);
+      data.framing = framing.value;
+      if (removeBody) data.body = 'remove';
+    }
+    form.append('data', JSON.stringify(data));
     if (sampleFile) form.append('sample', sampleFile);
     const save = root.querySelector('#save');
     save.disabled = true;

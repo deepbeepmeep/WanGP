@@ -155,15 +155,13 @@ def render_play(service, conversation, segments, temp, progress, cancel):
     total = sum(ends.values())
     if shutil.disk_usage(temp).free < total * size[0] * size[1] * 16:
         raise ValueError("Not enough disk space for the Ultra picture tracks.")
-    workshop = None
     for segment in segments:
         for item in segment.get("items", ()):
             if item.get("cutaway") and item.get("original") and item["kind"] == "video":
                 if cancel.is_set():
                     return
                 progress(0, "Rendering Full-Size Cutaway")
-                if workshop is None:
-                    workshop = media_workshop(service.plugin.deepy, service.store, conversation)
+                workshop = media_workshop(service.plugin.deepy, service.store, conversation, {item["original"]["model_type"]})
                 path = generate_media(workshop, item["original"], "video", "the original video template", cancel.is_set)
                 if cancel.is_set():
                     return
