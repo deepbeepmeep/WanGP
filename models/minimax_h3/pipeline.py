@@ -27,8 +27,8 @@ from .constants import (H3_AUDIO_REFINEMENT_DENOISE, H3_AUDIO_REFINEMENT_SETTING
                         h3_grouped_masking_enabled, h3_veda_full_layers)
 from .dialogue import H3_DIALOGUE_GENERATION, generate_dialogue, is_dialogue_prompt
 from .excerpts import H3_AUDIO_EXCERPTS_SETTING, H3_VIDEO_EXCERPTS_SETTING, parse_excerpts, reference_video_frame_limit
-from .reference_compression import (H3_REFERENCE_LORA_FILE, H3_REFERENCE_LORA_KEY, REFERENCE_LORA, REFERENCE_LORA_TEST_FILE, kept_tokens, reference_compression_drop,
-                                    submit_reference_masks)
+from .reference_compression import (H3_REFERENCE_LORA_FILE, H3_REFERENCE_LORA_KEY, PCRG_PICTURE_DROP, REFERENCE_LORA, REFERENCE_LORA_TEST_FILE, kept_tokens,
+                                    pcrg_kept_tokens, reference_compression_drop, reference_compression_pcrg, submit_reference_masks)
 from .first_block_cache import MiniMaxH3FirstBlockCache
 from .interrupt import GenerationInterrupted
 from .h3_image import (H3_IMAGE_MAX_IMAGES, H3_IMAGE_MODEL, H3_IMAGE_PICTURE_LABEL, H3_IMAGE_REFERENCE_SHORT_EDGE, H3_IMAGE_VISION_SHORT_EDGE,
@@ -465,6 +465,7 @@ class MiniMaxH3Pipeline:
         self.ptd = False
         self.audio_only = bool(audio_only)
         self.reference_drop = None  # reference compression, while a generation adds its references: the share of each reference video's tokens left out
+        self.reference_pcrg = False  # with PCRG instead of CodecOPSD: the tokens are chosen once the prompt is encoded
         self.dtype = dtype
         self.text_encoder_cache = TextEncoderCache()
         self.recycle_latents = False  # model def "recycle_latents": a continuation's overlap rows are the previous call's latents (_recycled_overlap)
@@ -513,7 +514,7 @@ class MiniMaxH3Pipeline:
                                                 transformer_loras_filenames, num_inference_steps, prompts, **_kwargs)
         # Reference compression: its LoRA after the others, unless the user selected the file (mmgp keeps it off but on the references' rows)
         if (REFERENCE_LORA and self._compresses_references(_kwargs.get("custom_settings"), _kwargs.get("image_mode", 0), _kwargs.get("video_prompt_type") or "") is not None
-                and not any(os.path.basename(str(lora).split("|", 1)[0]).lower() == self._reference_lora_name() for lora in activated_loras)):
+                and not reference_compression_pcrg(_kwargs.get("custom_settings")) and not any(os.path.basename(str(lora).split("|", 1)[0]).lower() == self._reference_lora_name() for lora in activated_loras)):
             return [*loras, REFERENCE_LORA_TEST_FILE or model_def[H3_REFERENCE_LORA_KEY]], [*multipliers, "1"]
         return loras, multipliers
 
@@ -608,17 +609,19 @@ class MiniMaxH3Pipeline:
                 digest.update(repr(tuple(item["timestamps"])).encode())
         return "minimax_h3", str(self.dtype), prompt, digest.digest()
 
-    def _encode_prompt(self, prompt, presentation):
+    def _encode_prompt(self, prompt, presentation, importance=False):
+        """importance (PCRG): also return the importance maps of the presentation's pictures and videos (text_encoder.encode)."""
         if self.fixed_prompt is not None:
-            return self.fixed_prompt.prompt_embeds.to(device=self.device, dtype=self.dtype), self.fixed_prompt.text_token_tags
+            fixed = self.fixed_prompt.prompt_embeds.to(device=self.device, dtype=self.dtype), self.fixed_prompt.text_token_tags
+            return (*fixed, None) if importance else fixed
         if self.image_model == "p_h3_image" and presentation and not prompt.lstrip().startswith(("Edit <Picture 1>.", "subject_definitions:")):
             prompt = f"Edit <Picture 1>. {prompt}"  # the edit form the image model was trained on
         picture_label = H3_IMAGE_PICTURE_LABEL if self.h3_image else None  # H3-Image labels its references without angle brackets
 
         def encode_fn(prompts):
-            return [self.text_encoder.encode(prompts[0], presentation, self.device, self.dtype, picture_label=picture_label)]
+            return [self.text_encoder.encode(prompts[0], presentation, self.device, self.dtype, picture_label=picture_label, importance=importance)]
 
-        cache_key = self._prompt_cache_key(prompt, presentation)
+        cache_key = self._prompt_cache_key(prompt, presentation) + (("importance",) if importance else ())
         return self.text_encoder_cache.encode(encode_fn, prompt, device=self.device, cache_keys=cache_key)[0]
 
     def _configure_tiling(self, _tile_size):
@@ -771,7 +774,7 @@ class MiniMaxH3Pipeline:
         video = self._prepare_image_reference(image, target_width, target_height, image_refs_relative_size)
         if video is None:
             return
-        masks = None if self.reference_drop is None else submit_reference_masks(video, "image", self.reference_drop)  # while the VAE encodes it
+        masks = None if self.reference_drop is None or self.reference_pcrg else submit_reference_masks(video, "image", self.reference_drop)  # while the VAE encodes it
         latent = self._encode_video(video)
         if self.remake_mode:
             presentation.append({"type": "image"})
@@ -782,7 +785,8 @@ class MiniMaxH3Pipeline:
                 video = _pil_to_video(source if source.size == vision_size else source.resize(vision_size, Image.Resampling.LANCZOS))
             presentation.append({"type": "image", "frames": _qwen_frames(video.clone())})
         visual_latents.append(latent)
-        refs.append({"kind": "image", "latent_h": latent.shape[-2], "latent_w": latent.shape[-1], **({} if masks is None else {"keep": kept_tokens(masks, latent)})})
+        refs.append({"kind": "image", "latent_h": latent.shape[-2], "latent_w": latent.shape[-1], **({} if masks is None else {"keep": kept_tokens(masks, latent)}),
+                     **({"item": len(presentation) - 1} if self.reference_pcrg else {})})  # PCRG: the presentation item that shows it to the text encoder
 
     @torch.inference_mode()
     def prewarm_refinement_prompt(self, prompt, reference_images, width, height, image_refs_relative_size=100.0):
@@ -804,7 +808,7 @@ class MiniMaxH3Pipeline:
             return
         if video.shape[1] < 5 or (video.shape[1] - 5) % 17:
             raise ValueError(f"MiniMax H3 reference videos must contain 17n+5 preprocessed frames, got {video.shape[1]}")
-        masks = None if self.reference_drop is None or latent is not None else submit_reference_masks(video, "video", self.reference_drop)  # while the VAE encodes it
+        masks = None if self.reference_drop is None or self.reference_pcrg or latent is not None else submit_reference_masks(video, "video", self.reference_drop)  # while the VAE encodes it
         if latent is None:  # a given latent is the video's (a phase-1 draft)
             with control_video_encoding():
                 latent = self._encode_video(video)
@@ -823,7 +827,8 @@ class MiniMaxH3Pipeline:
         visual_latents.append(latent)
         refs.append({"kind": "video_audio" if audio_latent is not None else "video", "latent_t": latent.shape[2],
                      "latent_h": latent.shape[-2], "latent_w": latent.shape[-1],
-                     "ref_audio_t": 0 if audio_latent is None else audio_latent.shape[-1], **({} if masks is None else {"keep": kept_tokens(masks, latent)})})
+                     "ref_audio_t": 0 if audio_latent is None else audio_latent.shape[-1], **({} if masks is None else {"keep": kept_tokens(masks, latent)}),
+                     **({"item": len(presentation) - 1} if self.reference_pcrg else {})})
 
     def _add_audio_reference(self, waveform, presentation, audio_latents, refs):
         if waveform is None:
@@ -1017,8 +1022,10 @@ class MiniMaxH3Pipeline:
         image_outputs = image_mode > 0 and not self.audio_only
         # Reference compression (Ref2VA videos): masks for the references added below; its LoRA came with the generation's LoRAs
         self.reference_drop = self._compresses_references(custom_settings, image_mode, video_prompt_type or "")
-        reference_lora = offload.own_lora(self.transformer, self._reference_lora_name()) if self.reference_drop is not None and REFERENCE_LORA else None
-        if self.reference_drop is not None and REFERENCE_LORA and reference_lora is None:
+        self.reference_pcrg = self.reference_drop is not None and reference_compression_pcrg(custom_settings)
+        codec_lora = self.reference_drop is not None and not self.reference_pcrg and REFERENCE_LORA
+        reference_lora = offload.own_lora(self.transformer, self._reference_lora_name()) if codec_lora else None
+        if codec_lora and reference_lora is None:
             raise RuntimeError(f"MiniMax H3 Reference Compression: its LoRA '{self._reference_lora_name()}' is not loaded, or its file does not say that the model applies it to its own rows")
         # Image saving uses 1 FPS, but H3's joint latents retain their native 24 FPS timing.
         fps = 24.0 if image_outputs else float(fps)
@@ -1423,7 +1430,10 @@ class MiniMaxH3Pipeline:
 
         if set_progress_status is not None:
             set_progress_status("Encoding H3 prompt and references")
-        context, text_tags = self._encode_prompt(input_prompt, presentation)
+        if self.reference_pcrg:  # PCRG: also the importance map of each presentation item
+            context, text_tags, maps = self._encode_prompt(input_prompt, presentation, importance=True)
+        else:
+            (context, text_tags), maps = self._encode_prompt(input_prompt, presentation), None
         presentation = None  # the frames shown to the text encoder are no longer needed (phase 2 builds its own)
         self._check_abort()
         self._use_transformer()
@@ -1440,9 +1450,13 @@ class MiniMaxH3Pipeline:
         condition_generator = torch.Generator(device=self.device).manual_seed(int(seed) + 7919) if pika else generator
         keeps = None
         if self.reference_drop is not None:  # the visual latents are the keyframes', then the references' pictures and videos
-            kept = [ref.get("keep") for ref in refs if ref["kind"] != "audio"]
-            if len(visual_latents) - len(kept) != len(keyframes):
+            visual_refs = [ref for ref in refs if ref["kind"] != "audio"]
+            if len(visual_latents) - len(visual_refs) != len(keyframes):
                 raise RuntimeError("MiniMax H3 reference compression: the references do not match their latents")
+            if self.reference_pcrg:  # PCRG chooses the tokens from the latents, sparing those the prompt attends to
+                for ref, latent in zip(visual_refs, visual_latents[len(keyframes):]):
+                    ref["keep"] = pcrg_kept_tokens(latent, PCRG_PICTURE_DROP if ref["kind"] == "image" else self.reference_drop, None if maps is None else maps[ref["item"]])
+            kept = [ref.get("keep") for ref in visual_refs]
             keeps = [None] * len(keyframes) + kept
             if verbose_level >= 1 and kept:
                 tokens, left = sum(keep.numel() for keep in kept if keep is not None), sum(int(keep.sum()) for keep in kept if keep is not None)
@@ -1487,7 +1501,7 @@ class MiniMaxH3Pipeline:
                    "target_video_condition_frames": target_video_condition_frames,
                    "attention_sparsity": float(attention_sparsity), "hyperflow_lora": (hyperflow_lora, hyperflow_lora_1) if hyperflow_lora_1 else None,
                    "reference_lora": reference_lora}
-        self.reference_drop = None  # the references of later phases are added whole
+        self.reference_drop, self.reference_pcrg = None, False  # the references of later phases are added whole
         if control_rows is not None:
             payload.update(control_rows=control_rows, control_scale=float(context_scale[0]), control_anchor_frames=control_anchor_frames)
         control_rows = None

@@ -476,12 +476,14 @@ Each step costs more as reference frames and control videos are added. **Compres
 - **Off:** every reference frame and control video is read whole.
 - **On:** recommended with several reference frames or a control video. Reference frames lose their flat areas, each control video about 70% of its content.
 - **Strong:** each control video keeps about a tenth of its content. For calm footage and effect clips; fast camera moves and busy scenes may lose detail.
+- **PCRG:** training-free (PCRG, arXiv 2611.22717), nothing to download. Reference frames lose half of their content and each control video 70%, taken from flat and static areas, except the areas the prompt is about: the text encoder shows which ones it reads.
 
-The option appears when reference frames or a control video are supplied, for video generation. Step Skipping must be set to No Skipping. A dedicated file is downloaded the first time it is used.
+The option appears when reference frames or a control video are supplied, for video generation. Step Skipping must be set to No Skipping. With On and Strong, a dedicated file is downloaded the first time it is used.
 """
 
-H3_REFERENCE_COMPRESSION_DEEPY_INFOS = (" `custom_settings." + H3_REFERENCE_COMPRESSION_SETTING + "`: `off` (default), `on` or `strong`: leaves the static and flat parts of reference frames and control videos out of the "
-                                        "model's input for up to about twice faster steps when `image_refs` or a `video_guide` reference / control video are supplied (`strong`: control videos keep about a tenth, for calm footage and effects). "
+H3_REFERENCE_COMPRESSION_DEEPY_INFOS = (" `custom_settings." + H3_REFERENCE_COMPRESSION_SETTING + "`: `off` (default), `on`, `strong` or `pcrg`: leaves the static and flat parts of reference frames and control videos out of the "
+                                        "model's input for up to about twice faster steps when `image_refs` or a `video_guide` reference / control video are supplied (`strong`: control videos keep about a tenth, for calm footage and effects; "
+                                        "`pcrg`: training-free, no download, pictures keep half and control videos 30%, sparing the areas the prompt is about). "
                                         "Needs skip_steps_cache_type=''.")
 
 H3_COMMON_RUNTIME_INFOS = """
