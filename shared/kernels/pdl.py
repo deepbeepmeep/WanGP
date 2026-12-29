@@ -64,3 +64,8 @@ def enabled(device):
         disabled = "pdl" in {name.strip() for name in os.environ.get("WGP_LLM_DISABLE", "").lower().split(",")}
         flag = _flags[index] = bool(_SUPPORTED and not disabled and torch.version.hip is None and torch.cuda.get_device_capability(index)[0] >= 9)
     return flag and (_rows is None or _rows <= MAX_ROWS)
+
+
+def pdl_kwargs(device):
+    """Extra launch keyword for PDL-capable backends. Triton's HIP backend does not know `launch_pdl` (even as False), so it is passed only when PDL is enabled."""
+    return {"launch_pdl": True} if enabled(device) else {}
