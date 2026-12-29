@@ -137,7 +137,30 @@ def ready_record(root):
     return record
 
 
-def _prepare(root, release, resolution, operation, operation_id, checkpoint=None, environment_policy="auto", *, emit=None, check_cancelled=None, environment_service=None, kernel_updates=False, registrations=(), restore_kernels=True):
+def inspect_owned_source(root, *, emit=None, check_cancelled=None):
+    """Move the preview's comparison of active files ahead of downloads. Never reuse this snapshot at Apply."""
+    root = plain_path(root)
+    with InstallationLock(root):
+        assert_idle(root)
+        current = read_installation(root)
+        if not current:
+            raise InstallError("not_managed", "Only Manager installations have an owned source release")
+        active = current["active"]["release"]
+        manifest = load_release(release_location(root, active), emit=emit, check_cancelled=check_cancelled)
+        if manifest["manifest_sha256"] != active:
+            raise InstallError("changed_release", "Cached source does not match the installed release")
+        if emit:
+            emit({"type": "progress", "title": "Checking Installed Files"})
+        app = inside(root, "app")
+        observations = {}
+        for name in manifest["files"]:
+            if check_cancelled:
+                check_cancelled()
+            observations[name] = file_observation(app, name)
+        return digest(current), manifest, observations
+
+
+def _prepare(root, release, resolution, operation, operation_id, checkpoint=None, environment_policy="auto", *, emit=None, check_cancelled=None, environment_service=None, kernel_updates=False, registrations=(), restore_kernels=True, source_check=None, review_edits=False):
     root = plain_path(root)
     assert_idle(root)
     if any((parent / ".manager/installation.json").exists() or (parent / ".manager/active_operation.json").exists() for parent in root.parents):
@@ -153,7 +176,17 @@ def _prepare(root, release, resolution, operation, operation_id, checkpoint=None
         raise InstallError("already_managed", "Use an update plan for this managed installation")
     if operation != "install" and current is None:
         raise InstallError("not_managed", "Existing external installations cannot be updated or adopted implicitly")
+    checked, cached = {}, None
+    if source_check is not None:
+        identity, cached, checked = source_check
+        if identity != digest(current):
+            raise InstallError("stale_plan", "Installation changed during preparation. Please try again.")
+    source_only = operation == "repair" and release is None and resolution is None
     target_active = None
+    if source_only:
+        target_active = current["active"]
+        release = release_location(root, target_active["release"])
+        resolution = resolution_location(root, target_active["resolution"])
     if operation == "rollback":
         checkpoint = identifier(checkpoint)
         if checkpoint not in current["history"]:
@@ -165,8 +198,10 @@ def _prepare(root, release, resolution, operation, operation_id, checkpoint=None
         release = release_location(root, target_active["release"])
         resolution = resolution_location(root, target_active["resolution"])
     release, resolution = plain_path(release), plain_path(resolution)
-    manifest = load_release(release, emit=emit, check_cancelled=check_cancelled)
-    locked = load_resolution(resolution, check_inputs=operation != "rollback")
+    manifest = cached if source_only and cached else load_release(release, emit=emit, check_cancelled=check_cancelled)
+    locked = load_resolution(resolution, check_inputs=target_active is None)
+    if source_only and (manifest["manifest_sha256"] != target_active["release"] or locked["resolution_sha256"] != target_active["resolution"]):
+        raise InstallError("changed_release", "Cached files do not match the installed version")
     if locked["requires_gpu"] and locked["profile"] != "MPS" and not locked["selected_device"]:
         raise InstallError("device_required", "Select a hardware device in the catalog plan before preparing a GPU installation")
     source_root = plain_path(locked["source_root"])
@@ -180,35 +215,43 @@ def _prepare(root, release, resolution, operation, operation_id, checkpoint=None
     config_schema = current["config_schema"] if current else manifest["config_schema"]
     if config_schema not in manifest["compatible_config_schemas"]:
         raise InstallError("config_migration_required", "This release cannot read the existing configuration schema; a reviewed migration is required")
-    old_files = load_release(release_location(root, current["active"]["release"]), emit=emit, check_cancelled=check_cancelled)["files"] if current else {}
+    if source_only:
+        cached = manifest
+    old_files = (cached or load_release(release_location(root, current["active"]["release"]), emit=emit, check_cancelled=check_cancelled))["files"] if current else {}
     app = inside(root, "app")
     if current is None and app.exists() and any(app.iterdir()):
         raise InstallError("external_installation", "New managed installation requires an empty app directory")
-    observations, changes = {}, []
+    observations, changes, modified = {}, [], []
     if emit:
         emit({"type": "progress", "title": "Comparing Installation Files", "message": "Checking the installation for changed or conflicting files"})
     for filename in sorted(set(old_files) | set(manifest["files"])):
         if check_cancelled:
             check_cancelled()
-        # Validate future cache and recovery paths before changing the installation.
-        inside(root, f".manager/releases/{manifest['manifest_sha256']}/source/{filename}")
-        inside(root, f".manager/operations/{operation_id}/backup/{filename}")
-        observed = file_observation(app, filename)
+        observed = checked[filename] if filename in checked else file_observation(app, filename)
         observations[filename] = observed
         old, new = old_files.get(filename), manifest["files"].get(filename)
+        # Validate only paths this transaction can write. Unchanged files never
+        # enter the backup directory, and removed files never enter the new cache.
+        if new is not None and not source_only:
+            inside(root, f".manager/releases/{manifest['manifest_sha256']}/source/{filename}")
         if old is None and observed is not None:
             raise InstallError("source_conflict", f"Incoming source collides with an unowned file: {filename}")
         if old is not None and observed != old:
-            if not (operation == "repair" and observed is None and new is not None):
-                raise InstallError("source_conflict", f"Locally modified or missing owned source: {filename}")
+            if operation != "repair" or (observed is not None and not review_edits) or new is None:
+                raise InstallError("source_conflict", f"Locally modified or missing owned source: {filename}. Run Repair in Update WanGP first.")
+            if observed is not None:
+                modified.append(filename)
         if observed != new:
+            if observed is not None:
+                inside(root, f".manager/operations/{operation_id}/backup/{filename}")
             changes.append({"path": filename, "before": observed, "after": new})
     environment = f"environments/{operation_id}"
     reuse = False
     wheels = {}
     if target_active:
         environment, reuse = target_active["environment"], True
-        wheels = kernel_wheels.rollback(current, target_active, restore_kernels)
+        if not source_only:
+            wheels = kernel_wheels.rollback(current, target_active, restore_kernels)
     elif current and operation != "repair" and environment_policy != "new":
         if environment_service is None:
             reuse = current["active"]["dependency_fingerprint"] == locked["dependency_fingerprint"]
@@ -241,16 +284,21 @@ def _prepare(root, release, resolution, operation, operation_id, checkpoint=None
     }
     if environment_service is not None and operation in ("update", "switch-version"):
         result["check_installed_packages"] = True
+    if source_only:
+        result["source_only"] = True
+    if modified:
+        result["modified_files"] = modified
+        result["backup_directory"] = str(inside(root, f".manager/operations/{operation_id}/backup"))
     result.update(wheels)
     result["plan_sha256"] = digest(result)
     return result
 
 
-def prepare_transaction(root, release=None, resolution=None, operation="install", checkpoint=None, environment_policy="auto", *, emit=None, check_cancelled=None, environment_service=None, kernel_updates=False, registrations=(), restore_kernels=True):
+def prepare_transaction(root, release=None, resolution=None, operation="install", checkpoint=None, environment_policy="auto", *, emit=None, check_cancelled=None, environment_service=None, kernel_updates=False, registrations=(), restore_kernels=True, source_check=None, review_edits=False):
     if operation not in ("install", "update", "repair", "rollback", "switch-version"):
         raise InstallError("invalid_operation", f"Unsupported transaction: {operation}")
     with InstallationLock(root):
-        return _prepare(root, release, resolution, operation, uuid.uuid4().hex, checkpoint, environment_policy, emit=emit, check_cancelled=check_cancelled, environment_service=environment_service, kernel_updates=kernel_updates, registrations=registrations, restore_kernels=restore_kernels)
+        return _prepare(root, release, resolution, operation, uuid.uuid4().hex, checkpoint, environment_policy, emit=emit, check_cancelled=check_cancelled, environment_service=environment_service, kernel_updates=kernel_updates, registrations=registrations, restore_kernels=restore_kernels, source_check=source_check, review_edits=review_edits)
 
 
 def _cache_resolution(source, destination):
@@ -305,7 +353,41 @@ class TransactionEngine:
         self.events({"type": "result", **journal["result"], "sequence": journal["sequence"]})
         return journal["result"]
 
-    def apply(self, plan):
+    def _backup_sources(self, root, operation, journal, release):
+        plan = journal["plan"]
+        # Recheck mutable source, registry and config immediately before backup/activation.
+        for filename, observed in plan["source_observations"].items():
+            if file_observation(inside(root, "app"), filename) != observed:
+                raise InstallError("stale_plan", f"Source changed during preparation: {filename}")
+        for relative, expected_hash in (("app/envs.json", plan["registry_sha256"]), ("app/wgp_config.json", plan["config_sha256"])):
+            if file_observation(root, relative) != expected_hash:
+                raise InstallError("stale_plan", f"Configuration changed during preparation: {relative}")
+        self._phase(operation, journal, "backing_up")
+        needed = sum(inside(root, "app/" + item["path"]).stat().st_size for item in plan["changes"] if item["before"])
+        needed += sum(inside(release / "source", item["path"]).stat().st_size for item in plan["changes"] if item["after"])
+        if shutil.disk_usage(root).free < needed + 1024 * 1024:
+            raise InstallError("disk_space", "Insufficient space for activation and its recovery files")
+        for item in plan["changes"]:
+            if item["before"]:
+                atomic_copy(inside(root, "app/" + item["path"]), inside(operation / "backup", item["path"]), item["before"])
+
+    def _activate_sources(self, root, operation, journal, release, runner):
+        plan = journal["plan"]
+        self._phase(operation, journal, "activating")
+        for index, item in enumerate(plan["changes"]):
+            runner.check_cancelled()
+            target = inside(root, "app/" + item["path"])
+            if file_observation(inside(root, "app"), item["path"]) != item["before"]:
+                raise InstallError("source_conflict", f"Source changed before activation: {item['path']}")
+            if item["after"]:
+                atomic_copy(inside(release / "source", item["path"]), target, item["after"])
+            else:
+                target.unlink()
+                sync_directory(target.parent)
+            clear_bytecode(inside(root, "app"), item["path"])
+            self.checkpoint_hook(f"source_{index}")
+
+    def apply(self, plan, *, restore_modified=False):
         if plan.get("schema_version") != 1 or plan.get("plan_sha256") != digest({key: value for key, value in plan.items() if key != "plan_sha256"}):
             raise InstallError("changed_plan", "Transaction plan was modified")
         root = plain_path(plan["installation_root"])
@@ -313,7 +395,13 @@ class TransactionEngine:
             checker = None
             if plan.get("check_installed_packages"):
                 checker = self.environment_service or EnvironmentService(self.runtime, ProcessRunner(events=self.events, cancelled=self.cancelled))
-            expected = _prepare(root, plan["release_directory"], plan["resolution_directory"], plan["operation"], plan["operation_id"], plan["rollback_checkpoint"], plan["environment_policy"], environment_service=checker, kernel_updates=self.kernel_updates, registrations=self.registrations, restore_kernels=not plan.get("keep_kernels"))
+            if plan.get("modified_files") and not restore_modified:
+                raise InstallError("confirmation_required", "Confirm restoration of the modified files before applying this repair.")
+            source_only = plan.get("source_only", False)
+            expected = _prepare(root, None if source_only else plan["release_directory"], None if source_only else plan["resolution_directory"],
+                                plan["operation"], plan["operation_id"], plan["rollback_checkpoint"], plan["environment_policy"],
+                                environment_service=checker, kernel_updates=self.kernel_updates, registrations=self.registrations,
+                                restore_kernels=not plan.get("keep_kernels"), review_edits=bool(plan.get("modified_files")))
             if expected != plan:
                 raise InstallError("stale_plan", "Installation state changed after preview; prepare a new plan")
             previous = read_installation(root)
@@ -329,6 +417,15 @@ class TransactionEngine:
             try:
                 runner.check_cancelled()
                 release = release_location(root, plan["release_sha256"])
+                if source_only:
+                    # Use the same backup and recovery journal without changing environments or creating a version.
+                    self._backup_sources(root, operation, journal, release)
+                    journal.update(next_record=previous, next_registry=json.loads(registry_before) if registry_before else None)
+                    self._activate_sources(root, operation, journal, release, runner)
+                    self._verify_activation(root, journal)
+                    runner.check_cancelled()
+                    self._phase(operation, journal, "committed")
+                    return self._finish(root, operation, journal, "succeeded")
                 self._phase(operation, journal, "staging_release")
                 manifest = cache_release(plan["release_directory"], release)
                 resolved_dir = resolution_location(root, plan["resolution_sha256"])
@@ -356,21 +453,7 @@ class TransactionEngine:
                     with creating_environment(journal, environment):
                         validation = service.build(environment, resolved_dir, resolution)
                 runner.check_cancelled()
-                # Recheck mutable source, registry and config immediately before backup/activation.
-                for filename, observed in plan["source_observations"].items():
-                    if file_observation(inside(root, "app"), filename) != observed:
-                        raise InstallError("stale_plan", f"Source changed during preparation: {filename}")
-                for relative, expected_hash in (("app/envs.json", plan["registry_sha256"]), ("app/wgp_config.json", plan["config_sha256"])):
-                    if file_observation(root, relative) != expected_hash:
-                        raise InstallError("stale_plan", f"Configuration changed during preparation: {relative}")
-                self._phase(operation, journal, "backing_up")
-                needed = sum(inside(root, "app/" + item["path"]).stat().st_size for item in plan["changes"] if item["before"])
-                needed += sum(inside(release / "source", item["path"]).stat().st_size for item in plan["changes"] if item["after"])
-                if shutil.disk_usage(root).free < needed + 1024 * 1024:
-                    raise InstallError("disk_space", "Insufficient space for activation and its recovery files")
-                for item in plan["changes"]:
-                    if item["before"]:
-                        atomic_copy(inside(root, "app/" + item["path"]), inside(operation / "backup", item["path"]), item["before"])
+                self._backup_sources(root, operation, journal, release)
                 if previous:
                     atomic_json(inside(root, f".manager/checkpoints/{plan['operation_id']}.json"), checkpoint_record)
                 history = [*previous["history"], plan["operation_id"]] if previous else []
@@ -390,19 +473,7 @@ class TransactionEngine:
                 projected["envs"][name] = {"type": "uv", "path": str(environment)}
                 projected["active"] = name
                 journal.update(next_record=next_record, next_registry=projected)
-                self._phase(operation, journal, "activating")
-                for index, item in enumerate(plan["changes"]):
-                    runner.check_cancelled()
-                    target = inside(root, "app/" + item["path"])
-                    if file_observation(inside(root, "app"), item["path"]) != item["before"]:
-                        raise InstallError("source_conflict", f"Source changed before activation: {item['path']}")
-                    if item["after"]:
-                        atomic_copy(inside(release / "source", item["path"]), target, item["after"])
-                    else:
-                        target.unlink()
-                        sync_directory(target.parent)
-                    clear_bytecode(inside(root, "app"), item["path"])
-                    self.checkpoint_hook(f"source_{index}")
+                self._activate_sources(root, operation, journal, release, runner)
                 atomic_json(record_path(root), next_record)
                 self.checkpoint_hook("record_activated")
                 atomic_json(registry, projected)
@@ -430,7 +501,8 @@ class TransactionEngine:
                     raise InstallError("recovery_required", f"Recovery requires attention: {recovery_error}") from exc
 
     def _verify_activation(self, root, journal):
-        if read_installation(root) != journal["next_record"] or read_json(inside(root, "app/envs.json")) != journal["next_registry"]:
+        registry = inside(root, "app/envs.json")
+        if read_installation(root) != journal["next_record"] or (read_json(registry) if registry.exists() else None) != journal["next_registry"]:
             raise InstallError("inconsistent_activation", "Activation metadata does not match its journal")
         manifest = load_release(release_location(root, journal["next_record"]["active"]["release"]))
         for filename, expected in manifest["files"].items():

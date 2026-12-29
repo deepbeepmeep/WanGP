@@ -670,7 +670,7 @@ class _PinnedBuffer:
         record.vram_only, record.spare = None, False
         return record
 
-    def refill(self, helpers=None):
+    def refill(self, helpers=None, *, pending=None):
         # helpers: threads that share the copies, which read the parts not in RAM by the drive where it can (read_ahead.fill)
         if self.spare: # a buffer made for a block moving out of VRAM: a spare, or RAM locked before the copy
             locked = self._locked_block()
@@ -687,8 +687,11 @@ class _PinnedBuffer:
             owner.registration = pinned.lock(owner.base, tensor.data_ptr(), self.nbytes, "model", MODEL_REGISTER_FLAGS)
             if owner.registration is None:
                 return False # its tensors stay on their views of the file
-        for item, tensors in zip(self.items, moved):
-            self._repoint(item, tensors)
+        if pending is None:
+            for item, tensors in zip(self.items, moved):
+                self._repoint(item, tensors)
+        else:
+            pending.extend(zip(self.items, moved))
         _drop_mapped_pages(_mapped_pages([(source.data_ptr(), source.numel() * source.element_size()) for item in self.items for source in item[3]]))
         self.tensor, self.owner, self.state = tensor, owner, "locked"
         return True
@@ -5770,10 +5773,9 @@ class offload:
         self.pin_totals = {} # model id -> [bytes pinned, bytes refused, blocks refused, seconds] of its blocks pinned at their first run, until none is left (_pin_done)
         self.pin_refused = {} # model id -> the bytes refused when its blocks were last pinned (_pin_done: the same refusal is reported once)
         self.promised = 0 # bytes of the buffers of pins_ahead and of those being filled: reserved RAM promised to them, not locked yet (pinned.promised)
-        self.pin_lock = threading.Lock()
+        self.pin_lock = threading.RLock()
         self.pin_executor = self.pin_helpers = None
         self.pin_futures = {} # block entry -> the future of _pin_ahead on pin_executor's thread (_queue_pins)
-        self.pinned_entries = set() # entries whose buffers were filled by another thread: their cached layouts made again by the thread that runs the models
         self.vram_only = {} # block entry in VRAM -> its parameters whose private RAM was freed (_free_private_ram), copied back when it leaves
         self.in_place_called = None # the model of this object called last: a switch to another loaded one fills VRAM for it (_fill_vram)
         self.in_place_thread = None # the thread that runs its models: the only one that moves their blocks out of VRAM while they run
@@ -5863,8 +5865,12 @@ class offload:
 
 
     def needs_staging(self, entry_name):
-        if self.pinned_entries:
-            self._pinned_ahead_changed()
+        if self._promised(entry_name):
+            with self.pin_lock:
+                return self._needs_staging(entry_name)
+        return self._needs_staging(entry_name)
+
+    def _needs_staging(self, entry_name):
         if _pool.involved(self, entry_name): # in the pinned pool or entering it (its tensors locked in place may already report pinned)
             return _pool.entry(self, entry_name) is None or self._block_items(entry_name)[2] is None
         needs = self.staged_entries.get(entry_name, None)
@@ -5982,13 +5988,23 @@ class offload:
         model's next load)."""
         with self.pin_lock:
             job = self.pin_jobs.get(entry)
-            records = None if job is not None else self.pins_ahead.pop(entry, None)
+            records = None if job is not None else self.pins_ahead.get(entry)
             if records is not None:
                 job = self.pin_jobs[entry] = Future()
+                del self.pins_ahead[entry] # _promised must stay true until publication
                 self.pin_filling.update(id(record) for record in records)
         if records is None:
             return True if job is None else job.result()
         left, started = builtins.sum(record.nbytes for record in records), time.perf_counter() # left: still promised, given up as each buffer is locked or refused
+        pending, published = [], False
+
+        def discard_unpublished():
+            for record in records:
+                if record.state == "locked":
+                    pinned.retire(record.tensor)
+                    record.tensor = record.owner = None
+                record.state = "freed"
+
         try:
             if self.pin_helpers is None:
                 self.pin_helpers = ThreadPoolExecutor(max_workers=_staging_copy_threads(), thread_name_prefix="mmgp_pin_copy") # (_FillCopier)
@@ -5996,20 +6012,40 @@ class offload:
             with torch.inference_mode(False):
                 for record in records:
                     try:
-                        filled = pinned_all and record.refill(self.pin_helpers)
+                        filled = pinned_all and record.refill(self.pin_helpers, pending=pending)
                     except (MemoryError, RuntimeError):
                         filled = False
                     if not filled:
                         record.state, pinned_all = "freed", False
                     with self.pin_lock:
                         self.promised, left = self.promised - record.nbytes, left - record.nbytes
+                # The ring may already have the original layout, indexed by the addresses of live
+                # buffers and quantized leaves. Publish all the new addresses together or none:
+                # on refusal the ring will still use that layout. Never hold the lock over I/O.
+                if pinned_all:
+                    with self.pin_lock:
+                        try:
+                            for item, tensors in pending:
+                                _PinnedBuffer._repoint(item, tensors)
+                        except BaseException:
+                            for item, _ in pending:
+                                _PinnedBuffer._repoint(item, item[3])
+                            raise
+                        published = True
+                        for key in tuple(self.block_items):
+                            if key[0] == entry:
+                                self.block_items.pop(key, None)
+                        self.staged_entries.pop(entry, None)
+                else:
+                    discard_unpublished()
             self._pin_done(entry, records, time.perf_counter() - started)
             if not pinned_all and diagnostics.enabled:
                 diagnostics.note(entry.split("/", 1)[0], "pin refused", f"{entry} keeps no reserved RAM: {builtins.sum(record.nbytes for record in records) / ONE_MB:0.0f} MB short for it and the blocks ranked before it")
-            self.pinned_entries.add(entry)  # its cached layout made again by the thread that runs the models
             job.set_result(pinned_all)
             return pinned_all
         except BaseException as error:
+            if not published:
+                discard_unpublished()
             job.set_exception(error)
             raise
         finally:
@@ -6058,10 +6094,12 @@ class offload:
         entry, seen, following = entry_name, set(), following if following is None else iter(following)
         while entry is not None and entry not in seen:
             seen.add(entry)
-            if entry in self.pins_ahead and entry not in self.pin_futures:
-                if self.pin_executor is None:
-                    self.pin_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mmgp_pin_ahead", initializer=torch.cuda.set_device, initargs=(torch.cuda.current_device(),))
-                self.pin_futures[entry] = self.pin_executor.submit(self._pin_ahead, entry)
+            if entry in self.pins_ahead:
+                with self.pin_lock:
+                    if entry in self.pins_ahead and entry not in self.pin_futures:
+                        if self.pin_executor is None:
+                            self.pin_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mmgp_pin_ahead", initializer=torch.cuda.set_device, initargs=(torch.cuda.current_device(),))
+                        self.pin_futures[entry] = self.pin_executor.submit(self._pin_ahead, entry)
             entry = self._next_block(entry)[0] if following is None else next(following, None)
 
     def _pin_kept(self, model_id, entry_name):
@@ -6070,13 +6108,6 @@ class offload:
         # instead, it would come from the drive every time: nothing of it stays in reserved RAM or in the file cache)
         if (entry_name in self.pins_ahead or entry_name in self.pin_jobs) and self._kept_in_vram(model_id, None if entry_name == model_id else entry_name[len(model_id) + 1:]):
             self._pin_ahead(entry_name)
-
-    def _pinned_ahead_changed(self):
-        # the blocks pinned by another thread since: their cached layouts and staging needs made again (on the thread that runs the models)
-        while self.pinned_entries:
-            entry = self.pinned_entries.pop()
-            self.block_items = {key: found for key, found in self.block_items.items() if key[0] != entry}
-            self.staged_entries.pop(entry, None)
 
     def _refill_pinned(self, model_id):
         # at its load, after the quiet point that made room for them: the model's reclaimed buffers come back, first ranked first, as far as
@@ -6746,12 +6777,16 @@ class offload:
                     slot[1] = None
 
     def _block_items(self, entry_name):
+        if self._promised(entry_name):
+            with self.pin_lock:
+                return self._block_layout(entry_name)
+        return self._block_layout(entry_name)
+
+    def _block_layout(self, entry_name):
         # The parameters of a block moved as one buffer, their layout and, if they are all pinned, views of their runs of pinned memory;
         # otherwise they cross the staging ring, all of them, as a copy from pageable memory, even a small one, makes the host wait until the
         # transfer stream reaches it, i.e. for the computation of the previous block. Classes that differ from their driver copy are left out.
         disabled = builtins.sum(1 for same in self.stager.checked_classes.values() if same is False)
-        if self.pinned_entries:
-            self._pinned_ahead_changed()
         found = self.block_items.get((entry_name, disabled), None)
         if found is None:
             items, all_pinned = [], not _pool.involved(self, entry_name) # a block of the pinned pool keeps the layout of its pageable tensors
@@ -6790,14 +6825,17 @@ class offload:
         while entry is not None and entry not in seen:
             seen.add(entry)
             if entry not in self.inflight and (only is None or entry in only):
+                # Snapshot before reading the layout: the worker can finish between these two
+                # operations. A completed pin must never enqueue the old layout as a ring copy.
+                pending = self._promised(entry)
                 items, layout, sources = self._block_items(entry)
                 # the pageable state attached to the block (mmgp.state_ring) is staged with it, or alone for a block whose parameters are pinned
                 state = [(ring, block, ring.records[block][0], ring.stamp(block)) for ring, block in self.state_records.get(entry, ()) if ring.stages(block)]
                 state_bytes = builtins.sum(-(-source.numel() // BLOCK_ALIGN) * BLOCK_ALIGN for _, _, source, _ in state)
-                if items and sources is None and (entry in self.pins_ahead or entry in self.pin_jobs):
+                if items and sources is None and pending:
                     # pinned for good at its first run, as the pinned pool's blocks enter it: the ring waits for its buffers (_queue_pins)
                     self._queue_pins(entry)
-                    future = self.pin_futures.get(entry)
+                    future = self.pin_futures.get(entry) or self.pin_jobs.get(entry)
                     if future is not None:  # (refused for lack of reserved RAM, its copy into the ring is read as the plan says: by the drive, or through the file cache)
                         self.ring.schedule(entry, items, layout, future, direct=not self.in_place and self._direct(model_id, entry), mapped=self.in_place or self._mapped(model_id, entry))
                 elif items and sources is None and entry in wanted and (not _pool.pending or self._pool_reads_drive(entry)) and (not beside or layout[2] > self.ring.size or entry not in self.ring.jobs and self._on_drive(entry)):
@@ -10103,7 +10141,7 @@ def {fname}(module, *args, **kwargs):
             if executor is not None:
                 executor.shutdown(wait=True, cancel_futures=True) # the blocks not started stay on their views
         self.pin_executor = self.pin_helpers = None
-        self.pins_ahead, self.pin_futures, self.pinned_entries, self.promised = {}, {}, set(), 0
+        self.pins_ahead, self.pin_futures, self.promised = {}, {}, 0
         self.stager.release()
         self.stager = None
         self.block_items.clear() # cached tensors and bulk-copy views also own the registered RAM

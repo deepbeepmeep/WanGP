@@ -98,6 +98,8 @@ struct Preferences {
     app_without_gpu: bool,
     #[serde(default = "enabled_by_default")]
     update_kernel_wheels: bool,
+    #[serde(default)]
+    restore_modified_on_repair: bool,
     /// The project page was opened from Manager: each launch tells WanGP, which then no longer asks for a star.
     /// Also set by an answer to the star card of the first 0.1.16 files, either way, so that nobody is asked again.
     #[serde(default, alias = "star_prompt_answered")]
@@ -111,7 +113,7 @@ impl Default for Preferences {
             launch_options: LaunchOptions::default(), authentication_secret: None,
             app_window_mode: AppWindowMode::default(), app_without_gpu: false,
             theme: Appearance::System, theme_in_browser: true, check_updates_on_startup: true,
-            update_kernel_wheels: true, github_opened: false,
+            update_kernel_wheels: true, restore_modified_on_repair: false, github_opened: false,
         }
     }
 }
@@ -572,7 +574,7 @@ fn set_manager_theme(window: WebviewWindow, state: tauri::State<AppState>, theme
 fn set_launch_options(
     window: WebviewWindow, state: tauri::State<AppState>, options: LaunchOptions,
     password: Option<String>, port: Option<u16>, app_without_gpu: Option<bool>,
-    app_window_mode: Option<AppWindowMode>, update_kernel_wheels: Option<bool>,
+    app_window_mode: Option<AppWindowMode>, update_kernel_wheels: Option<bool>, restore_modified_on_repair: Option<bool>,
     theme: Option<Appearance>, theme_in_browser: Option<bool>, check_updates_on_startup: Option<bool>,
 ) -> Result<Value, String> {
     authorize(&window)?;
@@ -580,6 +582,7 @@ fn set_launch_options(
     let mut next = updated_launch_preferences(&preferences, &state.data, options, password, port)?;
     if let Some(value) = app_without_gpu { next.app_without_gpu = value; }
     if let Some(mode) = app_window_mode { next.app_window_mode = mode; }
+    if let Some(value) = restore_modified_on_repair { next.restore_modified_on_repair = value; }
     if let Some(value) = update_kernel_wheels { next.update_kernel_wheels = value; }
     if let Some(value) = theme { next.theme = value; }
     if let Some(value) = theme_in_browser { next.theme_in_browser = value; }
@@ -778,12 +781,14 @@ mod tests {
         let mut preferences: Preferences = serde_json::from_value(json!({"schema_version":1,"installations":[],"selected":null,"port":7866})).unwrap();
         assert!(preferences.app_window_mode == AppWindowMode::Windowed);
         assert!(preferences.update_kernel_wheels && Preferences::default().update_kernel_wheels);
+        assert!(!preferences.restore_modified_on_repair && !Preferences::default().restore_modified_on_repair);
+        preferences.restore_modified_on_repair = true;
         preferences.update_kernel_wheels = false;
         assert!(!preferences.launch_options.listen && !preferences.launch_options.verbose && !preferences.launch_options.authentication);
         preferences.launch_options = LaunchOptions { listen:true, verbose:true, authentication:true, ..LaunchOptions::default() };
         let restored: Preferences = serde_json::from_slice(&serde_json::to_vec(&preferences).unwrap()).unwrap();
         assert!(restored.launch_options.listen && restored.launch_options.verbose && restored.launch_options.authentication);
-        assert!(!restored.update_kernel_wheels);
+        assert!(!restored.update_kernel_wheels && restored.restore_modified_on_repair);
         assert!(serde_json::from_value::<LaunchOptions>(json!({"listen":"true"})).is_err());
         assert!(serde_json::from_value::<LaunchOptions>(json!({"extra":"--server-port 1"})).is_err());
     }

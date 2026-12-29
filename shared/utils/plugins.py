@@ -2073,6 +2073,10 @@ class PluginManager:
                         setattr(plugin, global_name, None)
                     elif global_name in global_references:
                         setattr(plugin, global_name, global_references[global_name])
+                    elif not hasattr(plugin, global_name):
+                        # Optional callbacks can disappear between host versions.
+                        # Preserve a plugin's own fallback if it supplied one.
+                        setattr(plugin, global_name, None)
                 # Update any saved workspace paths before the gallery opens its catalog.
                 migrate = getattr(plugin, "migrate_app_data", None)
                 if callable(migrate):

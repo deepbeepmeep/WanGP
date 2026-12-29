@@ -5,6 +5,7 @@ import torch
 from shared.utils.generation_state import set_generation_state
 
 gen_lock = threading.Lock()
+_gpu_changed = threading.Condition(gen_lock)
 _MAIN_PROCESS_RUNNING_KEY = "main_process_running"
 _PROCESS_NAMES_KEY = "process_names"
 
@@ -114,6 +115,33 @@ def force_release_GPU_resident(state, process_id):
             torch.cuda.synchronize()
 
 
+def _return_gpu_locked(gen, process_id):
+    previous = gen.get("process_hierarchy", {}).pop(process_id, None)
+    if previous == "process:main" and not _main_generation_active_locked(gen):
+        previous = None
+    status = gen.get("process_status")
+    if status == "process:" + process_id:
+        set_generation_state(gen, process_status=previous)
+    elif process_id == "main" and status and status.startswith("request:"):
+        # An acquisition can fail while a client is already waiting for main to pause.
+        set_generation_state(gen, process_status=status.replace("request:", "process:", 1))
+    gen.get(_PROCESS_NAMES_KEY, {}).pop(process_id, None)
+    _gpu_changed.notify_all()
+
+
+def _finish_acquire(gen, process_id, release_actions):
+    # Callers only know they own the GPU after this succeeds. Undo the claim
+    # here, without attempting another synchronization on a failed CUDA context.
+    try:
+        _run_release_actions(release_actions)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+    except BaseException:
+        with gen_lock:
+            _return_gpu_locked(gen, process_id)
+        raise
+
+
 def acquire_main_GPU_ressources(state):
     """Claim the GPU for the main generation. False when the user aborts while another process holds it."""
     gen = get_gen_info(state)
@@ -133,10 +161,8 @@ def acquire_main_GPU_ressources(state):
                 wait_msg = f"Media generation is waiting for {gen[_PROCESS_NAMES_KEY][process_id]} to release GPU resources..."
                 waiting_on = process_status
             set_generation_state(gen, status=wait_msg)  # restores it when a queued status message has replaced it
-        time.sleep(0.1)
-    _run_release_actions(release_actions)
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+            _gpu_changed.wait(0.1)  # also check for aborts set outside this module
+    _finish_acquire(gen, "main", release_actions)
     return True
 
 def try_acquire_GPU_ressources(state, process_id, process_name, *, skip_residents=False):
@@ -152,9 +178,7 @@ def try_acquire_GPU_ressources(state, process_id, process_name, *, skip_resident
         gen.setdefault("process_hierarchy", {})[process_id] = None
         gen.setdefault(_PROCESS_NAMES_KEY, {})[process_id] = process_name
         set_generation_state(gen, process_status="process:" + process_id)
-    _run_release_actions(release_actions)
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    _finish_acquire(gen, process_id, release_actions)
     return True
 
 
@@ -206,9 +230,7 @@ def acquire_GPU_ressources(state, process_id, process_name, gr = None, custom_pa
             elif process_status == "process:" + process_id:
                 _drop_gpu_resident_locked(gen, process_id)
                 break
-        time.sleep(0.1)
-
-    _run_release_actions(release_actions)
+            _gpu_changed.wait(0.1)
 
     if original_process_status is not None:
         total_wait = 0
@@ -236,25 +258,23 @@ def acquire_GPU_ressources(state, process_id, process_name, gr = None, custom_pa
 
     with gen_lock:
         process_hierarchy.setdefault(process_id, original_process_status)
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    _finish_acquire(gen, process_id, release_actions)
 
 def release_GPU_ressources(state, process_id, keep_resident = False, process_name = None, release_vram_callback = None, force_release_on_acquire = True):
     gen = get_gen_info(state)
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-    with gen_lock:
-        if keep_resident:
-            _get_gpu_residents(gen)[process_id] = {
-                "process_name": process_name or process_id,
-                "release_vram_callback": release_vram_callback,
-                "force_release_on_acquire": bool(force_release_on_acquire),
-            }
-        else:
-            _drop_gpu_resident_locked(gen, process_id)
-        process_hierarchy = gen.get("process_hierarchy", {})
-        restore_status = process_hierarchy.pop(process_id, None)
-        if restore_status == "process:main" and not _main_generation_active_locked(gen):
-            restore_status = None
-        set_generation_state(gen, process_status=restore_status)
-        gen.get(_PROCESS_NAMES_KEY, {}).pop(process_id, None)
+    synchronized = False
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        synchronized = True
+    finally:
+        with gen_lock:
+            if synchronized and keep_resident:
+                _get_gpu_residents(gen)[process_id] = {
+                    "process_name": process_name or process_id,
+                    "release_vram_callback": release_vram_callback,
+                    "force_release_on_acquire": bool(force_release_on_acquire),
+                }
+            else:
+                _drop_gpu_resident_locked(gen, process_id)
+            _return_gpu_locked(gen, process_id)

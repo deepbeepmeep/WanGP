@@ -22,6 +22,7 @@
 .topbar-tools .icon-button{flex:none;color:var(--secondary)}
 .topbar-tools .icon-button:hover{color:var(--accent)}
 dialog{background:var(--panel)}
+dialog .repair-files{max-height:32vh;overflow:auto;margin:12px 0;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--inset);color:var(--ink);font-size:12px}
 *{box-sizing:border-box}html{overflow-anchor:none}body{margin:0}button,input,select{font:inherit}button{cursor:pointer}button:disabled{cursor:default;opacity:.43}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #a2aaff;outline-offset:3px}
 button{border:1px solid var(--line);border-radius:9px;background:var(--panel);padding:10px 16px;color:var(--ink);font-weight:600;transition:background .12s,border-color .12s}
 button:hover:not(:disabled){background:var(--hover);border-color:var(--border)}.primary{background:var(--primary);color:white;border-color:var(--primary)}button.primary:hover:not(:disabled){background:var(--primary-hover);border-color:var(--primary-hover)}.danger{color:var(--red)}.quiet{border-color:transparent;background:transparent}.small{padding:7px 11px;font-size:12px}
