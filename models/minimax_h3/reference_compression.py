@@ -93,7 +93,8 @@ def pcrg_kept_tokens(latent, drop, importance=None):
     edge[:-1] += (mean[1:] - mean[:-1]).abs()
     redundancy = 1.0 - _scaled(edge.flatten())
     if frames == 1:
-        candidates = redundancy > torch.quantile(redundancy, 1.0 - drop)
+        candidates = torch.zeros(redundancy.numel(), dtype=torch.bool)
+        candidates[torch.argsort(redundancy, descending=True, stable=True)[:round(drop * redundancy.numel())]] = True
     else:
         redundancy = 0.5 * (redundancy + 1.0 - _scaled(tokens.var(dim=1).mean(dim=0).flatten()))
         tile = (torch.arange(rows) // PCRG_TILE).repeat_interleave(columns) * -(-columns // PCRG_TILE) + (torch.arange(columns) // PCRG_TILE).repeat(rows)
